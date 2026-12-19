@@ -173,7 +173,7 @@ pub fn Body(comptime Sink: type) type {
         /// Sets the reader up in place: it holds pointers to itself and must not move after.
         pub fn init(self: *Self, format: Format, side: Side, framing: Framing, sink: *Sink) InitError!void {
             const set = shipped() orelse return error.MapsRefused;
-            try self.map.init(set.of(format), side, .of(framing), sink);
+            try self.map.initVerified(set.of(format), side, .of(framing), sink);
         }
 
         /// UTF-16 halves found alone in what was read, each read as U+FFFD.

@@ -165,19 +165,22 @@ pub const Reader = struct {
         };
     }
 
+    /// Runs `tok.feed` (with `bytes`) or `tok.finish` (with `null`) through `Inner`.
+    fn runInner(r: *Self, bytes: ?[]const u8, sink: anytype) Error!void {
+        var inner: Inner(@TypeOf(sink)) = .{ .sink = sink, .depth = r.depth, .first = r.first, .failure = null };
+        const res = if (bytes) |b| r.tok.feed(b, &inner) else r.tok.finish(&inner);
+        res catch |err| return r.fail(inner.failure orelse err);
+        r.depth = inner.depth;
+        r.first = inner.first;
+        if (inner.failure) |err| return r.fail(err);
+    }
+
     /// Gives the decoded bytes waiting to the tokenizer.
     fn drain(r: *Self, sink: anytype) Error!void {
         if (r.buf_len == 0) return;
         const n = r.buf_len;
         r.buf_len = 0;
-        var inner: Inner(@TypeOf(sink)) = .{ .sink = sink, .depth = r.depth, .first = r.first, .failure = null };
-        // A part that is no object, or too deep, fails at an event before any byte the
-        // tokenizer refuses after it in the same bytes: the first failure is the one given, as
-        // it is when the bytes come one by one.
-        r.tok.feed(r.buf[0..n], &inner) catch |err| return r.fail(inner.failure orelse err);
-        r.depth = inner.depth;
-        r.first = inner.first;
-        if (inner.failure) |err| return r.fail(err);
+        try r.runInner(r.buf[0..n], sink);
     }
 
     fn byte(r: *Self, b: u8, sink: anytype) Error!void {
@@ -217,9 +220,7 @@ pub const Reader = struct {
         for (tail.bytes[0..tail.n]) |b| try r.byte(b, sink);
         try r.drain(sink);
         if (r.utf8.need != 0) return r.fail(error.Malformed);
-        var inner: Inner(@TypeOf(sink)) = .{ .sink = sink, .depth = r.depth, .first = r.first, .failure = null };
-        r.tok.finish(&inner) catch |err| return r.fail(inner.failure orelse err);
-        if (inner.failure) |err| return r.fail(err);
+        try r.runInner(null, sink);
         r.lone_halves +|= r.tok.lone_halves;
         r.tok = .{};
         r.depth = 0;
@@ -423,17 +424,21 @@ test "a payload that is not UTF-8 fails closed, and halves alone are counted" {
 
 test "a part past its bound, or nested past the walker, fails closed" {
     const gpa = testing.allocator;
+    const runEncoded = struct {
+        fn f(payload_bytes: []const u8) !void {
+            const enc = try testing.allocator.alloc(u8, b64.calcSize(payload_bytes.len) + 64);
+            defer testing.allocator.free(enc);
+            var log: events.Log = .{};
+            defer log.deinit();
+            try readAll(token(enc, "{}", payload_bytes, "c2ln"), 0, &log);
+        }
+    }.f;
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     try payload.appendSlice(gpa, "{\"a\":\"");
     try payload.appendNTimes(gpa, 'x', payload_max);
     try payload.appendSlice(gpa, "\"}");
-    const enc = try gpa.alloc(u8, b64.calcSize(payload.items.len) + 64);
-    defer gpa.free(enc);
-    const t = token(enc, "{}", payload.items, "c2ln");
-    var log: events.Log = .{};
-    defer log.deinit();
-    try testing.expectError(error.TooLong, readAll(t, 0, &log));
+    try testing.expectError(error.TooLong, runEncoded(payload.items));
 
     var deep: std.ArrayList(u8) = .empty;
     defer deep.deinit(gpa);
@@ -442,19 +447,11 @@ test "a part past its bound, or nested past the walker, fails closed" {
     var ok: std.ArrayList(u8) = .empty;
     defer ok.deinit(gpa);
     try ok.print(gpa, "{{\"a\":{s}}}", .{deep.items});
-    const enc2 = try gpa.alloc(u8, b64.calcSize(ok.items.len) + 64);
-    defer gpa.free(enc2);
-    var log2: events.Log = .{};
-    defer log2.deinit();
-    try readAll(token(enc2, "{}", ok.items, "c2ln"), 0, &log2);
+    try runEncoded(ok.items);
 
     try deep.insert(gpa, 0, '[');
     try deep.append(gpa, ']');
     ok.clearRetainingCapacity();
     try ok.print(gpa, "{{\"a\":{s}}}", .{deep.items});
-    const enc3 = try gpa.alloc(u8, b64.calcSize(ok.items.len) + 64);
-    defer gpa.free(enc3);
-    var log3: events.Log = .{};
-    defer log3.deinit();
-    try testing.expectError(error.TooDeep, readAll(token(enc3, "{}", ok.items, "c2ln"), 0, &log3));
+    try testing.expectError(error.TooDeep, runEncoded(ok.items));
 }

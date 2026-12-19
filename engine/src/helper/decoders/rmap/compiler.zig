@@ -69,23 +69,26 @@ pub const tokens_max = 64 * 1024;
 /// The bytes of text one compile reads, procedures and named conditions read again included:
 /// blank text and comments cost no token, and are bounded here.
 pub const bytes_max = 512 * 1024;
-const takes_max = 64;
 /// The value events a slot must be written on at a path it takes: a string's piece, and every
 /// value that is no string.
 const take_events: u8 = program.Event.string.bit() | program.Event.begin.bit() | program.Event.number.bit() |
     program.Event.bool.bit() | program.Event.null.bit();
 
-/// A `take` of a slot: which rule's paths it writes on, on which events, and whether it always
-/// runs when its rule does.
-const Take = struct {
-    reg: Reg,
-    /// The rule it is part of, by its index in the program.
-    rule: u16,
-    /// Whether it runs each time its rule does: outside any `if`.
-    always: bool,
-};
+const TokKind = enum {
+    word,
+    str,
+    punct,
+    eof,
 
-const TokKind = enum { word, str, punct, eof };
+    fn is(a: TokKind, b: TokKind) bool {
+        return switch (a) {
+            inline else => |tag| switch (b) {
+                tag => true,
+                else => false,
+            },
+        };
+    }
+};
 
 const Tok = struct {
     kind: TokKind = .eof,
@@ -208,9 +211,9 @@ const Parser = struct {
     lenient: bool = false,
     /// How deep in `if` the operation being read is.
     branch_depth: usize = 0,
-    takes: [takes_max]Take = undefined,
+    take_any: [program.rules_max]u64 = undefined,
+    take_always: [program.rules_max]u64 = undefined,
     which: facts.Side = .request,
-    n_takes: usize = 0,
 
     const Place = enum { value, raw, doc_end, body_end, table };
 
@@ -225,38 +228,23 @@ const Parser = struct {
     }
 
     fn isWord(ps: *const Parser, w: []const u8) bool {
-        return switch (ps.tok.kind) {
-            .word => std.mem.eql(u8, ps.tok.text, w),
-            .str, .punct, .eof => false,
-        };
+        return ps.tok.kind.is(.word) and std.mem.eql(u8, ps.tok.text, w);
     }
 
     fn isPunct(ps: *const Parser, c: u8) bool {
-        return switch (ps.tok.kind) {
-            .punct => ps.tok.text[0] == c,
-            .word, .str, .eof => false,
-        };
+        return ps.tok.kind.is(.punct) and ps.tok.text[0] == c;
     }
 
     fn atWord(ps: *const Parser) bool {
-        return switch (ps.tok.kind) {
-            .word => true,
-            .str, .punct, .eof => false,
-        };
+        return ps.tok.kind.is(.word);
     }
 
     fn atStr(ps: *const Parser) bool {
-        return switch (ps.tok.kind) {
-            .str => true,
-            .word, .punct, .eof => false,
-        };
+        return ps.tok.kind.is(.str);
     }
 
     fn atEof(ps: *const Parser) bool {
-        return switch (ps.tok.kind) {
-            .eof => true,
-            .word, .str, .punct => false,
-        };
+        return ps.tok.kind.is(.eof);
     }
 
     fn expectWord(ps: *Parser, w: []const u8) Error!void {
@@ -267,6 +255,11 @@ const Parser = struct {
     fn expectPunct(ps: *Parser, c: u8) Error!void {
         if (!ps.isPunct(c)) return error.Syntax;
         try ps.advance();
+    }
+
+    fn expectKey(ps: *Parser, name: []const u8) Error!void {
+        try ps.expectWord(name);
+        try ps.expectPunct('=');
     }
 
     fn takeWord(ps: *Parser) Error![]const u8 {
@@ -359,6 +352,10 @@ const Parser = struct {
         return ps.p.regs[r].kind;
     }
 
+    fn expectKind(ps: *const Parser, r: Reg, want: program.RegKind) Error!void {
+        if (!ps.kindOf(r).is(want)) return error.WrongKind;
+    }
+
     fn table(ps: *Parser, name: []const u8) ?u8 {
         const p = ps.p;
         for (ps.side_tables_from..p.n_tables) |t| {
@@ -373,6 +370,10 @@ const Parser = struct {
         p.ops[p.n_ops] = op;
         p.n_ops += 1;
         return p.n_ops - 1;
+    }
+
+    fn emitOp(ps: *Parser, op: program.Op) Error!void {
+        _ = try ps.emit(op);
     }
 
     fn condItem(ps: *Parser, item: program.CondItem) Error!void {
@@ -391,6 +392,19 @@ const Parser = struct {
             p.n_resets += 1;
         }
         return .{ .from = from, .n = @intCast(regs.len) };
+    }
+
+    fn takeRegList(ps: *Parser) Error!program.Range {
+        const p = ps.p;
+        const from = p.n_resets;
+        while (true) {
+            if (p.n_resets - from >= program.regs_max or p.n_resets >= program.resets_max) return error.ProgramTooLarge;
+            p.resets[p.n_resets] = try ps.takeReg();
+            p.n_resets += 1;
+            if (!ps.isPunct(',')) break;
+            try ps.advance();
+        }
+        return .{ .from = from, .n = p.n_resets - from };
     }
 
     // Patterns.
@@ -529,13 +543,25 @@ const Parser = struct {
             try ps.advance();
             return .declared;
         }
-        if (ps.atWord() and std.ascii.isDigit(ps.tok.text[0])) return .{ .lit = try ps.takeNumber(std.math.maxInt(u64)) };
-        const r = try ps.takeReg();
-        switch (ps.kindOf(r)) {
-            .counter => {},
-            .flag, .text, .slot, .index, .temp, .bits => return error.WrongKind,
+        if (ps.atWord() and std.ascii.isDigit(ps.tok.text[0])) {
+            const v = try ps.takeNumber(std.math.maxInt(u64));
+            if (std.math.cast(u16, v)) |small| return .{ .lit = small };
+            const p = ps.p;
+            if (p.n_nums >= program.nums_max) return error.ProgramTooLarge;
+            p.nums[p.n_nums] = v;
+            p.n_nums += 1;
+            return .{ .wide = p.n_nums - 1 };
         }
+        const r = try ps.takeReg();
+        try ps.expectKind(r, .counter);
         return .{ .reg = r };
+    }
+
+    fn takeParenDepth(ps: *Parser) Error!u8 {
+        try ps.expectPunct('(');
+        const k: u8 = @intCast(try ps.takeNumber(program.segments_per_pattern));
+        try ps.expectPunct(')');
+        return k;
     }
 
     fn index(ps: *Parser) Error!u16 {
@@ -546,9 +572,7 @@ const Parser = struct {
             if (ps.isWord("at") or ps.isWord("at_root")) {
                 const root = ps.isWord("at_root");
                 try ps.advance();
-                try ps.expectPunct('(');
-                const k: u8 = @intCast(try ps.takeNumber(program.segments_per_pattern));
-                try ps.expectPunct(')');
+                const k = try ps.takeParenDepth();
                 src = if (root) .{ .at_root = k } else .{ .at = k };
             } else if (ps.atWord() and std.ascii.isDigit(ps.tok.text[0])) {
                 src = .{ .lit = @intCast(try ps.takeNumber(std.math.maxInt(u32))) };
@@ -566,7 +590,7 @@ const Parser = struct {
             try ps.advance();
         }
         const p = ps.p;
-        if (p.n_indexes >= program.ops_max) return error.ProgramTooLarge;
+        if (p.n_indexes >= program.indexes_max) return error.ProgramTooLarge;
         p.indexes[p.n_indexes] = ix;
         p.n_indexes += 1;
         return p.n_indexes - 1;
@@ -577,7 +601,11 @@ const Parser = struct {
         if (std.meta.stringToEnum(facts.Runner, w)) |r| return .{ .lit = r };
         const t = ps.table(w) orelse return error.UnknownName;
         // A table of the string read whole chooses only where one was read.
-        if (ps.readsWhole(t) and !ps.in_whole) return error.WrongPlace;
+        const in_table = switch (ps.place) {
+            .table => true,
+            .value, .raw, .doc_end, .body_end => false,
+        };
+        if (!in_table and ps.readsWhole(t) and !ps.in_whole) return error.WrongPlace;
         return .{ .table = t };
     }
 
@@ -651,10 +679,7 @@ const Parser = struct {
             }
         }
         if (std.mem.eql(u8, w, "at") or std.mem.eql(u8, w, "at_root")) {
-            try ps.expectPunct('(');
-            const k: u8 = @intCast(try ps.takeNumber(program.segments_per_pattern));
-            try ps.expectPunct(')');
-            return ps.atom(.{ .at = .{ .root = std.mem.eql(u8, w, "at_root"), .n = k } });
+            return ps.atom(.{ .at = .{ .root = std.mem.eql(u8, w, "at_root"), .n = try ps.takeParenDepth() } });
         }
         if (std.mem.eql(u8, w, "under")) return ps.atom(.{ .under = try ps.pattern() });
         if (std.mem.eql(u8, w, "text") or std.mem.eql(u8, w, "key")) {
@@ -702,10 +727,7 @@ const Parser = struct {
             .none => {},
         }
         if (ps.isPunct('[')) {
-            switch (kind) {
-                .bits => {},
-                .counter, .flag, .text, .slot, .index, .temp => return error.WrongKind,
-            }
+            try ps.expectKind(r, .bits);
             try ps.advance();
             const at = try ps.index();
             try ps.expectPunct(']');
@@ -778,20 +800,25 @@ const Parser = struct {
         return .{ .from = from, .n = ps.p.n_conds - from };
     }
 
-    fn expandWhen(ps: *Parser, i: usize) Error!void {
+    fn withMacro(ps: *Parser, m: Macro, limit: *usize, i: usize, comptime body_fn: fn (*Parser) Error!void) Error!void {
         const saved_lx = ps.lx;
         const saved_tok = ps.tok;
-        const saved_limit = ps.when_limit;
-        ps.lx = ps.whens[i].lx;
-        ps.tok = ps.whens[i].tok;
-        ps.when_limit = i;
-        try ps.nest();
-        try ps.condOr();
-        ps.depth -= 1;
+        const saved_limit = limit.*;
+        ps.lx = m.lx;
+        ps.tok = m.tok;
+        limit.* = i;
+        try body_fn(ps);
         ps.lx = saved_lx;
         ps.tok = saved_tok;
         ps.diag.line = ps.tok.line;
-        ps.when_limit = saved_limit;
+        limit.* = saved_limit;
+    }
+
+    fn expandWhen(ps: *Parser, i: usize) Error!void {
+        if (!ps.lenient) ps.whens[i].used = true;
+        try ps.nest();
+        defer ps.depth -= 1;
+        try ps.withMacro(ps.whens[i], &ps.when_limit, i, condOr);
     }
 
     // Statements.
@@ -813,6 +840,15 @@ const Parser = struct {
             try ps.statement();
         }
         try ps.advance();
+    }
+
+    fn textWrite(ps: *Parser, r: Reg) Error!program.TextWrite {
+        const src = try ps.textArg();
+        switch (src) {
+            .reg => |from| if (from == r) return error.Alias,
+            .lit, .whole, .piece, .key => {},
+        }
+        return .{ .reg = r, .src = src };
     }
 
     fn statement(ps: *Parser) Error!void {
@@ -838,44 +874,34 @@ const Parser = struct {
         if (std.mem.eql(u8, w, "declare")) {
             if (ps.side.declare_name == null) return error.UnknownName;
             const runs = try ps.runner();
-            _ = try ps.emit(.{ .declare = .{ .runs = runs, .kind = try ps.textArg() } });
-            return;
+            return ps.emitOp(.{ .declare = .{ .runs = runs, .kind = try ps.textArg() } });
         }
         if (std.mem.eql(u8, w, "add")) {
             const r = try ps.takeReg();
-            switch (ps.kindOf(r)) {
-                .text => _ = try ps.emit(.{ .text_add = .{ .reg = r, .src = try ps.textArg() } }),
-                .counter => _ = try ps.emit(.{ .num_add = .{ .reg = r, .src = try ps.num() } }),
-                .flag, .slot, .index, .temp, .bits => return error.WrongKind,
-            }
-            return;
+            return switch (ps.kindOf(r)) {
+                .text => ps.emitOp(.{ .text_add = try ps.textWrite(r) }),
+                .counter => ps.emitOp(.{ .num_add = .{ .reg = r, .src = try ps.num() } }),
+                .flag, .slot, .index, .temp, .bits => error.WrongKind,
+            };
         }
         if (std.mem.eql(u8, w, "set") or std.mem.eql(u8, w, "unset")) {
             const on = std.mem.eql(u8, w, "set");
             const r = try ps.takeReg();
             const kind = ps.kindOf(r);
             if (ps.isPunct('[')) {
-                switch (kind) {
-                    .bits => {},
-                    .counter, .flag, .text, .slot, .index, .temp => return error.WrongKind,
-                }
+                try ps.expectKind(r, .bits);
                 try ps.advance();
                 const at = try ps.index();
                 try ps.expectPunct(']');
-                _ = try ps.emit(.{ .bit = .{ .reg = r, .on = on, .at = at } });
-                return;
+                return ps.emitOp(.{ .bit = .{ .reg = r, .on = on, .at = at } });
             }
             if (!ps.isPunct('=')) {
-                switch (kind) {
-                    .flag => {},
-                    .counter, .text, .slot, .index, .temp, .bits => return error.WrongKind,
-                }
-                _ = try ps.emit(.{ .flag = .{ .reg = r, .to = if (on) .on else .off } });
-                return;
+                try ps.expectKind(r, .flag);
+                return ps.emitOp(.{ .flag = .{ .reg = r, .to = if (on) .on else .off } });
             }
             if (!on) return error.Syntax;
             try ps.advance();
-            switch (kind) {
+            return switch (kind) {
                 .flag => {
                     const to: program.FlagSrc = if (ps.isWord("true")) .on else if (ps.isWord("false")) .off else if (ps.isWord("value")) .value else return error.Syntax;
                     switch (to) {
@@ -883,61 +909,36 @@ const Parser = struct {
                         .on, .off => {},
                     }
                     try ps.advance();
-                    _ = try ps.emit(.{ .flag = .{ .reg = r, .to = to } });
+                    return ps.emitOp(.{ .flag = .{ .reg = r, .to = to } });
                 },
-                .text => {
-                    const src = try ps.textArg();
-                    switch (src) {
-                        .reg => |from| if (from == r) return error.WrongKind,
-                        .lit, .whole, .piece, .key => {},
-                    }
-                    _ = try ps.emit(.{ .text_set = .{ .reg = r, .src = src } });
-                },
-                .counter => _ = try ps.emit(.{ .num_set = .{ .reg = r, .src = try ps.num() } }),
-                .temp => _ = try ps.emit(.{ .temp_set = .{ .reg = r, .at = try ps.index() } }),
+                .text => ps.emitOp(.{ .text_set = try ps.textWrite(r) }),
+                .counter => ps.emitOp(.{ .num_set = .{ .reg = r, .src = try ps.num() } }),
+                .temp => ps.emitOp(.{ .temp_set = .{ .reg = r, .at = try ps.index() } }),
                 .index => {
                     try ps.expectWord("count");
                     try ps.needEvent(.number);
-                    _ = try ps.emit(.{ .index_count = r });
+                    return ps.emitOp(.{ .index_count = r });
                 },
-                .slot, .bits => return error.WrongKind,
-            }
-            return;
+                .slot, .bits => error.WrongKind,
+            };
         }
-        if (std.mem.eql(u8, w, "reset")) {
-            var regs: [program.regs_max]Reg = undefined;
-            var n: usize = 0;
-            while (true) {
-                if (n >= regs.len) return error.ProgramTooLarge;
-                regs[n] = try ps.takeReg();
-                n += 1;
-                if (!ps.isPunct(',')) break;
-                try ps.advance();
-            }
-            _ = try ps.emit(.{ .reset = try ps.resetList(regs[0..n]) });
-            return;
-        }
+        if (std.mem.eql(u8, w, "reset")) return ps.emitOp(.{ .reset = try ps.takeRegList() });
         if (std.mem.eql(u8, w, "take") or std.mem.eql(u8, w, "other") or std.mem.eql(u8, w, "mark")) {
             const r = try ps.takeReg();
-            switch (ps.kindOf(r)) {
-                .slot => {},
-                .counter, .flag, .text, .index, .temp, .bits => return error.WrongKind,
-            }
+            try ps.expectKind(r, .slot);
             try ps.needOnly(program.value_events);
             // Inside `whole` only the string's last piece would be written: never a slot.
             if (ps.in_whole) return error.WrongPlace;
             if (std.mem.eql(u8, w, "take")) {
-                if (ps.n_takes >= ps.takes.len) return error.ProgramTooLarge;
-                ps.takes[ps.n_takes] = .{ .reg = r, .rule = ps.p.n_rules, .always = ps.branch_depth == 0 };
-                ps.n_takes += 1;
+                const bit = @as(u64, 1) << @intCast(r);
+                ps.take_any[ps.p.n_rules] |= bit;
+                if (ps.branch_depth == 0) ps.take_always[ps.p.n_rules] |= bit;
             }
-            _ = try ps.emit(if (std.mem.eql(u8, w, "take")) .{ .take = r } else if (std.mem.eql(u8, w, "other")) .{ .other = r } else .{ .mark = r });
-            return;
+            return ps.emitOp(if (std.mem.eql(u8, w, "take")) .{ .take = r } else if (std.mem.eql(u8, w, "other")) .{ .other = r } else .{ .mark = r });
         }
         if (std.mem.eql(u8, w, "capture")) {
             try ps.needEvent(.begin);
-            _ = try ps.emit(.capture);
-            return;
+            return ps.emitOp(.capture);
         }
         if (std.mem.eql(u8, w, "do")) {
             const name = try ps.takeWord();
@@ -945,26 +946,12 @@ const Parser = struct {
                 if (std.mem.eql(u8, m.name, name)) {
                     if (i >= ps.proc_limit) return error.Cycle;
                     ps.procs[i].used = true;
-                    return ps.expandProc(i);
+                    return ps.withMacro(ps.procs[i], &ps.proc_limit, i, block);
                 }
             }
             return error.UnknownName;
         }
         return error.Syntax;
-    }
-
-    fn expandProc(ps: *Parser, i: usize) Error!void {
-        const saved_lx = ps.lx;
-        const saved_tok = ps.tok;
-        const saved_limit = ps.proc_limit;
-        ps.lx = ps.procs[i].lx;
-        ps.tok = ps.procs[i].tok;
-        ps.proc_limit = i;
-        try ps.block();
-        ps.lx = saved_lx;
-        ps.tok = saved_tok;
-        ps.diag.line = ps.tok.line;
-        ps.proc_limit = saved_limit;
     }
 
     fn ifChain(ps: *Parser) Error!void {
@@ -998,50 +985,39 @@ const Parser = struct {
     fn fact(ps: *Parser) Error!void {
         const w = try ps.takeWord();
         if (std.meta.stringToEnum(program.TextFact, w)) |kind| {
-            _ = try ps.emit(.{ .fact_text = .{ .kind = kind, .src = try ps.textArg() } });
-            return;
+            return ps.emitOp(.{ .fact_text = .{ .kind = kind, .src = try ps.textArg() } });
         }
         if (std.meta.stringToEnum(program.NumFact, w)) |kind| {
-            _ = try ps.emit(.{ .fact_num = .{ .kind = kind, .src = try ps.num() } });
-            return;
+            return ps.emitOp(.{ .fact_num = .{ .kind = kind, .src = try ps.num() } });
         }
         if (std.mem.eql(u8, w, "stream")) {
             try ps.expectWord("value");
             try ps.needEvent(.bool);
-            _ = try ps.emit(.fact_stream);
-            return;
+            return ps.emitOp(.fact_stream);
         }
         if (std.mem.eql(u8, w, "tokens")) {
             const kind = std.meta.stringToEnum(facts.Tokens, try ps.takeWord()) orelse return error.UnknownName;
-            _ = try ps.emit(.{ .fact_tokens = .{ .kind = kind, .src = try ps.num() } });
-            return;
+            return ps.emitOp(.{ .fact_tokens = .{ .kind = kind, .src = try ps.num() } });
         }
         if (std.mem.eql(u8, w, "tool_call")) {
             var call: program.Call = .{};
-            try ps.expectWord("index");
-            try ps.expectPunct('=');
+            try ps.expectKey("index");
             call.index = try ps.index();
-            try ps.expectWord("kind");
-            try ps.expectPunct('=');
+            try ps.expectKey("kind");
             call.kind = try ps.textArg();
-            try ps.expectWord("id");
-            try ps.expectPunct('=');
+            try ps.expectKey("id");
             call.id = try ps.textArg();
-            try ps.expectWord("name");
-            try ps.expectPunct('=');
+            try ps.expectKey("name");
             call.name = try ps.textArg();
-            try ps.expectWord("runs");
-            try ps.expectPunct('=');
+            try ps.expectKey("runs");
             call.runs = try ps.runner();
-            try ps.expectWord("cut");
-            try ps.expectPunct('=');
+            try ps.expectKey("cut");
             call.cut = try ps.cond();
             const p = ps.p;
             if (p.n_calls >= program.calls_max) return error.ProgramTooLarge;
             p.calls[p.n_calls] = call;
             p.n_calls += 1;
-            _ = try ps.emit(.{ .fact_call = p.n_calls - 1 });
-            return;
+            return ps.emitOp(.{ .fact_call = p.n_calls - 1 });
         }
         if (std.mem.eql(u8, w, "tool_input")) {
             const at = try ps.index();
@@ -1056,22 +1032,16 @@ const Parser = struct {
                 try ps.needEvent(.string);
             }
             try ps.advance();
-            _ = try ps.emit(.{ .fact_input = .{ .at = at, .raw = raw } });
-            return;
+            return ps.emitOp(.{ .fact_input = .{ .at = at, .raw = raw } });
         }
         if (std.mem.eql(u8, w, "tool_call_end")) {
             if (ps.isWord("each")) {
                 try ps.advance();
                 const r = try ps.takeReg();
-                switch (ps.kindOf(r)) {
-                    .bits => {},
-                    .counter, .flag, .text, .slot, .index, .temp => return error.WrongKind,
-                }
-                _ = try ps.emit(.{ .close_all = r });
-                return;
+                try ps.expectKind(r, .bits);
+                return ps.emitOp(.{ .close_all = r });
             }
-            _ = try ps.emit(.{ .fact_end = try ps.index() });
-            return;
+            return ps.emitOp(.{ .fact_end = try ps.index() });
         }
         return error.UnknownName;
     }
@@ -1079,25 +1049,21 @@ const Parser = struct {
     fn account(ps: *Parser) Error!void {
         const w = try ps.takeWord();
         if (std.meta.stringToEnum(program.TextAccount, w)) |kind| {
-            _ = try ps.emit(.{ .account_text = .{ .kind = kind, .src = try ps.textArg() } });
-            return;
+            return ps.emitOp(.{ .account_text = .{ .kind = kind, .src = try ps.textArg() } });
         }
-        if (std.mem.eql(u8, w, "messages")) {
-            _ = try ps.emit(.{ .account_messages = try ps.num() });
-            return;
-        }
+        if (std.mem.eql(u8, w, "messages")) return ps.emitOp(.{ .account_messages = try ps.num() });
         if (std.mem.eql(u8, w, "tool_result")) {
-            try ps.expectWord("id");
-            try ps.expectPunct('=');
+            try ps.expectKey("id");
             const id = try ps.textArg();
-            try ps.expectWord("bytes");
-            try ps.expectPunct('=');
+            try ps.expectKey("bytes");
             const bytes = try ps.num();
-            try ps.expectWord("cut");
-            try ps.expectPunct('=');
+            try ps.expectKey("cut");
             const c = try ps.cond();
-            _ = try ps.emit(.{ .account_result = .{ .id = id, .bytes = bytes, .cut = c } });
-            return;
+            const p = ps.p;
+            if (p.n_results >= program.results_max) return error.ProgramTooLarge;
+            p.results[p.n_results] = .{ .id = id, .bytes = bytes, .cut = c };
+            p.n_results += 1;
+            return ps.emitOp(.{ .account_result = p.n_results - 1 });
         }
         return error.UnknownName;
     }
@@ -1177,11 +1143,7 @@ const Parser = struct {
                     try ps.advance();
                     arm.guard = try ps.cond();
                 }
-                const says_something = arm.how != null or arm.guard != null or switch (arm.when) {
-                    .absent, .one => true,
-                    .any => false,
-                };
-                if (!says_something) return error.Syntax;
+                if (arm.how == null and arm.guard == null and arm.when.is(.any)) return error.Syntax;
             }
             try ps.expectWord("->");
             arm.result = try ps.runner();
@@ -1229,7 +1191,7 @@ const Parser = struct {
             // Read once here so a broken condition is refused where it is written; what it
             // wrote is dropped, and written again where it is used.
             const p = ps.p;
-            const saved = .{ p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys };
+            const saved = .{ p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys, p.n_nums };
             const saved_limit = ps.when_limit;
             ps.when_limit = n.* - 1;
             const saved_place = ps.place;
@@ -1241,27 +1203,20 @@ const Parser = struct {
             ps.lenient = false;
             ps.place = saved_place;
             ps.when_limit = saved_limit;
-            p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys = saved;
+            p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys, p.n_nums = saved;
         }
     }
 
     fn rule(ps: *Parser) Error!void {
         const p = ps.p;
         if (ps.isWord("raw") or ps.isWord("document") or ps.isWord("body")) {
-            const which: Place = if (ps.isWord("raw")) .raw else if (ps.isWord("document")) .doc_end else .body_end;
+            const raw = ps.isWord("raw");
+            const doc = ps.isWord("document");
             try ps.advance();
-            switch (which) {
-                .doc_end, .body_end => try ps.expectWord("end"),
-                .raw, .value, .table => {},
-            }
-            const slot = switch (which) {
-                .raw => &ps.side.raw,
-                .doc_end => &ps.side.doc_end,
-                .body_end => &ps.side.body_end,
-                .value, .table => return error.Syntax,
-            };
+            if (!raw) try ps.expectWord("end");
+            const slot = if (raw) &ps.side.raw else if (doc) &ps.side.doc_end else &ps.side.body_end;
             if (slot.n != 0) return error.Duplicate;
-            ps.place = which;
+            ps.place = if (raw) .raw else if (doc) .doc_end else .body_end;
             ps.events = 0;
             const from = p.n_ops;
             try ps.block();
@@ -1289,11 +1244,13 @@ const Parser = struct {
             try ps.advance();
             r.guard = try ps.cond();
         }
+        if (p.n_rules >= program.rules_max) return error.ProgramTooLarge;
+        ps.take_any[p.n_rules] = 0;
+        ps.take_always[p.n_rules] = 0;
         ps.branch_depth = 0;
         const from = p.n_ops;
         try ps.block();
         r.body = .{ .from = from, .n = p.n_ops - from };
-        if (p.n_rules >= program.rules_max) return error.ProgramTooLarge;
         p.rules[p.n_rules] = r;
         p.n_rules += 1;
     }
@@ -1360,13 +1317,6 @@ const Parser = struct {
         return true;
     }
 
-    fn ruleTakes(ps: *const Parser, ri: usize, slot: Reg) bool {
-        for (ps.takes[0..ps.n_takes]) |t| {
-            if (t.rule == ri and t.reg == slot and t.always) return true;
-        }
-        return false;
-    }
-
     /// Every path a slot is taken at has it written on every value event: for each such event,
     /// the rules tried in order reach one that always takes it and has no guard before any rule
     /// that could take the event without writing the slot. So a value that is no string makes it
@@ -1375,28 +1325,34 @@ const Parser = struct {
         const p = ps.p;
         const side = ps.side;
         const rules = side.rules;
-        for (ps.takes[0..ps.n_takes]) |t| {
-            const taker = p.rules[t.rule];
-            for (p.patterns[taker.pats.from..taker.pats.end()]) |pat| {
-                for (0..6) |e| {
-                    const bit = @as(u8, 1) << @intCast(e);
-                    if (take_events & bit == 0) continue;
-                    const covered = for (rules.from..rules.end()) |ri| {
-                        const r = p.rules[ri];
-                        if (r.events & bit == 0) continue;
-                        const patterns = p.patterns[r.pats.from..r.pats.end()];
-                        const meets = for (patterns) |other| {
-                            if (ps.overlap(pat, other, side.envelope)) break true;
+        for (rules.from..rules.end()) |ti| {
+            var slots = ps.take_any[ti];
+            if (slots == 0) continue;
+            const taker = p.rules[ti];
+            while (slots != 0) {
+                const reg_bit = @as(u64, 1) << @intCast(@ctz(slots));
+                slots &= slots - 1;
+                for (p.patterns[taker.pats.from..taker.pats.end()]) |pat| {
+                    for (0..6) |e| {
+                        const bit = @as(u8, 1) << @intCast(e);
+                        if (take_events & bit == 0) continue;
+                        const covered = for (rules.from..rules.end()) |ri| {
+                            const r = p.rules[ri];
+                            if (r.events & bit == 0) continue;
+                            const patterns = p.patterns[r.pats.from..r.pats.end()];
+                            const meets = for (patterns) |other| {
+                                if (ps.overlap(pat, other, side.envelope)) break true;
+                            } else false;
+                            if (!meets) continue;
+                            if (ps.take_always[ri] & reg_bit == 0) break false;
+                            if (r.guard != null) continue;
+                            for (patterns) |other| {
+                                if (ps.pathCovers(other, pat, side.envelope)) break;
+                            } else continue;
+                            break true;
                         } else false;
-                        if (!meets) continue;
-                        if (!ps.ruleTakes(ri, t.reg)) break false;
-                        if (r.guard != null) continue;
-                        for (patterns) |other| {
-                            if (ps.pathCovers(other, pat, side.envelope)) break;
-                        } else continue;
-                        break true;
-                    } else false;
-                    if (!covered) return error.UncoveredSlot;
+                        if (!covered) return error.UncoveredSlot;
+                    }
                 }
             }
         }
@@ -1412,7 +1368,6 @@ const Parser = struct {
         side.* = .{ .present = true, .regs = .{ .from = p.n_regs } };
         ps.side = side;
         ps.which = which;
-        ps.n_takes = 0;
         ps.side_regs_from = p.n_regs;
         ps.side_tables_from = p.n_tables;
         ps.n_procs = 0;
@@ -1426,6 +1381,7 @@ const Parser = struct {
             const is_decl = !std.mem.eql(u8, w, "on");
             if (is_decl and rules_started) return error.Syntax;
             if (std.mem.eql(u8, w, "envelope")) {
+                if (side.envelope != 0) return error.Duplicate;
                 side.envelope = try ps.key(try ps.takeWord());
             } else if (std.mem.eql(u8, w, "scratch")) {
                 if (scratch_declared) return error.Duplicate;
@@ -1454,22 +1410,10 @@ const Parser = struct {
                 if (side.declare_name != null) return error.Duplicate;
                 try ps.expectWord("name");
                 const name = try ps.takeReg();
-                switch (ps.kindOf(name)) {
-                    .text => {},
-                    .counter, .flag, .slot, .index, .temp, .bits => return error.WrongKind,
-                }
+                try ps.expectKind(name, .text);
                 side.declare_name = name;
                 try ps.expectWord("reset");
-                var regs: [program.regs_max]Reg = undefined;
-                var n: usize = 0;
-                while (true) {
-                    if (n >= regs.len) return error.ProgramTooLarge;
-                    regs[n] = try ps.takeReg();
-                    n += 1;
-                    if (!ps.isPunct(',')) break;
-                    try ps.advance();
-                }
-                side.declare_reset = try ps.resetList(regs[0..n]);
+                side.declare_reset = try ps.takeRegList();
             } else if (std.mem.eql(u8, w, "classify")) {
                 try ps.classify();
             } else if (std.mem.eql(u8, w, "proc")) {
@@ -1489,9 +1433,8 @@ const Parser = struct {
             } else return error.Syntax;
         }
         try ps.advance();
-        for (ps.procs[0..ps.n_procs]) |m| {
-            if (!m.used) return error.Unused;
-        }
+        for (ps.procs[0..ps.n_procs]) |m| if (!m.used) return error.Unused;
+        for (ps.whens[0..ps.n_whens]) |m| if (!m.used) return error.Unused;
         if (!scratch_declared) side.scratch = try ps.declareReg(.text, .doc, "(scratch)", 0);
         if (!rules_started) side.rules.from = p.n_rules;
         side.rules.n = p.n_rules - side.rules.from;
@@ -1499,6 +1442,13 @@ const Parser = struct {
         side.tables = .{ .from = ps.side_tables_from, .n = p.n_tables - ps.side_tables_from };
         if (side.rules.n == 0 and side.raw.n == 0 and side.doc_end.n == 0 and side.body_end.n == 0) return error.NothingRead;
         try ps.takesCovered();
+    }
+
+    fn takeFraming(ps: *Parser) Error!void {
+        if (!ps.atWord()) return error.Syntax;
+        const f = std.meta.stringToEnum(program.Framing, ps.tok.text) orelse return error.Syntax;
+        ps.p.framings.set(f);
+        try ps.advance();
     }
 
     fn file(ps: *Parser) Error!void {
@@ -1517,34 +1467,21 @@ const Parser = struct {
             p.model_to = try ps.takeStr();
         }
         try ps.expectWord("framing");
-        var any = false;
-        while (ps.atWord()) {
-            if (ps.isWord("json")) {
-                p.framings.json = true;
-            } else if (ps.isWord("events")) {
-                p.framings.events = true;
-            } else if (ps.isWord("messages")) {
-                p.framings.messages = true;
-            } else if (ps.isWord("git_pktline")) {
-                p.framings.git_pktline = true;
-            } else if (ps.isWord("form_urlencoded")) {
-                p.framings.form_urlencoded = true;
-            } else if (ps.isWord("jwt_claim")) {
-                p.framings.jwt_claim = true;
+        try ps.takeFraming();
+        while (true) {
+            if (ps.isPunct(',')) {
+                try ps.advance();
+                try ps.takeFraming();
+            } else if (ps.atWord()) {
+                const f = std.meta.stringToEnum(program.Framing, ps.tok.text) orelse break;
+                p.framings.set(f);
+                try ps.advance();
             } else break;
-            any = true;
-            try ps.advance();
-            if (ps.isPunct(',')) try ps.advance();
         }
-        if (!any) return error.Syntax;
         if (ps.atEof()) return error.NothingRead;
         while (!ps.atEof()) {
-            const w = try ps.takeWord();
-            if (std.mem.eql(u8, w, "request")) {
-                try ps.sideBody(.request);
-            } else if (std.mem.eql(u8, w, "reply")) {
-                try ps.sideBody(.reply);
-            } else return error.Syntax;
+            const side = std.meta.stringToEnum(facts.Side, try ps.takeWord()) orelse return error.Syntax;
+            try ps.sideBody(side);
         }
     }
 };
@@ -1552,7 +1489,7 @@ const Parser = struct {
 /// Compiles `text` into `out`, in place, and checks the program. On an error `out` holds no
 /// program to follow, and `diag` says where the compiler stopped.
 pub fn compile(text: []const u8, out: *Program, diag: *Diag) Error!void {
-    out.* = .{};
+    out.reset();
     diag.* = .{};
     var ps: Parser = .{ .lx = .{ .src = text }, .p = out, .diag = diag };
     try ps.file();

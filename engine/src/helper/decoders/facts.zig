@@ -20,7 +20,6 @@
 //! a fact is valid during the call only.
 
 const std = @import("std");
-const json = @import("json.zig");
 const shown = @import("shown.zig");
 
 pub const Format = enum {
@@ -194,28 +193,13 @@ fn cutMark(cut: bool) []const u8 {
 pub fn asText(buf: []u8, f: Fact) ?[]const u8 {
     const p = std.fmt.bufPrint;
     const text = switch (f) {
-        .model_asked => |v| p(buf, "model_asked={f}", .{S(v)}),
+        inline .model_asked, .effort, .thinking, .speed, .model_answered, .tier_answered, .reply_id, .previous_reply, .conversation, .stop, .failure, .twice, .cut => |v, tag| p(buf, @tagName(tag) ++ "={f}", .{S(v)}),
+        inline .thinking_budget, .max_output, .tools, .reasoning_bytes => |v, tag| p(buf, @tagName(tag) ++ "={d}", .{v}),
         .stream => |v| p(buf, "stream={}", .{v}),
-        .effort => |v| p(buf, "effort={f}", .{S(v)}),
-        .thinking => |v| p(buf, "thinking={f}", .{S(v)}),
-        .thinking_budget => |v| p(buf, "thinking_budget={d}", .{v}),
-        .speed => |v| p(buf, "speed={f}", .{S(v)}),
-        .max_output => |v| p(buf, "max_output={d}", .{v}),
-        .tools => |v| p(buf, "tools={d}", .{v}),
         .tool_declared => |v| p(buf, "tool_declared index={d} runs={t} kind={f} name={f}{s}", .{ v.index, v.runs, S(v.kind), S(v.name), cutMark(v.cut) }),
-        .model_answered => |v| p(buf, "model_answered={f}", .{S(v)}),
-        .tier_answered => |v| p(buf, "tier_answered={f}", .{S(v)}),
-        .reply_id => |v| p(buf, "reply_id={f}", .{S(v)}),
-        .previous_reply => |v| p(buf, "previous_reply={f}", .{S(v)}),
-        .conversation => |v| p(buf, "conversation={f}", .{S(v)}),
-        .stop => |v| p(buf, "stop={f}", .{S(v)}),
         .tokens => |v| p(buf, "tokens.{t}={d}", .{ v.kind, v.n }),
         .tool_call => |v| p(buf, "tool_call index={d} runs={t} kind={f} id={f} name={f}{s}", .{ v.index, v.runs, S(v.kind), S(v.id), S(v.name), cutMark(v.cut) }),
         .tool_input, .tool_call_end => return null,
-        .reasoning_bytes => |v| p(buf, "reasoning_bytes={d}", .{v}),
-        .failure => |v| p(buf, "failure={f}", .{S(v)}),
-        .twice => |v| p(buf, "twice={f}", .{S(v)}),
-        .cut => |v| p(buf, "cut={f}", .{S(v)}),
     };
     return text catch |err| switch (err) {
         error.NoSpaceLeft => "(a fact too long to write)",
@@ -228,51 +212,9 @@ pub fn accountText(buf: []u8, a: Account) []const u8 {
     const text = switch (a) {
         .messages => |v| p(buf, "messages={d}", .{v}),
         .tool_result => |v| p(buf, "tool_result id={f} bytes={d}{s}", .{ S(v.id), v.bytes, cutMark(v.cut) }),
-        .previous_reply => |v| p(buf, "previous_reply={f}", .{S(v)}),
-        .conversation => |v| p(buf, "conversation={f}", .{S(v)}),
-        .client_tag => |v| p(buf, "client_tag={f}", .{S(v)}),
-        .cut => |v| p(buf, "cut={f}", .{S(v)}),
+        inline .previous_reply, .conversation, .client_tag, .cut => |v, tag| p(buf, @tagName(tag) ++ "={f}", .{S(v)}),
     };
     return text catch |err| switch (err) {
         error.NoSpaceLeft => "(an account too long to write)",
     };
-}
-
-/// A short text kept whole: a model's name, an id. What does not fit is cut, and `cut` says so.
-pub fn Text(comptime max: usize) type {
-    return struct {
-        buf: [max]u8 = undefined,
-        len: usize = 0,
-        cut: bool = false,
-        set: bool = false,
-
-        pub fn add(t: *@This(), bytes: []const u8) void {
-            t.set = true;
-            const n = @min(bytes.len, max - t.len);
-            @memcpy(t.buf[t.len..][0..n], bytes[0..n]);
-            t.len += n;
-            if (n < bytes.len) t.cut = true;
-        }
-
-        pub fn slice(t: *const @This()) []const u8 {
-            return t.buf[0..t.len];
-        }
-
-        pub fn clear(t: *@This()) void {
-            t.len = 0;
-            t.cut = false;
-            t.set = false;
-        }
-
-        pub fn eql(t: *const @This(), other: []const u8) bool {
-            return !t.cut and std.mem.eql(u8, t.slice(), other);
-        }
-    };
-}
-
-/// Adds a piece of a string to `text`, and returns the whole text once its last piece came. The
-/// caller clears `text` after use.
-pub fn whole(text: anytype, piece: json.Piece) ?[]const u8 {
-    text.add(piece.bytes);
-    return if (piece.last) text.slice() else null;
 }

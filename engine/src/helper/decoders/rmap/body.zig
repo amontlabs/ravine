@@ -21,36 +21,14 @@ const jwt_claim = @import("../jwt_claim.zig");
 const program = @import("program.zig");
 const vm = @import("vm.zig");
 
-/// How a body comes: the decoders' three framings of JSON documents, and the wire readers.
-pub const Framing = enum {
-    json,
-    events,
-    messages,
-    git_pktline,
-    form_urlencoded,
-    jwt_claim,
-
-    pub fn of(f: decoders.Framing) Framing {
-        return switch (f) {
-            .json => .json,
-            .events => .events,
-            .messages => .messages,
-        };
-    }
-
-    /// Whether a wire reader reads it, in place of JSON's tokenizer.
-    pub fn wire(f: Framing) bool {
-        return switch (f) {
-            .json, .events, .messages => false,
-            .git_pktline, .form_urlencoded, .jwt_claim => true,
-        };
-    }
-};
+pub const Framing = program.Framing;
 
 /// Why a request could not be read: JSON's reasons, and the wire readers'.
 pub const Unreadable = decoders.Unreadable;
 pub const RequestRead = decoders.RequestRead;
 pub const ReplyRead = decoders.ReplyRead;
+
+const ReaderError = json.Error || git_pktline.Error || form_urlencoded.Error || jwt_claim.Error;
 
 const Failure = enum {
     not_json,
@@ -60,32 +38,12 @@ const Failure = enum {
     malformed,
     too_long,
 
-    fn of(err: json.Error) Failure {
+    fn of(err: ReaderError) Failure {
         return switch (err) {
             error.Syntax => .not_json,
             error.TooDeep => .too_deep,
             error.NumberTooLong => .number_too_long,
-        };
-    }
-
-    fn ofPktline(err: git_pktline.Error) Failure {
-        return switch (err) {
-            error.Malformed => .malformed,
             error.CutShort => .cut_short,
-        };
-    }
-
-    fn ofForm(err: form_urlencoded.Error) Failure {
-        return switch (err) {
-            error.Malformed => .malformed,
-        };
-    }
-
-    fn ofJwt(err: jwt_claim.Error) Failure {
-        return switch (err) {
-            error.Syntax => .not_json,
-            error.TooDeep => .too_deep,
-            error.NumberTooLong => .number_too_long,
             error.Malformed => .malformed,
             error.TooLong => .too_long,
         };
@@ -145,17 +103,14 @@ pub fn Body(comptime Sink: type) type {
             program.verify(prog) catch |err| switch (err) {
                 error.BackwardJump, error.OutOfBounds, error.WrongRegister, error.OtherSide, error.WrongEvent, error.Alias, error.BadCondition, error.TableCycle, error.FailOpen, error.TooManySteps, error.MatchTooLong, error.PoolTooLarge, error.IndexMayBeAbsent, error.BadKey, error.SidesOverlap => return error.Unverified,
             };
+            return self.initVerified(prog, side, framing, sink);
+        }
+
+        /// Sets the reader up for a program already checked by `program.verify` and not changed
+        /// since, such as `decoders.shipped()`.
+        pub fn initVerified(self: *Self, prog: *const program.Program, side: facts.Side, framing: Framing, sink: *Sink) InitError!void {
             if (!prog.side(side).present) return error.SideNotRead;
-            const f = prog.framings;
-            const declared = switch (framing) {
-                .json => f.json,
-                .events => f.events,
-                .messages => f.messages,
-                .git_pktline => f.git_pktline,
-                .form_urlencoded => f.form_urlencoded,
-                .jwt_claim => f.jwt_claim,
-            };
-            if (!declared) return error.FramingNotDeclared;
+            if (!prog.framings.has(framing)) return error.FramingNotDeclared;
             if (framing.wire() and prog.side(side).raw.n > 0) return error.RawNotRead;
             self.side = side;
             self.framing = framing;
@@ -195,12 +150,9 @@ pub fn Body(comptime Sink: type) type {
             if (bytes.len == 0) return;
             self.started = true;
             if (!self.reading) return;
-            const sink = &self.reader;
             const failed: ?Failure = switch (self.wire) {
                 .none => null,
-                .git_pktline => |*r| if (r.feed(bytes, sink)) |_| null else |err| Failure.ofPktline(err),
-                .form_urlencoded => |*r| if (r.feed(bytes, sink)) |_| null else |err| Failure.ofForm(err),
-                .jwt_claim => |*r| if (r.feed(bytes, sink)) |_| null else |err| Failure.ofJwt(err),
+                inline .git_pktline, .form_urlencoded, .jwt_claim => |*r| if (r.feed(bytes, &self.reader)) |_| null else |err| Failure.of(err),
             };
             if (failed) |f| {
                 self.reading = false;
@@ -220,9 +172,8 @@ pub fn Body(comptime Sink: type) type {
             if (self.reading) {
                 const failed: ?Failure = switch (self.wire) {
                     .none => null,
-                    .git_pktline => |*r| if (r.finish()) |_| null else |err| Failure.ofPktline(err),
-                    .form_urlencoded => |*r| if (r.finish(sink)) |_| null else |err| Failure.ofForm(err),
-                    .jwt_claim => |*r| if (r.finish(sink)) |_| null else |err| Failure.ofJwt(err),
+                    .git_pktline => |*r| if (r.finish()) |_| null else |err| Failure.of(err),
+                    inline .form_urlencoded, .jwt_claim => |*r| if (r.finish(sink)) |_| null else |err| Failure.of(err),
                 };
                 if (failed) |f| {
                     self.reading = false;

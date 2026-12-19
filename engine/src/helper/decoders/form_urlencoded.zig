@@ -64,13 +64,18 @@ pub const Reader = struct {
         return error.Malformed;
     }
 
-    fn flush(r: *Self, last: bool, sink: anytype) void {
-        const p: json.Piece = .{ .bytes = r.buf[0..r.buf_len], .last = last };
-        r.buf_len = 0;
+    fn emit(r: *const Self, bytes: []const u8, last: bool, sink: anytype) void {
+        const p: json.Piece = .{ .bytes = bytes, .last = last };
         switch (r.part) {
             .key => sink.event(.{ .key = p }),
             .value => sink.event(.{ .string = p }),
         }
+    }
+
+    fn flush(r: *Self, last: bool, sink: anytype) void {
+        const n = r.buf_len;
+        r.buf_len = 0;
+        r.emit(r.buf[0..n], last, sink);
     }
 
     fn push(r: *Self, b: u8, sink: anytype) Error!void {
@@ -117,21 +122,48 @@ pub const Reader = struct {
         r.part = .key;
     }
 
-    fn hexValue(c: u8) ?u4 {
-        return switch (c) {
-            '0'...'9' => @intCast(c - '0'),
-            'a'...'f' => @intCast(c - 'a' + 10),
-            'A'...'F' => @intCast(c - 'A' + 10),
-            else => null,
-        };
+    fn isPlain(c: u8) bool {
+        return c > 0x20 and c < 0x7f and c != '&' and c != '=' and c != '+' and c != '%';
     }
 
     /// Reads the next bytes of the body. `sink` has `event(json.Event)`.
     pub fn feed(r: *Self, bytes: []const u8, sink: anytype) Error!void {
         if (r.failed) return error.Malformed;
-        for (bytes) |c| {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (r.escape == 0) {
+                var j = i;
+                while (j < bytes.len and isPlain(bytes[j])) j += 1;
+                if (j > i) {
+                    r.pairBegins(sink);
+                    switch (r.part) {
+                        .key => {
+                            r.key_len +|= @intCast(@min(j - i, std.math.maxInt(u32)));
+                            r.key_space = false;
+                        },
+                        .value => {},
+                    }
+                    var rem = bytes[i..j];
+                    while (rem.len > 0) {
+                        if (r.buf_len == 0 and rem.len > r.buf.len) {
+                            r.emit(rem[0..r.buf.len], false, sink);
+                            rem = rem[r.buf.len..];
+                            continue;
+                        }
+                        if (r.buf_len == r.buf.len) r.flush(false, sink);
+                        const n = @min(rem.len, r.buf.len - r.buf_len);
+                        @memcpy(r.buf[r.buf_len..][0..n], rem[0..n]);
+                        r.buf_len += @intCast(n);
+                        rem = rem[n..];
+                    }
+                    i = j;
+                    if (i == bytes.len) break;
+                }
+            }
+            const c = bytes[i];
+            i += 1;
             if (r.escape != 0) {
-                const v = hexValue(c) orelse return r.fail(sink);
+                const v = json.hexValue(c) orelse return r.fail(sink);
                 if (r.escape == 1) {
                     r.high = v;
                     r.escape = 2;
@@ -141,28 +173,20 @@ pub const Reader = struct {
                 }
                 continue;
             }
+            if (c == '&') {
+                try r.pairEnds(sink);
+                continue;
+            }
+            if (c <= 0x20 or c == 0x7f) return r.fail(sink);
+            r.pairBegins(sink);
             switch (c) {
-                '&' => try r.pairEnds(sink),
-                '=' => {
-                    r.pairBegins(sink);
-                    switch (r.part) {
-                        .key => try r.keyEnds(sink),
-                        .value => try r.push('=', sink),
-                    }
+                '=' => switch (r.part) {
+                    .key => try r.keyEnds(sink),
+                    .value => try r.push('=', sink),
                 },
-                '+' => {
-                    r.pairBegins(sink);
-                    try r.push(' ', sink);
-                },
-                '%' => {
-                    r.pairBegins(sink);
-                    r.escape = 1;
-                },
-                0...0x20, 0x7f => return r.fail(sink),
-                else => {
-                    r.pairBegins(sink);
-                    try r.push(c, sink);
-                },
+                '+' => try r.push(' ', sink),
+                '%' => r.escape = 1,
+                else => try r.push(c, sink),
             }
         }
         if (r.buf_len > 0) r.flush(false, sink);

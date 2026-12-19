@@ -192,12 +192,7 @@ fn runBody(format: Format, side: decoders.Side, framing: decoders.Framing, data:
 
 fn checkFormats(data: []const u8, knob: u64, feed: Feed) anyerror!void {
     var prng = std.Random.DefaultPrng.init(knob);
-    const format: Format = switch ((knob >> 56) & 3) {
-        0 => .anthropic_messages,
-        1 => .openai_responses,
-        2 => .openai_chat,
-        else => .gemini,
-    };
+    const format: Format = @fromBackingInt(@intCast((knob >> 56) & 3));
     const side: decoders.Side = if ((knob >> 58) & 1 == 0) .request else .reply;
     const events = (knob >> 59) & 1 == 1;
     const framing: decoders.Framing = switch (side) {
@@ -445,12 +440,7 @@ fn checkTools(seed: u64, rounds: usize, count: CountTools) anyerror!void {
     defer request.deinit(gpa);
     var list: [10]Written = undefined;
     for (0..rounds) |_| {
-        const format: Format = switch (rnd.uintLessThan(u8, 4)) {
-            0 => .anthropic_messages,
-            1 => .openai_responses,
-            2 => .openai_chat,
-            else => .gemini,
-        };
+        const format: Format = @fromBackingInt(@intCast(rnd.uintLessThan(u8, 4)));
         const written = writtenOf(format);
         const n = rnd.uintAtMost(usize, list.len);
         for (list[0..n]) |*w| w.* = written[rnd.uintLessThan(usize, written.len)];
@@ -533,18 +523,9 @@ const Variant = struct {
     fn of(knob: u64) Variant {
         const v = (knob >> 56) % count;
         return .{
-            .format = switch (v % 4) {
-                0 => .anthropic_messages,
-                1 => .openai_responses,
-                2 => .openai_chat,
-                else => .gemini,
-            },
+            .format = @fromBackingInt(@intCast(v % 4)),
             .side = if ((v / 4) % 2 == 0) .request else .reply,
-            .framing = switch ((v / 8) % 3) {
-                0 => .json,
-                1 => .events,
-                else => .messages,
-            },
+            .framing = @fromBackingInt(@intCast((v / 8) % 3)),
             .ended = (v / 24) % 2 == 0,
         };
     }
@@ -757,11 +738,12 @@ fn randomText(x: u8, y: u8) rmap.program.Text {
 }
 
 fn randomNum(x: u8, y: u8) rmap.program.Num {
-    return switch (x % 5) {
+    return switch (x % 6) {
         0 => .{ .lit = y },
-        1 => .{ .reg = y % 70 },
-        2 => .len,
-        3 => .count,
+        1 => .{ .wide = y % 70 },
+        2 => .{ .reg = y % 70 },
+        3 => .len,
+        4 => .count,
         else => .declared,
     };
 }
@@ -795,7 +777,7 @@ fn randomOp(t: u8, x: u8, y: u8) rmap.program.Op {
         22 => .{ .fact_end = x },
         23 => .{ .account_text = .{ .kind = @fromBackingInt(@intCast(x % 3)), .src = randomText(x, y) } },
         24 => .{ .account_messages = randomNum(x, y) },
-        25 => .{ .account_result = .{ .id = randomText(x, y), .bytes = randomNum(y, x), .cut = .{ .from = x, .n = 1 + y % 3 } } },
+        25 => .{ .account_result = y % 70 },
         else => .{ .declare = .{ .runs = if (x & 1 == 0) .{ .lit = @fromBackingInt(@intCast(y % 3)) } else .{ .table = y % 40 }, .kind = randomText(y, x) } },
     };
 }
@@ -939,10 +921,19 @@ fn mutateProgram(p: *rmap.Program, bytes: []const u8) void {
                 }
             },
             12 => switch (b % 6) {
-                0 => p.n_ops = @min(rmap.program.ops_max, p.n_ops + c % 4),
+                0 => {
+                    const to = @min(rmap.program.ops_max, p.n_ops + c % 4);
+                    while (p.n_ops < to) : (p.n_ops += 1) p.ops[p.n_ops] = .capture;
+                },
                 1 => p.n_conds = p.n_conds -| (c % 4),
-                2 => p.n_regs = @min(rmap.program.regs_max, p.n_regs + c % 3),
-                3 => p.n_keys = @min(rmap.program.keys_max + 1, p.n_keys + c % 3),
+                2 => {
+                    const to = @min(rmap.program.regs_max, p.n_regs + c % 3);
+                    while (p.n_regs < to) : (p.n_regs += 1) p.regs[p.n_regs] = .{};
+                },
+                3 => {
+                    const to = @min(rmap.program.keys_max + 1, p.n_keys + c % 3);
+                    while (p.n_keys < to) : (p.n_keys += 1) p.keys[p.n_keys] = 0;
+                },
                 4 => p.n_tables = p.n_tables -| (c % 2),
                 else => p.n_indexes = p.n_indexes -| (c % 3),
             },
@@ -1007,41 +998,19 @@ test "fuzz: compiled maps broken at random are refused, or read safely" {
     }
 }
 
+fn countByMap(format: Format, request: []const u8, rnd: std.Random) anyerror!decoders.Count {
+    const set = decoders.shipped() orelse return error.MapsRefused;
+    const p = set.of(format);
+    var whole = try lockstep.read(gpa, .{ .program = p }, .request, .json, .{ .body = request });
+    defer whole.deinit();
+    var pieces = try lockstep.read(gpa, .{ .program = p, .cuts = .{ .random = rnd.int(u64) } }, .request, .json, .{ .body = request });
+    defer pieces.deinit();
+    try testing.expectEqual(lockstep.digest(&whole), lockstep.digest(&pieces));
+    return (try whole.request).tools;
+}
+
 test "who runs each tool, through the maps, on random lists of tools, against the model, whole and in pieces" {
-    const set = try loadMaps();
-    defer gpa.destroy(set);
-    var prng = std.Random.DefaultPrng.init(20261208);
-    const rnd = prng.random();
-    var request: std.ArrayList(u8) = .empty;
-    defer request.deinit(gpa);
-    var list: [10]Written = undefined;
-    const MapBody = rmap.Body(lockstep.Log);
-    const b = try gpa.create(MapBody);
-    defer gpa.destroy(b);
-    for (0..300) |round| {
-        const format: Format = switch (rnd.uintLessThan(u8, 4)) {
-            0 => .anthropic_messages,
-            1 => .openai_responses,
-            2 => .openai_chat,
-            else => .gemini,
-        };
-        const written = writtenOf(format);
-        const n = rnd.uintAtMost(usize, list.len);
-        for (list[0..n]) |*w| w.* = written[rnd.uintLessThan(usize, written.len)];
-        for (0..n + 1) |step| {
-            const split = rnd.uintAtMost(usize, step);
-            try writeRequest(format, list[0..step], split, &request);
-            const p = set.of(format);
-            try lockstep.run(gpa, .{ .program = p }, .{ .program = p, .cuts = .{ .random = round *% 977 + step } }, .request, .json, .{ .body = request.items });
-            var log: lockstep.Log = .{ .gpa = gpa };
-            defer log.deinit();
-            try b.init(set.of(format), .request, .json, &log);
-            b.plain(request.items);
-            b.finish();
-            const got = (try b.request()).tools;
-            try testing.expectEqual(modelCount(list[0..step]), got);
-        }
-    }
+    try checkTools(20261208, 300, countByMap);
 }
 
 // ---------------------------------------------------------------------------------------------
