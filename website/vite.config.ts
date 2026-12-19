@@ -5,7 +5,7 @@ import { defineConfig } from 'vitest/config';
 import { createReadStream, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, resolve, sep } from 'node:path';
-import { planDir, readBuildData, readClientNotes } from './src/workshop/data.ts';
+import { planDir, readCheckedPlan, toBuildData, toClientNotes } from './src/workshop/data.ts';
 import { clientBuildData } from './src/workshop/plan.ts';
 import { FILMS_URL, filmFileFor, filmFiles, writeFilms } from './scripts/films.mjs';
 
@@ -13,15 +13,25 @@ const repository = fileURLToPath(new URL('..', import.meta.url));
 // plan/, or the plan WORKSHOP_PLAN names: a fixture plan proves the page without the real one.
 const plan = planDir(repository);
 
+// Memoized per build (invalidated on buildStart and planWatch changes) so plan/ is checked once across data + notes.
+let cachedPlan: ReturnType<typeof readCheckedPlan> | null = null;
+const getCheckedPlan = () => (cachedPlan ??= readCheckedPlan(repository));
+const clearCheckedPlan = () => {
+  cachedPlan = null;
+};
+
 /** `virtual:workshop-data`: features and properties validated by tools/plan/check; any error stops the build. */
 function workshopData(): Plugin {
   const id = 'virtual:workshop-data';
   return {
     name: 'workshop-data',
+    buildStart() {
+      clearCheckedPlan();
+    },
     resolveId: (source) => (source === id ? `\0${id}` : null),
     load(source) {
       if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(clientBuildData(readBuildData(repository)))};`;
+      return `export default ${JSON.stringify(clientBuildData(toBuildData(getCheckedPlan())))};`;
     },
   };
 }
@@ -34,7 +44,7 @@ function workshopNotes(): Plugin {
     resolveId: (source) => (source === id ? `\0${id}` : null),
     load(source) {
       if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(readClientNotes(repository))};`;
+      return `export default ${JSON.stringify(toClientNotes(getCheckedPlan()))};`;
     },
   };
 }
@@ -72,6 +82,7 @@ function planWatch(): Plugin {
       server.watcher.add(plan);
       server.watcher.on('all', (_event, file) => {
         if (!file.startsWith(plan)) return;
+        clearCheckedPlan();
         for (const id of ['\0virtual:workshop-data', '\0virtual:workshop-notes']) {
           const module = server.moduleGraph.getModuleById(id);
           if (module) server.moduleGraph.invalidateModule(module);

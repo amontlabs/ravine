@@ -229,12 +229,7 @@ function sampleMarkGrid(d: number, inset: number) {
 
 const targetCache = new Map<number, { upper: [number, number][]; lower: [number, number][] }>();
 
-/**
- * Where each agent lands when a swarm folds into the Overhang r mark.
- * Returns target coordinates (tx, ty) in mark units and `part`:
- *   0 = outer `r` hood (ink), 1 = inner core (Clay), 2 = surplus agent tucked cleanly into the core.
- */
-export function markSlots(x: Float32Array, y: Float32Array, n: number) {
+function getMarkGrid(n: number) {
   let cache = targetCache.get(n);
   if (!cache) {
     const inset = 1.25;
@@ -250,6 +245,16 @@ export function markSlots(x: Float32Array, y: Float32Array, n: number) {
     cache = sampleMarkGrid(hi, inset);
     targetCache.set(n, cache);
   }
+  return cache;
+}
+
+/**
+ * Where each agent lands when a swarm folds into the Overhang r mark.
+ * Returns target coordinates (tx, ty) in mark units and `part`:
+ *   0 = outer `r` hood (ink), 1 = inner core (Clay), 2 = surplus agent tucked cleanly into the core.
+ */
+export function markSlots(x: Float32Array, y: Float32Array, n: number) {
+  const cache = getMarkGrid(n);
   const tx = new Float32Array(x.length);
   const ty = new Float32Array(x.length);
   const part = new Uint8Array(x.length).fill(2);
@@ -313,20 +318,7 @@ export function paintControlBead(P: Painter, x: number, y: number, r: number, mo
 
 /** Generates a clean static Overhang r lattice of `n` points centred at `(cx, cy)` with half-size `R`. */
 export function markLatticeSwarm(cx: number, cy: number, R: number, n: number) {
-  let cache = targetCache.get(n);
-  if (!cache) {
-    const inset = 1.25;
-    let lo = 0.8;
-    let hi = 6;
-    for (let k = 0; k < 28; k++) {
-      const d = (lo + hi) / 2;
-      const g = sampleMarkGrid(d, inset);
-      if (g.upper.length + g.lower.length <= n) hi = d;
-      else lo = d;
-    }
-    cache = sampleMarkGrid(hi, inset);
-    targetCache.set(n, cache);
-  }
+  const cache = getMarkGrid(n);
   const s = R / MARK_HALF;
   const x = new Float32Array(n);
   const y = new Float32Array(n);

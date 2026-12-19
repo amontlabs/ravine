@@ -358,3 +358,88 @@ export function paintPointerField(
   }
   c.globalAlpha = 1;
 }
+
+export interface SmoothedPointer {
+  readonly ptr: StagePointer;
+  raw: Pt | null;
+  wasInside: boolean;
+  lastT: number | null;
+}
+
+export function createSmoothedPointer(x0: number, y0: number): SmoothedPointer {
+  return {
+    ptr: { x: x0, y: y0, vx: 0, vy: 0, presence: 0 },
+    raw: null,
+    wasInside: false,
+    lastT: null,
+  };
+}
+
+export function setSmoothedPointer(sp: SmoothedPointer, pt: Pt | null) {
+  if (pt) {
+    const jumpDist = Math.hypot(pt.x - sp.ptr.x, pt.y - sp.ptr.y);
+    if (!sp.wasInside && (sp.ptr.presence < 0.14 || jumpDist > 200)) {
+      sp.ptr.x = pt.x;
+      sp.ptr.y = pt.y;
+      sp.ptr.vx = 0;
+      sp.ptr.vy = 0;
+      sp.ptr.presence = Math.min(sp.ptr.presence, 0.02);
+    }
+    sp.wasInside = true;
+    sp.raw = { x: pt.x, y: pt.y };
+  } else {
+    sp.wasInside = false;
+    sp.raw = null;
+  }
+}
+
+export function resetSmoothedPointer(sp: SmoothedPointer) {
+  sp.raw = null;
+  sp.wasInside = false;
+  sp.lastT = null;
+  sp.ptr.vx = 0;
+  sp.ptr.vy = 0;
+  sp.ptr.presence = 0;
+}
+
+/** Advances pointer presence, position and clamped velocity with frame-rate-independent exponential damping. */
+export function stepPointer(
+  sp: SmoothedPointer,
+  dt: number,
+  maxVel = 1200,
+  kIn = 9.5,
+  kOut = 4.5,
+  kPos = 19,
+  kVel = 10,
+  kDecay = 9,
+): StagePointer | null {
+  const { ptr, raw } = sp;
+  if (dt > 0) {
+    const targetP = raw ? 1 : 0;
+    const kp = 1 - Math.exp(-dt * (targetP > ptr.presence ? kIn : kOut));
+    ptr.presence += (targetP - ptr.presence) * kp;
+    if (raw) {
+      const kpos = 1 - Math.exp(-dt * kPos);
+      const nx = ptr.x + (raw.x - ptr.x) * kpos;
+      const ny = ptr.y + (raw.y - ptr.y) * kpos;
+      let ivx = (nx - ptr.x) / dt;
+      let ivy = (ny - ptr.y) / dt;
+      const mag = Math.hypot(ivx, ivy);
+      if (mag > maxVel) {
+        const s = maxVel / mag;
+        ivx *= s;
+        ivy *= s;
+      }
+      const kv = 1 - Math.exp(-dt * kVel);
+      ptr.vx += (ivx - ptr.vx) * kv;
+      ptr.vy += (ivy - ptr.vy) * kv;
+      ptr.x = nx;
+      ptr.y = ny;
+    } else {
+      const decay = Math.exp(-dt * kDecay);
+      ptr.vx *= decay;
+      ptr.vy *= decay;
+    }
+  }
+  return ptr.presence > 0.002 ? ptr : null;
+}

@@ -1,14 +1,21 @@
 // Live interactive Ravine architecture sculpture built from the home page's shared
 // particle, membrane, pointer-physics, and Overhang r primitives (src/trilogy/sculpture/).
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import type { StagePointer, ThemeMode } from '../trilogy/types';
-import { reactSwarmToPointer, SwarmPointerState } from '../trilogy/sculpture/interactive';
+import {
+  createSmoothedPointer,
+  reactSwarmToPointer,
+  resetSmoothedPointer,
+  setSmoothedPointer,
+  stepPointer,
+  SwarmPointerState,
+} from '../trilogy/sculpture/interactive';
 import { paintMark } from '../trilogy/sculpture/mark';
 import { angDiff, DEG, TAU, clamp, eIO, eO, lerp, seg, smooth } from '../trilogy/sculpture/math';
 import { Flex } from '../trilogy/sculpture/membrane';
 import type { Ripple } from '../trilogy/sculpture/membrane';
-import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed } from '../trilogy/sculpture/optics';
-import type { Optics, OpticsLease } from '../trilogy/sculpture/optics';
+import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed, syncOpticsView } from '../trilogy/sculpture/optics';
+import type { Optics, OpticsLease, OpticsView } from '../trilogy/sculpture/optics';
 import { Painter } from '../trilogy/sculpture/paint';
 import { evalSwarm, makeSeeds } from '../trilogy/sculpture/swarm';
 import type { SwarmSeeds } from '../trilogy/sculpture/swarm';
@@ -441,16 +448,19 @@ export function SculptureMap({
   activeRef.current = active;
   const activeControlRef = useRef<((next: boolean) => void) | null>(null);
 
+  const pillarById = useMemo(() => new Map(plan.pillars.map((p) => [p.id, p])), [plan]);
+
   // Live reactive refs read by the animation loop without tearing down the canvas on state change.
   const stateRef = useRef({
     selectedArea,
     hoveredArea,
     lens,
     plan,
+    pillarById,
     onSelectArea,
     onHoverArea,
   });
-  stateRef.current = { selectedArea, hoveredArea, lens, plan, onSelectArea, onHoverArea };
+  stateRef.current = { selectedArea, hoveredArea, lens, plan, pillarById, onSelectArea, onHoverArea };
 
   const clockRef = useRef(0);
   const geoRef = useRef<SceneGeo>(DESKTOP_GEO);
@@ -501,7 +511,7 @@ export function SculptureMap({
   // Trigger a redraw when external React state changes under reduced motion.
   useEffect(() => {
     requestRedrawRef.current?.();
-  }, [selectedArea, hoveredArea, lens, plan.validatedCount, plan.guarantees.length]);
+  }, [selectedArea, hoveredArea, lens, plan.validatedCount, plan.guaranteeCount]);
 
   // Fire tactile ripple when an area is chosen from the directory below.
   const prevSelectedRef = useRef<string | null>(selectedArea);
@@ -563,41 +573,67 @@ export function SculptureMap({
       compute: 0, record: 0, rules: 0, checkpoints: 0, extensions: 0, surfaces: 0, core: 0,
     };
 
-    const pointer: StagePointer & { inside: boolean; rawX: number; rawY: number; seeded: boolean } = {
-      x: DESKTOP_GEO.w / 2, y: DESKTOP_GEO.h / 2, vx: 0, vy: 0, presence: 0, inside: false, rawX: 0, rawY: 0, seeded: false,
-    };
+    const pointer = createSmoothedPointer(DESKTOP_GEO.w / 2, DESKTOP_GEO.h / 2);
 
     let pal = readPalette(currentThemeMode());
     let rebuildField = true;
     let disposed = false;
+    let stageW = 0;
+    let stageH = 0;
+    const syncStageSize = () => {
+      const r = stage.getBoundingClientRect();
+      stageW = r.width;
+      stageH = r.height;
+    };
+    syncStageSize();
 
     // The optical chamber under the map: shared across Home and Workshop so switching routes
     // reattaches the already-compiled WebGL2 layer on frame 0 with zero shader-compile stall.
     let opticsLease: OpticsLease | null = null;
     let optics: Optics | null = null;
+    let lastOpticsView: OpticsView | null = null;
     let opticsLoading = false;
+    let coldOpticsRaf = 0;
     let isActive = activeRef.current;
+    let inView = true;
+    let pageVisible = typeof document !== 'undefined' ? !document.hidden : true;
     let opticsBorn = 0;
     let tiltX = 0;
     let tiltY = 0;
     let spotAmt = 0;
     let spotX = DESKTOP_GEO.w / 2;
     let spotY = DESKTOP_GEO.h / 2;
+    const opticsMoats = [
+      { x: 0, y: 0, r: 0, a: 1 },
+      { x: 0, y: 0, r: 0, a: 1 },
+      { x: 0, y: 0, r: 0, a: 1 },
+      { x: 0, y: 0, r: 0, a: 1 },
+    ];
+    const shouldRun = () => !disposed && isActive && inView && pageVisible;
+    const cancelColdOptics = () => {
+      if (coldOpticsRaf) {
+        cancelAnimationFrame(coldOpticsRaf);
+        coldOpticsRaf = 0;
+      }
+    };
     const releaseOptics = (destroy = false) => {
+      cancelColdOptics();
       const lease = opticsLease;
       opticsLease = null;
       optics = null;
+      lastOpticsView = null;
       P.sink = null;
       lease?.release();
       if (destroy) disposeSharedOptics();
     };
     const onOpticsLost = () => {
       releaseOptics(false);
-      if (reducedMotion && isActive) scheduleSingle();
+      if (reducedMotion && shouldRun()) scheduleSingle();
     };
     const attachOptics = (lease: OpticsLease) => {
       opticsLease = lease;
       optics = lease.optics;
+      lastOpticsView = null;
       lease.optics.setPalette(pal);
       const now = performance.now() / 1000;
       opticsBorn = lease.warm ? now - OPTICS_FADE - 1 : now;
@@ -611,8 +647,8 @@ export function SculptureMap({
         return;
       }
       opticsLoading = true;
-      const r = stage.getBoundingClientRect();
-      const g0 = r.width < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO;
+      if (stageW <= 10) syncStageSize();
+      const g0 = stageW < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO;
       void acquireOptics(stage, canvas, 'ws-map-optics', { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }, onOpticsLost).then((lease) => {
         opticsLoading = false;
         if (!lease) return;
@@ -626,6 +662,8 @@ export function SculptureMap({
     let rafId = 0;
     let lastT: number | null = null;
     let canvasHit: ZoneId | null = null;
+    let fontEpoch = 0;
+    const tagWidthCache = new Map<string, { numW: number; lblW: number }>();
     const motionQuery = typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-reduced-motion: reduce)')
       : null;
@@ -635,6 +673,8 @@ export function SculptureMap({
 
     const toStage = (clientX: number, clientY: number) => {
       const r = stage.getBoundingClientRect();
+      stageW = r.width;
+      stageH = r.height;
       const g = layoutForWidth(r.width);
       geoRef.current = g;
       const scale = Math.min(r.width / g.w, r.height / g.h);
@@ -652,8 +692,16 @@ export function SculptureMap({
       const f = zoneFocus[zId];
       const { x, y, size } = g.tags[zId];
       const gap = g.compact ? 3 : 4;
-      const numW = P.measure(`${num} `, size, 500, 'mono');
-      const lblW = P.measure(label, size, 500, 'mono');
+      const cacheKey = `${fontEpoch}:${g.compact ? 1 : 0}:${num}:${label}`;
+      let measured = tagWidthCache.get(cacheKey);
+      if (!measured) {
+        measured = {
+          numW: P.measure(`${num} `, size, 500, 'mono'),
+          lblW: P.measure(label, size, 500, 'mono'),
+        };
+        tagWidthCache.set(cacheKey, measured);
+      }
+      const { numW, lblW } = measured;
       const totalW = numW + lblW + gap;
       const x0 = x - totalW / 2;
       const lineY = y + (g.compact ? 15 : 16);
@@ -691,17 +739,17 @@ export function SculptureMap({
       lastT = now;
       clockRef.current = now;
 
-      const rect = stage.getBoundingClientRect();
-      if (rect.width > 10 && rect.height > 10) {
-        const g = layoutForWidth(rect.width);
+      if (stageW <= 10 || stageH <= 10) syncStageSize();
+      if (stageW > 10 && stageH > 10) {
+        const g = layoutForWidth(stageW);
         if (g !== geoRef.current) {
           geoRef.current = g;
           rebuildField = true;
           mainPtrState.reset();
         }
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const bw = Math.round(rect.width * dpr);
-        const bh = Math.round(rect.height * dpr);
+        const bw = Math.round(stageW * dpr);
+        const bh = Math.round(stageH * dpr);
         if (canvas.width !== bw || canvas.height !== bh) {
           canvas.width = bw;
           canvas.height = bh;
@@ -718,55 +766,19 @@ export function SculptureMap({
           rebuildField = false;
         }
 
-        // Smooth pointer presence & low-pass filtered velocity (exact model from stage.ts)
-        if (!reducedMotion && dt > 0) {
-          const targetP = pointer.inside ? 1 : 0;
-          const kp = 1 - Math.exp(-dt * (targetP > pointer.presence ? 9.5 : 4.5));
-          pointer.presence += (targetP - pointer.presence) * kp;
-          if (pointer.inside) {
-            if (!pointer.seeded) {
-              pointer.x = pointer.rawX;
-              pointer.y = pointer.rawY;
-              pointer.vx = 0;
-              pointer.vy = 0;
-              pointer.seeded = true;
-            } else {
-              const kpos = 1 - Math.exp(-dt * 19);
-              const nx = pointer.x + (pointer.rawX - pointer.x) * kpos;
-              const ny = pointer.y + (pointer.rawY - pointer.y) * kpos;
-              let ivx = (nx - pointer.x) / dt;
-              let ivy = (ny - pointer.y) / dt;
-              const mag = Math.hypot(ivx, ivy);
-              if (mag > 1200) {
-                const s = 1200 / mag;
-                ivx *= s;
-                ivy *= s;
-              }
-              const kv = 1 - Math.exp(-dt * 10);
-              pointer.vx += (ivx - pointer.vx) * kv;
-              pointer.vy += (ivy - pointer.vy) * kv;
-              pointer.x = nx;
-              pointer.y = ny;
-            }
-          } else {
-            const decay = Math.exp(-dt * 9);
-            pointer.vx *= decay;
-            pointer.vy *= decay;
-            if (pointer.presence < 0.008) pointer.seeded = false;
-          }
-        } else if (reducedMotion) {
-          pointer.presence = 0;
-          pointer.vx = 0;
-          pointer.vy = 0;
+        // Smooth pointer presence & low-pass filtered velocity (shared with stage.ts)
+        let activePtr: StagePointer | null = null;
+        if (reducedMotion) {
+          resetSmoothedPointer(pointer);
+        } else {
+          activePtr = stepPointer(pointer, dt);
         }
-        const activePtr: StagePointer | null = !reducedMotion && pointer.presence > 0.002 ? pointer : null;
 
         // Calm, asymmetric hover & selection spotlight (no harsh strobing on hover)
-        const { selectedArea: sel, hoveredArea: hov, lens: curLens, plan: curPlan } = stateRef.current;
+        const { selectedArea: sel, hoveredArea: hov, lens: curLens, pillarById: byId } = stateRef.current;
         const selZone = isZoneId(sel) ? sel : null;
         const hovZone = isZoneId(hov) ? hov : null;
         const builtOnly = curLens === 'built';
-        const byId = new Map(curPlan.pillars.map((p) => [p.id, p]));
 
         const dimFloor = pal.mode === 'light' ? 0.4 : 0.32;
         for (const zId of ZONE_IDS) {
@@ -912,7 +924,14 @@ export function SculptureMap({
           const a2 = alpha * (1 - share);
           if (a2 <= 0.003) return;
           P.fill(pal.ink, a2);
-          for (let i = 0; i < n; i++) P.disc(xs[i], ys[i], radius(i));
+          ctx.beginPath();
+          for (let i = 0; i < n; i++) {
+            const r = radius(i);
+            if (r <= 0.01) continue;
+            ctx.moveTo(xs[i] + r, ys[i]);
+            ctx.arc(xs[i], ys[i], r, 0, TAU);
+          }
+          ctx.fill();
         };
 
         // Begin frame with shared Painter
@@ -1344,17 +1363,18 @@ export function SculptureMap({
         }
       }
 
-      if (optics && P.sink === optics && rect.width > 10 && rect.height > 10) {
+      if (optics && P.sink === optics && stageW > 10 && stageH > 10) {
         const g = geoRef.current;
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const bw = Math.round(rect.width * dpr);
-        const bh = Math.round(rect.height * dpr);
+        const bw = Math.round(stageW * dpr);
+        const bh = Math.round(stageH * dpr);
         const scale = Math.min(bw / g.w, bh / g.h);
         const { selectedArea: sel, hoveredArea: hov } = stateRef.current;
         const focus = isZoneId(hov) ? hov : isZoneId(sel) ? sel : null;
         let tx = 0;
         let ty = 0;
         let focusTarget = 0;
+        const ptr = pointer.ptr;
         if (focus) {
           const c = zoneCenter(focus, g);
           spotX = c.x;
@@ -1362,36 +1382,43 @@ export function SculptureMap({
           ty = clamp((c.x - g.w / 2) / (g.w / 2), -1, 1) * FOCUS_TILT;
           tx = -clamp((c.y - g.h / 2) / (g.h / 2), -1, 1) * FOCUS_TILT;
           focusTarget = 1;
-        } else if (pointer.presence > 0.002) {
-          ty = clamp((pointer.x - g.w / 2) / (g.w / 2), -1, 1) * POINTER_TILT * pointer.presence;
-          tx = -clamp((pointer.y - g.h / 2) / (g.h / 2), -1, 1) * POINTER_TILT * pointer.presence;
+        } else if (ptr.presence > 0.002) {
+          ty = clamp((ptr.x - g.w / 2) / (g.w / 2), -1, 1) * POINTER_TILT * ptr.presence;
+          tx = -clamp((ptr.y - g.h / 2) / (g.h / 2), -1, 1) * POINTER_TILT * ptr.presence;
         }
         // A calm lean: about half a second to settle, never a snap.
-        const kT = 1 - Math.exp(-(1 / 60) * 5);
+        const kT = 1 - Math.exp(-dt * 5);
         tiltX += (tx - tiltX) * kT;
         tiltY += (ty - tiltY) * kT;
         spotAmt += (focusTarget - spotAmt) * kT;
-        optics.setView({ w: g.w, h: g.h, bw, bh, scale, offX: (bw - g.w * scale) / 2, offY: (bh - g.h * scale) / 2 });
+        lastOpticsView = syncOpticsView(optics, lastOpticsView, {
+          w: g.w,
+          h: g.h,
+          bw,
+          bh,
+          scale,
+          offX: (bw - g.w * scale) / 2,
+          offY: (bh - g.h * scale) / 2,
+        });
         const vm = g.vm;
+        opticsMoats[0].x = vm.x; opticsMoats[0].y = vm.y; opticsMoats[0].r = g.collarR + (g.compact ? 12 : 18);
+        opticsMoats[1].x = g.ext.x; opticsMoats[1].y = g.ext.y; opticsMoats[1].r = g.ext.R + (g.compact ? 11 : 15);
+        opticsMoats[2].x = g.core.x; opticsMoats[2].y = g.core.y; opticsMoats[2].r = g.core.R + (g.compact ? 14 : 20);
+        opticsMoats[3].x = g.fork.x; opticsMoats[3].y = g.fork.y; opticsMoats[3].r = g.fork.R + (g.compact ? 10 : 13);
         optics.render({
           time: now,
           depth: 1,
           dust: 0.55,
           field: { cx: g.w / 2, cy: g.h / 2, pitch: g.pitch, rx: g.w * 0.5, ry: g.h * 0.54, alpha: 0.92, dot: 1.4 },
-          moats: [
-            { x: vm.x, y: vm.y, r: g.collarR + (g.compact ? 12 : 18), a: 1 },
-            { x: g.ext.x, y: g.ext.y, r: g.ext.R + (g.compact ? 11 : 15), a: 1 },
-            { x: g.core.x, y: g.core.y, r: g.core.R + (g.compact ? 14 : 20), a: 1 },
-            { x: g.fork.x, y: g.fork.y, r: g.fork.R + (g.compact ? 10 : 13), a: 1 },
-          ],
-          pointer: pointer.presence > 0.002 ? { x: pointer.x, y: pointer.y, presence: pointer.presence, focus: 0 } : null,
+          moats: opticsMoats,
+          pointer: ptr.presence > 0.002 ? { x: ptr.x, y: ptr.y, presence: ptr.presence, focus: 0 } : null,
           tiltX,
           tiltY,
           spot: spotAmt > 0.002 ? { x: spotX, y: spotY, r: g.h * 0.5, amount: spotAmt * 0.85 } : null,
         });
       }
 
-      if (!reducedMotion && isActive) {
+      if (!reducedMotion && shouldRun()) {
         rafId = requestAnimationFrame(renderFrame);
       } else {
         rafId = 0;
@@ -1399,20 +1426,33 @@ export function SculptureMap({
     };
 
     const scheduleSingle = () => {
-      if (disposed || !isActive || rafId) return;
+      if (!shouldRun() || rafId) return;
       rafId = requestAnimationFrame(renderFrame);
     };
+    const syncRunState = () => {
+      if (!shouldRun()) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+      lastT = null;
+      if (!reducedMotion) {
+        if (!rafId) rafId = requestAnimationFrame(renderFrame);
+      } else {
+        scheduleSingle();
+      }
+    };
     requestRedrawRef.current = () => {
-      if (reducedMotion && isActive) scheduleSingle();
+      if (reducedMotion && shouldRun()) scheduleSingle();
     };
 
     const onPointerMove = (e: PointerEvent) => {
       // Touch taps shouldn't leave a lingering hover spotlight after lifting a finger
       if (e.pointerType === 'touch') return;
       const pt = toStage(e.clientX, e.clientY);
-      pointer.rawX = pt.x;
-      pointer.rawY = pt.y;
-      pointer.inside = true;
+      setSmoothedPointer(pointer, pt);
       const hit = hitTestZone(pt.x, pt.y, pt.g);
       stage.style.cursor = hit ? 'pointer' : 'default';
       if (hit !== canvasHit) {
@@ -1422,7 +1462,7 @@ export function SculptureMap({
     };
 
     const onPointerLeave = () => {
-      pointer.inside = false;
+      setSmoothedPointer(pointer, null);
       stage.style.cursor = 'default';
       if (canvasHit !== null) {
         canvasHit = null;
@@ -1454,12 +1494,37 @@ export function SculptureMap({
     stage.addEventListener('click', onClick);
 
     const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => {
+      ? new ResizeObserver((entries) => {
+          const cr = entries[0]?.contentRect;
+          if (cr) {
+            stageW = cr.width;
+            stageH = cr.height;
+          } else {
+            syncStageSize();
+          }
           rebuildField = true;
           if (reducedMotion) scheduleSingle();
         })
       : null;
     resizeObserver?.observe(stage);
+
+    const intersectionObserver = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver((entries) => {
+          const next = entries.some((entry) => entry.isIntersecting);
+          if (next === inView) return;
+          inView = next;
+          syncRunState();
+        }, { threshold: 0 })
+      : null;
+    intersectionObserver?.observe(stage);
+
+    const onVisibilityChange = () => {
+      const next = !document.hidden;
+      if (next === pageVisible) return;
+      pageVisible = next;
+      syncRunState();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const themeObserver = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
@@ -1475,20 +1540,16 @@ export function SculptureMap({
       reducedMotion = ev.matches;
       if (reducedMotion) releaseOptics(true);
       else startOptics();
-      if (!isActive) return;
-      if (!reducedMotion && !rafId) {
-        lastT = null;
-        rafId = requestAnimationFrame(renderFrame);
-      } else if (reducedMotion) {
-        scheduleSingle();
-      }
+      syncRunState();
     };
     motionQuery?.addEventListener('change', onMotionChange);
 
     const activate = () => {
       pal = readPalette(currentThemeMode());
+      syncStageSize();
       rebuildField = true;
       lastT = null;
+      cancelColdOptics();
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -1497,7 +1558,12 @@ export function SculptureMap({
       if (!reducedMotion && !optics && opticsAllowed(false)) {
         const warm = acquireOpticsSync(stage, canvas, 'ws-map-optics', onOpticsLost);
         if (warm) attachOptics(warm);
-        else requestAnimationFrame(() => startOptics());
+        else {
+          coldOpticsRaf = requestAnimationFrame(() => {
+            coldOpticsRaf = 0;
+            startOptics();
+          });
+        }
       } else if (optics) {
         optics.setPalette(pal);
       }
@@ -1513,9 +1579,7 @@ export function SculptureMap({
           cancelAnimationFrame(rafId);
           rafId = 0;
         }
-        pointer.inside = false;
-        pointer.presence = 0;
-        pointer.seeded = false;
+        resetSmoothedPointer(pointer);
         if (canvasHit !== null) {
           canvasHit = null;
           stateRef.current.onHoverArea(null, true);
@@ -1527,7 +1591,10 @@ export function SculptureMap({
     };
 
     document.fonts?.ready.then(() => {
-      if (!disposed && isActive && reducedMotion) scheduleSingle();
+      if (disposed) return;
+      fontEpoch += 1;
+      tagWidthCache.clear();
+      if (shouldRun() && reducedMotion) scheduleSingle();
     }).catch(() => {});
 
     if (isActive) activate();
@@ -1541,9 +1608,15 @@ export function SculptureMap({
       stage.removeEventListener('pointermove', onPointerMove);
       stage.removeEventListener('pointerleave', onPointerLeave);
       stage.removeEventListener('click', onClick);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
       themeObserver?.disconnect();
       motionQuery?.removeEventListener('change', onMotionChange);
+      canvas.width = 0;
+      canvas.height = 0;
+      fieldCanvas.width = 0;
+      fieldCanvas.height = 0;
     };
   }, []);
 

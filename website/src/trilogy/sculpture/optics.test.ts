@@ -88,4 +88,16 @@ describe('shared WebGL2 optics pool', () => {
     expect(created[0].dispose).toHaveBeenCalledTimes(1);
     expect(acquireOpticsSync(host, null, 'stage-optics', () => {})).toBeNull();
   });
+
+  it('disposes an in-flight optics creation immediately if disposeSharedOptics ran while loading', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const pending = acquireOptics(host, null, 'stage-optics', VIEW, () => {});
+    disposeSharedOptics();
+    const lease = await pending;
+    expect(lease).toBeNull();
+    expect(created).toHaveLength(1);
+    expect(created[0].dispose).toHaveBeenCalledTimes(1);
+    expect(acquireOpticsSync(host, null, 'stage-optics', () => {})).toBeNull();
+  });
 });

@@ -1,6 +1,6 @@
 // Decides whether the optical chamber may load, and keeps one shared WebGL2 chamber warm across
 // Home and Workshop switches so shaders compile once per visit and never stall navigation.
-// Kept apart from threeStage.ts so the check itself never pulls three.js into the first bundle.
+// Kept apart from threeStage.ts so the check itself never pulls WebGL shaders into the first bundle.
 import type { Optics, OpticsView } from './threeStage';
 
 export type { Optics, OpticsFrame, OpticsView } from './threeStage';
@@ -23,6 +23,7 @@ interface SharedOptics {
 let webgl2Supported: boolean | null = null;
 let shared: SharedOptics | null = null;
 let inflight: Promise<Optics | null> | null = null;
+let generation = 0;
 
 /**
  * The chamber runs only where it can stay invisible when it is missing: a WebGL2 context, motion
@@ -49,7 +50,7 @@ export function opticsAllowed(exportMode: boolean): boolean {
   }
 }
 
-/** Fetches three.js and builds a standalone chamber on the given canvas; null if anything fails. */
+/** Loads the raw WebGL2 chamber chunk and builds a standalone chamber on the given canvas; null if anything fails. */
 export function loadOptics(canvas: HTMLCanvasElement, view: OpticsView): Promise<Optics | null> {
   return import('./threeStage').then((m) => m.createOptics(canvas, view)).catch(() => null);
 }
@@ -100,7 +101,7 @@ export function acquireOpticsSync(
 }
 
 /**
- * Claims the shared WebGL2 chamber, lazily loading three.js on first use. On subsequent route
+ * Claims the shared WebGL2 chamber, lazily loading the shader chunk on first use. On subsequent route
  * switches the already-compiled chamber attaches immediately without recreating the WebGL context.
  */
 export async function acquireOptics(
@@ -111,11 +112,17 @@ export async function acquireOptics(
   onLost: () => void,
 ): Promise<OpticsLease | null> {
   if (shared) return mountShared(shared, host, before, className, true, onLost);
+  const gen = generation;
   if (!inflight) {
     const canvas = document.createElement('canvas');
-    inflight = loadOptics(canvas, view).then((created) => {
-      inflight = null;
+    const p = loadOptics(canvas, view).then((created) => {
+      if (inflight === p) inflight = null;
       if (!created) return null;
+      if (gen !== generation) {
+        created.canvas.remove();
+        created.dispose();
+        return null;
+      }
       const entry: SharedOptics = { optics: created, owner: null, onLost: null };
       created.onLost(() => {
         if (shared === entry) shared = null;
@@ -129,8 +136,10 @@ export async function acquireOptics(
       shared = entry;
       return created;
     });
+    inflight = p;
   }
   const created = await inflight;
+  if (gen !== generation) return null;
   const entry = shared as SharedOptics | null;
   if (!created || !entry || entry.optics !== created) return null;
   return mountShared(entry, host, before, className, false, onLost);
@@ -138,11 +147,33 @@ export async function acquireOptics(
 
 /** Disposes the shared WebGL2 chamber (e.g. when reduced motion is enabled or in tests). */
 export function disposeSharedOptics(): void {
+  generation++;
   const entry = shared;
   shared = null;
+  inflight = null;
   if (!entry) return;
   entry.owner = null;
   entry.onLost = null;
   entry.optics.canvas.remove();
   entry.optics.dispose();
+}
+
+export function opticsViewEqual(a: OpticsView | null, b: OpticsView): boolean {
+  return (
+    a !== null &&
+    a.w === b.w &&
+    a.h === b.h &&
+    a.bw === b.bw &&
+    a.bh === b.bh &&
+    a.scale === b.scale &&
+    a.offX === b.offX &&
+    a.offY === b.offY
+  );
+}
+
+/** Updates optics viewport only when geometry/backing dimensions actually changed. */
+export function syncOpticsView(o: Optics, last: OpticsView | null, next: OpticsView): OpticsView {
+  if (opticsViewEqual(last, next)) return last!;
+  o.setView(next);
+  return { ...next };
 }

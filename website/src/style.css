@@ -3,29 +3,10 @@
    live sculpture, and a unified primary Play key; below the fold, every band shares one exact
    two-column hairline grid with two crisp vertical text axes and zero button-like card chrome. */
 
-/* Open shell: inherits .page-shell measure, responsive side margins and 1px border geometry from
-   site.css so the header never shifts by even 1px between Home and Workshop at any width. */
+/* Open shell spacing tokens; shared .home-shell/.workshop-shell overrides live in site.css. */
 .home-shell {
   --band-gap: clamp(40px, 5.4vh, 48px);
   --col-gap: 48px;
-  border-left-color: transparent;
-  border-right-color: transparent;
-}
-.home-shell:before,
-.home-shell:after {
-  display: none;
-}
-.home-shell > .site-header {
-  margin: 0 var(--gutter);
-  padding: 0;
-  border-bottom-width: 1px;
-  border-bottom-style: solid;
-  box-shadow: none;
-}
-.home-shell > .site-footer {
-  margin: 0 var(--gutter);
-  padding: 16px 0 28px;
-  border-top: 1px solid var(--line);
 }
 
 /* ---------- Hero & live walkthrough stage ---------- */

@@ -1,5 +1,5 @@
-import { createArchitectureSculpture, createArchitectureStage } from '../sculpture/architecture';
-import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
+import type { FilmModule, SubtitleCue, TimelineData } from '../types';
+import { makeFallbackPoster, makeFallbackScenes } from './fallback';
 
 export const ARCHITECTURE_TIMELINE: TimelineData = {
   title: 'Ravine · Technical overview',
@@ -628,19 +628,6 @@ export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
   },
 ];
 
-// Typographic stand-in used only where no 2D canvas exists (a test runner); browsers draw the sculpture.
-function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
-  host.innerHTML = `
-    <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
-      <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Ravine · Open source · Apache-2.0'}</div>
-    </div>
-  `;
-  return () => {
-    E.setCamera(960, 540, 1);
-  };
-}
-
 export const architectureFilm: FilmModule = {
   id: 'architecture',
   timeline: ARCHITECTURE_TIMELINE,
@@ -649,24 +636,6 @@ export const architectureFilm: FilmModule = {
   xfade: 0.56,
   previewTime: 35.0,
   idleAnimated: true,
-  createStage: createArchitectureStage,
-  createSculpture: createArchitectureSculpture,
-  poster(host: HTMLElement, E: StageEngineApi) {
-    host.innerHTML = `
-      <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.RAVINE_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Ravine · Technical overview</div>
-      </div>
-    `;
-  },
-  scenes: {
-    proofs: makeFallbackScene,
-    separation: makeFallbackScene,
-    network: makeFallbackScene,
-    disk: makeFallbackScene,
-    spine: makeFallbackScene,
-    workflow: makeFallbackScene,
-    verify: makeFallbackScene,
-    close: makeFallbackScene,
-  },
+  poster: makeFallbackPoster('Ravine · Technical overview'),
+  scenes: makeFallbackScenes(['proofs', 'separation', 'network', 'disk', 'spine', 'workflow', 'verify', 'close']),
 };

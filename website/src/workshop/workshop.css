@@ -5,31 +5,6 @@
   --ws-radius: var(--radius);
   --ws-gap: clamp(32px, 4.2vh, 44px);
 }
-:root[data-theme="dark"] {
-}
-
-/* Open shell matching .home-shell: inherits .page-shell measure, responsive margins, and 1px
-   border width from site.css so the header never shifts between Home and Workshop at any width. */
-.workshop-shell {
-  border-left-color: transparent;
-  border-right-color: transparent;
-}
-.workshop-shell:before,
-.workshop-shell:after {
-  display: none;
-}
-.workshop-shell > .site-header {
-  margin: 0 var(--gutter);
-  padding: 0;
-  border-bottom-width: 1px;
-  border-bottom-style: solid;
-  box-shadow: none;
-}
-.workshop-shell > .site-footer {
-  margin: 0 var(--gutter);
-  padding: 16px 0 28px;
-  border-top: 1px solid var(--line);
-}
 
 /* Fill remaining height in .page-shell so footer sits at the bottom. */
 #workshop-root, .ws { flex: 1 0 auto; display: flex; flex-direction: column; }
@@ -179,14 +154,12 @@
 .ws-btn-soft:active { transform: scale(0.985) translateY(1px); }
 .ws-btn-soft:disabled { opacity: 0.45; }
 
-.ws-link-accent,
 .ws-inline-link {
   font: 12px/1.3 var(--mono);
   color: var(--muted);
   white-space: nowrap;
   transition: color var(--slide);
 }
-.ws-link-accent:hover,
 .ws-inline-link:hover {
   color: var(--ink);
   text-decoration: underline;
@@ -739,7 +712,6 @@
   .ws-area-chip,
   .ws-btn-soft,
   .ws-search-in,
-  .ws-link-accent,
   .ws-inline-link {
     min-height: 44px;
     display: inline-flex;

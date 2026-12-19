@@ -154,8 +154,12 @@ function planFilesIn(dir: string): Map<string, string> {
   }
 }
 
+export function readCheckedPlan(repository: string): RawPlan {
+  return checkedPlan(planFilesIn(planDir(repository)), (path) => existsSync(join(repository, path)));
+}
+
 export function readBuildData(repository: string): BuildData {
-  return buildDataFrom(planFilesIn(planDir(repository)), (path) => existsSync(join(repository, path)));
+  return toBuildData(readCheckedPlan(repository));
 }
 
 export function readNotes(repository: string): Notes {
@@ -163,5 +167,5 @@ export function readNotes(repository: string): Notes {
 }
 
 export function readClientNotes(repository: string): Notes {
-  return toClientNotes(checkedPlan(planFilesIn(planDir(repository))));
+  return toClientNotes(readCheckedPlan(repository));
 }

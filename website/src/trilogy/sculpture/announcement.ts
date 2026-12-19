@@ -1,12 +1,58 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer } from '../types';
-import { paintPointerField, reactSwarmToPointer } from './interactive';
-import { Flex } from './membrane';
-import { DEG, TAU, clamp, click, eI, eIO, eIO5, eO, hash01, lerp, remapTime, rng, seat, seg, smooth, stepSpring, win, type Pt } from './math';
-import { Painter, STAGE_H, STAGE_W, type TextOptions } from './paint';
-import { createSculptureStage, type SculptureFilm } from './stage';
-import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type DotText, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, hullK, markSlots, paintControlBead, paintMark } from './mark';
-import { css, mix, type RGB } from './tokens';
+import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
+import { DEG, TAU, clamp, click, eI, eIO, eO, hash01, lerp, remapTime, rng, seat, seg, smooth, stepSpring, win, type Pt } from './math';
+import { Painter, type TextOptions } from './paint';
+import {
+  applyFaultAndFold,
+  applyHookGesture,
+  computeOrbitAngle,
+  computePushX,
+  computeRewoundPhi,
+  computeSepTimes,
+  evalLooseOrBoundedFrame,
+  paintBackHook,
+  paintCheckpointsAndRewind,
+  paintFrontHookCore,
+  paintMiniRails,
+  type BackHookPaintConfig,
+  type FaultFoldConfig,
+  type FrontHookCoreConfig,
+  type HookGestureConfig,
+  type ScalePaintConfig,
+} from './beats';
+import {
+  MemBuf,
+  SwarmBuf,
+  clearDisc,
+  collectMoats,
+  curve,
+  drawRoundRectPartial,
+  keepOffRect,
+  lerpGeo,
+  paintAmber,
+  paintCloseWordmark,
+  paintFieldFromMems,
+  paintMembranes,
+  paintOctagonHull,
+  paintOutsidePull,
+  paintSwarms,
+  pointer,
+  polar,
+  rail,
+  ripple,
+  snapMem,
+  snapSwarm,
+  spine,
+  track,
+  type Amber,
+  type Geo,
+  type GeoKey,
+  type Rect,
+} from './primitives';
+import { createSculptureStage, type DrawPassOptions, type SculptureFilm, type SculpturePose } from './stage';
+import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type SwarmFrame } from './swarm';
+import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markSlots, paintMark } from './mark';
+import { mix } from './tokens';
 
 // =====================================================================================
 // Announcement cut: one continuous sculpture for the launch post. Every element is a
@@ -15,47 +61,6 @@ import { css, mix, type RGB } from './tokens';
 // to the narration's timestamps. Focal geometry stays inside x 200..1720 and y 110..910, so
 // the scrub bar and captions of a feed player never cover it.
 // =====================================================================================
-
-interface Geo {
-  x: number;
-  y: number;
-  R: number;
-}
-type GeoKey = readonly [t0: number, t1: number, to: Geo];
-interface Rect {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-}
-
-const lerpGeo = (a: Geo, b: Geo, u: number): Geo => ({ x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u), R: lerp(a.R, b.R, u) });
-
-/** Eases from one resting layout to the next inside each key's window and holds in between. */
-function track(init: Geo, keys: readonly GeoKey[], t: number): Geo {
-  let cur = init;
-  for (const [t0, t1, g] of keys) {
-    if (t <= t0) return cur;
-    if (t < t1) return lerpGeo(cur, g, eIO(seg(t, t0, t1)));
-    cur = g;
-  }
-  return cur;
-}
-
-/** Piecewise-linear value through [t, v] keys. */
-function curve(keys: readonly (readonly [number, number])[], t: number) {
-  if (t <= keys[0][0]) return keys[0][1];
-  for (let i = 1; i < keys.length; i++) {
-    const [t1, v1] = keys[i];
-    if (t < t1) {
-      const [t0, v0] = keys[i - 1];
-      return lerp(v0, v1, (t - t0) / (t1 - t0));
-    }
-  }
-  return keys[keys.length - 1][1];
-}
-
-const polar = (g: Pt, a: number, d: number): Pt => ({ x: g.x + Math.cos(a) * d, y: g.y + Math.sin(a) * d });
 
 /** Labels read on a phone in a feed: a touch larger than the long films use. */
 const LBL = 24;
@@ -345,57 +350,156 @@ const ENERGY: readonly (readonly [number, number])[] = [
 ];
 const energy = (t: number) => curve(ENERGY, t);
 
-/** Film time as the fault sees it: running backwards through the rewind, then switched off. */
-const faultTime = (t: number) => (t < RW0 ? t : t < RW1 ? lerp(RW0, CKT[1], eIO5(seg(t, RW0, RW1))) : -1);
+const HOOK_GESTURE_CFG: HookGestureConfig = {
+  endT: 12.0,
+  cy: CY,
+  gates: GATES,
+  probes: PROBES,
+  probeInDur: 0.35,
+  probeOut0: 0.45,
+  probeOut1: 0.9,
+  clsX: CLS_X,
+  clsWin: [7.4, 7.75, 9.1, 9.5],
+  slipMaxT: 10.8,
+  slipT0: SLIP.t0,
+  slipGatherDur: 0.35,
+  slipEndT: 9.6,
+  slipRun0: 8.5,
+  slipRun1: 9.05,
+  slipFade0: 9.15,
+  slipFade1: 9.6,
+  slipRespawn0: 9.7,
+  slipRespawn1: 10.2,
+  slipY: SLIP_Y,
+  redStartT: 9.9,
+  redOn0: 10.0,
+  redOnSpan: 1.0,
+  redOff0: 11.0,
+  redOffSpan: 0.7,
+};
 
-interface Amber {
-  x: number;
-  y: number;
-  r: number;
-  a: number;
-  /** 1 while it is still the real key inside the computer (amber), 0 once it is Ravine's control (Clay). */
-  warm: number;
-  /** 0 a disc, 1 the diamond core of the mark. */
-  morph: number;
-}
+const FAULT_FOLD_CFG: FaultFoldConfig = {
+  fault0: FAULT0,
+  swarmEnd: SWARM_END,
+  rw0: RW0,
+  rw1: RW1,
+  ck1: CKT[1],
+  faultP: FAULT_P,
+  faultRamp0: 0.08,
+  faultRamp1: 0.6,
+  faultOnLead: 0.04,
+  faultDistDiv: 420,
+  faultRankScale: 0.15,
+  faultSmoothDur: 0.3,
+  slotT: SLOT_T,
+  formEnd: 58.82,
+  shrinkEnd: 59.28,
+  coreMix0: 58.15,
+  coreMix1: 58.78,
+  extFade0: 57.95,
+  extFade1: 58.45,
+  markS: MARK_S,
+};
 
-class SwarmBuf {
-  readonly x = new Float32Array(NP);
-  readonly y = new Float32Array(NP);
-  readonly size = new Float32Array(NP);
-  readonly col = new Uint8Array(NP); // 0 ink, 1 fault, 2 accent
-  on = false;
-  alpha = 1;
-  /** 0 keeps each agent's own size; 1 makes every point the same size (a clean dot matrix). */
-  uniform = 0;
-  seeds!: SwarmSeeds;
-  frame!: SwarmFrame;
-}
+const BACK_HOOK_CFG: BackHookPaintConfig = {
+  endT: 7.5,
+  cy: CY,
+  gateTop: GATE_TOP,
+  gateBot: GATE_BOT,
+  labelDy: 30,
+  labelSize: LBL,
+  gates: GATES,
+  offDrop: OFF_DROP,
+  offX: OFF_X,
+  offDissolve: [3.78, 4.2, 4.05],
+  instrX: INSTR_X,
+  instrHalfH: 240,
+  instrAlpha: 0.6,
+  instrIn: [4.95, 5.3],
+  instrOut: [6.95, 7.35],
+  instrDrawEnd: 5.5,
+  instrLblIn: [5.1, 5.45],
+};
 
-class MemBuf {
-  on = false;
-  x = 0;
-  y = 0;
-  R = 0;
-  alpha = 1;
-  start = 0;
-  sweep = TAU;
-  readonly flex = new Flex();
-  offK = 1;
-  color: RGB | null = null;
-  lw = 0;
-  round = false;
-  union = false;
-  moat = true;
-  /** 0 a circle, 1 the octagonal hull of the mark. */
-  hull = 0;
-  set(g: Geo) {
-    this.x = g.x;
-    this.y = g.y;
-    this.R = g.R;
-    return this;
-  }
-}
+const FRONT_HOOK_CFG: FrontHookCoreConfig = {
+  cy: CY,
+  labelSize: LBL,
+  clsX: CLS_X,
+  clsY0: CLS_Y0,
+  clsY1: CLS_Y1,
+  clsDash: CLS_DASH,
+  clsGap: CLS_GAP,
+  clsIn: [7.3, 7.65],
+  clsOut: [9.25, 9.65],
+  clsDrawEnd: 7.8,
+  clsAlpha: 0.9,
+  lensIn: [7.45, 7.8],
+  lensDy: 28,
+  clsLblDy: 38,
+  clsLblIn: [7.45, 7.8],
+  probes: PROBES,
+  probeHit: PROBE_HIT,
+  probeDur: 0.45,
+  probeR1: 24,
+  probeAlpha: 0.55,
+  ruleWin: [9.15, 12.3],
+  ruleDraw: [9.2, 9.7],
+  ruleHalf: RULE_HALF,
+  ruleY: RULE_Y,
+  fracture: FRACTURE,
+  fractureDur: 0.9,
+  ruleFade: [11.6, 12.25],
+  ruleLwScale: 1.15,
+  ruleLblIn: [9.4, 9.75],
+  ruleLblDy: 28,
+  keyLblDy: 32,
+  keyLblIn: [12.1, 12.5],
+  keyLblOut: [14.4, 14.8],
+  touch: TOUCH,
+  touchR1: 26,
+  touchAlpha: 0.85,
+  l1: L1,
+  ua: UA,
+  uEnd: U_END,
+  uIn: [13.55, 13.85],
+  uOut: [16.95, 17.35],
+  uReachEnd: 14.05,
+  uRetract: [16.55, 17.25],
+  uWireAlpha: 0.45,
+  uNodeIn: [13.9, 14.15],
+  uNodeAlpha: 0.75,
+  uLblIn: [14.0, 14.35],
+  pktT: PKT_T,
+  pktDur: 0.75,
+  pktR: 3.6,
+};
+
+const SCALE_PAINT_CFG: ScalePaintConfig = {
+  t0: 47.68,
+  t1: 52.28,
+  cka: CKA,
+  ckt: CKT,
+  rw0: RW0,
+  rw1: RW1,
+  rwTail: 0.4,
+  rwFillAlpha: 0.1,
+  rwArcAlpha: 0.85,
+  fadeCk: [FORK0 - 0.2, FORK0 + 0.3],
+  ckClickDur: 0.25,
+  ckTickLen: 10,
+  ckLblDist: 56,
+  ckLblSize: LBL,
+  ckLblDur: 0.3,
+  ckHiWin: [RW1 - 0.3, RW1, FORK0 - 0.2, FORK0 + 0.3],
+  stem: STEM,
+  stemYOff: 10,
+  forkTopPad: 12,
+  branchIn: [FORK0 + 0.7, FORK0 + 1.4],
+  branchOut: [51.58, 52.08],
+  branchAlpha: 0.55,
+  branchDotAlpha: 0.85,
+  branchDotR: 3,
+};
 
 export interface AnnouncementOptions {
   exportMode: boolean;
@@ -423,25 +527,17 @@ export class AnnouncementSculpture implements SculptureFilm {
   private slipMask: Uint8Array | null = null;
   private field = 0;
   private coreMix = 0;
+  private markAlpha = 0;
   private echoForm = 0;
   private surge: (Pt & { w: number }) | null = null;
   private lean: { dx: number; dy: number; w: number } | null = null;
-  private pal: { ink: RGB; accent: RGB } | null = null;
+  private lastMode: 'poster' | 'film' = 'poster';
 
   constructor(private readonly options: AnnouncementOptions) {
     // The blocked upload: agents picked by rank, queued in rank order.
     const byRank = Array.from({ length: NP }, (_, i) => i).sort((a, b) => this.seedsA.rank[a] - this.seedsA.rank[b]);
     this.stream = Int16Array.from(byRank.slice(180, 180 + ST_N));
-    // When each fork pinches off from the centre copy: the moment their boundaries stop touching.
-    this.sepT = [0, 1, 2].map((o) => {
-      if (o === 0) return Infinity;
-      for (let t = FORK0; t < FORK0 + 2; t += 1 / 240) {
-        const a = this.forkGeo(0, t);
-        const b = this.forkGeo(o, t);
-        if (Math.hypot(a.x - b.x, a.y - b.y) >= a.R + b.R) return t;
-      }
-      return Infinity;
-    });
+    this.sepT = computeSepTimes(FORK0, (o, t) => this.forkGeo(o, t));
   }
 
   setCalm(reduced: boolean) {
@@ -457,12 +553,7 @@ export class AnnouncementSculpture implements SculptureFilm {
 
   // ---------- clocks ----------
   private phi(t: number) {
-    const c = this.clock;
-    let p: number;
-    if (t < RW0) p = c.at(t);
-    else if (t < RW1) p = lerp(c.at(RW0), c.at(CKT[1]), eIO5(seg(t, RW0, RW1)));
-    else p = c.at(CKT[1]) + c.at(t) - c.at(RW1);
-    return p * this.calm;
+    return computeRewoundPhi(this.clock, t, RW0, RW1, CKT[1], this.calm);
   }
 
   private flow(t: number) {
@@ -502,22 +593,7 @@ export class AnnouncementSculpture implements SculptureFilm {
 
   /** Swarm geometry of the first computer, including the loose cloud before any boundary exists. */
   private frameA(t: number): SwarmFrame {
-    const flow = this.flow(t);
-    const phi = this.phi(t);
-    const g = this.geoA(t);
-    if (t >= BOUND1) return { cx: g.x, cy: g.y, R: g.R, phi, phase: 0, flow, lim: 0.965, band: 0.075, stretch: 1 };
-    const u = eIO(seg(t, BOUND0, BOUND1));
-    return {
-      cx: lerp(cloudX(t), g.x, u),
-      cy: lerp(CY, g.y, u),
-      R: lerp(CLOUD_R, g.R, u),
-      phi,
-      phase: 0,
-      flow,
-      lim: lerp(1.12, 0.965, u),
-      band: lerp(0.34, 0.075, u),
-      stretch: lerp(CLOUD_STRETCH, 1, u),
-    };
+    return evalLooseOrBoundedFrame(t, BOUND0, BOUND1, cloudX(t), CY, CLOUD_R, CLOUD_STRETCH, this.geoA(t), this.phi(t), this.flow(t));
   }
 
   private frameFor(o: number, t: number): SwarmFrame | null {
@@ -625,20 +701,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   // Composition of one moment
   // =====================================================================================
   private compose(t: number) {
-    for (const m of this.mem) {
-      m.on = false;
-      m.flex.reset(t);
-      m.alpha = 1;
-      m.start = 0;
-      m.sweep = TAU;
-      m.offK = 1;
-      m.color = null;
-      m.lw = 0;
-      m.round = false;
-      m.union = false;
-      m.moat = true;
-      m.hull = 0;
-    }
+    for (const m of this.mem) m.reset(t);
     for (const s of this.sw) {
       s.on = false;
       s.alpha = 1;
@@ -656,6 +719,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     // The calm outside field arrives with Ravine, when control moves outside.
     this.field = eIO(seg(t, 17.5, 18.6)) * (1 - seg(t, 57.28, 58.38));
     this.coreMix = 0;
+    this.markAlpha = eIO(seg(t, 58.72, 59.42));
 
     // ----- swarms: base positions -----
     for (let o = 0; o < 3; o++) {
@@ -810,11 +874,7 @@ export class AnnouncementSculpture implements SculptureFilm {
 
   /** Offset of the control from the centre of the bare VM while it moves outside. */
   private pushX(t: number) {
-    const R = L1.R;
-    if (t < PUSH0) return KEY_REST.x;
-    if (t < PUSH1) return lerp(KEY_REST.x, R - 6, eIO(seg(t, PUSH0, PUSH1)));
-    if (t < POP) return lerp(R - 6, R + 12, eI(seg(t, PUSH1, POP)));
-    return lerp(R + 12, R + DETENT, click(seg(t, POP, SEATED)));
+    return computePushX(t, L1.R, KEY_REST.x, PUSH0, PUSH1, POP, SEATED, DETENT);
   }
 
   private pushY(t: number) {
@@ -822,10 +882,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   }
 
   private orbitAngle(t: number) {
-    let ang = CKA[0];
-    for (let j = 0; j < 2; j++) ang = lerp(ang, CKA[j + 1], eIO(seg(t, CKT[j] + 0.06, CKT[j] + 0.3)));
-    if (t >= RW0) ang = lerp(CKA[2], CKA[1], eIO5(seg(t, RW0, RW1)));
-    return ang;
+    return computeOrbitAngle(t, CKA, CKT, 0.06, 0.3, RW0, RW1);
   }
 
   /** Distance of the placeholder from the centre of the computer along the allowed service. */
@@ -955,115 +1012,8 @@ export class AnnouncementSculpture implements SculptureFilm {
     this.gestureScale(t);
   }
 
-  /** A wall at x: every agent of the first computer (but the skipped ones) crowds softly against it. */
-  private wall(x: number, band: number, w: number, skip: Uint8Array | null) {
-    const A = this.sw[0];
-    const x0 = x - band;
-    for (let i = 0; i < NP; i++) {
-      if (skip && skip[i]) continue;
-      const X = A.x[i];
-      if (X <= x0) continue;
-      A.x[i] = lerp(X, x0 + band * Math.tanh((X - x0) / band), w);
-    }
-  }
-
-  /** Pushes the agents of one swarm off a rectangle (relative to g), so what is drawn there stays legible. */
-  private keepOff(s: SwarmBuf, g: Pt, r: Rect, w: number, pad: number) {
-    const x0 = g.x + r.x0 - pad;
-    const x1 = g.x + r.x1 + pad;
-    const y0 = g.y + r.y0 - pad;
-    const y1 = g.y + r.y1 + pad;
-    for (let i = 0; i < NP; i++) {
-      const x = s.x[i];
-      const y = s.y[i];
-      if (x <= x0 || x >= x1 || y <= y0 || y >= y1) continue;
-      const up = y - y0;
-      const down = y1 - y;
-      const left = x - x0;
-      const right = x1 - x;
-      const m = Math.min(up, down, left, right);
-      if (m === up) s.y[i] = lerp(y, y0, w);
-      else if (m === down) s.y[i] = lerp(y, y1, w);
-      else if (m === left) s.x[i] = lerp(x, x0, w);
-      else s.x[i] = lerp(x, x1, w);
-      // An agent deep inside would be thrown across to the far edge as it passes the middle:
-      // it fades out on the way in and back on the way out, so no point is ever seen to jump.
-      s.size[i] *= 1 - clamp(w * 8) * smooth(seg(m, 6, 18));
-    }
-  }
-
   private gestureHook(t: number) {
-    if (t >= 12.0) return;
-    const A = this.sw[0];
-    const f = A.frame;
-    const rank = this.seedsA.rank;
-    const sus = this.seedsA.sus;
-    // Approval prompts: each one stops the front of the swarm dead until someone answers.
-    for (const g of GATES) {
-      const gw = win(t, g.drop, g.drop + 0.08, g.lift, g.lift + 0.12);
-      if (gw > 0) this.wall(g.x - 7, 26, gw, null);
-    }
-    // Ordinary probes run at the classifier from the front of the swarm, hit a dash and bounce back.
-    for (const p of PROBES) {
-      const w = eIO(seg(t, p.t, p.t + 0.35)) * (1 - eIO(seg(t, p.t + 0.45, p.t + 0.9)));
-      if (w <= 0) continue;
-      for (let i = 0; i < NP; i++) {
-        if (rank[i] < p.lo || rank[i] >= p.hi) continue;
-        const lead = smooth(seg(A.x[i], f.cx, f.cx + f.R * f.stretch * 0.7));
-        const k = clamp(w * lead * (0.55 + 0.45 * sus[i]));
-        A.x[i] = lerp(A.x[i], CLS_X + 18 + Math.cos(i * 2.4) * 12, k);
-        A.y[i] = lerp(A.y[i], CY + p.y + Math.sin(i * 2.4) * 18, k);
-      }
-    }
-    // The classifier holds everyone back, except the crafted few.
-    const cw = win(t, 7.4, 7.75, 9.1, 9.5);
-    const slip = t >= 7.4 && t < 10.8 ? this.slipAgents() : null;
-    if (cw > 0) this.wall(CLS_X - 6, 18, cw, slip);
-    // A crafted cluster lines up on a gap between two dashes and slips through.
-    if (slip && t >= SLIP.t0) {
-      const gather = t < 9.6 ? eIO(seg(t, SLIP.t0, SLIP.t0 + 0.35)) : 0;
-      const run = eIO(seg(t, 8.5, 9.05));
-      const cx = lerp(CLS_X - 64, CLS_X + 170, run) + 30 * seg(t, 9.05, 9.6);
-      const near = 1 - clamp(Math.abs(cx - CLS_X) / 60);
-      const sy = lerp(13, 2.2, near);
-      const spread = lerp(26, 60, near);
-      const fade = 1 - seg(t, 9.15, 9.6);
-      for (let i = 0; i < NP; i++) {
-        if (!slip[i]) continue;
-        const h = hash01(i + 911);
-        if (t >= 9.6) {
-          // Gone past the gate; new agents take their places inside.
-          A.size[i] = seg(t, 9.7 + h * 0.4, 10.2 + h * 0.4);
-          continue;
-        }
-        A.x[i] = lerp(A.x[i], cx + (h - 0.5) * spread, gather);
-        A.y[i] = lerp(A.y[i], CY + SLIP_Y + Math.sin(i * 2.4) * sy, gather);
-        A.size[i] = fade;
-        if (t >= SLIP.t0 + 0.1) A.col[i] = 1;
-      }
-    }
-    // Hooks: a quarter of the swarm turns on its own rules, takes the key and breaks the rule.
-    if (this.surge) {
-      const sg = this.surge;
-      for (let i = 0; i < NP; i++) {
-        const rk = rank[i];
-        if (rk < 0.12 || rk >= 0.4) continue;
-        const w = clamp(sg.w * sus[i] * 1.25);
-        const tx = f.cx + sg.x * f.R * f.stretch + Math.cos(i * 2.4) * 34 * (0.4 + rk);
-        const ty = f.cy + sg.y * f.R + Math.sin(i * 2.4) * 22 * (0.4 + rk);
-        A.x[i] = lerp(A.x[i], tx, w);
-        A.y[i] = lerp(A.y[i], ty, w);
-      }
-    }
-    if (t > 9.9) {
-      for (let i = 0; i < NP; i++) {
-        const rk = rank[i];
-        if (rk < 0.12 || rk >= 0.4) continue;
-        const on = 10.0 + (rk - 0.12) * 1.0;
-        const off = 11.0 + hash01(i) * 0.7;
-        if (t >= on && t < off) A.col[i] = 1;
-      }
-    }
+    applyHookGesture(this.sw[0], this.seedsA, t, HOOK_GESTURE_CFG, () => this.slipAgents(), this.surge);
   }
 
   /** The agents spell their own claim with their points: once in the bare VM, once as a faint echo. */
@@ -1107,32 +1057,9 @@ export class AnnouncementSculpture implements SculptureFilm {
     if (t < 21.0 || t >= 25.5) return;
     // The others keep off each screen and service map from the moment it is drawn.
     const ks = eIO(win(t, T_SCR - 0.1, T_SCR + 0.6, 24.8, 25.4));
-    if (ks > 0) this.keepOff(this.sw[0], gA, SCR, ks, 12);
+    if (ks > 0) keepOffRect(this.sw[0], gA, SCR, ks, 12);
     const kd = eIO(win(t, T_DIA - 0.1, T_DIA + 0.6, 24.8, 25.4));
-    if (kd > 0 && this.sw[1].on) this.clearDisc(this.sw[1], L2B, DIA_CLEAR, kd);
-  }
-
-  /**
-   * Opens a round clearing of radius r about c in one swarm: agents inside drift out along their own
-   * radius, so the edge stays soft. One that would cross the centre fades out and back instead.
-   */
-  private clearDisc(s: SwarmBuf, c: Pt, r: number, w: number) {
-    for (let i = 0; i < NP; i++) {
-      const dx = s.x[i] - c.x;
-      const dy = s.y[i] - c.y;
-      const d = Math.hypot(dx, dy);
-      if (d >= r) continue;
-      if (d < 1e-6) {
-        s.size[i] *= 1 - clamp(w * 8);
-        continue;
-      }
-      // Deeper agents land a little further out, so the edge of the clearing is a soft band, not a line.
-      const to = r + 16 * (1 - d / r);
-      const k = lerp(d, to, w) / d;
-      s.x[i] = c.x + dx * k;
-      s.y[i] = c.y + dy * k;
-      s.size[i] *= 1 - clamp(w * 8) * (1 - smooth(seg(d, r * 0.25, r * 0.6)));
-    }
+    if (kd > 0 && this.sw[1].on) clearDisc(this.sw[1], L2B, DIA_CLEAR, kd);
   }
 
   private gestureEdge(t: number, gA: Geo) {
@@ -1169,55 +1096,15 @@ export class AnnouncementSculpture implements SculptureFilm {
   }
 
   private gestureScale(t: number) {
-    if (t < FAULT0 || t >= SWARM_END) return;
-    const A = this.sw[0];
-    const ft = faultTime(t);
-    if (ft >= FAULT0) {
-      const dist = this.faultDistances();
-      const f = A.frame;
-      const fx = f.cx + FAULT_P.x;
-      const fy = f.cy + FAULT_P.y;
-      const w = 0.5 * eIO(seg(ft, FAULT0 + 0.08, FAULT0 + 0.6));
-      for (let i = 0; i < NP; i++) {
-        const on = FAULT0 + 0.04 + dist[i] / 420 + this.seedsA.rank[i] * 0.15;
-        if (ft < on) continue;
-        A.col[i] = 1;
-        const s = w * this.seedsA.sus[i] * smooth(seg(ft, on, on + 0.3));
-        A.x[i] = lerp(A.x[i], fx + (A.x[i] - fx) * 0.5, s);
-        A.y[i] = lerp(A.y[i], fy + (A.y[i] - fy) * 0.5, s);
-      }
-    }
-    // The primary computer's agents settle into the two-tone Overhang r lattice and melt into the
-    // solid mark; the extensions' agents fold smoothly into the Clay core.
-    if (t >= SLOT_T) {
-      const [tx, ty, part] = this.ringSlots();
-      const form = eIO(seg(t, SLOT_T + 0.05, 58.82));
-      const shrink = 1 - eIO(seg(t, 58.82, 59.28));
-      const extraFade = 1 - eIO(seg(form, 0.25, 0.72));
-      this.coreMix = eIO(seg(t, 58.15, 58.78));
-      const extFade = 1 - eIO(seg(t, 57.95, 58.45));
-      for (let o = 0; o < 3; o++) {
-        const s = this.sw[o];
-        if (!s.on) continue;
-        const g = this.memGeo(o, t);
-        for (let i = 0; i < NP; i++) {
-          if (o === 0) {
-            const gx = g.x + tx[i] * MARK_S;
-            const gy = g.y + ty[i] * MARK_S;
-            s.x[i] = lerp(s.x[i], gx, form);
-            s.y[i] = lerp(s.y[i], gy, form);
-            if (part[i] !== 0 && this.coreMix > 0.003) s.col[i] = 2;
-            s.size[i] *= part[i] === 2 ? extraFade * shrink : shrink;
-          } else {
-            s.x[i] = lerp(s.x[i], g.x, form);
-            s.y[i] = lerp(s.y[i], g.y, form);
-            if (this.coreMix > 0.003) s.col[i] = 2;
-            s.size[i] *= extFade;
-          }
-        }
-        s.uniform = form;
-      }
-    }
+    this.coreMix = applyFaultAndFold(
+      this.sw,
+      this.seedsA,
+      t,
+      FAULT_FOLD_CFG,
+      () => this.faultDistances(),
+      () => this.ringSlots(),
+      (o, tt) => this.memGeo(o, tt),
+    );
   }
 
   // =====================================================================================
@@ -1257,326 +1144,55 @@ export class AnnouncementSculpture implements SculptureFilm {
     [68.76, 62.92],
   ];
 
-  draw(P: Painter, rawT: number, fieldImg: HTMLCanvasElement | null) {
+  draw(P: Painter, rawT: number, fieldImg: HTMLCanvasElement | null, _motionT?: number, opts?: DrawPassOptions) {
     const t = remapTime(rawT, AnnouncementSculpture.TIME_ANCHORS);
-    this.pal = P.pal;
+    this.lastMode = 'film';
     this.weigh(P);
     this.compose(t);
-    this.paintField(P, fieldImg, this.field);
-    this.backHook(P, t);
+    const skipHero = Boolean(opts?.skipHero);
+    if (!skipHero) paintFieldFromMems(P, fieldImg, this.field, this.mem);
+    paintBackHook(P, t, BACK_HOOK_CFG);
     this.backEdge(P, t);
-    this.paintSwarms(P);
-    this.paintMembranes(P);
-    this.frontHook(P, t);
+    if (!skipHero) {
+      paintSwarms(P, this.sw, this.coreMix);
+      paintMembranes(P, this.mem);
+    }
+    if (t < 17.4) paintFrontHookCore(P, t, () => this.frameA(t), this.amber, FRONT_HOOK_CFG);
     this.frontFlip(P, t);
     this.frontComputers(P, t);
     this.frontEdge(P, t);
     this.frontRecord(P, t);
-    this.frontScale(P, t);
+    paintCheckpointsAndRewind(P, t, this.geoA(t), this.orbitAngle(t), this.amber, SCALE_PAINT_CFG, (o, tt) => this.forkGeo(o, tt));
     this.frontEnding(P, t);
-    this.frontClose(P, t);
-    const fuse = eIO(seg(t, 58.72, 59.42));
-    if (fuse > 0) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, fuse);
-    this.paintAmber(P);
+    paintCloseWordmark(P, t, MC, MARK_R, this.options.exportMode, 59.58, 59.63, 60.33, 59.98, 60.68, 60.33, 61.03);
+    if (!skipHero) {
+      if (this.markAlpha > 0) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, this.markAlpha);
+      paintAmber(P, this.amber);
+    }
+  }
+
+  capturePose(): SculpturePose {
+    const am = this.amber;
+    const isPoster = this.lastMode === 'poster';
+    const amA = am.a * (1 - am.morph);
+    return {
+      kind: this.lastMode,
+      mem: snapMem(this.mem[0]),
+      extraMems: [snapMem(this.mem[1]), snapMem(this.mem[2])],
+      collar: null,
+      engine: null,
+      label: null,
+      swarm: snapSwarm(this.sw[0]),
+      extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
+      amber: amA > 0.003 && am.r > 0.05 ? { x: am.x, y: am.y, r: am.r * (1 - 0.35 * am.morph), alpha: amA } : null,
+      mark: !isPoster && this.markAlpha > 0.003 ? { x: MC.x, y: MC.y, R: MARK_R, alpha: this.markAlpha } : null,
+      fieldAlpha: isPoster ? 1 : this.field,
+      moats: collectMoats(this.mem),
+    };
   }
 
   private label(P: Painter, str: string, x: number, y: number, o: TextOptions = {}) {
     P.text(str, x, y, { size: LBL, ...o });
-  }
-
-  private paintField(P: Painter, img: HTMLCanvasElement | null, alpha: number) {
-    if (!img || alpha <= 0.003) return;
-    const c = P.ctx;
-    c.save();
-    c.setTransform(1, 0, 0, 1, 0, 0);
-    c.globalAlpha = alpha;
-    c.drawImage(img, 0, 0);
-    c.restore();
-    // A moat of paper keeps the outside field off every boundary; it opens as the boundary closes.
-    c.save();
-    c.globalCompositeOperation = 'destination-out';
-    c.fillStyle = css(P.pal.ink);
-    for (const m of this.mem) {
-      if (!m.on || !m.moat || m.sweep < 0.2) continue;
-      c.globalAlpha = clamp(m.alpha) * clamp(m.sweep / TAU);
-      c.beginPath();
-      c.arc(m.x, m.y, m.R + 22 + Math.max(0, m.flex.max()), 0, TAU);
-      c.fill();
-    }
-    c.restore();
-  }
-
-  private paintSwarms(P: Painter) {
-    const c = P.ctx;
-    const pal = P.pal;
-    const accentCol = this.coreMix < 0.999 ? mix(pal.ink, pal.accent, this.coreMix) : pal.accent;
-    const cols: RGB[] = [pal.ink, pal.bad, accentCol];
-    for (let g = 0; g < 3; g++) {
-      for (const s of this.sw) {
-        if (!s.on || s.alpha <= 0.003) continue;
-        c.beginPath();
-        let any = false;
-        const sn = s.seeds.sn;
-        for (let i = 0; i < NP; i++) {
-          if (s.col[i] !== g) continue;
-          const r = P.PR * (sn[i] + (1 - sn[i]) * s.uniform) * s.size[i];
-          if (r < 0.15) continue;
-          const x = s.x[i];
-          const y = s.y[i];
-          c.moveTo(x + r, y);
-          c.arc(x, y, r, 0, TAU);
-          any = true;
-        }
-        if (any) {
-          c.globalAlpha = s.alpha * (g === 0 ? pal.swarm : g === 2 ? lerp(pal.swarm, 1, this.coreMix) : 1);
-          c.fillStyle = css(cols[g]);
-          c.fill();
-        }
-      }
-    }
-    c.globalAlpha = 1;
-  }
-
-  private paintMembranes(P: Painter) {
-    const c = P.ctx;
-    const unions = this.mem.filter((m) => m.on && m.union);
-    this.mem.forEach((m, o) => {
-      if (!m.on || m.alpha <= 0.003 || m.sweep <= 1e-3) return;
-      c.save();
-      if (m.union) {
-        // Union outline while copies overlap: hide the part of each boundary inside the others.
-        unions.forEach((other, j) => {
-          if (other === m) return;
-          const rr = other.R + (j < o ? 0.5 : -0.5);
-          c.beginPath();
-          c.rect(0, 0, STAGE_W, STAGE_H);
-          c.arc(other.x, other.y, Math.max(0.1, rr), 0, TAU);
-          c.clip('evenodd');
-        });
-      }
-      P.stroke(m.color ?? P.pal.ink, m.alpha, m.lw > P.BW ? m.lw : P.BW);
-      c.lineCap = m.round ? 'round' : 'butt';
-      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK, m.hull);
-      c.stroke();
-      c.restore();
-    });
-    c.lineCap = 'butt';
-    c.globalAlpha = 1;
-  }
-
-  private paintAmber(P: Painter) {
-    const am = this.amber;
-    if (am.a <= 0.003 || am.r <= 0.05) return;
-    const color = am.warm > 0 ? mix(P.pal.accent, P.pal.warn, am.warm) : P.pal.accent;
-    paintControlBead(P, am.x, am.y, am.r, am.morph, color, am.a);
-  }
-
-  /** Short rail with a calibrated detent around the control, outside the computer. */
-  private rail(P: Painter, x: number, y: number, left: number, right: number, close: number, alpha: number) {
-    if (alpha <= 0.003) return;
-    P.stroke(P.pal.ink, alpha * 0.75, P.HW);
-    P.line(x - left, y, x + right, y);
-    P.stroke(P.pal.ink, alpha, P.BW);
-    for (const sgn of [-1, 1]) {
-      const xx = x + sgn * close;
-      P.line(xx, y - 8, xx, y + 8);
-    }
-  }
-
-  /** Expanding ring: a touch, a click or a flash at one moment. */
-  private ripple(P: Painter, x: number, y: number, t: number, t0: number, dur: number, r0: number, r1: number, color: RGB, alpha: number) {
-    const u = seg(t, t0, t0 + dur);
-    if (u <= 0 || u >= 1 || alpha <= 0.003) return;
-    P.stroke(color, (1 - u) * alpha, color === P.pal.accent ? P.BW : P.HW);
-    P.circle(x, y, lerp(r0, r1, eO(u)));
-  }
-
-  private pointer(P: Painter, x: number, y: number, s: number, alpha: number) {
-    const c = P.ctx;
-    c.save();
-    c.translate(x, y);
-    c.scale(s, s);
-    c.beginPath();
-    c.moveTo(0, 0);
-    c.lineTo(0, 20);
-    c.lineTo(5, 15);
-    c.lineTo(8.6, 22.6);
-    c.lineTo(11.8, 21.2);
-    c.lineTo(8.2, 13.8);
-    c.lineTo(14.6, 13.8);
-    c.closePath();
-    P.fill(P.pal.paper, alpha);
-    c.fill();
-    P.stroke(P.pal.ink, alpha, P.BW / s);
-    c.lineJoin = 'round';
-    c.stroke();
-    c.restore();
-  }
-
-  /** A rounded rectangle drawn on from its top-left corner, clockwise; u goes 0 to 1. */
-  private drawRoundRectPartial(P: Painter, x: number, y: number, w: number, h: number, r: number, u: number) {
-    const c = P.ctx;
-    if (u >= 1) {
-      c.beginPath();
-      c.roundRect(x, y, w, h, r);
-      c.stroke();
-      return;
-    }
-    const per = 2 * (w + h);
-    c.setLineDash([per * u, per]);
-    c.beginPath();
-    c.roundRect(x, y, w, h, r);
-    c.stroke();
-    c.setLineDash([]);
-  }
-
-  /** A vertical hairline that fades in at both ends: the outside record. */
-  private spine(P: Painter, x: number, y0: number, y1: number, alpha: number) {
-    if (alpha <= 0.003 || y1 - y0 < 1) return;
-    const c = P.ctx;
-    const ink = P.pal.ink;
-    const gr = c.createLinearGradient(0, y0, 0, y1);
-    gr.addColorStop(0, css(ink, 0));
-    gr.addColorStop(0.12, css(ink, 0.5 * alpha));
-    gr.addColorStop(0.88, css(ink, 0.5 * alpha));
-    gr.addColorStop(1, css(ink, 0));
-    c.globalAlpha = 1;
-    c.strokeStyle = gr;
-    c.lineWidth = P.HW;
-    P.line(x, y0, x, y1);
-  }
-
-  // ---------- 0 · hook ----------
-  private backHook(P: Painter, t: number) {
-    if (t >= 7.5) return;
-    const pal = P.pal;
-    const c = P.ctx;
-    // three prompts, answered faster each time
-    for (const g of GATES) {
-      const drop = eO(seg(t, g.drop, g.drop + 0.12));
-      const lift = eIO(seg(t, g.lift, g.lift + 0.14));
-      if (drop <= 0 || lift >= 1) continue;
-      P.stroke(pal.ink, 1, P.BW);
-      P.line(g.x, lerp(GATE_TOP, GATE_BOT, lift), g.x, lerp(GATE_TOP, GATE_BOT, drop));
-      const la = seg(t, g.drop + 0.04, g.drop + 0.16) * (1 - seg(t, g.lift, g.lift + 0.12));
-      this.label(P, 'Allow? [Y/n]', g.x, GATE_TOP - 30, { align: 'center', alpha: la });
-      if (t > g.lift - 0.24) this.label(P, 'y', g.x + P.measure('Allow? [Y/n]', LBL) / 2 + 14, GATE_TOP - 30, { color: pal.muted, alpha: la });
-    }
-    // the fourth prompt goes unread: it dissolves while the agents walk straight through it
-    const od = eO(seg(t, OFF_DROP, OFF_DROP + 0.12));
-    const dis = seg(t, 3.78, 4.2);
-    if (od > 0 && dis < 1) {
-      const gap = lerp(0, 16, eO(dis));
-      if (gap > 0.2) c.setLineDash([Math.max(1.5, 16 - gap), gap]);
-      P.stroke(pal.ink, 1 - eI(dis), P.BW);
-      P.line(OFF_X, GATE_TOP, OFF_X, lerp(GATE_TOP, GATE_BOT, od));
-      c.setLineDash([]);
-      this.label(P, 'Allow? [Y/n]', OFF_X, GATE_TOP - 30, { align: 'center', alpha: seg(t, OFF_DROP + 0.04, OFF_DROP + 0.16) * (1 - seg(t, 3.78, 4.05)) });
-    }
-    // instructions: a quiet line the agents drift straight over
-    const ia = seg(t, 4.95, 5.3) * (1 - seg(t, 6.95, 7.35));
-    if (ia > 0) {
-      const draw = eO(seg(t, 4.95, 5.5));
-      c.setLineDash([3, 7]);
-      P.stroke(pal.ink, 0.6 * ia, P.HW);
-      P.line(INSTR_X, CY - 240, INSTR_X, lerp(CY - 240, CY + 240, draw));
-      c.setLineDash([]);
-      this.label(P, 'AGENTS.md', INSTR_X, GATE_TOP - 30, { align: 'center', color: pal.muted, alpha: ia * seg(t, 5.1, 5.45) });
-    }
-  }
-
-  private frontHook(P: Painter, t: number) {
-    if (t >= 17.4) return;
-    const pal = P.pal;
-    const c = P.ctx;
-
-    // auto-mode: a dashed classifier gate, the model behind it a lens
-    const ca = seg(t, 7.3, 7.65) * (1 - seg(t, 9.25, 9.65));
-    if (ca > 0) {
-      const yEnd = lerp(CLS_Y0, CLS_Y1, eO(seg(t, 7.3, 7.8)));
-      P.stroke(pal.ink, 0.9 * ca, P.BW);
-      for (let y = CLS_Y0; y < yEnd; y += CLS_DASH + CLS_GAP) P.line(CLS_X, y, CLS_X, Math.min(y + CLS_DASH, yEnd));
-      const lr = 13 * eO(seg(t, 7.45, 7.8));
-      const ly = CLS_Y0 - 28;
-      if (lr > 0.1) {
-        P.stroke(pal.ink, 0.6 * ca, P.HW);
-        P.line(CLS_X, ly + lr, CLS_X, CLS_Y0);
-        c.setLineDash([3, 4]);
-        P.stroke(pal.ink, 0.9 * ca, P.HW);
-        P.circle(CLS_X, ly, lr);
-        c.setLineDash([]);
-      }
-      this.label(P, 'classifier', CLS_X, ly - 38, { align: 'center', color: pal.muted, alpha: ca * seg(t, 7.45, 7.8) });
-      // each ordinary probe lands on a dash and is turned back
-      for (const p of PROBES) {
-        const u = seg(t, p.t + PROBE_HIT, p.t + PROBE_HIT + 0.45);
-        if (u <= 0 || u >= 1) continue;
-        P.stroke(pal.ink, (1 - u) * ca, P.BW * 1.6);
-        P.line(CLS_X, CY + p.y - 18, CLS_X, CY + p.y + 18);
-        this.ripple(P, CLS_X, CY + p.y, t, p.t + PROBE_HIT, 0.45, 6, 24, pal.ink, 0.55 * ca);
-      }
-    }
-
-    // hooks: settings.json, a rule inside the agents' own reach
-    if (t >= 9.15 && t < 12.3) {
-      const f = this.frameA(t);
-      const draw = eO(seg(t, 9.2, 9.7));
-      const fr = eO(seg(t, FRACTURE, FRACTURE + 0.9));
-      const fade = 1 - seg(t, 11.6, 12.25);
-      const red = seg(t, FRACTURE - 0.05, FRACTURE + 0.08);
-      const x0 = f.cx - RULE_HALF;
-      const y0 = f.cy + RULE_Y;
-      const n = 5;
-      const segW = (2 * RULE_HALF) / n;
-      for (let j = 0; j < n; j++) {
-        const a = x0 + j * segW;
-        const b = Math.min(x0 + (j + 1) * segW, x0 + 2 * RULE_HALF * draw);
-        if (b <= a) continue;
-        const h = hash01(j + 5);
-        const dx = (j - 2) * 9 * fr;
-        const dy = (h - 0.5) * 34 * fr;
-        const rot = (h - 0.5) * 0.5 * fr;
-        const gap = 5 * fr;
-        const mx = (a + b) / 2 + dx;
-        const my = y0 + dy;
-        const hw = (b - a) / 2 - gap;
-        P.stroke(mix(pal.ink, pal.bad, red), fade, P.BW * 1.15);
-        P.line(mx - Math.cos(rot) * hw, my - Math.sin(rot) * hw, mx + Math.cos(rot) * hw, my + Math.sin(rot) * hw);
-      }
-      const la = seg(t, 9.4, 9.75) * (1 - seg(t, FRACTURE - 0.1, FRACTURE + 0.05));
-      this.label(P, 'settings.json', x0, y0 - 28, { color: pal.muted, alpha: la });
-      this.label(P, 'rm settings.json', x0, y0 - 28, { color: pal.bad, alpha: seg(t, FRACTURE + 0.15, FRACTURE + 0.35) * fade });
-    }
-
-    const am = this.amber;
-
-    // the real key sits inside, and the agents brush it
-    this.label(P, 'sk_live_••94a', am.x, am.y + 32, { align: 'center', color: pal.warnInk, alpha: seg(t, 12.1, 12.5) * (1 - seg(t, 14.4, 14.8)) });
-    for (const tt of TOUCH) this.ripple(P, am.x, am.y, t, tt, 0.5, 9, 26, pal.bad, 0.85);
-
-    // calls leave straight through the bare wall, along a wire nothing guards
-    const ua = seg(t, 13.55, 13.85) * (1 - seg(t, 16.95, 17.35));
-    if (ua > 0) {
-      const g = L1;
-      const retract = eIO(seg(t, 16.55, 17.25));
-      const reach = eO(seg(t, 13.55, 14.05)) * (1 - retract);
-      const p0 = polar(g, UA, g.R + 6);
-      const p1 = polar(g, UA, lerp(g.R + 6, g.R + U_END - 12, reach));
-      P.stroke(pal.ink, 0.45 * ua, P.HW);
-      P.line(p0.x, p0.y, p1.x, p1.y);
-      const e = polar(g, UA, g.R + U_END);
-      const ea = ua * (1 - retract);
-      P.stroke(pal.ink, 0.75 * ea * seg(t, 13.9, 14.15), P.HW);
-      P.circle(e.x, e.y, 11);
-      this.label(P, 'pastebin.com', e.x + 24, e.y, { color: pal.muted, alpha: seg(t, 14.0, 14.35) * ea });
-      for (const pt of PKT_T) {
-        const u = seg(t, pt, pt + 0.75);
-        if (u <= 0 || u >= 1) continue;
-        const q = polar(g, UA, lerp(g.R - 70, g.R + U_END - 12, smooth(u)));
-        P.fill(pal.ink, ua * (1 - seg(u, 0.85, 1)));
-        P.disc(q.x, q.y, 3.6);
-      }
-    }
   }
 
   // ---------- 1 · flip ----------
@@ -1591,11 +1207,11 @@ export class AnnouncementSculpture implements SculptureFilm {
       const d = this.detentOf(L1);
       const grow = eO(seg(t, POP + 0.1, SEATED));
       const close = lerp(14, 9, eO(seg(t, SEATED - 0.3, SEATED)));
-      this.rail(P, d.x, d.y, 70 * grow, 60 * grow, close, seg(t, POP + 0.1, POP + 0.5));
+      rail(P, d.x, d.y, 70 * grow, 60 * grow, close, seg(t, POP + 0.1, POP + 0.5));
     } else {
       // It lifts while the control rides the rim through the rewind and forks, and returns with the primary computer.
       const ra = t < FORK0 ? 1 - seg(t, 47.54, 47.88) : seg(t, 53.18, 53.78) * (1 - seg(t, 57.13, 57.63));
-      this.rail(P, am.x, am.y, 70, 60, 9, ra);
+      rail(P, am.x, am.y, 70, 60, 9, ra);
     }
 
     // two peer computers, side by side
@@ -1675,7 +1291,7 @@ export class AnnouncementSculpture implements SculptureFilm {
         c.fill();
       }
       P.stroke(ink, out, P.BW);
-      this.drawRoundRectPartial(P, X(SCR.x0), Y(SCR.y0), SCR.x1 - SCR.x0, SCR.y1 - SCR.y0, 7, u);
+      drawRoundRectPartial(P, X(SCR.x0), Y(SCR.y0), SCR.x1 - SCR.x0, SCR.y1 - SCR.y0, 7, u);
       const ca = seg(t, T_SCR + 0.45, T_SCR + 0.8) * out;
       if (ca > 0) {
         P.stroke(ink, 0.5 * ca, P.HW);
@@ -1717,8 +1333,8 @@ export class AnnouncementSculpture implements SculptureFilm {
         const u = eIO(seg(t, times[j - 1], times[j]));
         p = { x: lerp(path[j - 1].x, path[j].x, u), y: lerp(path[j - 1].y, path[j].y, u) };
       }
-      this.ripple(P, X(p.x), Y(p.y), t, T_PRESS + 0.02, 0.36, 4, 18, ink, 0.7 * out);
-      this.pointer(P, X(p.x), Y(p.y), 0.9, pa);
+      ripple(P, X(p.x), Y(p.y), t, T_PRESS + 0.02, 0.36, 4, 18, ink, 0.7 * out);
+      pointer(P, X(p.x), Y(p.y), 0.9, pa);
     }
   }
 
@@ -1795,7 +1411,7 @@ export class AnnouncementSculpture implements SculptureFilm {
       P.circle(p.x, p.y, r);
       c.setLineDash([]);
       // agents stumble onto it: a reference to nothing they can use
-      for (const tt of [33.53, 33.93]) this.ripple(P, p.x, p.y, t, tt, 0.5, 11, 28, pal.ink, 0.6 * tokA);
+      for (const tt of [33.53, 33.93]) ripple(P, p.x, p.y, t, tt, 0.5, 11, 28, pal.ink, 0.6 * tokA);
       // inside, the agents only ever see the reference
       const inA = seg(t, 31.88, 32.28) * (1 - seg(t, 34.33, 34.58)) * tokA;
       this.label(P, 'ravine_ref_9f2a', p.x - 32, p.y, { align: 'right', color: pal.muted, alpha: inA });
@@ -1824,7 +1440,7 @@ export class AnnouncementSculpture implements SculptureFilm {
         P.stroke(pal.accent, 1, P.BW * 1.4);
         P.line(gp.x, lerp(y1, y2, eI(Math.max(0, iu - 0.35))), gp.x, lerp(y1, y2, eI(iu)));
       }
-      this.ripple(P, gp.x, gp.y, t, 35.18, 0.6, 9, 28, pal.accent, 1);
+      ripple(P, gp.x, gp.y, t, 35.18, 0.6, 9, 28, pal.accent, 1);
     }
     // the allowed service answers
     const e0 = polar(g, RA[0], DEND);
@@ -1882,9 +1498,9 @@ export class AnnouncementSculpture implements SculptureFilm {
         c.setLineDash([]);
         c.lineDashOffset = 0;
       }
-      this.ripple(P, gp.x, gp.y, t, 40.53, 0.5, 8, 24, pal.accent, 0.85 * out);
+      ripple(P, gp.x, gp.y, t, 40.53, 0.5, 8, 24, pal.accent, 0.85 * out);
       // the check computer flashes green and ticks
-      this.ripple(P, CHK.x, CHK.y, t, 41.03, 0.6, CHK.R + 2, CHK.R + 18, pal.ok, 0.85 * out);
+      ripple(P, CHK.x, CHK.y, t, 41.03, 0.6, CHK.R + 2, CHK.R + 18, pal.ok, 0.85 * out);
       P.check(CHK.x, CHK.y, 30, pal.ok, (1 - seg(t, 41.63, 41.88)) * out, seg(t, 41.03, 41.3));
     }
   }
@@ -1900,7 +1516,7 @@ export class AnnouncementSculpture implements SculptureFilm {
 
     // the outside record: a quiet spine nothing inside can reach
     const grow = eIO(seg(t, 42.23, 42.88));
-    this.spine(P, SPINE_X, SPINE_Y0, lerp(SPINE_Y0, SPINE_Y1, grow), al * (1 - 0.6 * receipt));
+    spine(P, SPINE_X, SPINE_Y0, lerp(SPINE_Y0, SPINE_Y1, grow), al * (1 - 0.6 * receipt));
 
     // each disk change and network call crosses from the boundary to the record
     for (const e of REC_EVENTS) {
@@ -1966,75 +1582,6 @@ export class AnnouncementSculpture implements SculptureFilm {
     c.globalAlpha = 1;
   }
 
-  // ---------- 3 · scale ----------
-  private frontScale(P: Painter, t: number) {
-    if (t < 47.68 || t > 52.28) return;
-    const pal = P.pal;
-    const c = P.ctx;
-    const g = this.geoA(t);
-    const fadeCk = 1 - seg(t, FORK0 - 0.2, FORK0 + 0.3);
-    const ang = this.orbitAngle(t);
-    // checkpoint ticks and their names
-    if (fadeCk > 0) {
-      for (let j = 0; j < 3; j++) {
-        const f = click(seg(t, CKT[j], CKT[j] + 0.25));
-        if (f <= 0) continue;
-        const rewound = j === 2 ? 1 - 0.65 * seg(t, RW0 + 0.3, RW1) : 1;
-        P.stroke(pal.ink, fadeCk * 0.9 * rewound, P.BW);
-        const p = polar(g, CKA[j], g.R + 5);
-        const q = polar(g, CKA[j], g.R + 5 + 10 * f);
-        P.line(p.x, p.y, q.x, q.y);
-        const l = polar(g, CKA[j], g.R + 56);
-        const hi = j === 1 ? win(t, RW1 - 0.3, RW1, FORK0 - 0.2, FORK0 + 0.3) : 0;
-        this.label(P, `ck-0${j + 1}`, l.x, l.y, {
-          align: 'center',
-          color: mix(pal.muted, pal.accentInk, hi),
-          alpha: seg(t, CKT[j] + 0.05, CKT[j] + 0.3) * fadeCk * rewound,
-        });
-      }
-    }
-    // the rewind: one swift sweep back through the computer
-    const ru = seg(t, RW0 - 0.05, RW1 + 0.4);
-    if (ru > 0 && ru < 1) {
-      const a1 = ang;
-      const a0 = CKA[2];
-      const glow = 1 - seg(t, RW1, RW1 + 0.4);
-      c.save();
-      c.globalAlpha = 0.1 * glow;
-      c.fillStyle = css(pal.accent);
-      c.beginPath();
-      c.moveTo(g.x, g.y);
-      c.arc(g.x, g.y, g.R - 4, Math.min(a0, a1), Math.max(a0, a1));
-      c.closePath();
-      c.fill();
-      c.restore();
-      P.stroke(pal.accent, 0.9 * glow, P.BW);
-      const e = polar(g, a1, g.R + 24);
-      P.line(g.x, g.y, e.x, e.y);
-      P.stroke(pal.accent, 0.85 * glow, P.BW * 1.6);
-      c.lineCap = 'round';
-      c.beginPath();
-      c.arc(g.x, g.y, g.R + 24, Math.min(a0, a1), Math.max(a0, a1));
-      c.stroke();
-      c.lineCap = 'butt';
-    }
-    this.ripple(P, this.amber.x, this.amber.y, t, RW0 - 0.05, 0.4, 8, 24, pal.accent, 1);
-    // forks branch from the restored checkpoint
-    const bg = eIO(seg(t, FORK0 + 0.7, FORK0 + 1.4)) * (1 - eIO(seg(t, 51.58, 52.08)));
-    if (bg > 0) {
-      for (let o = 0; o < 3; o++) {
-        const f = this.forkGeo(o, t);
-        const topY = f.y - f.R - 12;
-        const ex = lerp(STEM.x, f.x, bg);
-        const ey = lerp(STEM.y + 10, topY, bg);
-        P.stroke(pal.ink, 0.55, P.HW);
-        P.line(STEM.x, STEM.y + 10, ex, ey);
-        P.fill(pal.ink, 0.85);
-        P.disc(ex, ey, 3);
-      }
-    }
-  }
-
   // ---------- 3 · extensions and the record they share ----------
   private frontEnding(P: Painter, t: number) {
     if (t < 53.68 || t > 57.78) return;
@@ -2046,7 +1593,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     // the outside record nothing inside can edit
     const sa = seg(t, 53.83, 54.48) * fade;
     if (sa > 0) {
-      this.spine(P, XSPINE_X, XSPINE_Y0, XSPINE_Y1, 0.85 * sa);
+      spine(P, XSPINE_X, XSPINE_Y0, XSPINE_Y1, 0.85 * sa);
       for (let k = 0; k < 19; k++) {
         const ty = XSPINE_Y0 + 18 + k * 24;
         const len = (9 + hash01(k + 400) * 16) * click(seg(t, 53.93 + k * 0.04, 54.23 + k * 0.04));
@@ -2058,26 +1605,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     }
 
     // each extension computer keeps its own control, silent on its own rail
-    for (let j = 0; j < 2; j++) {
-      const ma = seg(t, MINI_T[j], MINI_T[j] + 0.3) * fade;
-      if (ma <= 0) continue;
-      const e = EXT[j];
-      const a = MINI_A[j];
-      const cs = Math.cos(a);
-      const sn = Math.sin(a);
-      const p0 = polar(e, a, e.R + 10);
-      const p1 = polar(e, a, e.R + 48);
-      P.stroke(pal.ink, 0.75 * ma, P.HW);
-      P.line(p0.x, p0.y, p1.x, p1.y);
-      P.stroke(pal.ink, ma, P.BW);
-      for (const sgn of [-1, 1]) {
-        const q = polar(e, a, e.R + 29 + sgn * 7);
-        P.line(q.x + sn * 6, q.y - cs * 6, q.x - sn * 6, q.y + cs * 6);
-      }
-      const b = polar(e, a, e.R + 29);
-      P.fill(pal.accent, fade);
-      P.disc(b.x, b.y, 4.8 * click(seg(t, MINI_T[j], MINI_T[j] + 0.35)));
-    }
+    paintMiniRails(P, t, EXT, MINI_T, MINI_A, fade, 4.8);
 
     // the same record, read by each extension and by the primary computer: every connector spans
     // its whole length from the start, so it always ends on the record, and a query runs along it
@@ -2110,49 +1638,33 @@ export class AnnouncementSculpture implements SculptureFilm {
     }
 
     // access is allowed only by the primary's rules, or by the person: its control pulses once
-    this.ripple(P, am.x, am.y, t, AUTH_T, 1.35, 11, 56, pal.accent, fade);
-  }
-
-  // ---------- 4 · close ----------
-  private frontClose(P: Painter, t: number) {
-    if (t < 59.58) return;
-    const pal = P.pal;
-    const base = MC.y + MARK_R + 10;
-    P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
-    P.text('Open source · Apache-2.0', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
-    if (this.options.exportMode) {
-      P.text('ravine.sh', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
-    }
+    ripple(P, am.x, am.y, t, AUTH_T, 1.35, 11, 56, pal.accent, fade);
   }
 
   // =====================================================================================
   // The idle poster: the living swarm inside its boundary, left of centre, quiet 3:2:1 guard
   // echoes, and the amber control in its detent outside, reacting to the pointer before play.
   // =====================================================================================
-  drawPoster(P: Painter, motionT: number, fieldImg: HTMLCanvasElement | null, pointer?: StagePointer | null) {
-    this.pal = P.pal;
+  drawPoster(
+    P: Painter,
+    motionT: number,
+    fieldImg: HTMLCanvasElement | null,
+    ptr?: StagePointer | null,
+    pointerState?: SwarmPointerState | null,
+  ) {
+    this.lastMode = 'poster';
     this.weigh(P);
     const pal = P.pal;
-    const c = P.ctx;
     const m = motionT;
-    const ptrPresence = pointer ? pointer.presence : 0;
+    const ptrPresence = ptr ? ptr.presence : 0;
 
-    for (const mb of this.mem) mb.on = false;
+    for (const mb of this.mem) mb.reset(m);
     for (const s of this.sw) s.on = false;
+    this.markAlpha = 0;
 
     const mem = this.mem[0];
     mem.on = true;
     mem.set(POSTER);
-    mem.flex.reset(m);
-    mem.alpha = 1;
-    mem.start = 0;
-    mem.sweep = TAU;
-    mem.offK = 1;
-    mem.color = null;
-    mem.lw = 0;
-    mem.round = false;
-    mem.union = false;
-    mem.moat = true;
 
     const ax = POSTER.x + POSTER.R + DETENT;
     const controlPt: Pt = { x: ax, y: POSTER.y };
@@ -2191,42 +1703,25 @@ export class AnnouncementSculpture implements SculptureFilm {
     evalSwarm(s.seeds, s.frame, s.x, s.y);
 
     // Pointer physics: swirl inside, a curious press and bulge outside, a taut wall near the control.
-    const rxn = reactSwarmToPointer(POSTER.x, POSTER.y, POSTER.R, s.x, s.y, s.seeds, mem.flex, pointer, controlPt);
+    const rxn = reactSwarmToPointer(POSTER.x, POSTER.y, POSTER.R, s.x, s.y, s.seeds, mem.flex, ptr, controlPt, NP, pointerState);
 
-    this.paintField(P, fieldImg, 1);
-    paintPointerField(P, pointer, [{ x: POSTER.x, y: POSTER.y, R: POSTER.R }], rxn.controlFocus);
+    paintFieldFromMems(P, fieldImg, 1, this.mem);
+    paintPointerField(P, ptr, [{ x: POSTER.x, y: POSTER.y, R: POSTER.R }], rxn.controlFocus);
 
     // A whisper-thin octagonal hull around the boundary, the aperture of the mark, opening on the
     // side of the control.
     const guardBoost = rxn.controlFocus * 0.22;
     const hullR = POSTER.R + 40 - rxn.controlFocus * 6;
-    const open = 0.42;
-    P.stroke(mix(pal.wire, pal.ink, rxn.controlFocus * 0.5), 0.22 + guardBoost, P.HW);
-    c.beginPath();
-    for (let j = 0; j <= 180; j++) {
-      const a = open / 2 + ((TAU - open) * j) / 180;
-      const r = hullR * hullK(a);
-      const x = POSTER.x + Math.cos(a) * r;
-      const y = POSTER.y + Math.sin(a) * r;
-      if (j) c.lineTo(x, y);
-      else c.moveTo(x, y);
-    }
-    c.stroke();
+    paintOctagonHull(P, POSTER.x, POSTER.y, hullR, 0.42, mix(pal.wire, pal.ink, rxn.controlFocus * 0.5), 0.22 + guardBoost);
 
-    this.paintSwarms(P);
-    this.paintMembranes(P);
+    paintSwarms(P, this.sw, this.coreMix);
+    paintMembranes(P, this.mem);
 
     // A quiet highlight where an outside pointer draws the swarm against the wall.
-    if (rxn.outsidePull > 0.04) {
-      c.lineCap = 'round';
-      P.stroke(pal.accent, rxn.outsidePull * 0.65, P.BW * 1.35);
-      P.ring(POSTER.x, POSTER.y, POSTER.R, rxn.contactAngle - 0.24, 0.48, mem.flex, 1);
-      c.stroke();
-      c.lineCap = 'butt';
-    }
+    paintOutsidePull(P, POSTER.x, POSTER.y, POSTER.R, mem.flex, rxn, 0.65, 1.35);
 
     // The control, outside, in its detent on a short rail.
-    this.rail(P, ax, POSTER.y, 70, 60, 9, 1);
+    rail(P, ax, POSTER.y, 70, 60, 9, 1);
     if (rxn.controlFocus > 0.02) {
       P.stroke(pal.accent, rxn.controlFocus * 0.7, P.BW);
       P.circle(ax, POSTER.y, AMBER_R + 11 + 5 * Math.sin(m * 3.5) * rxn.controlFocus);
@@ -2235,7 +1730,9 @@ export class AnnouncementSculpture implements SculptureFilm {
     this.amber.y = POSTER.y;
     this.amber.r = AMBER_R + rxn.controlFocus * 1.4;
     this.amber.a = 1;
-    this.paintAmber(P);
+    this.amber.warm = 0;
+    this.amber.morph = 0;
+    paintAmber(P, this.amber);
   }
 }
 
