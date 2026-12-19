@@ -2,6 +2,7 @@
 //! list or a bounded text of the protocol.
 
 const api = @import("../protocol/api.zig");
+const ids = @import("ids.zig");
 
 /// Whether `T` is an `api.List`.
 pub fn isList(comptime T: type) bool {
@@ -41,6 +42,18 @@ pub fn copyRow(comptime Row: type, to: *Row, from: *const Row) void {
             @field(to, name) = @field(from, name);
         }
     }
+}
+
+/// Removes every row of `list` whose `computer` is `computer`, keeping the order of the rest,
+/// in a single pass.
+pub fn removeWhereComputer(list: anytype, computer: ids.ComputerId) void {
+    var write: u16 = 0;
+    for (list.items[0..list.len], 0..) |*item, read| {
+        if (item.computer == computer) continue;
+        if (write != read) list.items[write] = item.*;
+        write += 1;
+    }
+    list.len = write;
 }
 
 test "a row is copied whole, its lists up to their length" {

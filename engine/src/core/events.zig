@@ -28,16 +28,22 @@ pub const Ring = struct {
         return self.last - capacity + 1;
     }
 
-    pub fn append(self: *Ring, event: *const api.Event) checked.Overflow!u64 {
+    /// Reserves the next slot in the ring, setting its sequence number and clearing `ends_input`,
+    /// so the caller can initialize `slot.event` in place without copying a whole `api.Event`.
+    pub fn nextSlot(self: *Ring) checked.Overflow!*api.EventRecord {
         const seq = try checked.add(u64, self.last, 1);
         if (seq > seq_max) return error.Overflow;
-        self.slots[checked.ringSlot(seq, capacity)] = .{
-            .seq = ids.make(ids.EventSeq, seq),
-            .ends_input = false,
-            .event = event.*,
-        };
+        const slot = &self.slots[checked.ringSlot(seq, capacity)];
+        slot.seq = ids.make(ids.EventSeq, seq);
+        slot.ends_input = false;
         self.last = seq;
-        return seq;
+        return slot;
+    }
+
+    pub fn append(self: *Ring, event: *const api.Event) checked.Overflow!u64 {
+        const slot = try self.nextSlot();
+        slot.event = event.*;
+        return ids.raw(slot.seq);
     }
 
     /// Marks the last event as the end of its input.
@@ -55,6 +61,10 @@ pub const Ring = struct {
     }
 
     pub fn encodeWire(self: *const Ring, w: anytype) api.EncodeError!void {
+        return self.encodeWireWith(w, encodeSlot);
+    }
+
+    pub fn encodeWireWith(self: *const Ring, w: anytype, comptime encodeRecord: anytype) api.EncodeError!void {
         try api.encode(w, u64, &self.last);
         const count: u16 = if (self.last == 0) 0 else checked.narrow(u16, self.last - self.oldest() + 1) catch |err| switch (err) {
             error.Overflow => return error.NoSpace,
@@ -62,11 +72,19 @@ pub const Ring = struct {
         try api.encode(w, u16, &count);
         var seq = self.oldest();
         while (seq <= self.last) : (seq += 1) {
-            try api.encode(w, api.EventRecord, &self.slots[checked.ringSlot(seq, capacity)]);
+            try encodeRecord(w, &self.slots[checked.ringSlot(seq, capacity)]);
         }
     }
 
+    fn encodeSlot(w: anytype, slot: *const api.EventRecord) api.EncodeError!void {
+        return api.encode(w, api.EventRecord, slot);
+    }
+
     pub fn decodeWire(out: *Ring, r: *api.Reader) api.DecodeError!void {
+        return out.decodeWireWith(r, decodeSlot);
+    }
+
+    pub fn decodeWireWith(out: *Ring, r: *api.Reader, comptime decodeRecord: anytype) api.DecodeError!void {
         out.last = try r.int(u64);
         if (out.last > seq_max) return error.InvalidTag;
         const count = try r.int(u16);
@@ -75,11 +93,15 @@ pub const Ring = struct {
         var seq = out.oldest();
         while (seq <= out.last) : (seq += 1) {
             const slot = &out.slots[checked.ringSlot(seq, capacity)];
-            try api.decodeInto(api.EventRecord, r, slot);
+            try decodeRecord(r, slot);
             if (ids.raw(slot.seq) != seq) return error.InvalidTag;
         }
         // A saved state is taken between inputs: its last event ends an input.
         if (out.last > 0 and !out.slots[checked.ringSlot(out.last, capacity)].ends_input) return error.InvalidTag;
+    }
+
+    fn decodeSlot(r: *api.Reader, slot: *api.EventRecord) api.DecodeError!void {
+        return api.decodeInto(api.EventRecord, r, slot);
     }
 };
 
@@ -123,25 +145,24 @@ pub fn read(
     var last_end: u16 = 0;
     var seq = ids.raw(after) + 1;
     while (seq <= ring.last and out.len < limits.read_events_max) : (seq += 1) {
-        const record = switch (planted) {
-            .ring_skips_seq_check => plantedSlot(ring, seq),
-            .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => (ring.get(seq) orelse {
-                out.len = 0;
-                return .resync;
-            }).*,
-        };
-        out.items[out.len] = record;
+        const dst = &out.items[out.len];
+        switch (planted) {
+            // The fault `ring_skips_seq_check`: the slot at the position of `seq`, stamped with `seq` whatever it holds.
+            .ring_skips_seq_check => {
+                dst.* = ring.slots[checked.ringSlot(seq, capacity)];
+                dst.seq = ids.make(ids.EventSeq, seq);
+            },
+            .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => {
+                const slot = ring.get(seq) orelse {
+                    out.len = 0;
+                    return .resync;
+                };
+                dst.* = slot.*;
+            },
+        }
         out.len += 1;
-        if (record.ends_input) last_end = out.len;
+        if (dst.ends_input) last_end = out.len;
     }
     out.len = last_end;
     return .events;
-}
-
-/// The fault `ring_skips_seq_check`: the slot at the position of `seq`, stamped with `seq`
-/// whatever it holds.
-fn plantedSlot(ring: *const Ring, seq: u64) api.EventRecord {
-    var record = ring.slots[checked.ringSlot(seq, capacity)];
-    record.seq = ids.make(ids.EventSeq, seq);
-    return record;
 }

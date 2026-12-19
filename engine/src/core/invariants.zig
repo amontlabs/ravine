@@ -424,6 +424,30 @@ comptime {
     }
 }
 
+const Pass = enum { keys, refs };
+
+fn ruleInPass(rule: IdRule, pass: Pass) bool {
+    return switch (pass) {
+        .keys => switch (rule) {
+            .key => true,
+            .live, .issued, .past => false,
+        },
+        .refs => switch (rule) {
+            .live, .issued => true,
+            .key, .past => false,
+        },
+    };
+}
+
+fn hasRuleUnder(comptime rules: []const Rule, comptime path: []const u8, comptime pass: Pass) bool {
+    for (rules) |r| {
+        if (!ruleInPass(r.rule, pass)) continue;
+        if (std.mem.eql(u8, r.path, path)) return true;
+        if (r.path.len > path.len and std.mem.startsWith(u8, r.path, path) and r.path[path.len] == '.') return true;
+    }
+    return false;
+}
+
 /// Reads every id of the rows of `Root` against its rule.
 fn Walker(comptime Root: type, comptime rules: []const Rule) type {
     return struct {
@@ -433,20 +457,24 @@ fn Walker(comptime Root: type, comptime rules: []const Rule) type {
         /// The last id read under each `key` rule: the id of the row before.
         last_key: [rules.len]u64 = @splat(0),
 
-        fn walk(self: *Self, comptime T: type, comptime path: []const u8, value: *const T) InvariantError!void {
+        fn walk(self: *Self, comptime pass: Pass, comptime T: type, comptime path: []const u8, value: *const T) InvariantError!void {
+            if (comptime !hasRuleUnder(rules, path, pass)) return;
             if (comptime ruleIndex(rules, path)) |index| return self.apply(T, index, value);
             switch (@typeInfo(T)) {
                 .void, .bool, .int, .@"enum", .array => {},
-                .optional => |o| if (value.*) |*inner| try self.walk(o.child, path, inner),
+                .optional => |o| if (value.*) |*inner| try self.walk(pass, o.child, path, inner),
                 .@"struct" => |s| if (comptime meta.isList(T)) {
-                    for (value.constSlice()) |*item| try self.walk(T.Item, path, item);
+                    for (value.constSlice()) |*item| try self.walk(pass, T.Item, path, item);
                 } else if (comptime !meta.isText(T)) {
-                    inline for (s.field_names, s.field_types) |name, F| try self.walk(F, path ++ "." ++ name, &@field(value.*, name));
+                    inline for (s.field_names, s.field_types) |name, F| try self.walk(pass, F, path ++ "." ++ name, &@field(value.*, name));
                 },
                 .@"union" => |u| {
-                    const tag = std.meta.activeTag(value.*);
+                    const Tag = checked.present(u.tag_type);
+                    const tag = api.tagOf(T, value);
                     inline for (u.field_names, u.field_types) |name, F| {
-                        if (tag == @field(checked.present(u.tag_type), name)) try self.walk(F, path ++ "." ++ name, &@field(value.*, name));
+                        if (tag == @field(Tag, name)) {
+                            return self.walk(pass, F, path ++ "." ++ name, api.constCaseOf(T, name, value));
+                        }
                     }
                 },
                 .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => comptime noRuleFor(T, path),
@@ -505,10 +533,13 @@ fn Walker(comptime Root: type, comptime rules: []const Rule) type {
 fn checkRows(comptime Root: type, comptime fields: Fields(Root), comptime rules: []const Rule, root: *const Root) InvariantError!void {
     var walker: Walker(Root, rules) = .{ .root = root };
     const info = @typeInfo(Root).@"struct";
-    inline for (info.field_names, info.field_types) |name, F| {
-        switch (comptime @field(fields, name)) {
-            .table => try walker.walk(F, name, &@field(root, name)),
-            .scalar, .counters, .ring => {},
+    // Validate `.key` sortedness of all keyed tables before any `.live` binary-search lookup.
+    inline for (.{ Pass.keys, Pass.refs }) |pass| {
+        inline for (info.field_names, info.field_types) |name, F| {
+            switch (comptime @field(fields, name)) {
+                .table => try walker.walk(pass, F, name, &@field(root, name)),
+                .scalar, .counters, .ring => {},
+            }
         }
     }
 }
@@ -557,13 +588,6 @@ fn checkServices(c: *const api.ComputerRow) InvariantError!void {
     }
 }
 
-fn serviceListed(c: *const api.ComputerRow, port: u16) bool {
-    for (c.services.constSlice()) |*g| {
-        if (g.port == port) return true;
-    }
-    return false;
-}
-
 fn checkSecrets(secrets: []const api.SecretRow) InvariantError!void {
     for (secrets, 0..) |*s, i| {
         for (secrets[0..i]) |*earlier| {
@@ -602,15 +626,19 @@ fn checkPorts(ports: []const api.PortRow) InvariantError!void {
             .preview => by_you and p.guest_port == 0,
         };
         if (!granted) return error.PortNotGranted;
-        // A callback's port is the one of its `redirect_uri`, on your Mac as in the computer;
-        // any other is one the engine gave, from the first on (or from `legacy_host_port_first`
-        // for a forward carried across a v11 / protocol v8 upgrade).
+        // A callback's port is the one of its `redirect_uri`, on your Mac as in the computer
+        // (at or above `api.grant_port_min`); any other is one the engine gave, from the first on
+        // (or from `legacy_host_port_first` for a forward carried across a v11 / protocol v8 upgrade).
         const given = p.host_port >= first and p.host_port < first + limits.host_ports;
         const legacy_forward = switch (p.kind) {
             .forward => p.host_port >= legacy_first and p.host_port < legacy_first + limits.ports,
             .oneshot_callback, .preview => false,
         };
-        if (!given and !legacy_forward and p.host_port != p.guest_port) return error.HostPortOutOfRange;
+        const callback_port = switch (p.kind) {
+            .oneshot_callback => p.host_port == p.guest_port and p.host_port >= api.grant_port_min,
+            .forward, .preview => false,
+        };
+        if (!given and !legacy_forward and !callback_port) return error.HostPortOutOfRange;
         for (ports[0..i]) |*earlier| {
             if (earlier.host_port == p.host_port) return error.HostPortNotUnique;
             if (earlier.computer == p.computer and earlier.guest_port == p.guest_port) return error.GuestPortNotUnique;
@@ -619,25 +647,38 @@ fn checkPorts(ports: []const api.PortRow) InvariantError!void {
 }
 
 /// Each computer's listeners are together, each port once, lowest first, within its share.
-fn checkListeners(listeners: []const api.ListenerRow) InvariantError!void {
-    for (listeners, 0..) |*l, i| {
+fn checkListeners(computers: *const api.List(api.ComputerRow, limits.computers), listeners: []const api.ListenerRow) InvariantError!void {
+    var closed: [limits.computers]bool = @splat(false);
+    var cur_comp: ?ids.ComputerId = null;
+    var cur_ci: usize = 0;
+    var prev_port: u16 = 0;
+    var mine: usize = 0;
+    for (listeners) |*l| {
         if (l.port == 0) return error.ListenerWrong;
-        var mine: usize = 1;
-        for (listeners[0..i], 0..) |*earlier, k| {
-            if (earlier.computer != l.computer) continue;
-            mine += 1;
-            // Together: the row just before is the computer's.
-            if (k != i - 1 and listeners[i - 1].computer != l.computer) return error.ListenerWrong;
-            if (earlier.port >= l.port) return error.ListenerWrong;
+        if (cur_comp) |cc| {
+            if (cc == l.computer) {
+                if (prev_port >= l.port) return error.ListenerWrong;
+                mine += 1;
+                if (mine > limits.listeners_per_computer) return error.ListenerWrong;
+                prev_port = l.port;
+                continue;
+            }
+            closed[cur_ci] = true;
         }
+        const ci = state_mod.indexOf(computers, l.computer) orelse return error.RowMissing;
+        if (closed[ci]) return error.ListenerWrong;
+        cur_comp = l.computer;
+        cur_ci = ci;
+        prev_port = l.port;
+        mine = 1;
         if (mine > limits.listeners_per_computer) return error.ListenerWrong;
     }
 }
 
-/// Each pre-grant is a range of ports that are not 0, and no two of a computer overlap.
+/// Each pre-grant is a range of ports at or above `api.grant_port_min`, and no two of a computer overlap.
 fn checkGrants(grants: []const api.PortRange) InvariantError!void {
     for (grants, 0..) |g, i| {
-        if (g.first == 0 or g.first > g.last) return error.GrantWrong;
+        if (g.first < api.grant_port_min or g.first > g.last) return error.GrantWrong;
         var mine: usize = 1;
         for (grants[0..i]) |earlier| {
             if (earlier.computer != g.computer) continue;
@@ -648,51 +689,51 @@ fn checkGrants(grants: []const api.PortRange) InvariantError!void {
     }
 }
 
-fn coveredBy(grants: []const api.PortRange, computer: ids.ComputerId, port: u16) bool {
-    for (grants) |g| {
-        if (g.computer == computer and g.first <= port and port <= g.last) return true;
-    }
-    return false;
-}
-
 /// What a report and a pre-grant leave: listeners only of a computer whose run may go on; an
 /// open pre-granted port covered by a pre-grant; and a covered listener not passed over of a
 /// computer that listens has its port, unless a table is full or its opening is due.
 fn checkReach(state: *const State) InvariantError!void {
-    for (state.listeners.constSlice()) |*l| {
-        const c = try computerOf(state, l.computer);
-        if (!mayRunIn(c.state)) return error.RunOutlived;
+    const ports = state.ports.constSlice();
+    const grants = state.port_grants.constSlice();
+    var port_counts: [limits.computers]u16 = @splat(0);
+    for (ports) |*p| {
+        const ci = state_mod.indexOf(&state.computers, p.computer) orelse return error.RowMissing;
+        port_counts[ci] += 1;
     }
-    for (state.ports.constSlice()) |*p| {
+    const check_opened = !state.realise_due and !state.ports.isFull() and !state.operations.isFull();
+    var missing_port = false;
+    var last_comp: ?ids.ComputerId = null;
+    var last_ci: usize = 0;
+    var last_state: api.ComputerState = .stopped;
+    for (state.listeners.constSlice()) |*l| {
+        if (last_comp != l.computer) {
+            last_ci = state_mod.indexOf(&state.computers, l.computer) orelse return error.RowMissing;
+            last_comp = l.computer;
+            last_state = state.computers.items[last_ci].state;
+        }
+        if (!moves.mayRun(last_state)) return error.RunOutlived;
+        if (!check_opened or missing_port or l.passed or !moves.listens(last_state)) continue;
+        if (port_counts[last_ci] >= limits.ports_per_computer) continue;
+        if (!state_mod.coveredBy(grants, l.computer, l.port)) continue;
+        var has_row = false;
+        for (ports) |*p| {
+            if (p.computer == l.computer and p.guest_port == l.port) {
+                has_row = true;
+                break;
+            }
+        }
+        if (!has_row) missing_port = true;
+    }
+    for (ports) |*p| {
         switch (p.state) {
             .open => switch (p.granted_by) {
-                .pre_grant => if (!coveredBy(state.port_grants.constSlice(), p.computer, p.guest_port)) return error.PortNotGranted,
+                .pre_grant => if (!state_mod.coveredBy(grants, p.computer, p.guest_port)) return error.PortNotGranted,
                 .link, .you => {},
             },
             .opening, .closing => {},
         }
     }
-    if (state.realise_due or state.ports.isFull() or state.operations.isFull()) return;
-    for (state.listeners.constSlice()) |*l| {
-        if (l.passed or !coveredBy(state.port_grants.constSlice(), l.computer, l.port)) continue;
-        if (!moves.listens((try computerOf(state, l.computer)).state)) continue;
-        var mine: usize = 0;
-        var has_row = false;
-        for (state.ports.constSlice()) |*p| {
-            if (p.computer != l.computer) continue;
-            mine += 1;
-            if (p.guest_port == l.port) has_row = true;
-        }
-        if (!has_row and mine < limits.ports_per_computer) return error.ListenerNotOpened;
-    }
-}
-
-/// Whether a helper may run in a computer in `state`.
-fn mayRunIn(state: api.ComputerState) bool {
-    return switch (state) {
-        .setting_up, .stopped, .dropping => false,
-        .starting, .running, .stopping, .pausing, .paused, .resuming, .restoring, .not_observed => true,
-    };
+    if (missing_port) return error.ListenerNotOpened;
 }
 
 fn checkFailedCheckpoints(state: *const State) InvariantError!void {
@@ -784,16 +825,8 @@ fn checkHolds(state: *const State) InvariantError!void {
 /// The computer whose policy `op` widens, when it widens one: an allow, a read, or a mode that
 /// narrows nothing.
 fn widens(op: *const Operation) ?ids.ComputerId {
-    return switch (op.work) {
-        .allow_host, .read_host => |*w| w.change.computer,
-        .grant_service => |*w| w.change.computer,
-        .set_mode => |w| if (w.narrowing) null else w.change.computer,
-        .revoke_host, .unread_host, .revoke_service, .attach_secret, .detach_secret, .delete_secret => null,
-        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
-        .change_rules => |*w| if (w.narrowing) null else w.change.computer,
-        .apply_extension => |*w| if (w.narrowing) null else w.change.computer,
-        .answer_ask, .import_files => null,
-    };
+    const p = op.work.policyInfo() orelse return null;
+    return if (!p.is_secret and !p.narrowing) p.computer else null;
 }
 
 /// The computers an operation works on, the one it reads to make a fork included.
@@ -889,20 +922,6 @@ fn computerOf(state: *const State, id: ids.ComputerId) InvariantError!*const api
     return &state.computers.items[index];
 }
 
-fn hostListed(c: *const api.ComputerRow, host: *const api.Host) bool {
-    for (c.hosts.constSlice()) |*h| {
-        if (h.eql(host)) return true;
-    }
-    return false;
-}
-
-fn hostRead(c: *const api.ComputerRow, host: *const api.Host) bool {
-    for (c.read_hosts.constSlice()) |*h| {
-        if (h.eql(host)) return true;
-    }
-    return false;
-}
-
 /// Fails when `checkpoint` failed, or another operation under way is still making it: such a
 /// checkpoint is never restored or forked.
 fn checkpointUsable(state: *const State, checkpoint: ids.CheckpointId) InvariantError!void {
@@ -916,11 +935,70 @@ fn checkpointUsable(state: *const State, checkpoint: ids.CheckpointId) Invariant
     }
 }
 
+const OpCounts = struct {
+    allows: [limits.computers]u16 = @splat(0),
+    reads: [limits.computers]u16 = @splat(0),
+    grants: [limits.computers]u16 = @splat(0),
+    rule_adds: [limits.computers]u16 = @splat(0),
+    rule_adds_all: usize = 0,
+    rules_per_comp: [limits.computers]u16 = @splat(0),
+    rules_counted: bool = false,
+    attaches: usize = 0,
+
+    fn ensureRulesCounted(self: *OpCounts, state: *const State) void {
+        if (self.rules_counted) return;
+        for (state.rules.constSlice()) |*r| {
+            if (state_mod.indexOf(&state.computers, r.computer)) |ci| self.rules_per_comp[ci] += 1;
+        }
+        self.rules_counted = true;
+    }
+
+    fn checkRuleRoom(self: *OpCounts, state: *const State, ci: usize) InvariantError!void {
+        self.ensureRulesCounted(state);
+        if (self.rules_per_comp[ci] + self.rule_adds[ci] > limits.rules_per_computer or state.rules.len + self.rule_adds_all > limits.rules) {
+            return error.OperationCannotFinish;
+        }
+    }
+};
+
 /// No operation works on a computer being made or dropped but the one that makes or drops it,
 /// no two work on the same thing, and each can still do what it was started to do.
 fn checkOperations(state: *const State) InvariantError!void {
     const operations = state.operations.constSlice();
-    var attaches: usize = 0;
+    var counts: OpCounts = .{};
+    for (operations) |*op| {
+        switch (op.work) {
+            .allow_host => |*w| if (state_mod.indexOf(&state.computers, w.change.computer)) |ci| {
+                counts.allows[ci] += 1;
+            },
+            .read_host => |*w| if (state_mod.indexOf(&state.computers, w.change.computer)) |ci| {
+                counts.reads[ci] += 1;
+            },
+            .grant_service => |*w| if (state_mod.indexOf(&state.computers, w.change.computer)) |ci| {
+                counts.grants[ci] += 1;
+            },
+            .attach_secret => counts.attaches += 1,
+            .change_rules => |*w| if (!w.narrowing) switch (w.change.edit) {
+                .add => {
+                    counts.rule_adds_all += 1;
+                    if (state_mod.indexOf(&state.computers, w.change.computer)) |ci| counts.rule_adds[ci] += 1;
+                },
+                .remove, .ask_unlisted => {},
+            },
+            .apply_extension => |*w| if (state.stagedOf(&w.change)) |staged| {
+                const ci_opt = state_mod.indexOf(&state.computers, w.change.computer);
+                for (staged.items.constSlice()) |*item| switch (item.*) {
+                    .rule => {
+                        counts.rule_adds_all += 1;
+                        if (ci_opt) |ci| counts.rule_adds[ci] += 1;
+                    },
+                    .host, .read_host => {},
+                };
+            },
+            .setup, .fork, .control, .restore, .set_mode, .revoke_host, .unread_host, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files, .revoke_service => {},
+        }
+    }
     for (operations, 0..) |*op, i| {
         if (ids.raw(op.effect) == 0) return error.IdZero;
         for (operations[0..i]) |*earlier| {
@@ -945,47 +1023,28 @@ fn checkOperations(state: *const State) InvariantError!void {
         }
         switch (op.work) {
             .allow_host => |*w| {
-                const c = try computerOf(state, w.change.computer);
-                if (hostListed(c, &w.change.host)) return error.OperationCannotFinish;
-                // Every host being allowed has its room.
-                var allows: usize = 0;
-                for (operations) |*other| {
-                    switch (state_mod.touches(&other.work)) {
-                        .host => |h| if (h.allows and h.computer == w.change.computer) {
-                            allows += 1;
-                        },
-                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
-                    }
-                }
-                if (c.hosts.len + allows > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
+                const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+                const c = &state.computers.items[ci];
+                if (state_mod.hostIndex(c.hosts.constSlice(), &w.change.host) != null) return error.OperationCannotFinish;
+                if (c.hosts.len + counts.allows[ci] > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
             },
             // A narrowing is in force from its call on: the host and the attachment are gone.
-            .revoke_host => |*w| if (hostListed(try computerOf(state, w.change.computer), &w.change.host)) return error.OperationCannotFinish,
+            .revoke_host => |*w| if (state_mod.hostIndex((try computerOf(state, w.change.computer)).hosts.constSlice(), &w.change.host) != null) return error.OperationCannotFinish,
             .read_host => |*w| {
-                const c = try computerOf(state, w.change.computer);
-                if (hostRead(c, &w.change.host)) return error.OperationCannotFinish;
-                // Every host being read has its room.
-                var reads: usize = 0;
-                for (operations) |*other| {
-                    switch (state_mod.touches(&other.work)) {
-                        .read => |r| if (r.reads and r.computer == w.change.computer) {
-                            reads += 1;
-                        },
-                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
-                    }
-                }
-                if (c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
+                const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+                const c = &state.computers.items[ci];
+                if (state_mod.hostIndex(c.read_hosts.constSlice(), &w.change.host) != null) return error.OperationCannotFinish;
+                if (c.read_hosts.len + counts.reads[ci] > limits.read_hosts_per_computer) return error.OperationCannotFinish;
             },
             // Turning reading off is in force from its call on: the host is no longer read.
-            .unread_host => |*w| if (hostRead(try computerOf(state, w.change.computer), &w.change.host)) return error.OperationCannotFinish,
+            .unread_host => |*w| if (state_mod.hostIndex((try computerOf(state, w.change.computer)).read_hosts.constSlice(), &w.change.host) != null) return error.OperationCannotFinish,
             .attach_secret => |*w| {
-                attaches += 1;
                 for (state.attachments.constSlice()) |*row| {
                     if (row.computer != w.change.computer) continue;
                     if (row.secret == w.change.secret or row.env_var.eql(&w.change.env_var)) return error.OperationCannotFinish;
                 }
             },
-            .detach_secret => |w| if (state_mod.indexOfAttachment(state, w.change.secret, w.change.computer) != null) return error.OperationCannotFinish,
+            .detach_secret => |w| if (state_mod.indexOfAttachment(state.attachments.constSlice(), w.change.secret, w.change.computer) != null) return error.OperationCannotFinish,
             .restore => |w| try checkpointUsable(state, w.checkpoint),
             .fork => |*w| try checkpointUsable(state, w.checkpoint),
             .change_rules => |*w| {
@@ -994,7 +1053,10 @@ fn checkOperations(state: *const State) InvariantError!void {
                     // A narrowing is in force from its call on, a widening once it is done.
                     .add => |*r| {
                         if (present != w.narrowing) return error.OperationCannotFinish;
-                        if (!w.narrowing) try ruleAddHasRoom(state, operations, w.change.computer);
+                        if (!w.narrowing) {
+                            const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+                            try counts.checkRuleRoom(state, ci);
+                        }
                         if (present) {
                             if (!sameRuleRow(state, w.change.computer, r)) return error.OperationCannotFinish;
                         }
@@ -1008,36 +1070,28 @@ fn checkOperations(state: *const State) InvariantError!void {
             // The helper may spend the yes before the engine hears the answer reached it, so
             // the line may be closed, or a newer one opened for the same request. While it is
             // open under its number, it is answered.
-            .answer_ask => |*w| if (askLine(state, w.computer, &w.fingerprint)) |line| {
+            .answer_ask => |*w| if (state_mod.askLineIndex(state.ask_lines.constSlice(), w.computer, &w.fingerprint)) |at| {
+                const line = &state.ask_lines.items[at];
                 if (line.line == w.line) switch (line.status) {
                     .answered => {},
                     .held, .not_answered => return error.OperationCannotFinish,
                 };
             },
-            .apply_extension => |*w| try extensionChangeCanFinish(state, operations, w),
+            .apply_extension => |*w| try extensionChangeCanFinish(state, &counts, w),
             .grant_service => |*w| {
-                const c = try computerOf(state, w.change.computer);
-                if (serviceListed(c, w.change.port)) return error.OperationCannotFinish;
-                // Every service being granted has its room.
-                var grants: usize = 0;
-                for (operations) |*other| {
-                    switch (state_mod.touches(&other.work)) {
-                        .service => |g| if (g.grants and g.computer == w.change.computer) {
-                            grants += 1;
-                        },
-                        .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
-                    }
-                }
-                if (c.services.len + grants > api.services_max) return error.OperationCannotFinish;
+                const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+                const c = &state.computers.items[ci];
+                if (state_mod.serviceIndex(c, w.change.port) != null) return error.OperationCannotFinish;
+                if (c.services.len + counts.grants[ci] > api.services_max) return error.OperationCannotFinish;
             },
             // A revoke is in force from its call on: the service is out of the row.
-            .revoke_service => |*w| if (serviceListed(try computerOf(state, w.change.computer), w.change.port)) return error.OperationCannotFinish,
+            .revoke_service => |*w| if (state_mod.serviceIndex(try computerOf(state, w.change.computer), w.change.port) != null) return error.OperationCannotFinish,
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
             .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         }
     }
     // Every attachment under way has its room.
-    if (state.attachments.len + attaches > limits.secret_attachments) return error.OperationCannotFinish;
+    if (state.attachments.len + counts.attaches > limits.secret_attachments) return error.OperationCannotFinish;
 }
 
 /// Whether an operation that opens a port names it as its row has it.
@@ -1091,30 +1145,19 @@ fn checkEpochs(state: *const State) InvariantError!void {
         if (c.acked_epoch > c.policy_epoch) return error.EpochAhead;
     }
     for (state.operations.constSlice()) |*op| {
-        const computer, const epoch = switch (op.work) {
-            .set_mode => |w| .{ w.change.computer, w.epoch },
-            .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ w.change.computer, w.epoch },
-            .attach_secret => |*w| .{ w.change.computer, w.epoch },
-            .detach_secret => |w| .{ w.change.computer, w.epoch },
-            .control => |w| {
-                if (w.helper_gen > (try computerOf(state, w.computer)).helper_gen) return error.EpochAhead;
-                continue;
-            },
-            .change_rules => |*w| .{ w.change.computer, w.epoch },
-            .apply_extension => |*w| .{ w.change.computer, w.epoch },
-            .grant_service => |*w| .{ w.change.computer, w.epoch },
-            .revoke_service => |*w| .{ w.change.computer, w.epoch },
+        if (op.work.policyInfo()) |p| {
+            const c = try computerOf(state, p.computer);
+            if (p.epoch == 0 or p.epoch > c.policy_epoch) return error.EpochAhead;
+            continue;
+        }
+        switch (op.work) {
+            .control => |*w| if (w.helper_gen > (try computerOf(state, w.computer)).helper_gen) return error.EpochAhead,
             // An answer carries the rule version it was given under: the one of the rule it
             // adds, or the computer's own when it adds none, which may be 0.
-            .answer_ask => |*w| {
-                if (w.version > (try computerOf(state, w.computer)).policy_epoch) return error.EpochAhead;
-                continue;
-            },
-            .setup, .fork, .restore, .delete_secret, .create_checkpoint => continue,
-            .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
-        };
-        const c = try computerOf(state, computer);
-        if (epoch == 0 or epoch > c.policy_epoch) return error.EpochAhead;
+            .answer_ask => |*w| if (w.version > (try computerOf(state, w.computer)).policy_epoch) return error.EpochAhead,
+            .setup, .fork, .restore, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
+            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
+        }
     }
 }
 
@@ -1122,40 +1165,37 @@ fn checkEpochs(state: *const State) InvariantError!void {
 /// open port belong to a computer that listens, a pending link to one that is not closed, and
 /// none holds more than its share (`NoListenerAfterStop`).
 fn checkRuns(state: *const State) InvariantError!void {
+    var link_counts: [limits.computers]u16 = @splat(0);
     for (state.links.constSlice()) |*link| {
-        const c = try computerOf(state, link.computer);
+        const ci = state_mod.indexOf(&state.computers, link.computer) orelse return error.RowMissing;
+        const c = &state.computers.items[ci];
         if (!moves.listens(c.state)) return error.RunOutlived;
         switch (c.network_mode) {
             .closed => return error.RunOutlived,
             .open, .limited => {},
         }
+        link_counts[ci] += 1;
+        if (link_counts[ci] > limits.links_per_computer) return error.RunOutlived;
     }
+    var port_counts: [limits.computers]u16 = @splat(0);
     for (state.ports.constSlice()) |*p| {
+        const ci = state_mod.indexOf(&state.computers, p.computer) orelse return error.RowMissing;
         switch (p.state) {
-            .open => if (!moves.listens((try computerOf(state, p.computer)).state)) return error.RunOutlived,
+            .open => if (!moves.listens(state.computers.items[ci].state)) return error.RunOutlived,
             // An operation under way opens or closes it, and closes it once it ends.
             .opening, .closing => {},
         }
+        port_counts[ci] += 1;
+        if (port_counts[ci] > limits.ports_per_computer) return error.RunOutlived;
     }
     // A close waiting to be asked again ends once its computer is stopped: the port went with
     // the helper (`StoppedHoldsNothing`).
     for (state.operations.constSlice()) |*op| switch (op.work) {
-        .close_port => |*w| if (op.waitingUntil() != null and !mayRunIn((try computerOf(state, w.computer)).state)) return error.RunOutlived,
+        .close_port => |*w| if (op.waitingUntil() != null and !moves.mayRun((try computerOf(state, w.computer)).state)) return error.RunOutlived,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .change_rules, .answer_ask, .apply_extension => {},
         .import_files, .grant_service, .revoke_service => {},
     };
-    for (state.computers.constSlice()) |*c| {
-        var links: usize = 0;
-        for (state.links.constSlice()) |*link| {
-            if (link.computer == c.id) links += 1;
-        }
-        var ports: usize = 0;
-        for (state.ports.constSlice()) |*p| {
-            if (p.computer == c.id) ports += 1;
-        }
-        if (links > limits.links_per_computer or ports > limits.ports_per_computer) return error.RunOutlived;
-    }
 }
 
 /// One mark per computer, in order; its policy numbers ones handed out, and an exit kept only
@@ -1181,38 +1221,40 @@ fn checkMarks(state: *const State) InvariantError!void {
     }
 }
 
-/// Whether `computer` runs no helper and none is starting: stopped, being made or dropped.
-fn holdsNothing(state: *const State, computer: ids.ComputerId) bool {
-    const i = state_mod.indexOf(&state.computers, computer) orelse return true;
-    return switch (state.computers.items[i].state) {
+/// Whether a computer in `s` runs no helper and none is starting: stopped, being made, dropped
+/// or restoring.
+fn holdsNothingState(s: api.ComputerState) bool {
+    return switch (s) {
         // A restore launches its helper with the secrets once its swap is done.
         .stopped, .setting_up, .dropping, .restoring => true,
         .starting, .running, .stopping, .pausing, .paused, .resuming, .not_observed => false,
     };
 }
 
-fn holderListed(state: *const State, secret: ids.SecretId, computer: ids.ComputerId) bool {
-    for (state.holders.constSlice()) |*h| {
-        if (h.secret == secret and h.computer == computer) return true;
-    }
-    return false;
-}
-
 /// Every computer a secret is attached to, or being attached to, holds it.
 fn checkHolders(state: *const State) InvariantError!void {
-    const holders = state.holders.constSlice();
-    for (holders, 0..) |*h, i| {
-        for (holders[0..i]) |*earlier| {
-            if (earlier.secret == h.secret and earlier.computer == h.computer) return error.HolderMissing;
-        }
+    var seen: [limits.holders]bool = @splat(false);
+    for (state.holders.constSlice()) |*h| {
+        const si = state_mod.indexOf(&state.secrets, h.secret) orelse return error.RowMissing;
+        const ci = state_mod.indexOf(&state.computers, h.computer) orelse return error.RowMissing;
+        const slot = si * limits.computers + ci;
+        if (seen[slot]) return error.HolderMissing;
+        seen[slot] = true;
     }
     // A computer that is stopped holds no value: its next start hands them out again.
     for (state.attachments.constSlice()) |*a| {
-        if (holdsNothing(state, a.computer)) continue;
-        if (!holderListed(state, a.secret, a.computer)) return error.HolderMissing;
+        const ci = state_mod.indexOf(&state.computers, a.computer) orelse return error.RowMissing;
+        if (holdsNothingState(state.computers.items[ci].state)) continue;
+        const si = state_mod.indexOf(&state.secrets, a.secret) orelse return error.RowMissing;
+        if (!seen[si * limits.computers + ci]) return error.HolderMissing;
     }
     for (state.operations.constSlice()) |*op| switch (op.work) {
-        .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
+        .attach_secret => |*w| {
+            const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+            if (holdsNothingState(state.computers.items[ci].state)) continue;
+            const si = state_mod.indexOf(&state.secrets, w.change.secret) orelse return error.RowMissing;
+            if (!seen[si * limits.computers + ci]) return error.HolderMissing;
+        },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
         .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
@@ -1220,15 +1262,12 @@ fn checkHolders(state: *const State) InvariantError!void {
 }
 
 /// One id names one rule of a computer, and a computer holds no more rules than its share.
-fn checkRules(computers: []const api.ComputerRow, rules: []const api.RuleRow) InvariantError!void {
-    for (computers) |*c| {
-        var count_here: usize = 0;
-        for (rules) |*r| {
-            if (r.computer == c.id) count_here += 1;
-        }
-        if (count_here > limits.rules_per_computer) return error.RuleNotUnique;
-    }
+fn checkRules(computers: *const api.List(api.ComputerRow, limits.computers), rules: []const api.RuleRow) InvariantError!void {
+    var counts: [limits.computers]u16 = @splat(0);
     for (rules, 0..) |*r, i| {
+        const ci = state_mod.indexOf(computers, r.computer) orelse return error.RowMissing;
+        counts[ci] += 1;
+        if (counts[ci] > limits.rules_per_computer) return error.RuleNotUnique;
         for (rules[0..i]) |*earlier| {
             if (earlier.computer == r.computer and earlier.rule.id.eql(&r.rule.id)) return error.RuleNotUnique;
         }
@@ -1237,7 +1276,7 @@ fn checkRules(computers: []const api.ComputerRow, rules: []const api.RuleRow) In
 
 /// One line per request of a computer, each numbered once below `next` when the state's
 /// counter is known, and none newer than its computer's ask.
-fn checkAskLines(computers: []const api.ComputerRow, lines: []const api.AskLineRow, next: ?u32) InvariantError!void {
+fn checkAskLines(computers: *const api.List(api.ComputerRow, limits.computers), lines: []const api.AskLineRow, next: ?u32) InvariantError!void {
     for (lines, 0..) |*l, i| {
         if (l.line == 0) return error.AskLineWrong;
         if (next) |n| {
@@ -1247,9 +1286,8 @@ fn checkAskLines(computers: []const api.ComputerRow, lines: []const api.AskLineR
             if (earlier.line == l.line) return error.AskLineWrong;
             if (earlier.computer == l.computer and std.mem.eql(u8, &earlier.fingerprint, &l.fingerprint)) return error.AskLineWrong;
         }
-        for (computers) |*c| {
-            if (c.id == l.computer and l.revision > c.ask_revision) return error.AskLineWrong;
-        }
+        const ci = state_mod.indexOf(computers, l.computer) orelse return error.RowMissing;
+        if (l.revision > computers.items[ci].ask_revision) return error.AskLineWrong;
     }
 }
 
@@ -1257,16 +1295,13 @@ fn checkAskLines(computers: []const api.ComputerRow, lines: []const api.AskLineR
 /// holds more lines than its share.
 fn checkAskTimes(state: *const State) InvariantError!void {
     if (state.ask_times.len != state.ask_lines.len) return error.AskLineWrong;
+    var counts: [limits.computers]u16 = @splat(0);
     for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*l, *t| {
         if (t.computer != l.computer or t.line != l.line) return error.AskLineWrong;
         if (t.first_ns > t.last_ns or t.last_ns > state.awake_ns) return error.AskLineWrong;
-    }
-    for (state.computers.constSlice()) |*c| {
-        var n: usize = 0;
-        for (state.ask_lines.constSlice()) |*l| {
-            if (l.computer == c.id) n += 1;
-        }
-        if (n > limits.ask_lines_per_computer) return error.AskLineWrong;
+        const ci = state_mod.indexOf(&state.computers, l.computer) orelse return error.RowMissing;
+        counts[ci] += 1;
+        if (counts[ci] > limits.ask_lines_per_computer) return error.AskLineWrong;
     }
 }
 
@@ -1311,95 +1346,46 @@ fn sameRuleRow(state: *const State, computer: ids.ComputerId, rule: *const api.R
     return r.eql(rule);
 }
 
-/// Every rule being added has its room, in the computer's share and in the table: those of a
-/// widening, and those staged for an extension's install or enable.
-fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: ids.ComputerId) InvariantError!void {
-    var here: usize = 0;
-    var all: usize = 0;
-    for (operations) |*op| switch (op.work) {
-        .change_rules => |*w| if (!w.narrowing) switch (w.change.edit) {
-            .add => {
-                all += 1;
-                if (w.change.computer == computer) here += 1;
-            },
-            .remove, .ask_unlisted => {},
-        },
-        .apply_extension => |*w| if (stagingOf(state, &w.change)) |staged| for (staged.items.constSlice()) |*item| switch (item.*) {
-            .rule => {
-                all += 1;
-                if (w.change.computer == computer) here += 1;
-            },
-            .host, .read_host => {},
-        },
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files, .grant_service, .revoke_service => {},
-    };
-    var count_here: usize = 0;
-    for (state.rules.constSlice()) |*r| {
-        if (r.computer == computer) count_here += 1;
-    }
-    if (count_here + here > limits.rules_per_computer or state.rules.len + all > limits.rules) return error.OperationCannotFinish;
-}
-
-/// The parts staged for an install or an enable: the staging names its computer, extension and
-/// digest, and holds all of them. Null for a disable, which stages nothing.
-fn stagingOf(state: *const State, change: *const effects.ExtensionChange) ?*const state_mod.ExtensionStaging {
-    switch (change.action) {
-        .install, .enable => {},
-        .disable => return null,
-    }
-    if (state.extension_staging.len == 0) return null;
-    const s = &state.extension_staging.items[0];
-    if (s.computer != change.computer or !s.id.eql(&change.id) or !std.mem.eql(u8, &s.digest, &change.digest)) return null;
-    if (s.items.len != s.total) return null;
-    return s;
-}
-
-fn extensionRow(rows: []const api.ExtensionRow, computer: ids.ComputerId, id: *const api.ExtensionId) ?*const api.ExtensionRow {
-    for (rows) |*row| {
-        if (row.computer == computer and row.id.eql(id)) return row;
-    }
-    return null;
-}
-
 /// An extension's change under way can still do what it was started to do. An install or an
 /// enable has all its parts staged, none of them on the computer yet, room for them all, and
 /// the row it needs: none for an install, one disabled for an enable. A disable has the row it
 /// disables: in force from its call on when it narrows, its rules gone and its row disabled;
 /// once applied when it widens, its row still enabled.
-fn extensionChangeCanFinish(state: *const State, operations: []const Operation, w: *const @FieldType(state_mod.Work, "apply_extension")) InvariantError!void {
-    const c = try computerOf(state, w.change.computer);
-    const row = extensionRow(state.extensions.constSlice(), w.change.computer, &w.change.id);
+fn extensionChangeCanFinish(state: *const State, counts: *OpCounts, w: *const @FieldType(state_mod.Work, "apply_extension")) InvariantError!void {
+    const ci = state_mod.indexOf(&state.computers, w.change.computer) orelse return error.RowMissing;
+    const c = &state.computers.items[ci];
+    const row_idx = state_mod.extensionRowIndex(state.extensions.constSlice(), w.change.computer, &w.change.id);
     switch (w.change.action) {
         .install, .enable => {
             if (w.narrowing) return error.OperationCannotFinish;
             switch (w.change.action) {
-                .install => if (row != null) return error.OperationCannotFinish,
+                .install => if (row_idx != null) return error.OperationCannotFinish,
                 .enable => {
-                    const r = row orelse return error.OperationCannotFinish;
-                    if (r.enabled) return error.OperationCannotFinish;
+                    const at = row_idx orelse return error.OperationCannotFinish;
+                    if (state.extensions.items[at].enabled) return error.OperationCannotFinish;
                 },
                 .disable => {},
             }
-            const staged = stagingOf(state, &w.change) orelse return error.OperationCannotFinish;
+            const staged = state.stagedOf(&w.change) orelse return error.OperationCannotFinish;
             var hosts: usize = 0;
             var reads: usize = 0;
             for (staged.items.constSlice()) |*item| switch (item.*) {
                 .host => |*h| {
-                    if (hostListed(c, h)) return error.OperationCannotFinish;
+                    if (state_mod.hostIndex(c.hosts.constSlice(), h) != null) return error.OperationCannotFinish;
                     hosts += 1;
                 },
                 .read_host => |*h| {
-                    if (hostRead(c, h)) return error.OperationCannotFinish;
+                    if (state_mod.hostIndex(c.read_hosts.constSlice(), h) != null) return error.OperationCannotFinish;
                     reads += 1;
                 },
                 .rule => |*r| if (ruleOf(state, w.change.computer, &r.id) != null) return error.OperationCannotFinish,
             };
             if (c.hosts.len + hosts > limits.allowed_hosts_per_computer or c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
-            try ruleAddHasRoom(state, operations, w.change.computer);
+            try counts.checkRuleRoom(state, ci);
         },
         .disable => {
-            const r = row orelse return error.OperationCannotFinish;
+            const at = row_idx orelse return error.OperationCannotFinish;
+            const r = &state.extensions.items[at];
             if (w.narrowing) {
                 if (r.enabled) return error.OperationCannotFinish;
                 for (state.rules.constSlice()) |*rule| {
@@ -1417,24 +1403,15 @@ fn checkExtensions(rows: []const api.ExtensionRow, rules: []const api.RuleRow) I
         for (rows[0..i]) |*earlier| {
             if (earlier.computer == row.computer and earlier.id.eql(&row.id)) return error.ExtensionRowWrong;
         }
-        var brought: usize = 0;
-        for (rules) |*r| {
-            if (r.computer == row.computer and r.rule.extension.eql(&row.id)) brought += 1;
-        }
-        if (brought > limits.extension_items) return error.ExtensionRowWrong;
     }
+    var brought: [limits.extension_installs]u16 = @splat(0);
     for (rules) |*r| {
         if (r.rule.extension.len == 0) continue;
-        const row = extensionRow(rows, r.computer, &r.rule.extension) orelse return error.ExtensionRowWrong;
-        if (!row.enabled) return error.ExtensionRowWrong;
+        const idx = state_mod.extensionRowIndex(rows, r.computer, &r.rule.extension) orelse return error.ExtensionRowWrong;
+        if (!rows[idx].enabled) return error.ExtensionRowWrong;
+        brought[idx] += 1;
+        if (brought[idx] > limits.extension_items) return error.ExtensionRowWrong;
     }
-}
-
-fn askLine(state: *const State, computer: ids.ComputerId, fingerprint: *const [32]u8) ?*const api.AskLineRow {
-    for (state.ask_lines.constSlice()) |*l| {
-        if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, fingerprint)) return l;
-    }
-    return null;
 }
 
 fn checkDigests(state: *const State) InvariantError!void {
@@ -1476,7 +1453,7 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkAttachments(state.attachments.constSlice());
     try checkPorts(state.ports.constSlice());
     if (state.host_port_from >= limits.host_ports) return error.HostPortOutOfRange;
-    try checkListeners(state.listeners.constSlice());
+    try checkListeners(&state.computers, state.listeners.constSlice());
     try checkGrants(state.port_grants.constSlice());
     try checkFailedCheckpoints(state);
     try checkImports(state);
@@ -1489,9 +1466,9 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkDigests(state);
     try checkMarks(state);
     try checkHolders(state);
-    try checkRules(state.computers.constSlice(), state.rules.constSlice());
+    try checkRules(&state.computers, state.rules.constSlice());
     try checkExtensions(state.extensions.constSlice(), state.rules.constSlice());
-    try checkAskLines(state.computers.constSlice(), state.ask_lines.constSlice(), state.next_ask_line);
+    try checkAskLines(&state.computers, state.ask_lines.constSlice(), state.next_ask_line);
     try checkAskTimes(state);
     try checkClocks(state);
     try checkRing(&state.ring);
@@ -1553,11 +1530,11 @@ pub fn checkProjection(view: *const Projection) InvariantError!void {
     try checkSecrets(view.secrets.constSlice());
     try checkAttachments(view.attachments.constSlice());
     try checkPorts(view.ports.constSlice());
-    try checkListeners(view.listeners.constSlice());
+    try checkListeners(&view.computers, view.listeners.constSlice());
     try checkGrants(view.port_grants.constSlice());
-    try checkRules(view.computers.constSlice(), view.rules.constSlice());
+    try checkRules(&view.computers, view.rules.constSlice());
     try checkExtensions(view.extensions.constSlice(), view.rules.constSlice());
-    try checkAskLines(view.computers.constSlice(), view.ask_lines.constSlice(), null);
+    try checkAskLines(&view.computers, view.ask_lines.constSlice(), null);
     for (view.computers.constSlice()) |*c| {
         var holder: ?*const api.OperationRow = null;
         for (view.operations.constSlice()) |*op| {
@@ -1764,6 +1741,44 @@ fn fixtureEvent(ring: *events.Ring, seq: u64, session: u64) void {
     ring.last = seq;
 }
 
+fn appendFixtureComputer(
+    state: *State,
+    id: ids.ComputerId,
+    comptime name: []const u8,
+    st: api.ComputerState,
+    mode: api.NetworkMode,
+    last_cp: ?ids.CheckpointId,
+    parent_comp: ?ids.ComputerId,
+    parent_cp: ?ids.CheckpointId,
+    op: ?ids.OperationId,
+    helper_gen: u32,
+    policy_epoch: u64,
+    acked_epoch: u64,
+) *api.ComputerRow {
+    comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 16) {
+        @compileError("update appendFixtureComputer for ComputerRow fields");
+    };
+    const row = &state.computers.items[state.computers.len];
+    row.id = id;
+    row.name = fixtureText(api.ComputerName, name);
+    row.state = st;
+    row.network_mode = mode;
+    row.last_checkpoint = last_cp;
+    row.parent_computer = parent_comp;
+    row.parent_checkpoint = parent_cp;
+    row.op = op;
+    row.hosts.len = 0;
+    row.read_hosts.len = 0;
+    row.helper_gen = helper_gen;
+    row.policy_epoch = policy_epoch;
+    row.acked_epoch = acked_epoch;
+    row.ask_unlisted = false;
+    row.ask_revision = 0;
+    row.services.len = 0;
+    state.computers.len += 1;
+    return row;
+}
+
 /// Builds, in place, a state that holds every kind of row and of which every invariant holds:
 /// a running computer set up from nothing, a fork of it being started and a stopped one, two
 /// secrets, one attached, a link, a port open and one being opened, and four operations under way.
@@ -1795,51 +1810,11 @@ pub fn fixture(state: *State) void {
     });
     state.sessions.appendAssumeCapacity(.{ .id = ids.make(ids.SessionId, 2), .last = null, .last_input = 7 });
 
-    state.computers.appendAssumeCapacity(.{
-        .id = base,
-        .name = fixtureText(api.ComputerName, "main"),
-        .state = .running,
-        .network_mode = .limited,
-        .last_checkpoint = first_checkpoint,
-        .parent_computer = null,
-        .parent_checkpoint = null,
-        .op = null,
-        .hosts = fixtureHosts(@FieldType(api.ComputerRow, "hosts"), &.{"pypi.org"}),
-        .read_hosts = fixtureHosts(@FieldType(api.ComputerRow, "read_hosts"), &.{"pypi.org"}),
-        .helper_gen = 1,
-        .policy_epoch = 3,
-        .acked_epoch = 2,
-    });
-    state.computers.appendAssumeCapacity(.{
-        .id = starting,
-        .name = fixtureText(api.ComputerName, "fork"),
-        .state = .starting,
-        .network_mode = .limited,
-        .last_checkpoint = null,
-        .parent_computer = base,
-        .parent_checkpoint = first_checkpoint,
-        .op = ids.make(ids.OperationId, 1),
-        .hosts = .{},
-        .read_hosts = .{},
-        .helper_gen = 1,
-        .policy_epoch = 0,
-        .acked_epoch = 0,
-    });
-    state.computers.appendAssumeCapacity(.{
-        .id = stopped,
-        .name = fixtureText(api.ComputerName, "other"),
-        .state = .stopped,
-        .network_mode = .closed,
-        .last_checkpoint = null,
-        .parent_computer = base,
-        .parent_checkpoint = first_checkpoint,
-        .op = null,
-        .hosts = .{},
-        .read_hosts = .{},
-        .helper_gen = 0,
-        .policy_epoch = 1,
-        .acked_epoch = 0,
-    });
+    const base_row = appendFixtureComputer(state, base, "main", .running, .limited, first_checkpoint, null, null, null, 1, 3, 2);
+    base_row.hosts.appendAssumeCapacity(fixtureText(api.Host, "pypi.org"));
+    base_row.read_hosts.appendAssumeCapacity(fixtureText(api.Host, "pypi.org"));
+    _ = appendFixtureComputer(state, starting, "fork", .starting, .limited, null, base, first_checkpoint, ids.make(ids.OperationId, 1), 1, 0, 0);
+    _ = appendFixtureComputer(state, stopped, "other", .stopped, .closed, null, base, first_checkpoint, null, 0, 1, 0);
 
     state.secrets.appendAssumeCapacity(.{
         .id = github,
@@ -2243,17 +2218,27 @@ test "the fixture holds, and so does what a client sees of it" {
     try checkState(state);
     view.fill(state);
     try checkProjection(view);
+
+    // B2 & B3: non-callback host_port == guest_port, callback below grant_port_min, and grant below grant_port_min are refused.
+    fixture(state);
+    state.ports.items[2].host_port = state.ports.items[2].guest_port;
+    try testing.expectError(error.HostPortOutOfRange, checkState(state));
+    fixture(state);
+    state.ports.items[0].guest_port = 80;
+    state.ports.items[0].host_port = 80;
+    try testing.expectError(error.HostPortOutOfRange, checkState(state));
+    fixture(state);
+    state.port_grants.items[0].first = api.grant_port_min - 1;
+    try testing.expectError(error.GrantWrong, checkState(state));
 }
 
 test "every planted violation is caught, by its name" {
-    const base = try testing.allocator.create(State);
-    defer testing.allocator.destroy(base);
-    fixture(base);
-    const before = marksOf(base);
     const state = try testing.allocator.create(State);
     defer testing.allocator.destroy(state);
+    fixture(state);
+    const before = marksOf(state);
     for (std.enums.values(Planted)) |fault| {
-        state.* = base.*;
+        fixture(state);
         plant(state, fault);
         testing.expectError(caughtAs(fault), checkAfter(&before, state)) catch |err| {
             std.debug.print("planted {s}\n", .{@tagName(fault)});
