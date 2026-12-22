@@ -85,7 +85,11 @@ pub fn fetchVerified(gpa: std.mem.Allocator, opts: Options) Error!void {
         .dest_path = dest_path,
         .part_path = part_path,
         .expected = expected,
-        .part = try Part.read(part_path),
+        // One that cannot be read ends nothing yet: only a server that sends the rest needs its
+        // bytes.
+        .part = Part.read(part_path) catch |err| switch (err) {
+            error.IoFailed => .{ .hasher = null, .len = fileLenIfExists(part_path) },
+        },
     };
     // If `part_path` already holds the complete verified file (crash right before rename),
     // promote it without hitting the network.
@@ -107,35 +111,43 @@ pub fn fetchVerified(gpa: std.mem.Allocator, opts: Options) Error!void {
 
 /// What a file holds so far, the partial one while it grows: its length and its SHA-256.
 const Part = struct {
-    hasher: Sha256 = .init(.{}),
+    /// Null when the file's bytes could not be read: only its length is known.
+    hasher: ?Sha256 = .init(.{}),
     len: u64 = 0,
 
     /// Reads the file at `path`; empty when there is none.
-    fn read(path: [:0]const u8) Error!Part {
-        var part: Part = .{};
+    fn read(path: [:0]const u8) error{IoFailed}!Part {
         const fd = sys.open(path, .read) catch |err| switch (err) {
-            error.NotFound => return part,
+            error.NotFound => return .{},
             error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
         };
         defer sys.close(fd);
+        return readOpen(fd);
+    }
+
+    /// Reads the whole file open on `fd`.
+    fn readOpen(fd: sys.Fd) error{IoFailed}!Part {
+        var hasher: Sha256 = .init(.{});
+        var len: u64 = 0;
         var buf: [chunk_size]u8 = undefined;
         while (true) {
-            const n = sys.preadFull(fd, &buf, part.len) catch return error.IoFailed;
-            if (n == 0) return part;
-            part.hasher.update(buf[0..n]);
-            part.len += n;
+            const n = sys.preadFull(fd, &buf, len) catch return error.IoFailed;
+            if (n == 0) return .{ .hasher = hasher, .len = len };
+            hasher.update(buf[0..n]);
+            len += n;
         }
     }
 
-    /// Writes `bytes` at the end of the file open on `fd`.
+    /// Writes `bytes` at the end of the file open on `fd`, whose bytes so far were read.
     fn append(part: *Part, fd: sys.Fd, bytes: []const u8) Error!void {
         try pwriteAll(fd, bytes, part.len);
-        part.hasher.update(bytes);
+        part.hasher.?.update(bytes);
         part.len += bytes.len;
     }
 
+    /// False when the file's bytes could not be read.
     fn matches(part: *const Part, expected: [32]u8) bool {
-        var hasher = part.hasher;
+        var hasher = part.hasher orelse return false;
         return std.crypto.timing_safe.eql([32]u8, hasher.finalResult(), expected);
     }
 };
@@ -264,6 +276,8 @@ const Fetch = struct {
         defer sys.close(fd);
         const begun_at = f.part.len;
         if (opts.on_progress) |cb| cb(opts.progress_ctx, f.part.len, total_size);
+        // The rest is on its way: the bytes before it are needed now, for the hash of the whole.
+        if (f.part.hasher == null) f.part = try Part.readOpen(fd);
 
         var transfer_buf: [chunk_size]u8 = undefined;
         const body_reader = response.reader(&transfer_buf);
@@ -385,6 +399,14 @@ fn isStopped(stopping: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
+fn fileLenIfExists(path: [:0]const u8) u64 {
+    const info = sys.stat(path) catch return 0;
+    return switch (info.kind) {
+        .file => info.size,
+        .directory, .socket, .symlink, .other => 0,
+    };
+}
+
 /// Opens the partial file cut to `len` bytes, the ones its hash covers: a write that failed may
 /// have left more.
 fn openPartForWrite(path: [:0]const u8, len: u64) Error!sys.Fd {
@@ -453,14 +475,6 @@ fn fileMatchesSha256(path: [:0]const u8, expected: [32]u8) bool {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
-
-fn fileLenIfExists(path: [:0]const u8) u64 {
-    const info = sys.stat(path) catch return 0;
-    return switch (info.kind) {
-        .file => info.size,
-        .directory, .socket, .symlink, .other => 0,
-    };
-}
 
 const TestServerMode = enum {
     full,
@@ -651,6 +665,16 @@ fn makeTestDir(buf: *sys.PathBuf) ![:0]const u8 {
     return p;
 }
 
+/// A partial file of `len` bytes that its own user may not open.
+fn writeUnreadablePart(dir: [:0]const u8, len: usize) !void {
+    var b: sys.PathBuf = undefined;
+    const p = try sys.pathZ(&b, "{s}/ubuntu.img.part", .{dir});
+    const fd = try sys.open(p, .create_exclusive);
+    defer sys.close(fd);
+    try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, @intCast(len)));
+    try sys.chmod(p, 0);
+}
+
 fn writeQuiet(fd: sys.Fd, bytes: []const u8) void {
     sys.writeAll(fd, bytes) catch |err| switch (err) {
         error.WriteFailed => {},
@@ -825,6 +849,65 @@ test "fetchVerified resumes interrupted partial download, falls back on corrupti
         defer srv.deinit();
         var url_buf: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+
+        try testing.expectError(error.Offline, fetchVerified(gpa, .{
+            .urls = &.{url},
+            .expected_sha256_hex = &hex,
+            .expected_size = payload.len,
+            .dir_path = dir,
+            .dest_name = "ubuntu.img",
+            .part_name = "ubuntu.img.part",
+            .allow_http_loopback = true,
+        }));
+        var part_buf: sys.PathBuf = undefined;
+        const part_p = try sys.pathZ(&part_buf, "{s}/ubuntu.img.part", .{dir});
+        try testing.expectEqual(@as(u64, payload.len / 2), fileLenIfExists(part_p));
+    }
+
+    // 7. A .part that cannot be read, longer than the image, is dropped and the image downloaded.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        try writeUnreadablePart(dir, payload.len + 1);
+
+        const srv = try TestServer.start(payload, .full, "");
+        defer srv.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+
+        try fetchVerified(gpa, .{
+            .urls = &.{url},
+            .expected_sha256_hex = &hex,
+            .expected_size = payload.len,
+            .dir_path = dir,
+            .dest_name = "ubuntu.img",
+            .part_name = "ubuntu.img.part",
+            .allow_http_loopback = true,
+        });
+        try testing.expect(!srv.saw_range.load(.acquire));
+        var dest_buf: sys.PathBuf = undefined;
+        const dest_p = try sys.pathZ(&dest_buf, "{s}/ubuntu.img", .{dir});
+        try testing.expect(fileMatchesSha256(dest_p, parseHexSha256(&hex).?));
+    }
+
+    // 8. With no address to reach, a .part that cannot be read is kept and the answer is Offline.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        try writeUnreadablePart(dir, payload.len / 2);
+
+        // Bound and never listening: a connection to it is refused.
+        const closed = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (closed < 0) return error.TestUnexpectedResult;
+        defer sys.close(closed);
+        var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+        try testing.expectEqual(@as(c_int, 0), c.bind(closed, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+        try testing.expectEqual(@as(c_int, 0), c.getsockname(closed, @ptrCast(&addr), &len));
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{std.mem.bigToNative(u16, addr.port)});
 
         try testing.expectError(error.Offline, fetchVerified(gpa, .{
             .urls = &.{url},
