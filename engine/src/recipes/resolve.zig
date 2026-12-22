@@ -641,6 +641,9 @@ fn dupDirectArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report
     if (!catalog.validSha256(sha)) return report.refuse(pkg_name, "resolve computer produced an invalid SHA-256", error.ResolveFailed);
     const parsed = catalog.parseHttpsUrl(url) orelse return report.refuse(pkg_name, "resolved URL is not a valid https address", error.DownloadFailed);
     if (catalog.classifyHost(parsed.host) != .public) return report.refuse(pkg_name, "resolved URL points to a non-public host", error.DownloadFailed);
+    if (catalog.unknownArchive(url)) {
+        return report.refuseFmt(pkg_name, "{s} is an archive Ravine does not unpack: it takes .tar.gz, .tar.xz, .tar.zst, .zip, or the program itself", .{catalog.binBasename(url)}, error.ResolveFailed);
+    }
     if (ar.hosts.len == 0) return report.refuse(pkg_name, "resolve computer returned no download host for this package", error.ResolveFailed);
     if (ar.hosts.len > nix.pkg_hosts_max) {
         return report.refuseFmt(pkg_name, "this download goes through {d} hosts, and a lock holds at most {d} for one package", .{ ar.hosts.len, nix.pkg_hosts_max }, error.ResolveFailed);

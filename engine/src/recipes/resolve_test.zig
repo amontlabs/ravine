@@ -608,3 +608,26 @@ test "the resolver names the package that failed and why, and finds a release ho
         try testing.expect(std.mem.indexOf(u8, said, group) != null);
     }
 }
+test "an archive a recipe's build does not unpack is refused when it is resolved, and a lock that holds one still reads" {
+    for ([_][]const u8{ "tool.tar.bz2", "tool.tbz", "tool.gz", "tool.zst", "tool.xz", "tool.bz2", "tool.tar", "tool.7z", "tool.deb", "tool.rpm", "tool.TAR.GZ" }) |file| {
+        errdefer std.debug.print("facts: {s}\n", .{file});
+        const url = try std.mem.concat(gpa, u8, &.{ "https://example.com/", file });
+        defer gpa.free(url);
+        const src = try std.mem.concat(gpa, u8, &.{ fixtures.bare ++ "[packages]\ntool = \"", url, "\"\n" });
+        defer gpa.free(src);
+        const recipe = try read(src);
+        defer gpa.destroy(recipe);
+        const facts = try std.mem.concat(gpa, u8, &.{ "\"status\":\"ok\",\"arm64\":{\"url\":\"", url, "\",\"sha256\":\"" ++ fixtures.sha_a ++ "\",\"hosts\":[\"example.com\"]},\"x86_64\":{\"url\":\"", url, "\",\"sha256\":\"" ++ fixtures.sha_a ++ "\",\"hosts\":[\"example.com\"]}" });
+        defer gpa.free(facts);
+        const json = try packageJson("tool", facts);
+        defer gpa.free(json);
+        var report: resolve.Report = .{};
+        try testing.expectError(error.ResolveFailed, resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report));
+        try testing.expectEqualStrings("tool", report.package());
+        try testing.expect(std.mem.indexOf(u8, report.detail(), ".tar.gz") != null);
+        // A recipe registered with such a line is read as it was.
+        const hosts = [_][]const u8{"example.com"};
+        const arch: nix.DirectArch = .{ .url = url, .sha256 = fixtures.sha_a.*, .hosts = &hosts };
+        try testing.expect(nix.validateResolved(recipe, &.{ .nixpkgs = &.{fixtures.commit_a}, .packages = &.{.{ .name = "tool", .version = "direct", .kind = .{ .direct = .{ .arm64 = arch, .x86_64 = arch } } }} }));
+    }
+}
