@@ -857,7 +857,9 @@ pub const install_script: []const u8 = script_head ++
     \\  # One install at a time from here: one that nobody waits for any more may still be at it. The
     \\  # lock goes with this process.
     \\  if command -v flock >/dev/null 2>&1; then
-    \\    if ! take_lock -w 240; then stop "another install or uninstall is still finishing on this server"; fi
+    \\    HELD=0
+    \\    take_lock -w 240 2>/dev/null || HELD=$?
+    \\    if [ "$HELD" -eq 1 ]; then stop "another install or uninstall is still finishing on this server"; fi
     \\    step
     \\  fi
     \\  check_bin_target
@@ -942,12 +944,28 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  # An install that still finishes would put everything back: it has the lock from the moment its
     \\  # files go in place, and a staging directory until then. None passes this one while it runs.
     \\  UNDER_WAY="An install is still finishing on this server, so nothing was removed. Try again in a few minutes."
+    \\  NO_FLOCK="flock, of the package util-linux, is missing on this server or does not work, and only it tells whether an engine still uses the data. Nothing was removed. Install it, then run this again."
     \\  if [ -d "$HOME_CLEAN/.local/lib" ]; then
-    \\    if ! take_lock -n; then stop "$UNDER_WAY"; fi
+    \\    HELD=0
+    \\    take_lock -n 2>/dev/null || HELD=$?
+    \\    case "$HELD" in 0) ;; 1) stop "$UNDER_WAY" ;; *) stop "$NO_FLOCK" ;; esac
     \\    for left in "$LIB"/.staging-*; do
     \\      if is_under_way "${left##*/}"; then stop "$UNDER_WAY"; fi
     \\    done
     \\  fi
+    \\  # An engine holds a lock on its data directory for as long as it runs, whoever started it. Leaves
+    \\  # 1 in HELD when one does. Stops when it cannot be told.
+    \\  ask_data() {
+    \\    HELD=0
+    \\    if [ ! -d "$DATA_DIR" ]; then return; fi
+    \\    if [ ! -r "$DATA_DIR" ]; then
+    \\      stop "whether an engine runs with the data in $DATA_DIR could not be told, as this user cannot open it, so nothing was removed"
+    \\    fi
+    \\    flock -n -s "$DATA_DIR" true 2>/dev/null || HELD=$?
+    \\    if [ "$HELD" -gt 1 ]; then stop "$NO_FLOCK"; fi
+    \\  }
+    \\  # Asked before the engine is stopped too: what cannot be told then stops nothing.
+    \\  ask_data
     \\  # The files go only once the engine is known to be stopped.
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    # A service whose unit has no file any more cannot be disabled, and can be stopped.
@@ -960,16 +978,8 @@ pub const uninstall_script: []const u8 = script_head ++
     \\      *) stop "whether the engine is stopped could not be told, as systemctl --user did not answer, so nothing was removed" ;;
     \\    esac
     \\  fi
-    \\  # An engine holds a lock on its data directory for as long as it runs, whoever started it.
-    \\  if [ -d "$DATA_DIR" ]; then
-    \\    HELD=0
-    \\    flock -n -s "$DATA_DIR" true 2>/dev/null || HELD=$?
-    \\    case "$HELD" in
-    \\      0) ;;
-    \\      1) stop "an engine is still running with the data in $DATA_DIR, so nothing was removed" ;;
-    \\      *) stop "whether an engine runs with the data in $DATA_DIR could not be told, as flock could not ask, so nothing was removed" ;;
-    \\    esac
-    \\  fi
+    \\  ask_data
+    \\  if [ "$HELD" -ne 0 ]; then stop "an engine is still running with the data in $DATA_DIR, so nothing was removed"; fi
     \\  if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! passes "$UNIT_REAL"; then
     \\    rm -f "$UNIT" || stop "$UNIT could not be removed"
     \\    REMOVED_SERVICE=1
@@ -1659,6 +1669,11 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     var lock = try lockInstalls(gpa, home_clean, lib_z);
     defer lock.release();
 
+    // Asked before the engine is stopped too: what cannot be told then stops nothing.
+    expectNoEngine(kept_data) catch |err| switch (err) {
+        error.EngineRunning => {},
+        else => return err,
+    };
     if (systemctl) |run| {
         try stopService(run);
     }
@@ -2875,14 +2890,48 @@ const FakeSystemd = struct {
 
     var now: FakeSystemd = undefined;
     var was_stopped: bool = false;
+    /// It was asked to stop or disable anything.
+    var told: bool = false;
 
     fn run(words: []const [:0]const u8, _: []u8) ?[]const u8 {
+        if (!std.mem.eql(u8, words[2], "show")) told = true;
         if (std.mem.eql(u8, words[2], "disable")) return if (now.disables) "" else null;
         if (std.mem.eql(u8, words[2], "stop")) was_stopped = true;
         if (std.mem.eql(u8, words[2], "show")) return if (was_stopped) now.stopped orelse now.shown else now.shown;
         return "";
     }
 };
+
+test "an uninstall that cannot be done stops no engine first" {
+    // The data cannot be opened, or on a server, flock is not there or does not work.
+    for ([_]enum { data, flock }{ .data, .flock }) |lacks| for ([_]bool{ true, false }) |over_ssh| {
+        if (lacks == .flock and !over_ssh) continue;
+        // Root opens everything.
+        if (lacks == .data and sys.geteuid() == 0) continue;
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
+        try rig.write(data_path, "record", "kept");
+        var data_buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&data_buf, "{s}/{s}", .{ rig.home, data_path });
+        if (lacks == .flock) try rig.program("flock", "exit 127\n", .{}) else try sys.chmod(data, 0);
+        defer sys.chmod(data, 0o700) catch {};
+        FakeSystemd.now = .{ .shown = FakeSystemd.inactive };
+        FakeSystemd.told = false;
+        if (over_ssh) {
+            var res = try rig.uninstall(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+            try testing.expect(std.mem.indexOf(u8, res.detail.?, if (lacks == .flock) "util-linux" else data) != null);
+            try testing.expectError(error.NotFound, rig.log("systemctl.log"));
+        } else {
+            try testing.expectError(error.EngineUnknown, uninstallLocalWith(testing.allocator, rig.home, null, FakeSystemd.run));
+            try testing.expect(!FakeSystemd.told);
+        }
+        try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
+    };
+}
 
 test "an uninstall goes on only when the engine is known to be stopped, and says why it does not" {
     const Case = struct { systemd: FakeSystemd, err: ?UninstallError = null, locked: bool = false };
