@@ -4172,8 +4172,8 @@ test "what is asked of a helper that does not answer does not fill its queue" {
     // One that answers again is asked again, and the engine told that it is reached.
     b.seen = .{};
     try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.CONT));
-    b.driver.config.cmd_timeout_ms = 2_000;
     try waitSeen(b.sink, &b.seen, isReached);
+    b.driver.config.cmd_timeout_ms = 2_000;
     for (0..2_000) |_| {
         if (try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 200 } }) == .ok) break;
         sys.sleepMs(1);
@@ -4317,6 +4317,53 @@ test "a lifeline refused to an ask sent before a cut does not count for the cut"
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
     // What the helper gave next is of a gvproxy that may be of before the narrowing.
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));
+}
+
+test "a helper too slow to hand over its lifeline is asked for it less and less often, and is not said to be back" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.delay_lifeline_ms = 400;
+    b.driver.config.cmd_timeout_ms = 200;
+    b.driver.config.lifeline_retry_ms = 20;
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    b.driver.driver().setView(b.world.view());
+    sys.sleepMs(4_000);
+    // Each asks for 200 ms; the pauses between them are 20, 40, 80, 160, 320, 640 and 1280 ms. At
+    // one pause for all there would be 18.
+    const asked = f.asked(.lifeline);
+    errdefer std.debug.print("asked {d} times\n", .{asked});
+    try testing.expect(asked >= 2 and asked <= 11);
+    try waitSeen(b.sink, &b.seen, isReached);
+    try testing.expectEqual(@as(usize, 1), b.seen.listened(1));
+}
+
+test "a helper slow over one answer after another is not said to be back after each" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 500 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    f.delay_answer_ms = 800;
+    for (0..3) |_| {
+        try testing.expectEqual(.gave_up, try b.run(answerOf(1)));
+        // It answers a ping in between, and is asked again.
+        sys.sleepMs(100);
+    }
+    // Each was asked: the fake counts one once its time over it passed.
+    for (0..5_000) |_| {
+        if (f.asked(.answer) == 3) break;
+        sys.sleepMs(1);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), b.seen.listened(1));
 }
 
 test "a start asked again while the helper the engine before started still boots holds that helper's lifeline" {

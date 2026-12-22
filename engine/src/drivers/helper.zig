@@ -450,6 +450,8 @@ const Watched = struct {
     /// more but to stop, so that what it does not answer never fills its queue of connections; one
     /// ping on the connection that stands says when it is back.
     silent: bool = false,
+    /// The awake time at which it was found silent; 0 when none was read.
+    silent_from_ns: u64 = 0,
     /// The monitor's connection, opened with `ping`, its on-demand line buffer, and what it read
     /// of a line so far.
     fd: ?sys.Fd = null,
@@ -2750,9 +2752,27 @@ pub const HelperDriver = struct {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
             const w = self.watchedOf(id) orelse return;
-            w.silent = true;
+            fallSilent(w, sys.tryAwakeNs() catch 0);
         }
         self.wakeMonitor();
+    }
+
+    /// `w` is silent from `now` on, unless it already is. The caller holds `watch_mutex`.
+    fn fallSilent(w: *Watched, now: u64) void {
+        if (w.silent) return;
+        w.silent = true;
+        w.silent_from_ns = now;
+    }
+
+    /// The silent helper `w` answered. The engine is told only of one that was away for longer than
+    /// a wait for it: it takes that for a new start, and sends each unconfirmed answer again with its
+    /// tries counted from zero, which for a helper slow at one thing alone would never end. The
+    /// caller holds `watch_mutex`.
+    fn speaksAgain(self: *HelperDriver, w: *Watched) void {
+        w.silent = false;
+        self.trust(w.computer);
+        const now = sys.tryAwakeNs() catch return self.sayListening(w);
+        if (now -| w.silent_from_ns > @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.sayListening(w);
     }
 
     /// Hands what a helper said unasked to the sink. When `locked_w` is non-null, the caller holds
@@ -3115,7 +3135,7 @@ pub const HelperDriver = struct {
     fn claimLate(self: *HelperDriver, w: *Watched, now: u64) void {
         sys.close(w.claim.?);
         w.claim = null;
-        w.silent = true;
+        fallSilent(w, now);
         self.doubt(w.computer);
         w.claim_pause_ms = @min(@max(self.config.lifeline_retry_ms, w.claim_pause_ms *| 2), claim_pause_max_ms);
         w.lifeline_next_ns = now +| @as(u64, w.claim_pause_ms) * std.time.ns_per_ms;
@@ -3239,6 +3259,7 @@ pub const HelperDriver = struct {
         if (self.watchedOf(old.computer)) |w| if (w.generation == old.generation) {
             w.helper_lease_version = old.helper_lease_version;
             w.silent = old.silent;
+            w.silent_from_ns = old.silent_from_ns;
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
             if (w.process == null) {
@@ -3570,8 +3591,8 @@ pub const HelperDriver = struct {
     /// The lines `connectTo` sends, each of which the helper answers.
     const hello_lines = 2;
 
-    /// Tells the engine that it reaches the helper of `w` again: the answers it has not confirmed
-    /// are sent to it now.
+    /// Tells the engine that it reaches the helper of `w`, on a new connection or after it was away:
+    /// the answers it has not confirmed are sent to it now.
     fn sayListening(self: *HelperDriver, w: *const Watched) void {
         const sink = self.sink orelse return;
         sink.observe(.{ .helper_listening = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation } }) catch |err| switch (err) {
@@ -3598,11 +3619,7 @@ pub const HelperDriver = struct {
                     // What it was asked last is answered: it is there.
                     .ok, .err, .status => {
                         w.unanswered -|= 1;
-                        if (w.unanswered == 0 and w.silent) {
-                            w.silent = false;
-                            self.trust(w.computer);
-                            self.sayListening(w);
-                        }
+                        if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
                     },
                     .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
                 }
