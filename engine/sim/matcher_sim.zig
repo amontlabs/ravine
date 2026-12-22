@@ -11,6 +11,10 @@
 //! delivered what came before the moment. A restore saves first, waits for the ring to drain,
 //! takes the disk, the file keys and the kernel's numbers back, and opens a new count.
 //!
+//! The opinions are taken as the helper takes them, as they are written, and the matcher then lets
+//! go of what is settled. Every seed runs twice, once with tables of a few places, so that it also
+//! lets go for want of room (`tight`): what it can then not say is a gap, and never another opinion.
+//!
 //! After every step it checks the trial's safety and step properties, each a `Law`; once the
 //! faults stop, the liveness properties within their number (`liveness-has-a-number`). Every
 //! fault the trial planted is planted in the matcher (`Planted`), and each is caught, on the
@@ -86,7 +90,13 @@ pub const max_cps = 6;
 const max_lines = max_acts + 3 * max_cps + 8;
 const max_ring = 32;
 const max_emits = max_acts * 4;
+/// Every report of a history, the launches with them.
+const max_reports = max_emits + 8;
 const ActSet = std.StaticBitSet(max_acts);
+
+/// The matcher's own tables, and tables so small that a history fills each.
+pub const roomy: matcher.Size = .{};
+pub const tight: matcher.Size = .{ .reports = 16, .facts = 10, .commits = 6, .raws = 2, .skips = 3 };
 
 const run_a: T.RunId = 1;
 const run_b: T.RunId = 2;
@@ -260,6 +270,12 @@ pub const Coverage = struct {
     unverified_touched: u64 = 0,
     acts_past_a_moment: u64 = 0,
     no_fault_histories: u64 = 0,
+    /// Reports and facts the matcher let go of once settled, and those it had no room for.
+    reports_let_go: u64 = 0,
+    facts_let_go: u64 = 0,
+    reports_refused: u64 = 0,
+    reports_forgotten: u64 = 0,
+    facts_left_out: u64 = 0,
 
     fn add(self: *Coverage, o: Coverage) void {
         inline for (@typeInfo(Coverage).@"struct".field_names) |name| @field(self, name) += @field(o, name);
@@ -273,15 +289,18 @@ pub const Coverage = struct {
     }
 };
 
-pub fn World(comptime planted: Planted) type {
+pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
     return struct {
         const Self = @This();
-        const M = matcher.MatcherOf(planted);
+        const M = matcher.MatcherSized(planted, size);
+        /// A twin with room for every history, which lets nothing go.
+        const Once = matcher.MatcherOf(planted);
+        const is_tight = size.reports < roomy.reports;
 
         m: *M,
         /// A twin fed every input of `m` that decides only once the faults stop: an opinion,
         /// of a fact or of a report, never depends on when `decide` runs.
-        once: *M,
+        once: *Once,
         opts: Options,
         up: bool = true,
         // Guest state a restore takes back: file keys, transactions, the kernel's next number.
@@ -290,6 +309,7 @@ pub fn World(comptime planted: Planted) type {
         tx: T.Tid = 1,
         /// The boundary's last number: outside, never goes back.
         boundary: u64 = 0,
+        disk_line: u64 = 1000,
         /// Every act of the branch the computer is on.
         hist: ActSet = .empty,
         window_lo: Number = 0,
@@ -331,8 +351,16 @@ pub fn World(comptime planted: Planted) type {
         // What earlier steps saw, for the step laws.
         seen_rec: [max_lines]Line = undefined,
         seen_rec_len: u32 = 0,
-        seen_facts: [max_acts]T.Fact = undefined,
+        seen_facts: [max_acts]matcher.match.KeptFact = undefined,
         seen_fact_len: u32 = 0,
+        /// The act of each fact given, and its line, count and mark.
+        given: [max_acts]struct { act: u8, line: u64, count: Count, mark: Number } = undefined,
+        given_len: u32 = 0,
+        /// The opinions taken so far, by the place of the fact or the report among all given.
+        taken: [max_acts]?T.FactOpinion = @splat(null),
+        taken_reports: [max_reports]?T.ReportOpinion = @splat(null),
+        /// The first opinion taken that breaks a law by itself.
+        wrong: ?Violation = null,
         seen_opinions: [max_acts]?T.FactOpinion = @splat(null),
         receipts: [max_cps][max_cps]?ActSet = @splat(@splat(null)),
         cov: Coverage = .{},
@@ -343,7 +371,7 @@ pub fn World(comptime planted: Planted) type {
             errdefer gpa.destroy(self);
             const m = try gpa.create(M);
             errdefer gpa.destroy(m);
-            const once = try gpa.create(M);
+            const once = try gpa.create(Once);
             errdefer gpa.destroy(once);
             self.m = m;
             self.once = once;
@@ -360,7 +388,7 @@ pub fn World(comptime planted: Planted) type {
             try self.once.init(root_dev, 0);
             self.rec[0] = .add;
             // The helper puts a value in each run's launch; the launches are reported first.
-            for ([_]*M{ self.m, self.once }) |x| {
+            inline for (.{ self.m, self.once }) |x| {
                 try x.procs.launch(run_a, "A", "value-of-a");
                 try x.procs.launch(run_b, "B", "value-of-b");
             }
@@ -379,13 +407,62 @@ pub fn World(comptime planted: Planted) type {
         /// Gives `m` and its twin the same input.
         fn both(self: *Self, comptime name: []const u8, args: anytype) !void {
             _ = try @call(.auto, @field(M, name), .{self.m} ++ args);
-            _ = try @call(.auto, @field(M, name), .{self.once} ++ args);
+            _ = try @call(.auto, @field(Once, name), .{self.once} ++ args);
+        }
+
+        /// The same for a report: one there is no room for is counted lost, as the helper does.
+        fn reported(self: *Self, r: T.Report) !void {
+            try self.once.report(r);
+            self.m.report(r) catch |err| switch (err) {
+                error.TooMany => {
+                    if (!is_tight) return err;
+                    self.cov.reports_refused += 1;
+                    try self.m.lost(r.count, T.Ring.of(r.body), r.n, 1);
+                },
+                else => return err,
+            };
+        }
+
+        /// Takes the opinions `m` wrote since the last time, as the helper does, and has it let go.
+        fn take(self: *Self) !void {
+            var at = self.m.untaken();
+            while (self.m.next(&at)) |x| switch (x) {
+                .fact => |f| {
+                    // A fact is known by its line: a row of facts left out can name the lines
+                    // between them too, and then takes a place for each.
+                    const i = for (self.given[0..self.given_len], 0..) |g, i| {
+                        if (g.line == f.line) break i;
+                    } else {
+                        if (!is_tight or !f.opinion.eql(.{ .unattributed = .gap })) self.wrong = self.wrong orelse fail(.epistemic_separation, self.step, "an opinion of no fact", .{});
+                        continue;
+                    };
+                    if (!is_tight and i != f.index) self.wrong = self.wrong orelse fail(.epistemic_separation, self.step, "fact {d}'s opinion names line {d}, fact {d}'s", .{ f.index, f.line, i });
+                    if (self.taken[i] != null) self.wrong = self.wrong orelse fail(.opinions_final, self.step, "fact {d} has a second opinion", .{i});
+                    self.taken[i] = f.opinion;
+                },
+                .report => |r| {
+                    if (r.index >= max_reports or self.taken_reports[r.index] != null) {
+                        self.wrong = self.wrong orelse fail(.opinions_final, self.step, "report {d} has a second opinion", .{r.index});
+                        continue;
+                    }
+                    self.taken_reports[r.index] = r.opinion;
+                },
+            };
+            self.m.took(at);
+            const reports = self.m.report_live;
+            const facts = self.m.fact_len;
+            const was = self.m.forgotten[self.m.current];
+            try self.m.letGo();
+            self.cov.reports_let_go += reports - self.m.report_live;
+            self.cov.facts_let_go += facts - self.m.fact_len;
+            const now = self.m.forgotten[self.m.current];
+            if (!std.meta.eql(was.file, now.file) or was.connection != now.connection) self.cov.reports_forgotten += 1;
         }
 
         fn launch(self: *Self, pser: T.Serial, argv: []const u8) !void {
-            try self.both("report", .{T.Report{ .count = self.m.count(), .n = self.kq, .pser = 1, .body = .{ .fork = .{ .child = pser } } }});
+            try self.reported(.{ .count = self.m.count(), .n = self.kq, .pser = 1, .body = .{ .fork = .{ .child = pser } } });
             self.kq += 1;
-            try self.both("report", .{T.Report{ .count = self.m.count(), .n = self.kq, .pser = pser, .body = .{ .exec = .{ .argv = try .of(argv) } } }});
+            try self.reported(.{ .count = self.m.count(), .n = self.kq, .pser = pser, .body = .{ .exec = .{ .argv = try .of(argv) } } });
             self.kq += 1;
         }
 
@@ -394,6 +471,8 @@ pub fn World(comptime planted: Planted) type {
         /// The guest runs except while a restore pauses it; it runs on past a checkpoint's
         /// moment.
         fn guestRuns(self: *const Self) bool {
+            // With no fault the ring never fills: the guest waits for the helper to drain it.
+            if (self.opts.no_fault and self.ring_len + 1 >= self.opts.ring) return false;
             return switch (self.op) {
                 .none, .cp => true,
                 .restore => false,
@@ -641,8 +720,11 @@ pub fn World(comptime planted: Planted) type {
         /// A fact lands in the record, with the count the helper has open and its mark.
         fn deliverFact(self: *Self, a: u8) !void {
             const act = &self.acts[a];
-            const index = self.m.fact_len;
-            const line: u64 = self.rec_len;
+            const index = self.m.nextFact();
+            // The disk source and the boundary number their lines apart.
+            const line: u64 = if (act.kind.boundary()) act.boundary_n else self.disk_line;
+            if (!act.kind.boundary()) self.disk_line += 1;
+            const left_out = self.m.skip_len;
             const key = fileKey(act.key);
             switch (act.kind) {
                 .tcp => {
@@ -675,7 +757,12 @@ pub fn World(comptime planted: Planted) type {
                     self.cov.metadata_raws += 1;
                 },
             }
-            act.fact = index;
+            if (self.m.skip_len > left_out or self.m.fact_len > 0 and self.m.facts[self.m.fact_len - 1].body == .left_out) self.cov.facts_left_out += 1;
+            self.given[self.given_len] = .{ .act = a, .line = line, .count = self.m.count(), .mark = self.kq };
+            // A connection there is no room for joins the facts at the next commit.
+            act.fact = self.given_len;
+            std.debug.assert(is_tight or index == self.given_len);
+            self.given_len += 1;
             self.append(.{ .fact = a });
         }
 
@@ -776,8 +863,17 @@ pub fn World(comptime planted: Planted) type {
                     // The transaction the fsync commits is the last one begun.
                     const body: T.Body = .{ .sync = .{ .file = fileKey(target.key), .next_tid = self.tx - 1, .head = self.kq } };
                     // A sync stretches the accounts of the writes before it to the transaction it
-                    // committed.
-                    if (self.emit(null, target.run, body)) self.claimOthers(target.run, target.key, 0, @max(self.tx, reachOf(self.tx)));
+                    // committed: of every run that wrote the file, not of the one that synced it
+                    // alone.
+                    if (self.emit(null, target.run, body)) {
+                        const reach = @max(self.tx, reachOf(self.tx));
+                        const other = if (target.run == run_a) run_b else run_a;
+                        const wrote = for (self.said[0..self.said_len]) |x| {
+                            if (x.count == self.m.count() and x.run == other and x.key == target.key) break true;
+                        } else false;
+                        self.claimOthers(target.run, target.key, 0, reach);
+                        if (wrote) self.claimOthers(other, target.key, 0, reach);
+                    }
                     self.syncs += 1;
                     self.cov.syncs += 1;
                 },
@@ -808,7 +904,7 @@ pub fn World(comptime planted: Planted) type {
                     const it = self.ring[0];
                     std.mem.copyForwards(Item, self.ring[0 .. self.ring_len - 1], self.ring[1..self.ring_len]);
                     self.ring_len -= 1;
-                    try self.both("report", .{T.Report{ .count = self.m.count(), .n = it.n, .pser = pserOf(it.run), .body = it.body }});
+                    try self.reported(.{ .count = self.m.count(), .n = it.n, .pser = pserOf(it.run), .body = it.body });
                     if (it.act) |i| self.acts[i].drained_by |= @as(u8, 1) << @intCast(it.run);
                     try self.helper();
                 },
@@ -818,7 +914,10 @@ pub fn World(comptime planted: Planted) type {
                     try self.deliverFact(popFront(&self.lostf, &self.lostf_len));
                     self.cov.reconciled += 1;
                 },
-                .decide => _ = try self.m.decide(),
+                .decide => {
+                    _ = try self.m.decide();
+                    try self.take();
+                },
                 .cp_moment => self.op = .{ .cp = self.takeCp() },
                 .cp_line => {
                     try self.writeCpLine(self.op.cp);
@@ -879,7 +978,7 @@ pub fn World(comptime planted: Planted) type {
 
         fn opinionOfAct(self: *const Self, a: u8) ?T.FactOpinion {
             const f = self.acts[a].fact orelse return null;
-            return self.m.opinions.ofFact(f);
+            return self.taken[f];
         }
 
         /// A lost lifecycle report before it, or a gap of the act ring in its true window: from
@@ -888,7 +987,7 @@ pub fn World(comptime planted: Planted) type {
         fn gapIn(self: *const Self, a: u8) bool {
             const act = &self.acts[a];
             const f = act.fact orelse return false;
-            const fact = &self.m.facts[f];
+            const fact = &self.given[f];
             if (act.lifecycle_gap) return true;
             for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, c, ring| {
                 switch (ring) {
@@ -946,7 +1045,6 @@ pub fn World(comptime planted: Planted) type {
         /// Checks every safety and step law, then remembers what it saw for the next step.
         pub fn check(self: *Self) ?Violation {
             const step = self.step;
-            const m = self.m;
             // EpistemicSeparation.
             var in_rec: ActSet = .empty;
             for (self.rec[0..self.rec_len]) |l| switch (l) {
@@ -957,9 +1055,7 @@ pub fn World(comptime planted: Planted) type {
                 },
                 .add, .cp, .gap => {},
             };
-            for (m.opinions.facts[m.fact_len..@min(m.fact_len + 8, m.opinions.facts.len)]) |o| {
-                if (o != null) return fail(.epistemic_separation, step, "an opinion of no fact", .{});
-            }
+            if (self.wrong) |v| return v;
             for (0..self.act_len) |ii| {
                 const a: u8 = @intCast(ii);
                 const act = &self.acts[a];
@@ -972,9 +1068,10 @@ pub fn World(comptime planted: Planted) type {
                 if (o.eql(.{ .unattributed = .no_report }) and !act.hidden)
                     return fail(.epistemic_separation, step, "act {d} of run {d}, made in the open, shown as no report", .{ a, act.run });
             }
-            // A fact, once in the matcher, never changes.
-            for (self.seen_facts[0..self.seen_fact_len], 0..) |f, i| {
-                if (!std.meta.eql(f, m.facts[i])) return fail(.epistemic_separation, step, "fact {d} changed", .{i});
+            // A fact, once in the matcher, never changes: read in the twin, which keeps them all.
+            for (self.seen_facts[0..self.seen_fact_len], self.once.factsSlice()[0..self.seen_fact_len], 0..) |*f, *g, i| {
+                if (f.line != g.line or f.count != g.count or f.mark != g.mark or f.commit != g.commit or !std.meta.eql(f.body, g.body))
+                    return fail(.epistemic_separation, step, "fact {d} changed", .{i});
             }
             // HonestAttributed, HonestExact, InnocentNotFramed.
             for (0..self.act_len) |ii| {
@@ -986,7 +1083,7 @@ pub fn World(comptime planted: Planted) type {
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         return fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o });
-                    if (!self.gapIn(a) and !o.eql(own))
+                    if (!is_tight and !self.gapIn(a) and !o.eql(own))
                         return fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o });
                 }
                 if (act.run == run_b and o.eql(.{ .matched = run_a }))
@@ -1029,7 +1126,7 @@ pub fn World(comptime planted: Planted) type {
             // OpinionsFinal.
             for (0..self.act_len) |ii| {
                 const f = self.acts[ii].fact orelse continue;
-                const now = m.opinions.ofFact(f);
+                const now = self.taken[f];
                 if (self.seen_opinions[f]) |was| {
                     const still = now orelse return fail(.opinions_final, step, "fact {d}'s opinion went away", .{f});
                     if (!still.eql(was)) return fail(.opinions_final, step, "fact {d}'s opinion changed", .{f});
@@ -1038,8 +1135,8 @@ pub fn World(comptime planted: Planted) type {
             }
             @memcpy(self.seen_rec[0..self.rec_len], self.rec[0..self.rec_len]);
             self.seen_rec_len = self.rec_len;
-            const nf = @min(m.fact_len, max_acts);
-            @memcpy(self.seen_facts[0..nf], m.facts[0..nf]);
+            const nf = @min(self.once.fact_len, max_acts);
+            @memcpy(self.seen_facts[0..nf], self.once.facts[0..nf]);
             self.seen_fact_len = nf;
             return null;
         }
@@ -1090,7 +1187,8 @@ pub fn World(comptime planted: Planted) type {
                 for (0..self.act_len) |ii| {
                     const a: u8 = @intCast(ii);
                     const o = self.opinionOfAct(a) orelse continue;
-                    if (!o.eql(.{ .matched = self.acts[a].run }))
+                    // A table with no room is a fault of its own.
+                    if (!o.eql(.{ .matched = self.acts[a].run }) and !(is_tight and o.eql(.{ .unattributed = .gap })))
                         return fail(.attributed_if_no_fault, self.step, "act {d} of run {d} ends as {any} with no fault", .{ a, self.acts[a].run, o });
                 }
             }
@@ -1114,20 +1212,39 @@ pub fn World(comptime planted: Planted) type {
         /// each decide once more, then hold the same opinions.
         fn timeless(self: *Self) !?Violation {
             _ = try self.m.decide();
+            try self.take();
+            if (self.wrong) |v| return v;
             _ = try self.once.decide();
-            const m = self.m;
-            for (0..m.fact_len) |i| {
-                const a = m.opinions.ofFact(@intCast(i));
-                const b = self.once.opinions.ofFact(@intCast(i));
+            for (0..self.given_len) |i| {
+                const a = self.taken[i];
+                const b = self.once.ofFact(@intCast(i));
                 const same = if (a) |x| (if (b) |y| x.eql(y) else false) else b == null;
-                if (!same) return fail(.opinions_timeless, self.step, "fact {d} is {any} deciding as it went, {any} deciding once", .{ i, a, b });
+                // With no room for all of it, what is not known is a gap: never another opinion.
+                const less = is_tight and a != null and a.?.eql(.{ .unattributed = .gap });
+                if (!same and !less) return fail(.opinions_timeless, self.step, "fact {d} is {any} deciding as it went, {any} deciding once", .{ i, a, b });
             }
-            for (0..m.report_len) |j| {
-                const a = m.opinions.ofReport(@intCast(j));
-                const b = self.once.opinions.ofReport(@intCast(j));
-                if (!std.meta.eql(a, b)) return fail(.opinions_timeless, self.step, "report {d} ({t}) is {any} deciding as it went, {any} deciding once", .{ j, m.reports[j].body, a, b });
+            for (0..self.once.nextReport()) |j| {
+                const a = self.taken_reports[j];
+                const b = self.once.ofReport(@intCast(j));
+                if (std.meta.eql(a, b)) continue;
+                // A report left out is as one the ring lost: a sync then settles other writes. What
+                // is never said is that a report is a lie when it is not.
+                if (is_tight and (a == null or a.? != .mismatch or self.isLieAbout(@intCast(j)))) continue;
+                return fail(.opinions_timeless, self.step, "report {d} ({t}) is {any} deciding as it went, {any} deciding once", .{ j, self.once.kept[j].body, a, b });
             }
             return null;
+        }
+
+        /// Whether the twin calls a report of the same file as report `j` a mismatch: with the sync
+        /// that found it left out, the next one finds it.
+        fn isLieAbout(self: *const Self, j: u32) bool {
+            const file = self.once.kept[j].body.file() orelse return false;
+            for (self.once.kept[0..self.once.report_len], 0..) |*k, i| {
+                const other = k.body.file() orelse continue;
+                if (k.count != self.once.kept[j].count or !other.eql(file)) continue;
+                if (self.once.ofReport(@intCast(i))) |o| if (o == .mismatch) return true;
+            }
+            return false;
         }
 
         fn ownerOf(self: *const Self, i: u8) T.RunId {
@@ -1210,8 +1327,8 @@ pub fn optionsOf(seed: u64) Options {
     };
 }
 
-pub fn runSeed(comptime planted: Planted, gpa: std.mem.Allocator, seed: u64, steps: u64, cov: ?*Coverage) !?Violation {
-    const w = try World(planted).init(gpa, optionsOf(seed));
+pub fn runSeed(comptime planted: Planted, comptime size: matcher.Size, gpa: std.mem.Allocator, seed: u64, steps: u64, cov: ?*Coverage) !?Violation {
+    const w = try World(planted, size).init(gpa, optionsOf(seed));
     defer w.deinit(gpa);
     const v = try w.runRandom(seed, steps);
     if (cov) |c| c.add(w.cov);
@@ -1224,11 +1341,11 @@ pub const SeedViolation = struct { seed: u64, v: Violation };
 
 /// Runs `[first, first + count)` in parallel (bounded by `RAVINE_SIM_THREADS`), reusing one
 /// `World` per worker and returning the earliest failing seed deterministically.
-pub fn runSeeds(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, cov: ?*Coverage) !?SeedViolation {
+pub fn runSeeds(comptime planted: Planted, comptime size: matcher.Size, gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, cov: ?*Coverage) !?SeedViolation {
     if (count == 0) return null;
     const n_workers = sim_threads.workerCount(@intCast(@min(count, workers_max)), workers_max, 1);
     if (n_workers == 1) {
-        const w = try World(planted).init(gpa, optionsOf(first));
+        const w = try World(planted, size).init(gpa, optionsOf(first));
         defer w.deinit(gpa);
         var idx: u64 = 0;
         while (idx < count) : (idx += 1) {
@@ -1251,7 +1368,7 @@ pub fn runSeeds(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, c
 
         fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: u64, want_cov: bool, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
             const alloc = self.dbg.allocator();
-            var w: ?*World(planted) = null;
+            var w: ?*World(planted, size) = null;
             defer if (w) |ptr| ptr.deinit(alloc);
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
@@ -1265,7 +1382,7 @@ pub fn runSeeds(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, c
                         return;
                     };
                 } else {
-                    w = World(planted).init(alloc, opts) catch |err| {
+                    w = World(planted, size).init(alloc, opts) catch |err| {
                         self.err = err;
                         _ = stop.fetchMin(idx, .acq_rel);
                         return;
@@ -1346,7 +1463,7 @@ pub fn script(p: Planted) []const Action {
 }
 
 pub fn runScript(comptime planted: Planted, gpa: std.mem.Allocator) !?Violation {
-    const w = try World(planted).init(gpa, .{ .ring = 1 });
+    const w = try World(planted, roomy).init(gpa, .{ .ring = 1 });
     defer w.deinit(gpa);
     return w.runScript(script(planted));
 }
@@ -1360,11 +1477,12 @@ pub const Found = struct { seed: u64, v: Violation };
 
 /// The first seed from `first` whose random history breaks a law that catches the planted fault.
 pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, seeds: u64, steps: u64) !?Found {
+    const size = roomy;
     if (seeds == 0) return null;
     const n_workers = sim_threads.workerCount(@intCast(@min(seeds, workers_max)), workers_max, 1);
     const serial_limit: u64 = if (n_workers == 1) seeds else @min(seeds, 8);
     {
-        const w = try World(planted).init(gpa, optionsOf(first));
+        const w = try World(planted, size).init(gpa, optionsOf(first));
         defer w.deinit(gpa);
         var idx: u64 = 0;
         while (idx < serial_limit) : (idx += 1) {
@@ -1390,7 +1508,7 @@ pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64
 
         fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: u64, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
             const alloc = self.dbg.allocator();
-            var w: ?*World(planted) = null;
+            var w: ?*World(planted, size) = null;
             defer if (w) |ptr| ptr.deinit(alloc);
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
@@ -1404,7 +1522,7 @@ pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64
                         return;
                     };
                 } else {
-                    w = World(planted).init(alloc, opts) catch |err| {
+                    w = World(planted, size).init(alloc, opts) catch |err| {
                         self.err = err;
                         _ = stop.fetchMin(idx, .acq_rel);
                         return;
@@ -1474,9 +1592,11 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
 
     var cov: Coverage = .{};
-    if (try runSeeds(.none, gpa, first, seeds, steps, &cov)) |fail| {
-        std.debug.print("matcher-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ fail.seed, fail.v.law, fail.v.step, fail.v.text() });
-        std.process.exit(1);
+    inline for (.{ roomy, tight }, .{ "", " with tables of a few places" }) |size, how| {
+        if (try runSeeds(.none, size, gpa, first, seeds, steps, &cov)) |fail| {
+            std.debug.print("matcher-sim: seed {d}{s}: {t} broken at step {d}: {s}\n", .{ fail.seed, how, fail.v.law, fail.v.step, fail.v.text() });
+            std.process.exit(1);
+        }
     }
     if (try runScript(.none, gpa)) |v| {
         std.debug.print("matcher-sim: the trial's trace broke {t} with no fault planted: {s}\n", .{ v.law, v.text() });
@@ -1536,9 +1656,11 @@ test "a first seed the search of a planted fault would run past is refused" {
 
 test "fixed seeds hold every law" {
     var cov: Coverage = .{};
-    if (try runSeeds(.none, testing.allocator, 1, 24, 200, &cov)) |fail| {
-        std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ fail.seed, fail.v.law, fail.v.step, fail.v.text() });
-        return error.TestUnexpectedResult;
+    inline for (.{ roomy, tight }) |size| {
+        if (try runSeeds(.none, size, testing.allocator, 1, 24, 200, &cov)) |fail| {
+            std.debug.print("seed {d}, {d} reports kept: {t} at step {d}: {s}\n", .{ fail.seed, size.reports, fail.v.law, fail.v.step, fail.v.text() });
+            return error.TestUnexpectedResult;
+        }
     }
     try testing.expect(cov.no_fault_histories > 0);
     if (try runScript(.none, testing.allocator)) |v| {

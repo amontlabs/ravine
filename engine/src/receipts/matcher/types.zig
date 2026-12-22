@@ -21,29 +21,40 @@ pub const Tid = u32;
 /// A run, as the helper numbered it when it put the run's launch value in.
 pub const RunId = u32;
 
+/// How much of each the matcher keeps. Nothing of a computer's life fits in a table for good: what
+/// is settled is let go (`match.zig`), and a table still full after that leaves out what it cannot
+/// hold and says so as a gap.
 pub const limits = struct {
-    pub const reports = 16384;
-    pub const facts = 8192;
+    /// Reports whose own opinion, or the opinion of a fact they can still account for, is open: a
+    /// write's stays open until the kernel writes its data back, up to 35 s later, and an `npm ci`
+    /// of 600 packages makes 73,000 of them in 6 s.
+    pub const reports = 131072;
+    /// Facts not decided yet, those of one transaction together: 1,024 journal blocks name tens
+    /// of thousands of files.
+    pub const facts = 65536;
     pub const commits = 4096;
-    pub const processes = 4096;
+    pub const processes = 16384;
     pub const launches = 64;
-    pub const touches = 64;
     pub const counts = 64;
     pub const gaps = 256;
     pub const moments = 128;
     pub const marks = 256;
-    pub const name_steps = 4096;
-    pub const known_names = 1024;
-    pub const names_per_file = 4;
+    /// Files whose names and state are known.
+    pub const files = 16384;
+    /// Raw writes no commit has touched the blocks of yet.
+    pub const raws = 512;
+    /// Rows of facts there was no room for, kept until they can be said.
+    pub const skips = 8;
+    /// Process reports kept to give a restored count its past.
+    pub const history = 4096;
     pub const ranges_per_fact = 4;
     pub const text = 192;
     pub const name = 255;
-    /// The longest walk up a process's creators.
-    pub const walk = processes;
 };
 
 pub const Error = error{
-    /// A table of the matcher is full: the caller stops feeding it and records a gap.
+    /// The table of reports is full, or no count is left to open: the caller counts the report
+    /// lost.
     TooMany,
     /// A report or a fact names a count the matcher never opened.
     UnknownCount,

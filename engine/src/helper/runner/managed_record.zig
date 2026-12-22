@@ -1527,18 +1527,6 @@ fn ipText(buf: *[64]u8, a: u128) []const u8 {
 pub const Opinions = struct {
     fd: Fd,
     process: u64,
-    written: u32 = 0,
-    /// Every report before this one has its opinion written.
-    report_scan_from: u32 = 0,
-    reports_written: [(types.limits.reports + 63) / 64]u64 = @splat(0),
-
-    fn reportWritten(o: *const Opinions, idx: u32) bool {
-        return (o.reports_written[idx / 64] & (@as(u64, 1) << @intCast(idx % 64))) != 0;
-    }
-
-    fn markReportWritten(o: *Opinions, idx: u32) void {
-        o.reports_written[idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
-    }
 
     pub fn open(dir: []const u8, process: u64) error{ NameTooLong, OpenFailed }!Opinions {
         var buf: sys.PathBuf = undefined;
@@ -1553,33 +1541,38 @@ pub const Opinions = struct {
         o.fd = -1;
     }
 
-    /// Appends every fact opinion and report opinion `m` decided since the last call. `link` says
-    /// what each fact's line is called in the record as its opinion is written.
-    pub fn catchUp(o: *Opinions, m: *const matcher_mod.Matcher, link: ?*Link) void {
-        while (o.written < m.opinions.decided_facts) {
-            const i = o.written;
-            const opinion = m.opinions.ofFact(i) orelse break;
-            const place: u64 = if (i < m.fact_len) m.facts[i].line else 0;
-            const line = if (link) |l| l.diskLine(place) else Numbered.Line{ .count = null, .n = place };
-            var buf: [512]u8 = undefined;
-            const text = opinionLine(&buf, o.process, i, line, opinion) orelse return;
-            if (!appendLine(o.fd, text)) return;
-            o.written += 1;
+    /// Appends every opinion `m` wrote since the last call, some lines at a time, then has it let
+    /// go of what is settled. Lines that could not be appended stay with the matcher for the next
+    /// call. `link` says what each fact's line is called in the record as its opinion is written:
+    /// the matcher lets go of no fact before that.
+    pub fn catchUp(o: *Opinions, m: *matcher_mod.Matcher, link: ?*Link) void {
+        var buf: [8 * 1024]u8 = undefined;
+        var len: usize = 0;
+        var at = m.untaken();
+        while (true) {
+            var past = at;
+            const said = m.next(&past);
+            if (said) |s| if (o.line(buf[len..], s, link)) |text| {
+                len += text.len;
+                at = past;
+                continue;
+            };
+            if (len == 0 or !appendLine(o.fd, buf[0..len])) break;
+            m.took(at);
+            len = 0;
+            if (said == null) break;
         }
-        while (o.report_scan_from < m.report_len and o.reportWritten(o.report_scan_from)) {
-            o.report_scan_from += 1;
-        }
-        var ri: u32 = o.report_scan_from;
-        while (ri < m.report_len) : (ri += 1) {
-            if (o.reportWritten(ri)) continue;
-            const rep_opinion = m.opinions.ofReport(ri) orelse continue;
-            const rep = m.reports[ri];
-            var buf: [512]u8 = undefined;
-            const text = reportOpinionLine(&buf, o.process, ri, rep.count, rep.n, rep_opinion) orelse return;
-            if (!appendLine(o.fd, text)) return;
-            o.markReportWritten(ri);
-            if (ri == o.report_scan_from) o.report_scan_from += 1;
-        }
+        // Refused only for a count the matcher never opened, which none of its own is.
+        m.letGo() catch |err| switch (err) {
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {},
+        };
+    }
+
+    fn line(o: *const Opinions, buf: []u8, said: matcher_mod.Said, link: ?*Link) ?[]const u8 {
+        return switch (said) {
+            .fact => |f| opinionLine(buf, o.process, f.index, if (link) |l| l.diskLine(f.line) else .{ .count = null, .n = f.line }, f.opinion),
+            .report => |r| reportOpinionLine(buf, o.process, r.index, r.count, r.n, r.opinion),
+        };
     }
 };
 
@@ -1587,8 +1580,8 @@ fn appendLine(fd: Fd, bytes: []const u8) bool {
     return appendLineWith(fd, bytes, sys.writeAll);
 }
 
-/// Appends one line whole: a write that fails part way is cut back off, so the next line never
-/// starts inside it.
+/// Appends whole lines: a write that fails part way is cut back off, so the next line never
+/// starts inside one.
 fn appendLineWith(fd: Fd, bytes: []const u8, write_fn: *const fn (Fd, []const u8) sys.WriteError!void) bool {
     const pos = c.lseek(fd, 0, c.SEEK.END);
     write_fn(fd, bytes) catch |err| switch (err) {
@@ -2349,4 +2342,52 @@ test "events of the disk left out of a transaction take as many numbers, with no
     try testing.expectEqual(@as(usize, 2), s.len);
     try testing.expectEqual(@as(u64, 1), s.at(0).n);
     try testing.expectEqual(@as(u64, 4_000_002), s.at(1).n);
+}
+
+test "opinions of a session longer than the matcher's tables are all written, once, in order, and a write that fails is made again" {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    const m = try testing.allocator.create(matcher_mod.Matcher);
+    defer testing.allocator.destroy(m);
+    try m.init(1, 0);
+    try m.procs.launch(1, "agent", "tok-123");
+    try m.report(.{ .count = 0, .n = 0, .pser = 10, .body = .{ .exec = .{ .argv = try .of("/x/ravine-run\x00--token\x00tok-123\x00agent\x00") } } });
+    var op = try Opinions.open(td.path(), 77);
+    defer op.close();
+    const steps = 9000;
+    var n: u64 = 1;
+    for (1..steps + 1) |i| {
+        const tid: types.Tid = @intCast(i);
+        const key: types.FileKey = .{ .dev = 1, .ino = 100 + i, .gen = 1 };
+        try m.report(.{ .count = 0, .n = n, .pser = 10, .body = .{ .write = .{ .file = key, .tid = tid } } });
+        try m.report(.{ .count = 0, .n = n + 1, .pser = 10, .body = .exit });
+        n += 2;
+        try m.drained(0, n);
+        try m.commit(0, tid, n, 5 * i, &.{.{ .op = .write, .file = key }});
+        try m.delivered(0, tid);
+        _ = try m.decide();
+        // For a while the file cannot be written: the opinions wait with the matcher.
+        const fd = op.fd;
+        if (i > 4000 and i < 4400) op.fd = -1;
+        op.catchUp(m, null);
+        op.fd = fd;
+    }
+    var buf: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/opinions.jsonl", .{td.path()}), 16 << 20);
+    defer testing.allocator.free(text);
+    var facts: u64 = 0;
+    var reports: u64 = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        var want: [160]u8 = undefined;
+        if (std.mem.indexOf(u8, line, "\"fact_index\"") != null) {
+            const start = try std.fmt.bufPrint(&want, "{{\"classifier\":\"matcher\",\"version\":1,\"process\":77,\"fact_index\":{d},\"fact_line\":{d},\"opinion\":{{\"matched\":1}}}}", .{ facts, 5 * (facts + 1) });
+            try testing.expectEqualStrings(start, line);
+            facts += 1;
+        } else reports += 1;
+    }
+    try testing.expectEqual(@as(u64, steps), facts);
+    try testing.expectEqual(@as(u64, 1 + 2 * steps), reports);
+    try testing.expect(m.report_live < 1000);
 }

@@ -142,6 +142,7 @@ const Rig = struct {
     k: Kernel,
     reader: ring_drain.Reader,
     b: rm.Bridge,
+    heard: rm.Heard,
 
     fn init(r: *Rig) !void {
         r.m = try gpa.create(matcher.Matcher);
@@ -151,9 +152,13 @@ const Rig = struct {
         errdefer r.k.deinit();
         r.reader = try ring_drain.Reader.init(r.k.region());
         r.b = try rm.Bridge.init(r.m, 100, .{ .devs = &root_devs, .bytes = 1 << 40 });
+        r.heard = .{};
+        r.b.heard = &r.heard;
     }
 
     fn deinit(r: *Rig) void {
+        r.heard.reports.deinit(gpa);
+        r.heard.losses.deinit(gpa);
         r.k.deinit();
         gpa.destroy(r.m);
     }
@@ -163,11 +168,11 @@ const Rig = struct {
     }
 
     fn reports(r: *Rig) []const types.Report {
-        return r.m.reportsSlice();
+        return r.heard.reports.items;
     }
 
-    fn gaps(r: *Rig) []const matcher.counts.Gap {
-        return r.m.counts.gaps[0..r.m.counts.gap_len];
+    fn gaps(r: *Rig) []const rm.Heard.Loss {
+        return r.heard.losses.items;
     }
 };
 
@@ -549,31 +554,39 @@ test "a sync's head is the number below which its ring's records came" {
     try testing.expectEqual(@as(types.Number, 0), reps2[reps2.len - 1].body.sync.head);
 }
 
-test "a table of the matcher full loses the report at its number, and a loss it cannot hold stops the drain" {
+test "a table of the matcher full loses the report at its number, and no loss stops the drain" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
+    // Every place holds a report still open.
     r.m.report_len = types.limits.reports;
+    r.m.report_live = types.limits.reports;
     var w = record(.write);
+    w.dev = 7;
     r.b.onRecord(&w);
     try testing.expectEqual(@as(u64, 1), r.b.stats.too_many);
     try testing.expectEqual(@as(usize, 1), r.gaps().len);
     try testing.expectEqual(@as(types.Number, 1), (try r.m.counts.infoConst(0)).drained);
-    // The table of gaps full as well: nothing after the loss is said drained.
-    r.m.counts.gap_len = types.limits.gaps;
-    r.b.onRecord(&w);
-    r.b.onRecord(&w);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.too_many);
-    try testing.expectEqual(@as(u64, 2), r.b.stats.losses_unheld);
-    try testing.expectEqual(@as(types.Number, 1), (try r.m.counts.infoConst(0)).drained);
-    try testing.expectEqual(@as(types.Number, 3), r.b.kernelNext());
+    // As many losses again as the matcher keeps gaps, none beside another: each is held, and
+    // every number is said drained.
+    var other = record(.cgroup);
+    other.ring = .proc;
+    for (0..2 * types.limits.gaps) |_| {
+        r.b.onRecord(&other);
+        r.b.onRecord(&w);
+    }
+    try testing.expectEqual(@as(u64, 1 + 2 * types.limits.gaps), r.b.stats.too_many);
+    try testing.expectEqual(@as(u64, 0), r.b.stats.matcher_other);
+    try testing.expectEqual(r.b.kernelNext(), (try r.m.counts.infoConst(0)).drained);
+    var n: types.Number = 0;
+    while (n < r.b.kernelNext()) : (n += 2) try testing.expect(r.m.counts.gapIn(0, n, n + 1));
     // A text longer than the matcher keeps never reaches it: a name is lost, arguments are cut.
     var big = record(.create);
     const long: [types.limits.name + 1]u8 = @splat('n');
     big.text = &long;
     r.m.report_len = 0;
+    r.m.report_live = 0;
     r.m.counts.gap_len = 0;
-    r.b.held = null;
     r.b.onRecord(&big);
     try testing.expectEqual(@as(u64, 1), r.b.stats.names_lost);
     // A kind no report has, and a piece handed as a record, are lost.
@@ -583,7 +596,7 @@ test "a table of the matcher full loses the report at its number, and a loss it 
     odd.kind = .piece;
     r.b.onRecord(&odd);
     try testing.expectEqual(@as(u64, 2), r.b.stats.malformed);
-    try testing.expectEqual(@as(usize, 3), r.gaps().len);
+    try testing.expectEqual(@as(usize, 1 + 2 * types.limits.gaps + 3), r.gaps().len);
 }
 
 /// A fact of the disk source.
@@ -623,16 +636,16 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
         try testing.expectEqual(line, f.line);
         try testing.expectEqual(@as(types.Number, 1), f.mark);
     }
-    try testing.expectEqual(@as(types.Tid, 5), facts[2].body.file.commit);
-    try testing.expectEqual(types.FileOp.write, facts[2].body.file.fact.op);
-    try testing.expectEqual(@as(types.Tid, 6), facts[3].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 5), facts[2].commit);
+    try testing.expectEqual(types.FileOp.write, facts[2].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 6), facts[3].commit);
     try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectEqual(@as(u64, 1), r.b.stats.disk_unchecked);
     // Commit 7 is applied: its fact goes in with the next flush.
     r.b.onDiskEvent(.{ .commit = 7 });
     r.b.flushFacts();
     try testing.expectEqual(@as(usize, 5), r.m.factsSlice().len);
-    try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].commit);
     try testing.expectEqual(@as(types.Tid, 7), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
 }
@@ -649,9 +662,9 @@ test "data in place joins the next commit even when that commit gives no fact" {
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 2), facts.len);
-    try testing.expectEqual(@as(types.Tid, 8), facts[0].body.file.commit);
-    try testing.expectEqual(types.FileOp.write, facts[0].body.file.fact.op);
-    try testing.expectEqual(@as(types.Tid, 9), facts[1].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 8), facts[0].commit);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 9), facts[1].commit);
     // A quiet commit with nothing in place is still delivered.
     r.b.onDiskEvent(.{ .commit = 10 });
     r.b.flushFacts();
@@ -680,7 +693,7 @@ test "a gap of the disk source is a disk gap of its commit, and the boundary's f
     try testing.expect(!other.m.counts.diskGapUpTo(0, 3));
 }
 
-test "a commit the bridge cannot hold or the matcher refuses is a disk gap, and delivered never passes one it cannot tell" {
+test "a commit the bridge cannot hold is a disk gap, and delivered goes on" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
@@ -696,25 +709,6 @@ test "a commit the bridge cannot hold or the matcher refuses is a disk gap, and 
 
     // A disk gap already covers every later commit of the count.
     try testing.expect(r.m.counts.diskGapUpTo(0, 50));
-
-    // Batches the matcher refuses (its table of commits full), with the table of disk gaps
-    // full as well: delivered stays below the first.
-    var full: Rig = undefined;
-    try full.init();
-    defer full.deinit();
-    full.b.onDiskEvent(.{ .commit = 10 });
-    full.b.flushFacts();
-    full.m.commit_len = types.limits.commits;
-    // Full of another count's gaps.
-    for (&full.m.counts.disk_gaps) |*g| g.* = .{ .count = 99, .commit = 0 };
-    full.m.counts.disk_gap_len = types.limits.gaps;
-    full.b.onDiskEvent(ev(11, fileFact(.unowned, 0, 1)));
-    full.b.onDiskEvent(.{ .commit = 11 });
-    full.b.onDiskEvent(.{ .commit = 12 });
-    full.b.flushFacts();
-    try testing.expectEqual(@as(u64, 2), full.b.stats.disk_gaps_unheld);
-    try testing.expectEqual(@as(?types.Tid, 11), full.b.deliver_hold);
-    try testing.expectEqual(@as(types.Tid, 10), (try full.m.counts.infoConst(0)).delivered);
 }
 
 test "data in place past what the bridge holds is a hole in the next commit" {
@@ -880,12 +874,10 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 5));
     try testing.expectEqual(@as(u64, 0), r.reader.cursor[file]);
     try testing.expectEqual(@as(usize, 0), r.reports().len);
-    // Refused once the count closed: a loss the matcher cannot hold. The record past the hole
-    // was read, and the tail stays before the slot the paused vCPU still owns.
-    for (&r.m.counts.gaps) |*g| g.* = .{ .count = 99, .ring = .act, .from = 0, .len = 0 };
-    r.m.counts.gap_len = types.limits.gaps;
+    // The count closed, as a restore closes it, and the generation not changed: the record past
+    // the hole was read, and the tail stays before the slot the paused vCPU still owns.
     const gen = r.reader.generation;
-    try testing.expectError(error.RingNotDrained, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0));
+    _ = r.reader.finishCount(r.k.region(), r.b.sink());
     try testing.expectEqual(@as(usize, 1), r.reports().len);
     try testing.expectEqual(@as(u64, 2), r.reader.cursor[file]);
     try testing.expectEqual(@as(u64, 0), publishedTail(&r, file));
@@ -930,7 +922,7 @@ test "a restore numbers the reports left in the ring below the mark of the facts
     // Every report of the old count is numbered below the fact's mark.
     for (r.reports()) |rep_| try testing.expect(rep_.n < facts[0].mark);
     _ = try r.m.decide();
-    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
+    const opinion = r.m.ofFact(0) orelse return error.TestUnexpectedResult;
     try testing.expect(opinion.eql(.{ .matched = 1 }));
 }
 
@@ -949,7 +941,7 @@ test "a gap of no commit applied never makes a commit delivered" {
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4));
     // A fact dropped for a commit not applied yet waits for that commit's event too.
-    r.m.counts.disk_gap_len = 0;
+    r.m.counts.infos[0].disk_gap = null;
     var i: u32 = 0;
     while (i < rm.facts_held + 1) : (i += 1) r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, i)));
     r.b.flushFacts();
@@ -995,7 +987,7 @@ test "a file report under the root disk's other device number is held against th
     const reps = r.reports();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 1), facts.len);
-    try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.fact.file.?));
+    try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.file.?));
     try testing.expectEqual(@as(u32, 99), reps[1].body.write.file.dev);
 }
 
@@ -1030,13 +1022,13 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     try testing.expectEqual(@as(u64, 0), r.b.stats.disk_dropped);
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 2), facts.len);
-    try testing.expectEqual(@as(u8, 1), facts[0].body.file.fact.range_count);
-    try testing.expectEqual(@as(u64, 1000), facts[0].body.file.fact.ranges[0].start);
-    try testing.expectEqual(@as(u64, 512), facts[0].body.file.fact.ranges[0].len);
+    try testing.expectEqual(@as(u8, 1), facts[0].body.file.range_count);
+    try testing.expectEqual(@as(u64, 1000), facts[0].body.file.ranges[0].start);
+    try testing.expectEqual(@as(u64, 512), facts[0].body.file.ranges[0].len);
     try testing.expectEqual(@as(u64, 100 + 513), facts[1].line);
 
     _ = try r.m.decide();
-    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
+    const opinion = r.m.ofFact(0) orelse return error.TestUnexpectedResult;
     try testing.expect(opinion.eql(.{ .matched = 1 }));
 }
 
@@ -1087,9 +1079,9 @@ test "a fact's line is the one it took on the disk tap, whatever took lines befo
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 2 + rm.facts_held + 1), facts.len);
-    try testing.expectEqual(types.FileOp.change, facts[0].body.file.fact.op);
+    try testing.expectEqual(types.FileOp.change, facts[0].body.file.op);
     try testing.expectEqual(@as(u64, 102), facts[0].line);
-    try testing.expectEqual(types.FileOp.write, facts[1].body.file.fact.op);
+    try testing.expectEqual(types.FileOp.write, facts[1].body.file.op);
     try testing.expectEqual(@as(u64, 101), facts[1].line);
     try testing.expectEqual(@as(u64, 103), facts[2].line);
     try testing.expectEqual(@as(u64, 103 + rm.facts_held + 1), facts[facts.len - 1].line);

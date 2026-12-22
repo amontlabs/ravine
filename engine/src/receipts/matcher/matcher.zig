@@ -5,21 +5,22 @@
 pub const types = @import("types.zig");
 pub const counts = @import("counts.zig");
 pub const procs = @import("procs.zig");
-pub const names = @import("names.zig");
-pub const opinions = @import("opinions.zig");
+pub const files = @import("files.zig");
 pub const match = @import("match.zig");
 
 pub const Matcher = match.Matcher;
 pub const MatcherOf = match.MatcherOf;
+pub const MatcherSized = match.MatcherSized;
+pub const Size = match.Size;
 pub const Planted = match.Planted;
 pub const Mark = match.Mark;
+pub const Said = match.Said;
 pub const Error = match.Error;
 
 test {
     _ = counts;
     _ = procs;
-    _ = names;
-    _ = opinions;
+    _ = files;
     _ = match;
     _ = @import("scenarios_test.zig");
 }

@@ -2402,7 +2402,7 @@ fn caseDiskCommitDrainsRings(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(22, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.report_len);
+    try testing.expectEqual(@as(u32, 1), m.nextReport());
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
     try run.stop();
@@ -2422,7 +2422,7 @@ fn caseBurstOfRingRecords(slot: usize) !void {
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1500), m.report_len);
+    try testing.expectEqual(@as(u32, 1500), m.nextReport());
     try run.stop();
 }
 
@@ -2477,7 +2477,7 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
     var step_us: u64 = 250;
     const got = while (true) {
         run.r.bridge_mutex.lock();
-        const n = run.r.matcher.?.report_len;
+        const n = run.r.matcher.?.nextReport();
         run.r.bridge_mutex.unlock();
         if (n == 5 or waited_us >= 2_000_000) break n;
         waited_us += backoffUs(&step_us, 5_000);
@@ -2911,8 +2911,9 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(24, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.fact_len);
-    try testing.expectEqual(@as(u64, 2), m.facts[0].line);
+    try testing.expectEqual(@as(u32, 1), m.nextFact());
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":2,") != null);
     try run.stop();
 }
 
@@ -3032,13 +3033,13 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     // As the record does once it let its lock go.
     const after = hook.after_fn orelse return error.TestUnexpectedResult;
     after(hook.ctx);
-    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    try testing.expectEqual(@as(u64, 1), m.nextFact());
     switch (m.facts[0].body) {
         .connection => |conn| {
             try testing.expectEqual(@as(u16, 443), conn.flow.dport);
             try testing.expectEqual(@as(u64, 1), conn.boundary_n);
         },
-        .file => return error.TestUnexpectedResult,
+        .file, .left_out => return error.TestUnexpectedResult,
     }
     try run.stop();
 }
@@ -3244,9 +3245,9 @@ test "the transactions of one write of the guest's read its reports once, at the
     try testing.expectEqual(@as(u32, 0), t.read_at_once);
     const after = run.r.hook.after orelse return error.TestUnexpectedResult;
     after.call(after.ctx);
-    try testing.expectEqual(t.reports, m.report_len);
-    try testing.expectEqual(@as(u32, 5), m.fact_len);
-    try testing.expectEqual(@as(u32, 5), m.opinions.decided_facts);
+    try testing.expectEqual(t.reports, m.nextReport());
+    try testing.expectEqual(@as(u64, 5), m.nextFact());
+    try testing.expectEqual(m.fact_len, m.decided);
     try run.stop();
 }
 
@@ -3390,13 +3391,12 @@ test "a policy and a connection's own thread wait for nothing the guest's disk h
             if (done.load(.acquire)) break;
             sys.sleepMs(5);
         }
-        try testing.expectEqual(@as(u32, 0), m.fact_len);
+        try testing.expectEqual(@as(u64, 0), m.nextFact());
         break :said .{ .reply = reply, .done = done.load(.acquire) };
     };
     try expectOk(try said.reply);
     try testing.expect(said.done);
-    try testing.expectEqual(@as(u32, 3), m.fact_len);
-    for (m.facts[0..3], first..) |f, line| try testing.expectEqual(line, f.line);
+    try testing.expectEqual(@as(u64, 3), m.nextFact());
     try run.stop();
 }
 
@@ -3429,8 +3429,7 @@ test "a connection recorded while another thread lets the matcher go is heard, w
         other.join();
         try testing.expectEqual(@as(usize, 0), link.connectionsWaiting());
     }
-    try testing.expectEqual(@as(u32, 2 * rounds), m.fact_len);
-    for (m.facts[1..m.fact_len], m.facts[0 .. m.fact_len - 1]) |f, before| try testing.expect(f.line > before.line);
+    try testing.expectEqual(@as(u64, 2 * rounds), m.nextFact());
     try run.stop();
 }
 

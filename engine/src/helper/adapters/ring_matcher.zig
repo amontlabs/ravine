@@ -43,8 +43,7 @@
 //! before the matcher hears the ring is drained past it. A slot passed over may have been a
 //! piece: it is counted lost as a record, which can only widen a gap. A record the matcher
 //! cannot hold (a table full, a text longer than it keeps, a name with no text) is lost the
-//! same way at its own number, never dropped unsaid. A loss the matcher cannot hold either stops
-//! `drained` before it: no fact after it is ever decided in that count.
+//! same way at its own number, never dropped unsaid. The matcher refuses no loss.
 //!
 //! A record reserved before the last restore or fork (`stale`) is not fed to the new count; the
 //! drops it carries are counted lost in it, since nothing says which count they belonged to.
@@ -62,8 +61,7 @@
 //! first by which the disk holds it, quiet or not. A gap of the observer, a fact the bridge could
 //! not hold, or a commit the matcher refused is a disk gap of that commit (`Matcher.diskGap`):
 //! every file fact from it on is unattributed (`gap`) and no name report of it gets an opinion,
-//! while the boundary's facts are untouched. A disk gap the matcher cannot hold keeps
-//! `delivered` below its commit.
+//! while the boundary's facts are untouched.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -121,8 +119,6 @@ pub const Stats = struct {
     unknown_count: u64 = 0,
     too_long: u64 = 0,
     matcher_other: u64 = 0,
-    /// A loss the matcher could not hold: `drained` stops before it.
-    losses_unheld: u64 = 0,
 
     /// Facts of the disk source handed, and those read from a journal with no checksums.
     disk_facts: u64 = 0,
@@ -133,9 +129,8 @@ pub const Stats = struct {
     disk_gaps: u64 = 0,
     /// Commits the observer said were applied, those fed to the matcher being `disk_commits`.
     disk_commits_seen: u64 = 0,
-    /// Commits told to the matcher as lost by the disk source, and those it could not hold.
+    /// Commits told to the matcher as lost by the disk source.
     disk_lost_commits: u64 = 0,
-    disk_gaps_unheld: u64 = 0,
     /// Facts the bridge could not hold until `flushFacts`, or the matcher refused: each in a
     /// commit told lost.
     disk_dropped: u64 = 0,
@@ -219,6 +214,17 @@ const Decoded = union(enum) {
     lost,
 };
 
+/// A test's copy of what the matcher was told of the rings: each report and each loss.
+pub const Heard = struct {
+    reports: std.ArrayList(types.Report) = .empty,
+    losses: std.ArrayList(Loss) = .empty,
+    /// There was no memory for one of them.
+    short: bool = false,
+
+    pub const Loss = struct { count: Count, ring: types.Ring, from: Number, len: u64 };
+};
+const is_test = @import("builtin").is_test;
+
 pub const Bridge = struct {
     m: *matcher.Matcher,
     count: Count,
@@ -226,8 +232,6 @@ pub const Bridge = struct {
     next: Number,
     /// The number the count opened at: a sync whose head is not known reads from it.
     start: Number,
-    /// The first number of a loss the matcher could not hold: `drained` never reaches past it.
-    held: ?Number = null,
     stats: Stats = .{},
     seqs: Seqs = .{},
     facts: [facts_held]FileFact = undefined,
@@ -244,8 +248,6 @@ pub const Bridge = struct {
     in_place_lost: bool = false,
     /// The last commit the observer said was applied in this count.
     last_commit: ?Tid = null,
-    /// A commit lost that the matcher could not be told of: `delivered` stays below it.
-    deliver_hold: ?Tid = null,
     /// The newest commit lost that the matcher was told of: delivered, as a gap.
     gap_through: ?Tid = null,
     /// The record line the next event of the disk takes: a fact and a gap take one each, a commit
@@ -256,6 +258,7 @@ pub const Bridge = struct {
     /// Reads every record as it is read, before the matcher hears it: the helper's lines of the
     /// kernel's reports for the record.
     tap: ?ring_drain.Sink = null,
+    heard: if (is_test) ?*Heard else void = if (is_test) null else {},
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
     pub fn init(m: *matcher.Matcher, first_line: u64, disk: Disk) InitError!Bridge {
@@ -360,20 +363,19 @@ pub const Bridge = struct {
     }
 
     fn loseAt(self: *Bridge, ring: types.Ring, from: Number, len: u64) void {
+        if (is_test) {
+            if (self.heard) |h| h.losses.append(std.testing.allocator, .{ .count = self.count, .ring = ring, .from = from, .len = len }) catch |err| switch (err) {
+                error.OutOfMemory => h.short = true,
+            };
+        }
         self.m.lost(self.count, ring, from, len) catch |err| switch (err) {
-            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
-                self.stats.losses_unheld += 1;
-                if (self.held) |h| {
-                    if (from < h) self.held = from;
-                } else self.held = from;
-            },
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
     }
 
-    /// Tells the matcher every number below the next is drained or lost, up to a loss it could
-    /// not hold.
+    /// Tells the matcher every number below the next is drained or lost.
     fn settle(self: *Bridge) void {
-        const through = if (self.held) |h| @min(h, self.next) else self.next;
+        const through = self.next;
         // The matcher looks at every open report again once it is told: a drain that read nothing
         // tells it nothing.
         if (self.countInfo()) |info| if (info.drained >= through) return;
@@ -383,7 +385,8 @@ pub const Bridge = struct {
     }
 
     fn feed(self: *Bridge, ring: types.Ring, n: Number, pser: types.Serial, body: types.Body) void {
-        self.m.report(.{ .count = self.count, .n = n, .pser = pser, .body = body }) catch |err| {
+        const report: types.Report = .{ .count = self.count, .n = n, .pser = pser, .body = body };
+        self.m.report(report) catch |err| {
             switch (err) {
                 error.TooMany => self.stats.too_many += 1,
                 error.UnknownCount => self.stats.unknown_count += 1,
@@ -394,6 +397,11 @@ pub const Bridge = struct {
             return;
         };
         self.stats.reports += 1;
+        if (is_test) {
+            if (self.heard) |h| h.reports.append(std.testing.allocator, report) catch |err| switch (err) {
+                error.OutOfMemory => h.short = true,
+            };
+        }
     }
 
     fn decode(self: *Bridge, r: *const ring_drain.Record) Decoded {
@@ -604,22 +612,18 @@ pub const Bridge = struct {
     }
 
     /// The disk source lost commit `tid`, or part of it. The matcher holds every file fact and
-    /// name report from it on as a gap; when it cannot be told, `delivered` stays below `tid`.
+    /// name report from it on as a gap.
     /// `applied` says the observer said the commit was applied: only then does it count as
     /// delivered. A gap of a transaction the observer could not read, of a block written in
     /// place, or of a fact of a commit not applied yet waits for that commit's own event.
     fn lostCommit(self: *Bridge, tid: Tid, applied: bool) void {
         self.stats.disk_lost_commits += 1;
-        if (self.m.diskGap(self.count, tid)) |_| {
-            // The matcher holds it as a gap: applied, it counts as delivered, and a restore up to
-            // it waits for nothing that will come.
-            if (applied) self.gap_through = if (self.gap_through) |g| @max(g, tid) else tid;
-        } else |err| switch (err) {
-            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
-                self.stats.disk_gaps_unheld += 1;
-                self.deliver_hold = if (self.deliver_hold) |h| @min(h, tid) else tid;
-            },
-        }
+        self.m.diskGap(self.count, tid) catch |err| switch (err) {
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
+        };
+        // The matcher holds it as a gap: applied, it counts as delivered, and a restore up to it
+        // waits for nothing that will come.
+        if (applied) self.gap_through = if (self.gap_through) |g| @max(g, tid) else tid;
     }
 
     /// The batch facts of commit `tid` go into: the last one while it is that commit's and not
@@ -709,9 +713,8 @@ pub const Bridge = struct {
     }
 
     /// Feeds the commits the observer finished, each with the bridge's next number as its mark,
-    /// and says the disk source delivered up to the newest, never past a commit lost that the
-    /// matcher could not be told of. The helper calls it once it drained the rings after the
-    /// facts were seen.
+    /// and says the disk source delivered up to the newest. The helper calls it once it drained the
+    /// rings after the facts were seen.
     pub fn flushFacts(self: *Bridge) void {
         var newest: ?Tid = null;
         var done: usize = 0;
@@ -719,11 +722,7 @@ pub const Bridge = struct {
             const b = self.batches[done];
             const facts = self.facts[b.from..][0..b.len];
             const lines = self.lines[b.from..][0..b.len];
-            const first_line = if (lines.len > 0) lines[0] else self.next_line;
-            if (self.m.commit(self.count, b.tid, self.next, first_line, facts)) |_| {
-                // The matcher numbers a commit's facts one after the other; each has its own line,
-                // since a gap takes one between two and data written in place came before.
-                for (self.m.facts[self.m.fact_len - lines.len ..][0..lines.len], lines) |*f, line| f.line = line;
+            if (self.feedCommit(b.tid, facts, lines)) |_| {
                 self.stats.disk_commits += 1;
             } else |err| switch (err) {
                 error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
@@ -745,13 +744,19 @@ pub const Bridge = struct {
             self.batches[i].from -= kept_from;
         }
         self.batch_len -= done;
-        const seen: Tid = if (newest) |t| (if (self.gap_through) |g| @max(t, g) else t) else self.gap_through orelse return;
-        const through = if (self.deliver_hold) |h| (if (h == 0) return else @min(seen, h - 1)) else seen;
-        // Told once: a lost commit keeps `seen` as it is on every later flush.
+        const through: Tid = if (newest) |t| (if (self.gap_through) |g| @max(t, g) else t) else self.gap_through orelse return;
+        // Told once: a lost commit keeps it as it is on every later flush.
         if (self.countInfo()) |info| if (info.delivered >= through) return;
         self.m.delivered(self.count, through) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
+    }
+
+    /// One commit, each fact with the line it took on the disk tap.
+    fn feedCommit(self: *Bridge, tid: Tid, facts: []const FileFact, lines: []const u64) matcher.Error!void {
+        for (facts, lines) |*f, line| try self.m.fact(self.count, tid, line, f);
+        try self.m.applied(self.count, tid);
+        try self.m.flush(self.count, self.next, null);
     }
 
     // --- The rings.
@@ -779,11 +784,10 @@ pub const Bridge = struct {
     /// moment's.
     pub fn onRestoreOrFork(self: *Bridge, reader: *ring_drain.Reader, region: ring_drain.Region, to: types.Moment, disk_head: Tid) matcher.Error!Count {
         // What `Matcher.restore` asks is checked before the rings move or a fact is fed: room for
-        // a count, a moment of a count it knows, every loss held, and the disk delivered up to
-        // `disk_head` once the commits held are fed.
+        // a count, a moment of a count it knows, and the disk delivered up to `disk_head` once the
+        // commits held are fed.
         if (self.m.counts.len >= types.limits.counts) return error.TooMany;
         if (to.count >= self.m.counts.len) return error.UnknownCount;
-        if (self.held != null) return error.RingNotDrained;
         if (try self.deliveredAfterFlush() < disk_head) return error.DiskNotDelivered;
         // The rings first: every report left in them is numbered below the mark the facts held
         // then get, inside their window.
@@ -802,17 +806,15 @@ pub const Bridge = struct {
             self.lostCommit(self.nextCommit(), false);
         }
         self.flushFacts();
-        // Refused here only for a loss or a commit the matcher could not hold while the count
-        // closed: the generation stays, and the slots still reserved stay pinned.
+        // Refused here only for a commit the matcher could not hold while the count closed: the
+        // generation stays, and the slots still reserved stay pinned.
         const c = try self.m.restore(to, self.next, disk_head);
         _ = reader.bumpGeneration(region);
         self.count = c;
         self.next = to.kernel;
         self.start = to.kernel;
-        self.held = null;
         self.seqs = .{};
         self.last_commit = null;
-        self.deliver_hold = null;
         self.gap_through = null;
         return c;
     }
@@ -826,9 +828,7 @@ pub const Bridge = struct {
             if (!b.closed) break;
             seen = if (seen) |t| @max(t, b.tid) else b.tid;
         }
-        const t = seen orelse return now;
-        const through = if (self.deliver_hold) |h| (if (h == 0) return now else @min(t, h - 1)) else t;
-        return @max(now, through);
+        return @max(now, seen orelse return now);
     }
 };
 

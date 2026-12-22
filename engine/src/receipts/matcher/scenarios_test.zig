@@ -88,7 +88,7 @@ fn World(comptime planted: match.Planted) type {
         }
 
         fn commit(self: *Self, tid: types.Tid, facts: []const FileFact) !u32 {
-            const first = self.m.fact_len;
+            const first = self.m.nextFact();
             try self.m.commit(self.m.count(), tid, self.n, self.line, facts);
             try self.m.delivered(self.m.count(), tid);
             self.line += facts.len;
@@ -98,7 +98,7 @@ fn World(comptime planted: match.Planted) type {
 
         /// A commit the disk source read the time of, in nanoseconds of the guest's clock.
         fn commitAt(self: *Self, tid: types.Tid, time: u64, facts: []const FileFact) !u32 {
-            const first = self.m.fact_len;
+            const first = self.m.nextFact();
             try self.m.commitTimed(self.m.count(), tid, time, self.n, self.line, facts);
             try self.m.delivered(self.m.count(), tid);
             self.line += facts.len;
@@ -107,15 +107,47 @@ fn World(comptime planted: match.Planted) type {
         }
 
         fn conn(self: *Self, c: types.Connection) !u32 {
-            const first = self.m.fact_len;
+            const first = self.m.nextFact();
             try self.m.connection(self.m.count(), self.n, self.line, c);
             self.line += 1;
             _ = try self.m.decide();
             return first;
         }
 
+        /// Takes the opinions as the helper does, counts them, and has the matcher let go.
+        fn take(self: *Self, tally: *Tally) !void {
+            var at = self.m.untaken();
+            while (self.m.next(&at)) |said| switch (said) {
+                .fact => |f| {
+                    try testing.expectEqual(tally.facts, f.index);
+                    tally.facts += 1;
+                    switch (f.opinion) {
+                        .matched => |r| if (r == run_a) {
+                            tally.of_a += 1;
+                        },
+                        .unattributed => |why| switch (why) {
+                            .gap => tally.gaps += 1,
+                            .no_report => tally.no_report += 1,
+                            .several_runs, .no_run, .serial_reused, .no_serial => {},
+                        },
+                        .unverified_touched => {},
+                    }
+                },
+                .report => |r| {
+                    tally.reports += 1;
+                    switch (r.opinion) {
+                        .matched => tally.reports_matched += 1,
+                        .mismatch => tally.mismatches += 1,
+                        .none => {},
+                    }
+                },
+            };
+            self.m.took(at);
+            try self.m.letGo();
+        }
+
         fn expect(self: *Self, fact: u32, want: FactOpinion) !void {
-            const got = self.m.opinions.ofFact(fact) orelse {
+            const got = self.m.ofFact(fact) orelse {
                 std.debug.print("fact {d}: not matched yet, wanted {any}\n", .{ fact, want });
                 return error.TestExpectedEqual;
             };
@@ -126,6 +158,17 @@ fn World(comptime planted: match.Planted) type {
         }
     };
 }
+
+/// The opinions taken so far.
+const Tally = struct {
+    facts: u32 = 0,
+    of_a: u32 = 0,
+    gaps: u32 = 0,
+    no_report: u32 = 0,
+    reports: u32 = 0,
+    reports_matched: u32 = 0,
+    mismatches: u32 = 0,
+};
 
 const W = World(.none);
 
@@ -397,7 +440,7 @@ fn momentCase(comptime planted: match.Planted) !FactOpinion {
     const file = try w.commit(1, &.{wfact(key, 7000)});
     if (planted == .none) try w.expect(file, .{ .unattributed = .gap });
     const c = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = ip4(1, 1, 1, 1), .dport = 80 }, .isn = 5, .boundary_n = 1 });
-    return w.m.opinions.ofFact(c) orelse error.TestUnexpectedResult;
+    return w.m.ofFact(c) orelse error.TestUnexpectedResult;
 }
 
 test "a fact's gap window starts at the checkpoint's moment, never at its line" {
@@ -426,7 +469,7 @@ test "a fact stays not matched yet until the ring is drained past its mark, then
     try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
     try w.m.delivered(c, 10);
     _ = try w.m.decide();
-    try testing.expect(w.m.opinions.ofFact(0) == null);
+    try testing.expect(w.m.ofFact(0) == null);
     try w.m.report(.{ .count = c, .n = n, .pser = 100, .body = write(notes, 10) });
     try w.m.drained(c, w.n);
     _ = try w.m.decide();
@@ -464,20 +507,19 @@ test "names: a file created and removed in one transaction gets no opinion; a li
     defer w.deinit();
     const tmp: FileKey = .{ .dev = root_dev, .ino = 5000, .gen = 1 };
     try w.rep(100, .{ .name = .{ .op = .create, .file = tmp, .tid = 12, .entry = try entry(500, "t") } });
-    const first_cancel = w.m.report_len - 1;
+    const first_cancel = w.m.nextReport() - 1;
     try w.rep(100, .{ .name = .{ .op = .unlink, .file = tmp, .tid = 12, .entry = try entry(500, "t") } });
     const lie: FileKey = .{ .dev = root_dev, .ino = 5001, .gen = 1 };
     try w.rep(200, .{ .name = .{ .op = .create, .file = lie, .tid = 12, .entry = try entry(600, "never") } });
-    const lie_report = w.m.report_len - 1;
+    const lie_report = w.m.nextReport() - 1;
     _ = try w.commit(12, &.{});
-    try testing.expectEqual(types.ReportOpinion{ .none = .cancelled_out }, w.m.opinions.ofReport(first_cancel).?);
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(lie_report).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .cancelled_out }, w.m.ofReport(first_cancel).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(lie_report).?);
 }
 
 test "names: a rename and a chmod the disk shows are matched and account for the facts" {
     var w = try W.init();
     defer w.deinit();
-    try w.m.names.knownAtStart(notes, try entry(500, "notes.txt"));
     try w.rep(100, .{ .name = .{ .op = .rename, .file = notes, .tid = 14, .entry = try entry(500, "n2"), .old = try entry(500, "notes.txt") } });
     try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 14, .mode = 0o600 } });
     const f = try w.commit(14, &.{
@@ -486,20 +528,20 @@ test "names: a rename and a chmod the disk shows are matched and account for the
     });
     try w.expect(f, .{ .matched = run_a });
     try w.expect(f + 1, .{ .matched = run_a });
-    try testing.expectEqual(types.ReportOpinion.matched, w.m.opinions.ofReport(w.m.report_len - 1).?);
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(w.m.nextReport() - 1).?);
 }
 
 test "a sync that returned with no content change makes it and its writes mismatches" {
     var w = try W.init();
     defer w.deinit();
     try w.rep(200, write(notes, 20));
-    const wr = w.m.report_len - 1;
+    const wr = w.m.nextReport() - 1;
     try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 21, .head = w.n } });
-    const sy = w.m.report_len - 1;
+    const sy = w.m.nextReport() - 1;
     _ = try w.commit(20, &.{});
     _ = try w.commit(21, &.{});
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(sy).?);
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(wr).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(sy).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(wr).?);
 }
 
 test "tmpfs and other filesystems the disk source does not read get no opinion" {
@@ -508,7 +550,7 @@ test "tmpfs and other filesystems the disk source does not read get no opinion" 
     const shm: FileKey = .{ .dev = 0x16, .ino = 3, .gen = 0 };
     try w.rep(100, write(shm, 1));
     _ = try w.m.decide();
-    try testing.expectEqual(types.ReportOpinion{ .none = .not_read_from_outside }, w.m.opinions.ofReport(w.m.report_len - 1).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .not_read_from_outside }, w.m.ofReport(w.m.nextReport() - 1).?);
 }
 
 test "an egress report the boundary never saw is a mismatch once the boundary passed the next mark" {
@@ -516,22 +558,22 @@ test "an egress report the boundary never saw is a mismatch once the boundary pa
     defer w.deinit();
     const c = w.m.count();
     try w.rep(0, .{ .egress = .{ .proto = .tcp, .flow = .{ .dst = ip4(9, 9, 9, 9), .dport = 443 }, .isn = 1234 } });
-    const e = w.m.report_len - 1;
+    const e = w.m.nextReport() - 1;
     try w.m.mark(.{ .count = c, .drained = w.n, .boundary = 0 });
     try w.m.mark(.{ .count = c, .drained = w.n, .boundary = 1 });
     _ = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = ip4(1, 1, 1, 1), .dport = 80 }, .isn = 9, .boundary_n = 1 });
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(e).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(e).?);
 }
 
 test "a write report never stays open: its count closing gives it its last opinion" {
     var w = try W.init();
     defer w.deinit();
     try w.rep(100, write(notes, 30));
-    const wr = w.m.report_len - 1;
+    const wr = w.m.nextReport() - 1;
     _ = try w.m.decide();
-    try testing.expect(w.m.opinions.ofReport(wr) == null);
+    try testing.expect(w.m.ofReport(wr) == null);
     try w.m.finish();
-    try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.opinions.ofReport(wr).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.ofReport(wr).?);
 }
 
 // --- the review's cases ----------------------------------------------------------------------
@@ -637,7 +679,6 @@ test "a ptrace touch the lifecycle ring lost before a checkpoint makes A's later
 test "a rename accounts for the name it moved, not for data landing in its commit" {
     var w = try W.init();
     defer w.deinit();
-    try w.m.names.knownAtStart(notes, try entry(500, "notes.txt"));
     try w.rep(100, .{ .name = .{ .op = .rename, .file = notes, .tid = 14, .entry = try entry(500, "notes.txt.1"), .old = try entry(500, "notes.txt") } });
     const c14 = try w.commit(14, &.{
         .{ .op = .rename, .file = notes, .entry = try entry(500, "notes.txt.1"), .old = try entry(500, "notes.txt") },
@@ -662,7 +703,6 @@ test "a chmod accounts for the change of mode, not for data landing in its commi
 test "a hard link accounts for its name, never for the file's data" {
     var w = try W.init();
     defer w.deinit();
-    try w.m.names.knownAtStart(notes, try entry(500, "notes.txt"));
     try w.rep(100, .{ .name = .{ .op = .link, .file = notes, .tid = 14, .entry = try entry(600, "mine") } });
     const c14 = try w.commit(14, &.{.{ .op = .link, .file = notes, .entry = try entry(600, "mine") }});
     const c15 = try w.commit(15, &.{.{ .op = .change, .file = notes, .what = .{ .size = true, .blocks = true }, .mode = 0o644, .size = 16384 }});
@@ -674,17 +714,17 @@ test "a sync is held against the writes it settles alone, not an earlier matched
     var w = try W.init();
     defer w.deinit();
     try w.rep(100, write(notes, 2));
-    const early = w.m.report_len - 1;
+    const early = w.m.nextReport() - 1;
     _ = try w.commit(2, &.{wfact(notes, 5000)});
-    try testing.expectEqual(types.ReportOpinion.matched, w.m.opinions.ofReport(early).?);
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(early).?);
     try w.rep(200, write(notes, 9));
-    const late = w.m.report_len - 1;
+    const late = w.m.nextReport() - 1;
     try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
-    const sy = w.m.report_len - 1;
+    const sy = w.m.nextReport() - 1;
     _ = try w.commit(9, &.{});
     _ = try w.commit(10, &.{});
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(sy).?);
-    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.opinions.ofReport(late).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(sy).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(late).?);
 }
 
 test "a write report is not matched before the fact it accounts for is decided" {
@@ -692,20 +732,20 @@ test "a write report is not matched before the fact it accounts for is decided" 
     defer w.deinit();
     const c = w.m.count();
     try w.rep(100, write(notes, 10));
-    const a_write = w.m.report_len - 1;
+    const a_write = w.m.nextReport() - 1;
     // B's raw write of the block is numbered, still in the ring.
     const raw_n = w.n;
     w.n += 1;
     try w.m.commit(c, 10, w.n, 0, &.{wfact(notes, 5000)});
     try w.m.delivered(c, 10);
     _ = try w.m.decide();
-    try testing.expect(w.m.opinions.ofReport(a_write) == null);
+    try testing.expect(w.m.ofReport(a_write) == null);
     try w.m.report(.{ .count = c, .n = raw_n, .pser = 200, .body = raw(5000) });
     try w.m.drained(c, w.n);
     _ = try w.m.decide();
     try w.expect(0, .{ .matched = run_b });
     try w.m.finish();
-    try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.opinions.ofReport(a_write).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .count_closed }, w.m.ofReport(a_write).?);
 }
 
 test "a gap between a report from before the moment and its fact's mark reaches the fact" {
@@ -741,7 +781,7 @@ fn futureGap(decide_first: bool) !FactOpinion {
     if (decide_first) _ = try w.m.decide();
     try w.lostLifecycle();
     _ = try w.m.decide();
-    return w.m.opinions.ofFact(0) orelse error.TestUnexpectedResult;
+    return w.m.ofFact(0) orelse error.TestUnexpectedResult;
 }
 
 test "a gap numbered after a report never changes what the report's process is" {
@@ -751,20 +791,146 @@ test "a gap numbered after a report never changes what the report's process is" 
     try testing.expect(early.eql(.{ .unattributed = .no_run }));
 }
 
-test "tables near their limits decide in one pass" {
+test "a session longer than every table: each fact and each report still gets its opinion" {
     var w = try W.init();
     defer w.deinit();
-    var tid: types.Tid = 100;
-    while (w.m.report_len + 2 < types.limits.reports and w.m.fact_len + 1 < types.limits.facts and w.m.commit_len + 1 < types.limits.commits) : (tid += 1) {
-        const key: FileKey = .{ .dev = root_dev, .ino = tid, .gen = 1 };
-        try w.rep(100, write(key, tid));
-        try w.rep(100, .{ .exit = {} });
-        try w.m.commit(w.m.count(), tid, w.n, 0, &.{wfact(key, tid)});
-        try w.m.delivered(w.m.count(), tid);
+    var tally: Tally = .{};
+    // Each file is one step of a build: a process starts, makes it, writes it, syncs it and
+    // ends; its data lands three commits later. Files, processes, reports and commits all come
+    // to more than their tables hold.
+    const steps = limits_most() + 3000;
+    var tid: types.Tid = 1;
+    var i: u32 = 0;
+    var writes: [3]?FileKey = @splat(null);
+    while (i < steps) : (i += 1) {
+        const p: types.Serial = 1000 + i;
+        const key: FileKey = .{ .dev = root_dev, .ino = 10_000 + i, .gen = 1 };
+        var buf: [16]u8 = undefined;
+        const name = try entry(500, try std.fmt.bufPrint(&buf, "f{d}", .{i}));
+        try w.rep(100, .{ .fork = .{ .child = p } });
+        try w.rep(p, .{ .exec = .{ .argv = try .of("/usr/bin/cc\x00-c\x00") } });
+        try w.rep(p, .{ .name = .{ .op = .create, .file = key, .tid = tid, .entry = name } });
+        try w.rep(p, write(key, tid));
+        try w.rep(p, .{ .exit = {} });
+        const made: FileFact = .{ .op = .create, .file = key, .mode = 0o644, .entry = name };
+        const lands = writes[tid % 3];
+        writes[tid % 3] = key;
+        if (lands) |k| _ = try w.commit(tid, &.{ made, wfact(k, 9000 + i) }) else _ = try w.commit(tid, &.{made});
+        try w.take(&tally);
+        tid += 1;
+        // What is kept does not grow with the session.
+        try testing.expect(w.m.report_live < 40 and w.m.fact_len < 10);
     }
+    try testing.expectEqual(2 * steps - 3, tally.facts);
+    try testing.expectEqual(tally.facts, tally.of_a);
+    // The launches' four reports, then five a step, of which the name and the write are matched:
+    // the file's creation shows its content too.
+    try testing.expectEqual(4 + 5 * steps, tally.reports);
+    try testing.expectEqual(2 * steps, tally.reports_matched);
+}
+
+/// A number of steps that fills the largest of the tables of one a step.
+fn limits_most() u32 {
+    return @max(types.limits.reports / 5, types.limits.processes, types.limits.files, types.limits.commits);
+}
+
+test "reports that stay open for good fill the table: room is made, and no honest fact is called hidden" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    // Run A writes files whose data never lands, more than the table holds, and all the while
+    // one whose data does, a commit later.
+    const each = 400;
+    const commits = 2 * types.limits.reports / each;
+    var late: ?FileKey = null;
+    for (1..commits + 1) |t| {
+        const tid: types.Tid = @intCast(t);
+        for (0..each) |i| try w.rep(100, write(.{ .dev = root_dev, .ino = 1 << 32 | (t * each + i), .gen = 1 }, tid));
+        const key: FileKey = .{ .dev = root_dev, .ino = t, .gen = 1 };
+        try w.rep(100, write(key, tid));
+        if (late) |k| _ = try w.commit(tid, &.{wfact(k, 5000)}) else _ = try w.commit(tid, &.{});
+        late = key;
+        try w.take(&tally);
+        try testing.expect(w.m.report_live <= types.limits.reports / 4 * 3 + 2 * each);
+    }
+    // Those written more than 64 commits before could match no fact any more: they went first,
+    // and nothing of what is still to come was lost with them.
+    try testing.expectEqual(@as(u32, @intCast(commits - 1)), tally.facts);
+    try testing.expectEqual(tally.facts, tally.of_a);
+}
+
+test "more open reports than the table holds: the oldest go, and what they could have said is a gap" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const old: FileKey = .{ .dev = root_dev, .ino = 5, .gen = 1 };
+    try w.rep(200, write(old, 1));
+    // One transaction holds more writes than there is room for.
+    var refused: u32 = 0;
+    for (0..types.limits.reports + 1000) |i| {
+        w.m.report(.{ .count = 0, .n = w.n, .pser = 100, .body = write(.{ .dev = root_dev, .ino = 100 + i, .gen = 1 }, 1) }) catch |err| switch (err) {
+            error.TooMany => {
+                refused += 1;
+                try w.m.lost(0, .act, w.n, 1);
+            },
+            else => return err,
+        };
+        w.n += 1;
+        if (i % 8192 == 0) try w.take(&tally);
+    }
+    try w.m.drained(0, w.n);
+    // B's write was the oldest: its data landing is a gap, not A's and not a hidden act.
+    const f = try w.commit(1, &.{wfact(old, 5000)});
+    try w.expect(f, .{ .unattributed = .gap });
+    try testing.expectEqual(@as(u32, 0), refused);
+    try w.take(&tally);
+    try testing.expectEqual(@as(u32, 1), tally.gaps);
+}
+
+test "a file with more names than four keeps its opinions, and so does everything after it" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 3000, .gen = 1 };
+    for (0..12) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try entry(500, try std.fmt.bufPrint(&buf, "name{d}", .{i}));
+        const tid: types.Tid = @intCast(20 + i);
+        try w.rep(100, .{ .name = .{ .op = if (i == 0) .create else .link, .file = key, .tid = tid, .entry = name } });
+        const report = w.m.nextReport() - 1;
+        const f = try w.commit(tid, &.{.{ .op = if (i == 0) .create else .link, .file = key, .mode = 0o644, .entry = name }});
+        try w.expect(f, .{ .matched = run_a });
+        try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(report).?);
+    }
+    try w.rep(100, write(notes, 40));
+    const after = try w.commit(40, &.{wfact(notes, 5000)});
+    try w.expect(after, .{ .matched = run_a });
+}
+
+test "a transaction of more facts than the table holds: each has its line's opinion, and later ones their own" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const many = types.limits.facts + 5000;
+    for (0..many) |i| {
+        const f: FileFact = .{ .op = .change, .file = .{ .dev = root_dev, .ino = 100 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 };
+        try w.m.fact(0, 5, 1 + i, &f);
+    }
+    // A write before it, which could have landed among the facts left out.
+    try w.rep(100, write(notes, 4));
+    try w.m.applied(0, 5);
+    try w.m.flush(0, w.n, null);
+    try w.m.delivered(0, 5);
     _ = try w.m.decide();
-    try w.m.finish();
-    try w.expect(w.m.fact_len - 1, .{ .matched = run_a });
+    try w.take(&tally);
+    try testing.expectEqual(@as(u32, many), tally.facts);
+    try testing.expectEqual(tally.facts, tally.gaps);
+    w.line = many + 1;
+    const doubt = try w.commit(6, &.{wfact(notes, 5000)});
+    try w.expect(doubt, .{ .unattributed = .gap });
+    const key: FileKey = .{ .dev = root_dev, .ino = 7, .gen = 1 };
+    try w.rep(100, write(key, 7));
+    const sure = try w.commit(7, &.{wfact(key, 5001)});
+    try w.expect(sure, .{ .matched = run_a });
 }
 
 test "a write report reaches back one transaction only for a change of time or size, never for data" {
@@ -789,7 +955,7 @@ test "a fact the comparer gives back after a crash is read in its commit's place
     try w.m.commit(c, 16, w.n, 0, &.{.{ .op = .link, .file = key, .entry = try entry(3, "l16") }});
     try w.m.delivered(c, 5);
     _ = try w.m.decide();
-    try testing.expect(w.m.opinions.ofFact(0) == null);
+    try testing.expect(w.m.ofFact(0) == null);
     try w.m.commit(c, 6, w.n, 1, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entry(2, "f8") }});
     try w.m.delivered(c, 16);
     _ = try w.m.decide();
@@ -833,14 +999,14 @@ fn syncAgainstMatched(once: bool) !struct { sync: types.ReportOpinion, late: typ
     try w.m.delivered(c, 2);
     if (!once) _ = try w.m.decide();
     try w.rep(200, write(notes, 9));
-    const late = w.m.report_len - 1;
+    const late = w.m.nextReport() - 1;
     try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
-    const sy = w.m.report_len - 1;
+    const sy = w.m.nextReport() - 1;
     try w.m.commit(c, 9, w.n, 1, &.{});
     try w.m.commit(c, 10, w.n, 1, &.{});
     try w.m.delivered(c, 10);
     _ = try w.m.decide();
-    return .{ .sync = w.m.opinions.ofReport(sy) orelse return error.TestUnexpectedResult, .late = w.m.opinions.ofReport(late) orelse return error.TestUnexpectedResult };
+    return .{ .sync = w.m.ofReport(sy) orelse return error.TestUnexpectedResult, .late = w.m.ofReport(late) orelse return error.TestUnexpectedResult };
 }
 
 test "a sync decided in one pass is held against the writes it settles, never an accounted one" {
@@ -861,7 +1027,7 @@ fn syncBeforeRawDrains(early: bool) !types.ReportOpinion {
     const raw_n = w.n;
     w.n += 1;
     try w.m.report(.{ .count = c, .n = w.n, .pser = 200, .body = .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } } });
-    const sy = w.m.report_len - 1;
+    const sy = w.m.nextReport() - 1;
     w.n += 1;
     try w.m.commit(c, 9, w.n, 0, &.{wfact(notes, 5000)});
     try w.m.commit(c, 10, w.n, 1, &.{});
@@ -870,7 +1036,7 @@ fn syncBeforeRawDrains(early: bool) !types.ReportOpinion {
     try w.m.report(.{ .count = c, .n = raw_n, .pser = 100, .body = raw(5000) });
     try w.m.drained(c, w.n);
     _ = try w.m.decide();
-    return w.m.opinions.ofReport(sy) orelse error.TestUnexpectedResult;
+    return w.m.ofReport(sy) orelse error.TestUnexpectedResult;
 }
 
 test "a sync waits for every fact up to its commit to be decided" {
@@ -891,7 +1057,6 @@ test "a write never reaches back one transaction for a change that allocates blo
 test "unlinking a second hard link keeps a write's account open while the file has a name" {
     var w = try W.init();
     defer w.deinit();
-    try w.m.names.knownAtStart(notes, try entry(2, "notes"));
     try w.rep(100, .{ .name = .{ .op = .link, .file = notes, .tid = 5, .entry = try entry(3, "alias") } });
     _ = try w.commit(5, &.{.{ .op = .link, .file = notes, .entry = try entry(3, "alias") }});
     try w.rep(100, write(notes, 10));
@@ -919,16 +1084,16 @@ fn plainFsync(once: bool) !struct { write: types.ReportOpinion, sync: types.Repo
     defer w.deinit();
     const c = w.m.count();
     try w.rep(100, write(notes, 9));
-    const wr = w.m.report_len - 1;
+    const wr = w.m.nextReport() - 1;
     try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 10, .head = w.n } });
-    const sy = w.m.report_len - 1;
+    const sy = w.m.nextReport() - 1;
     try w.m.commit(c, 9, w.n, 0, &.{wfact(notes, 5000)});
     try w.m.delivered(c, 9);
     if (!once) _ = try w.m.decide();
     try w.m.commit(c, 10, w.n, 1, &.{});
     try w.m.delivered(c, 10);
     _ = try w.m.decide();
-    return .{ .write = w.m.opinions.ofReport(wr) orelse return error.TestUnexpectedResult, .sync = w.m.opinions.ofReport(sy) orelse return error.TestUnexpectedResult };
+    return .{ .write = w.m.ofReport(wr) orelse return error.TestUnexpectedResult, .sync = w.m.ofReport(sy) orelse return error.TestUnexpectedResult };
 }
 
 test "a sync whose write a fact accounts for is matched, like the write" {
@@ -962,8 +1127,8 @@ test "a disk gap makes the disk's later facts unattributed and leaves the bounda
     _ = try w.m.decide();
     try w.m.finish();
     var silenced = false;
-    for (0..w.m.report_len) |j| {
-        if (w.m.opinions.ofReport(@intCast(j))) |o| switch (o) {
+    for (0..w.m.nextReport()) |j| {
+        if (w.m.ofReport(@intCast(j))) |o| switch (o) {
             .none => |why| switch (why) {
                 .disk_gap => silenced = true,
                 else => {},
