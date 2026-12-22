@@ -2579,6 +2579,26 @@ fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     try run.stop();
 }
 
+fn caseConsoleLastLine(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    opts.pty = true;
+    try run.startSlot(slot, &w, opts);
+    defer run.end();
+    try sys.writeAll(fake.console_out, "a whole line\nlast words");
+    try run.stop();
+    var pb: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&pb, "{s}/console.log", .{w.dir()}), .read);
+    defer sys.close(fd);
+    var text: [4096]u8 = undefined;
+    const got = text[0..try sys.readFull(fd, &text)];
+    try testing.expect(std.mem.indexOf(u8, got, "a whole line") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[missing newline] last words\n") != null);
+}
+
 fn caseFactLineAfterFaultGap(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -2634,6 +2654,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseResumeAfterFault,
         caseFaultPauseEndsHolds,
         caseCheckpointPastMatcherMoments,
+        caseConsoleLastLine,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,

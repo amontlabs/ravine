@@ -914,16 +914,32 @@ pub const Runner = struct {
                 sys.sleepMs(100);
                 continue;
             }
-            var wr: std.Io.Writer = .fixed(&out);
-            const now = sys.tryAwakeNs() catch start_ns;
-            con.feed(in[0..@intCast(n)], now, &wr) catch |err| switch (err) {
-                // The buffer holds every line one read can end: what did not fit is dropped.
-                error.WriteFailed => {},
-            };
-            sys.writeAll(r.console_log, wr.buffered()) catch |err| switch (err) {
-                error.WriteFailed => {},
-            };
+            r.logConsole(&con, in[0..@intCast(n)], sys.tryAwakeNs() catch start_ns, &out);
         }
+        // What the machine wrote last and nobody read yet, then its last line, whole or not: often
+        // the one that says why it ended. The terminal holds a few KiB at most.
+        for (0..console_last_reads) |_| {
+            if (!(io.socket.pollReadable(p.master, 0) catch false)) break;
+            const n = c.read(p.master, &in, in.len);
+            if (n <= 0) break;
+            r.logConsole(&con, in[0..@intCast(n)], sys.tryAwakeNs() catch start_ns, &out);
+        }
+        r.logConsole(&con, null, sys.tryAwakeNs() catch start_ns, &out);
+    }
+
+    /// The reads the console's loop makes once the machine ended, at most.
+    const console_last_reads = 256;
+
+    /// Hands `bytes` of the console on to its log, or, with none, its end.
+    fn logConsole(r: *Runner, con: *daemon.console.Console, bytes: ?[]const u8, now: u64, out: *[64 * 1024]u8) void {
+        var wr: std.Io.Writer = .fixed(out);
+        (if (bytes) |b| con.feed(b, now, &wr) else con.end(now, &wr)) catch |err| switch (err) {
+            // The buffer holds every line one read can end: what did not fit is dropped.
+            error.WriteFailed => {},
+        };
+        sys.writeAll(r.console_log, wr.buffered()) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
     }
 
     fn signalLoop(r: *Runner) void {
