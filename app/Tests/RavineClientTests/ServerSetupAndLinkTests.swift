@@ -12,6 +12,9 @@ import Testing
         return dir
     }
 
+    /// How a Linux binary begins.
+    private static let elf = Data([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0])
+
     private static func writeExecutable(_ url: URL, contents: String) throws {
         try Data(contents.utf8).write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
@@ -261,6 +264,7 @@ import Testing
         let release = root.appendingPathComponent("home me/lib/ravine/9")
         let bin = root.appendingPathComponent("bin"), ssh = root.appendingPathComponent("ssh")
         for dir in [release, bin] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Self.elf.write(to: release.appendingPathComponent("ravine-engine"))
         try Self.writeExecutable(ssh, contents: """
             #!/bin/sh
             script=$(cat)
@@ -311,9 +315,9 @@ import Testing
         }
     }
 
-    /// The engine is looked for by its own name, wherever it stands in what the service starts: the
-    /// `ravine` beside another program is of no engine, and a service that names no engine, or two,
-    /// tells nothing.
+    /// The engine is the program the service starts, or the one a known starter runs in its place: the
+    /// `ravine` beside another program is of no engine, a path elsewhere can be an argument, and a
+    /// script named as the engine can start any. Then nothing tells the release.
     @Test func onlyRavineEngineItselfTellsWhichReleaseAServiceStarts() throws {
         let root = try Self.makeTempDir("ravine-wrapped")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -321,7 +325,7 @@ import Testing
             let dir = root.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try Self.writeExecutable(dir.appendingPathComponent("ravine"), contents: "#!/bin/sh\necho 'ravine \(version), protocol 9'\n")
-            try Self.writeExecutable(dir.appendingPathComponent("ravine-engine"), contents: "#!/bin/sh\n")
+            try Self.elf.write(to: dir.appendingPathComponent("ravine-engine"))
             return dir.path
         }
         let opt = try folder("opt", ravine: "0.3.0"), usr = try folder("usr", ravine: "0.1.4"), old = try folder("old", ravine: "0.1.0")
@@ -344,11 +348,23 @@ import Testing
             "\(usr)/nice -n 5 \(opt)/ravine-engine --data /d",
             "\(usr)/env A=\(old)/ravine-engine \(opt)/ravine-engine",
             "\(usr)/systemd-run --scope \(opt)/ravine-engine",
+            "\(usr)/systemd-run --user -p MemoryMax=2G --unit x --nice=5 -- \(opt)/ravine-engine --data /d",
+            "\(usr)/sudo -n -u me A=1 \(opt)/ravine-engine", "\(usr)/sudo -u me nice -n 5 \(opt)/ravine-engine",
+            "\(usr)/sh -c exec \(opt)/ravine-engine --data $HOME/d", "\(usr)/sh -c exec nice \(opt)/ravine-engine",
             "\(usr)/ravine-engine --data /d",
         ] {
             #expect(try started([command]) == "0.3.0", "\(command)")
         }
+        let script = try folder("script", ravine: "0.1.4")
+        try Self.writeExecutable(URL(fileURLWithPath: script + "/ravine-engine"), contents: "#!/bin/sh\nexec \(opt)/ravine-engine\n")
         for commands in [
+            ["\(script)/ravine-engine"], ["\(usr)/podman run --rm ravine:0.3 \(old)/ravine-engine"],
+            ["\(usr)/start --fallback \(old)/ravine-engine"],
+            ["\(usr)/sh -c [ -x \(old)/ravine-engine ] && exec \(opt)/run"],
+            ["\(usr)/sh -c exec \(opt)/run --fallback \(old)/ravine-engine"], ["\(usr)/sh -c \(old)/ravine-engine"],
+            ["\(usr)/sh -c exec \(old)/ravine-engine ; exec \(opt)/run"],
+            ["\(usr)/nice -5 start \(old)/ravine-engine"], ["\(usr)/env start \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -M box \(old)/ravine-engine"], ["\(usr)/sudo -R /srv \(old)/ravine-engine"],
             ["\(usr)/start-ravine"], ["\(usr)/nice -n 5 ravine-engine"], ["\(usr)/sh -c \(opt)/run"], [],
             ["\(usr)/sh -c \(opt)/ravine-engine || \(old)/ravine-engine"], ["\(opt)/ravine-engine", "\(old)/ravine-engine"],
         ] {

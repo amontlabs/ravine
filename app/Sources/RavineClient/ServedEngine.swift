@@ -9,40 +9,72 @@ struct ServedEngine: Equatable, Sendable {
     /// That `ravine`, when its path is one a connection can name.
     let ravinePath: String?
 
-    /// Prints the version and the path between two markers, or nothing between them when no service is set up or
-    /// it does not say which engine it starts. The engine is the one program named `ravine-engine`
-    /// of `ExecStart`: `nice`, `env`, `systemd-run` and the like stand before it, and a `ravine`
-    /// beside one of them is of no engine. A program of another name can start any.
+    /// Prints the version and the path between two markers, or nothing between them when no service is
+    /// set up or it does not say which engine it starts. The engine is the program `ExecStart` runs, or
+    /// the one that `nice`, `env`, `sudo`, `systemd-run`, or the `exec` of an `sh -c` that does nothing
+    /// else, runs in its place. A path anywhere else can be an argument, or lie in a container. The
+    /// file is named `ravine-engine` and is a binary: a script of that name can start any engine.
     static let script = """
         {
           set -f
+          named() {
+            if [ -z "$engine" ]; then engine="$1"; elif [ "$engine" != "$1" ]; then several=1; fi
+          }
+          # The words after a starter, up to the program it runs. A word that is neither an option, the
+          # value of one, a variable nor that program leaves the engine unknown.
+          follow() {
+            starter="$1"; shift
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                -*)
+                  case "$starter$1" in
+                    # On another machine, or under another root, the path is not this one's.
+                    sudo-R|sudo--chroot*|sudo-h|sudo--host*) return ;;
+                    systemd-run-H|systemd-run--host*|systemd-run-M|systemd-run--machine*) return ;;
+                    # Options whose value is the next word.
+                    nice-n|nice--adjustment|env-u|env--unset|env-C|env--chdir) shift ;;
+                    sudo-[ugpCDTrtU]|sudo--user|sudo--group|sudo--prompt|sudo--close-from|sudo--chdir) shift ;;
+                    sudo--command-timeout|sudo--role|sudo--type|sudo--other-user) shift ;;
+                    systemd-run-[puE]|systemd-run--property|systemd-run--unit|systemd-run--setenv) shift ;;
+                    systemd-run--slice|systemd-run--description|systemd-run--uid|systemd-run--gid) shift ;;
+                    systemd-run--nice|systemd-run--working-directory|systemd-run--service-type) shift ;;
+                  esac
+                  ;;
+                /*/ravine-engine) named "$1"; return ;;
+                nice|/*/nice|env|/*/env|sudo|/*/sudo|systemd-run|/*/systemd-run) starter="${1##*/}" ;;
+                [A-Za-z_]*=*) case "$starter" in env|sudo) ;; *) return ;; esac ;;
+                *) return ;;
+              esac
+              [ $# -gt 0 ] && shift
+            done
+          }
           systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null | {
             engine=""
             several=""
-            named() {
-              if [ -z "$engine" ]; then engine="$1"; elif [ "$engine" != "$1" ]; then several=1; fi
-            }
             while IFS= read -r line; do
               program=${line#*path=}
               program=${program%% ;*}
-              case "$program" in
-                /*/ravine-engine) named "$program"; continue ;;
-              esac
               words=${line#*argv\\[\\]=}
-              for word in ${words%% ; ignore_errors=*}; do
-                case "$word" in
-                  /*/ravine-engine) named "$word" ;;
-                esac
-              done
+              words=${words%% ; ignore_errors=*}
+              case "${program##*/}" in
+                ravine-engine) named "$program" ;;
+                nice|env|sudo|systemd-run) set -- $words; [ $# -gt 0 ] && shift; follow "${program##*/}" "$@" ;;
+                sh|bash|dash)
+                  case "$words" in *[\\;\\|\\&\\`]*) continue ;; esac
+                  set -- $words
+                  if [ "$2" = -c ] && [ "$3" = exec ]; then shift 3; follow exec "$@"; fi
+                  ;;
+              esac
             done
             printf 'RAVINE_SERVED_BEGIN\\n'
             if [ -n "$engine" ] && [ -z "$several" ]; then
               real=$(readlink -f "$engine" 2>/dev/null || true)
-              case "${real:-$engine}" in
+              case "$real" in
                 /*/ravine-engine)
-                  real=${real:-$engine}
-                  printf 'ravine=%s\\n' "${real%/*}/ravine"
-                  printf 'version=%s\\n' "$("${real%/*}/ravine" --version 2>/dev/null </dev/null | head -n 1)"
+                  if [ "$(head -c 4 "$real" 2>/dev/null | od -An -tx1 | tr -d ' \\n')" = 7f454c46 ]; then
+                    printf 'ravine=%s\\n' "${real%/*}/ravine"
+                    printf 'version=%s\\n' "$("${real%/*}/ravine" --version 2>/dev/null </dev/null | head -n 1)"
+                  fi
                   ;;
               esac
             fi
