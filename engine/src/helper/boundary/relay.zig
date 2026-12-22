@@ -3837,6 +3837,11 @@ const Exchange = struct {
                 !decode.codingOf(if (again.fields.content_encoding) |s| s.of(head) else null).same(coding)) return self.cut("value-in-the-framing");
         }
 
+        if (!kind.hasBody()) {
+            // No body follows, whatever coding the head names: a reply to HEAD, or a 304.
+            try self.sendProgram(head);
+            return keep;
+        }
         if (coding.isIdentity()) {
             try self.sendProgram(head);
             const content_type = if (response.fields.content_type) |s| s.of(head) else "";
@@ -3996,6 +4001,12 @@ const Exchange = struct {
                 rest.* = rest.*[seg.len..];
             }
             ended = ended or body.done();
+            if (ended and relay.content_total == 0) {
+                // A body of no bytes at all: no coding begins in it, and there is nothing to
+                // search.
+                try self.sendProgram(relay.heldBytes());
+                break;
+            }
             try self.applyGuardDecision(&relay, ended, null);
         }
         red_body.finish();
@@ -8009,4 +8020,32 @@ test "a host named with a final dot is held to the rules of its name, whichever 
             return error.TestUnexpectedResult;
         }
     };
+}
+
+test "a reply with no body passes whatever coding its head names, on a host that gets a secret" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const Case = struct { method: []const u8, reply: []const u8 };
+    const cases = [_]Case{
+        .{ .method = "HEAD", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 500\r\n\r\n" },
+        .{ .method = "HEAD", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: compress\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: br\r\nETag: \"1\"\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: zstd\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\n\r\n" },
+    };
+    var buf: [4096]u8 = undefined;
+    for (cases) |case| {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var request_buf: [128]u8 = undefined;
+        try t.program.write(try std.fmt.bufPrint(&request_buf, "{s} /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n", .{case.method}));
+        _ = try t.host.message(&buf);
+        try t.host.write(case.reply);
+        try expectNext(t.program, case.reply);
+        // The connection carries another request.
+        const again = try t.once("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &buf, buf[2048..]);
+        try testing.expect(std.mem.endsWith(u8, again.program, "ok"));
+    }
 }
