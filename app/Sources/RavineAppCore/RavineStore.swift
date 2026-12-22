@@ -579,7 +579,9 @@ public final class RavineStore {
             switch key {
             case .computer(let c): previous.computer(c)?.state != next.computer(c)?.state
             case .networkMode(let c): previous.computer(c)?.networkMode != next.computer(c)?.networkMode
-            case .host(let c, let host): previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
+            case .host(let c, let host):
+                previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
+                    || previous.computer(c)?.readHosts.contains(host) != next.computer(c)?.readHosts.contains(host)
             case .attachment(let s, let c):
                 previous.attachments.contains { $0.secret == s && $0.computer == c }
                     != next.attachments.contains { $0.secret == s && $0.computer == c }

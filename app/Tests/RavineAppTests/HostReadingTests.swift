@@ -197,6 +197,24 @@ import Testing
         await h.stop()
     }
 
+    /// Why a host could not be read goes once another client turned its reading on.
+    @Test func whyAHostWasNotReadGoesOnceItIsRead() async throws {
+        let s = try await setup(mode: .open)
+        let h = s.h
+        let key = ActionKey.host(computer: s.computer, host: "api.stripe.com")
+        h.engine.autoFinish = true
+        h.engine.autoOutcome = .failed(.driverFailed)
+        await h.store.submitAnswered(.readHost(computer: s.computer, host: "api.stripe.com"))
+        try await h.eventually("failed") { h.store.lastProblem(key) != nil }
+        h.engine.autoOutcome = .done
+        _ = try h.engine.locked { try h.engine.readHost(s.computer, "api.stripe.com") }
+        h.engine.finishAll()
+        try await h.converge("read by another client")
+        #expect(h.store.projection?.computer(s.computer)?.readHosts == ["api.stripe.com"])
+        #expect(h.store.lastProblem(key) == nil)
+        await h.stop()
+    }
+
     /// Reading is turned on and off by its own actions, and History reverts each.
     @Test func readingIsItsOwnSettingAndRevertsFromHistory() async throws {
         let s = try await setup(mode: .open)
