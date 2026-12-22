@@ -1247,6 +1247,7 @@ pub const Observer = struct {
         return .{
             .accessed = ext4.Inode.onlyAccessed(ob, nb),
             .freed = !n.inUse() or going,
+            .unused = !n.inUse() and (!o.inUse() or o.generation != n.generation),
             .time = time,
             .owner = owner,
             .attributes = attributes,
@@ -2137,6 +2138,45 @@ test "a change says what of its inode the line does not: a read, a freeing, an o
         const f = r.rec.find(.change) orelse return error.NoFact;
         try testing.expectEqual(c.want, f.beside);
     }
+}
+
+test "an inode taken into use and freed within one transaction is said not to have been in use before it" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try r.makeFile(11, "a", 30);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    const at = image.itable_block * block_size;
+    const file = r.logical[at + 10 * image.inode_size ..][0..image.inode_size];
+    const slot = r.logical[at + 11 * image.inode_size ..][0..image.inode_size];
+    // The mode, times and generation of a file made in it, and a time of deletion.
+    for ([_][2]usize{ .{ 0, 0xA4 }, .{ 1, 0x81 }, .{ 16, 7 }, .{ 20, 5 }, .{ 100, 3 } }) |x| slot[x[0]] = @intCast(x[1]);
+    // The file beside it loses its name and is freed.
+    for ([_][2]usize{ .{ 26, 0 }, .{ 4, 0 }, .{ 20, 5 } }) |x| file[x[0]] = @intCast(x[1]);
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var seen: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| {
+            if (f.fact.op != .change or !f.fact.metadata) continue;
+            seen += 1;
+            try testing.expect(f.fact.beside.freed);
+            try testing.expectEqual(f.fact.file.?.ino == 12, f.fact.beside.unused);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expectEqual(@as(u32, 2), seen);
+    try j.checkpoint(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The slot is given again and freed again: another file, which was not there before either.
+    r.rec.events.clearRetainingCapacity();
+    slot[100] = 4;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    const f = r.rec.find(.change) orelse return error.NoFact;
+    try testing.expect(f.beside.freed and f.beside.unused and f.file.?.gen == 4);
 }
 
 test "a journal superblock written while a transaction is in flight keeps its blocks" {

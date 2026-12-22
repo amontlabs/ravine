@@ -222,7 +222,10 @@ pub const Beside = packed struct(u8) {
     owner: bool = false,
     /// An extended attribute, a flag a program sets or the project differs.
     attributes: bool = false,
-    _pad: u3 = 0,
+    /// The inode is free and was not this file's before the transaction either: a file made and freed
+    /// within it.
+    unused: bool = false,
+    _pad: u2 = 0,
 };
 
 /// A range of 4 KiB blocks of the partition.
