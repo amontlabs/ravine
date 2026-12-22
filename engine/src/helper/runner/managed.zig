@@ -1343,7 +1343,7 @@ pub const Runner = struct {
             error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Failed,
         }
         var made_dir = true;
-        sys.mkdirPrivate(dest) catch |err| switch (err) {
+        sys.mkdirExclusive(dest) catch |err| switch (err) {
             // There already, with no disk in it: it stays as it is.
             error.WriteFailed => made_dir = false,
         };

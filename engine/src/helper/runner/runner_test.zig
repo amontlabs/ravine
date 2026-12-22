@@ -1025,6 +1025,13 @@ fn caseCheckpointAndFork(slot: usize) !void {
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
     // The folder it made for the fork is gone with it.
     try testing.expectError(error.NotFound, sys.stat(dest2));
+    // One that was there before stays, empty as it was.
+    try sys.mkdirExclusive(dest2);
+    defer sys.rmdir(dest2) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
+    _ = try sys.stat(dest2);
     try run.stop();
 }
 
