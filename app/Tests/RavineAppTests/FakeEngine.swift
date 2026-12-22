@@ -1188,7 +1188,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func fork(_ c: UInt64, _ cp: UInt64, _ name: String) throws(RavineError) -> RavineAcceptedResult {
         let source = try computer(c)
-        guard checkpoints[c]?.contains(where: { $0.id == cp }) ?? false else { throw .failed(.unknownCheckpoint, message: "") }
+        // Its own, or the one it was forked at, which only the computer above it lists.
+        guard source.parentCheckpoint == cp || checkpoints[c]?.contains(where: { $0.id == cp }) ?? false
+        else { throw .failed(.unknownCheckpoint, message: "") }
         let f = id()
         state.computers.append(.init(
             id: f, name: name, state: .settingUp, networkMode: source.networkMode, parentComputer: c, parentCheckpoint: cp))

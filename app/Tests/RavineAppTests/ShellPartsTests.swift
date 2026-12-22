@@ -48,6 +48,47 @@ import Testing
         await h.stop()
     }
 
+    /// `#1 #7` in Jump to: `last` was forked from `mid`, which took no checkpoint of its own, at the one
+    /// `mid` was forked at. Only `first` lists that one.
+    @Test func jumpToOpensAReceiptThroughAForkOfAFork() async throws {
+        let h = Harness()
+        try await h.start()
+        let first = try await h.setUpComputer("first")
+        h.engine.autoFinish = true
+        func run(_ action: UserAction) async throws {
+            await h.store.submitAnswered(action)
+            try await h.converge("\(action.kind)")
+        }
+        func checkpoints(_ c: UInt64) async -> [UInt64] {
+            await h.store.loadCheckpoints(computer: c)
+            return (h.store.checkpointsByComputer[c]?.value ?? []).map(\.id)
+        }
+        try await run(.createCheckpoint(computer: first))
+        try await run(.createCheckpoint(computer: first))
+        let taken = await checkpoints(first)
+        try await run(.fork(computer: first, checkpoint: taken[1], name: "mid"))
+        let mid = try #require(h.store.projection?.computers.first { $0.name == "mid" }?.id)
+        try await run(.fork(computer: mid, checkpoint: taken[1], name: "last"))
+        let last = try #require(h.store.projection?.computers.first { $0.name == "last" }?.id)
+        try await run(.createCheckpoint(computer: last))
+        try await run(.createCheckpoint(computer: first))
+        let own = await checkpoints(last), later = await checkpoints(first)[2]
+        #expect(await checkpoints(mid).isEmpty)
+
+        guard case .receipt(let owner, let span)? = JumpToPalette.namedReceipt("#\(taken[0]) #\(own[0])", in: h.store) else {
+            Issue.record("\(String(describing: JumpToPalette.namedReceipt("#\(taken[0]) #\(own[0])", in: h.store)))")
+            return
+        }
+        #expect(owner.id == last && span == ReceiptSpan(from: taken[0], to: own[0]))
+        // The computer it came from went on without it.
+        guard case .unmade(_, let why)? = JumpToPalette.namedReceipt("#\(own[0]) #\(later)", in: h.store) else {
+            Issue.record("a receipt off the way")
+            return
+        }
+        #expect(why == "#\(own[0]) is not on the way to #\(later)")
+        await h.stop()
+    }
+
     /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
     /// computer it lost sight of.
     @Test func aCheckpointIsOfferedOnlyWhereOneCanBeTaken() {

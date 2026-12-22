@@ -303,49 +303,43 @@ struct JumpToPalette: View {
         return span.isValid ? span : nil
     }
 
-    private func receiptSpanItem(for query: String) -> JumpItem? {
-        guard let parsed = Self.parseReceiptSpan(query), let rawFrom = parsed.from else { return nil }
-        let from = min(rawFrom, parsed.to)
-        let to = max(rawFrom, parsed.to)
-        let span = ReceiptSpan(from: from, to: to)
+    /// What two checkpoints named as `#A #B` are: the receipt of one computer, or why there is none.
+    enum NamedReceipt: Equatable {
+        case receipt(FleetComputerSummary, ReceiptSpan)
+        case unmade(ReceiptSpan, why: String)
+    }
 
-        let store = self.store
-        let shell = self.shell
-        let computers = store.fleetSummary.computers
-        // Find the computer whose loaded checkpoints own `to` (preferring active computer if multiple).
-        let activeMatches = store.activeComputerId.flatMap { activeId -> FleetComputerSummary? in
-            guard store.checkpointsByComputer[activeId]?.value?.contains(where: { $0.id == to }) == true else { return nil }
-            return computers.first { $0.id == activeId }
-        }
-        let owner: FleetComputerSummary? = activeMatches ?? computers.first { computer in
+    static func namedReceipt(_ query: String, in store: RavineStore) -> NamedReceipt? {
+        guard let parsed = parseReceiptSpan(query), let first = parsed.from else { return nil }
+        let from = min(first, parsed.to)
+        let to = max(first, parsed.to)
+        let span = ReceiptSpan(from: from, to: to)
+        func holds(_ computer: FleetComputerSummary) -> Bool {
             store.checkpointsByComputer[computer.id]?.value?.contains { $0.id == to } == true
         }
-        guard let owner else {
-            return JumpItem(
-                id: "receipt-span-missing-\(from)-\(to)",
-                title: span.spanText,
-                section: .receipt,
-                detail: Self.noOwner(of: to, in: store),
-                isDisabled: true
-            ) {}
+        let computers = store.fleetSummary.computers
+        guard let owner = computers.first(where: { $0.id == store.activeComputerId && holds($0) }) ?? computers.first(where: holds)
+        else { return .unmade(span, why: noOwner(of: to, in: store)) }
+        guard ReceiptWay(store: store, computer: owner.id).way(to: to).contains(from) else {
+            return .unmade(span, why: "#\(from) is not on the way to #\(to)")
         }
-        guard isCausalAncestor(from: from, to: to, ownerId: owner.id) else {
+        return .receipt(owner, span)
+    }
+
+    private func receiptSpanItem(for query: String) -> JumpItem? {
+        let store = store
+        let shell = shell
+        switch Self.namedReceipt(query, in: store) {
+        case nil: return nil
+        case .unmade(let span, let why)?:
+            return JumpItem(id: "receipt-span-none", title: span.spanText, section: .receipt, detail: why, isDisabled: true) {}
+        case .receipt(let owner, let span)?:
             return JumpItem(
-                id: "receipt-span-invalid-\(from)-\(to)",
-                title: span.spanText,
-                section: .receipt,
-                detail: "#\(from) is not on the way to #\(to)",
-                isDisabled: true
-            ) {}
-        }
-        return JumpItem(
-            id: "receipt-span-\(owner.id)-\(from)-\(to)",
-            title: span.spanText,
-            section: .receipt,
-            detail: owner.name
-        ) {
-            shell.close(.jumpTo)
-            _ = store.openReceipt(computer: owner.id, span: span)
+                id: "receipt-span-\(owner.id)-\(span.spanText)", title: span.spanText, section: .receipt, detail: owner.name
+            ) {
+                shell.close(.jumpTo)
+                _ = store.openReceipt(computer: owner.id, span: span)
+            }
         }
     }
 
@@ -354,38 +348,6 @@ struct JumpToPalette: View {
         let reads = checkpointReads(in: store)
         if reads.reading > 0 { return "reading checkpoints…" }
         return reads.failed > 0 ? "checkpoints could not be read" : "no checkpoint #\(to)"
-    }
-
-    private func isCausalAncestor(from: UInt64, to: UInt64, ownerId: UInt64) -> Bool {
-        var currentComp: UInt64? = ownerId
-        var currentCp: UInt64? = to
-        var steps = 0
-        while let cid = currentComp, let cpId = currentCp, steps < 4096 {
-            steps += 1
-            if cpId == from { return true }
-            let cps = store.checkpointsByComputer[cid]?.value ?? []
-            if let cp = cps.first(where: { $0.id == cpId }) {
-                if let parent = cp.parent {
-                    if cps.contains(where: { $0.id == parent }) {
-                        currentCp = parent
-                        continue
-                    }
-                    if let parentComp = store.projection?.computer(cid)?.parentComputer {
-                        currentComp = parentComp
-                        currentCp = parent
-                        continue
-                    }
-                } else if let comp = store.projection?.computer(cid),
-                          let parentComp = comp.parentComputer,
-                          let parentCp = comp.parentCheckpoint {
-                    currentComp = parentComp
-                    currentCp = parentCp
-                    continue
-                }
-            }
-            return false
-        }
-        return false
     }
 
     /// Whether every word of `needle` is found in `haystack` with its letters in order, and how
