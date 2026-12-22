@@ -385,48 +385,63 @@ import Testing
             """)
         #expect(allowed.kind == .serviceCall)
         #expect(EpistemicClassifier.classify(recordLine: allowed) == .fact)
-        #expect(ServiceRecordText.text(of: allowed) == "Call to port 11434 (ollama): POST /api/chat, allowed by chat (model llama3.2)")
+        #expect(WorkbenchRecordFormatter.controlText(allowed) == "Call to port 11434 (ollama) allowed by chat (model llama3.2): POST /api/chat")
         let denied = try stored("""
             "kind":"service_call","id":3,"call":2,"port":11434,"label":"ollama","grant":5,"method":"POST","path":"/api/pull",\
             "path_bytes":9,"verdict":"deny","why":"","rule":"deny-pull","rule_version":1
             """)
-        #expect(ServiceRecordText.text(of: denied) == "Call to port 11434 (ollama): POST /api/pull, denied by deny-pull")
+        #expect(WorkbenchRecordFormatter.controlText(denied) == "Call to port 11434 (ollama) denied by deny-pull: POST /api/pull")
         let unclear = try stored("""
             "kind":"service_call","id":3,"call":3,"port":11434,"label":"ollama","grant":5,"method":"POST","path":"/api/chat",\
             "path_bytes":9,"verdict":"deny","why":"","rule":"deny-cloud","rule_version":1,"field":"model","value":null
             """)
-        #expect(ServiceRecordText.text(of: unclear) == "Call to port 11434 (ollama): POST /api/chat, denied by deny-cloud (model unclear)")
+        #expect(WorkbenchRecordFormatter.controlText(unclear) == "Call to port 11434 (ollama) denied by deny-cloud (model unclear): POST /api/chat")
         let refused = try stored("""
             "kind":"service_call","id":3,"call":4,"port":11434,"label":"ollama","grant":5,"method":"GET","path":"/a/../b",\
             "path_bytes":7,"verdict":"refused","why":"dot-segment-in-path","rule":"","rule_version":0
             """)
-        #expect(ServiceRecordText.text(of: refused) == "Call to port 11434 (ollama): GET /a/../b, refused: dot segment in path")
+        #expect(WorkbenchRecordFormatter.controlText(refused) == "Call to port 11434 (ollama) refused, dot segment in path: GET /a/../b")
         let byYou = try stored("""
             "kind":"service_call","id":3,"call":5,"port":11434,"label":"ollama","grant":5,"method":"POST","path":"/api/show",\
             "path_bytes":9,"verdict":"allow","why":"","rule":"show","rule_version":1,"by":"you"
             """)
-        #expect(ServiceRecordText.text(of: byYou) == "Call to port 11434 (ollama): POST /api/show, allowed by you")
+        #expect(WorkbenchRecordFormatter.controlText(byYou) == "Call to port 11434 (ollama) allowed by you: POST /api/show")
+    }
+
+    /// A program chooses the path: it comes last, set as a name, and never reads as the verdict. What
+    /// the line leaves out of it, and another method asked of the server, are said.
+    @Test func aCallsPathNeverPassesForItsVerdict() throws {
+        let posing = try stored("""
+            "kind":"service_call","id":3,"call":6,"port":11434,"label":"ollama","grant":5,"method":"GET","path":"/x,%20allowed%20by%20chat",\
+            "path_bytes":4096,"verdict":"deny","why":"no-rule-allows","rule":"","rule_version":0,"override":"method"
+            """)
+        let words = "Call to port 11434 (ollama) denied, no rule allows, asking its server for another method, its path cut (4.1 KB in all): "
+        #expect(WorkbenchRecordFormatter.controlText(posing) == words + "GET /x,%20allowed%20by%20chat")
+        let phrase = try #require(RecordLineWords.phrase(of: posing))
+        #expect(phrase.pieces.filter(\.isName).map(\.typed) == ["ollama", "GET /x,%20allowed%20by%20chat"])
     }
 
     @Test func theHeadersTheBoundaryChangedAreSaidOnTheirOwnLines() throws {
         let set = try stored(#""kind":"header_set","id":3,"call":1,"port":11434,"name":"host","was":"localhost:11434""#)
         #expect(set.kind == .headerSet && EpistemicClassifier.classify(recordLine: set) == .fact)
-        #expect(ServiceRecordText.text(of: set) == "Host set on call 1 to port 11434 (was localhost:11434)")
+        #expect(WorkbenchRecordFormatter.controlText(set) == "Host set on call 1 to port 11434 (was localhost:11434)")
         let removed = try stored(#""kind":"header_removed","id":3,"call":1,"port":11434,"name":"origin","count":2"#)
         #expect(removed.kind == .headerRemoved && EpistemicClassifier.classify(recordLine: removed) == .fact)
-        #expect(ServiceRecordText.text(of: removed) == "Origin removed from call 1 to port 11434 (2)")
+        #expect(WorkbenchRecordFormatter.controlText(removed) == "Origin removed from call 1 to port 11434 (2)")
         let one = try stored(#""kind":"header_removed","id":3,"call":2,"port":11434,"name":"origin","count":1"#)
-        #expect(ServiceRecordText.text(of: one) == "Origin removed from call 2 to port 11434")
+        #expect(WorkbenchRecordFormatter.controlText(one) == "Origin removed from call 2 to port 11434")
     }
 
     @Test func aChannelOpenedOrRefusedIsSaid() throws {
         let opened = try stored(#""kind":"service","id":3,"port":11434,"label":"ollama","grant":5,"way":"opened""#)
         #expect(opened.kind == .service && EpistemicClassifier.classify(recordLine: opened) == .fact)
-        #expect(ServiceRecordText.text(of: opened) == "Channel to port 11434 (ollama) opened")
+        #expect(WorkbenchRecordFormatter.controlText(opened) == "Channel to port 11434 (ollama) opened")
         let refused = try stored(#""kind":"service","id":4,"port":9999,"way":"refused","why":"not-granted""#)
-        #expect(ServiceRecordText.text(of: refused) == "Channel to port 9999 refused: not granted")
+        #expect(WorkbenchRecordFormatter.controlText(refused) == "Channel to port 9999 refused: not granted")
+        let cut = try stored(#""kind":"service","id":4,"port":9999,"way":"cut","why":"grant-revoked""#)
+        #expect(WorkbenchRecordFormatter.controlText(cut) == "Channel to port 9999 cut: grant revoked")
         let noPreamble = try stored(#""kind":"service","id":5,"port":0,"way":"refused","why":"no-preamble""#)
-        #expect(ServiceRecordText.text(of: noPreamble) == "Channel to port 0 refused: no preamble")
+        #expect(WorkbenchRecordFormatter.controlText(noPreamble) == "Channel to port 0 refused: no preamble")
     }
 
     /// Contrast: the same kinds from inside the computer are reports, never the boundary's facts.
@@ -440,23 +455,28 @@ import Testing
 
     @Test func aGrantAndARevokeOfTheControlLineAreSaid() {
         let grant = line(kind: "control", fields: ["action": "grant_service", "port": 11434, "name": "ollama"], outside: nil)
-        #expect(ServiceRecordText.text(of: grant) == "Let this computer reach port 11434 on this Mac, as ollama")
-        #expect(ServiceRecordText.text(of: grant, on: .remote("devbox")) == "Let this computer reach port 11434 on devbox, as ollama")
+        #expect(WorkbenchRecordFormatter.controlText(grant) == "Let this computer reach port 11434 on this Mac, as ollama")
+        #expect(WorkbenchRecordFormatter.controlText(grant, on: .remote("devbox")) == "Let this computer reach port 11434 on devbox, as ollama")
         let revoke = line(kind: "control", fields: ["action": "revoke_service", "port": 11434], outside: nil)
-        #expect(ServiceRecordText.text(of: revoke) == "Took back port 11434 of this Mac")
-        #expect(ServiceRecordText.text(of: revoke, on: .remote("devbox")) == "Took back port 11434 of devbox")
+        #expect(WorkbenchRecordFormatter.controlText(revoke) == "Took back port 11434 of this Mac")
+        #expect(WorkbenchRecordFormatter.controlText(revoke, on: .remote("devbox")) == "Took back port 11434 of devbox")
         for (action, words) in [("grant_service", "Let this computer reach port 11434 on devbox, as ollama"),
                                 ("revoke_service", "Took back port 11434 of devbox (ollama)")] {
             let asked = line(kind: "control", fields: ["action": action, "port": 11434, "name": "ollama"], outside: nil)
-            #expect(ServiceRecordText.text(of: asked, on: .remote("devbox")) == words)
+            #expect(WorkbenchRecordFormatter.controlText(asked, on: .remote("devbox")) == words)
         }
     }
 
     /// Contrast: no other line is read as a service's, whatever it names.
     @Test func aLineThatIsNotAboutAServiceSaysNothing() {
-        #expect(ServiceRecordText.text(of: line(kind: "host_reached", fields: ["host": "pypi.org", "port": 443])) == nil)
-        #expect(ServiceRecordText.text(of: line(kind: "control", fields: ["action": "allow_host", "host": "pypi.org"], outside: nil)) == nil)
-        #expect(ServiceRecordText.text(of: line(kind: "reply", fields: ["port": 11434, "status": 200])) == nil)
+        for other in [
+            line(kind: "host_reached", fields: ["host": "pypi.org", "port": 443]),
+            line(kind: "control", fields: ["action": "allow_host", "host": "pypi.org"], outside: nil),
+            line(kind: "reply", fields: ["port": 11434, "status": 200]),
+        ] {
+            let words = WorkbenchRecordFormatter.controlText(other)
+            #expect(!["Call", "Channel", "Let", "Took"].contains { words.hasPrefix($0) }, "\(words)")
+        }
     }
 }
 

@@ -103,7 +103,7 @@ enum RecordLineWords {
             let old = line.fields["old_path"]?.stringValue
             return "\(plain(line.fields["op"]?.stringValue ?? "change"))\(cuts): \(old.map { "\(name: $0) → " } ?? "")\(name: path)"
         case .hostReached, .control, .report, .other, .network: return nil
-        case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line, on: host).map { "\($0)" }
+        case .service, .serviceCall, .headerSet, .headerRemoved: return service(line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
              .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:
@@ -119,6 +119,20 @@ enum RecordLineWords {
     private static func why(_ code: String?) -> RecordPhrase {
         guard let code, !code.isEmpty else { return "" }
         return ": \(plain(code))"
+    }
+
+    /// `, its path cut (1.2 KB in all)` when a request's path is what was kept of a longer one. The
+    /// record keeps its first bytes, and says how many there were.
+    private static func pathCut(_ f: [String: JSONValue], _ path: String) -> RecordPhrase {
+        guard let whole = f["path_bytes"]?.whole, whole > UInt64(path.utf8.count) else { return cut(f, "path", "its path") }
+        return cut("its path", whole: whole)
+    }
+
+    /// `, asking its server for another method`: a header or a parameter of a request asks its server
+    /// to take it as another one.
+    private static func asking(_ f: [String: JSONValue]) -> RecordPhrase {
+        guard let what = f["override"]?.stringValue, !what.isEmpty else { return "" }
+        return ", asking its server for another \(plain(what))"
     }
 
     /// `, its path cut (1.2 KB in all)` when the text under `key` is what was left of a longer one.
@@ -170,6 +184,12 @@ enum RecordLineWords {
         case .callRefused:
             guard let session = number("session"), let code = text("code") else { return nil }
             return "Refused a call of session #\(session): \(plain(code))"
+        case .serviceGranted, .serviceRevoked:
+            var grant = f
+            if case .object(let row)? = f["grant"] { grant.merge(row) { _, new in new } }
+            guard let port = grant["port"]?.whole else { return nil }
+            return kind == .serviceGranted
+                ? reach(port, name: grant["name"]?.stringValue, granted: true, on: host) : reach(port, name: nil, granted: false, on: host)
         case .ruleAdded, .askLine, .filesImported, .portGranted, .portRevoked:
             guard let event = try? line.engineEvent() else { return nil }
             return decoded(event, on: host)
@@ -253,8 +273,7 @@ enum RecordLineWords {
         let reply: RecordPhrase = host.map { "a reply of \($0)" } ?? "a reply"
         let by: RecordPhrase = text("rule").map { " by \(name: $0)" } ?? ""
         let reason = why(text("why"))
-        /// A header or a parameter of the request asks its server to take it as another one.
-        let asking: RecordPhrase = text("override").map { ", asking its server for another \(plain($0))" } ?? ""
+        let asking = asking(f)
         switch line.kind {
         case .firstSeenHost: return host.map { "\($0) named for the first time" }
         case .lookup:
@@ -285,10 +304,7 @@ enum RecordLineWords {
             guard let method = text("method"), let path = text("path") else { return nil }
             // The path is the program's, and can be long: where the request goes comes before it.
             let to: RecordPhrase = host.map { " to \($0)" } ?? ""
-            // The record keeps its first bytes, and says how many there were.
-            let whole = f["path_bytes"]?.whole.flatMap { $0 > UInt64(path.utf8.count) ? $0 : nil }
-            let cut = whole.map { Self.cut("its path", whole: $0) } ?? Self.cut(f, "path", "its path")
-            return "Request\(to)\(cut): \(name: "\(method) \(path)")"
+            return "Request\(to)\(pathCut(f, path)): \(name: "\(method) \(path)")"
         case .replyRefused: return "Refused \(reply)\(reason)"
         case .requestBodyNotRead: return "The body of \(request) not read\(reason)"
         case .replyCut: return "Cut short \(reply)\(reason)"
@@ -326,6 +342,59 @@ enum RecordLineWords {
             }
         case .yesSpent: return "Your yes was used by the request it allows"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
+        default: return nil
+        }
+    }
+
+    // MARK: A channel to a port of the host
+
+    /// Your grant of a port of the computer's host, or your taking it back.
+    static func reach(_ port: UInt64, name: String?, granted: Bool, on host: HostID) -> RecordPhrase {
+        granted
+            ? "Let this computer reach port \(port) on \(place(of: host))" + (name.map { ", as \(name: $0)" } ?? "")
+            : "Took back port \(port) of \(place(of: host))" + (name.map { " (\(name: $0))" } ?? "")
+    }
+
+    /// The boundary's lines of a channel (`engine/src/helper/boundary/service.zig`): `service` for a
+    /// connection opened, refused or cut, `service_call` for each call it decided, and what it changed
+    /// in that call's headers.
+    private static func service(_ line: RecordLine) -> RecordPhrase? {
+        let f = line.fields
+        func text(_ key: String) -> String? { f[key]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } }
+        guard let number = f["port"]?.whole else { return nil }
+        let port: RecordPhrase = "port \(number)" + (line.label.map { " (\(name: $0))" } ?? "")
+        switch line.kind {
+        case .service:
+            let way = text("way") ?? "refused"
+            return "Channel to \(port) \(plain(way))" + (way == "opened" ? "" : why(text("why")))
+        case .serviceCall:
+            var out: RecordPhrase = "Call to \(port)"
+            // The boundary writes `allow`, `deny`, `refused` (whatever the rules say, or by Ravine's
+            // limit) and `cut` (its grant taken back before it was forwarded).
+            if let verdict = text("verdict") {
+                out = out + " \(["allow": "allowed", "deny": "denied"][verdict] ?? plain(verdict))"
+            }
+            if text("by") == "you" {
+                out = out + " by you"
+            } else if let rule = text("rule") {
+                out = out + " by \(name: rule)"
+            } else if let why = text("why") {
+                out = out + ", \(plain(why))"
+            }
+            if let key = text("field") {
+                out = out + " (\(name: key) " + (f["value"]?.stringValue.map { "\(name: $0)" } ?? "unclear") + ")"
+            }
+            // The path is the program's, and can say anything: the verdict comes before it.
+            let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
+            out = out + asking(f) + pathCut(f, text("path") ?? "")
+            return what.isEmpty ? out : out + ": \(name: what)"
+        case .headerSet:
+            guard let call = f["call"]?.whole else { return nil }
+            return "\((text("name") ?? "header").capitalized) set on call \(call) to \(port)" + (text("was").map { " (was \(name: $0))" } ?? "")
+        case .headerRemoved:
+            guard let call = f["call"]?.whole else { return nil }
+            let count = f["count"]?.whole ?? 1
+            return "\((text("name") ?? "header").capitalized) removed from call \(call) to \(port)" + (count > 1 ? " (\(count))" : "")
         default: return nil
         }
     }

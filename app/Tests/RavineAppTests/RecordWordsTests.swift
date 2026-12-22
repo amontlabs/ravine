@@ -171,6 +171,7 @@ import Testing
             #expect(WorkbenchRecordFormatter.controlText(line, on: devbox) == row.plainText)
             #expect(WorkbenchRecordFormatter.controlText(line) == "Let this computer reach port 11434 on this Mac, as ollama")
         }
+        #expect(WorkspaceRecordText.summary(lines[0], on: devbox) == "Let this computer reach port 11434 on devbox, as ollama")
         #expect(words("service_revoked", ["computer_id": 1, "port": 11434]) == "Took back port 11434 of devbox")
     }
 

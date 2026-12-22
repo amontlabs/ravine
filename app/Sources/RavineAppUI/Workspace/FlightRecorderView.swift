@@ -227,7 +227,6 @@ enum WorkbenchRecordFormatter {
 
     /// `port` is the port a line about one names by its row, when the line that opened it is held.
     static func controlText(_ line: RecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
-        if let service = ServiceRecordText.text(of: line, on: host) { return service }
         let f = line.fields
         if let action = f["action"]?.stringValue {
             switch action {
@@ -267,6 +266,9 @@ enum WorkbenchRecordFormatter {
                 return "Opened port \(port)\(kind.map { " · \($0)" } ?? "")"
             case "close_port": return "Closed port \(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
             case "drop": return "Dropped \(f["name"]?.stringValue ?? "")"
+            case "grant_service", "revoke_service":
+                guard let port = f["port"]?.uint64Value else { return WorkspaceRecordText.summary(line, on: host) }
+                return RecordLineWords.reach(port, name: f["name"]?.stringValue, granted: action == "grant_service", on: host).text
             case "link_opened": return "Opened link in browser · \(f["host"]?.stringValue ?? "no plain host")"
             case "link_denied": return "Denied link · \(f["host"]?.stringValue ?? "no plain host")"
             case "pause": return "Paused"
@@ -572,7 +574,7 @@ enum WorkbenchRecordFormatter {
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             appendWords(controlText(line, on: host, port: port))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
-                // The call's own words already end with "by you".
+                // The call's own words already say "by you".
             } else if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)
             }
