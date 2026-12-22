@@ -15,6 +15,8 @@ pub const Error = error{ OutOfMemory, CodingNotWritten };
 pub fn encode(gpa: std.mem.Allocator, coding: decode.Coding, plain: []const u8) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    // The bytes and a few for each block: a large reply is not copied as it grows.
+    try out.ensureTotalCapacityPrecise(gpa, plain.len + 64 + 16 * (plain.len / 32768 + 1));
     switch (coding) {
         .gzip => {
             try out.appendSlice(gpa, &.{ 0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff });

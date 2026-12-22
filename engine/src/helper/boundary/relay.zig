@@ -52,6 +52,9 @@ pub const Timeouts = struct {
     request_head_ms: i32 = 15_000,
     /// Total time for the host to finish sending its reply head after the request is sent.
     response_header_ms: i32 = 300_000,
+    /// How long the program may take to send the body of a request read whole before it is sent,
+    /// while the computer's connections keep more than half of what they may (`Shared.kept_max`).
+    slow_body_ms: i32 = 30_000,
     /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
     idle_ms: i32 = 120_000,
 };
@@ -62,14 +65,51 @@ const request_decode_max = 256 * 1024 * 1024;
 const reply_decode_max = 1024 * 1024 * 1024;
 /// How much of a compressed reply may be held while its end could start a value.
 const held_max = 1024 * 1024;
-/// What a reply held whole may decode to. Past it the reply goes through the streaming guard,
-/// which decodes into 64 KiB at a time: a few kilobytes held whole must not cost gigabytes.
+/// What a reply held whole may decode to for a value in it to be replaced. Past it the reply is
+/// cut.
 const held_decode_max = 16 * 1024 * 1024;
 /// What a limited computer's request to a model host may hold, read whole before it is sent.
 const request_hold_max = 32 * 1024 * 1024;
 /// Bounds for in-place `permessage-deflate` WebSocket message decoding (`ending-the-encrypted-connection-v2`).
 const ws_decode_max = 16 * 1024 * 1024;
 const ws_hold_max = 4 * 1024 * 1024;
+
+/// What a computer's connections may keep at once of what they hold back before it goes on:
+/// requests read whole before they are sent, compressed replies and WebSocket messages searched
+/// before they are forwarded. It fits eight requests of the largest kind a provider takes, 32 MB,
+/// at the same moment, or over a hundred of the size of a full context.
+const kept_max_default = 256 * 1024 * 1024;
+
+/// What one connection counts against `Shared.kept_max`.
+const Share = struct {
+    shared: ?*Shared,
+    n: usize = 0,
+
+    /// Counts `n` more bytes. False, counting nothing, when they do not fit.
+    fn add(s: *Share, n: usize) bool {
+        if (n == 0) return true;
+        const shared = s.shared orelse return true;
+        if (shared.kept.fetchAdd(n, .monotonic) + n > shared.kept_max) {
+            _ = shared.kept.fetchSub(n, .monotonic);
+            return false;
+        }
+        s.n += n;
+        return true;
+    }
+
+    /// Counts `n` bytes in all, whatever was counted before.
+    fn set(s: *Share, n: usize) bool {
+        if (n > s.n) return s.add(n - s.n);
+        const shared = s.shared orelse return true;
+        _ = shared.kept.fetchSub(s.n - n, .release);
+        s.n = n;
+        return true;
+    }
+
+    fn drop(s: *Share) void {
+        std.debug.assert(s.set(0));
+    }
+};
 
 const HostSet = struct {
     host: []const u8,
@@ -481,6 +521,9 @@ pub const Shared = struct {
     /// past it a body is not read whole, and only a rule that names no field lets it go on.
     service_bodies: std.atomic.Value(usize) = .init(0),
     service_bodies_max: usize = 64 * 1024 * 1024,
+    /// What the computer's connections keep now, and may at most.
+    kept: std.atomic.Value(usize) = .init(0),
+    kept_max: usize = kept_max_default,
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
     /// The placeholder addresses Ravine's resolver gave names not on the list.
@@ -1978,6 +2021,7 @@ const HostFrames = struct {
     plain_sent: usize = 0,
     /// Raw wire bytes held for the compressed message currently being decoded and searched.
     comp_held: std.ArrayList(u8) = .empty,
+    comp_share: Share = .{ .shared = null },
     comp_active: bool = false,
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
@@ -2000,6 +2044,7 @@ const HostFrames = struct {
         }
         std.crypto.secureZero(u8, f.comp_held.items);
         f.comp_held.deinit(f.gpa);
+        f.comp_share.drop();
         std.crypto.secureZero(u8, f.plain_out.items);
         f.plain_out.deinit(f.gpa);
         if (f.comp_dec) |*d| d.deinit();
@@ -2031,7 +2076,9 @@ const HostFrames = struct {
 
     fn dropHeld(f: *HostFrames) void {
         std.crypto.secureZero(u8, f.comp_held.items);
-        f.comp_held.clearRetainingCapacity();
+        // What a large message took is given back.
+        if (f.comp_held.capacity > read_max) f.comp_held.clearAndFree(f.gpa) else f.comp_held.clearRetainingCapacity();
+        f.comp_share.drop();
         f.comp_active = false;
     }
 
@@ -2044,7 +2091,7 @@ const HostFrames = struct {
     }
 
     fn holdBytes(f: *HostFrames, bytes: []const u8) FeedError!void {
-        if (f.comp_held.items.len + bytes.len > ws_hold_max) return error.HeldTooMuch;
+        if (f.comp_held.items.len + bytes.len > ws_hold_max or !f.comp_share.add(bytes.len)) return error.HeldTooMuch;
         try f.comp_held.appendSlice(f.gpa, bytes);
     }
 
@@ -2470,6 +2517,9 @@ const Exchange = struct {
     /// read and forwarded: a host may answer before it has all of it, and may need the rest to go
     /// on answering.
     upload: ?Upload = null,
+    /// A request read whole before it is sent, as it came, until it is.
+    held: std.ArrayList(u8) = .empty,
+    held_share: Share,
     /// The program ended what it sends while its reply was waited for, and the host was told.
     program_ended: bool = false,
     /// The host ended a reply that lasts until it closes without saying so in TLS.
@@ -2489,7 +2539,7 @@ const Exchange = struct {
         errdefer gpa.free(scratch);
         const dscratch = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(dscratch);
-        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets };
+        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets, .held_share = .{ .shared = conn.shared } };
         errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
         errdefer if (self.reader_redactor) |*red| red.deinit(gpa);
@@ -2506,6 +2556,7 @@ const Exchange = struct {
         if (self.reader_redactor) |*r| r.deinit(gpa);
         if (self.detector) |*d| d.deinit(gpa);
         self.dropUpload();
+        self.dropHeld();
         // These held requests with the real values in them.
         std.crypto.secureZero(u8, self.out);
         std.crypto.secureZero(u8, self.scratch);
@@ -2992,12 +3043,8 @@ const Exchange = struct {
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
         var rest = self.cbuf[head_len..self.clen];
         const body = http1.Body.init(request.body);
-        // A request read before it is sent is held here, as it came, until it is.
-        var held: std.ArrayList(u8) = .empty;
-        defer {
-            std.crypto.secureZero(u8, held.items);
-            held.deinit(self.gpa);
-        }
+        // Sent or not, nothing of a request read whole is kept past it.
+        defer self.dropHeld();
         if (whole and request.fields.expect_continue and !body.done()) {
             // The program waits to be told to send its body, which the host cannot tell it
             // before it has the head: the boundary tells it. The host's own `100` follows, and
@@ -3007,7 +3054,7 @@ const Exchange = struct {
         var early_reply = false;
         var sent_body: BodyEnd = .{};
         if (whole) {
-            sent_body = try self.holdRequestBody(body, &rest, request_coding, &self.request_body, &held, hold_to_parse);
+            sent_body = try self.holdRequestBody(body, &rest, request_coding, &self.request_body, hold_to_parse);
             // What is left belongs to the next request.
             std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
             self.clen = rest.len;
@@ -3075,15 +3122,15 @@ const Exchange = struct {
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
+                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, self.held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
-            self.upload = .ofHeld(held.items, self.cbuf[0..self.clen]);
+            self.upload = .ofHeld(self.held.items, self.cbuf[0..self.clen]);
             early_reply = try self.sendBody();
         }
-        // `held` is freed on return.
+        // What it sends may be `held`, let go on return.
         defer self.dropUpload();
         // What is still sent is not read for the record: its reader was asked for what it read.
         if (early_reply) self.request_body.release();
@@ -3443,15 +3490,52 @@ const Exchange = struct {
         if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
     }
 
+    /// Lets go of a request read whole: the memory, and what it counted.
+    fn dropHeld(self: *Exchange) void {
+        std.crypto.secureZero(u8, self.held.items);
+        self.held.clearAndFree(self.gpa);
+        self.held_share.drop();
+    }
+
+    /// Reads more of a body kept whole. Null once it has to give its room back: it came slowly,
+    /// and the computer's connections keep more than half of what they may, so that programs
+    /// that send a byte now and then never keep the others out.
+    fn readKept(self: *Exchange, began_ms: i64) net.Error!?usize {
+        const client = &self.conn.client;
+        const shared = self.conn.shared;
+        const slow_ms = shared.timeouts.slow_body_ms;
+        const deadline = net.deadlineIn(self.idleMs());
+        while (true) {
+            _ = try net.leftMs(deadline);
+            const for_read = switch (try client.tryRead(self.cbuf[0..read_max])) {
+                .moved => |n| return n,
+                .ended => return 0,
+                .want_read => true,
+                .want_write => false,
+            };
+            if (net.monotonicMs() - began_ms > slow_ms and shared.kept.load(.monotonic) > shared.kept_max / 2) return null;
+            const slice = @min(deadline, net.monotonicMs() + @max(@divTrunc(slow_ms, 4), 1));
+            net.waitUntil(client.fd, for_read, slice, self.conn.cancel) catch |err| switch (err) {
+                error.TimedOut => {},
+                error.Closed => return err,
+            };
+        }
+    }
+
     /// Reads the request's body whole into `held`, as it came, for the caller to send once it has
     /// read it.
-    fn holdRequestBody(self: *Exchange, body: http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, held: *std.ArrayList(u8), hold_to_parse: bool) OneError!BodyEnd {
+    fn holdRequestBody(self: *Exchange, body: http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, hold_to_parse: bool) OneError!BodyEnd {
         if (self.detector) |*d| d.reset();
         var u: Upload = .of(body, rest.*, coding);
         defer u.deinit();
+        const began_ms = net.monotonicMs();
         while (!u.body.done()) {
             if (u.rest.len == 0) {
-                const n = try self.conn.client.read(self.cbuf[0..read_max], self.idleMs());
+                const n = try self.readKept(began_ms) orelse {
+                    self.note("\"request-refused\",\"why\":\"too-slow-to-read-before-sending\"", .{});
+                    self.answer("408 Request Timeout", "it is read whole before it is sent, and it came too slowly while other requests waited for room");
+                    return error.Cut;
+                };
                 if (n == 0) return error.Closed;
                 u.rest = self.cbuf[0..n];
             }
@@ -3461,7 +3545,7 @@ const Exchange = struct {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                 return error.Cut;
             }
-            if (held.items.len + took.used > request_hold_max) {
+            if (self.held.items.len + took.used > request_hold_max) {
                 self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
                 self.answer("413 Content Too Large", if (hold_to_parse)
                     "a limited computer's model call is read before it is sent, and this one is too large"
@@ -3469,7 +3553,12 @@ const Exchange = struct {
                     "a request held for your answer is read whole first, and this one is too large");
                 return error.Cut;
             }
-            held.appendSlice(self.gpa, u.rest[0..took.used]) catch return error.Cut;
+            if (!self.held_share.add(took.used)) {
+                self.note("\"request-refused\",\"why\":\"too-many-read-before-sending\"", .{});
+                self.answer("413 Content Too Large", "it is read whole before it is sent, and the computer has too many such requests under way");
+                return error.Cut;
+            }
+            self.held.appendSlice(self.gpa, u.rest[0..took.used]) catch return error.Cut;
             u.rest = u.rest[took.used..];
         }
         rest.* = u.rest;
@@ -3572,7 +3661,10 @@ const Exchange = struct {
             std.mem.copyForwards(u8, self.cbuf[0..u.rest.len], u.rest);
             self.clen = u.rest.len;
         }
+        const was_held = u.was_held;
         self.dropUpload();
+        // Its reply may last for minutes: what was sent is not kept meanwhile.
+        if (was_held) self.dropHeld();
     }
 
     fn dropUpload(self: *Exchange) void {
@@ -3940,10 +4032,13 @@ const Exchange = struct {
             .unknown => return self.cut("coding-not-read"),
             else => {},
         }
-        // A compressed reply short enough to hold whole: searched before any of it goes on.
+        // A compressed reply short enough to hold whole: searched before any of it goes on. When
+        // there is no room to keep it, it goes on as one too long is.
+        var share: Share = .{ .shared = self.conn.shared };
+        defer share.drop();
         switch (kind) {
-            .length => |length| if (length <= self.applied.cfg.hold_whole_max) {
-                try self.relayHeldWhole(hs, response, head, length, coding, &rest, reader);
+            .length => |length| if (length <= self.applied.cfg.hold_whole_max and share.add(@intCast(length))) {
+                try self.relayHeldWhole(&share, hs, response, head, length, coding, &rest, reader);
                 return keep;
             },
             .none, .chunked, .until_close => {},
@@ -4075,6 +4170,8 @@ const Exchange = struct {
     fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
+        var share: Share = .{ .shared = self.conn.shared };
+        defer share.drop();
         var red_body: RedactedBody = .of(self.readerRedactor(), reader);
         // The trailer, and the framing after it: no coding applies to it. Held, and searched
         // whole as a head is, before it goes.
@@ -4108,7 +4205,8 @@ const Exchange = struct {
                 try self.sendProgram(relay.heldBytes());
                 break;
             }
-            try self.applyGuardDecision(&relay, ended, null);
+            try self.applyGuardDecision(&relay, ended);
+            if (!share.set(relay.heldBytes().len)) return self.cut("held-too-much");
         }
         red_body.finish();
         if (tail.items.len > 0) {
@@ -4119,10 +4217,9 @@ const Exchange = struct {
         }
     }
 
-    fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool, head_first: ?[]const u8) OneError!void {
+    fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool) OneError!void {
         switch (r.decide(ended)) {
             .send => |n| {
-                if (head_first) |h| try self.sendProgram(h);
                 if (n > 0) {
                     try self.sendProgram(r.heldBytes()[0..n]);
                     r.sent(n);
@@ -4130,9 +4227,7 @@ const Exchange = struct {
             },
             .held_too_much => return self.cut("held-too-much"),
             .cut => |why| {
-                self.noteRemovals(&r.g.detectors.det.found, "body");
-                self.noteRemovals(&r.g.detectors.raw.found, "body-as-sent");
-                return self.cut(switch (why) {
+                return if (why == .value_found) self.cutFound(&r.g.detectors) else self.cut(switch (why) {
                     .value_found => "value-in-a-compressed-reply",
                     .not_decodable => "not-what-its-coding-says",
                     .too_large => "unpacks-past-the-limit",
@@ -4142,22 +4237,54 @@ const Exchange = struct {
         }
     }
 
-    const Plain = struct {
-        list: *std.ArrayList(u8),
-        gpa: std.mem.Allocator,
-        failed: bool = false,
-        pub fn plain(p: *Plain, bytes: []const u8) void {
-            p.list.appendSlice(p.gpa, bytes) catch {
-                p.failed = true;
-            };
+    /// Searches what a reply held whole decodes to, and gives it to its reading map, every value
+    /// in it replaced.
+    const HeldSearch = struct {
+        detectors: *guard.SecretDetectors,
+        body: *RedactedBody,
+        pub fn plain(t: *HeldSearch, bytes: []const u8) void {
+            t.detectors.feedPlain(bytes);
+            t.body.plain(bytes);
         }
     };
+
+    /// Keeps what a reply decodes to, every value in it replaced, in `list`, which has room for it.
+    const Rewritten = struct {
+        r: *redact.Redactor,
+        list: *std.ArrayList(u8),
+        failed: bool = false,
+
+        pub fn plain(t: *Rewritten, bytes: []const u8) void {
+            if (t.failed) return;
+            t.r.content(bytes) catch {
+                t.failed = true;
+                return;
+            };
+            t.take();
+        }
+
+        fn take(t: *Rewritten) void {
+            const ready = t.r.ready();
+            if (ready.len > t.list.capacity - t.list.items.len) {
+                t.failed = true;
+                return;
+            }
+            t.list.appendSliceAssumeCapacity(ready);
+            t.r.consume(ready.len);
+        }
+    };
+
+    fn cutFound(self: *Exchange, d: *const guard.SecretDetectors) OneError {
+        self.noteRemovals(&d.det.found, "body");
+        self.noteRemovals(&d.raw.found, "body-as-sent");
+        return self.cut("value-in-a-compressed-reply");
+    }
 
     /// Holds a compressed reply of a known, small length whole. With no value in it, it goes on
     /// as it came. With one, the value is replaced in the decoded body, which is written again
     /// in the same coding, uncompressed, with its new length: the one change this boundary makes
     /// to a reply's framing, and it is recorded.
-    fn relayHeldWhole(self: *Exchange, hs: *const HostSet, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+    fn relayHeldWhole(self: *Exchange, share: *Share, hs: *const HostSet, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const gpa = self.gpa;
         const wire = gpa.alloc(u8, @intCast(length)) catch return self.cut("out-of-memory");
         defer {
@@ -4176,46 +4303,49 @@ const Exchange = struct {
             if (n == 0) return error.Cut;
             have += n;
         }
+        // Searched as it is decoded, 64 KiB at a time: a few kilobytes decode to gigabytes. The
+        // bytes as they came are searched too: what the decoder steps over reaches the program.
+        var detectors = guard.SecretDetectors.init(gpa, &hs.set) catch return self.cut("out-of-memory");
+        defer detectors.deinit(gpa);
+        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
+        var search: HeldSearch = .{ .detectors = &detectors, .body = &red_body };
+        var dec = decode.Decoder.init(coding, reply_decode_max) catch return self.cut("out-of-memory");
+        defer dec.deinit();
+        dec.feed(wire, self.dscratch, &search) catch |err| return self.cut(switch (err) {
+            error.TooLarge => "unpacks-past-the-limit",
+            error.BadCoding, error.OutOfMemory => "not-what-its-coding-says",
+        });
+        if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
+        detectors.feedRaw(wire);
+        detectors.finish();
+        red_body.finish();
+        if (!detectors.found()) {
+            try self.sendProgram(head);
+            try self.sendProgram(wire);
+            return;
+        }
+
+        // Decoded again, every value replaced. One too large to keep, twice as it is written
+        // again, is cut as a reply that streams is.
+        const decoded: usize = if (dec.decoded <= held_decode_max) @intCast(dec.decoded) else return self.cutFound(&detectors);
+        if (!share.add(2 * decoded)) return self.cutFound(&detectors);
         var plain_list: std.ArrayList(u8) = .empty;
         defer {
             std.crypto.secureZero(u8, plain_list.items);
             plain_list.deinit(gpa);
         }
-        var sink: Plain = .{ .list = &plain_list, .gpa = gpa };
-        var dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
-        defer dec.deinit();
-        dec.feed(wire, self.dscratch, &sink) catch |err| {
-            switch (err) {
-                error.TooLarge => {},
-                else => return self.cut("not-what-its-coding-says"),
-            }
-            // Too large to hold decoded: searched as a reply that streams, from the bytes held.
-            std.crypto.secureZero(u8, plain_list.items);
-            plain_list.clearAndFree(gpa);
-            return self.relayHeldStreaming(hs, head, wire, coding, reader);
-        };
-        if (sink.failed) return self.cut("out-of-memory");
-        if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
-
-        var removals: redact.Removals = .{};
-        escaped.redactAll(gpa, &hs.set, plain_list.items, &removals, .{}) catch return self.cut("out-of-memory");
-        reader.plain(plain_list.items);
-        // The bytes as they came are searched too: what the decoder stepped over reaches the
-        // program as it is. Written again from the decoded body, they are gone.
-        var wire_found: redact.Removals = .{};
-        {
-            var det = redact.Detector.init(gpa, &hs.set) catch return self.cut("out-of-memory");
-            defer det.deinit(gpa);
-            det.feed(wire);
-            wire_found = det.found;
-        }
-        if (removals.count() == 0 and wire_found.count() == 0) {
-            try self.sendProgram(head);
-            try self.sendProgram(wire);
-            return;
-        }
-        self.noteRemovals(&removals, "body");
-        self.noteRemovals(&wire_found, "body-as-sent");
+        plain_list.ensureTotalCapacityPrecise(gpa, decoded) catch return self.cut("out-of-memory");
+        const red = if (self.redactor) |*x| x else return self.cut("not-searched");
+        red.reset();
+        var rewritten: Rewritten = .{ .r = red, .list = &plain_list };
+        var again_dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
+        defer again_dec.deinit();
+        again_dec.feed(wire, self.dscratch, &rewritten) catch return self.cut("not-what-its-coding-says");
+        red.finish();
+        rewritten.take();
+        if (rewritten.failed or plain_list.items.len != decoded) return self.cut("held-too-much");
+        self.noteRemovals(&red.removals, "body");
+        self.noteRemovals(&detectors.raw.found, "body-as-sent");
         const again = stored.encode(gpa, coding, plain_list.items) catch return self.cut("out-of-memory");
         defer gpa.free(again);
         // The head, with the new length in place of the old.
@@ -4249,17 +4379,6 @@ const Exchange = struct {
             error.BadCoding => "not-what-its-coding-says",
             error.OutOfMemory => "out-of-memory",
         });
-    }
-
-    /// A reply held whole whose decoded body is too large to hold: the bytes held go through
-    /// the streaming guard, which keeps at most 64 KiB of what they decode to.
-    fn relayHeldStreaming(self: *Exchange, hs: *const HostSet, head: []u8, wire: []const u8, coding: decode.Coding, reader: *model.MaybeReader) OneError!void {
-        var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
-        defer relay.deinit(self.gpa);
-        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
-        relay.take(self.gpa, wire, true, &red_body) catch return self.cut("out-of-memory");
-        red_body.finish();
-        try self.applyGuardDecision(&relay, true, head);
     }
 
     /// After `101 Switching Protocols`: the connection is a WebSocket. Every read host's frames
@@ -4305,6 +4424,7 @@ const Exchange = struct {
             .gpa = self.gpa,
             .split = .{ .allow_deflate = ws_ext.permessage_deflate },
             .server_no_context_takeover = ws_ext.server_no_context_takeover,
+            .comp_share = .{ .shared = shared },
         };
         defer frames.deinit();
         // What already came after the two heads goes first.
@@ -8530,4 +8650,211 @@ test "a model reply in a coding that is not read is said not read" {
         while (std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1") == null) _ = net.leftMs(deadline) catch return error.NotRecorded;
         at = std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1").? + 1;
     }
+}
+
+/// Counts what is allocated through it, now and at most.
+const Counting = struct {
+    child: std.mem.Allocator,
+    now: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn add(self: *Counting, n: usize) void {
+        const v = self.now.fetchAdd(n, .monotonic) + n;
+        var p = self.peak.load(.monotonic);
+        while (v > p) p = self.peak.cmpxchgWeak(p, v, .monotonic, .monotonic) orelse break;
+    }
+    fn sub(self: *Counting, n: usize) void {
+        _ = self.now.fetchSub(n, .monotonic);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.add(len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ra)) return false;
+        if (new_len > memory.len) self.add(new_len - memory.len) else self.sub(memory.len - new_len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        if (new_len > memory.len) self.add(new_len - memory.len) else self.sub(memory.len - new_len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+        self.sub(memory.len);
+    }
+};
+
+/// Writes a deflate stream bit by bit.
+const Bits = struct {
+    out: *std.ArrayList(u8),
+    acc: u32 = 0,
+    n: u6 = 0,
+
+    /// `count` bits of `value`, the low one first.
+    fn put(b: *Bits, value: u32, count: u6) !void {
+        b.acc |= value << @intCast(b.n);
+        b.n += count;
+        while (b.n >= 8) {
+            try b.out.append(testing.allocator, @truncate(b.acc));
+            b.acc >>= 8;
+            b.n -= 8;
+        }
+    }
+    /// A Huffman code of `len` bits, its high bit first.
+    fn code(b: *Bits, value: u32, len: u6) !void {
+        var i: u6 = len;
+        while (i > 0) {
+            i -= 1;
+            try b.put((value >> @intCast(i)) & 1, 1);
+        }
+    }
+};
+
+/// `a\n` and `copies` copies of 258 bytes from two bytes back, in one deflate block of fixed
+/// codes: a long list, about 650 times smaller than what it decodes to.
+fn longList(out: *std.ArrayList(u8), copies: usize) !usize {
+    var bits: Bits = .{ .out = out };
+    try bits.put(1, 1);
+    try bits.put(1, 2);
+    try bits.code(0x30 + 'a', 8);
+    try bits.code(0x30 + '\n', 8);
+    for (0..copies) |_| {
+        try bits.code(0b11000101, 8);
+        try bits.code(1, 5);
+    }
+    try bits.code(0, 7);
+    try bits.put(0, 7);
+    return 2 + 258 * copies;
+}
+
+test "requests read whole before they are sent share one bound, past which one is refused" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    const piece: [1024 * 1024]u8 = @splat(' ');
+    const head = std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: {d}\r\n\r\n", .{piece.len + 2});
+    h.shared.kept_max = 2 * piece.len + 64 * 1024;
+    var ts: [3]*TestConn = undefined;
+    var opened: usize = 0;
+    var closed: usize = 0;
+    defer for (ts[closed..opened]) |t| t.close();
+    // Two that send all but the end, and are waited for.
+    for (ts[0..2]) |*t| {
+        t.* = try TestConn.open(h, "api.anthropic.com");
+        opened += 1;
+        try t.*.program.write(head);
+        try t.*.program.write(&piece);
+    }
+    try expectKept(h, 2 * piece.len);
+    // A third does not fit: it is told so, and what it held is free again.
+    ts[2] = try TestConn.open(h, "api.anthropic.com");
+    opened += 1;
+    try ts[2].program.write(head);
+    const more = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = ts[2].program, .total = piece.len + 2 }});
+    var buf: [4096]u8 = undefined;
+    const refused = try ts[2].program.message(&buf);
+    _ = c.shutdown(ts[2].program.fd, c.SHUT.RDWR);
+    more.join();
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 413 "));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"too-many-read-before-sending\"") != null);
+    try expectKept(h, 2 * piece.len);
+    // One of the first ends: it goes to its host, and what it held is free before the reply came.
+    try ts[0].program.write("{}");
+    var got: usize = 0;
+    while (got < head.len + piece.len + 2) {
+        const n = try ts[0].host.readSome(&buf);
+        if (n == 0) break;
+        got += n;
+    }
+    try expectKept(h, piece.len);
+    // One whose program leaves gives back what it held.
+    ts[0].close();
+    closed += 1;
+    ts[1].close();
+    closed += 1;
+    try expectKept(h, 0);
+}
+
+/// Waits until the computer's connections keep `want` bytes.
+fn expectKept(h: *Harness, want: usize) !void {
+    const deadline = net.deadlineIn(5000);
+    while (h.shared.kept.load(.acquire) != want) {
+        _ = net.leftMs(deadline) catch {
+            std.debug.print("kept {d}, not {d}\n", .{ h.shared.kept.load(.acquire), want });
+            return error.TestUnexpectedResult;
+        };
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
+test "a request that comes slowly gives its room back once others need it, and not before" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    h.shared.kept_max = 200 * 1024;
+    h.shared.timeouts.slow_body_ms = 100;
+    const slow = try TestConn.open(h, "api.anthropic.com");
+    defer slow.close();
+    const head = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: 90000\r\n\r\n";
+    const part: [80_000]u8 = @splat(' ');
+    try slow.program.write(head);
+    try slow.program.write(&part);
+    try expectKept(h, part.len);
+    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try testing.expectEqual(part.len, h.shared.kept.load(.acquire));
+    // Another takes the rest of what may be kept past half.
+    const other = try TestConn.open(h, "api.anthropic.com");
+    defer other.close();
+    try other.program.write(head);
+    try other.program.write(part[0..40_000]);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, try slow.program.message(&buf), "HTTP/1.1 408 "));
+    try expectKept(h, 40_000);
+}
+
+test "a compressed reply held whole takes no more memory than a few reads, however much it decodes to" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    var counting: Counting = .{ .child = std.heap.page_allocator };
+    h.shared.gpa = counting.allocator();
+    defer h.shared.gpa = testing.allocator;
+    var coded: std.ArrayList(u8) = .empty;
+    defer coded.deinit(testing.allocator);
+    const decoded = try longList(&coded, 65_000);
+    try testing.expect(decoded > 15 * 1024 * 1024 and coded.items.len <= 1024 * 1024);
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+    const before = counting.now.load(.monotonic);
+    counting.peak.store(before, .monotonic);
+    var head_buf: [128]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\n\r\n", .{coded.items.len});
+    try t.host.write(head);
+    try t.host.write(coded.items);
+    const back = try testing.allocator.alloc(u8, head.len + coded.items.len);
+    defer testing.allocator.free(back);
+    var n: usize = 0;
+    while (n < back.len) {
+        const k = try t.program.readSome(back[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    // No value in it: it goes on as it came.
+    try testing.expect(std.mem.endsWith(u8, back[0..n], coded.items));
+    const peak = counting.peak.load(.monotonic) - before;
+    if (peak > 1024 * 1024) std.debug.print("took {d} KiB\n", .{peak >> 10});
+    try testing.expect(peak <= 1024 * 1024);
+    try expectKept(h, 0);
 }

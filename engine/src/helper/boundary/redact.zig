@@ -932,6 +932,9 @@ test "text that comes in pieces is changed as the same text in one piece, whatev
     defer text.deinit(gpa);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
+    var held: std.ArrayList(u8) = .empty;
+    defer held.deinit(gpa);
+    const escaped = @import("escaped.zig");
     for ([_]match.Mode{ .runs, .whole }) |mode| {
         var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{ .mode = mode });
         defer set.deinit(gpa);
@@ -967,6 +970,19 @@ test "text that comes in pieces is changed as the same text in one piece, whatev
             whole.reset();
             try whole.content(text.items);
             whole.finish();
+            // Text held whole is searched one way after the other: this search misses nothing of
+            // what those find.
+            held.clearRetainingCapacity();
+            try held.appendSlice(gpa, text.items);
+            var removals: Removals = .{};
+            try escaped.redactAll(gpa, &set, held.items, &removals, .{});
+            for (text.items, whole.ready(), held.items, 0..) |was, a, b, at| {
+                if (b == was or a != was or std.mem.findScalar(u8, "Kioq*", was) != null) continue;
+                // It writes over the `data: ` between two parts of a value too, which holds none.
+                const word = "data: ";
+                const from = at -| (word.len - 1);
+                try testing.expect(std.mem.find(u8, text.items[from..@min(at + word.len, text.items.len)], word) != null);
+            }
             pieces.reset();
             out.clearRetainingCapacity();
             var at: usize = 0;
