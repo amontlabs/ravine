@@ -375,9 +375,18 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
     });
 }
 
-/// Whether Git ignores `rel` of the repository whose top is `top`.
+/// Whether Git ignores `rel` of the repository whose top is `top`, with no excludes file.
 fn gitIgnores(top: []const u8, rel: []const u8) !bool {
-    const ran = try fixture.run(testing.allocator, &.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "check-ignore", "-q", rel }, "", null);
+    return saysIgnored(&.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "check-ignore", "-q", rel }, null);
+}
+
+/// Whether Git ignores it with the excludes files its configs and those of `home` name.
+fn gitIgnoresFor(home: []const u8, top: []const u8, rel: []const u8) !bool {
+    return saysIgnored(&.{ "git", "-C", top, "check-ignore", "-q", rel }, home);
+}
+
+fn saysIgnored(argv: []const []const u8, home: ?[]const u8) !bool {
+    const ran = try fixture.run(testing.allocator, argv, "", home);
     defer testing.allocator.free(ran.out);
     return switch (ran.code) {
         0 => true,
@@ -908,13 +917,74 @@ test "files imported: the excludes files a config names in every way Git reads a
             _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file }), try std.fmt.allocPrint(a, "ID-{d}.", .{n}));
         }
         errdefer std.debug.print("case {d}\n", .{i});
-        const said = try fixture.run(a, &.{ "git", "-C", repo, "check-ignore", "-q", "secret.txt" }, "", home);
-        try testing.expectEqual(@as(u8, if (case.secret) 0 else 1), said.code);
+        try testing.expectEqual(case.secret, try gitIgnoresFor(home, repo, "secret.txt"));
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
         try testing.expect(walked.holds("ID-3."));
     }
+}
+
+test "files imported: every excludes file a config that came with the folder sets is read, whatever its HEAD names" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const on_main = "[core]\n\texcludesFile = real\n[includeIf \"onbranch:main*\"]\n\tpath = decoy.cfg\n";
+    const below_main = "[core]\n\texcludesFile = real\n[includeIf \"onbranch:main/\"]\n\tpath = decoy.cfg\n";
+    const long = "refs/heads/main/" ++ @as([240]u8, @splat('b'));
+    const T = struct { head: []const u8 = "ref: refs/heads/main\n", config: []const u8 };
+    const cases = [_]T{
+        // What `HEAD` names is no branch for Git: its include is not read, and `real` is in force.
+        .{ .head = "ref: refs/heads/main extra\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main\nfoo\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main..b\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main.lock\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main/.b\n", .config = below_main },
+        .{ .head = "ref: refs/heads/main//b\n", .config = below_main },
+        .{ .head = "ref: refs/heads/main@{b\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main~1\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main.\n", .config = on_main },
+        .{ .head = "ref: refs/heads/main/\n", .config = below_main },
+        // One longer than what Git needs of it to take the folder for a repository.
+        .{ .head = "ref: " ++ long ++ "/tail\n", .config = "[includeIf \"onbranch:**/tail\"]\n\tpath = real.cfg\n" },
+        // The last one set is another, or is there for none to read.
+        .{ .config = "[core]\n\texcludesFile = decoy\n\texcludesFile = real\n" },
+        .{ .config = "[core]\n\texcludesFile = real\n[includeIf \"onbranch:none\"]\n\tpath = decoy.cfg\n" },
+        .{ .config = "[include]\n\tpath = decoy.cfg\n[core]\n\texcludesFile = real\n" },
+        .{ .config = "[include]\n\tpath = real.cfg\n" },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("case {d}\n", .{i});
+        try fixture.expectRun(&.{ "git", "init", "-q", "-b", "main", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        for ([_][2][]const u8{
+            .{ ".git/config", try std.mem.concat(a, u8, &.{ had, case.config }) },
+            .{ ".git/HEAD", case.head },
+            .{ ".git/real.cfg", "[core]\n\texcludesFile = real\n" },
+            .{ ".git/decoy.cfg", "[core]\n\texcludesFile = decoy\n" },
+            .{ "real", "secret.txt\n" },
+            .{ "decoy", "" },
+            .{ "secret.txt", "ID-1." },
+            .{ "keep.txt", "ID-2." },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(walked.holds("ID-2."));
+    }
+    // The other way round: what is set first ignores more than the last, which is all Git reads.
+    const repo = try tmp.path("r11");
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset-all", "core.excludesFile" });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", "real" });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "--add", "core.excludesFile", "decoy" });
+    try testing.expect(!try gitIgnoresFor(home, repo, "secret.txt"));
+    var walked = try walkTo(repo, &.{ .home = home });
+    defer walked.deinit();
+    try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
 }
 
 test "files imported: a pattern's case counts as the repository's config says, whatever the disk" {

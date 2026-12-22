@@ -744,9 +744,9 @@ const Repository = struct {
     gitdir: Fd,
     /// Where `info` and the objects are when it is not there: a linked worktree's `commondir`.
     common: ?Fd,
-    /// The ref its `HEAD` names, empty for a commit.
+    /// The ref its `HEAD` names, empty for a commit; null when that cannot be told.
     head_buf: [head_max]u8 = undefined,
-    head_len: usize = 0,
+    head_len: ?usize = null,
 
     fn open(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Repository {
         var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, opts)) orelse return null, .common = null };
@@ -755,10 +755,15 @@ const Repository = struct {
         if (hasKind(found.gitdir, "commondir", .file, .followed)) {
             found.common = (try openCommonDir(gpa, found.gitdir, opts)) orelse return null;
         }
-        const named = headOf(found.gitdir, &found.head_buf) orelse return null;
-        // The ref stands somewhere in what was read: it is moved to where it is kept.
-        std.mem.copyForwards(u8, &found.head_buf, named);
-        found.head_len = named.len;
+        switch (headOf(found.gitdir, &found.head_buf)) {
+            .none => return null,
+            .unknown => {},
+            .ref => |named| {
+                // The ref stands somewhere in what was read: it is moved to where it is kept.
+                std.mem.copyForwards(u8, &found.head_buf, named);
+                found.head_len = named.len;
+            },
+        }
         if (!hasObjects(found.shared())) return null;
         kept = true;
         return found;
@@ -773,8 +778,8 @@ const Repository = struct {
         return r.common orelse r.gitdir;
     }
 
-    fn head(r: *const Repository) []const u8 {
-        return r.head_buf[0..r.head_len];
+    fn head(r: *const Repository) ?[]const u8 {
+        return r.head_buf[0 .. r.head_len orelse return null];
     }
 
     /// The patterns of its `info/exclude`, each link on the way followed.
@@ -914,14 +919,13 @@ const Settings = struct {
             break :blk sys.pathZ(&xdg_buf, "{s}/.config/git", .{home}) catch return error.SourceUnreadable;
         };
         var buf: sys.PathBuf = undefined;
-        var user: Config = .{ .gpa = gpa, .opts = opts, .where = &where };
+        var user: Config = .{ .gpa = gpa, .opts = opts, .where = &where, .to_default = true };
         defer user.deinit();
         if (xdg_git) |d| try user.read(sys.pathZ(&buf, "{s}/config", .{d}) catch return error.SourceUnreadable, null);
         if (opts.home) |home| try user.read(sys.pathZ(&buf, "{s}/.gitconfig", .{home}) catch return error.SourceUnreadable, null);
 
         // What the person's configs name, a project's may name too.
-        if (user.excludes) |*named| try user.know(named.path);
-        for (user.doubtful.items) |*named| try user.know(named.path);
+        for (user.excludes.items) |*named| try user.know(named.path);
         var reach: ?Reach = if (repository) |r| try Reach.init(opts, r, top, &user.known) else null;
         var s: Settings = .{};
         errdefer s.deinit(gpa);
@@ -935,12 +939,10 @@ const Settings = struct {
         }
 
         for ([_]*const Config{ &user, &own }) |config| {
-            if (config.excludes) |*named| try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
-            for (config.doubtful.items) |*named| try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
+            for (config.excludes.items) |*named| try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
         }
         if (repository) |r| s.info = try r.infoExclude(gpa, opts, &reach.?);
-        // Git's default file, where no config names another.
-        if (user.excludes == null or own.to_default) if (xdg_git) |d| {
+        if (user.to_default or own.to_default) if (xdg_git) |d| {
             try s.addExcludes(gpa, opts, sys.pathZ(&buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable, null, null);
         };
         // The disk's way stays whatever a config says: one that came with the folder could say to
@@ -1079,8 +1081,10 @@ const config_files_max = 64;
 
 /// The user's Git config, or a repository's own, read as Git reads it for the keys that say what is
 /// ignored: each `include.path` and each `includeIf.<condition>.path` whose condition holds is read
-/// where it stands, so that a value set after an include wins over the include's. A cycle of
-/// includes or a chain deeper than Git's bound ends the walk, as Git refuses it; an include that
+/// where it stands, so that in the user's a value set after an include wins over the include's. No
+/// answer rests on this reader being Git's to the last corner: a config that came with the folder
+/// can only add to what stays behind, and a line of it that Git may read otherwise ends the walk. A
+/// cycle of includes or a chain deeper than Git's bound ends the walk, as Git refuses it; an include that
 /// is not there is passed over, as Git does.
 const Config = struct {
     gpa: std.mem.Allocator,
@@ -1097,11 +1101,11 @@ const Config = struct {
     depth: usize = 0,
     /// Below an include whose condition Ravine cannot tell: what is read there may hold for Git.
     doubted: bool = false,
-    /// The last `core.excludesFile` set.
-    excludes: ?Named = null,
-    /// Those set where `doubted`: any of them may be the one Git reads.
-    doubtful: std.ArrayList(Named) = .empty,
-    /// A `core.excludesFile` that is optional was not there: Git goes back to its default file.
+    /// What `core.excludesFile` names. Git reads the last one set, and in the person's own configs
+    /// each takes the place of those before it, but where `doubted`. A config that came with the
+    /// folder takes none out: what looks like the last one to Ravine may not be the last to Git.
+    excludes: std.ArrayList(Named) = .empty,
+    /// Git's default file may be the one in force: none is set, or an optional one is not there.
     to_default: bool = false,
     /// The ways to match case that `core.ignoreCase` asks for, each time it is set: both where
     /// `doubted`, or when it is no boolean.
@@ -1114,8 +1118,8 @@ const Config = struct {
     const Where = struct {
         top: ?[]const u8 = null,
         gitdir: ?[]const u8 = null,
-        /// The ref `HEAD` names.
-        head: []const u8 = "",
+        /// `Repository.head`.
+        head: ?[]const u8 = null,
         top_buf: [sys.path_max]u8 = undefined,
         gitdir_buf: [sys.path_max]u8 = undefined,
     };
@@ -1137,9 +1141,8 @@ const Config = struct {
     };
 
     fn deinit(g: *Config) void {
-        if (g.excludes) |e| e.free(g.gpa);
-        for (g.doubtful.items) |e| e.free(g.gpa);
-        g.doubtful.deinit(g.gpa);
+        for (g.excludes.items) |e| e.free(g.gpa);
+        g.excludes.deinit(g.gpa);
         g.known.deinit(g.gpa);
     }
 
@@ -1231,19 +1234,16 @@ const Config = struct {
         };
         var kept = false;
         defer if (!kept) named.free(g.gpa);
+        if (g.reach == null and !g.doubted) {
+            for (g.excludes.items) |old| old.free(g.gpa);
+            g.excludes.clearRetainingCapacity();
+            g.to_default = false;
+        }
         if (std.mem.startsWith(u8, value, optional) and !isThere(path)) {
             g.to_default = true;
-            if (g.doubted) return;
-            if (g.excludes) |old| old.free(g.gpa);
-            g.excludes = null;
             return;
         }
-        if (g.doubted) {
-            try g.doubtful.append(g.gpa, named);
-        } else {
-            if (g.excludes) |old| old.free(g.gpa);
-            g.excludes = named;
-        }
+        try g.excludes.append(g.gpa, named);
         kept = true;
     }
 
@@ -1291,16 +1291,30 @@ const Config = struct {
         if (after(condition, "gitdir:")) |pattern| return g.gitdirHolds(pattern, gitdir, config, false);
         if (after(condition, "gitdir/i:")) |pattern| return g.gitdirHolds(pattern, gitdir, config, true);
         if (after(condition, "onbranch:")) |pattern| {
-            const branch = after(g.where.head, "refs/heads/") orelse return .no;
-            // A repository that keeps its refs in a table writes this in place of its branch.
-            if (std.mem.eql(u8, branch, ".invalid")) return .unknown;
+            const branch = after(g.where.head orelse return .unknown, "refs/heads/") orelse return .no;
+            // Git takes what is no branch's name for no branch. A repository that keeps its refs
+            // in a table writes `.invalid` in place of its own.
+            if (!isBranchName(branch)) return .unknown;
             const whole = try withStars(g.gpa, "", pattern);
             defer g.gpa.free(whole);
             return if (ignore.wildmatch(whole, branch, true, false)) .yes else .no;
         }
-        // It holds for some of the repository's remotes, which another config may add to.
-        if (after(condition, "hasconfig:remote.*.url:") != null) return .unknown;
-        return .no;
+        // `hasconfig:remote.*.url:` holds for some of the repository's remotes, which another config
+        // may add to, and a Git newer than Ravine may know others.
+        return .unknown;
+    }
+
+    /// Whether Git takes `name` for a branch's (`check_refname_format`).
+    fn isBranchName(name: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, name, '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or part[0] == '.' or std.mem.endsWith(u8, part, ".lock")) return false;
+        }
+        for (name) |ch| switch (ch) {
+            0...' ', 0x7f, '~', '^', ':', '?', '*', '[', '\\' => return false,
+            else => {},
+        };
+        return name[name.len - 1] != '.' and std.mem.indexOf(u8, name, "..") == null and std.mem.indexOf(u8, name, "@{") == null;
     }
 
     fn after(text: []const u8, prefix: []const u8) ?[]const u8 {
@@ -1444,33 +1458,39 @@ fn hasHead(fd: Fd) bool {
 /// The most bytes of a `HEAD` that Git looks at.
 const head_max = 255;
 
-/// The ref the `HEAD` of the Git directory open on `fd` names, empty for one that names a commit;
-/// null when it is no head for Git (`validate_headref`): a link must lead into `refs/`, a file
-/// must say `ref: refs/…` or begin with a commit's id.
-fn headOf(fd: Fd, buf: *[head_max]u8) ?[]const u8 {
-    const m = statAt(fd, "HEAD") catch return null;
-    switch (m.kind) {
-        .symlink => {
-            const n = c.readlinkat(fd, "HEAD", buf, buf.len);
-            const to = buf[0 .. std.math.cast(usize, n) orelse return null];
-            return if (std.mem.startsWith(u8, to, "refs/")) to else null;
+const Head = union(enum) {
+    /// No head for Git.
+    none,
+    /// A head for Git, that names more than was read.
+    unknown,
+    /// The ref it names, empty for one that names a commit.
+    ref: []const u8,
+};
+
+/// What the `HEAD` of the Git directory open on `fd` names, as `validate_headref` tells a head: a
+/// link must lead into `refs/`, a file must say `ref: refs/…` or begin with a commit's id.
+fn headOf(fd: Fd, buf: *[head_max]u8) Head {
+    const m = statAt(fd, "HEAD") catch return .none;
+    const text = switch (m.kind) {
+        .symlink => buf[0 .. std.math.cast(usize, c.readlinkat(fd, "HEAD", buf, buf.len)) orelse return .none],
+        .file => blk: {
+            const file = openAt(fd, "HEAD", .file) catch return .none;
+            defer sys.close(file);
+            break :blk buf[0 .. sys.preadFull(file, buf, 0) catch return .none];
         },
-        .file => {},
-        .directory, .other => return null,
-    }
-    const file = openAt(fd, "HEAD", .file) catch return null;
-    defer sys.close(file);
-    const text = buf[0 .. sys.preadFull(file, buf, 0) catch return null];
-    if (std.mem.startsWith(u8, text, "ref:")) {
-        const ref = std.mem.trim(u8, text["ref:".len..], " \t\r\n");
-        return if (std.mem.startsWith(u8, ref, "refs/")) ref else null;
-    }
+        .directory, .other => return .none,
+    };
+    const ref = switch (m.kind) {
+        .symlink => text,
+        .file, .directory, .other => if (std.mem.startsWith(u8, text, "ref:")) std.mem.trim(u8, text["ref:".len..], " \t\r\n") else "",
+    };
+    if (std.mem.startsWith(u8, ref, "refs/")) return if (text.len < buf.len) .{ .ref = ref } else .unknown;
     const id_len = 40;
-    if (text.len < id_len) return null;
+    if (m.kind == .symlink or text.len < id_len) return .none;
     for (text[0..id_len]) |ch| {
-        if (!std.ascii.isHex(ch)) return null;
+        if (!std.ascii.isHex(ch)) return .none;
     }
-    return "";
+    return .{ .ref = "" };
 }
 
 /// Whether `objects` and `refs` are in `fd`, or their links there: the projects of an Android
