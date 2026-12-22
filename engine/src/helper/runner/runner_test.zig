@@ -2256,6 +2256,8 @@ const Rings = struct {
     buf: []align(8) u8,
     n: u32,
     seq: [2]u32 = .{ 0, 0 },
+    /// The records the next one says the kernel dropped before it.
+    drops: u32 = 0,
     /// The pages mapped for it, as libkrun maps the guest's memory: whole pages of their own.
     mapped: []align(std.heap.page_size_min) u8,
     unmapped: bool = false,
@@ -2308,6 +2310,7 @@ const Rings = struct {
         var rec: [ring_drain.rec_size]u8 = @splat(0);
         std.mem.writeInt(u64, rec[0..8], @as(u64, seq) + 1, .little);
         std.mem.writeInt(u16, rec[8..10], @backingInt(kind), .little);
+        std.mem.writeInt(u32, rec[12..16], self.drops, .little);
         std.mem.writeInt(u32, rec[28..32], 1, .little);
         std.mem.writeInt(u64, rec[32..40], ino, .little);
         std.mem.writeInt(u32, rec[40..44], gen, .little);
@@ -2513,6 +2516,45 @@ fn caseLastWriteInPlace(slot: usize) !void {
     try run.stop();
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":1,") != null);
+}
+
+/// A transaction under way as a checkpoint is taken holds acts made before it: a report lost
+/// before the checkpoint could be of one of them.
+fn caseLossBeforeCheckpoint(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    // A flood: three reports are lost, one of them of file 60's change.
+    rings.drops = 3;
+    rings.write(61, 0x99, 1);
+    run.r.bridge_mutex.lock();
+    run.r.region = rings.buf;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = 60, .gen = 1 } };
+    f.what.mtime = true;
+    // The transaction it is in was committing, or the one after it was running.
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 2, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 2 });
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 3, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 3 });
+    // One begun after the checkpoint is held against the reports after it.
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 4, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 4 });
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "gap", "gap", "no_report" }, 0..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 1, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
+    try run.stop();
 }
 
 fn caseBurstOfRingRecords(slot: usize) !void {
@@ -3051,6 +3093,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseOpinionsNameTheirLines,
         caseConnectionReadsItsReport,
         caseLastWriteInPlace,
+        caseLossBeforeCheckpoint,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,

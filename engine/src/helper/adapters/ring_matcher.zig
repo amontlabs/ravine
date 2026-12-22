@@ -604,7 +604,12 @@ pub const Bridge = struct {
     pub fn onDiskEvent(self: *Bridge, ev: observer.Event) void {
         const line = self.next_line;
         self.next_line += switch (ev) {
-            .fact, .gap => 1,
+            .fact => 1,
+            // The events the observer left out took their numbers.
+            .gap => |g| switch (g.reason) {
+                .left_out => g.events,
+                .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .resync, .partial_block, .zeroes_unread => 1,
+            },
             .commit => 0,
         };
         switch (ev) {
@@ -693,6 +698,23 @@ pub const Bridge = struct {
         // Told once: a lost commit keeps it as it is on every later flush.
         if (self.countInfo()) |info| if (info.delivered >= through) return;
         self.m.delivered(self.count, through) catch |err| switch (err) {
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
+        };
+    }
+
+    /// A checkpoint was taken: its moment is now, with the rings and the disk read up to it. The
+    /// journal can have a transaction committing and another running past the last one applied,
+    /// both begun before it, and the boundary's connections say when they ended, not when they
+    /// began: a fact is said to come after the moment only when it surely does.
+    pub fn checkpoint(self: *Bridge) void {
+        const begun: Tid = if (self.last_commit) |t| t +| 2 else std.math.maxInt(Tid);
+        self.m.checkpoint(.{
+            .count = self.count,
+            .kernel = self.next,
+            .kernel_at_line = self.next,
+            .commit = begun,
+            .boundary = std.math.maxInt(u64),
+        }) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
     }
