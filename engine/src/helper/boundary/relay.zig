@@ -37,6 +37,7 @@ const escaped = @import("escaped.zig");
 const hold = @import("hold.zig");
 const refusal = @import("refusal.zig");
 const rules = @import("rules.zig");
+const host_names = @import("names.zig");
 const placeholders = @import("placeholders.zig");
 
 /// Limits on each phase of a connection, in milliseconds on the monotonic clock.
@@ -1068,7 +1069,7 @@ const Connection = struct {
     named: ?[]const u8,
     /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
     port: u16,
-    host_buf: [254]u8 = undefined,
+    host_buf: [host_names.name_max]u8 = undefined,
     host: []const u8 = "",
     /// The connection in the registry of its computer's policies.
     entry: policy.Entry = .{},
@@ -1195,10 +1196,11 @@ const Connection = struct {
         const hello = self.peekClientHello(allow_plain_tcp) orelse return;
 
         const name = hello.server_name orelse "";
-        const valid_name = !hello.name_is_address and mint.isHostName(name);
-        if (valid_name) self.host = std.ascii.lowerString(&self.host_buf, name);
+        const seen: ?[]const u8 = if (hello.name_is_address) null else host_names.asRulesSee(name, &self.host_buf);
+        const valid_name = seen != null;
+        if (seen) |host| self.host = host;
         if (self.named) |n| {
-            if (!valid_name or !std.ascii.eqlIgnoreCase(n, self.host)) {
+            if (!valid_name or !host_names.same(n, self.host)) {
                 self.refuse("name-differs-from-proxy-request", clienthello.alert_access_denied, &hello);
                 return;
             }
@@ -1613,7 +1615,7 @@ const Connection = struct {
             return;
         };
         // The library read the same name this boundary decided by.
-        const same_name = if (tls.stls_server_name(client_conn)) |lib_name| std.ascii.eqlIgnoreCase(std.mem.span(lib_name), self.host) else false;
+        const same_name = if (tls.stls_server_name(client_conn)) |lib_name| host_names.same(std.mem.span(lib_name), self.host) else false;
         if (!same_name) {
             shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"name-read-differently\"", .{ self.id, host_esc });
             self.endClient(false);
@@ -7968,4 +7970,43 @@ test "a listener that cannot take the connection waiting for it pauses before it
     try testing.expect(net.monotonicMs() - t0 >= 3 * HandoffListener.accept_pause_ms);
     l.stop();
     stopped = true;
+}
+
+test "a host named with a final dot is held to the rules of its name, whichever way it is named" {
+    const policies = [_]struct { cfg: []const u8, want: []const u8 }{
+        .{ .want = "\"host\":\"evil.example\",\"address\":\"\",\"way\":\"refused\",\"why\":\"denied-by-rule\"", .cfg =
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r","rules":[{"id":"no-evil","action":"deny","host":"evil.example"}]}
+        },
+        // On the list: refused only for the address, which Ravine did not give for it.
+        .{ .want = "\"host\":\"evil.example\",\"address\":\"127.0.0.1:8443\",\"way\":\"refused\",\"why\":\"address-not-resolved-for-host\"", .cfg =
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["evil.example"],"roots":"r"}
+        },
+    };
+    const Given = struct { sni: []const u8, proxy: ?[]const u8 = null };
+    for (policies, 0..) |p, i| for ([_]Given{
+        .{ .sni = "evil.example." },
+        .{ .sni = "EVIL.example." },
+        // A program told of a proxy names the host there too.
+        .{ .sni = "evil.example", .proxy = "evil.example." },
+    }) |given| {
+        // Named by a proxy request, a limited computer's connection is looked up, not dialed.
+        if (i == 1 and given.proxy != null) continue;
+        const h = try Harness.create(p.cfg, null);
+        defer h.destroy();
+        var pair: [2]c.fd_t = undefined;
+        try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        defer _ = c.close(pair[1]);
+        var hello: std.ArrayList(u8) = .empty;
+        defer hello.deinit(testing.allocator);
+        try clienthello.build(testing.allocator, &hello, .{ .server_name = given.sni });
+        try (Peer{ .fd = pair[1] }).write(hello.items);
+        var conn: Connection = .{ .shared = h.shared, .id = 1, .client = .{ .fd = pair[0] }, .asked = if (given.proxy == null) net.Address.loopback(8443) else null, .named = given.proxy, .port = 8443 };
+        conn.run();
+        conn.leave();
+        const lines = try h.lines();
+        if (std.mem.find(u8, lines, p.want) == null) {
+            std.debug.print("{s}\n", .{lines});
+            return error.TestUnexpectedResult;
+        }
+    };
 }

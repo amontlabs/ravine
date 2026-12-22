@@ -23,6 +23,7 @@ pub const decode = @import("decode.zig");
 pub const stored = @import("stored.zig");
 pub const guard = @import("guard.zig");
 pub const mint = @import("mint.zig");
+pub const names = @import("names.zig");
 pub const clienthello = @import("clienthello.zig");
 pub const record = @import("record.zig");
 pub const config = @import("config.zig");
