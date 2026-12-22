@@ -149,7 +149,8 @@ if "$stage" --check --out "$cut" >/dev/null 2>&1; then
 fi
 
 # 6. Planted fault: unsafe optimize mode refused.
-if "$stage" --optimize fast --bins-only --out "$tmp/unused" >/dev/null 2>&1; then
+if "$stage" --optimize fast --bins-only --out "$tmp/unused" >"$tmp/optimize.log" 2>&1 ||
+  ! grep -q 'must be safe or debug' "$tmp/optimize.log"; then
   echo "test-linux-bundle.sh: --optimize fast was accepted" >&2
   exit 1
 fi
@@ -162,26 +163,32 @@ printf '#!/bin/sh\n' >"$fake_vm/gvproxy"
 chmod +x "$fake_vm/gvproxy"
 printf 'x' >"$fake_vm/Image"
 
-if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-   RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
-   RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
-   "$bundle" release >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh release succeeded without Linux server bundle" >&2
-  exit 1
-fi
+# refused_for MESSAGE FAULT VAR=VALUE... CONFIG: bundle-app.sh must fail, and for the guard that
+# says MESSAGE: it also fails at later steps, which would hide a guard that no longer holds.
+refused_for() {
+  local message="$1" fault="$2" config
+  shift 2
+  config="${!#}"
+  if env "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+    ! grep -q "$message" "$tmp/bundle.log"; then
+    echo "test-linux-bundle.sh: bundle-app.sh $config $fault" >&2
+    tail -n 5 "$tmp/bundle.log" >&2
+    exit 1
+  fi
+}
+
+refused_for 'missing Linux x86_64 server bundle directory' 'did not require a Linux server bundle' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+  release
 
 # 8. bundle-app.sh debug fails fast on an incomplete or invalid Linux server bundle dir (never skips silently).
-if RAVINE_LINUX_BUNDLE_DIR="$missing" \
-   "$bundle" debug >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh debug silently skipped an incomplete Linux bundle dir" >&2
-  exit 1
-fi
-if RAVINE_LINUX_BUNDLE_DIR="$bad_dep" \
-   "$bundle" debug >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh debug accepted a Linux bundle with disallowed DT_NEEDED" >&2
-  exit 1
-fi
+refused_for 'incomplete Linux x86_64 server bundle' 'silently skipped an incomplete Linux bundle dir' \
+  RAVINE_LINUX_BUNDLE_DIR="$missing" debug
+refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disallowed DT_NEEDED' \
+  RAVINE_LINUX_BUNDLE_DIR="$bad_dep" debug
 
 # 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
 # download, the hash and the unpacking are faked, so it needs no network and compiles nothing.
