@@ -432,7 +432,8 @@ pub fn orphanCount(items: []const Artifact) usize {
 /// the directory's file system whether it shares blocks with two files it removes
 /// (`storage.io.probeReflink`). The recipes are there too, which `ravine` keeps
 /// (`src/recipes/store.zig`): their registry, the disk kept for each, the claims a setup takes
-/// its disk from (`src/recipes/claim.zig`), and the build computers' own data directory.
+/// its disk from (`src/recipes/claim.zig`), what is known of the nixpkgs commits of their locks
+/// (`src/recipes/checked.zig`), and the build computers' own data directory.
 pub const engine_owned = [_][]const u8{
     "LAYOUT",
     "engine/",
@@ -440,6 +441,7 @@ pub const engine_owned = [_][]const u8{
     "run/engine.sock",
     "extensions/",
     "recipes/",
+    "on-nixpkgs-unstable/",
     "rb/",
     "secrets.vault",
     "secrets.key",
@@ -781,7 +783,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", c ++ "imports/000000000000002a.why", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", c ++ "imports/000000000000002a.why", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "on-nixpkgs-unstable/a1-b2", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));

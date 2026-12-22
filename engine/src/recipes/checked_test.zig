@@ -134,3 +134,20 @@ test "the resolver says a commit is on the branch only when GitHub does, and why
     }
     try testing.expect(std.mem.indexOf(u8, said, "only-a-commit-github-says-is-on-the-branch-passes") != null);
 }
+
+test "what a copied recipes folder says of its commits is not believed" {
+    const s = &sys.real;
+    var from = try fixtures.TmpDir.init();
+    defer from.deinit();
+    var to = try fixtures.TmpDir.init();
+    defer to.deinit();
+    try checked.note(s, from.path(), &.{fixtures.commit_a});
+    // A `recipes` folder taken whole from someone else, with whatever stands in it.
+    var a_buf: sys.PathBuf = undefined;
+    var b_buf: sys.PathBuf = undefined;
+    const theirs = try sys.pathZ(&a_buf, "{s}/recipes", .{from.path()});
+    try sys.mkdirPrivate(theirs);
+    try sys.rename(theirs, try sys.pathZ(&b_buf, "{s}/recipes", .{to.path()}));
+    try testing.expectEqual(@as(usize, 1), checked.unknown(s, to.path(), &only_a).len);
+    try testing.expectEqual(@as(usize, 0), checked.unknown(s, from.path(), &only_a).len);
+}

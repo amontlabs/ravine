@@ -2,7 +2,7 @@
 //! (`nix-under-recipes-v2`), under the engine's data directory:
 //!
 //! ```
-//! {data}/recipes/on-nixpkgs-unstable/<commit>-<checksum>
+//! {data}/on-nixpkgs-unstable/<commit>-<checksum>
 //! ```
 //!
 //! GitHub serves a commit that is only in a fork of nixpkgs under the name of nixpkgs itself, so
@@ -10,6 +10,9 @@
 //! found it on the branch, or once GitHub was asked about it; one that is not is asked about
 //! before a lock that names it is used. The branch only moves forward, so none is asked about
 //! twice.
+//!
+//! The notes stand beside `recipes/`, not in it: a `recipes` folder copied from someone else brings
+//! its locks, and never the word that they were checked.
 //!
 //! It is noted with the checksum the lock gives for it, so that another checksum for the same
 //! commit is another question. The checksum itself is not computed here: that takes a Nix and a
@@ -63,7 +66,7 @@ pub fn unknown(s: *const Sys, data_dir: []const u8, resolved: *const nix.Resolve
     for (resolved.nixpkgs) |*commit| {
         var buf: sys.PathBuf = undefined;
         var name_buf: [name_len]u8 = undefined;
-        const noted = if (sys.pathZ(&buf, "{s}/recipes/{s}/{s}", .{ data_dir, dir_name, nameOf(&name_buf, commit) })) |path|
+        const noted = if (sys.pathZ(&buf, "{s}/{s}/{s}", .{ data_dir, dir_name, nameOf(&name_buf, commit) })) |path|
             (if (s.stat(path)) |_| true else |_| false)
         else |_|
             false;
@@ -88,11 +91,8 @@ pub fn found(resolved: *const nix.Resolved, previous: ?*const nix.Resolved) Comm
 /// Notes that each of `commits` is on the branch. The data directory is there.
 pub fn note(s: *const Sys, data_dir: []const u8, commits: []const Commit) error{IoFailed}!void {
     if (commits.len == 0) return;
-    var recipes_buf: sys.PathBuf = undefined;
-    const recipes = sys.pathZ(&recipes_buf, "{s}/recipes", .{data_dir}) catch return error.IoFailed;
     var dir_buf: sys.PathBuf = undefined;
-    const dir = sys.pathZ(&dir_buf, "{s}/{s}", .{ recipes, dir_name }) catch return error.IoFailed;
-    s.mkdirPrivate(recipes) catch return error.IoFailed;
+    const dir = sys.pathZ(&dir_buf, "{s}/{s}", .{ data_dir, dir_name }) catch return error.IoFailed;
     s.mkdirPrivate(dir) catch return error.IoFailed;
     for (commits) |*commit| {
         var name_buf: [name_len]u8 = undefined;
