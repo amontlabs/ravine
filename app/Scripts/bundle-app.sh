@@ -81,6 +81,12 @@ if [[ "$require_vm" == "1" ]]; then
     echo "bundle-app.sh: run vm/stage.sh (or vm/stage.sh --from-source) first" >&2
     exit 1
   fi
+  # What app/.vm-out holds must be what this tree's vm/ builds: a directory staged before a
+  # change to the kernel, libkrun or gvproxy is refused. An asset named by a RAVINE_BUNDLE_*
+  # variable is the caller's own.
+  if [[ -z "${RAVINE_BUNDLE_GVPROXY:-}${RAVINE_BUNDLE_LIBKRUN:-}${RAVINE_BUNDLE_KERNEL:-}" ]]; then
+    "$app/../vm/stage.sh" --target darwin-arm64 --check --out "$vm_out" >/dev/null
+  fi
 fi
 
 linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"

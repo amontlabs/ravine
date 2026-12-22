@@ -190,6 +190,23 @@ refused_for 'incomplete Linux x86_64 server bundle' 'silently skipped an incompl
 refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disallowed DT_NEEDED' \
   RAVINE_LINUX_BUNDLE_DIR="$bad_dep" debug
 
+# A copy of the scripts in a tree of its own, so that what a release refuses is tried with
+# staged directories of the test's and nothing of this checkout is built or replaced.
+tree="$tmp/tree"
+mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
+cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$tree/app/Scripts/"
+cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$tree/app/Resources/"
+cp "$here/../../vm/stage.sh" "$tree/vm/"
+cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
+printf 'engine one\n' >"$tree/engine/source.zig"
+git -C "$tree" init -q
+bundle="$tree/app/Scripts/bundle-app.sh"
+
+# A VM runtime that was not staged from this vm/ tree is not released.
+cp "$fake_vm/libkrun.dylib" "$fake_vm/gvproxy" "$fake_vm/Image" "$tree/app/.vm-out/"
+refused_for 'does not match vm tree hash' 'took a VM runtime that was not staged from this tree' \
+  RAVINE_LINUX_BUNDLE_DIR="$valid" release
+
 # 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
 # download, the hash and the unpacking are faked, so it needs no network and compiles nothing.
 fakes="$tmp/fakes"
