@@ -251,8 +251,8 @@ public final class FleetStore {
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
-    /// Holds each add whose write of `hosts.json` has not ended, and each removal until the host's
-    /// SSH entries are gone too.
+    /// Holds each add until `hosts.json` holds it, and each removal until the host's SSH entries
+    /// are gone too.
     @ObservationIgnored private let hostChanges = DispatchGroup()
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
     /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
@@ -572,11 +572,18 @@ public final class FleetStore {
     public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
         try HostRegistry.validate(entry)
         if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        hostChanges.enter()
+        defer { hostChanges.leave() }
+        // The host that had the name goes first: its last sync and the removal of its SSH entries,
+        // which are kept by name, would undo this one's.
+        while let ending = removals[entry.name] {
+            _ = await ending.value
+            if removals[entry.name] == ending { removals[entry.name] = nil }
+        }
+        if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
         var stamped = entry
         if let registry {
             let now = nowNs()
-            hostChanges.enter()
-            defer { hostChanges.leave() }
             let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
             stamped = saved.first { $0.name == entry.name } ?? entry
         } else if stamped.addedAtNs == nil {
@@ -677,8 +684,6 @@ public final class FleetStore {
     }
 
     private func attach(_ entry: HostEntry) {
-        // A removal of this name still ending is of the host that had it before.
-        removals[entry.name] = nil
         let transport = transportFactory(entry)
         let store = storeFactory(entry, transport)
         store.host = entry.id

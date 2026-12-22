@@ -534,6 +534,47 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A name given again while the host that had it is still being let go of is added after: the
+    /// old host's last sync and the removal of its SSH entries never touch the new one's.
+    @Test func aNameIsGivenAgainOnlyOnceItsRemovalHasEnded() async throws {
+        let syncing = DispatchSemaphore(value: 0)
+        let synced = DispatchSemaphore(value: 0)
+        let order = Mutex<[String]>([])
+        let syncs = Mutex(0)
+        let h = try FleetHarness(
+            hostSshSyncer: { _ in
+                if syncs.withLock({ $0 += 1; return $0 }) == 1 {
+                    syncing.signal()
+                    synced.wait()
+                    order.withLock { $0.append("old synced") }
+                } else {
+                    order.withLock { $0.append("new synced") }
+                }
+                return HostSshSyncResult(ok: true)
+            },
+            hostSshDropper: { _ in
+                order.withLock { $0.append("dropped") }
+                return HostSshDropResult(ok: true)
+            })
+        h.fleet.scheduleSshSync(for: "devbox")
+        try await waitUntil("devbox syncs") { syncing.wait(timeout: .now()) == .success }
+        let removing = Task { try await h.fleet.removeHost("devbox") }
+        try await waitUntil("devbox is taken out") { h.fleet.hosts == [.local] }
+        let adding = Task {
+            try await h.fleet.addHost(HostEntry(name: "devbox", sshTarget: "you@devbox"))
+            h.fleet.scheduleSshSync(for: "devbox")
+        }
+        _ = try await poll(timeout: .milliseconds(50), step: .milliseconds(2)) { h.fleet.hosts.count == 2 }
+        synced.signal()
+        try await adding.value
+        try await removing.value
+        try await waitUntil("the new devbox synced") { order.withLock { $0.contains("new synced") } }
+        #expect(order.withLock { $0 } == ["old synced", "dropped", "new synced"])
+        #expect(h.fleet.remoteHosts.map(\.sshTarget) == ["you@devbox"])
+        #expect(try h.registry.load().map(\.sshTarget) == ["you@devbox"])
+        await h.cleanUp()
+    }
+
     /// Quitting ends the relays, then waits for the add and the removal already asked for: both
     /// reach `hosts.json`, and the server added then is not followed.
     @Test func stoppingTheRemoteHostsWaitsForChangesOfHostsJsonAndFollowsNoNewHost() async throws {
