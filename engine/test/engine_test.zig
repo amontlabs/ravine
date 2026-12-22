@@ -1012,7 +1012,7 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-vault");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
@@ -1037,7 +1037,7 @@ test "a wait that fails stops the loop with its name, never spins" {
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-poll");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     sys.sleepMs(50);
@@ -1062,7 +1062,7 @@ test "a broken invariant is reported, even when the loop stopped with a failure 
         var tmp = try support.TmpDir.make("eng-held");
         defer tmp.remove();
         // The engine stops as a crash would right after its first input, the client's register.
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1 });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1, .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.kill(gpa) catch {};
         var opening: Unanswered = .{ .data = tmp.path() };
@@ -1086,7 +1086,7 @@ test "a connection that cannot be taken pauses taking them, and the loop waits r
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-accept");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // The peer's socket is made before descriptors run out: its connect takes none.

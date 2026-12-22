@@ -1277,7 +1277,7 @@ test "an extension whose manifest left the store while the engine was down is re
     var tmp = try support.TmpDir.make("cmd-ext-missing");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -1317,7 +1317,7 @@ test "an extension whose manifest left the store while the engine was down is re
     var kept_buf: sys.PathBuf = undefined;
     const kept = try sys.pathZ(&kept_buf, "{s}/extensions/acme.json", .{d});
     if (std.c.unlink(kept.ptr) != 0) return error.UnlinkFailed;
-    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     stopped = false;
     try expectHolds(try live.text("extensions", "list", &.{}), "acme  missing");
 
@@ -1408,7 +1408,7 @@ test "ssh-entries pins the host key of a running computer whose helper answers" 
     var driver = mock.driver();
     driver.ssh_info_fn = SshReach.info;
     driver.ssh_alias_fn = SshReach.alias;
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(gpa) catch {};
     const d = tmp.path();
 
@@ -1812,7 +1812,7 @@ test "panels list and show print what the engine folds of a computer's model cal
         break :blk history;
     };
     try support.writeModelCalls(gpa, d, history, 1);
-    const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -2044,7 +2044,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     var tmp = try support.TmpDir.make("cmd-follow");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const d = tmp.path();
@@ -2091,7 +2091,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     // The engine stops and comes back: the follower says resync, then gives the whole state.
     try r.stop(gpa);
     stopped = true;
-    r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
+    r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver(), .ops = &support.no_flush_sys });
     stopped = false;
     try lines.waitFor("{\"v\":" ++ form_v ++ ",\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;

@@ -455,7 +455,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
     try r.stop(gpa);
     support.removeTree(gpa, tmp.path());
     try sys.mkdirPrivate(tmp.path());
-    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     running = true;
     var resynced = false;
     tries = 0;
@@ -514,7 +514,7 @@ fn pinnedThroughRebuild() !void {
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
     const history_changed: i32 = @backingInt(ravine.Code.history_changed);
@@ -603,7 +603,7 @@ test "a call written before the engine was rebuilt has an unknown outcome, and t
     var mock: drivers.MockDriver = .{};
     // The engine stops right after it flushes the setup, the second input after the register,
     // before its reply leaves.
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2 });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2, .ops = &support.no_flush_sys });
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     defer _ = ravine.ravine_client_close(a);
@@ -613,7 +613,7 @@ test "a call written before the engine was rebuilt has an unknown outcome, and t
     // The engine comes back rebuilt from nothing while the call waits to send it again.
     support.removeTree(gpa, tmp.path());
     try sys.mkdirPrivate(tmp.path());
-    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     t.join();
@@ -865,7 +865,7 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     var mock: drivers.MockDriver = .{};
     // The engine stops right after it flushes the setup, the second input after the register,
     // before its reply leaves.
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2 });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2, .ops = &support.no_flush_sys });
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     defer _ = ravine.ravine_client_close(a);
@@ -873,7 +873,7 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     var pending: Pending = .{ .handle = a };
     const t = try std.Thread.spawn(.{}, Pending.run, .{&pending});
     try r.waitCrash(gpa);
-    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     t.join();
