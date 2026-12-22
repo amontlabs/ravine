@@ -1548,22 +1548,24 @@ struct RecorderModel: Sendable {
             var items: [RunItem] = []
             var i = slice.range.lowerBound
             let end = slice.range.upperBound
+            var key = foldEnabled ? WorkbenchFormat.foldKey(for: rows[i].line) : nil
             while i < end {
                 if i & 255 == 0, Task.isCancelled { return nil }
-                if foldEnabled, let fk = WorkbenchFormat.foldKey(for: rows[i].line) {
-                    var j = i + 1
-                    while j < end, WorkbenchFormat.foldKey(for: rows[j].line) == fk {
-                        j += 1
-                    }
-                    if j - i >= 3 {
-                        let runKey = "\(scopePrefix(rows[i].id.scope)):\(rows[i].id.seq)"
-                        items.append(.folded(range: i..<j, key: runKey))
-                        i = j
-                        continue
-                    }
+                // The run of lines that share the key of line `i`, and the key of the line after it.
+                var j = i + 1
+                var nextKey: String?
+                while foldEnabled, j < end {
+                    nextKey = WorkbenchFormat.foldKey(for: rows[j].line)
+                    guard key != nil, nextKey == key else { break }
+                    j += 1
                 }
-                items.append(.single(i))
-                i += 1
+                if j - i >= 3 {
+                    items.append(.folded(range: i..<j, key: "\(scopePrefix(rows[i].id.scope)):\(rows[i].id.seq)"))
+                } else {
+                    for index in i..<j { items.append(.single(index)) }
+                }
+                i = j
+                key = nextKey
             }
 
             for item in items.reversed() {
@@ -1608,6 +1610,7 @@ struct RecorderModel: Sendable {
         let query = key.search
         let allowedKinds = key.allowedKinds
         var counts: [RecordPill: Int] = [:]
+        var matched = 0
         var rows: [DisplayRow] = []
         var built: [RecordLineID: DisplayRow] = [:]
         built.reserveCapacity(lines.count)
@@ -1627,7 +1630,7 @@ struct RecorderModel: Sendable {
             built[id] = display
             let group = RecordPill.of(display.row)
             counts[group, default: 0] += 1
-            counts[.all, default: 0] += 1
+            matched += 1
             let passes: Bool
             if let allowedKinds {
                 passes = allowedKinds.contains(RecordKindFilter.of(display.row))
@@ -1636,6 +1639,7 @@ struct RecorderModel: Sendable {
             }
             if passes { rows.append(display) }
         }
+        if matched > 0 { counts[.all] = matched }
         guard let entries = buildEntries(
             from: rows, unfoldedKeys: key.unfoldedKeys, foldEnabled: key.foldEnabled, segments: key.segments)
         else { return nil }
