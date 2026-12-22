@@ -2028,13 +2028,14 @@ test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unre
       verdict: 'design sync: ok; node: 4 tests, 4 passed, 0 skipped or todo',
       testCount: 4,
       cacheDir,
+      env,
     });
     const matDir = join(base, 'materialized');
     const epOut = join(base, 'ep.json');
     const bg = spawnSync(
       process.execPath,
       [CACHE_CLI, 'batch-get', 'design', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--materialize-dir', matDir, '--engine-plan-out', epOut, '--engine-plan-group', 'sims'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env },
     );
     assert.equal(bg.status, 0, bg.stderr);
     assert.match(readFileSync(join(matDir, 'design.hit'), 'utf8'), /^cached \(design [0-9a-f]{12}\): design sync: ok/);
