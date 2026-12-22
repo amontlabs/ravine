@@ -49,6 +49,9 @@ pub const Budget = struct {
     /// Left out since the last line written.
     out_lines: u64 = 0,
     out_bytes: u64 = 0,
+    /// Not taken whole by the file since then: the disk was full.
+    failed_lines: u64 = 0,
+    failed_bytes: u64 = 0,
 
     fn refill(level: *u64, cap: u64, per_s: u64, last: *?u64, now: u64) void {
         const from = last.* orelse {
@@ -61,6 +64,14 @@ pub const Budget = struct {
         if (more == 0) return;
         level.* = @min(cap, level.* + more);
         last.* = if (level.* == cap) now else from + @as(u64, @intCast(@as(u128, more) * std.time.ns_per_s / per_s));
+    }
+
+    /// What is missing was said in the file.
+    fn told(b: *Budget) void {
+        b.out_lines = 0;
+        b.out_bytes = 0;
+        b.failed_lines = 0;
+        b.failed_bytes = 0;
     }
 
     /// Whether a write of `lines` and `bytes` is within the budget now, which it then takes.
@@ -288,20 +299,29 @@ pub const Record = struct {
                 return gap == null;
             }
             r.makeRoom(ms, left.len + out.len);
-            if (fits and left.len > 0 and r.writeAll(left)) {
-                b.out_lines = 0;
-                b.out_bytes = 0;
-            }
+            if (fits and left.len > 0 and r.writeAll(left)) b.told();
         }
-        return r.writeAll(out) and gap == null;
+        const whole = r.writeAll(out);
+        if (!whole) if (r.budget) |*b| {
+            b.failed_lines += 1;
+            b.failed_bytes += out.len;
+        };
+        return whole and gap == null;
     }
 
-    const left_max = 160;
+    const left_max = 2 * 160;
 
-    /// The line that counts what `b` left out; empty when it left out nothing.
+    /// The lines that count what `b` left out and what the file did not take; empty when nothing is
+    /// missing.
     fn leftLine(buf: *[left_max]u8, ms: i64, b: *const Budget) []const u8 {
-        if (b.out_lines == 0) return "";
-        return std.fmt.bufPrint(buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"over-budget\",\"lines\":{d},\"bytes\":{d}}}\n", .{ ms, b.out_lines, b.out_bytes }) catch "";
+        var n: usize = 0;
+        for ([_]struct { []const u8, u64, u64 }{ .{ "over-budget", b.out_lines, b.out_bytes }, .{ "not-written", b.failed_lines, b.failed_bytes } }) |what| {
+            const why, const lines, const bytes = what;
+            if (lines == 0) continue;
+            const said = std.fmt.bufPrint(buf[n..], "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"lines\":{d},\"bytes\":{d}}}\n", .{ ms, why, lines, bytes }) catch break;
+            n += said.len;
+        }
+        return buf[0..n];
     }
 
     /// Says what was left out since the last line, when no line may come after it: once the budget
@@ -316,9 +336,7 @@ pub const Record = struct {
         if (left.len == 0) return;
         if (!b.take(1, left.len, r.clock()) and !end) return;
         r.makeRoom(wallMs(), left.len);
-        if (!r.writeAll(left)) return;
-        b.out_lines = 0;
-        b.out_bytes = 0;
+        if (r.writeAll(left)) b.told();
     }
 
     /// Begins a new file when the one in use has no room for `more` bytes: the lines written next
@@ -708,6 +726,27 @@ test "a line the disk took a part of does not take the next one with it, in this
         const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
         v.deinit();
     }
+}
+
+test "the lines a full disk did not take are counted once it does" {
+    var d: TestDir = .{};
+    try d.make();
+    defer _ = d.remove();
+    var r = try Record.open(std.testing.allocator, d.now, "00aa");
+    defer _ = c.close(r.fd);
+    r.write("\"kind\":\"lookup\",\"n\":0", .{});
+    {
+        var full: FullDisk = .{};
+        try full.at(@intCast(c.lseek(r.fd, 0, c.SEEK.END)));
+        defer full.end();
+        for (1..4) |n| r.write("\"kind\":\"lookup\",\"n\":{d}", .{n});
+    }
+    r.write("\"kind\":\"lookup\",\"n\":4", .{});
+    r.write("\"kind\":\"lookup\",\"n\":5", .{});
+    const text = try TestDir.read(d.now);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "\"kind\":\"lookup\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"kind\":\"gap\",\"why\":\"not-written\",\"lines\":3,"));
 }
 
 test "lines several threads write at once are each in one file, whole, over a move" {
