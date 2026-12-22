@@ -521,6 +521,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         .migrated = saved.format_version < state_format_version,
     };
     var body: input.Body = undefined;
+    var outputs: core.Outputs = undefined;
     var stop: usize = slots.len;
     const skip_at: ?usize = switch (p) {
         .replay_drops_last_slot => lastOfSave(slots, out.history, saved.save),
@@ -560,7 +561,6 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
-        var outputs: core.Outputs = undefined;
         try core.apply(out, &in, &outputs);
         // A slot holds only an input that changed the state; one that changes nothing now is not
         // the input that was written.
