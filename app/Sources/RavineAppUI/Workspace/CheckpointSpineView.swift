@@ -1670,8 +1670,8 @@ extension ComputerState {
         case .restoring: DesignCopy.StateWord.restoring
         case .stopping: DesignCopy.StateWord.stopping
         case .dropping: DesignCopy.StateWord.dropping
-        case .pausing: "Pausing…"
-        case .resuming: "Resuming…"
+        case .pausing: DesignCopy.Progress.pause + "…"
+        case .resuming: DesignCopy.Progress.resume + "…"
         case .notObserved: DesignCopy.StateWord.notObserved
         }
     }

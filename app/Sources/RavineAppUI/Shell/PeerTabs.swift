@@ -2,25 +2,6 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-extension ComputerState {
-    /// The workbench's wording for one computer state (`design/copy.json`).
-    var workbenchTitle: String {
-        switch self {
-        case .running: DesignCopy.StateWord.running
-        case .paused: DesignCopy.StateWord.paused
-        case .stopped: DesignCopy.StateWord.stopped
-        case .settingUp: DesignCopy.StateWord.settingUp
-        case .starting: DesignCopy.StateWord.starting
-        case .restoring: DesignCopy.StateWord.restoring
-        case .stopping: DesignCopy.StateWord.stopping
-        case .dropping: DesignCopy.StateWord.dropping
-        case .pausing: DesignCopy.Progress.pause + "…"
-        case .resuming: DesignCopy.Progress.resume + "…"
-        case .notObserved: DesignCopy.StateWord.notObserved
-        }
-    }
-}
-
 struct ComputerSwitcher: View {
     let store: RavineStore
     let shell: ShellState
@@ -45,7 +26,7 @@ struct ComputerSwitcher: View {
             }
         }
         .buttonStyle(TitlebarFlatButtonStyle(active: shell.showsSwitcher, leadingPadding: 5, trailingPadding: 6))
-        .help("\(computer.name) · \(computer.state.workbenchTitle) · \(computer.networkMode.rawValue) · Switch computer")
+        .help("\(computer.name) · \(computer.state.workbenchWord) · \(computer.networkMode.rawValue) · Switch computer")
         .accessibilityLabel("Switch computer")
         .accessibilityValue(computer.name)
         .accessibilityIdentifier(RavineAccessibilityID.topBarSwitcher)
@@ -343,7 +324,7 @@ struct PeerSwitcherLayer: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(verbatim: "\(computer.state.workbenchTitle) · \(computer.networkMode.rawValue)")
+                Text(verbatim: "\(computer.state.workbenchWord) · \(computer.networkMode.rawValue)")
                     .font(RavineFonts.monoFont(size: 11.5))
                     .foregroundStyle(palette.ink3)
                     .lineLimit(1)

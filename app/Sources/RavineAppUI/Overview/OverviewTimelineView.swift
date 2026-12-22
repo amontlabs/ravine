@@ -415,7 +415,7 @@ private struct OverviewLaneRowView: View {
     }
 
     private func accessibilityText(alerts: [OverviewLaneAlerts.Alert]) -> String {
-        var parts = [lane.name, rowSubtitle ?? lane.state.workbenchTitle]
+        var parts = [lane.name, rowSubtitle ?? lane.state.workbenchWord]
         parts += alerts.map(\.text)
         return parts.joined(separator: ", ")
     }

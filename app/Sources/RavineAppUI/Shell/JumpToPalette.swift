@@ -494,7 +494,7 @@ struct JumpToPalette: View {
                 title: computer.name,
                 section: .computers,
                 computer: computer,
-                detail: "\(computer.state.workbenchTitle) · \(computer.networkMode.rawValue)"
+                detail: "\(computer.state.workbenchWord) · \(computer.networkMode.rawValue)"
             ) {
                 shell.close(.jumpTo)
                 store.openComputer(computer.id)
