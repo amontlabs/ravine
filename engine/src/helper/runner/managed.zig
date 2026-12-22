@@ -510,7 +510,7 @@ pub const Runner = struct {
         _ = m.decide() catch {
             r.undecided += 1;
         };
-        o.catchUp(m);
+        o.catchUp(m, r.link);
     }
 
     /// The command line: Ravine's, with the fork's token when the folder holds one.
