@@ -24,6 +24,9 @@ struct OpticalSpineMark: Equatable, Sendable {
     let trigger: CheckpointTrigger
     let isOwn: Bool
     let name: String?
+
+    /// Drawn as a ring: taken before something that could not be undone.
+    var isRing: Bool { trigger == .beforeRestore || trigger == .beforeDrop }
 }
 
 /// Hover or drag-preview readout displayed in the Spine's left cap.
@@ -53,6 +56,315 @@ struct OpticalSpineModel {
     let recorderBehind: Bool
     let recorderBehindFromNs: Int64?
 }
+
+// MARK: - Axis
+
+/// Where each moment sits across the spine, and the moment under each place. A moment before the
+/// start or after the end falls outside the bench rather than at its edge.
+struct SpineAxis: Equatable, Sendable {
+    let t0: Int64
+    let t1: Int64
+    /// The bench's whole width, its paddings included.
+    let width: CGFloat
+
+    static let leastSpanNs: Int64 = 60_000_000_000
+    private static let padLeft = DesignGeometry.GrainBench.padLeft
+    private static let padRight = DesignGeometry.GrainBench.padRight
+
+    private var usable: CGFloat { max(1, width - Self.padLeft - Self.padRight) }
+    private var span: Double { max(Double(Self.leastSpanNs), TimelineAxis.span(t0, t1)) }
+
+    var startX: CGFloat { x(for: t0) }
+    var endX: CGFloat { x(for: t1) }
+    var nanosecondsPerPoint: Double { TimelineAxis.span(t0, t1) / Double(usable) }
+
+    /// The same stretch as a bench's axis, for the grain's columns.
+    var grainAxis: GrainAxis {
+        GrainAxis(knots: [
+            GrainKnot(timeNs: t0, x: Self.padLeft),
+            GrainKnot(timeNs: t1, x: max(Self.padLeft + 1, width - Self.padRight)),
+        ])
+    }
+
+    func x(for ns: Int64) -> CGFloat {
+        let dt: Double = ns >= t0 ? TimelineAxis.span(t0, ns) : -TimelineAxis.span(ns, t0)
+        return Self.padLeft + CGFloat(dt / span) * usable
+    }
+
+    func time(at x: CGFloat) -> Int64 {
+        let delta = Double((x - Self.padLeft) / usable) * span
+        if delta >= 0 {
+            return t0 &+ Int64(min(delta, Double(Int64.max - t0)).rounded())
+        }
+        return t0 &- Int64(min(-delta, Double(UInt64(bitPattern: t0 &- Int64.min))).rounded())
+    }
+
+    /// The moment under `x`, held between the start and the end.
+    func shownTime(at x: CGFloat) -> Int64 { min(max(time(at: x), t0), t1) }
+}
+
+extension OpticalSpineModel {
+    /// Where the two ends of the receipt `span` stand, and the checkpoint it starts from: the
+    /// one it names, or the one before its end when it names none. Nil when its end is not shown.
+    func calipers(of span: ReceiptSpan?, on axis: SpineAxis) -> (xa: CGFloat, xb: CGFloat, from: UInt64?)? {
+        guard let span, let end = marks.first(where: { $0.id == span.to }) else { return nil }
+        let from: UInt64?
+        let fromNs: Int64
+        if let named = span.from {
+            from = named
+            fromNs = marks.first { $0.id == named }?.createdAtNs ?? ownStartNs
+        } else {
+            let own = marks.filter(\.isOwn)
+            let before = own.firstIndex { $0.id == span.to }.flatMap { $0 > 0 ? own[$0 - 1] : nil }
+                ?? marks.last { !$0.isOwn && $0.createdAtNs < end.createdAtNs }
+            from = before?.id
+            fromNs = before?.createdAtNs ?? ownStartNs
+        }
+        return (axis.x(for: fromNs), axis.x(for: end.createdAtNs), from)
+    }
+}
+
+// MARK: - Chrome
+
+/// Draws what lies over the strata: the rail with its gaps, the checkpoints and their numbers, the
+/// marks of refused hosts and unreadable lines, and the scale strip under them.
+private struct SpineChromePen {
+    let ctx: CGContext
+    let model: OpticalSpineModel
+    let columns: GrainBenchColumns
+    let span: ReceiptSpan?
+    let axis: SpineAxis
+    let palette: Palette
+
+    private static let railY = DesignGeometry.GrainBench.railBaseline
+    private static let scaleTop = DesignGeometry.GrainBench.scaleTop
+
+    func draw() {
+        let gaps = model.gapTimesNs.map(axis.x(for:)).sorted()
+        drawRefusedHosts()
+        drawUnreadableLines()
+        drawControlTicks()
+        drawRail(gaps: gaps)
+        drawRecorderBehind()
+        drawGaps(gaps)
+        drawForkDividers()
+        for mark in model.marks { drawStem(mark) }
+        drawNumbers(gaps: gaps)
+        drawScale()
+    }
+
+    private func fill(_ rects: [CGRect], _ swatch: Swatch) {
+        guard !rects.isEmpty else { return }
+        ctx.setFillColor(swatch.cgColor)
+        ctx.fill(rects)
+    }
+
+    private func roundedX(_ ns: Int64) -> CGFloat { axis.x(for: ns).rounded() }
+
+    /// Where each child in the lineage starts.
+    private var forks: [CGFloat] { model.lineage.dropFirst().map { roundedX($0.startNs) } }
+
+    /// A carmine `=` in the Host stratum, at full strength under every lens.
+    private func drawRefusedHosts() {
+        let y = DesignGeometry.GrainBench.strataTop + 3 * DesignGeometry.GrainBench.stratumPitch + 3
+        var rects: [CGRect] = []
+        for column in 0..<columns.count where columns.denied[column] {
+            let x = columns.xs[column].rounded(.down) - 1
+            rects.append(CGRect(x: x, y: y - 1.5, width: 3, height: 1))
+            rects.append(CGRect(x: x, y: y + 0.5, width: 3, height: 1))
+        }
+        fill(rects, palette.swatch(.carmine))
+    }
+
+    /// A hollow tick in the Report stratum.
+    private func drawUnreadableLines() {
+        ctx.setStrokeColor(palette.swatch(.ink2).opacity(0.95).cgColor)
+        ctx.setLineWidth(1)
+        for column in 0..<columns.count where columns.unreadable[column] {
+            ctx.stroke(CGRect(x: columns.xs[column].rounded(.down) - 0.5, y: 41.5, width: 2, height: 4))
+        }
+    }
+
+    /// Short ticks hanging below the rail.
+    private func drawControlTicks() {
+        let ticks = (0..<columns.count).filter { columns.control[$0] }.map {
+            CGRect(x: columns.xs[$0].rounded(.down), y: 12, width: 1, height: 4)
+        }
+        fill(ticks, palette.swatch(.ink3).opacity(0.9))
+    }
+
+    /// The rail, broken 3 points either side of each gap.
+    private func drawRail(gaps: [CGFloat]) {
+        ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
+        var from = axis.startX
+        for gap in gaps {
+            if gap - 3 > from { ctx.fill(CGRect(x: from, y: Self.railY, width: gap - 3 - from, height: 1)) }
+            from = max(from, gap + 3)
+        }
+        let end = axis.endX
+        if end > from { ctx.fill(CGRect(x: from, y: Self.railY, width: end - from, height: 1)) }
+    }
+
+    /// An amber dashed tail from where the recorder is behind.
+    private func drawRecorderBehind() {
+        guard model.recorderBehind, let behindFrom = model.recorderBehindFromNs else { return }
+        let start = max(axis.startX, axis.x(for: behindFrom)), end = axis.endX
+        guard end > start else { return }
+        fill([CGRect(x: start, y: Self.railY, width: end - start, height: 1)], palette.swatch(.e2))
+        let dashes = stride(from: start.rounded(), to: end, by: 3).map {
+            CGRect(x: $0, y: Self.railY, width: min(2, end - $0), height: 1)
+        }
+        fill(dashes, palette.swatch(.amber))
+    }
+
+    /// Amber caps where the rail breaks, and a dashed curtain down through the strata.
+    private func drawGaps(_ gaps: [CGFloat]) {
+        var rects: [CGRect] = []
+        for gap in gaps {
+            rects.append(CGRect(x: gap - 3, y: Self.railY, width: 2, height: 1))
+            rects.append(CGRect(x: gap + 1, y: Self.railY, width: 2, height: 1))
+            for y in stride(from: 0, to: Self.scaleTop, by: 4) {
+                rects.append(CGRect(x: gap.rounded(), y: y, width: 1, height: min(2, Self.scaleTop - y)))
+            }
+        }
+        fill(rects, palette.swatch(.amber))
+    }
+
+    private func drawForkDividers() {
+        fill(forks.map { CGRect(x: $0, y: 0, width: 1, height: DesignGeometry.GrainBench.height) }, palette.swatch(.line2))
+    }
+
+    /// A checkpoint on the rail: a tall stem when asked for, a short one when scheduled, a ring
+    /// when taken before a restore or a drop. One of a computer this was forked from is fainter.
+    private func drawStem(_ mark: OpticalSpineMark) {
+        let x = roundedX(mark.createdAtNs)
+        let alpha = mark.isOwn ? 1.0 : 0.55
+        switch mark.trigger {
+        case .asked:
+            fill([CGRect(x: x - 1, y: 2, width: 2, height: 9)], palette.swatch(.ink).opacity(alpha))
+        case .scheduled:
+            fill([CGRect(x: x, y: 6, width: 1, height: 5)], palette.swatch(.ink2).opacity(alpha))
+        case .beforeRestore, .beforeDrop:
+            ctx.setStrokeColor(palette.swatch(.ink2).opacity(alpha).cgColor)
+            ctx.setLineWidth(1)
+            ctx.strokeEllipse(in: CGRect(x: x + 0.5 - 3, y: 7.5 - 3, width: 6, height: 6))
+        }
+    }
+
+    /// The checkpoints' numbers along the rail, each on the side of its stem that has room. With
+    /// too little room for all, the receipt's ends come first, then the checkpoints asked for.
+    private func drawNumbers(gaps: [CGFloat]) {
+        let from = model.calipers(of: span, on: axis)?.from
+        let to = span?.to
+        let font = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
+
+        // What a number must stay clear of; the stem of its own checkpoint does not count.
+        struct Obstacle { let a: CGFloat; let b: CGFloat; let owner: UInt64? }
+        var obstacles = model.marks.map { mark in
+            let x = roundedX(mark.createdAtNs)
+            return mark.isRing ? Obstacle(a: x - 3, b: x + 4, owner: mark.id) : Obstacle(a: x - 1.5, b: x + 1.5, owner: mark.id)
+        }
+        obstacles += forks.map { Obstacle(a: $0 - 1, b: $0 + 1, owner: nil) }
+        obstacles += gaps.map { Obstacle(a: $0 - 3, b: $0 + 3, owner: nil) }
+        if let failed = model.verifyFailTimeNs {
+            let x = roundedX(failed)
+            obstacles.append(Obstacle(a: x - 4, b: x + 4, owner: nil))
+        }
+
+        func priority(_ mark: OpticalSpineMark) -> Int {
+            if mark.id == from || mark.id == to { return 0 }
+            return mark.trigger == .asked ? 1 : mark.isRing ? 2 : 3
+        }
+        let byPriority = model.marks.sorted { a, b in
+            let pa = priority(a), pb = priority(b)
+            return pa != pb ? pa < pb : a.createdAtNs > b.createdAtNs
+        }
+
+        var placed: [(a: CGFloat, b: CGFloat)] = []
+        func fits(_ a: CGFloat, _ b: CGFloat, owner: UInt64) -> Bool {
+            a >= 2 && b <= axis.width - 2
+                && !placed.contains { a < $0.b + 6 && b > $0.a - 6 }
+                && !obstacles.contains { $0.owner != owner && a < $0.b + 1 && b > $0.a - 1 }
+        }
+        for mark in byPriority {
+            let x = roundedX(mark.createdAtNs)
+            let isEnd = mark.id == from || mark.id == to
+            let (line, width) = text("#\(mark.id)", font: font, color: isEnd ? .clay : mark.isOwn ? .ink2 : .ink3)
+            // The number at either end of the receipt goes inside the receipt when it fits there.
+            let offset: CGFloat = isEnd ? 4 : mark.isRing ? 6 : 3
+            let right = x + offset, left = x - offset - width
+            let sides = mark.id == to ? [left, right] : [right, left]
+            guard let a = sides.first(where: { fits($0, $0 + width, owner: mark.id) }) else { continue }
+            placed.append((a, a + width))
+            draw(line, at: CGPoint(x: a, y: 9.5))
+        }
+    }
+
+    /// The strip under the strata: the name of each computer in the lineage where it starts, then
+    /// as many clock ticks as fit between them.
+    private func drawScale() {
+        let nameFont = RavineFonts.nsFont(size: 9.5, weight: .medium)
+        var taken: [(a: CGFloat, b: CGFloat)] = forks.map { ($0 - 3, $0 + 3) }
+        for segment in model.lineage {
+            let x = max(2, axis.x(for: segment.startNs) + 4)
+            let (line, width) = text(segment.name, font: nameFont, color: segment.isOwn ? .ink2 : .ink3)
+            guard x + width <= axis.width - 2 else { continue }
+            draw(line, at: CGPoint(x: x, y: 56))
+            taken.append((x - 6, x + width + 6))
+        }
+
+        let tickFont = RavineFonts.monoNSFont(size: 9, weight: .regular)
+        let step = tickStepNs
+        var tick = firstTick(step: step)
+        var count = 0
+        while tick <= axis.t1 && count < 200 {
+            count += 1
+            let x = roundedX(tick)
+            let (line, width) = text(WorkbenchFormat.hourMinute(ns: tick), font: tickFont, color: .ink3)
+            let a = x - width / 2, b = x + width / 2
+            if a >= 2, b <= axis.width - 2, !taken.contains(where: { a < $0.b && b > $0.a }) {
+                fill([CGRect(x: x, y: Self.scaleTop, width: 1, height: 1.5)], palette.swatch(.ink3).opacity(0.45))
+                draw(line, at: CGPoint(x: a, y: 56.5))
+                taken.append((a - 4, b + 4))
+            }
+            tick = tick &+ step
+        }
+    }
+
+    /// The least round number of minutes that leaves 62 points between two ticks.
+    private var tickStepNs: Int64 {
+        let pointsPerMinute = 60_000_000_000 / axis.nanosecondsPerPoint
+        let minutes = TimelineAxis.span(axis.t0, axis.t1) / 60_000_000_000 < 15
+            ? [1, 2, 5, 10, 15] : [5, 10, 15, 30, 60, 120, 240, 480, 720, 1440]
+        let step = minutes.first { Double($0) * pointsPerMinute >= 62 } ?? minutes[minutes.count - 1]
+        return Int64(step) * 60_000_000_000
+    }
+
+    /// The first moment from the start that is a whole number of steps past midnight, local time.
+    private func firstTick(step: Int64) -> Int64 {
+        let start = Date(timeIntervalSince1970: Double(axis.t0) / 1_000_000_000)
+        let offset = Int64(TimeZone.current.secondsFromGMT(for: start)) * 1_000_000_000
+        let local = axis.t0 &+ offset
+        let past = local % step
+        return (past == 0 ? local : past > 0 ? local &+ (step - past) : local &- past) &- offset
+    }
+
+    private func text(_ string: String, font: NSFont, color: Palette.Token) -> (line: CTLine, width: CGFloat) {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(
+            string: string, attributes: [.font: font, .foregroundColor: palette.nsColor(color)]))
+        return (line, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+    }
+
+    private func draw(_ line: CTLine, at point: CGPoint) {
+        ctx.saveGState()
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = point
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+}
+
+// MARK: - Canvas
 
 /// 120fps dual-layer CoreGraphics + CALayer host for the 58pt Optical Spine center bench.
 struct OpticalSpineCanvasView: NSViewRepresentable {
@@ -129,6 +441,15 @@ final class OpticalSpineCanvasNSView: NSView {
     private let needleLayer = CAShapeLayer()
     private let hoverLayer = CAShapeLayer()
     private let sweepLayer = CAShapeLayer()
+    /// Every overlay, the lowest first.
+    private var overlays: [CAShapeLayer] {
+        [
+            spanFillLayer, caliperLayer, caliperKnurlLayer,
+            verifyEraseLayer, verifyFailLayer,
+            needleDimLayer, needleLayer,
+            hoverLayer, sweepLayer,
+        ]
+    }
 
     private struct SourceKey: Equatable {
         let fromNs: Int64?
@@ -144,10 +465,8 @@ final class OpticalSpineCanvasNSView: NSView {
 
     private struct BackdropKey: Equatable {
         let computerId: UInt64
-        let t0Ns: Int64
-        let t1Ns: Int64
+        let axis: SpineAxis
         let lineage: [OpticalSpineSegment]
-        let width: Int
         let scale: CGFloat
         let palette: Palette
     }
@@ -155,12 +474,10 @@ final class OpticalSpineCanvasNSView: NSView {
     private struct StrataKey: Equatable {
         let computerId: UInt64
         let grainVersion: UInt64
-        let t0Ns: Int64
-        let t1Ns: Int64
+        let axis: SpineAxis
         let ownStartNs: Int64
         let lineage: [OpticalSpineSegment]
         let sources: [SourceKey]
-        let width: Int
         let scale: CGFloat
         let palette: Palette
     }
@@ -215,8 +532,6 @@ final class OpticalSpineCanvasNSView: NSView {
         (GrainBenchClock.nowNs() / liveTickIntervalNs) * liveTickIntervalNs
     }
 
-    private static let padLeft = DesignGeometry.GrainBench.padLeft
-    private static let padRight = DesignGeometry.GrainBench.padRight
     private static let strataTop = DesignGeometry.GrainBench.strataTop
     private static let stratumPitch = DesignGeometry.GrainBench.stratumPitch
     private static let scaleTop = DesignGeometry.GrainBench.scaleTop
@@ -247,12 +562,7 @@ final class OpticalSpineCanvasNSView: NSView {
         chromeLayer.magnificationFilter = .nearest
         root.addSublayer(chromeLayer)
 
-        for overlay in [
-            spanFillLayer, caliperLayer, caliperKnurlLayer,
-            verifyEraseLayer, verifyFailLayer,
-            needleDimLayer, needleLayer,
-            hoverLayer, sweepLayer,
-        ] {
+        for overlay in overlays {
             overlay.lineWidth = 0
             overlay.isHidden = true
             root.addSublayer(overlay)
@@ -337,70 +647,18 @@ final class OpticalSpineCanvasNSView: NSView {
         cachedChromeKey = nil
     }
 
-    // MARK: Coordinate math
+    // MARK: Axis
 
-    private func resolvedTimeBounds(for m: OpticalSpineModel) -> (t0: Int64, t1: Int64) {
-        let t0 = m.t0Ns
-        let baseEnd: Int64
+    /// The bench's axis now: from the oldest moment shown to the newest, or to the clock's now
+    /// while the computer is live, and never less than a minute.
+    private func axis(for m: OpticalSpineModel) -> SpineAxis {
+        var end = m.t1Ns
         if m.isLive {
             let now = liveNowNs ?? Self.quantizedNowNs()
             liveNowNs = now
-            baseEnd = max(m.t1Ns, now)
-        } else {
-            baseEnd = m.t1Ns
+            end = max(end, now)
         }
-        let minEnd = t0 &+ 60_000_000_000
-        return (t0, max(baseEnd, minEnd))
-    }
-
-    private func xForTime(_ ns: Int64, t0: Int64, t1: Int64, width: CGFloat) -> CGFloat {
-        let usable = max(1, width - Self.padLeft - Self.padRight)
-        let span = max(60_000_000_000.0, TimelineAxis.span(t0, t1))
-        let dt: Double = ns >= t0 ? TimelineAxis.span(t0, ns) : -TimelineAxis.span(ns, t0)
-        return Self.padLeft + CGFloat(dt / span) * usable
-    }
-
-    private func timeForX(_ x: CGFloat, t0: Int64, t1: Int64, width: CGFloat) -> Int64 {
-        let usable = max(1, width - Self.padLeft - Self.padRight)
-        let span = max(60_000_000_000.0, TimelineAxis.span(t0, t1))
-        let part = Double((x - Self.padLeft) / usable)
-        let delta = part * span
-        if delta >= 0 {
-            let clamped = min(delta, Double(Int64.max - t0))
-            return t0 &+ Int64(clamped.rounded())
-        } else {
-            let mag = min(-delta, Double(UInt64(bitPattern: t0 &- Int64.min)))
-            return t0 &- Int64(mag.rounded())
-        }
-    }
-
-    private func effectiveSpan(for m: OpticalSpineModel) -> ReceiptSpan? {
-        previewSpan ?? m.activeSpan
-    }
-
-    private func resolvedSpanXs(
-        _ span: ReceiptSpan?, in m: OpticalSpineModel, t0: Int64, t1: Int64, width: CGFloat
-    ) -> (xa: CGFloat, xb: CGFloat, effectiveFromId: UInt64?)? {
-        guard let span, let mt = m.marks.first(where: { $0.id == span.to }) else { return nil }
-        let ta: Int64
-        let fromId: UInt64?
-        if let explicitFrom = span.from {
-            fromId = explicitFrom
-            ta = m.marks.first(where: { $0.id == explicitFrom })?.createdAtNs ?? m.ownStartNs
-        } else {
-            let own = m.marks.filter(\.isOwn)
-            if let idx = own.firstIndex(where: { $0.id == span.to }), idx > 0 {
-                fromId = own[idx - 1].id
-                ta = own[idx - 1].createdAtNs
-            } else if let prior = m.marks.last(where: { !$0.isOwn && $0.createdAtNs < mt.createdAtNs }) {
-                fromId = prior.id
-                ta = prior.createdAtNs
-            } else {
-                fromId = nil
-                ta = m.ownStartNs
-            }
-        }
-        return (xForTime(ta, t0: t0, t1: t1, width: width), xForTime(mt.createdAtNs, t0: t0, t1: t1, width: width), fromId)
+        return SpineAxis(t0: m.t0Ns, t1: max(end, m.t0Ns &+ SpineAxis.leastSpanNs), width: bounds.width)
     }
 
     // MARK: Rendering
@@ -419,19 +677,17 @@ final class OpticalSpineCanvasNSView: NSView {
     private func updateAllLayers() {
         guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
         let width = bounds.width
-        let intWidth = Int(width.rounded())
         let scale = backingScale
         let palette = effectivePalette
-        let (t0, t1) = resolvedTimeBounds(for: m)
-        let span = effectiveSpan(for: m)
+        let axis = axis(for: m)
+        let span = previewSpan ?? m.activeSpan
 
         let backdropKey = BackdropKey(
-            computerId: m.computerId, t0Ns: t0, t1Ns: t1, lineage: m.lineage,
-            width: intWidth, scale: scale, palette: palette)
+            computerId: m.computerId, axis: axis, lineage: m.lineage, scale: scale, palette: palette)
         let strataKey = StrataKey(
-            computerId: m.computerId, grainVersion: m.grainVersion, t0Ns: t0, t1Ns: t1,
+            computerId: m.computerId, grainVersion: m.grainVersion, axis: axis,
             ownStartNs: m.ownStartNs, lineage: m.lineage, sources: m.sources.map(SourceKey.init),
-            width: intWidth, scale: scale, palette: palette)
+            scale: scale, palette: palette)
         let chromeKey = ChromeKey(
             strata: strataKey, marks: m.marks, span: span, gapTimesNs: m.gapTimesNs,
             verifyFailTimeNs: m.verifyFailTimeNs, verifyFailSeq: m.verifyFailSeq,
@@ -449,16 +705,12 @@ final class OpticalSpineCanvasNSView: NSView {
             cachedBackdropKey = backdropKey
             backdropLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
             backdropLayer.contentsScale = scale
-            backdropLayer.contents = renderBackdrop(m: m, t0: t0, t1: t1, width: width, scale: scale, palette: palette)
+            backdropLayer.contents = renderBackdrop(m: m, on: axis, scale: scale, palette: palette)
         }
 
         if needsStrata {
             cachedStrataKey = strataKey
-            let axis = GrainAxis(knots: [
-                GrainKnot(timeNs: t0, x: Self.padLeft),
-                GrainKnot(timeNs: t1, x: max(Self.padLeft + 1, width - Self.padRight)),
-            ])
-            let columns = GrainBenchColumns.project(sources: m.sources, axis: axis, columnPitch: 2)
+            let columns = GrainBenchColumns.project(sources: m.sources, axis: axis.grainAxis, columnPitch: 2)
             cachedColumns = columns
 
             for st in 0..<DesignGeometry.GrainBench.strataCount {
@@ -479,11 +731,10 @@ final class OpticalSpineCanvasNSView: NSView {
             chromeLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
             chromeLayer.contentsScale = scale
             chromeLayer.contents = renderChrome(
-                m: m, columns: cachedColumns, span: span, t0: t0, t1: t1,
-                width: width, scale: scale, palette: palette)
+                m: m, columns: cachedColumns, span: span, on: axis, scale: scale, palette: palette)
         }
 
-        layoutDynamicOverlays(m: m, span: span, t0: t0, t1: t1, width: width, scale: scale, palette: palette)
+        layoutDynamicOverlays(m: m, span: span, on: axis, scale: scale, palette: palette)
         CATransaction.commit()
     }
 
@@ -501,293 +752,42 @@ final class OpticalSpineCanvasNSView: NSView {
     }
 
     private func renderBackdrop(
-        m: OpticalSpineModel, t0: Int64, t1: Int64, width: CGFloat, scale: CGFloat, palette: Palette
+        m: OpticalSpineModel, on axis: SpineAxis, scale: CGFloat, palette: Palette
     ) -> CGImage? {
-        guard let ctx = makeBitmapContext(width: width, height: Self.benchHeight, scale: scale) else { return nil }
+        guard let ctx = makeBitmapContext(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
         if m.lineage.count > 1 {
             ctx.setFillColor(palette.swatch(.e0).opacity(0.55).cgColor)
             for i in 0..<(m.lineage.count - 1) {
-                let a = xForTime(m.lineage[i].startNs, t0: t0, t1: t1, width: width)
-                let b = xForTime(m.lineage[i + 1].startNs, t0: t0, t1: t1, width: width)
+                let a = axis.x(for: m.lineage[i].startNs)
+                let b = axis.x(for: m.lineage[i + 1].startNs)
                 if b > a { ctx.fill(CGRect(x: a, y: 0, width: b - a, height: Self.scaleTop)) }
             }
         }
         ctx.setFillColor(palette.swatch(.e0).cgColor)
-        ctx.fill(CGRect(x: 0, y: Self.scaleTop, width: width, height: Self.benchHeight - Self.scaleTop))
+        ctx.fill(CGRect(x: 0, y: Self.scaleTop, width: axis.width, height: Self.benchHeight - Self.scaleTop))
         return ctx.makeImage()
     }
 
     private func renderChrome(
-        m: OpticalSpineModel, columns: GrainBenchColumns, span: ReceiptSpan?,
-        t0: Int64, t1: Int64, width: CGFloat, scale: CGFloat, palette: Palette
+        m: OpticalSpineModel, columns: GrainBenchColumns, span: ReceiptSpan?, on axis: SpineAxis, scale: CGFloat, palette: Palette
     ) -> CGImage? {
-        guard let ctx = makeBitmapContext(width: width, height: Self.benchHeight, scale: scale) else { return nil }
-        let endX = xForTime(t1, t0: t0, t1: t1, width: width)
-
-        // 1. Refused hosts: carmine "=" in Host stratum (always full alpha).
-        do {
-            let yc = Self.strataTop + 3 * Self.stratumPitch + 3
-            var rects: [CGRect] = []
-            for col in 0..<columns.count where columns.denied[col] {
-                let cx = columns.xs[col].rounded(.down)
-                rects.append(CGRect(x: cx - 1, y: yc - 1.5, width: 3, height: 1))
-                rects.append(CGRect(x: cx - 1, y: yc + 0.5, width: 3, height: 1))
-            }
-            if !rects.isEmpty {
-                ctx.setFillColor(palette.swatch(.carmine).cgColor)
-                ctx.fill(rects)
-            }
-        }
-
-        // 2. Unreadable lines: hollow 2x4 rect at y = 41.5.
-        do {
-            ctx.setStrokeColor(palette.swatch(.ink2).opacity(0.95).cgColor)
-            ctx.setLineWidth(1)
-            for col in 0..<columns.count where columns.unreadable[col] {
-                let cx = columns.xs[col].rounded(.down)
-                ctx.stroke(CGRect(x: cx - 0.5, y: 41.5, width: 2, height: 4))
-            }
-        }
-
-        // 3. Control ticks hanging below the rail (y = 12..16).
-        do {
-            var rects: [CGRect] = []
-            for col in 0..<columns.count where col < columns.control.count && columns.control[col] {
-                rects.append(CGRect(x: columns.xs[col].rounded(.down), y: 12, width: 1, height: 4))
-            }
-            if !rects.isEmpty {
-                ctx.setFillColor(palette.swatch(.ink3).opacity(0.9).cgColor)
-                ctx.fill(rects)
-            }
-        }
-
-        // 4. Rail at y = 11, broken amber at record gaps.
-        let gx = m.gapTimesNs.map { xForTime($0, t0: t0, t1: t1, width: width) }.sorted()
-        do {
-            ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
-            var fromX = xForTime(t0, t0: t0, t1: t1, width: width)
-            for g in gx {
-                if g - 3 > fromX {
-                    ctx.fill(CGRect(x: fromX, y: Self.railY, width: g - 3 - fromX, height: 1))
-                }
-                fromX = max(fromX, g + 3)
-            }
-            if endX > fromX {
-                ctx.fill(CGRect(x: fromX, y: Self.railY, width: endX - fromX, height: 1))
-            }
-        }
-
-        // 5. Recorder behind: amber dashed tail past behindFrom.
-        if m.recorderBehind, let behindFrom = m.recorderBehindFromNs {
-            let bx = max(xForTime(t0, t0: t0, t1: t1, width: width), xForTime(behindFrom, t0: t0, t1: t1, width: width))
-            if endX > bx {
-                ctx.setFillColor(palette.swatch(.e2).cgColor)
-                ctx.fill(CGRect(x: bx, y: Self.railY, width: endX - bx, height: 1))
-                var dashes: [CGRect] = []
-                var xx = bx.rounded()
-                while xx < endX {
-                    dashes.append(CGRect(x: xx, y: Self.railY, width: min(2, endX - xx), height: 1))
-                    xx += 3
-                }
-                ctx.setFillColor(palette.swatch(.amber).cgColor)
-                ctx.fill(dashes)
-            }
-        }
-
-        // 6. Gap amber caps and vertical dashed curtain (y = 0..47).
-        if !gx.isEmpty {
-            var gapRects: [CGRect] = []
-            for g in gx {
-                gapRects.append(CGRect(x: g - 3, y: Self.railY, width: 2, height: 1))
-                gapRects.append(CGRect(x: g + 1, y: Self.railY, width: 2, height: 1))
-                let rx = g.rounded()
-                var y: CGFloat = 0
-                while y < Self.scaleTop {
-                    gapRects.append(CGRect(x: rx, y: y, width: 1, height: min(2, Self.scaleTop - y)))
-                    y += 4
-                }
-            }
-            ctx.setFillColor(palette.swatch(.amber).cgColor)
-            ctx.fill(gapRects)
-        }
-
-        // 7. Full-height fork dividers at each child's start.
-        if m.lineage.count > 1 {
-            ctx.setFillColor(palette.swatch(.line2).cgColor)
-            for i in 1..<m.lineage.count {
-                let fx = xForTime(m.lineage[i].startNs, t0: t0, t1: t1, width: width).rounded()
-                ctx.fill(CGRect(x: fx, y: 0, width: 1, height: Self.benchHeight))
-            }
-        }
-
-        // 8. Vertical checkpoint stems (ancestor marks at 0.55 alpha).
-        for mk in m.marks {
-            let sx = xForTime(mk.createdAtNs, t0: t0, t1: t1, width: width).rounded()
-            let alpha = mk.isOwn ? 1.0 : 0.55
-            switch mk.trigger {
-            case .asked:
-                ctx.setFillColor(palette.swatch(.ink).opacity(alpha).cgColor)
-                ctx.fill(CGRect(x: sx - 1, y: 2, width: 2, height: 9))
-            case .scheduled:
-                ctx.setFillColor(palette.swatch(.ink2).opacity(alpha).cgColor)
-                ctx.fill(CGRect(x: sx, y: 6, width: 1, height: 5))
-            case .beforeRestore, .beforeDrop:
-                ctx.setStrokeColor(palette.swatch(.ink2).opacity(alpha).cgColor)
-                ctx.setLineWidth(1)
-                ctx.strokeEllipse(in: CGRect(x: sx + 0.5 - 3, y: 7.5 - 3, width: 6, height: 6))
-            }
-        }
-
-        // 9. Collision-thinned #N numbers along the rail (6pt clearance, receipt endpoints win).
-        let spanInfo = resolvedSpanXs(span, in: m, t0: t0, t1: t1, width: width)
-        let endFromId = spanInfo?.effectiveFromId
-        let endToId = span?.to
-        let monoTagFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
-
-        struct Obstacle { let a: CGFloat; let b: CGFloat; let owner: UInt64? }
-        var blocks: [Obstacle] = []
-        for mk in m.marks {
-            let sx = xForTime(mk.createdAtNs, t0: t0, t1: t1, width: width).rounded()
-            let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
-            blocks.append(isRing ? Obstacle(a: sx - 3, b: sx + 4, owner: mk.id) : Obstacle(a: sx - 1.5, b: sx + 1.5, owner: mk.id))
-        }
-        for i in 1..<m.lineage.count {
-            let fx = xForTime(m.lineage[i].startNs, t0: t0, t1: t1, width: width).rounded()
-            blocks.append(Obstacle(a: fx - 1, b: fx + 1, owner: nil))
-        }
-        for g in gx { blocks.append(Obstacle(a: g - 3, b: g + 3, owner: nil)) }
-        if let vTime = m.verifyFailTimeNs {
-            let vx = xForTime(vTime, t0: t0, t1: t1, width: width).rounded()
-            blocks.append(Obstacle(a: vx - 4, b: vx + 4, owner: nil))
-        }
-
-        func priority(_ mk: OpticalSpineMark) -> Int {
-            if mk.id == endFromId || mk.id == endToId { return 0 }
-            switch mk.trigger {
-            case .asked: return 1
-            case .beforeRestore, .beforeDrop: return 2
-            case .scheduled: return 3
-            }
-        }
-
-        let sortedMarks = m.marks.sorted { a, b in
-            let pa = priority(a), pb = priority(b)
-            if pa != pb { return pa < pb }
-            return a.createdAtNs > b.createdAtNs
-        }
-
-        var placed: [(CGFloat, CGFloat)] = []
-        func fits(_ r0: CGFloat, _ r1: CGFloat, owner: UInt64) -> Bool {
-            guard r0 >= 2, r1 <= width - 2 else { return false }
-            if placed.contains(where: { r0 < $0.1 + 6 && r1 > $0.0 - 6 }) { return false }
-            if blocks.contains(where: { $0.owner != owner && r0 < $0.b + 1 && r1 > $0.a - 1 }) { return false }
-            return true
-        }
-
-        for mk in sortedMarks {
-            let sx = xForTime(mk.createdAtNs, t0: t0, t1: t1, width: width).rounded()
-            let txt = "#\(mk.id)"
-            let isEnd = mk.id == endFromId || mk.id == endToId
-            let color = isEnd ? palette.nsClay : (mk.isOwn ? palette.nsInk2 : palette.nsInk3)
-            let line = makeCTLine(txt, font: monoTagFont, color: color)
-            let tw = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
-            let tries: [CGFloat]
-            if mk.id == endToId {
-                tries = [sx - 4 - tw, sx + 4]
-            } else if mk.id == endFromId {
-                tries = [sx + 4, sx - 4 - tw]
-            } else {
-                let offset: CGFloat = isRing ? 6 : 3
-                tries = [sx + offset, sx - offset - tw]
-            }
-            guard let r0 = tries.first(where: { fits($0, $0 + tw, owner: mk.id) }) else { continue }
-            placed.append((r0, r0 + tw))
-            drawCTLine(line, at: CGPoint(x: r0, y: 9.5), in: ctx)
-        }
-
-        // 10. Bottom 11pt scale strip: segment names + adaptive non-overlapping HH:MM ticks.
-        let segFont = RavineFonts.nsFont(size: 9.5, weight: .medium)
-        var taken: [(CGFloat, CGFloat)] = []
-        for i in 1..<m.lineage.count {
-            let fx = xForTime(m.lineage[i].startNs, t0: t0, t1: t1, width: width).rounded()
-            taken.append((fx - 3, fx + 3))
-        }
-        for s in m.lineage {
-            let sx = max(2, xForTime(s.startNs, t0: t0, t1: t1, width: width) + 4)
-            let color = s.isOwn ? palette.nsInk2 : palette.nsInk3
-            let line = makeCTLine(s.name, font: segFont, color: color)
-            let tw = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            if sx + tw <= width - 2 {
-                drawCTLine(line, at: CGPoint(x: sx, y: 56), in: ctx)
-                taken.append((sx - 6, sx + tw + 6))
-            }
-        }
-
-        let tickFont = RavineFonts.monoNSFont(size: 9, weight: .regular)
-        let spanMins = max(1.0, TimelineAxis.span(t0, t1) / 60_000_000_000.0)
-        let pxPerMin = Double(max(1, width - Self.padLeft - Self.padRight)) / spanMins
-        let candidates = spanMins < 15 ? [1, 2, 5, 10, 15] : [5, 10, 15, 30, 60, 120, 240, 480, 720, 1440]
-        let stepMin = candidates.first { Double($0) * pxPerMin >= 62 } ?? candidates.last ?? 240
-        let stepNs = Int64(stepMin) * 60_000_000_000
-
-        let tzOffsetNs = Int64(TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: Double(t0) / 1_000_000_000))) * 1_000_000_000
-        let localStart = t0 &+ tzOffsetNs
-        let rem = localStart % stepNs
-        let firstLocal = rem == 0 ? localStart : (rem > 0 ? localStart &+ (stepNs - rem) : localStart &- rem)
-        var t = firstLocal &- tzOffsetNs
-        var tickCount = 0
-        while t <= t1 && tickCount < 200 {
-            tickCount += 1
-            let sx = xForTime(t, t0: t0, t1: t1, width: width).rounded()
-            let txt = WorkbenchFormat.hourMinute(ns: t)
-            let line = makeCTLine(txt, font: tickFont, color: palette.nsInk3)
-            let tw = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let r0 = sx - tw / 2
-            let r1 = sx + tw / 2
-            if r0 >= 2, r1 <= width - 2, !taken.contains(where: { r0 < $0.1 && r1 > $0.0 }) {
-                ctx.setFillColor(palette.swatch(.ink3).opacity(0.45).cgColor)
-                ctx.fill(CGRect(x: sx, y: Self.scaleTop, width: 1, height: 1.5))
-                drawCTLine(line, at: CGPoint(x: r0, y: 56.5), in: ctx)
-                taken.append((r0 - 4, r1 + 4))
-            }
-            t = t &+ stepNs
-        }
-
+        guard let ctx = makeBitmapContext(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
+        SpineChromePen(ctx: ctx, model: m, columns: columns, span: span, axis: axis, palette: palette).draw()
         return ctx.makeImage()
-    }
-
-    private func makeCTLine(_ text: String, font: NSFont, color: NSColor) -> CTLine {
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-    }
-
-    private func drawCTLine(_ line: CTLine, at point: CGPoint, in ctx: CGContext) {
-        ctx.saveGState()
-        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        ctx.textPosition = point
-        CTLineDraw(line, ctx)
-        ctx.restoreGState()
     }
 
     // MARK: 120fps Dynamic Overlays
 
     private func layoutDynamicOverlays(
-        m: OpticalSpineModel, span: ReceiptSpan?, t0: Int64, t1: Int64,
-        width: CGFloat, scale: CGFloat, palette: Palette
+        m: OpticalSpineModel, span: ReceiptSpan?, on axis: SpineAxis, scale: CGFloat, palette: Palette
     ) {
-        for overlay in [
-            spanFillLayer, caliperLayer, caliperKnurlLayer,
-            verifyEraseLayer, verifyFailLayer,
-            needleDimLayer, needleLayer,
-            hoverLayer, sweepLayer,
-        ] {
+        for overlay in overlays {
             overlay.frame = bounds
             overlay.contentsScale = scale
         }
 
         // 1. Clay Receipt Calipers (active receipt or drag preview)
-        if let xs = resolvedSpanXs(span, in: m, t0: t0, t1: t1, width: width) {
+        if let xs = m.calipers(of: span, on: axis) {
             let xa = min(xs.xa, xs.xb)
             let xb = max(xs.xa, xs.xb)
             spanFillLayer.path = CGPath(rect: CGRect(x: xa, y: 0, width: max(0, xb - xa), height: Self.scaleTop), transform: nil)
@@ -826,8 +826,8 @@ final class OpticalSpineCanvasNSView: NSView {
 
         // 2. Carmine verify-failed tack + broken carmine rail
         if let failTime = m.verifyFailTimeNs {
-            let fx = xForTime(failTime, t0: t0, t1: t1, width: width).rounded()
-            let ex = xForTime(t1, t0: t0, t1: t1, width: width).rounded()
+            let fx = axis.x(for: failTime).rounded()
+            let ex = axis.endX.rounded()
             verifyEraseLayer.path = CGPath(rect: CGRect(x: fx, y: Self.railY, width: max(1, ex - fx + 1), height: 1), transform: nil)
             verifyEraseLayer.fillColor = palette.swatch(.e2).cgColor
             verifyEraseLayer.isHidden = false
@@ -853,8 +853,8 @@ final class OpticalSpineCanvasNSView: NSView {
 
         // 3. Clay timing needle (single line or folded-run floor bracket)
         if let sel = m.selectedLineSpan, m.lineage.contains(where: { $0.computerId == sel.computerId }) {
-            let a = xForTime(sel.startNs, t0: t0, t1: t1, width: width).rounded()
-            let z = xForTime(sel.endNs, t0: t0, t1: t1, width: width).rounded()
+            let a = axis.x(for: sel.startNs).rounded()
+            let z = axis.x(for: sel.endNs).rounded()
             let lo = min(a, z)
             let hi = max(a, z)
             if hi - lo >= 3 {
@@ -912,12 +912,12 @@ final class OpticalSpineCanvasNSView: NSView {
 
     private func refreshOverlaysOnly() {
         guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
-        let (t0, t1) = resolvedTimeBounds(for: m)
+        let axis = axis(for: m)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layoutDynamicOverlays(
-            m: m, span: effectiveSpan(for: m), t0: t0, t1: t1,
-            width: bounds.width, scale: backingScale, palette: effectivePalette)
+            m: m, span: previewSpan ?? m.activeSpan, on: axis,
+            scale: backingScale, palette: effectivePalette)
         CATransaction.commit()
     }
 
@@ -934,11 +934,11 @@ final class OpticalSpineCanvasNSView: NSView {
         trackingArea = area
     }
 
-    private func nearestMark(at x: CGFloat, in marks: [OpticalSpineMark], maxDist: CGFloat, t0: Int64, t1: Int64) -> OpticalSpineMark? {
+    private func nearestMark(at x: CGFloat, in marks: [OpticalSpineMark], maxDist: CGFloat, on axis: SpineAxis) -> OpticalSpineMark? {
         var best: OpticalSpineMark?
         var bestDist = maxDist
         for mk in marks {
-            let d = abs(xForTime(mk.createdAtNs, t0: t0, t1: t1, width: bounds.width) - x)
+            let d = abs(axis.x(for: mk.createdAtNs) - x)
             if d <= bestDist {
                 bestDist = d
                 best = mk
@@ -947,10 +947,10 @@ final class OpticalSpineCanvasNSView: NSView {
         return best
     }
 
-    private func nearestMarkUnbounded(at x: CGFloat, in marks: [OpticalSpineMark], t0: Int64, t1: Int64) -> OpticalSpineMark? {
+    private func nearestMarkUnbounded(at x: CGFloat, in marks: [OpticalSpineMark], on axis: SpineAxis) -> OpticalSpineMark? {
         marks.min {
-            abs(xForTime($0.createdAtNs, t0: t0, t1: t1, width: bounds.width) - x)
-                < abs(xForTime($1.createdAtNs, t0: t0, t1: t1, width: bounds.width) - x)
+            abs(axis.x(for: $0.createdAtNs) - x)
+                < abs(axis.x(for: $1.createdAtNs) - x)
         }
     }
 
@@ -967,11 +967,10 @@ final class OpticalSpineCanvasNSView: NSView {
         onReadoutChange?(next)
     }
 
-    private func computeHoverReadout(at point: CGPoint, m: OpticalSpineModel, t0: Int64, t1: Int64) -> OpticalSpineReadout {
-        let rawT = timeForX(point.x, t0: t0, t1: t1, width: bounds.width)
-        let clampedT = min(max(rawT, t0), t1)
+    private func computeHoverReadout(at point: CGPoint, m: OpticalSpineModel, on axis: SpineAxis) -> OpticalSpineReadout {
+        let clampedT = axis.shownTime(at: point.x)
         if point.y < Self.strataTop {
-            if let mk = nearestMark(at: point.x, in: m.marks, maxDist: 5, t0: t0, t1: t1) {
+            if let mk = nearestMark(at: point.x, in: m.marks, maxDist: 5, on: axis) {
                 return OpticalSpineReadout(title: "Checkpoint", value: "#\(mk.id) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))")
             }
             return OpticalSpineReadout(title: "Rail", value: WorkbenchFormat.clock(ns: clampedT))
@@ -984,8 +983,8 @@ final class OpticalSpineCanvasNSView: NSView {
         return OpticalSpineReadout(title: seg?.name ?? "", value: WorkbenchFormat.clock(ns: clampedT))
     }
 
-    private func updateHoverCursor(at point: CGPoint, m: OpticalSpineModel, t0: Int64, t1: Int64) {
-        if let xs = resolvedSpanXs(m.activeSpan, in: m, t0: t0, t1: t1, width: bounds.width) {
+    private func updateHoverCursor(at point: CGPoint, m: OpticalSpineModel, on axis: SpineAxis) {
+        if let xs = m.calipers(of: m.activeSpan, on: axis) {
             let xa = min(xs.xa, xs.xb), xb = max(xs.xa, xs.xb)
             if abs(point.x - xa) <= GrainCaliperHit.tolerance || abs(point.x - xb) <= GrainCaliperHit.tolerance {
                 setCursor(.resize)
@@ -996,7 +995,7 @@ final class OpticalSpineCanvasNSView: NSView {
                 return
             }
         }
-        if point.y < Self.strataTop, nearestMark(at: point.x, in: m.marks, maxDist: 5, t0: t0, t1: t1) != nil {
+        if point.y < Self.strataTop, nearestMark(at: point.x, in: m.marks, maxDist: 5, on: axis) != nil {
             setCursor(.pointingHand)
             return
         }
@@ -1007,9 +1006,9 @@ final class OpticalSpineCanvasNSView: NSView {
         guard activeDrag == nil, let m = model, bounds.width >= 8 else { return }
         let p = topLeftPoint(for: event)
         hoverPoint = p
-        let (t0, t1) = resolvedTimeBounds(for: m)
-        publishReadout(computeHoverReadout(at: p, m: m, t0: t0, t1: t1))
-        updateHoverCursor(at: p, m: m, t0: t0, t1: t1)
+        let axis = axis(for: m)
+        publishReadout(computeHoverReadout(at: p, m: m, on: axis))
+        updateHoverCursor(at: p, m: m, on: axis)
         refreshOverlaysOnly()
     }
 
@@ -1027,10 +1026,10 @@ final class OpticalSpineCanvasNSView: NSView {
             return
         }
         let p = topLeftPoint(for: event)
-        let (t0, t1) = resolvedTimeBounds(for: m)
+        let axis = axis(for: m)
         var mode: DragMode?
         var inBand = false
-        if let xs = resolvedSpanXs(m.activeSpan, in: m, t0: t0, t1: t1, width: bounds.width) {
+        if let xs = m.calipers(of: m.activeSpan, on: axis) {
             let xa = min(xs.xa, xs.xb), xb = max(xs.xa, xs.xb)
             let da = abs(p.x - xa), db = abs(p.x - xb)
             if da <= GrainCaliperHit.tolerance || db <= GrainCaliperHit.tolerance {
@@ -1057,8 +1056,8 @@ final class OpticalSpineCanvasNSView: NSView {
         activeDrag = drag
         guard drag.moved else { return }
 
-        let (t0, t1) = resolvedTimeBounds(for: m)
-        let nextPreview = computeDragPreview(drag, in: m, t0: t0, t1: t1)
+        let axis = axis(for: m)
+        let nextPreview = computeDragPreview(drag, in: m, on: axis)
         previewSpan = nextPreview
         switch drag.mode {
         case .a, .b: setCursor(.resize)
@@ -1088,9 +1087,9 @@ final class OpticalSpineCanvasNSView: NSView {
             }
             if inside, let m = model {
                 hoverPoint = p
-                let (t0, t1) = resolvedTimeBounds(for: m)
-                publishReadout(computeHoverReadout(at: p, m: m, t0: t0, t1: t1))
-                updateHoverCursor(at: p, m: m, t0: t0, t1: t1)
+                let axis = axis(for: m)
+                publishReadout(computeHoverReadout(at: p, m: m, on: axis))
+                updateHoverCursor(at: p, m: m, on: axis)
             } else {
                 hoverPoint = nil
                 publishReadout(nil)
@@ -1101,18 +1100,18 @@ final class OpticalSpineCanvasNSView: NSView {
         }
 
         if let m = model {
-            let (t0, t1) = resolvedTimeBounds(for: m)
-            handleClick(x: drag.x0, y: drag.y0, shift: drag.shift, in: m, t0: t0, t1: t1)
+            let axis = axis(for: m)
+            handleClick(x: drag.x0, y: drag.y0, shift: drag.shift, in: m, on: axis)
             if inside {
                 hoverPoint = p
-                publishReadout(computeHoverReadout(at: p, m: m, t0: t0, t1: t1))
-                updateHoverCursor(at: p, m: m, t0: t0, t1: t1)
+                publishReadout(computeHoverReadout(at: p, m: m, on: axis))
+                updateHoverCursor(at: p, m: m, on: axis)
             }
         }
         refreshOverlaysOnly()
     }
 
-    private func computeDragPreview(_ drag: ActiveDrag, in m: OpticalSpineModel, t0: Int64, t1: Int64) -> ReceiptSpan? {
+    private func computeDragPreview(_ drag: ActiveDrag, in m: OpticalSpineModel, on axis: SpineAxis) -> ReceiptSpan? {
         let own = m.marks.filter(\.isOwn)
         let marks = m.marks
         let cur = m.activeSpan
@@ -1120,7 +1119,7 @@ final class OpticalSpineCanvasNSView: NSView {
         case .a:
             guard let cur, let toM = marks.first(where: { $0.id == cur.to }) else { return cur }
             let candidates = marks.filter { ($0.createdAtNs, $0.id) < (toM.createdAtNs, toM.id) }
-            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, t0: t0, t1: t1) else { return cur }
+            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, on: axis) else { return cur }
             return ReceiptSpan(from: mk.id, to: cur.to)
         case .b:
             guard let cur else { return nil }
@@ -1129,11 +1128,11 @@ final class OpticalSpineCanvasNSView: NSView {
                 guard let fromMark else { return true }
                 return (mk.createdAtNs, mk.id) > (fromMark.createdAtNs, fromMark.id)
             }
-            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, t0: t0, t1: t1) else { return cur }
+            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, on: axis) else { return cur }
             return cur.from.map { ReceiptSpan(from: $0, to: mk.id) } ?? ReceiptSpan(endingAt: mk.id)
         case .slide:
-            guard let cur, let xs = resolvedSpanXs(cur, in: m, t0: t0, t1: t1, width: bounds.width) else { return cur }
-            guard let tgt = nearestMarkUnbounded(at: xs.xb + (drag.x - drag.x0), in: own, t0: t0, t1: t1),
+            guard let cur, let xs = m.calipers(of: cur, on: axis) else { return cur }
+            guard let tgt = nearestMarkUnbounded(at: xs.xb + (drag.x - drag.x0), in: own, on: axis),
                   let ib = marks.firstIndex(where: { $0.id == cur.to }),
                   let it = marks.firstIndex(where: { $0.id == tgt.id })
             else { return cur }
@@ -1145,21 +1144,21 @@ final class OpticalSpineCanvasNSView: NSView {
         case .sweep:
             let lo = min(drag.x0, drag.x)
             let hi = max(drag.x0, drag.x)
-            guard let to = nearestMarkUnbounded(at: hi, in: own, t0: t0, t1: t1) else { return nil }
+            guard let to = nearestMarkUnbounded(at: hi, in: own, on: axis) else { return nil }
             let candidates = marks.filter { ($0.createdAtNs, $0.id) < (to.createdAtNs, to.id) }
-            let fm = nearestMarkUnbounded(at: lo, in: candidates, t0: t0, t1: t1)
+            let fm = nearestMarkUnbounded(at: lo, in: candidates, on: axis)
             return fm.map { ReceiptSpan(from: $0.id, to: to.id) } ?? ReceiptSpan(endingAt: to.id)
         case nil:
             return cur
         }
     }
 
-    private func handleClick(x: CGFloat, y: CGFloat, shift: Bool, in m: OpticalSpineModel, t0: Int64, t1: Int64) {
+    private func handleClick(x: CGFloat, y: CGFloat, shift: Bool, in m: OpticalSpineModel, on axis: SpineAxis) {
         let own = m.marks.filter(\.isOwn)
         let ownIds = Set(own.map(\.id))
         if y < Self.strataTop {
-            guard let mk = nearestMark(at: x, in: m.marks, maxDist: 5, t0: t0, t1: t1) else { return }
-            if shift, let cur = m.activeSpan, let xs = resolvedSpanXs(cur, in: m, t0: t0, t1: t1, width: bounds.width) {
+            guard let mk = nearestMark(at: x, in: m.marks, maxDist: 5, on: axis) else { return }
+            if shift, let cur = m.activeSpan, let xs = m.calipers(of: cur, on: axis) {
                 let toA = abs(x - xs.xa) < abs(x - xs.xb)
                 if toA {
                     if let toM = m.marks.first(where: { $0.id == cur.to }), toM.createdAtNs > mk.createdAtNs {
@@ -1191,7 +1190,7 @@ final class OpticalSpineCanvasNSView: NSView {
         }
         if y < Self.scaleTop {
             let st = min(4, max(0, Int((y - Self.strataTop) / Self.stratumPitch)))
-            let t = min(max(timeForX(x, t0: t0, t1: t1, width: bounds.width), t0), t1)
+            let t = axis.shownTime(at: x)
             onJumpToStratumTime?(st, t)
         }
     }
@@ -1244,10 +1243,8 @@ final class OpticalSpineCanvasNSView: NSView {
         refreshTask?.cancel()
         refreshTask = nil
         guard let m = model, m.isLive, isVisibleOnScreen, bounds.width > 16 else { return }
-        let (t0, t1) = resolvedTimeBounds(for: m)
-        let usable = Double(max(1, bounds.width - Self.padLeft - Self.padRight))
-        let perPoint = TimelineAxis.span(t0, t1) / usable
-        let delay = min(max(perPoint / 1_000_000_000, GrainBenchClock.minimumSeconds), GrainBenchClock.maximumSeconds)
+        let axis = axis(for: m)
+        let delay = min(max(axis.nanosecondsPerPoint / 1_000_000_000, GrainBenchClock.minimumSeconds), GrainBenchClock.maximumSeconds)
         refreshTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !Task.isCancelled else { return }
