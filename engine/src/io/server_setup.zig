@@ -942,13 +942,21 @@ const script_head: []const u8 =
     \\  # some; `elsewhere`, when the service was one whose unit is in another place; and `started`, once the
     \\  # new one was. It goes once an engine answers.
     \\  KEPT="$HOME_CLEAN/.local/lib/.ravine-before"
-    \\  # Removes what is left of such a mark under another name, and of what was to take its place.
+    \\  # Whether $1 is the number of a process of this user that is no more.
+    \\  is_gone() {
+    \\    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    \\    ! kill -0 "$1" 2>/dev/null
+    \\  }
+    \\  # Removes what is left of such a mark under another name, and of what was to take its place. With $1
+    \\  # `gone`, only that of processes that are: without the lock, another install may be at it.
     \\  clear_kept() {
     \\    for left in "$HOME_CLEAN/.config/systemd/user/.ravine-engine.service.tmp."* "$HOME_CLEAN/.local/bin/.ravine.tmp."*; do
+    \\      if [ "${1:-}" = gone ] && ! is_gone "${left##*.}"; then continue; fi
     \\      if [ -f "$left" ] || [ -L "$left" ]; then rm -f "$left"; fi
     \\    done
     \\    for left in "$KEPT".*; do
     \\      if [ ! -d "$left" ] || [ -L "$left" ]; then continue; fi
+    \\      if [ "${1:-}" = gone ] && ! is_gone "${left##*.}"; then continue; fi
     \\      for file in tried tried-link unit link elsewhere started; do rm -f "$left/$file" "$left/$file.new"; done
     \\      rmdir "$left" 2>/dev/null || true
     \\    done
@@ -1404,6 +1412,12 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  done
     \\  clear_all_left() { for kind in .staging- .ready- .gone-; do clear_left "$kind"; done; }
     \\  clear_all_left
+    \\  clear_kept gone
+    \\  # A copy that an install was removing as it was cut, with its last file gone.
+    \\  for left in "$LIB"/[0-9]*; do
+    \\    case "${left##*/}" in *[!0-9A-Za-z._~-]*) continue ;; esac
+    \\    if [ -d "$left" ] && [ ! -L "$left" ] && ! on_route "/${left##*/}"; then rmdir "$left" 2>/dev/null || true; fi
+    \\  done
     \\  STAGE="$LIB/.staging-$VER-$$"
     \\  # An uninstall that ends now takes the programs' directory with it.
     \\  mkdir -m 0700 "$STAGE" 2>/dev/null || { mkdir -p "$LIB" && mkdir -m 0700 "$STAGE"; } || exit 1
@@ -5030,6 +5044,50 @@ test "an install is refused where a drop-in names the engine, before anything is
         try rig.expectNone(lib_path ++ "/0.2.0");
         try rig.expectNone(kept_path);
     }
+}
+
+test "an install that ends at sight removes what one that was cut left, and nothing of one under way" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.serveRelease("0.3.0", false);
+    // The number of a process that is no more, and of one that runs.
+    const gone = goneProcess();
+    const alive = c.getpid();
+    for ([_]struct { c_int, []const u8 }{ .{ gone, "gone" }, .{ alive, "alive" } }) |of| {
+        try rig.shell("mkdir \"$HOME/" ++ kept_path ++ ".{0d}\" && echo {1s} > \"$HOME/" ++ kept_path ++ ".{0d}/tried\" && echo {1s} > \"$HOME/.config/systemd/user/.ravine-engine.service.tmp.{0d}\" && mkdir -p \"$HOME/.local/bin\" && ln -s {1s} \"$HOME/.local/bin/.ravine.tmp.{0d}\"", .{ of[0], of[1] });
+    }
+    // A copy whose last file was removed; and what is no install's, or not empty.
+    try rig.shell("cd \"$HOME/" ++ lib_path ++ "\" && mkdir 0.1.4 0.2.0~3 notes 0.1.5 && touch 0.1.5/mine", .{});
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    try testing.expectEqual(Reason.newer_installed, res.reason.?);
+    inline for (.{ kept_path ++ ".", ".config/systemd/user/.ravine-engine.service.tmp.", ".local/bin/.ravine.tmp." }) |left| {
+        try rig.shell("[ ! -e \"$HOME/{0s}{1d}\" ] && [ ! -L \"$HOME/{0s}{1d}\" ]", .{ left, gone });
+        try rig.shell("[ -e \"$HOME/{0s}{1d}\" ] || [ -L \"$HOME/{0s}{1d}\" ]", .{ left, alive });
+    }
+    try rig.shell("[ \"$(ls \"$HOME/" ++ lib_path ++ "\" | tr '\\n' ' ')\" = '0.1.5 0.3.0 notes ' ]", .{});
+}
+
+test "an answer of systemd that is missing once changes nothing of what an install does" {
+    try testdir.runCasesParallel(20, {}, struct {
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) !void {
+            errdefer std.debug.print("without answer {d}\n", .{idx + 1});
+            var rig: Rig = undefined;
+            try rig.make();
+            defer rig.remove();
+            try rig.serveRelease("0.1.4", false);
+            var lines_buf: [256]u8 = undefined;
+            try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, "if [ \"$2\" = show ]; then N=$(($(cat \"$T/shows\" 2>/dev/null || echo 0) + 1)); echo $N > \"$T/shows\"; if [ $N = {d} ]; then exit 1; fi; fi\n", .{idx + 1}));
+            var res = try rig.install(gpa);
+            defer res.deinit(gpa);
+            errdefer std.debug.print("{?t}: {?s}\n", .{ res.reason, res.detail });
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            var runs_buf: [64]u8 = undefined;
+            try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+        }
+    }.run);
 }
 
 test "an engine at a path with other letters is asked by that path" {
