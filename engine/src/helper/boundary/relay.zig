@@ -847,7 +847,8 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
 }
 
 /// Reads what a socket holds and leaves it there. Bytes left unread keep the socket readable, so
-/// a wait for more of them is a sleep, twice as long each time none came.
+/// a wait for more of them is a sleep, twice as long each time none came and never past the
+/// deadline.
 const Peeker = struct {
     fd: net.Fd,
     cancel: net.Fd,
@@ -870,7 +871,10 @@ const Peeker = struct {
                 return buf[0..n];
             }
             if (peerGone(p.fd, true)) return error.Closed;
-            var ts: c.timespec = .{ .sec = 0, .nsec = p.sleep_ns };
+            // -1 is no deadline.
+            const left_ms = try net.leftMs(p.deadline);
+            const sleep_ns = if (left_ms < 0) p.sleep_ns else @min(p.sleep_ns, @as(i64, left_ms) * std.time.ns_per_ms);
+            var ts: c.timespec = .{ .sec = 0, .nsec = @intCast(sleep_ns) };
             _ = c.nanosleep(&ts, null);
             p.sleep_ns = @min(p.sleep_ns * 2, longest_ns);
         }
@@ -6823,6 +6827,19 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
     th.join();
     if (wr.err) |e| return e;
     try testing.expectEqualSlices(u8, expected.items, got.items);
+}
+
+test "a wait for more of a hello ends at the deadline, however long the next sleep would be" {
+    var pair: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| net.close(fd);
+    try net.setNonBlocking(pair[0]);
+    try testing.expectEqual(@as(isize, 1), c.write(pair[1], "\x16", 1));
+    const t0 = net.monotonicMs();
+    var peeker: Peeker = .{ .fd = pair[0], .cancel = -1, .deadline = t0 + 20, .have = 1, .sleep_ns = 900_000_000 };
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.TimedOut, peeker.more(&buf));
+    try testing.expect(net.monotonicMs() - t0 < 700);
 }
 
 test "a hello whose last byte came as the deadline passed is refused, and nothing is decided on it" {
