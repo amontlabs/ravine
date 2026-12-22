@@ -6,63 +6,13 @@ import { Worker } from 'node:worker_threads';
 import { transformWithOxc } from 'vite';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createArchitectureSculpture } from './architecture';
+import { makeMockCtx } from './mock-canvas';
 import { createOverviewSculpture } from './overview';
 import { Painter } from './paint';
 import type { SculptureFilm } from './stage';
 import { readPalette } from './tokens';
 
-const noopGradient = { addColorStop() {} };
 const HERO_SKIP = { skipHero: true } as const;
-
-function makeMockCtx() {
-  const ctx = {
-    canvas: { width: 1920, height: 1080 },
-    font: '',
-    textAlign: 'left',
-    textBaseline: 'middle',
-    globalAlpha: 1,
-    globalCompositeOperation: 'source-over',
-    fillStyle: '',
-    strokeStyle: '',
-    lineWidth: 1,
-    lineCap: 'butt',
-    lineJoin: 'round',
-    letterSpacing: '0em',
-    setTransform() {},
-    translate() {},
-    scale() {},
-    rotate() {},
-    clearRect() {},
-    save() {},
-    restore() {},
-    beginPath() {},
-    closePath() {},
-    moveTo() {},
-    lineTo() {},
-    bezierCurveTo() {},
-    quadraticCurveTo() {},
-    arc() {},
-    ellipse() {},
-    rect() {},
-    roundRect() {},
-    clip() {},
-    stroke() {},
-    fill() {},
-    fillRect() {},
-    strokeRect() {},
-    setLineDash() {},
-    strokeText() {},
-    fillText() {},
-    measureText(s: string) {
-      return { width: s.length * 12 };
-    },
-    createLinearGradient() {
-      return noopGradient;
-    },
-    drawImage() {},
-  } as unknown as CanvasRenderingContext2D;
-  return ctx;
-}
 
 function meanVisibleDisp(
   aX: Float32Array,
@@ -163,59 +113,14 @@ registerHooks({
   },
 });
 
-const [{ Painter }, { readPalette }] = await Promise.all([
+const [{ Painter }, { readPalette }, { makeMockCtx }] = await Promise.all([
   import(workerData.paintUrl),
   import(workerData.tokensUrl),
+  import(workerData.mockUrl),
 ]);
 
 const pal = readPalette('dark');
-const noopGradient = { addColorStop() {} };
 const HERO_SKIP = { skipHero: true };
-
-function makeMockCtx() {
-  return {
-    canvas: { width: 1920, height: 1080 },
-    font: '',
-    textAlign: 'left',
-    textBaseline: 'middle',
-    globalAlpha: 1,
-    globalCompositeOperation: 'source-over',
-    fillStyle: '',
-    strokeStyle: '',
-    lineWidth: 1,
-    lineCap: 'butt',
-    lineJoin: 'round',
-    letterSpacing: '0em',
-    setTransform() {},
-    translate() {},
-    scale() {},
-    rotate() {},
-    clearRect() {},
-    save() {},
-    restore() {},
-    beginPath() {},
-    closePath() {},
-    moveTo() {},
-    lineTo() {},
-    bezierCurveTo() {},
-    quadraticCurveTo() {},
-    arc() {},
-    ellipse() {},
-    rect() {},
-    roundRect() {},
-    clip() {},
-    stroke() {},
-    fill() {},
-    fillRect() {},
-    strokeRect() {},
-    setLineDash() {},
-    strokeText() {},
-    fillText() {},
-    measureText(s) { return { width: s.length * 12 }; },
-    createLinearGradient() { return noopGradient; },
-    drawImage() {},
-  };
-}
 
 class NoopPainter extends Painter {
   stroke() {}
@@ -501,6 +406,7 @@ async function getPool(): Promise<ContinuityPool> {
         sources,
         paintUrl: pathToFileURL(resolve(dir, 'paint.ts')).href,
         tokensUrl: pathToFileURL(resolve(dir, 'tokens.ts')).href,
+        mockUrl: pathToFileURL(resolve(dir, 'mock-canvas.ts')).href,
         overviewUrl: pathToFileURL(resolve(dir, 'overview.ts')).href,
         archUrl: pathToFileURL(resolve(dir, 'architecture.ts')).href,
       };

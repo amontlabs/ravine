@@ -1,54 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createArchitectureSculpture } from './architecture';
+import { makeMockCtx } from './mock-canvas';
 import { createOverviewSculpture } from './overview';
 import { Painter } from './paint';
 import { NP } from './swarm';
 import { readPalette } from './tokens';
-
-function makeMockCtx() {
-  const textCalls: Array<{ text: string; font: string }> = [];
-  const ctx = {
-    canvas: { width: 1920, height: 1080 },
-    font: '',
-    textAlign: 'left',
-    textBaseline: 'middle',
-    globalAlpha: 1,
-    globalCompositeOperation: 'source-over',
-    fillStyle: '',
-    strokeStyle: '',
-    lineWidth: 1,
-    lineCap: 'butt',
-    lineJoin: 'round',
-    letterSpacing: '0em',
-    setTransform() {},
-    clearRect() {},
-    save() {},
-    restore() {},
-    beginPath() {},
-    closePath() {},
-    moveTo() {},
-    lineTo() {},
-    arc() {},
-    ellipse() {},
-    stroke() {},
-    fill() {},
-    fillRect() {},
-    strokeRect() {},
-    setLineDash() {},
-    strokeText() {},
-    fillText(text: string) {
-      textCalls.push({ text, font: ctx.font });
-    },
-    measureText(s: string) {
-      return { width: s.length * 12 };
-    },
-    createLinearGradient() {
-      return { addColorStop() {} };
-    },
-    drawImage() {},
-  } as unknown as CanvasRenderingContext2D;
-  return { ctx, textCalls };
-}
 
 describe('poster morph seams', () => {
   it('evalPosterPose matches drawPoster particle positions during an ambient surge', () => {
@@ -59,7 +15,7 @@ describe('poster morph seams', () => {
     ];
 
     for (const { name, film, motionT } of cases) {
-      const { ctx } = makeMockCtx();
+      const ctx = makeMockCtx();
       const painter = new Painter(ctx);
       painter.begin(pal, 1, 1);
 
@@ -86,7 +42,8 @@ describe('poster morph seams', () => {
       createOverviewSculpture({ theme: 'dark', exportMode: false }),
       createArchitectureSculpture({ theme: 'dark', exportMode: false }),
     ]) {
-      const { ctx, textCalls } = makeMockCtx();
+      const textCalls: Array<{ text: string; font: string }> = [];
+      const ctx = makeMockCtx((text, font) => textCalls.push({ text, font }));
       const painter = new Painter(ctx);
       painter.begin(pal, 1, 1);
       film.drawPoster(painter, 3.0, null, null, null);
