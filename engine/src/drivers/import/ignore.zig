@@ -17,6 +17,7 @@
 //! `stars_max`, or a pattern over `pattern_max` bytes) is refused, never read in part.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The longest pattern read, in bytes.
 pub const pattern_max = 4096;
@@ -229,6 +230,9 @@ fn trimTrailingSpaces(line: []const u8) []const u8 {
     return if (last_space) |at| line[0..at] else line;
 }
 
+/// What one start of the matcher found. The two aborts say that no later start of a star before
+/// it can match either, so that a pattern of many stars does not try them all: `abort_all` that
+/// the text ran out, `abort_to_starstar` that its component did, which only a `**` goes past.
 const Wild = enum { match, no_match, abort_all, abort_to_starstar };
 
 /// Whether `text` matches `pattern`, as Git's `wildmatch` with `WM_PATHNAME` when `pathname` and
@@ -248,7 +252,11 @@ fn lower(ch: u8) u8 {
     return std.ascii.toLower(ch);
 }
 
+/// How many times the matcher started on a part of a pattern, for the tests that bound it.
+threadlocal var starts: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
 fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, pathname: bool, fold: bool) Wild {
+    if (builtin.is_test) starts += 1;
     var p = p_start;
     var t = t_start;
     while (p < p_all.len) : ({
@@ -273,7 +281,14 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                     while (byteAt(p_all, p) == '*') p += 1;
                     const next = byteAt(p_all, p);
                     if (prev_ok and (p >= p_all.len or next == '/' or (next == '\\' and byteAt(p_all, p + 1) == '/'))) {
-                        if (next == '/' and isMatch(dowild(p_all, p + 1, t_all, t, pathname, fold))) return .match;
+                        if (next == '/') switch (dowild(p_all, p + 1, t_all, t, pathname, fold)) {
+                            // Git goes on past an `abort_all` here, to the same answer: with the
+                            // text run out from `t`, it runs out from every later slash. A chain
+                            // of `**/` would double the work at each of them.
+                            .match => return .match,
+                            .abort_all => return .abort_all,
+                            .no_match, .abort_to_starstar => {},
+                        };
                         match_slash = true;
                     } else {
                         match_slash = false;
@@ -283,11 +298,11 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                 }
                 if (p >= p_all.len) {
                     // A trailing `**` matches everything; a trailing `*` only what has no slash.
-                    if (!match_slash and std.mem.indexOfScalarPos(u8, t_all, t, '/') != null) return .no_match;
+                    if (!match_slash and std.mem.indexOfScalarPos(u8, t_all, t, '/') != null) return .abort_to_starstar;
                     return .match;
                 } else if (!match_slash and p_all[p] == '/') {
                     // One star then a slash matches the rest of this component.
-                    const slash = std.mem.indexOfScalarPos(u8, t_all, t, '/') orelse return .no_match;
+                    const slash = std.mem.indexOfScalarPos(u8, t_all, t, '/') orelse return .abort_all;
                     t = slash;
                     // The loop's step consumes the slash of both.
                     continue;
@@ -304,7 +319,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                             if (fold and std.ascii.isUpper(tc)) tc = lower(tc);
                             if (tc == pc) break;
                         }
-                        if (t >= t_all.len or tc != pc) return .no_match;
+                        if (t >= t_all.len or tc != pc) return if (match_slash) .abort_all else .abort_to_starstar;
                     }
                     const matched = dowild(p_all, p, t_all, t, pathname, fold);
                     switch (matched) {
@@ -393,13 +408,6 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
         }
     }
     return if (t < t_all.len) .no_match else .match;
-}
-
-fn isMatch(w: Wild) bool {
-    return switch (w) {
-        .match => true,
-        .no_match, .abort_all, .abort_to_starstar => false,
-    };
 }
 
 fn isGlobSpecial(ch: u8) bool {
@@ -497,6 +505,31 @@ test "parsing: comments, negation, folders only, anchors and trailing spaces" {
     var deep: std.ArrayList(Pattern) = .empty;
     defer deep.deinit(testing.allocator);
     try testing.expectError(error.TooComplex, parse(testing.allocator, &deep, "", fixture.rep("a*", (stars_max + 1))));
+}
+
+test "a pattern of many stars is decided in a bounded number of steps" {
+    const rep = fixture.rep;
+    const T = struct { p: []const u8, t: []const u8 };
+    const cases = [_]T{
+        .{ .p = rep("a*", 9) ++ "b", .t = rep("a", 40) ++ "/x" },
+        .{ .p = rep("a*", 9) ++ "b", .t = rep("a", 40) },
+        .{ .p = rep("*a", 9) ++ "?b", .t = rep("a", 40) ++ "/x" },
+        .{ .p = rep("a*", 9) ++ "/b", .t = rep("a", 40) ++ "/x" },
+        .{ .p = "**/" ++ rep("a*", 8) ++ "b", .t = rep("a", 40) ++ "/x" },
+        .{ .p = rep("**/a/", 14) ++ "**/b", .t = rep("a/", 40) ++ "x" },
+        .{ .p = rep("**/a*/", 14) ++ "**/b", .t = rep("aa/", 40) ++ "x" },
+        .{ .p = rep("a**", 9) ++ "b", .t = rep("a", 40) ++ "/x" },
+    };
+    for (cases) |cs| {
+        starts = 0;
+        try testing.expect(!wildmatch(cs.p, cs.t, true, false));
+        // Each run of stars is tried at each byte of the text at most.
+        const most = (starRuns(cs.p) + 1) * (cs.t.len + 1);
+        if (starts > most) {
+            std.debug.print("{s} against {s}: {d} starts, {d} at most\n", .{ cs.p, cs.t, starts, most });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 /// A random pattern over the names the model test makes.
@@ -603,6 +636,69 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
                 seen += 1;
             }
             try testing.expectEqual(paths.items.len, seen);
+        }
+    }.run);
+}
+
+test "the matcher agrees with git check-ignore on random patterns of many stars" {
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
+    try fixture.eachCase(16, 8, @as(*const fixture.GitTemplate, &git_tpl), struct {
+        fn run(tpl: *const fixture.GitTemplate, w_gpa: std.mem.Allocator, case: usize) !void {
+            const atoms = [_][]const u8{ "a", "b", "A", "*", "*", "**", "**/", "/**/", "/", "?", "a*", "*a", "a**", "[ab]", "[!b]", "\\a" };
+            var prng = std.Random.DefaultPrng.init(0x57A2_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
+            const r = prng.random();
+            var tmp = try fixture.Tmp.makeWith(w_gpa);
+            defer tmp.remove();
+            const a = tmp.arena.allocator();
+            const top = try tmp.mkdir("repo");
+            const home = try tmp.mkdir("home");
+            try tpl.cloneInto(w_gpa, top);
+            const fold = case % 2 == 0;
+
+            var lines: std.ArrayList(u8) = .empty;
+            for (0..6) |_| {
+                if (r.uintLessThan(u8, 4) == 0) try lines.append(a, '!');
+                for (0..2 + r.uintLessThan(usize, 7)) |_| try lines.appendSlice(a, atoms[r.uintLessThan(usize, atoms.len)]);
+                try lines.append(a, '\n');
+            }
+            _ = try tmp.writeFile("repo/.gitignore", lines.items);
+            var patterns: std.ArrayList(Pattern) = .empty;
+            try parse(a, &patterns, "", lines.items);
+
+            // No path is there: Git and the walk both read these as text.
+            var input: std.ArrayList(u8) = .empty;
+            const paths = 300;
+            for (0..paths) |_| {
+                const parts = 1 + r.uintLessThan(usize, 4);
+                for (0..parts) |i| {
+                    if (i > 0) try input.append(a, '/');
+                    for (0..1 + r.uintLessThan(usize, 4)) |_| try input.append(a, "aaabA"[r.uintLessThan(usize, 5)]);
+                }
+                try input.append(a, 0);
+            }
+            const case_opt = if (fold) "core.ignoreCase=true" else "core.ignoreCase=false";
+            const ran = try fixture.run(w_gpa, &.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "-c", case_opt, "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin" }, input.items, home);
+            defer w_gpa.free(ran.out);
+            var fields = std.mem.splitScalar(u8, ran.out, 0);
+            var seen: usize = 0;
+            while (fields.next()) |source| {
+                if (source.len == 0 and fields.peek() == null) break;
+                _ = fields.next().?;
+                const pattern = fields.next().?;
+                const path = fields.next().?;
+                const git_ignored = pattern.len > 0 and pattern[0] != '!';
+                var end: usize = 0;
+                const ours = while (std.mem.indexOfScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
+                    if (decideIn(patterns.items, path[0..slash], true, fold) orelse false) break true;
+                } else decideIn(patterns.items, path, false, fold) orelse false;
+                if (git_ignored != ours) {
+                    std.debug.print("disagree on {s}: git {} (pattern {s}), ours {}, of\n{s}", .{ path, git_ignored, pattern, ours, lines.items });
+                    return error.TestUnexpectedResult;
+                }
+                seen += 1;
+            }
+            try testing.expectEqual(@as(usize, paths), seen);
         }
     }.run);
 }
