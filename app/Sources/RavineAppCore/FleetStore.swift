@@ -1324,7 +1324,7 @@ public final class FleetStore {
 
     /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state.
     public func sshCommandFor(host: HostID, bareAlias: String) -> String {
-        let qualified = host.qualifiedName(bareAlias)
+        let qualified = Self.sshWord(host.qualifiedName(bareAlias), alias: bareAlias)
         if localSshInclude.isEnabled { return "ssh \(qualified)" }
         let ravineConf = localSshInclude.ravineConfPath
         let hasRavineConf: Bool
@@ -1337,6 +1337,14 @@ public final class FleetStore {
         }
         let confPath = hasRavineConf ? ravineConf : (host.isRemote ? localSshInclude.remoteConfigPath : localSshInclude.localConfigPath)
         return "ssh -F \"\(confPath)\" \(qualified)"
+    }
+
+    /// `name` as a command gives it to `ssh`. A server names its computers: a name that is no alias
+    /// is quoted, after `--`, so neither the shell nor `ssh` reads anything else in it.
+    private static func sshWord(_ name: String, alias: String) -> String {
+        if SshInfo.validAlias(alias) { return name }
+        let shown = String(String.UnicodeScalarView(name.unicodeScalars.filter { $0.properties.generalCategory != .control }))
+        return "-- '" + shown.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.

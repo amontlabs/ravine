@@ -730,6 +730,30 @@ public struct SshInfo: Hashable, Sendable, Decodable {
     public let sshCommand: String
 }
 
+extension SshInfo {
+    private enum Keys: String, CodingKey { case sshAlias, user, configInstalled, sshCommand }
+
+    /// An alias that is not one is refused: it goes into commands copied to a shell, and a server
+    /// may name anything.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        sshAlias = try c.decode(String.self, forKey: .sshAlias)
+        guard Self.validAlias(sshAlias) else {
+            throw DecodingError.dataCorruptedError(forKey: .sshAlias, in: c, debugDescription: "not an SSH alias")
+        }
+        user = try c.decode(String.self, forKey: .user)
+        configInstalled = try c.decode(Bool.self, forKey: .configInstalled)
+        sshCommand = try c.decode(String.self, forKey: .sshCommand)
+    }
+
+    /// A computer's name as ssh takes it (`validAlias` in `engine/src/ssh/names.zig`): lower-case
+    /// letters, digits and `-`, a letter first.
+    public static func validAlias(_ s: String) -> Bool {
+        guard let first = s.utf8.first, (0x61...0x7a).contains(first), s.utf8.count <= 64 else { return false }
+        return s.utf8.allSatisfy { (0x61...0x7a).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2d }
+    }
+}
+
 public struct HostLists: Hashable, Sendable, Decodable {
     public let allowed: [String]
     /// The hosts marked read.

