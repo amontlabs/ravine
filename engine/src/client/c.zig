@@ -432,8 +432,10 @@ const Call = struct {
     fn begin(h: RavineClient, status: *RavineStatus) ?Call {
         const e = acquire(h, status) orelse return null;
         lockCall(e) catch |err| {
-            release(e);
+            // Made while the entry is held: once it is let go, `ravine_client_deinit` can end and
+            // the message would be made in the library started next.
             status.* = fromError(err);
+            release(e);
             return null;
         };
         return .{ .e = e, .client = e.client };
@@ -717,12 +719,17 @@ pub export fn ravine_client_close(h: RavineClient) RavineStatus {
 /// invalid, closed, or the library is not initialized.
 pub export fn ravine_client_protocol_version(h: RavineClient) u16 {
     var st: RavineStatus = undefined;
-    const call = Call.begin(h, &st) orelse {
+    const e = acquire(h, &st) orelse {
         _ = ravine_buf_free(&st.message);
         return 0;
     };
-    defer call.end();
-    return call.client.negotiatedVersion();
+    defer release(e);
+    // No status is handed out for a closed handle, so none is made.
+    lockCall(e) catch |err| switch (err) {
+        error.HandleClosed => return 0,
+    };
+    defer e.call_mutex.unlock();
+    return e.client.negotiatedVersion();
 }
 
 fn minProtocolVersion() u16 {
@@ -2732,6 +2739,66 @@ test "an accepted reply fills the fields its call names, and no other" {
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
+    try endForTest();
+}
+
+/// The memory of the tests, and the fewest calls that held `entry` when any of it was taken.
+const HeldAtAlloc = struct {
+    entry: *const Entry,
+    allocs: u32 = 0,
+    fewest: u32 = std.math.maxInt(u32),
+
+    fn allocator(self: *HeldAtAlloc) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *HeldAtAlloc = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        self.fewest = @min(self.fewest, self.entry.refs);
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(memory, alignment, len, ra);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
+test "a call that waited behind a close makes its answer while it still holds its handle" {
+    // Closed under a call that has not returned, which is the entry's first holder.
+    var e: Entry = .{ .refs = 1, .closed = true, .where = .{ .local = &.{} }, .client = undefined };
+    var memory: HeldAtAlloc = .{ .entry = &e };
+    useAllocator(memory.allocator());
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
+    // Still in the table, as for a call that took the handle just before the close.
+    const h: RavineClient = 1;
+    try g.handles.put(g.gpa, h, &e);
+
+    memory.allocs = 0;
+    memory.fewest = std.math.maxInt(u32);
+    var out: RavineBuf = undefined;
+    var st = ravine_engine_status(h, &out);
+    try testing.expectEqual(@as(i32, @backingInt(Code.handle_closed)), st.code);
+    try testing.expectEqualStrings("handle_closed", st.message.ptr.?[0..st.message.len]);
+    try testing.expect(memory.allocs > 0);
+    try testing.expectEqual(@as(u32, 2), memory.fewest);
+    try testing.expectEqual(@as(u32, 1), e.refs);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&st.message).code);
+
+    // One that hands out no status makes no message for it.
+    memory.allocs = 0;
+    try testing.expectEqual(@as(u16, 0), ravine_client_protocol_version(h));
+    try testing.expectEqual(@as(u32, 0), memory.allocs);
+
+    try testing.expect(g.handles.remove(h));
     try endForTest();
 }
 
