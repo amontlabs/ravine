@@ -108,7 +108,7 @@ test "the alias shows what is written to the rings and outlives their own mappin
     try std.testing.expect(raw != std.c.MAP_FAILED);
     const mem: [*]align(8) u8 = @ptrCast(@alignCast(raw));
     // A ring that does not start on a page, as libkrun's need not.
-    const ring = mem[page + 64 ..][0 .. 2 * page];
+    const ring: []align(8) u8 = @alignCast(mem[page + 64 ..][0 .. 2 * page]);
     const a = alias(ring) orelse return error.TestUnexpectedResult;
     defer unmap(a);
     ring[0] = 7;
