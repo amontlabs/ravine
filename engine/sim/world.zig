@@ -309,7 +309,8 @@ const Fed = union(enum) {
     refused: api.ErrorCode,
     /// The engine stopped before the input reached the disk, or a law broke.
     lost,
-    applied: struct { out: core.Outputs, reply_lost: bool },
+    /// `out` is the world's own, until the next input.
+    applied: struct { out: *const core.Outputs, reply_lost: bool },
 };
 
 /// The ports programs in the computers listen on, and pre-grants are made of: few, so that a
@@ -339,6 +340,11 @@ pub fn World(comptime core_fault: core.Planted) type {
         lockstep: *Follower,
         scratch_view: *Projection,
         batch: *core.events.Batch,
+        /// What the last input put out, and what it put out applied again from the log.
+        out: *core.Outputs,
+        out_again: *core.Outputs,
+        /// An input of the log, as it is read back.
+        logged: *input.Body,
         /// The saved state, as bytes, and where it is written again.
         save_a: []u8,
         save_b: []u8,
@@ -413,6 +419,9 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .lockstep = try arena.create(Follower),
                 .scratch_view = try arena.create(Projection),
                 .batch = try arena.create(core.events.Batch),
+                .out = try arena.create(core.Outputs),
+                .out_again = try arena.create(core.Outputs),
+                .logged = try arena.create(input.Body),
                 .save_a = try arena.alloc(u8, codec.state_size_max),
                 .save_b = try arena.alloc(u8, codec.state_size_max),
                 .slot_buf = try arena.create([limits.log_slot_size]u8),
@@ -621,14 +630,12 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// from the disk and applied to what the disk held before, puts out what the engine put
         /// out and leaves the engine's state.
         fn appliedAgain(w: *Self, slot_bytes: []const u8, out: *const core.Outputs) ?[]const u8 {
-            var body: input.Body = undefined;
-            const slot = codec.decodeSlot(slot_bytes, &body) catch |err| return @errorName(err);
+            const slot = codec.decodeSlot(slot_bytes, w.logged) catch |err| return @errorName(err);
             if (slot.input != w.state.last_input or slot.history != w.state.history or slot.save != w.save_number) return "a slot of the log names another input than the one written";
-            const in = input.fromLog(&body) catch |err| return @errorName(err);
+            const in = input.fromLog(w.logged) catch |err| return @errorName(err);
             const since = w.shadow.ring.last;
-            var again: core.Outputs = undefined;
-            core.apply(w.shadow, &in, &again) catch |err| return @errorName(err);
-            if (!same.eql(core.Outputs, &again, out)) return "an input of the log, applied again, puts out something else";
+            core.apply(w.shadow, &in, w.out_again) catch |err| return @errorName(err);
+            if (!same.eql(core.Outputs, w.out_again, out)) return "an input of the log, applied again, puts out something else";
             if (!same.eqlStateSince(w.shadow, w.state, since)) return "the saved state and the log rebuild another state than the engine's";
             w.cov.checked(.restart_rebuilds_the_same_state);
             return null;
@@ -636,11 +643,13 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// `client_follows_every_event`: the client that gets every event shows the state after.
         fn followed(w: *Self, t: *const laws.Transition) void {
-            var cut = t.out.*;
+            var delivered = t.*;
+            var cut: core.Outputs = undefined;
             if (w.plants(.event_not_delivered)) {
+                cut = t.out.*;
                 if (cut.events) |range| cut.events = if (range.first == range.last) null else .{ .first = range.first, .last = range.last - 1 };
+                delivered.out = &cut;
             }
-            const delivered: laws.Transition = .{ .before = t.before, .after = t.after, .input = t.input, .out = &cut };
             if (laws.follow(w.lockstep, &delivered)) |detail| return w.fail(.client_follows_every_event, detail);
             w.lockstep.view().check() catch |err| return w.fail(.state_holds_its_invariants, @errorName(err));
             // The law's case is an input that put out events for the client to apply.
@@ -663,9 +672,9 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.before_valid = false;
             const answered = policyAnswered(w.state, &in.body);
             const launched = helperChanged(w.state, &in.body);
-            var out: core.Outputs = undefined;
-            try core.applyPlanted(core_fault, w.state, &in, &out);
-            const t: laws.Transition = .{ .before = w.before, .after = w.state, .input = &in.body, .out = &out };
+            const out = w.out;
+            try core.applyPlanted(core_fault, w.state, &in, out);
+            const t: laws.Transition = .{ .before = w.before, .after = w.state, .input = &in.body, .out = out };
             if (laws.checkTransition(&t, &w.cov.laws)) |broken| {
                 w.fail(broken.law, broken.detail);
                 return .lost;
@@ -705,7 +714,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.log_pos += 1;
             w.log_high = @max(w.log_high, w.log_pos);
 
-            if (w.appliedAgain(target, &out)) |detail| w.fail(.restart_rebuilds_the_same_state, detail);
+            if (w.appliedAgain(target, out)) |detail| w.fail(.restart_rebuilds_the_same_state, detail);
             if (w.violation != null) return .lost;
             w.cov.record(&t);
             w.followed(&t);
