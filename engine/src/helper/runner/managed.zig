@@ -797,7 +797,6 @@ pub const Runner = struct {
 
     pub fn pauseOnFault(r: *Runner) void {
         if (!r.hook_ready or !r.hook.pausedByFault()) return;
-        const faults = r.hook.faults();
         switch (r.phase) {
             .booted => {
                 const h = r.handle orelse return;
@@ -807,17 +806,20 @@ pub const Runner = struct {
                     return;
                 };
                 r.phase = .paused;
-                r.tellFault(faults);
+                r.tellUntold();
             },
             // Met by a change the guest had asked for before it was paused: libkrun does not stop
             // the disk's worker with the vCPUs.
-            .paused => if (faults != r.faults_told) r.tellFault(faults),
+            .paused => r.tellUntold(),
             .waiting, .holding, .exited => {},
         }
     }
 
-    /// Tells the engine and the record of a disk fault, the hook's `n`th.
-    fn tellFault(r: *Runner, n: u32) void {
+    /// Tells the engine and the record of the hook's last disk fault, once: whichever comes first,
+    /// the pause for it or a resume that finds it.
+    pub fn tellUntold(r: *Runner) void {
+        const n = r.hook.faults();
+        if (n == r.faults_told) return;
         r.faults_told = n;
         if (r.serving) r.server.push(.paused_by_fault);
         if (r.link) |l| l.storageFault();
@@ -1391,8 +1393,7 @@ pub const Runner = struct {
         // What it was paused for is told first, when no tick came since.
         if (r.hook_ready) {
             r.hook.beginResume();
-            const faults = r.hook.faults();
-            if (faults != r.faults_told) r.tellFault(faults);
+            r.tellUntold();
         }
         const reply: control.Reply = if (h.resumeWait(pause_timeout_ms, null)) .ok else |err| switch (err) {
             // Some vCPUs run, and the others as each answers: the computer runs, though not all of

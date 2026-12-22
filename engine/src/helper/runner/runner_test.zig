@@ -2974,3 +2974,49 @@ test "a helper whose machine ended in the middle of the guest's change ends too,
     t.join();
     try testing.expect(in_time);
 }
+
+test "a fault told as the computer was resumed is not told again when it is paused for it" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const line = link.snapshot(.disk_tap).next_n;
+    try expectOk(try ask(run.r, .pause));
+    {
+        // No tick comes in between: a change still with the disk's worker fails just after the
+        // resume began, so the resume finds a fault nobody was told of, and tells it.
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        run.r.hook.beginResume();
+        run.r.hook.fault();
+        run.r.tellUntold();
+        try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+        // The resume is answered, and the computer runs, with a fault of its own to be paused for.
+        run.r.hook.unpause();
+        run.r.phase = .booted;
+        try testing.expect(run.r.hook.pausedByFault());
+        run.r.pauseOnFault();
+        try testing.expectEqual(control.Phase.paused, run.r.phase);
+        try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    }
+    // One event for the engine too: the next it hears is of the next fault.
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try expectOk(try ask(run.r, .@"resume"));
+    run.r.hook.fault();
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    // The tick that told it is over: its line comes just after its event.
+    run.r.mutex.lock();
+    run.r.mutex.unlock();
+    try testing.expectEqual(line + 2, link.snapshot(.disk_tap).next_n);
+    try run.stop();
+}
