@@ -300,7 +300,24 @@ pub const InstallOptions = struct {
     connect_timeout_s: u16 = 10,
     progress_fn: ?ProgressFn = null,
     progress_ctx: ?*anyopaque = null,
+    limits: InstallLimits = .{},
 };
+
+/// How long an install waits on its server. What the server says renews none of these: only the
+/// step it is waited for ends a wait, or for the files, the server taking more of them.
+pub const InstallLimits = struct {
+    /// Until the script is ready; null for the connection's own time and 20 s, as for the check.
+    ready_ms: ?u32 = null,
+    /// For the server to take more of what it is sent, and to ask for the files once it has their
+    /// hashes.
+    stall_ms: u32 = 60 * 1000,
+    /// From the last byte sent to the end of the session: the files are unpacked and hashed, and
+    /// the service restarted, which may take its `TimeoutStopSec` to stop and as long to start.
+    finish_ms: u32 = 300 * 1000,
+};
+
+/// The detail of an install whose server was waited for longer than its limits.
+pub const timed_out_detail = "the server stopped answering";
 
 pub const InstallOutcome = enum {
     ok,
@@ -1013,7 +1030,12 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
         defer sys.close(session.fd);
         try push.run();
     }
-    return push.result(remote.wait(session.pid));
+    const ended: ?remote.Ended = if (push.reader.timed_out) null else proc.waitUntil(session.pid, push.deadline);
+    if (ended == null) {
+        push.reader.timed_out = true;
+        remote.reap(session.pid);
+    }
+    return push.result(ended orelse .signalled);
 }
 
 /// An install under way: what `install_script` is sent, and what it said.
@@ -1022,6 +1044,8 @@ const Push = struct {
     opts: *const InstallOptions,
     bundle: *const Bundle,
     fd: sys.Fd,
+    /// When the step under way is waited for no longer.
+    deadline: socket.Deadline = .{ .end_ns = 0 },
     reader: LineReader = .{},
     /// The session took no more: nothing else is sent, and what it says is still read.
     send_failed: bool = false,
@@ -1041,20 +1065,45 @@ const Push = struct {
     /// The script, then the hashes once it is ready for them, then the files once it has them all,
     /// then what it says to its end.
     fn run(self: *Push) InstallError!void {
+        sys.setNonBlocking(self.fd) catch |err| switch (err) {
+            // A send could then wait for ever.
+            error.NonBlockingFailed => self.send_failed = true,
+        };
+        const limits = self.opts.limits;
+        self.within(limits.ready_ms orelse (@as(u32, self.opts.connect_timeout_s) + 20) * 1000);
         self.send(install_script);
         if (try self.reaches("RAVINE_READY")) {
+            self.within(limits.stall_ms);
             try self.sendManifest();
             if (try self.reaches("RAVINE_STREAM")) try self.sendArchive();
         }
         _ = c.shutdown(self.fd, c.SHUT.WR);
-        while (self.reader.nextLine(self.fd)) |line| try self.take(line);
+        if (self.reader.timed_out) return;
+        self.within(limits.finish_ms);
+        while (self.reader.nextLine(self.fd, self.deadline)) |line| try self.take(line);
     }
 
+    /// The step that starts now is waited for `ms`. A clock that cannot be read ends every wait.
+    fn within(self: *Push, ms: u32) void {
+        self.deadline = socket.Deadline.afterMs(ms) catch .{ .end_ns = 0 };
+    }
+
+    /// Sends the whole of `bytes`, or until the deadline of the step.
     fn send(self: *Push, bytes: []const u8) void {
-        if (self.send_failed) return;
-        socket.sendAll(self.fd, bytes) catch |err| switch (err) {
-            error.SendFailed => self.send_failed = true,
-        };
+        var left = bytes;
+        while (left.len > 0 and !self.send_failed) {
+            const sent = socket.sendSome(self.fd, left) catch |err| switch (err) {
+                error.SendFailed => {
+                    self.send_failed = true;
+                    return;
+                },
+            };
+            left = left[sent..];
+            if (sent == 0 and !waitFor(self.fd, socket.poll_out, self.deadline)) {
+                self.reader.timed_out = true;
+                self.send_failed = true;
+            }
+        }
     }
 
     fn report(self: *const Push, phase: InstallPhase, sent: u64, total: u64) void {
@@ -1064,7 +1113,7 @@ const Push = struct {
     /// Reads up to the line `marker`: false when the script says an error, or ends, before it.
     fn reaches(self: *Push, marker: []const u8) InstallError!bool {
         if (self.send_failed) return false;
-        while (self.reader.nextLine(self.fd)) |line| {
+        while (self.reader.nextLine(self.fd, self.deadline)) |line| {
             if (std.mem.eql(u8, line, marker)) return true;
             if (std.mem.startsWith(u8, line, error_prefix)) {
                 try self.take(line);
@@ -1115,6 +1164,7 @@ const Push = struct {
             const total = self.bundle.totals.get(payload.phase);
             if (phase != payload.phase) self.report(payload.phase, 0, total);
             phase = payload.phase;
+            self.within(self.opts.limits.stall_ms);
             self.send(&tar.buildFileHeader(payload.name, 0o600, file.size, 0));
             if (self.send_failed) return;
             var buf: [64 * 1024]u8 = undefined;
@@ -1123,6 +1173,7 @@ const Push = struct {
                 const want: usize = @intCast(@min(file.size - offset, buf.len));
                 const n = sys.preadFull(file.fd, buf[0..want], offset) catch return error.BundleReadFailed;
                 if (n == 0) return error.BundleReadFailed;
+                self.within(self.opts.limits.stall_ms);
                 self.send(buf[0..n]);
                 if (self.send_failed) return;
                 offset += n;
@@ -1162,6 +1213,7 @@ const Push = struct {
             .ok => self.report(.service, 1, 1),
             .unreachable_host, .failed => {
                 res.detail = handOver(&self.detail);
+                if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
                 return res;
             },
         }
@@ -1353,11 +1405,14 @@ const LineReader = struct {
     pos: usize = 0,
     len: usize = 0,
     eof: bool = false,
+    /// A wait on the session came to its deadline: nothing more is read of it.
+    timed_out: bool = false,
 
     const line_max = 4096;
 
-    /// The next line, without its end, until the next call; null at the end of the stream.
-    fn nextLine(self: *LineReader, fd: sys.Fd) ?[]const u8 {
+    /// The next line, without its end, until the next call; null at the end of the stream, or once
+    /// `deadline` passed, whatever the session still says.
+    fn nextLine(self: *LineReader, fd: sys.Fd, deadline: socket.Deadline) ?[]const u8 {
         while (true) {
             const held = self.buf[self.pos..self.len];
             const end = std.mem.indexOfScalar(u8, held, '\n');
@@ -1366,23 +1421,35 @@ const LineReader = struct {
                 self.pos += line.len + @intFromBool(end != null);
                 return std.mem.trimEnd(u8, line[0..@min(line.len, line_max)], "\r");
             }
-            if (self.eof) return null;
+            if (self.eof or self.timed_out) return null;
             const kept = held[0..@min(held.len, line_max)];
             std.mem.copyForwards(u8, &self.buf, kept);
             self.len = kept.len;
             self.pos = 0;
-            const got = sys.readSome(fd, self.buf[self.len..]) catch |err| switch (err) {
+            if (!waitFor(fd, socket.poll_in, deadline)) {
+                self.timed_out = true;
+                return null;
+            }
+            const got = (socket.recvSome(fd, self.buf[self.len..]) catch |err| switch (err) {
                 // A stream that cannot be read says no more.
-                error.ReadFailed => {
-                    self.eof = true;
-                    continue;
-                },
-            };
+                error.RecvFailed => 0,
+            }) orelse continue;
             self.eof = got == 0;
             self.len += got;
         }
     }
 };
+
+/// Waits until `fd` is ready for `events`, or its session is over; false once `deadline` passed.
+fn waitFor(fd: sys.Fd, events: i16, deadline: socket.Deadline) bool {
+    while (true) {
+        const wait_ms = deadline.remainingMs() catch return false;
+        if (wait_ms == 0) return false;
+        var fds = [_]socket.PollFd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const ready = socket.pollMany(&fds, wait_ms) catch return false;
+        if (ready > 0) return true;
+    }
+}
 
 fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
     const paths = [_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" };
@@ -2095,6 +2162,40 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
     }.run);
 }
 
+test "installServer: a server that stays connected and silent, or only noisy, is left once its time passed" {
+    const Case = struct { body: []const u8, limits: InstallLimits };
+    const long = 60_000;
+    // What a server that got as far as the files does first.
+    const ready = "printf 'RAVINE_READY\\n'\nwhile IFS= read -r line; do if [ \"$line\" = END ]; then break; fi; done\n";
+    const stay = "exec sleep 60";
+    const cases = [_]Case{
+        // Before it is ready, after it is, while the files are sent, and once they are.
+        .{ .body = stay, .limits = .{ .ready_ms = 300, .stall_ms = long, .finish_ms = long } },
+        .{ .body = "while :; do echo noise; sleep 0.05; done", .limits = .{ .ready_ms = 300, .stall_ms = long, .finish_ms = long } },
+        .{ .body = ready ++ stay, .limits = .{ .ready_ms = long, .stall_ms = 300, .finish_ms = long } },
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = 300, .finish_ms = 300 } },
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 } },
+        // The session's streams end, and its ssh does not.
+        .{ .body = "exec </dev/null >/dev/null\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 } },
+    };
+    try testdir.runCasesParallel(cases.len, {}, struct {
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) !void {
+            var rig: Rig = undefined;
+            try rig.make();
+            defer rig.remove();
+            rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-silent", cases[idx].body, &rig.ssh_buf);
+            // More than a session's socket holds.
+            if (idx == 3) try testdir.writeFile(rig.bundle, "ravine-engine", &@as([2 * 1024 * 1024]u8, @splat('e')));
+            const deadline = try socket.Deadline.afterMs(30_000);
+            var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = cases[idx].limits });
+            defer res.deinit(gpa);
+            try testing.expect(!deadline.expired());
+            try testing.expectEqual(InstallOutcome.failed, res.outcome);
+            try testing.expectEqualStrings(timed_out_detail, res.detail.?);
+        }
+    }.run);
+}
+
 /// A push whose session is one end of a socket pair, the test holding the other. Every program is
 /// one file of `file_size` bytes, and no file of the runtime reads.
 const PushRig = struct {
@@ -2137,7 +2238,7 @@ const PushRig = struct {
     }
 
     fn push(rig: *PushRig) Push {
-        return .{ .gpa = testing.allocator, .opts = &rig.opts, .bundle = &rig.bundle, .fd = rig.ours };
+        return .{ .gpa = testing.allocator, .opts = &rig.opts, .bundle = &rig.bundle, .fd = rig.ours, .deadline = .{ .end_ns = std.math.maxInt(u64) } };
     }
 
     fn progress(ctx: ?*anyopaque, phase: InstallPhase, sent: u64, _: u64) void {
@@ -2224,10 +2325,11 @@ test "LineReader drains overlong line until newline so trailing text cannot spoo
     }.run, .{pipe_fds[1]});
     defer writer.join();
     var reader: LineReader = .{};
-    const first = reader.nextLine(pipe_fds[0]).?;
+    const deadline = try socket.Deadline.afterMs(20_000);
+    const first = reader.nextLine(pipe_fds[0], deadline).?;
     try testing.expectEqual(@as(usize, 4096), first.len);
     // The trailing "RAVINE_OK" was part of the overlong line and must have been drained, not returned.
-    const second = reader.nextLine(pipe_fds[0]).?;
+    const second = reader.nextLine(pipe_fds[0], deadline).?;
     try testing.expectEqualStrings("REAL_NEXT", second);
-    try testing.expect(reader.nextLine(pipe_fds[0]) == null);
+    try testing.expect(reader.nextLine(pipe_fds[0], deadline) == null);
 }
