@@ -1512,7 +1512,8 @@ pub const Engine = struct {
                 .events => {
                     const records = self.batch.constSlice();
                     if (records.len == 0) return;
-                    if (c.negotiated_version < api.version) {
+                    // Version 9 has every event of today's, one of them with less in it.
+                    if (c.negotiated_version == 8) {
                         for (records) |*r| {
                             if (!self.eventIsV8ForState(st, r)) {
                                 // A v9-only event (including .port_state / .port_closed of a
@@ -1532,8 +1533,13 @@ pub const Engine = struct {
                             // `n` is at most the message's capacity.
                             error.Full => break,
                         };
-                        if (c.negotiated_version == 8) {
-                            const body = api.encodeEventsV8(&msg, self.out_buf[api.header_size..]) catch |err| switch (err) {
+                        const older: ?(api.EncodeError![]u8) = switch (c.negotiated_version) {
+                            8 => api.encodeEventsV8(&msg, self.out_buf[api.header_size..]),
+                            9 => api.encodeEventsV9(&msg, self.out_buf[api.header_size..]),
+                            else => null,
+                        };
+                        if (older) |encoded| {
+                            const body = encoded catch |err| switch (err) {
                                 error.NoSpace => return self.closeConn(c),
                             };
                             self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .events, 0, 0, &socket.no_nonce, body.len));
@@ -1615,10 +1621,11 @@ pub const Engine = struct {
                     error.OutOfMemory => return self.closeOutOfMemory(c),
                 };
                 defer self.gpa.free(buf);
-                const bytes = (if (c.negotiated_version == 8)
-                    core.codec.encodeProjectionV8(self.projection, buf)
-                else
-                    api.encodeToBuffer(core.projection.Projection, self.projection, buf)) catch |err| switch (err) {
+                const bytes = (switch (c.negotiated_version) {
+                    8 => core.codec.encodeProjectionV8(self.projection, buf),
+                    9 => core.codec.encodeProjectionV9(self.projection, buf),
+                    else => api.encodeToBuffer(core.projection.Projection, self.projection, buf),
+                }) catch |err| switch (err) {
                     error.NoSpace => return self.closeOutOfMemory(c),
                 };
                 self.sendChunked(c, msg, .state, bytes);
@@ -1639,8 +1646,13 @@ pub const Engine = struct {
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
-        if (c.negotiated_version == 8) {
-            const body = api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]) catch |err| switch (err) {
+        const older: ?(api.EncodeError![]u8) = switch (c.negotiated_version) {
+            8 => api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]),
+            9 => api.encodeReplyBodyV9(self.reply, self.out_buf[api.header_size..]),
+            else => null,
+        };
+        if (older) |encoded| {
+            const body = encoded catch |err| switch (err) {
                 error.NoSpace => return self.closeConn(c),
             };
             self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .reply, msg.header.session, msg.header.number, &socket.no_nonce, body.len));
@@ -4118,6 +4130,7 @@ fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSu
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
         .services = row.services,
+        .pause_cause = row.pause_cause,
     };
 }
 
@@ -8207,8 +8220,8 @@ test "hello negotiates highest shared version in Hello.versions, enforces negoti
         try std.testing.expectEqual(@as(u16, 9), w.version);
     }
 
-    // Case 3: non-overlapping [7] or [10] fails closed with ErrorMsg.version_unsupported.
-    for ([_]u16{ 7, 10 }) |bad_ver| {
+    // Case 3: non-overlapping [7] or [11] fails closed with ErrorMsg.version_unsupported.
+    for ([_]u16{ 7, 11 }) |bad_ver| {
         var fds: [2]sys.Fd = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
         defer sys.close(fds[1]);

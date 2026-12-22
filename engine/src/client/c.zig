@@ -42,7 +42,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":9,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":10,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -949,7 +949,7 @@ fn readActionBytes(
     };
 }
 
-/// Writes every page of a paged read as `{"v":9,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":10,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -969,7 +969,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":9,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":10,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -1216,7 +1216,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":9,"events":[...]}`.
+/// `{"v":10,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -2801,7 +2801,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":9,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":10,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

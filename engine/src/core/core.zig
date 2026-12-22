@@ -733,7 +733,7 @@ fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
     }
     if (state.computers.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
     const id = try nextId(ids.ComputerId, &state.next.computer);
-    comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 16) {
+    comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 17) {
         @compileError("update setup in-place init for ComputerRow fields");
     };
     const row = &state.computers.items[state.computers.len];
@@ -753,6 +753,7 @@ fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
     row.ask_unlisted = false;
     row.ask_revision = 0;
     row.services.len = 0;
+    row.pause_cause = null;
     try finishAddComputer(ctx);
     const op = try startOperation(ctx, &.{ .setup = .{
         .computer = id,
@@ -770,6 +771,7 @@ fn finishAddComputer(ctx: *Ctx) Error!void {
     std.debug.assert(row.last_checkpoint == null);
     std.debug.assert(row.hosts.len == 0);
     std.debug.assert(row.services.len == 0);
+    std.debug.assert(row.pause_cause == null);
     std.debug.assert(row.helper_gen == 0);
     std.debug.assert(row.policy_epoch == 0);
     std.debug.assert(row.acked_epoch == 0);
@@ -870,8 +872,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
     };
     if (!roomForOperations(ctx, 1 + closes)) return refuse(.table_full);
     const before = c.state;
-    c.state = moving.during;
-    try emit(ctx, .computer_state, .{ .computer = id, .state = moving.during });
+    try setComputerState(ctx, id, moving.during);
     var save: ?state_mod.Save = null;
     switch (control_kind) {
         .start => try launching(ctx, id),
@@ -2140,8 +2141,7 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     // A restore closes each open port of the computer as a stop does.
     if (!roomForOperations(ctx, 1 + openPortsOf(state, a.computer))) return refuse(.table_full);
     const before = c.state;
-    c.state = .restoring;
-    try emit(ctx, .computer_state, .{ .computer = a.computer, .state = .restoring });
+    try setComputerState(ctx, a.computer, .restoring);
     // The run the restore ends holds nothing for programs inside it any more.
     try endRun(ctx, a.computer, .asked);
     // The restore takes a checkpoint of where the computer is first, and swaps its disk only
@@ -2192,6 +2192,8 @@ const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRo
     // A fork reaches no service of your Mac it was not granted itself, by its own name
     // (`ForkNeverInheritsGrant`).
     .services = .reset,
+    // A fork starts stopped, on a disk of its own.
+    .pause_cause = .reset,
 };
 
 /// What a fork does not take from its source: every field whose policy is `fresh`.
@@ -3128,17 +3130,29 @@ fn emitEffect(ctx: *Ctx, op: *const Operation) void {
     ctx.out.effects.len += 1;
 }
 
+/// Moves computer `id` to `to`. Why it is paused, when nobody asked for it, stays with it through
+/// an operation that puts it back paused when it fails, and goes with every other state.
 fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!void {
-    rowOf(&ctx.state.computers, id).state = to;
-    try emit(ctx, .computer_state, .{ .computer = id, .state = to });
+    const c = rowOf(&ctx.state.computers, id);
+    if (!moves.keepsPauseCause(to)) c.pause_cause = null;
+    c.state = to;
+    try emit(ctx, .computer_state, .{ .computer = id, .state = to, .pause_cause = c.pause_cause });
 }
 
-/// The helper of `c` holds it paused, and nobody asked for that: the row says so, once.
-fn pauseLands(ctx: *Ctx, c: *const api.ComputerRow) Error!void {
+/// The helper of `c` holds it paused, for `cause` when it names one, and nobody asked for that: the
+/// row says so, once. A computer paused already takes the cause it lacks, and never loses one.
+fn pauseLands(ctx: *Ctx, c: *api.ComputerRow, cause: ?api.PauseCause) Error!void {
     switch (c.state) {
-        .running => try setComputerState(ctx, c.id, .paused),
-        // Paused already, or in none of the states a pause lands on (`moves.pauses`).
-        .paused, .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+        .running => {
+            c.pause_cause = cause;
+            try setComputerState(ctx, c.id, .paused);
+        },
+        .paused => if (c.pause_cause == null and cause != null) {
+            c.pause_cause = cause;
+            try setComputerState(ctx, c.id, .paused);
+        },
+        // None of the states a pause lands on (`moves.pauses`).
+        .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
     }
 }
 
@@ -3263,7 +3277,11 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             // A swap that ran, or may have, leaves the computer under the helper it launched:
             // that one's exit is the one that counts.
             const swapped = swapRan(&w, outcome);
-            if (swapped) ctx.exited = markOf(state, w.computer).swap_exited;
+            if (swapped) {
+                ctx.exited = markOf(state, w.computer).swap_exited;
+                // What paused the machine the swap replaced says nothing of the new one.
+                rowOf(&state.computers, w.computer).pause_cause = null;
+            }
             switch (outcome) {
                 .done => {
                     // The swap took place once the save was taken; the computer goes back to
@@ -3685,7 +3703,7 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             // computer says at its end where it is: the driver asks the helper again after it.
             if (p.helper_gen != c.helper_gen or c.op != null) return;
             switch (moves.pauseSeen(c.state)) {
-                .lands => try pauseLands(ctx, c),
+                .lands => try pauseLands(ctx, c, p.cause),
                 .ignored => {},
             }
         } else {

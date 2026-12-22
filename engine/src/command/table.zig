@@ -832,9 +832,9 @@ const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showe
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":9. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":10. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":9,\"program\":\"ravine\",\"version\":...,\"protocol\":9}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":10,\"program\":\"ravine\",\"version\":...,\"protocol\":10}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
     flag("server", .{ .text = host_name_max }, "The registered server the action is carried out on, as ravine server list names it; local is this machine. Without it: this machine, or the server a computer is named with, as api.devbox."),
@@ -957,6 +957,7 @@ pub const ComputerLine = struct {
     parent_checkpoint: ?api.CheckpointId,
     op: ?api.OperationId,
     services: api.List(api.ServiceGrant, api.services_max),
+    pause_cause: ?api.PauseCause,
 
     /// The line of `row`, a computer of `on_host`, reached from this machine as `ssh_alias`.
     pub fn of(on_host: []const u8, ssh_alias: []const u8, row: *const api.ComputerSummary) ComputerLine {

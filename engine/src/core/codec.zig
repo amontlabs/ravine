@@ -22,7 +22,8 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-/// The format of the saved state this build writes, and the ones it reads. Version 12: the
+/// The format of the saved state this build writes, and the ones it reads. Version 13: why a computer
+/// is paused that nobody asked to pause. Version 12: the
 /// listeners the computers report and the ports pre-granted on them, who granted each port, the
 /// generation an open names, whether a close must hold, and where the search for a free port of
 /// your Mac starts. Version 11: the
@@ -34,11 +35,12 @@ const State = state_mod.State;
 /// held request names. Version 8: the computers' rules and open asks, and a computer's asking on
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
-pub const state_format_version: u16 = 12;
-pub const state_formats_read = [_]u16{ 11, 12 };
+pub const state_format_version: u16 = 13;
+pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The format of a slot of the log this build writes, and the ones it reads.
-/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
-/// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
+/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a
+/// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
+/// listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
 /// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary a
 /// driver's result carries.
@@ -115,6 +117,41 @@ pub fn resealState(bytes: []u8) void {
     bytes[s_checksum..][0..32].* = sum;
 }
 
+/// Encodes `state` in saved state format 12 (prior to why a computer is paused), for migration tests
+/// and round-trip checks.
+pub fn encodeStateV12(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (buf.len < state_header_size) return error.NoSpace;
+    var w: api.BufferWriter = .{ .buf = buf[state_header_size..] };
+    inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
+        switch (comptime sinceV12(name)) {
+            .computers => try api.encodeListUncaused(&w, &state.computers),
+            .ring => try state.ring.encodeWireWith(&w, api.encodeEventRecordV9),
+            .same => try api.encode(&w, F, &@field(state, name)),
+        }
+    }
+    return writeStateHeader(state, save, 12, buf, w.pos);
+}
+
+/// What format 13 changed of a state's field `name`: a computer's row, and the events of the ring.
+fn sinceV12(comptime name: []const u8) enum { computers, ring, same } {
+    if (std.mem.eql(u8, name, "computers")) return .computers;
+    if (std.mem.eql(u8, name, "ring")) return .ring;
+    return .same;
+}
+
+fn decodeStateBodyV12(body: []const u8, out: *State) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = body };
+    inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
+        switch (comptime sinceV12(name)) {
+            .computers => try api.decodeListUncaused(&r, &out.computers),
+            .ring => try out.ring.decodeWireWith(&r, api.decodeEventRecordV9),
+            .same => try api.decodeInto(F, &r, &@field(out, name)),
+        }
+    }
+    try r.finish();
+}
+
 /// Encodes `state` in saved state format 11 (prior to listeners and port pre-grants), for
 /// migration tests and round-trip checks.
 pub fn encodeStateV11(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
@@ -125,9 +162,10 @@ pub fn encodeStateV11(state: *const State, save: u64, buf: []u8) api.EncodeError
 }
 
 const v11_head = [_][]const u8{ "history", "last_input", "awake_ns", "next", "next_ask_line" };
-const v11_mid = [_][]const u8{ "computers", "secrets", "attachments", "links" };
+const v11_mid = [_][]const u8{ "secrets", "attachments", "links" };
 const v11_tail = [_][]const u8{ "failed_checkpoints", "secret_digests", "computer_marks", "holders", "rules", "ask_lines", "ask_times", "ask_gather_ns", "extensions", "extension_staging" };
-const v8_proj_head = [_][]const u8{ "history", "seq", "computers", "secrets", "attachments", "links" };
+const v8_proj_head = [_][]const u8{ "history", "seq" };
+const v8_proj_mid = [_][]const u8{ "secrets", "attachments", "links" };
 const v8_proj_tail = [_][]const u8{ "operations", "rules", "ask_lines", "extensions" };
 
 fn encodeFields(w: *api.BufferWriter, comptime T: type, value: *const T, comptime fields: []const []const u8) api.EncodeError!void {
@@ -141,6 +179,7 @@ fn decodeFields(r: *api.Reader, comptime T: type, out: *T, comptime fields: []co
 fn encodeStateBodyV11(w: *api.BufferWriter, state: *const State) api.EncodeError!void {
     try encodeFields(w, State, state, &v11_head);
     try api.encode(w, @FieldType(State, "sessions"), &state.sessions);
+    try api.encodeListUncaused(w, &state.computers);
     try encodeFields(w, State, state, &v11_mid);
     try api.encode(w, u16, &state.ports.len);
     for (state.ports.constSlice()) |*p| try api.encodePortRowV8(w, p);
@@ -249,6 +288,7 @@ fn decodeStateBodyV11(body: []const u8, out: *State) api.DecodeError!void {
             if (!api.replyIsV8(&last.reply)) return error.InvalidTag;
         }
     }
+    try api.decodeListUncaused(&r, &out.computers);
     try decodeFields(&r, State, out, &v11_mid);
     const ports_len = try r.int(u16);
     if (ports_len > limits.ports) return error.TooLong;
@@ -268,11 +308,37 @@ fn decodeStateBodyV11(body: []const u8, out: *State) api.DecodeError!void {
     try r.finish();
 }
 
+/// Encodes `proj` in protocol v9 `Projection` layout: a computer paused by its helper does not say
+/// why.
+pub fn encodeProjectionV9(proj: *const projection.Projection, buf: []u8) api.EncodeError![]u8 {
+    var w: api.BufferWriter = .{ .buf = buf };
+    inline for (@typeInfo(projection.Projection).@"struct".field_names, @typeInfo(projection.Projection).@"struct".field_types) |name, F| {
+        if (comptime std.mem.eql(u8, name, "computers")) {
+            try api.encodeListUncaused(&w, &proj.computers);
+        } else try api.encode(&w, F, &@field(proj, name));
+    }
+    return w.written();
+}
+
+/// Decodes a protocol v9 `Projection`.
+pub fn decodeProjectionV9(bytes: []const u8, out: *projection.Projection) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = bytes };
+    inline for (@typeInfo(projection.Projection).@"struct".field_names, @typeInfo(projection.Projection).@"struct".field_types) |name, F| {
+        if (comptime std.mem.eql(u8, name, "computers")) {
+            try api.decodeListUncaused(&r, &out.computers);
+        } else try api.decodeInto(F, &r, &@field(out, name));
+    }
+    try r.finish();
+}
+
 /// Encodes `proj` in protocol v8 `Projection` layout (v8 `PortRow`, skipping `.preview` ports,
 /// omitting `listeners` and `port_grants`).
 pub fn encodeProjectionV8(proj: *const projection.Projection, buf: []u8) api.EncodeError![]u8 {
     var w: api.BufferWriter = .{ .buf = buf };
     try encodeFields(&w, projection.Projection, proj, &v8_proj_head);
+    try api.encodeListUncaused(&w, &proj.computers);
+    try encodeFields(&w, projection.Projection, proj, &v8_proj_mid);
     var port_count: u16 = 0;
     for (proj.ports.constSlice()) |*p| {
         if (api.portKindIsV8(p.kind)) port_count += 1;
@@ -290,6 +356,8 @@ pub fn decodeProjectionV8(bytes: []const u8, out: *projection.Projection) api.De
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: api.Reader = .{ .bytes = bytes };
     try decodeFields(&r, projection.Projection, out, &v8_proj_head);
+    try api.decodeListUncaused(&r, &out.computers);
+    try decodeFields(&r, projection.Projection, out, &v8_proj_mid);
     const port_count = try r.int(u16);
     if (port_count > limits.ports) return error.TooLong;
     out.ports.len = port_count;
@@ -320,7 +388,7 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
         };
     } else {
-        decodeStateBodyV11(body, out) catch |err| switch (err) {
+        (if (format == 12) decodeStateBodyV12(body, out) else decodeStateBodyV11(body, out)) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
         };
     }
@@ -853,6 +921,46 @@ test "v11 state with ports, port operations, and port_opening events migrates cl
     const v7_obs: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = comp, .helper_gen = 2, .listeners = .{} } } };
     const bad_v6 = try encodeSlotV6(.{ .input = 6, .save = 3, .history = st.history, .wall_ns = 1, .awake_ns = 1 }, &v7_obs, &slot_buf);
     try testing.expectError(error.LogDamaged, decodeSlot(bad_v6, &decoded_body));
+}
+
+test "a state of format 12 is read, and a computer it holds paused does not say why" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    const c = &st.computers.items[2];
+    c.state = .paused;
+    c.pause_cause = .disk_full;
+    _ = try st.ring.append(&.{ .computer_state = .{ .computer = c.id, .state = .paused, .pause_cause = .disk_full } });
+    st.ring.markEnd();
+    try st.check();
+
+    _ = try decodeState(try encodeState(st, 3, buf), back);
+    try testing.expectEqual(api.PauseCause.disk_full, back.computers.items[2].pause_cause.?);
+
+    const v12 = try encodeStateV12(st, 3, buf);
+    const saved = try decodeState(v12, back);
+    try testing.expectEqual(@as(u16, 12), saved.format_version);
+    try testing.expectEqual(api.ComputerState.paused, back.computers.items[2].state);
+    try testing.expectEqual(null, back.computers.items[2].pause_cause);
+    try testing.expectEqual(st.listeners.len, back.listeners.len);
+    try testing.expectEqual(st.operations.len, back.operations.len);
+    try back.check();
+
+    const proj = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj);
+    const proj_back = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj_back);
+    proj.fill(st);
+    inline for (.{ encodeProjectionV9, encodeProjectionV8 }, .{ decodeProjectionV9, decodeProjectionV8 }) |encodeOlder, decodeOlder| {
+        try decodeOlder(try encodeOlder(proj, buf), proj_back);
+        try testing.expectEqual(api.ComputerState.paused, proj_back.computers.items[2].state);
+        try testing.expectEqual(null, proj_back.computers.items[2].pause_cause);
+        try proj_back.check();
+    }
 }
 
 test "a slot of an older format is read, and never with an observation that format does not have" {

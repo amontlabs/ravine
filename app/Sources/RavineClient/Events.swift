@@ -321,7 +321,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":9,"events":[...]}`.
+    /// `{"v":10,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

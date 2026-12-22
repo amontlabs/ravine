@@ -106,7 +106,7 @@ pub const Projection = struct {
             // of it.
             .files_imported => {},
             .computer_added => |*e| {
-                comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 16) {
+                comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 17) {
                     @compileError("update computer_added in-place init for ComputerRow fields");
                 };
                 if (self.computers.isFull()) return error.TableFull;
@@ -127,9 +127,14 @@ pub const Projection = struct {
                 row.ask_unlisted = false;
                 row.ask_revision = 0;
                 row.services.len = 0;
+                row.pause_cause = null;
                 self.computers.len += 1;
             },
-            .computer_state => |e| (try self.computer(e.computer)).state = e.state,
+            .computer_state => |e| {
+                const c = try self.computer(e.computer);
+                c.state = e.state;
+                c.pause_cause = e.pause_cause;
+            },
             .computer_dropped => |e| {
                 try remove(&self.computers, e.computer);
                 meta.removeWhereComputer(&self.attachments, e.computer);

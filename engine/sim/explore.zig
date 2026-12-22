@@ -2047,6 +2047,8 @@ const Moves = struct {
             // The current helper of each computer holds it paused, for a full disk; or the one before
             // it did.
             .computer_paused => for (state.computers.constSlice()) |*c| {
+                // An older helper does not say why.
+                try m.add(.{ .observation = .{ .computer_paused = .{ .computer = c.id, .helper_gen = c.helper_gen, .cause = null } } });
                 for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
                     try m.add(.{ .observation = .{ .computer_paused = .{ .computer = c.id, .helper_gen = helper_gen, .cause = .disk_full } } });
                 }

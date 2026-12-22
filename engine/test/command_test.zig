@@ -1659,6 +1659,59 @@ test "network list-hosts and computers get show the services of your Mac a compu
     try r.stop(gpa);
 }
 
+test "computers list and computers get say why a computer is paused that nobody asked to pause, as JSON lines and as text" {
+    var tmp = try support.TmpDir.make("cmd-cause");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+
+    const main = int(dataOf(try live.one("computers", "setup", &.{ "main", "closed" })), "computer");
+    const m = num(&b1, main);
+    try support.waitIdle(d);
+    _ = try live.one("computers", "start", &.{m});
+    try support.waitIdle(d);
+    // Paused by you: it says no more than that.
+    _ = try live.one("computers", "pause", &.{m});
+    try support.waitIdle(d);
+    try testing.expect((try live.one("computers", "get", &.{m})).get("pause_cause").? == .null);
+    try expectHolds(try live.text("computers", "get", &.{m}), "pause_cause        none\n");
+    _ = try live.one("computers", "resume", &.{m});
+    try support.waitIdle(d);
+
+    try mock.observe(.{ .computer_paused = .{ .computer = @fromBackingInt(@intCast(main)), .helper_gen = 1, .cause = .disk_full } });
+    var backoff: support.Backoff = .{};
+    const from = sys.tryAwakeNs() catch 0;
+    while (!std.mem.eql(u8, str(try live.one("computers", "get", &.{m}), "state"), "paused")) {
+        if ((sys.tryAwakeNs() catch 0) -| from >= 5 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
+    }
+    try testing.expectEqualStrings("disk_full", str(try live.one("computers", "get", &.{m}), "pause_cause"));
+    try expectHolds(try live.text("computers", "get", &.{m}), "pause_cause        disk_full\n");
+    const listed = try live.lines("computers", "list", &.{});
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("disk_full", str(listed[0], "pause_cause"));
+    const text = try live.text("computers", "list", &.{});
+    try expectHolds(text, "pause_cause\n");
+    try expectHolds(text, "disk_full\n");
+
+    // Resumed as any other, once there is room.
+    _ = try live.one("computers", "resume", &.{m});
+    try support.waitIdle(d);
+    try testing.expect((try live.one("computers", "get", &.{m})).get("pause_cause").? == .null);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "an extension whose manifest left the store while the engine was down is removed from where it is installed, disabled" {
     var tmp = try support.TmpDir.make("cmd-ext-missing");
     defer tmp.remove();

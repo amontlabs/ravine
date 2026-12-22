@@ -134,7 +134,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .stale_answer_ignored = .{ .kind = .safety, .says = "A link asked for or an exit told by a helper of another generation than the computer's current one changes nothing." },
     .ask_lines_follow_the_helper = .{ .kind = .safety, .says = "A request the current helper of a computer that listens holds opens one line of its ask, or joins the open line of its fingerprint; a yes spent closes the line of its number; a hold that ends at Ravine's limit, by its program or by a stop leaves its held line not answered; each change takes the computer's next ask revision, and nothing else changes." },
     .dead_helper_never_shown_alive = .{ .kind = .safety, .says = "Once the current helper of a computer is seen gone, the computer is stopped at once, or, held by an operation, once that operation ends: never running, paused or not observed." },
-    .pause_seen_lands = .{ .kind = .safety, .says = "The word of a computer's current helper that it holds the computer paused shows one paused that was shown running with no operation holding it, and changes nothing else; any other word of a pause changes nothing." },
+    .pause_seen_lands = .{ .kind = .safety, .says = "The word of a computer's current helper that it holds the computer paused shows one paused that was shown running with no operation holding it, gives one shown paused the cause it lacks, and changes nothing else; any other word of a pause changes nothing." },
     .delete_converges = .{ .kind = .safety, .says = "A deletion asks every computer that may hold the secret to wipe it; while it is under way the secret is attached nowhere and held only where it wipes it; and it ends done only with no holder and no attachment of it left." },
     .restore_swaps_only_after_its_save = .{ .kind = .safety, .says = "A restore's swap is asked of a driver only once its save is taken." },
     .restored_disk_is_the_checkpoint = .{ .kind = .safety, .says = "A restore that ends done leaves its computer at the checkpoint it restored, gone back to it." },
@@ -2672,12 +2672,15 @@ fn pauseSeenLands(t: *const Transition, its_case: *bool) ?[]const u8 {
     if (was.helper_gen != p.helper_gen or was.op != null) return changedAs(t, &empty_change);
     switch (was.state) {
         .running => {},
-        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => return changedAs(t, &empty_change),
+        // A computer paused already takes the cause it lacks, and never loses the one it has.
+        .paused => if (p.cause == null or was.pause_cause != null) return changedAs(t, &empty_change),
+        .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return changedAs(t, &empty_change),
     }
     its_case.* = true;
     const c = freshChange();
     c.computer = p.computer;
     c.state = .paused;
+    c.cause = .{ .now = p.cause };
     return changedAs(t, c);
 }
 
@@ -4170,6 +4173,8 @@ const Change = struct {
     /// The computer whose row changes, then each thing that changes of it.
     computer: ?ids.ComputerId = null,
     state: ?api.ComputerState = null,
+    /// Why it is paused, when the input gives or takes it by itself; otherwise its state does.
+    cause: union(enum) { by_state, now: ?api.PauseCause } = .by_state,
     checkpoint: ?ids.CheckpointId = null,
     /// Of the checkpoint reached: whether it was just taken, and the label it was asked for with.
     checkpoint_taken: bool = false,
@@ -5187,10 +5192,24 @@ fn computerIs(t: *const Transition, c: *const Change, ask: ?*const AskModel, was
             } else was.ask_unlisted,
             .ask_revision => now.ask_revision == (if (ask) |m| m.revisionOf(was) else was.ask_revision),
             .services => servicesChangedAs(&was.services, &now.services, c.service_granted, c.service_revoked),
+            .pause_cause => same.eql(?api.PauseCause, &now.pause_cause, &causeAfter(c, was)),
         };
         if (!ok) return false;
     }
     return true;
+}
+
+/// Why computer `was` is paused after what `c` changes of it: a pause nobody asked for keeps its
+/// cause through what may fail and put it back, and no other state has one.
+fn causeAfter(c: *const Change, was: *const api.ComputerRow) ?api.PauseCause {
+    switch (c.cause) {
+        .now => |cause| return cause,
+        .by_state => {},
+    }
+    return switch (c.state orelse return was.pause_cause) {
+        .paused, .resuming, .stopping, .restoring => was.pause_cause,
+        .setting_up, .stopped, .starting, .running, .pausing, .dropping, .not_observed => null,
+    };
 }
 
 /// The parts an install or an enable taken in by the input adds.
@@ -5294,6 +5313,7 @@ fn newComputerIs(t: *const Transition, new: *const NewComputer, now: *const api.
             .ask_revision => now.ask_revision == 0,
             // Nor any service: a fork is granted none of its source's (`ForkNeverInheritsGrant`).
             .services => now.services.len == 0,
+            .pause_cause => now.pause_cause == null,
         };
         if (!ok) return false;
     }
@@ -5729,7 +5749,10 @@ fn tells(t: *const Transition, c: *const Change, ask: ?*const AskModel) bool {
     });
     if (c.removed) |computer| told.next(.{ .computer_dropped = .{ .computer = computer } });
     if (c.computer) |computer| {
-        if (c.state) |state| told.next(.{ .computer_state = .{ .computer = computer, .state = state } });
+        if (c.state) |state| {
+            const was = rowOf(&t.before.computers, computer) orelse return false;
+            told.next(.{ .computer_state = .{ .computer = computer, .state = state, .pause_cause = causeAfter(c, was) } });
+        }
         if (c.checkpoint) |checkpoint| {
             // A fork that has no checkpoint of its own yet is at the one it was made from.
             const parent: ?ids.CheckpointId = if (rowOf(&t.before.computers, computer)) |was| was.last_checkpoint orelse was.parent_checkpoint else null;
@@ -6625,6 +6648,8 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             if (swapRan(&w, moved)) {
                 c.helper_gen = w.helper_gen;
                 c.listeners = listenersCleared(before, w.computer);
+                // What paused the machine it replaced says nothing of the new one.
+                c.cause = .{ .now = null };
             }
             c.state = land(exited, to);
             // A computer left stopped holds no secret's value, and nothing of its run.
@@ -7170,6 +7195,8 @@ pub const Planted = enum {
     pause_seen_shown_running,
     /// A pause lands on a computer an operation holds.
     pause_lands_under_an_operation,
+    /// A word of a pause that does not say why takes the cause from a computer that has one.
+    pause_cause_forgotten,
     swap_before_save,
     restored_elsewhere,
     fork_of_a_source_being_restored,
@@ -7236,7 +7263,7 @@ pub fn caughtBy(fault: Planted) Law {
         .dead_helper_shown_running => .dead_helper_never_shown_alive,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .delete_converges,
         .dead_helper_running_after_its_operation => .dead_helper_never_shown_alive,
-        .pause_seen_shown_running, .pause_lands_under_an_operation => .pause_seen_lands,
+        .pause_seen_shown_running, .pause_lands_under_an_operation, .pause_cause_forgotten => .pause_seen_lands,
         .swap_before_save => .restore_swaps_only_after_its_save,
         .restored_elsewhere => .restored_disk_is_the_checkpoint,
         .fork_of_a_source_being_restored => .fork_holds_its_source,
@@ -7364,6 +7391,7 @@ pub fn plant(fault: Planted, b: *Bench) void {
         .dead_helper_running_after_its_operation => state.computers.items[0].state = .running,
         .pause_seen_shown_running => state.computers.items[0].state = .running,
         .pause_lands_under_an_operation => state.computers.items[0].state = .paused,
+        .pause_cause_forgotten => state.computers.items[0].pause_cause = null,
         // The swap is asked with the save.
         .swap_before_save => {
             const op = &state.operations.items[state.operations.len - 1];
@@ -7503,7 +7531,7 @@ pub fn plantedIn(fault: Planted) Where {
         .dead_helper_shown_running => .transition,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .transition,
         .dead_helper_running_after_its_operation => .transition,
-        .pause_seen_shown_running, .pause_lands_under_an_operation => .transition,
+        .pause_seen_shown_running, .pause_lands_under_an_operation, .pause_cause_forgotten => .transition,
         .swap_before_save => .transition,
         .restored_elsewhere => .transition,
         .fork_of_a_source_being_restored => .transition,
@@ -7695,13 +7723,14 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
                 error.TooLong => return error.InvalidInput,
             }) });
         },
-        .pause_seen_shown_running, .pause_lands_under_an_operation => {
+        .pause_seen_shown_running, .pause_lands_under_an_operation, .pause_cause_forgotten => {
             const computer = try setUp(b, name);
             _ = try b.call(.{ .computers_start = .{ .computer = computer } });
             try b.drive(.ok);
             // A checkpoint holds a computer that runs.
             if (fault == .pause_lands_under_an_operation) _ = try b.call(.{ .checkpoints_create = .{ .computer = computer, .label = null } });
             try b.observe(.{ .computer_paused = .{ .computer = computer, .helper_gen = 1, .cause = .disk_full } });
+            if (fault == .pause_cause_forgotten) try b.observe(.{ .computer_paused = .{ .computer = computer, .helper_gen = 1, .cause = null } });
         },
         .dead_helper_running_after_its_operation => {
             const computer = try setUp(b, name);
@@ -8070,7 +8099,7 @@ test "every fault planted in a transition is caught by its law, and the same tra
         try testing.expect(b.check() != null);
         caught += 1;
     }
-    try testing.expectEqual(@as(usize, 45), caught);
+    try testing.expectEqual(@as(usize, 46), caught);
 }
 
 test "a port of your Mac refused as busy moves the next open to another, and every law holds" {

@@ -75,6 +75,8 @@ pub const InvariantError = error{
     /// other way round, or names a source that is not older than itself: a computer set up from
     /// nothing names neither, and a fork names both, and a computer that was there before it.
     ParentCheckpointWrong,
+    /// A computer says why it is paused, and is in no state that keeps it.
+    PauseCauseWrong,
     /// An operation under way restores or forks a checkpoint that failed, or that another
     /// operation is still making.
     CheckpointUnusable,
@@ -571,6 +573,9 @@ fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
         try hostsUnique(c.hosts.constSlice());
         try hostsUnique(c.read_hosts.constSlice());
         try checkServices(c);
+        // Why a computer is paused is said of one that is, or that a failed operation puts back so
+        // (`CauseOfAPause`).
+        if (c.pause_cause != null and !moves.keepsPauseCause(c.state)) return error.PauseCauseWrong;
     }
 }
 
@@ -1493,7 +1498,7 @@ fn passed(result: InvariantError!void) bool {
         error.HostPortNotUnique, error.HostPortOutOfRange, error.GuestPortNotUnique => return false,
         error.ComputerHeldWrongly, error.OperationRacesSetupOrDrop, error.OperationsRace, error.OperationCannotFinish => return false,
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
-        error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
+        error.ParentCheckpointWrong, error.PauseCauseWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
         error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong, error.ImportNotHeld, error.ServiceGrantWrong => return false,
         error.ListenerWrong, error.GrantWrong, error.PortNotGranted, error.ListenerNotOpened => return false,
@@ -1629,6 +1634,7 @@ pub const Planted = enum {
     counter_went_back,
     fork_with_no_parent,
     setup_with_a_parent,
+    running_computer_says_why_it_is_paused,
     fork_of_itself,
     fork_of_a_computer_never_made,
     two_forks_of_each_other,
@@ -1695,6 +1701,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .link_from_the_future => error.FromTheFuture,
         .counter_went_back => error.WentBackwards,
         .fork_with_no_parent, .setup_with_a_parent, .fork_of_itself, .two_forks_of_each_other => error.ParentCheckpointWrong,
+        .running_computer_says_why_it_is_paused => error.PauseCauseWrong,
         .fork_made_from_another_source, .fork_made_from_another_checkpoint => error.ComputerHeldWrongly,
         .restore_of_a_failed_checkpoint, .restore_of_a_checkpoint_being_made, .restore_of_its_own_save_being_taken => error.CheckpointUnusable,
         .acked_past_the_policy, .narrowing_past_the_policy, .operation_of_a_policy_not_asked => error.EpochAhead,
@@ -1755,7 +1762,7 @@ fn appendFixtureComputer(
     policy_epoch: u64,
     acked_epoch: u64,
 ) *api.ComputerRow {
-    comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 16) {
+    comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 17) {
         @compileError("update appendFixtureComputer for ComputerRow fields");
     };
     const row = &state.computers.items[state.computers.len];
@@ -1775,6 +1782,7 @@ fn appendFixtureComputer(
     row.ask_unlisted = false;
     row.ask_revision = 0;
     row.services.len = 0;
+    row.pause_cause = null;
     state.computers.len += 1;
     return row;
 }
@@ -2031,6 +2039,7 @@ pub fn plant(state: *State, fault: Planted) void {
         .counter_went_back => state.next.checkpoint -= 1,
         .fork_with_no_parent => computers[2].parent_checkpoint = null,
         .setup_with_a_parent => computers[0].parent_checkpoint = computers[1].parent_checkpoint,
+        .running_computer_says_why_it_is_paused => computers[0].pause_cause = .disk_full,
         .fork_of_itself => computers[2].parent_computer = computers[2].id,
         .fork_of_a_computer_never_made => computers[2].parent_computer = nowhere,
         .two_forks_of_each_other => {

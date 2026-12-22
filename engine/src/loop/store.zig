@@ -918,7 +918,7 @@ noinline fn encodeSealed(req: *const engine.api.SealedRequest, buf: []u8) ![]u8 
     return engine.api.encodeToBuffer(engine.api.SealedRequest, req, buf);
 }
 
-test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13 and layout 2 fail closed" {
+test "a v11 saved state and v6 log slot migrate cleanly to today's format on disk while a newer one and layout 2 fail closed" {
     const api = engine.api;
     const ids = core.ids;
 
@@ -1039,7 +1039,7 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
     };
 
     // Reopen Store: must decode v11 + replay v6 slot, report migrated == true, preserve all state,
-    // and atomically persist a v12 checkpoint to state.b!
+    // and atomically persist a checkpoint of today's format to state.b!
     const expected_event_seq: u64 = blk: {
         var dir = try datadir.openWithSys(&ops, "/data");
         defer dir.release();
@@ -1057,14 +1057,14 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
         try testing.expectEqual(@as(u16, 1), store.state.operations.len);
         try store.state.check();
 
-        // Confirm the freshly persisted checkpoint (state.b, save 6) is written in v12!
+        // Confirm the freshly persisted checkpoint (state.b, save 6) is written in today's format!
         const persisted = sim.contents("/data/engine/state.b").?;
         try testing.expectEqual(codec.state_format_version, std.mem.readInt(u16, persisted[8..10], .little));
         try testing.expectEqual(@as(u64, 6), std.mem.readInt(u64, persisted[64..72], .little));
         break :blk store.state.ring.last;
     };
 
-    // Reopen a second time: loads the v12 checkpoint directly (`migrated == false`), preserving everything.
+    // Reopen a second time: loads that checkpoint directly (`migrated == false`), preserving everything.
     {
         var dir = try datadir.openWithSys(&ops, "/data");
         defer dir.release();
@@ -1079,11 +1079,11 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
         try testing.expect(store.state.computers.items[0].last_checkpoint != null);
     }
 
-    // Newer state format (v13) with valid checksum fails closed with error.VersionUnsupported.
+    // A newer state format with valid checksum fails closed with error.VersionUnsupported.
     {
         const latest = try testing.allocator.dupe(u8, sim.contents("/data/engine/state.a").?);
         defer testing.allocator.free(latest);
-        std.mem.writeInt(u16, latest[8..10], 13, .little);
+        std.mem.writeInt(u16, latest[8..10], codec.state_format_version + 1, .little);
         codec.resealState(latest);
         try ops.writeFileAtomic("/data/engine", "state.a", latest);
         var dir = try datadir.openWithSys(&ops, "/data");

@@ -1766,7 +1766,7 @@ fn portView(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_di
     defer r.deinit(gpa);
     var view: PortView = .{};
     // One line per port opened, per listener reported and per pre-grant:
-    // `{"v":9,"kind":"port"|"listener"|"grant","data":{…}}`.
+    // `{"v":10,"kind":"port"|"listener"|"grant","data":{…}}`.
     var lines = std.mem.splitScalar(u8, r.stdout, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");

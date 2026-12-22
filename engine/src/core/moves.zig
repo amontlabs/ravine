@@ -223,6 +223,15 @@ pub fn pauseSeen(state: api.ComputerState) Pause {
     return pauses.get(state);
 }
 
+/// Whether a computer in `state` keeps why it is paused: it is, or an operation on it that may fail
+/// would put it back so.
+pub fn keepsPauseCause(state: api.ComputerState) bool {
+    return switch (state) {
+        .paused, .resuming, .stopping, .restoring => true,
+        .setting_up, .stopped, .starting, .running, .pausing, .dropping, .not_observed => false,
+    };
+}
+
 /// Whether a helper may run in a computer in `state`.
 pub fn mayRun(state: api.ComputerState) bool {
     return switch (state) {
