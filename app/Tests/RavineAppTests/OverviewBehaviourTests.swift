@@ -257,7 +257,7 @@ import Testing
                 "answer": NSNull(), "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 0,
             ])
         }
-        #expect(WaitingRequests.held([ask(1, 1, "held"), ask(1, 2, "held"), ask(1, 3, "not_answered"), ask(2, 1, "held")]) == [1: 2, 2: 1])
+        #expect([ask(1, 1, "held"), ask(1, 2, "held"), ask(1, 3, "not_answered"), ask(2, 1, "held")].heldByComputer == [1: 2, 2: 1])
     }
 
     // MARK: Restoring

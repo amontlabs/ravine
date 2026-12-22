@@ -713,7 +713,7 @@ struct OverviewWorkbenchModel: Equatable {
         // Gather checkpoints & timestamps per computer first so we can sort tree siblings by start time.
         var checkpointsByComputer: [UInt64: [CheckpointRow]] = [:]
         var allCheckpointsById: [UInt64: CheckpointRow] = [:]
-        let held = WaitingRequests.held(store.projection?.askLines ?? [])
+        let held = store.heldRequests
         var startByComputer: [UInt64: Int64] = [:]
         var endByComputer: [UInt64: Int64] = [:]
 
@@ -2226,16 +2226,6 @@ final class OverviewTimelineCanvasNSView: NSView {
 
 /// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
 /// refused or is wrong. Nothing for a computer that needs nothing.
-/// The requests that wait for your answer.
-enum WaitingRequests {
-    /// How many each computer holds now: one that ended unanswered, or is answered, waits no more.
-    static func held(_ lines: [AskLineRow]) -> [UInt64: Int] {
-        lines.reduce(into: [:]) { counts, line in
-            if line.status == .held { counts[line.computer, default: 0] += 1 }
-        }
-    }
-}
-
 struct OverviewLaneAlerts: Equatable {
     struct Alert: Equatable, Hashable {
         let tone: AlertChip.Tone
