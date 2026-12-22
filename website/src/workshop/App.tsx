@@ -44,6 +44,8 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   const [featSearch, setFeatSearch] = useState('');
 
   const notes = useNotes(loadNotes);
+  const routeRef = useRef(route);
+  routeRef.current = route;
 
   const updateRoute = useCallback((next: RouteState, push = false) => {
     setRoute(next);
@@ -63,6 +65,9 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   // Takes the page's address as the route, opening the row it names.
   const readAddress = useCallback(() => {
     const parsed = parseRoute(window.location.hash, plan);
+    // A search typed since would stand over the view this address names.
+    const shown = routeRef.current;
+    if (parsed.area !== shown.area || parsed.lens !== shown.lens || parsed.openKey !== shown.openKey) setFeatSearch('');
     lastScrolledTargetRef.current = null;
     setRoute(parsed);
     const key = parsed.openKey;
@@ -92,6 +97,24 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
       window.removeEventListener('popstate', sync);
     };
   }, [active, readAddress]);
+
+  // "Skip to content" moves the keyboard to the page without following its own `#main`, which reads here as the
+  // address of the whole plan.
+  useEffect(() => {
+    if (!active) return;
+    const skip = (event: MouseEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.skip-link')) return;
+      const main = document.getElementById('main');
+      if (!main) return;
+      event.preventDefault();
+      main.tabIndex = -1;
+      main.focus({ preventScroll: true });
+      // What the link would have scrolled to on its own, clear of the header (`scroll-padding-top`).
+      main.scrollIntoView?.({ block: 'start' });
+    };
+    document.addEventListener('click', skip);
+    return () => document.removeEventListener('click', skip);
+  }, [active]);
 
   useEffect(() => {
     if (!active || typeof document === 'undefined') return;

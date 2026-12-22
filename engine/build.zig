@@ -101,6 +101,7 @@ const modules = [_]Mod{
     .{ .name = "test_server_oom", .root = "test/server_oom_test.zig", .imports = &suite_imports, .step = "test-server-oom", .about = "The server on its socket: every allocation of every step it takes, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .tested = false, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &(suite_imports ++ [_][]const u8{"recipes"}), .ravine_bin = true, .step = "test-command", .about = "The ravine command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
+    .{ .name = "test_older_log", .root = "test/older_log_test.zig", .imports = &.{ "engine", "io", "loop" }, .tested = false, .step = "test-older-log", .about = "The logs an older build wrote replay to what that build held" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .tested = false, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage", "matcher" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
     .{ .name = "test_extension_rules", .root = "test/extension_rules_test.zig", .imports = &.{ "engine", "io", "drivers", "client", "support", "extensions", "helper_daemon", "helper_runner", "boundary", "storage" }, .tested = false, .step = "test-extension-rules", .about = "The shipped model extensions' rules installed together on one computer through a live engine, in its lease, and decided by the boundary" },
@@ -111,7 +112,7 @@ const modules = [_]Mod{
     .{ .name = "acceptance_linux", .root = "test/acceptance/linux_acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness", "helper_runner" }, .tested = false },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .tested = false, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
-    .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
+    .{ .name = "bench", .root = "test/read_bench.zig", .imports = &(suite_imports ++ [_][]const u8{"storage"}), .tested = false },
     // Grouped fast test roots for `zig build test` (preserving every standalone `test-*` step above).
     .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers" } },
     .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes" } },
@@ -335,7 +336,7 @@ pub fn build(b: *std.Build) void {
     const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
     const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });
     const run_sim = b.addRunArtifact(sim_exe);
-    run_sim.addArgs(&sim_args);
+    passSimArgs(run_sim, &sim_args);
     b.step("sim", "Run the simulator over a range of seeds").dependOn(&run_sim.step);
     const engine_tiny = engineModule(b, target, optimize, .tiny, strip);
     const sim_tiny_mod = b.createModule(.{
@@ -346,7 +347,7 @@ pub fn build(b: *std.Build) void {
     });
     const sim_tiny_exe = b.addExecutable(.{ .name = "sim-tiny", .root_module = sim_tiny_mod });
     const run_sim_tiny = b.addRunArtifact(sim_tiny_exe);
-    run_sim_tiny.addArgs(&sim_args);
+    passSimArgs(run_sim_tiny, &sim_args);
     b.step("sim-tiny", "Run the simulator with the tiny limits, which fill every table").dependOn(&run_sim_tiny.step);
 
     // The loop's simulator: every call of the scripted history, then random histories and the
@@ -355,7 +356,7 @@ pub fn build(b: *std.Build) void {
     const run_loop_sim = b.addRunArtifact(loop_sim_exe);
     const loop_steps = b.option(u64, "loop_steps", "Steps of each random history of the loop's simulator (default 2000)") orelse 2000;
     const stride = b.option(u64, "stride", "The loop's simulator strikes every stride-th call of its scripted history (default 1)") orelse 1;
-    run_loop_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
+    passSimArgs(run_loop_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
     b.step("loop-sim", "Run the loop's simulator: every call of its history struck, random histories, the secret's two values").dependOn(&run_loop_sim.step);
 
     // The matcher's simulator: the kernel ring, the disk source, the boundary and the matcher,
@@ -363,7 +364,7 @@ pub fn build(b: *std.Build) void {
     const matcher_sim_exe = b.addExecutable(.{ .name = "matcher-sim", .root_module = moduleOf(made, "matcher_sim") });
     const run_matcher_sim = b.addRunArtifact(matcher_sim_exe);
     const matcher_steps = b.option(u64, "matcher_steps", "Steps of each history of the matcher's simulator (default 400)") orelse 400;
-    run_matcher_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 64)}), b.fmt("{d}", .{matcher_steps}) });
+    passSimArgs(run_matcher_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 64)}), b.fmt("{d}", .{matcher_steps}) });
     b.step("matcher-sim", "Run the matcher's simulator: MatcherRing's laws over a range of seeds, and every planted fault caught").dependOn(&run_matcher_sim.step);
 
     // The storage's simulator: the delta store, restores, forks and thinning on a simulated
@@ -373,7 +374,7 @@ pub fn build(b: *std.Build) void {
     const run_storage_sim = b.addRunArtifact(storage_sim_exe);
     const storage_seeds = b.option(u64, "storage_seeds", "Seeds of the storage simulator (default 64)") orelse 64;
     const storage_steps = b.option(u64, "storage_steps", "Steps of each random history of the storage's simulator (default 300)") orelse 300;
-    run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
+    passSimArgs(run_storage_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
     b.step("storage-sim", "Run the storage's simulator: every call struck by every crash and a full volume, random histories, and every planted fault caught").dependOn(&run_storage_sim.step);
 
     // The helper world's simulator: random histories with faults, each settled within its
@@ -382,7 +383,7 @@ pub fn build(b: *std.Build) void {
     const run_helper_sim = b.addRunArtifact(helper_sim_exe);
     const helper_seeds = b.option(u64, "helper_seeds", "Seeds of the helper world's simulator (default 300)") orelse 300;
     const helper_steps = b.option(u64, "helper_steps", "Steps of each history of the helper world's simulator (default 400)") orelse 400;
-    run_helper_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
+    passSimArgs(run_helper_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
     b.step("helper-sim", "Run the helper world's simulator: random histories, settles, probes and planted faults").dependOn(&run_helper_sim.step);
 
     // Every simulator concurrently in one build graph (or the subset selected by `-Dsims`).
@@ -481,11 +482,11 @@ pub fn build(b: *std.Build) void {
     const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
     const run_bench = b.addRunArtifact(bench_exe);
-    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup or vault (default reads)") orelse "reads";
-    const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, or secrets `zig build bench` measures with (default 20000)") orelse 20000;
+    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup, vault, secrets, export or first-touch (default reads)") orelse "reads";
+    const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, secrets, or blocks of a disk `zig build bench` measures with (default 20000)") orelse 20000;
     run_bench.addArgs(&.{ bench_mode, b.fmt("{d}", .{bench_n}) });
     run_bench.has_side_effects = true;
-    b.step("bench", "Measure what reads of a large record cost the engine: -Dbench=reads|startup|vault -Dbench_n=<lines|scopes|secrets>").dependOn(&run_bench.step);
+    b.step("bench", "Measure what reads of a large record cost the engine, and what a checkpoint costs the writes after it: -Dbench=reads|startup|vault|secrets|export|first-touch -Dbench_n=<lines|scopes|secrets|blocks>").dependOn(&run_bench.step);
 
     // Compile-check the non-tested harness executables so they never bitrot. `zig build test`
     // depends on this under `prod` when `-Droots` is omitted; `tiny` runs only tests that depend
@@ -641,6 +642,14 @@ fn engineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     });
     mod.addOptions("build_options", options);
     return mod;
+}
+
+/// Runs a simulator with the values of its options, then `--` and what `zig build` was given after
+/// its own `--`, which this script cannot read: `sim/args.zig` lays the second over the first.
+fn passSimArgs(run: *std.Build.Step.Run, options: []const []const u8) void {
+    run.addArgs(options);
+    run.addArg("--");
+    run.addPassthruArgs();
 }
 
 fn moduleOf(made: [modules.len]*std.Build.Module, name: []const u8) *std.Build.Module {

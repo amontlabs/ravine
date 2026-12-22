@@ -120,6 +120,34 @@ extension RavineE2ETests {
             if let failure { throw failure }
         }
 
+        /// Quitting as soon as the app has spawned its engine, before it is connected, leaves no
+        /// engine running.
+        @MainActor @Test func quittingWhileTheEngineStartsLeavesNoneRunning() async throws {
+            if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
+            let folder = try E2EFolder()
+            let launcher = EngineLauncher(config: EngineLaunchConfig(
+                dataDirectory: folder.data,
+                executableDirectory: (try EngineKind.local.path() as NSString).deletingLastPathComponent,
+                environment: ["HOME": ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()],
+                keychainInMemory: true, logPath: folder.root + "/engine.log",
+                startupTimeout: .seconds(10), pollInterval: .milliseconds(25), restartCooldown: .seconds(2)))
+            let store = RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
+                followTimeoutMs: 200, defaults: nil)
+            let fleet = FleetStore(
+                local: store, registry: nil, transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) },
+                cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: false) })
+            store.start()
+            try await waitUntil("the engine is spawned") { launcher.launchCount == 1 }
+            let pid = launcher.runningChildPid
+            launcher.suppressAutoStart()
+            await QuitWork.stopUnconnectedEngine(store: store, fleet: fleet, launcher: launcher, within: .seconds(10))
+            #expect(launcher.runningChildPid == nil && EngineLauncher.isDataDirectoryLockFree(folder.data))
+            if let pid, launcher.runningChildPid != nil { kill(pid, SIGKILL) }
+            if RavineLibrary.isInitialized { #expect(throws: Never.self) { try RavineLibrary.shutdown() } }
+            #expect(throws: Never.self) { try folder.remove() }
+        }
+
         /// With `RAVINE_NO_AUTOSTART_ENGINE=1`, `EngineLauncher` never starts `ravine-engine`.
         @Test func optOutNeverSpawnsEngine() throws {
             if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }

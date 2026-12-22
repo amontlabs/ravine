@@ -236,10 +236,9 @@ public struct ReceiptCut: Hashable, Sendable {
     /// not the computer it was forked from, sends it to the other records. A parent named in
     /// part, one that is the computer itself, or one that is not a number is damage.
     static func origin(record: RecordLog?, of computer: UInt64) -> Origin {
-        guard let added = record?.lines.first(where: { $0.is == .fact && $0.kind.rawValue == "computer_added" }),
-              let parent = ParentField(added.fields["parent_computer"]),
-              let checkpoint = ParentField(added.fields["parent_checkpoint"])
-        else { return .unknown }
+        guard let added = record?.added, let parent = added.parent, let checkpoint = added.checkpoint else {
+            return .unknown
+        }
         switch (checkpoint, parent) {
         case (.none, .absent), (.none, .none):
             return .setUp
@@ -250,8 +249,21 @@ public struct ReceiptCut: Hashable, Sendable {
         }
     }
 
+    /// The two parent fields of a `computer_added` line, nil for one that is damage.
+    struct AddedLine: Equatable, Sendable {
+        let seq: UInt64
+        fileprivate let parent: ParentField?
+        fileprivate let checkpoint: ParentField?
+
+        init(_ line: RecordLine) {
+            seq = line.seq
+            parent = ParentField(line.fields["parent_computer"])
+            checkpoint = ParentField(line.fields["parent_checkpoint"])
+        }
+    }
+
     /// A parent field of a `computer_added` line, as the engine's `idField` reads it.
-    private enum ParentField {
+    fileprivate enum ParentField: Equatable, Sendable {
         case absent
         case none
         case id(UInt64)

@@ -181,6 +181,89 @@ describe('Workshop App', () => {
     expect(loadNotes).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the area in view when "Skip to content" is used', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/workshop#area/core');
+    const skip = document.body.appendChild(Object.assign(document.createElement('a'), { href: '#main', className: 'skip-link' }));
+    const main = document.body.appendChild(Object.assign(document.createElement('main'), { id: 'main' }));
+    render(<App data={REAL_DATA} />, { container: main });
+    const focus = vi.spyOn(main, 'focus');
+    // jsdom scrolls nothing and has no scrollIntoView: the test only hears that it is asked for.
+    const shown = vi.fn();
+    main.scrollIntoView = shown;
+    await user.click(skip);
+    await new Promise((done) => setTimeout(done, 0));
+    // The focus the page gives leaves the scroll where it is.
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+    // The link itself brings the start of the content into sight.
+    expect(shown.mock.calls).toEqual([[{ block: 'start' }]]);
+    expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
+    expect(window.location.hash).toBe('#area/core');
+    expect(document.activeElement).toBe(main);
+    skip.remove();
+    main.remove();
+  });
+
+  it('shows the address it goes back to, not the search typed since', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} />);
+    await user.type(screen.getByLabelText('Search features'), 'fork');
+    window.history.replaceState(null, '', '/workshop#built');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Built' })).toBeInTheDocument());
+    expect(screen.getByLabelText('Search features')).toHaveValue('');
+  });
+
+  it('keeps the keyboard in the page when an open row leads to its area', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('scrollTo', () => {});
+    window.history.replaceState(null, '', '/workshop#built');
+    render(<App data={REAL_DATA} />);
+    await user.click(screen.getByRole('button', { name: /The engine and the programs that follow it/ }));
+    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
+    within(row).getByRole('button', { name: /07 Engine & checks/ }).focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Engine & checks' })));
+  });
+
+  it('leaves no area highlighted once the card that was clicked has gone', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('scrollTo', () => {});
+    render(<App data={REAL_DATA} />);
+    await user.click(document.querySelector('.ws-pillar-cell[data-area="rules"]') as HTMLElement);
+    // The click hands focus to the area's heading a frame later.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Rules & secrets' })));
+    screen.getByRole('button', { name: 'All areas' }).focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(document.querySelectorAll('.ws-pillar-cell')).toHaveLength(7));
+    expect(document.querySelectorAll('.ws-pillar-cell.is-hovered')).toHaveLength(0);
+  });
+
+  it('brings the current area chip back into sight with its strip', async () => {
+    const user = userEvent.setup();
+    // Seven chips of 100 px in a strip 300 px wide, which jsdom does not lay out.
+    vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.parentElement ? [...this.parentElement.children].indexOf(this) * 100 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(100);
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(300);
+    const scrolled = new WeakMap<Element, number>();
+    vi.spyOn(Element.prototype, 'scrollLeft', 'get').mockImplementation(function (this: Element) { return scrolled.get(this) ?? 0; });
+    vi.spyOn(Element.prototype, 'scrollLeft', 'set').mockImplementation(function (this: Element, value: number) { scrolled.set(this, value); });
+    window.history.replaceState(null, '', '/workshop#area/core');
+    const view = render(<App data={REAL_DATA} />);
+    const strip = () => document.querySelector('.ws-area-strip') as HTMLElement;
+    expect(strip().scrollLeft).toBe(600);
+    await user.type(screen.getByLabelText('Search features'), 'x');
+    await user.clear(screen.getByLabelText('Search features'));
+    expect(strip().scrollLeft).toBe(600);
+    // The router takes the page off the document and puts it back: its strip is at the start again.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    strip().scrollLeft = 0;
+    view.rerender(<App data={REAL_DATA} navTick={1} />);
+    expect(strip().scrollLeft).toBe(600);
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);

@@ -128,6 +128,8 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
     case unknown(String)
     case unreadable(String)
     case writeFailed(String)
+    /// The list holds as many servers as `ravine` reads.
+    case full
 
     public var errorDescription: String? {
         switch self {
@@ -139,6 +141,7 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
         case .unknown(let n): "No server \(n)."
         case .unreadable(let why): "hosts.json is unreadable: \(why)"
         case .writeFailed(let why): "hosts.json was not written: \(why)"
+        case .full: "Ravine keeps at most \(HostRegistry.hostsMax) servers. Remove one, then try again."
         }
     }
 }
@@ -169,6 +172,9 @@ public struct HostRegistry: Sendable {
         return bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == UInt8(ascii: "-") }
     }
 
+    /// The most servers `ravine` reads: it refuses a file that names more.
+    public static let hostsMax = 64
+
     public static let reservedNames: Set<String> = ["local", "localhost"]
 
     /// Infers a server name from an SSH destination (`me@devbox.tail.ts.net` -> `devbox`).
@@ -198,18 +204,39 @@ public struct HostRegistry: Sendable {
         if let path = entry.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) { throw .invalidRemoteDataDir(path) }
     }
 
+    /// Whether `ravine` reads `word` as what a server says it is, such as `x86_64` (`validMeta` in
+    /// `engine/src/io/hosts.zig`): it refuses the whole file for any other.
+    static func validMeta(_ word: String) -> Bool {
+        (1...32).contains(word.utf8.count) && word.utf8.allSatisfy {
+            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
+                || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-")
+        }
+    }
+
     private struct File: Codable {
         var v: Int
         var hosts: [HostEntry]
     }
 
     /// Every host, by name. No file is no host; an entry that is not valid is left out.
-    public func load() throws(HostRegistryError) -> [HostEntry] {
+    /// The servers of the file, without those Ravine does not take.
+    public func load() throws(HostRegistryError) -> [HostEntry] { try read().hosts }
+
+    /// The servers of the file, to be written again. A file that names one Ravine does not take is
+    /// refused, as `ravine` refuses it: written again without it, what was typed there would be lost.
+    private func loadToChange() throws(HostRegistryError) -> [HostEntry] {
+        let (hosts, whole) = try read()
+        guard whole else { throw .unreadable("it names a server twice, or one that is not a server") }
+        return hosts
+    }
+
+    /// The servers of the file, by name, and whether they are all it names.
+    private func read() throws(HostRegistryError) -> (hosts: [HostEntry], whole: Bool) {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return []
+            return ([], true)
         } catch {
             throw .unreadable(error.localizedDescription)
         }
@@ -217,21 +244,26 @@ public struct HostRegistry: Sendable {
         do {
             file = try JSONDecoder().decode(File.self, from: data)
         } catch {
-            throw .unreadable("not hosts.json")
+            throw .unreadable("it is not a list of servers Ravine can read")
         }
         guard file.v == 1 else { throw .unreadable("version \(file.v)") }
         var seen = Set<String>()
-        return file.hosts
-            .filter { (try? Self.validate($0)) != nil && seen.insert($0.name).inserted }
-            .sorted { $0.name < $1.name }
+        let taken = file.hosts.filter { (try? Self.validate($0)) != nil && seen.insert($0.name).inserted }
+        return (taken.sorted { $0.name < $1.name }, taken.count == file.hosts.count)
     }
 
     public func save(_ hosts: [HostEntry]) throws(HostRegistryError) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data: Data
+        let kept = hosts.sorted { $0.name < $1.name }.map { host in
+            var host = host
+            host.arch = host.arch.flatMap { Self.validMeta($0) ? $0 : nil }
+            host.os = host.os.flatMap { Self.validMeta($0) ? $0 : nil }
+            return host
+        }
         do {
-            data = try encoder.encode(File(v: 1, hosts: hosts.sorted { $0.name < $1.name }))
+            data = try encoder.encode(File(v: 1, hosts: kept))
         } catch {
             throw .writeFailed("encode")
         }
@@ -269,13 +301,25 @@ public struct HostRegistry: Sendable {
         return try body()
     }
 
+    /// Whether `entry` can be registered beside `hosts`.
+    private static func admit(_ entry: HostEntry, beside hosts: [HostEntry]) throws(HostRegistryError) {
+        if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        guard hosts.count < hostsMax else { throw .full }
+    }
+
+    /// Throws what `add` would now, so that it is known before anything is done on the server.
+    public func checkAdding(_ entry: HostEntry) throws(HostRegistryError) {
+        try Self.validate(entry)
+        try Self.admit(entry, beside: try loadToChange())
+    }
+
     /// Registers `entry`, stamped `addedAtNs` when it has none.
     @discardableResult
     public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> [HostEntry] {
         try Self.validate(entry)
         return try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
-            var hosts = try load()
-            if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+            var hosts = try loadToChange()
+            try Self.admit(entry, beside: hosts)
             var stamped = entry
             if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
             hosts.append(stamped)
@@ -288,7 +332,7 @@ public struct HostRegistry: Sendable {
     @discardableResult
     public func remove(name: String) throws(HostRegistryError) -> [HostEntry] {
         try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
-            var hosts = try load()
+            var hosts = try loadToChange()
             guard let index = hosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
             hosts.remove(at: index)
             try save(hosts)
@@ -297,32 +341,36 @@ public struct HostRegistry: Sendable {
     }
 
     /// Records that `name` was reached at `nowNs`, and optionally its OS/architecture.
-    /// An unknown host is left alone.
+    /// An unknown host is left alone. Whether the file was written.
+    @discardableResult
     public func noteSeen(
         name: String,
         nowNs: Int64,
         os: String? = nil,
         arch: String? = nil
-    ) throws(HostRegistryError) {
-        try withFileLock { () throws(HostRegistryError) -> Void in
-            var hosts = try load()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+    ) throws(HostRegistryError) -> Bool {
+        try withFileLock { () throws(HostRegistryError) -> Bool in
+            var hosts = try loadToChange()
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
             hosts[index].lastSeenNs = nowNs
-            if let os, hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
-            if let arch { hosts[index].arch = arch }
+            if let os, Self.validMeta(os), hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
+            if let arch, Self.validMeta(arch) { hosts[index].arch = arch }
             try save(hosts)
+            return true
         }
     }
 
     /// Updates `remoteRavinePath` for `name` in `hosts.json` under the registry lock.
-    /// An unknown host is left alone.
-    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) {
+    /// An unknown host is left alone. Whether the file was written.
+    @discardableResult
+    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) -> Bool {
         guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
-        try withFileLock { () throws(HostRegistryError) -> Void in
-            var hosts = try load()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+        return try withFileLock { () throws(HostRegistryError) -> Bool in
+            var hosts = try loadToChange()
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
             hosts[index].remoteRavinePath = path
             try save(hosts)
+            return true
         }
     }
 }

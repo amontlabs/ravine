@@ -58,6 +58,7 @@ struct FleetStoreIOStarvationTests {
                 Self.makeFleet(
                     folder: folder,
                     registry: nil,
+                    serverChecker: { _, _, _ throws(RavineError) in ServerCheckResult(outcome: .ready) },
                     serverInstaller: { _, _, _, _, _ throws(RavineError) in
                         gate.waitUntilReleased(kind: "serverInstaller")
                         return ServerInstallResult(outcome: .unreachable)

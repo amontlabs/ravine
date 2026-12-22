@@ -237,6 +237,22 @@ import Testing
         #expect(entries[1].revert?.action.kind == .revokeService)
         #expect(entries[2].title == "Took back port 1234 of this Mac from dev-box" && entries[2].revert == nil)
         #expect(entries[3].title == "Added a rule that allows GET /api/tags of port 11434 on this Mac for dev-box")
+        // A server's computer reaches the server's ports, and is copied the server's files.
+        func ask(_ status: String, _ answer: Any) -> (RavineEventKind, [String: Any]) {
+            (.askLine, [
+                "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": 3, "host": "", "port": 0,
+                "method": "POST", "path": "/api/chat", "body_sha256": NSNull(), "rule_version": 1, "status": status,
+                "answer": answer, "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 11434,
+            ])
+        }
+        let onServer = HistoryTests.build(list + [ask("held", NSNull()), ask("answered", "allow_once")], projection: p, host: .remote("devbox"))
+        #expect(onServer.dropFirst().map(\.title) == [
+            "Let dev-box reach port 11434 on devbox, as ollama",
+            "Took back port 1234 of devbox from dev-box",
+            "Added a rule that allows GET /api/tags of port 11434 on devbox for dev-box",
+            "Held a call to port 11434 on devbox for dev-box for your answer",
+            "Allow once for a call to port 11434 on devbox for dev-box",
+        ])
         // Once the grant is gone from the row, the entry offers nothing.
         p.computers[0].services = []
         #expect(HistoryTests.build(list, projection: p)[1].revert == nil)
@@ -426,8 +442,15 @@ import Testing
     @Test func aGrantAndARevokeOfTheControlLineAreSaid() {
         let grant = line(kind: "control", fields: ["action": "grant_service", "port": 11434, "name": "ollama"], outside: nil)
         #expect(ServiceRecordText.text(of: grant) == "Let this computer reach port 11434 on this Mac, as ollama")
+        #expect(ServiceRecordText.text(of: grant, on: .remote("devbox")) == "Let this computer reach port 11434 on devbox, as ollama")
         let revoke = line(kind: "control", fields: ["action": "revoke_service", "port": 11434], outside: nil)
         #expect(ServiceRecordText.text(of: revoke) == "Took back port 11434 of this Mac")
+        #expect(ServiceRecordText.text(of: revoke, on: .remote("devbox")) == "Took back port 11434 of devbox")
+        for (action, words) in [("grant_service", "Let this computer reach port 11434 on devbox, as ollama"),
+                                ("revoke_service", "Took back port 11434 of devbox (ollama)")] {
+            let asked = line(kind: "control", fields: ["action": action, "port": 11434, "name": "ollama"], outside: nil)
+            #expect(ServiceRecordText.text(of: asked, on: .remote("devbox")) == words)
+        }
     }
 
     /// Contrast: no other line is read as a service's, whatever it names.

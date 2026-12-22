@@ -1,0 +1,170 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// Moving through the Record lens: a jump lands on the line asked for or on none, a step on a
+/// line, and a header says what lies under it.
+@Suite struct RecorderNavigationTests {
+    static func line(_ seq: UInt64, computer: UInt64 = 1, kind: String = "host_reached", _ fields: [String: Any] = ["host": "a.example"]) -> RecordLine {
+        Wire.recordLine(
+            seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq) * 1_000_000_000,
+            kind: kind, fields: fields, outside: "boundary")
+    }
+
+    static func model(_ lines: [RecordLine], only kinds: Set<RecordKindFilter>? = nil) async throws -> RecorderModel {
+        let key = RecorderKey(
+            count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
+            versions: [1], epoch: 1, window: .live, pill: .all, search: "", allowedKinds: kinds)
+        return try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
+    }
+
+    // MARK: Jumps
+
+    /// #3 is hidden by the filter and lies between lines folded as one: it is not among them.
+    @Test func aHiddenLineIsNotFoundInARunAroundIt() async throws {
+        let lines = [Self.line(1), Self.line(2), Self.line(3, kind: "file_change", ["op": "write", "path": "a"]), Self.line(4)]
+        let model = try await Self.model(lines, only: [.hostReached])
+        #expect(model.entries.count == 1)
+        let wanted = RecorderModel.wanted(3, of: nil, own: 1, in: lines)
+        #expect(wanted == RecordLineID(scope: .computer(1), seq: 3))
+        #expect(model.entryIndex(for: wanted) == nil)
+    }
+
+    /// A line of this computer hidden by the filter is not the line of the same number of the
+    /// computer it was forked from.
+    @Test func aHiddenLineIsNotTheOneOfAnotherComputer() async throws {
+        let lines = [Self.line(2, computer: 9), Self.line(1), Self.line(2, kind: "file_change", ["op": "write", "path": "a"])]
+        let model = try await Self.model(lines, only: [.hostReached])
+        #expect(model.entryIndex(for: RecorderModel.wanted(2, of: nil, own: 1, in: lines)) == nil)
+    }
+
+    /// Two computers of one receipt number their lines alike: a jump from a line of the other lens
+    /// says whose, and one that does not goes to the computer it was forked from only when this one
+    /// has no such line.
+    @Test func aJumpGoesToTheComputerItNames() {
+        let lines = [Self.line(2, computer: 9), Self.line(3, computer: 9), Self.line(1), Self.line(2)]
+        #expect(RecorderModel.wanted(2, of: 9, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 2))
+        #expect(RecorderModel.wanted(2, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 2))
+        #expect(RecorderModel.wanted(3, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 3))
+        #expect(RecorderModel.wanted(8, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 8))
+    }
+
+    // MARK: Steps
+
+    /// Return in the filter field goes to the list: its newest line when none is selected.
+    @Test func goingToTheListSelectsItsNewestLine() async throws {
+        let model = try await Self.model([Self.line(1), Self.line(2, ["host": "b.example"])])
+        let newest = RecordLineID(scope: .computer(1), seq: 2), older = RecordLineID(scope: .computer(1), seq: 1)
+        #expect(model.line(from: nil, by: 0) == newest)
+        #expect(model.line(from: older, by: 0) == older)
+        #expect(model.line(from: nil, by: 1) == newest)
+        #expect(model.line(from: newest, by: 1) == older)
+        #expect(model.line(from: older, by: 1) == nil)
+        #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
+    }
+
+    // MARK: Ports
+
+    /// A line that closes a port holds the number of its row: the port is that of the line that
+    /// opened it, when the app holds it, in the span shown or before it.
+    @Test func aClosedPortSaysItsNumber() async throws {
+        func event(_ seq: UInt64, _ kind: String, _ fields: [String: Any], computer: UInt64 = 1) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, fields: fields.merging(["computer_id": computer]) { _, new in new })
+        }
+        func opening(_ seq: UInt64, _ id: UInt64, port: Int, kind: String = "forward", computer: UInt64 = 1) -> RecordLine {
+            event(seq, "port_opening", ["id": id, "guest_port": port, "host_port": port, "port_kind": kind, "state": "opening"], computer: computer)
+        }
+        let lines = [
+            opening(1, 4, port: 3000), event(2, "port_state", ["port": 4, "state": "open"]), event(3, "port_closed", ["port": 4]),
+            opening(4, 5, port: 0, kind: "preview"), event(5, "port_closed", ["port": 5]),
+        ]
+        func words(_ shown: [RecordLine], held: [RecordLine]) async throws -> [String] {
+            let key = RecorderKey(
+                count: shown.count, firstSeq: shown.first?.seq, lastSeq: shown.last?.seq, shown: shown.count,
+                versions: [1], epoch: 1, window: .live, pill: .all, search: "")
+            return try #require(await RecorderModel.build(lines: shown, key: key, version: 1, held: [held])).rows.map(\.plainText)
+        }
+        #expect(try await words(lines, held: lines) == [
+            "Opened port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opened the preview · #5", "Closed the preview",
+        ])
+        #expect(try await words([lines[2]], held: lines) == ["Closed port 3000"], "opened before the span shown")
+        #expect(try await words([lines[1], lines[2]], held: [lines[1], lines[2]]) == ["The port opened as #4 is open", "Closed the port opened as #4"])
+        #expect(try await words([lines[2]], held: [opening(1, 4, port: 8080, computer: 2)]) == ["Closed the port opened as #4"], "another computer's")
+    }
+
+    // MARK: The filter
+
+    /// The filter finds a name as a person types it, though its row shows what cannot be seen in it.
+    /// The engine stores such a character escaped, so the stored line does not have it either.
+    @Test(arguments: ["نمی\u{200C}دانم.txt", "ශ්\u{200D}රී.txt", "👨\u{200D}👩\u{200D}👧.png", "❤\u{FE0F}.txt", "שלום.txt"])
+    func theFilterFindsANameAsItIsTyped(_ name: String) async throws {
+        let stored = ShownText.json(#"{"op":"write","path":"\#(name)","size":1}"#).dropFirst()
+        let raw = #"{"v":1,"seq":1,"prev":"\#(String(repeating: "0", count: 64))","time":"2026-12-22T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","# + stored
+        let lines = [try RecordLine.decode(line: raw)]
+        #expect(lines[0].fields["path"]?.stringValue == name)
+        for query in [name, "write \(name)"] {
+            let key = RecorderKey(
+                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], epoch: 1, window: .live, pill: .all, search: query)
+            #expect(try #require(await RecorderModel.build(lines: lines, key: key, version: 1)).rows.count == 1, "\(query)")
+        }
+        let report = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "odd", is: "report",
+            fields: ["what": name], outside: "agent")
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(report)).typedText == "odd  what=\(name) unverified report")
+    }
+
+    // MARK: Runs
+
+    /// The boundary writes no bytes when a connection begins: a run of those has none to add up.
+    @Test func aRunWithoutBytesSaysNone() async throws {
+        let model = try await Self.model((1...3).map { Self.line(UInt64($0), ["host": "a.example", "id": Int($0), "way": "ended"]) })
+        guard case .folded(let run)? = model.entries.first else {
+            Issue.record("not folded")
+            return
+        }
+        #expect(run.aggregatedMetric == "")
+    }
+
+    // MARK: Headers
+
+    static func headers(_ cut: [ReceiptCut.Segment], checkpoints: [UInt64: [UInt64: UInt64]], forkedAt: [UInt64: UInt64] = [:]) -> [RecorderSegmentMeta] {
+        RecorderSegmentMeta.of(cut, name: { "c\($0)" }, checkpoint: { checkpoints[$0]?[$1] }, forkedAt: { forkedAt[$0] })
+    }
+
+    /// A restore cuts the way through one computer in two stretches: they are one computer under
+    /// one header, never forked to itself.
+    @Test func stretchesOfOneComputerShareAHeader() {
+        // Computer 2, forked at #2 of computer 1: #4 at line 5, a restore to #4 at line 9, #6 at line 12.
+        let cut: [ReceiptCut.Segment] = [
+            .init(computer: 1, afterSeq: 3, throughSeq: 6), .init(computer: 2, afterSeq: nil, throughSeq: 5),
+            .init(computer: 2, afterSeq: 8, throughSeq: 12),
+        ]
+        let headers = Self.headers(cut, checkpoints: [1: [3: 1, 6: 2], 2: [5: 4, 9: 4, 12: 6]], forkedAt: [2: 2])
+        #expect(headers.map(\.computerName) == ["c1", "c2"])
+        #expect(headers.map(\.spanDetail) == ["after #1 → #2 · forked to c2", "from fork at #2 → #6"])
+    }
+
+    /// A receipt that begins at a restore begins after the checkpoint restored.
+    @Test func aStretchThatBeginsAtARestoreNamesItsCheckpoint() {
+        let cut: [ReceiptCut.Segment] = [.init(computer: 1, afterSeq: 8, throughSeq: 12)]
+        #expect(Self.headers(cut, checkpoints: [1: [9: 4, 12: 6]], forkedAt: [1: 2]).map(\.spanDetail) == ["after #4 → #6"])
+    }
+
+    // MARK: Hosts
+
+    /// A connection refused before its host is known has only an address: it is named by it.
+    @Test func aConnectionWithoutAHostIsNamedByItsAddress() {
+        let entries = NetworkHostTally.of([
+            Self.line(1, ["id": 1, "host": "", "address": "10.0.0.5:22", "way": "refused", "why": "destination-is-a-private-address", "denied": true]),
+        ])
+        #expect(entries.map(\.host) == ["10.0.0.5:22"])
+        #expect(entries.first?.refused == 1)
+        let line = PresentedRecordLine(Self.line(1, ["id": 1, "host": "", "address": "10.0.0.5:22", "way": "refused", "why": "no-route", "denied": true]))
+        #expect(WorkbenchRecordFormatter.plainText(line).contains("10.0.0.5:22"))
+    }
+}

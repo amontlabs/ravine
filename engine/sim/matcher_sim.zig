@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const matcher = @import("matcher");
+const sim_args = @import("args.zig");
 const sim_threads = @import("threads.zig");
 
 const T = matcher.types;
@@ -1459,7 +1460,7 @@ pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64
 
 pub fn main(init: std.process.Init) !void {
     sim_threads.configure(init.minimal.environ);
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const args = try sim_args.merged(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()), 3) orelse usage();
     const number = struct {
         fn of(a: []const [:0]const u8, i: usize, default: u64) u64 {
             if (a.len <= i) return default;
@@ -1469,7 +1470,7 @@ pub fn main(init: std.process.Init) !void {
     const first = number(args, 1, 1);
     const seeds = number(args, 2, 64);
     const steps = number(args, 3, 400);
-    if (seeds == 0 or steps == 0) usage();
+    if (seeds == 0 or steps == 0 or !searchFits(first, seeds)) usage();
     const gpa = init.gpa;
 
     var cov: Coverage = .{};
@@ -1499,7 +1500,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("matcher-sim: planted {t}: the trial's trace caught nothing\n", .{p});
             missed = true;
         }
-        if (try searchFault(p, gpa, first, @max(seeds * 8, 512), steps)) |found| {
+        if (try searchFault(p, gpa, first, @max(seeds * search_times, search_seeds_min), steps)) |found| {
             std.debug.print("matcher-sim: planted {t}: random seed {d} caught by {t} at step {d}: {s}\n", .{ p, found.seed, found.v.law, found.v.step, found.v.text() });
         } else {
             std.debug.print("matcher-sim: planted {t}: no random history caught it\n", .{p});
@@ -1510,12 +1511,28 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("matcher-sim: every planted fault caught\n", .{});
 }
 
+/// The seeds a planted fault is searched over: this many times the seeds asked for, and no fewer
+/// than the least.
+const search_times = 8;
+const search_seeds_min = 512;
+
+/// Whether every seed a run of `seeds` reaches from `first` is a `u64`, its search included.
+fn searchFits(first: u64, seeds: u64) bool {
+    return sim_args.seedsFit(first, seeds, search_times) and sim_args.seedsFit(first, search_seeds_min, 1);
+}
+
 fn usage() noreturn {
     std.debug.print("usage: matcher-sim [first seed] [seeds] [steps]\n", .{});
     std.process.exit(2);
 }
 
 const testing = std.testing;
+
+test "a first seed the search of a planted fault would run past is refused" {
+    const last = std.math.maxInt(u64);
+    try testing.expect(searchFits(1, 64) and searchFits(last - 512, 1) and searchFits(last - 512, 64));
+    try testing.expect(!searchFits(last - 511, 1) and !searchFits(last - 256, 64) and !searchFits(last - 519, 65) and !searchFits(0, last));
+}
 
 test "fixed seeds hold every law" {
     var cov: Coverage = .{};

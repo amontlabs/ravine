@@ -104,6 +104,16 @@ pub const Conn = struct {
 
 pub const StartError = error{ NoWake, ThreadFailed };
 
+/// How long a loop waits after a connection it could not take, before it tries again.
+pub const accept_pause_ms = 50;
+
+/// Waits after a connection that could not be taken, or until `wake` is signalled. With no
+/// descriptor left Linux keeps the connection waiting and its socket readable: a loop that did not
+/// wait would take a whole core until one is freed.
+fn pauseAccept(wake: *const sys.Wake) void {
+    _ = io.socket.pollReadable(wake.read_fd, accept_pause_ms) catch sys.sleepMs(accept_pause_ms);
+}
+
 pub const Server = struct {
     gpa: std.mem.Allocator,
     listener: control.Listener,
@@ -117,6 +127,8 @@ pub const Server = struct {
     thread: ?std.Thread = null,
     /// Connections closed at once for want of a slot or of memory.
     turned_away: u64 = 0,
+    /// Turns in which a connection waited and could not be taken.
+    accept_failures: std.atomic.Value(u32) = .init(0),
     /// How long one write to a monitor may wait before the monitor is ended.
     monitor_send_ms: u32 = monitor_send_ms,
     /// Extra time `push` waits for a monitor's write lock beyond `monitor_send_ms`.
@@ -209,8 +221,11 @@ pub const Server = struct {
             if (ready == 0 or fds[0].revents == 0) continue;
             while (true) {
                 const next = s.listener.accept() catch |err| switch (err) {
-                    // No descriptor left, or the socket failed: what waits is taken next turn.
-                    error.TooManyOpen, error.AcceptFailed => break,
+                    error.TooManyOpen, error.AcceptFailed => {
+                        _ = s.accept_failures.fetchAdd(1, .monotonic);
+                        pauseAccept(&s.wake);
+                        break;
+                    },
                 };
                 s.take(next orelse break);
             }
@@ -373,6 +388,8 @@ pub const UnixSocketWorker = struct {
     wake: sys.Wake = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    /// Turns in which a connection waited and could not be taken.
+    accept_failures: std.atomic.Value(u32) = .init(0),
 
     pub const ServeFn = *const fn (ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void;
 
@@ -412,7 +429,11 @@ pub const UnixSocketWorker = struct {
             // A stop is heard between two connections: no flood of them holds it up.
             while (!w.stopping.load(.acquire)) {
                 const next = w.listener.accept() catch |err| switch (err) {
-                    error.TooManyOpen, error.AcceptFailed => break,
+                    error.TooManyOpen, error.AcceptFailed => {
+                        _ = w.accept_failures.fetchAdd(1, .monotonic);
+                        pauseAccept(&w.wake);
+                        break;
+                    },
                 };
                 const fd = next orelse break;
                 defer sys.close(fd);

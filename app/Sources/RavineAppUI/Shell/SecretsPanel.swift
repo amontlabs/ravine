@@ -255,7 +255,7 @@ struct SecretsDockContent: View {
                                     .tint(palette.ink)
                                     .focused($hostsFieldFocused)
                                     .onSubmit { commitHostDraft() }
-                                    .onKeyPress(.delete) {
+                                    .onKeyPress(.delete, phases: .down) { _ in
                                         if hostDraft.isEmpty, !hosts.isEmpty {
                                             hosts.removeLast()
                                             return .handled

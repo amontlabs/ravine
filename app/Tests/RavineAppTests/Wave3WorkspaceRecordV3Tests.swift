@@ -167,22 +167,6 @@ import Testing
         #expect(!ComputerWorkspaceView.suppressesInspector(width: 0, dockOpen: true))
     }
 
-    @Test func focusFilterTargetDeliversTriggerOnlyToItsTargetLens() {
-        let diffTarget = FocusFilterTarget(lens: .diff)
-        #expect(diffTarget.trigger(for: .diff) == diffTarget.id)
-        #expect(diffTarget.trigger(for: .record) == nil)
-        #expect(diffTarget.trigger(for: .network) == nil)
-        #expect(diffTarget.trigger(for: .traffic) == nil)
-
-        let recordTarget = FocusFilterTarget(lens: .record)
-        #expect(recordTarget.trigger(for: .record) == recordTarget.id)
-        #expect(recordTarget.trigger(for: .diff) == nil)
-
-        let networkTarget = FocusFilterTarget(lens: .network)
-        #expect(networkTarget.trigger(for: .network) == networkTarget.id)
-        #expect(networkTarget.trigger(for: .record) == nil)
-    }
-
     @MainActor
     @Test func recordEscapeUnwindsOverlayAndDockBeforeSelectionAndSearch() {
         #expect(RecorderEscapeAction.resolve(overlay: .panel(.jumpTo), dockOpen: false, hasSelection: true, hasSearch: true) == .shell)
@@ -317,9 +301,6 @@ import Testing
         #expect(WorkbenchFormat.bytes(1_800) == "1.8 KB")
         #expect(WorkbenchFormat.bytes(47_000) == "47 KB")
         #expect(WorkbenchFormat.bytes(3_300_000) == "3.3 MB")
-        #expect(WorkbenchFormat.signedBytes(1_200) == "+1.2 KB")
-        #expect(WorkbenchFormat.signedBytes(-420) == "−420 B")
-        #expect(WorkbenchFormat.signedBytes(0) == "±0 B")
         #expect(WorkbenchFormat.tokens(950) == "950")
         #expect(WorkbenchFormat.tokens(28_100) == "28.1k")
         #expect(WorkbenchFormat.durationMs(162) == "162 ms")

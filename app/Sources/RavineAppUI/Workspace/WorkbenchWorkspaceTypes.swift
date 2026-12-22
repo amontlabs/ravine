@@ -121,6 +121,11 @@ enum WorkbenchFormat {
     private static let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
     private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+    /// The short name of a month, counted from 1.
+    static func month(_ number: Int) -> String {
+        months[max(0, min(11, number - 1))]
+    }
+
     static func formatBytes(_ value: UInt64, trimZero: Bool) -> String {
         guard value >= 1_000 else { return "\(value) B" }
         var scaled = Double(value) / 1_000
@@ -137,12 +142,6 @@ enum WorkbenchFormat {
 
     static func bytes(_ value: UInt64) -> String {
         formatBytes(value, trimZero: false)
-    }
-
-    static func signedBytes(_ delta: Int64) -> String {
-        let sign = delta > 0 ? "+" : delta < 0 ? "−" : "±"
-        let mag = delta == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(delta))
-        return sign + bytes(mag)
     }
 
     static func tokens(_ value: UInt64) -> String {
@@ -209,11 +208,39 @@ enum WorkbenchFormat {
         return String(decoding: utf8, as: UTF8.self)
     }
 
-    /// Local `4 Dec 14:02` using lock-free `localtime_r`.
-    static func day(ns: Int64) -> String {
-        let (tm, _) = localParts(ns: ns)
-        let month = months[max(0, min(11, Int(tm.tm_mon)))]
-        return "\(tm.tm_mday) \(month) \(hourMinute(ns: ns))"
+    /// The calendar every date of the app is read in: Gregorian, as its month names are, in the time
+    /// zone of `mac`, the calendar the Mac is set to.
+    static func calendar(_ mac: Calendar = .current) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = mac.timeZone
+        return calendar
+    }
+
+    /// A day as read on the day of `nowNs`, no wider than a clock: `4 Dec`, and in another year its
+    /// month and year, `Dec 2025`.
+    static func date(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs()) -> String {
+        let (then, _) = localParts(ns: ns)
+        if then.tm_year == localParts(ns: nowNs).tm.tm_year { return date(then, withYear: false) }
+        return "\(month(Int(then.tm_mon) + 1)) \(Int(then.tm_year) + 1900)"
+    }
+
+    private static func date(_ day: Darwin.tm, withYear: Bool) -> String {
+        "\(day.tm_mday) \(month(Int(day.tm_mon) + 1))" + (withYear ? " \(Int(day.tm_year) + 1900)" : "")
+    }
+
+    /// A moment with its date and its year: `4 Dec 2026 14:02:11`.
+    static func fullMoment(ns: Int64) -> String {
+        "\(date(localParts(ns: ns).tm, withYear: true)) \(clock(ns: ns))"
+    }
+
+    /// A moment as read on the day of `nowNs`: its clock alone that day, with its date before it on
+    /// another (`4 Dec 14:02:11`), and with its year too in another year.
+    static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
+        let clock = seconds ? clock(ns: ns) : hourMinute(ns: ns)
+        let (then, _) = localParts(ns: ns)
+        let (now, _) = localParts(ns: nowNs)
+        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return clock }
+        return "\(date(then, withYear: then.tm_year != now.tm_year)) \(clock)"
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.
@@ -237,7 +264,7 @@ enum WorkbenchFormat {
             }
             return ""
         case .fileChange:
-            if f["op"]?.stringValue == "delete" { return "" }
+            if line.removesFile { return "" }
             if let size = f["size"]?.uint64Value { return bytes(size) }
             return ""
         case .hostReached:
@@ -259,7 +286,7 @@ enum WorkbenchFormat {
         let f = line.fields
         switch line.kind {
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
+            let host = line.reachedHost ?? ""
             let denied = f["denied"]?.boolValue == true
             return host.isEmpty ? nil : "h|\(host)|\(denied)"
         case .toolCall:
@@ -286,6 +313,23 @@ private extension JSONValue {
         case .double(let d) where d >= 0: UInt64(exactly: d.rounded(.down))
         default: nil
         }
+    }
+}
+
+extension RecordLine {
+    /// The line among those of every computer: a number counts within one record.
+    var lineID: RecordLineID { RecordLineID(scope: computer, seq: seq) }
+
+    /// Whether a `file_change` line says a name was removed: the size it holds is then nobody's.
+    var removesFile: Bool {
+        fields["op"]?.stringValue == "unlink" || fields["op"]?.stringValue == "delete"
+    }
+
+    /// The host a `host_reached` line is about, or its address when the connection was refused before
+    /// it named one.
+    var reachedHost: String? {
+        let named = [fields["host"], fields["address"]].compactMap { $0?.stringValue }
+        return named.first { !$0.isEmpty } ?? named.first
     }
 }
 

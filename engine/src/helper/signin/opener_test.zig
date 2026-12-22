@@ -210,3 +210,21 @@ test "the real runner leaves no descriptor open, whatever its number or the soft
     var exec: opener.Exec = .{ .timeout_ms = 5000 };
     try runReal(&exec, "/bin/sh", &.{ "-c", "[ ! -e /dev/fd/200 ]" });
 }
+
+test "a program said to have ended before it can be waited for is not a time run out" {
+    const Late = struct {
+        var held_back: u32 = 0;
+        /// Reaps nothing for its first calls, long enough for the program to end and its end to be
+        /// told; then as the system does.
+        fn reap(pid: c.pid_t, status: *c_int) c.pid_t {
+            if (held_back < 3) {
+                held_back += 1;
+                return 0;
+            }
+            return c.waitpid(pid, status, c.W.NOHANG);
+        }
+    };
+    var exec: opener.Exec = .{ .timeout_ms = 3000, .reap = Late.reap };
+    try runReal(&exec, "/usr/bin/true", &.{});
+    try testing.expectEqual(@as(u32, 3), Late.held_back);
+}

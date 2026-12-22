@@ -22,7 +22,7 @@ import Testing
             dirOnPath: true),
         hosts: [HostEntry] = [],
         localVersion: String = "0.2.0"
-    ) throws -> (fleet: FleetStore, cleanup: () -> Void) {
+    ) async throws -> (fleet: FleetStore, cleanup: () -> Void) {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-onb-ui-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let registry = HostRegistry(dataDirectory: root.path)
@@ -92,6 +92,7 @@ import Testing
                 return box.cli
             },
             localVersion: localVersion)
+        await fleet.firstLocalSetupRead.value
         return (fleet, { try? FileManager.default.removeItem(at: root) })
     }
 
@@ -192,8 +193,8 @@ import Testing
         }
     }
 
-    @Test func jumpToPaletteOffersServerOnboardingDestinationsByState() throws {
-        let setupOff = try makeFleet(
+    @Test func jumpToPaletteOffersServerOnboardingDestinationsByState() async throws {
+        let setupOff = try await makeFleet(
             sshEnabled: false,
             cliState: LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", dirOnPath: true))
         defer { setupOff.cleanup() }
@@ -208,8 +209,8 @@ import Testing
         ])
         #expect(specsOff.last?.detail == DesignCopy.Onboarding.thisMac)
 
-        _ = setupOff.fleet.enableLocalSsh()
-        _ = setupOff.fleet.installCliLink()
+        _ = await setupOff.fleet.enableLocalSsh().value
+        _ = await setupOff.fleet.installCliLink().value
         let specsOn = JumpToPalette.serverGoToSpecs(fleet: setupOff.fleet)
         #expect(specsOn.map(\.title) == [
             DesignCopy.Onboarding.hostsTitle,
@@ -218,9 +219,9 @@ import Testing
         ])
     }
 
-    @Test func hostsPanelAndSidebarRenderAcrossAllRoutesAndStates() throws {
+    @Test func hostsPanelAndSidebarRenderAcrossAllRoutesAndStates() async throws {
         let host = HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux")
-        let setup = try makeFleet(sshEnabled: false, hosts: [host])
+        let setup = try await makeFleet(sshEnabled: false, hosts: [host])
         defer { setup.cleanup() }
         let shell = ShellState()
 
@@ -239,14 +240,14 @@ import Testing
         renderHosted(HostsPanel(fleet: setup.fleet, shell: shell) { shell.close(.hosts) })
 
         // Verify symlink manual state, enabled+symlink state, and file-in-way CLI state render cleanly.
-        let symSetup = try makeFleet(
+        let symSetup = try await makeFleet(
             sshEnabled: false,
             sshSymlink: true,
             cliState: LocalCliLinkState(status: .fileInWay, linkPath: "/usr/local/bin/ravine", dirOnPath: true))
         defer { symSetup.cleanup() }
         renderHosted(ThisMacView(fleet: symSetup.fleet))
 
-        let symEnabledSetup = try makeFleet(
+        let symEnabledSetup = try await makeFleet(
             sshEnabled: true,
             sshSymlink: true,
             cliState: LocalCliLinkState(status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: "/Applications/Ravine.app/Contents/Helpers/ravine", dirOnPath: true))

@@ -178,8 +178,8 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"request\",\"fact\":\"program.messages=3\"");
     // The value of a secret the boundary did not know of: the recorder's filter takes it out.
     boundary(link, "\"kind\":\"first-seen-host\",\"host\":\"" ++ secret_value ++ ".example\"");
-    link.diskEvent(fileFact(12, 5), null);
-    link.diskEvent(.{ .gap = .{ .reason = .table_full, .block = 9 } }, null);
+    _ = link.diskEvent(fileFact(12, 5), null);
+    _ = link.diskEvent(.{ .gap = .{ .reason = .table_full, .block = 9 } }, null);
     const tap = link.kernelTap();
     const exec = kernelRecord(.exec, 7, "make\x00all\x00", 0);
     tap.record(tap.ctx, &exec);
@@ -192,7 +192,7 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     // After it.
     boundary(link, "\"kind\":\"connection\",\"id\":4,\"host\":\"files.pythonhosted.org\",\"address\":\"151.101.1.63:443\",\"way\":\"passed\",\"ech\":false,\"sent\":80,\"received\":900");
     boundary(link, "\"kind\":\"closed\",\"id\":4,\"host\":\"files.pythonhosted.org\",\"requests\":2,\"sent\":80,\"received\":900");
-    link.diskEvent(fileFact(13, 77), null);
+    _ = link.diskEvent(fileFact(13, 77), null);
     try waitHeld(link, &all_streams);
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = try api.Label.init("second") } } });
 
@@ -427,22 +427,22 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
     const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200 });
     defer link.destroy();
     try link.start();
-    link.diskEvent(diskFact(.create, 12, 5), null);
-    link.diskEvent(diskFact(.create, 13, 1), null);
+    _ = link.diskEvent(diskFact(.create, 12, 5), null);
+    _ = link.diskEvent(diskFact(.create, 13, 1), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
-    link.diskEvent(diskFact(.write, 12, 9), null);
-    link.diskEvent(diskFact(.unlink, 13, 0), null);
-    link.diskEvent(diskFact(.create, 15, 4), null);
+    _ = link.diskEvent(diskFact(.write, 12, 9), null);
+    _ = link.diskEvent(diskFact(.unlink, 13, 0), null);
+    _ = link.diskEvent(diskFact(.create, 15, 4), null);
     // Made and gone between the two: no row.
-    link.diskEvent(diskFact(.create, 16, 2), null);
-    link.diskEvent(diskFact(.unlink, 16, 0), null);
+    _ = link.diskEvent(diskFact(.create, 16, 2), null);
+    _ = link.diskEvent(diskFact(.unlink, 16, 0), null);
     // A name linked to a file is a path made.
-    link.diskEvent(diskFact(.link, 18, 6), null);
+    _ = link.diskEvent(diskFact(.link, 18, 6), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
     // After the second: no row either.
-    link.diskEvent(diskFact(.create, 17, 2), null);
+    _ = link.diskEvent(diskFact(.create, 17, 2), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
 

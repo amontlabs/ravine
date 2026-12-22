@@ -2266,11 +2266,10 @@ fn writeRemoteConfOutcome(
     gpa: std.mem.Allocator,
     real_data: []const u8,
     registry: *const io.hosts.Registry,
-    skip_host: ?[]const u8,
     ravine_path: []const u8,
     user_cfg: ?[:0]const u8,
 ) error{OutOfMemory}!ConfWriteOutcome {
-    const written = ssh.sync.writeRemoteConf(gpa, real_data, registry, skip_host, ravine_path, user_cfg) catch |err| return switch (err) {
+    const written = ssh.sync.writeRemoteConf(gpa, real_data, registry, null, ravine_path, user_cfg) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.AliasCollision => .{ .err_tag = "alias_collision", .message = "A Host line of your SSH settings names one of these computers: the entries were not written. Rename the host there or the computer." },
         error.UserConfigUnsafe => .{ .err_tag = "user_config_unsafe", .message = "Your SSH settings could not be read as yours alone to write, so the entries were not written." },
@@ -2394,7 +2393,7 @@ pub export fn ravine_host_sync_ssh(data_dir: RavineStr, host_name: RavineStr, ra
         .write_failed => .{ "write_failed", "Could not keep what the server listed under ssh/remote/." },
     };
     // The entries of every server are written also when this one failed: what is kept of it stands.
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, null, a.ravine_p, user_cfg) catch |err| switch (err) {
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.ravine_p, user_cfg) catch |err| switch (err) {
         error.OutOfMemory => return looseOom(gpa),
     };
     answer.entries = conf.entries;
@@ -2422,6 +2421,20 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     };
     if (!ssh.names.validPath(real_data)) return failedAnswer(DropAnswer, gpa, a.o, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
 
+    // Held to the end: the name can be registered again, by `ravine` too, and what is kept under it
+    // is then the new server's. None is registered while it is held, so the list read here is still
+    // whole when the entries are written from it.
+    const lock = io.hosts.Lock.acquire(real_data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "write_failed", "The lock of hosts.json in the data directory could not be taken."),
+    };
+    defer lock.release();
+    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+    };
+    defer registry.deinit();
+    if (registry.find(a.host) != null) return looseJsonOut(gpa, a.o, DropAnswer{ .ok = true });
+
     const prefix = joinPrefix(real_data);
     const had_kept = if (sys.pathZ(&scratch, "{s}/ssh/remote/{s}", .{ prefix, a.host })) |p| pathExists(p) else |err| switch (err) {
         error.NameTooLong => false,
@@ -2439,12 +2452,7 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     const user_cfg = resolveUserSshConfig(&scratch, a.raw_cfg) catch |err| switch (err) {
         error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "bad_path", "The path of your SSH settings is too long."),
     };
-    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
-        error.OutOfMemory => return looseOom(gpa),
-        error.Damaged, error.ReadFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "hosts_unreadable", "hosts.json in the data directory could not be read."),
-    };
-    defer registry.deinit();
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.host, a.ravine_p, user_cfg) catch |err| switch (err) {
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.ravine_p, user_cfg) catch |err| switch (err) {
         error.OutOfMemory => return looseOom(gpa),
     };
     return looseJsonOut(gpa, a.o, DropAnswer{ .ok = conf.err_tag == null, .entries = conf.entries, .@"error" = conf.err_tag, .message = conf.message });

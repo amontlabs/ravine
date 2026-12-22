@@ -1,16 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  allOpenDecisionsOf,
   buildPlan,
-  decidedHighlightsOf,
-  decisionHeadline,
-  decisionSummary,
   featureBadge,
   featurePip,
-  formatCheckMethod,
-  openDecisionsOf,
   pillarForPart,
-  pillarHighlights,
 } from './plan';
 import type { BuildData } from './plan';
 
@@ -92,7 +85,6 @@ describe('plan.ts', () => {
 
     expect(plan.validatedCount).toBe(1);
     expect(plan.guarantees[0].id).toBe('p-val');
-    expect(formatCheckMethod(plan.guarantees[0].check)).toBe('simulation + bounded exhaustive');
   });
 
   it('builds every row from the plan alone, with nothing read from GitHub', () => {
@@ -104,46 +96,12 @@ describe('plan.ts', () => {
     expect(plan).not.toHaveProperty('technicalProposals');
   });
 
-  it('derives curated and fallback decision headlines and summaries', () => {
-    expect(decisionHeadline('engine-language', 'ignored')).toBe('Zig engine core');
-    expect(decisionHeadline('custom-unfeatured-decision', 'Should logs rotate daily?')).toBe('Custom unfeatured decision');
-    expect(decisionSummary('custom-unfeatured-decision', 'Rotate at 50 MB with five kept files. Older files are deleted.')).toBe('Rotate at 50 MB with five kept files');
-    expect(decisionSummary('no-answer', null)).toBe('Open question awaiting input');
-  });
-
-  it('curates open decisions once MVP has none, instead of dumping all undecided after-mvp rows', () => {
-    const data = makeData();
-    // Mark the MVP decision decided and add 25 later undecided decisions + 1 curated open decision.
-    data.entries = data.entries.map((e) => (e.id === 'linux-vm-engine' ? { ...e, verdict: 'take' } : e));
-    data.entries.push({
-      id: 'fork-identity', kind: 'decision', part: 'computers', stage: 'after-mvp', position: 8,
-      name: 'How is a fork kept from acting as its parent?', what: 'Fresh identity.',
-      needs: [], verdict: null, by: null, replaces: [], replacedBy: null,
-      started: null, built: null, notes: false,
-    });
-    for (let i = 0; i < 25; i++) {
-      data.entries.push({
-        id: `extra-open-${i}`, kind: 'decision', part: 'engine', stage: 'after-mvp', position: 10 + i,
-        name: `Extra question ${i}?`, what: 'Some answer.',
-        needs: [], verdict: null, by: null, replaces: [], replacedBy: null,
-        started: null, built: null, notes: false,
-      });
-    }
-    const plan = buildPlan(data);
-    expect(allOpenDecisionsOf(plan).length).toBe(27);
-    expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['fork-identity']);
-  });
-
-  it('orders open and decided highlights, pillar highlights, and maps parts to pillars', () => {
+  it('maps parts to pillars and labels their features', () => {
     const plan = buildPlan(makeData());
-    expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['linux-vm-engine']);
-    expect(decidedHighlightsOf(plan).map((d) => d.id)).toEqual(['engine-language']);
-
     const corePillar = plan.pillars.find((p) => p.id === 'core')!;
     expect(corePillar.guarantees).toBe(1);
     expect(corePillar.validatedGuarantees).toBe(1);
     expect(pillarForPart(plan, 'engine')?.id).toBe('core');
-    expect(pillarHighlights(corePillar)[0].id).toBe('engine-program-and-clients');
     expect(featurePip(corePillar.features[0])).toBe('built');
     expect(featureBadge(corePillar.features[0])).toBe('Built');
     expect(featureBadge(corePillar.features[1])).toBe('Planned');

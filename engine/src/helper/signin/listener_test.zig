@@ -281,6 +281,25 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 
 // ---- the rules ----
 
+test "a listener that cannot take the connection waiting for it waits before it looks again" {
+    var g: Guest = .{};
+    var l: Listener = .{};
+    _ = try openFree(&l, &g, .ipv4_only, "/callback", "st");
+    defer l.close();
+    // Always readable, and never a connection: what the listener is on Linux once no descriptor is
+    // left.
+    var pair: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer _ = c.close(pair[1]);
+    try testing.expectEqual(@as(isize, 1), c.write(pair[1], "x", 1));
+    _ = c.close(l.listen_fds[0]);
+    l.listen_fds[0] = pair[0];
+    const began = nowMs();
+    // The first finds it, and each after that waits its time or the pause's.
+    for (0..4) |_| try l.pump(1000);
+    try testing.expect(nowMs() - began >= 3 * listener.accept_pause_ms / 2);
+}
+
 test "a callback is forwarded whole, its reply streamed back, and the port reported bare" {
     var l: Listener = .{};
     var g: Guest = .{};

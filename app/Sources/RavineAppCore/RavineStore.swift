@@ -293,8 +293,8 @@ public final class RavineStore {
     @ObservationIgnored public internal(set) var host: HostID = .local
     @ObservationIgnored private let baseImagePollInterval: Duration
     @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
-    /// Latest `BaseImageStatus` read off-MainActor (including `.offline`/`.failed` for diagnostics).
-    @ObservationIgnored private var latestBaseImageStatus: BaseImageStatus?
+    /// When each setup under way was sent.
+    @ObservationIgnored private var setupsBegan: [ActionID: Date] = [:]
     @ObservationIgnored private var deferringHistoryRebuild = false
     @ObservationIgnored private var deferredHistoryRebuildNeeded = false
     private nonisolated static let baseImageIO = DispatchQueue(label: "dev.ravine.base-image-io", qos: .utility)
@@ -386,15 +386,18 @@ public final class RavineStore {
         let interval = baseImagePollInterval
         baseImagePollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let next: BaseImageStatus? = await withCheckedContinuation { c in
-                    Self.baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dir)) }
-                }
+                let next = await Self.readBaseImageStatus(dir)
                 guard !Task.isCancelled, let self else { return }
-                self.latestBaseImageStatus = next
                 let active = next?.isActive == true ? next : nil
                 if self.baseImageStatus != active { self.baseImageStatus = active }
                 do { try await Task.sleep(for: interval) } catch { return }
             }
+        }
+    }
+
+    private nonisolated static func readBaseImageStatus(_ dataDirectory: String, since: Date? = nil) async -> BaseImageStatus? {
+        await withCheckedContinuation { c in
+            baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dataDirectory, since: since)) }
         }
     }
 
@@ -742,7 +745,7 @@ public final class RavineStore {
         historyGeneration += 1; liveEvents = []; liveEventsSkipped = false; historyLacksEvents = false
         recordItemsByComputer = [:]; engineRecordItems = []
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
-        latestBaseImageStatus = nil; activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
+        activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
 
     /// Drops every read under way or asked, of every entry: none of their answers will be
@@ -846,10 +849,10 @@ public final class RavineStore {
             intent = action.ghostIntent
         }
         actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending, intent: intent))
+        if kind == .setUpComputer || kind == .setUpComputerWithCopyIn { setupsBegan[id] = Date() }
         syncBaseImagePolling()
         traceAction("store.action.start", id, kind, key)
         let client = c.client
-        let baseStatusDir = (kind == .setUpComputer) ? dataDirectory : nil
         let call = c.calls.enqueue(.action) { () throws(RavineError) -> ActionAnswer in
             defer { action.discard() }
             // Once the engine has another history than the one the handle opened on, the library
@@ -859,8 +862,7 @@ public final class RavineStore {
             // The engine's event number right after the acceptance, on the same handle: a state
             // at it or later holds what the call did. Nil when it cannot be read.
             let reaching = (try? client.engineStatus())?.eventSeq
-            let baseStatus = baseStatusDir.flatMap { BaseImageStatus.read(dataDirectory: $0) }
-            return ActionAnswer(accepted: accepted, reaching: reaching, baseImageStatus: baseStatus)
+            return ActionAnswer(accepted: accepted, reaching: reaching)
         }
         queued = true
         if let secret, let value = action.secretValue { secretOwners[secret] = (id, value) }
@@ -1006,7 +1008,6 @@ public final class RavineStore {
         let accepted: RavineAcceptedResult
         /// The engine's event number read right after the acceptance; nil when it could not be.
         let reaching: UInt64?
-        let baseImageStatus: BaseImageStatus?
     }
 
     /// The call of action `id`, sent on connection `connection`, returned `answer`.
@@ -1025,7 +1026,6 @@ public final class RavineStore {
         }
         switch answer {
         case .success(let a):
-            if let status = a.baseImageStatus { latestBaseImageStatus = status }
             let accepted = a.accepted
             if let op = accepted.op, !accepted.isUnchanged {
                 actions.move(id, to: .waitingOp(op, accepted: accepted, reaching: a.reaching))
@@ -1146,6 +1146,7 @@ public final class RavineStore {
     /// became unknown was told then (`UserText.outcomeUnknown`).
     private func actionEnded(_ ended: ActionEnded, from phase: ActionPhase) -> Bool {
         traceAction("store.action.end", ended.id, ended.kind, ended.key, ["end": Self.traceName(ended.end)])
+        let setupBegan = setupsBegan.removeValue(forKey: ended.id)
         switch ended.end {
         case .done(let accepted):
             if let details = accepted.secretDetails, let placeholder = details.placeholder,
@@ -1157,25 +1158,15 @@ public final class RavineStore {
             }
         case .refused(let error):
             let notSent = error.code == .handleClosed || error.code == .historyChanged
-            toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
+            toasts.push(notSent ? .warning : .error, host.placed(ended.end.text ?? error.userMessage))
         case .failed(let code):
-            let fallback = ended.end.text ?? UserText.operationFailed(code)
-            if ended.kind == .setUpComputer, code == .driverFailed {
-                if let diagnostic = latestBaseImageStatus?.failureDiagnostic {
-                    toasts.push(.error, diagnostic)
-                } else if let dir = dataDirectory, !dir.isEmpty, latestBaseImageStatus?.isActive == true {
-                    spawn { [weak self] in
-                        let status: BaseImageStatus? = await withCheckedContinuation { continuation in
-                            Self.baseImageIO.async {
-                                continuation.resume(returning: BaseImageStatus.read(dataDirectory: dir))
-                            }
-                        }
-                        guard let self else { return }
-                        self.latestBaseImageStatus = status
-                        self.toasts.push(.error, status?.failureDiagnostic ?? fallback)
-                    }
-                } else {
-                    toasts.push(.error, fallback)
+            let fallback = host.placed(ended.end.text ?? UserText.operationFailed(code))
+            if let began = setupBegan, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
+                // The engine says there why it has no Linux image, before the setup fails for it. What
+                // an earlier setup left there says nothing of this one.
+                spawn { [weak self] in
+                    let status = await Self.readBaseImageStatus(dir, since: began)
+                    self?.toasts.push(.error, status?.failureDiagnostic ?? fallback)
                 }
             } else {
                 toasts.push(.error, fallback)
@@ -1915,6 +1906,7 @@ public final class RavineStore {
 
     // History
     private struct HistoryInputs: Sendable {
+        let host: HostID
         let itemsByComputer: [UInt64: [HistoryBuilder.Item]]
         let engineItems: [HistoryBuilder.Item]
         let liveEvents: [EventRecord]
@@ -1937,6 +1929,7 @@ public final class RavineStore {
     private func startHistoryBuild() {
         let asked = historyAsked, generation = historyGeneration
         let inputs = HistoryInputs(
+            host: host,
             itemsByComputer: recordItemsByComputer, engineItems: engineRecordItems, liveEvents: liveEvents,
             projection: projection, names: observedComputerNames,
             engineRecordWhole: engineRecord.value.map { !$0.mayLackLines } ?? false,
@@ -1966,7 +1959,7 @@ public final class RavineStore {
         if inputs.engineRecordWhole { complete.formUnion(inputs.names.keys) }
         let entries = HistoryBuilder.build(
             recordItems: items, liveEvents: inputs.liveEvents, projection: inputs.projection, names: inputs.names,
-            completeComputers: complete)
+            completeComputers: complete, host: inputs.host)
         var named: [UInt64: String] = [:], secretsAdded = Set<UInt64>(), computersAdded = Set<UInt64>()
         for event in items.lazy.map(\.event) + inputs.liveEvents.lazy.map(\.event) {
             switch event {

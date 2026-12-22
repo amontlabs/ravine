@@ -185,15 +185,16 @@ public enum ServiceRecordText {
         }
     }
 
-    /// The words for a line that is about a service, or nil when it is not.
-    public static func text(of line: RecordLine) -> String? {
+    /// The words for a line of a computer of `host` that is about a service, or nil when it is not.
+    public static func text(of line: RecordLine, on host: HostID = .local) -> String? {
         let f = line.fields
+        let place = host.placed("this Mac")
         if let action = f["action"]?.stringValue {
             switch action {
             case "grant_service":
-                return "Let this computer reach port \(port(f["port"]) ?? "") on this Mac" + (f["name"]?.stringValue.map { ", as \($0)" } ?? "")
+                return "Let this computer reach port \(port(f["port"]) ?? "") on \(place)" + (f["name"]?.stringValue.map { ", as \($0)" } ?? "")
             case "revoke_service":
-                return "Took back port \(port(f["port"]) ?? "") of this Mac" + (f["name"]?.stringValue.map { " (\($0))" } ?? "")
+                return "Took back port \(port(f["port"]) ?? "") of \(place)" + (f["name"]?.stringValue.map { " (\($0))" } ?? "")
             default: break
             }
         }
@@ -205,9 +206,9 @@ public enum ServiceRecordText {
                 p = port(grant["port"]) ?? p
                 name = grant["name"]?.stringValue ?? name
             }
-            return "Let this computer reach port \(p ?? "") on this Mac" + (name.map { ", as \($0)" } ?? "")
+            return "Let this computer reach port \(p ?? "") on \(place)" + (name.map { ", as \($0)" } ?? "")
         case .event(.serviceRevoked):
-            return "Took back port \(port(f["port"]) ?? "") of this Mac"
+            return "Took back port \(port(f["port"]) ?? "") of \(place)"
         case .service:
             return channel(f, name: line.label)
         case .serviceCall:

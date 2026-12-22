@@ -64,9 +64,17 @@ const sim_extensions = [_]SimExtension{
         .{ .id = "r1", .action = .hold, .host = "pypi.org", .tool = .{ .equals = toolKind("web_fetch") } },
         .{ .id = "ext-1-block", .action = .deny, .host = "pypi.org", .tool = .none },
     } },
-    .{ .id = "ext-2", .hosts = &.{}, .read = &.{"api.github.com"}, .rules = &.{
-        .{ .id = "ext-2-any", .action = .hold, .host = "api.github.com", .tool = .any },
-    } },
+    .{
+        .id = "ext-2",
+        .hosts = &.{},
+        .read = &.{"api.github.com"},
+        .rules = &.{
+            .{ .id = "ext-2-any", .action = .hold, .host = "api.github.com", .tool = .any },
+            // Weaker than the rule before it on the same host: taken out together, neither lets
+            // through what the other held.
+            .{ .id = "ext-2-fetch", .action = .allow, .host = "api.github.com", .tool = .{ .equals = toolKind("web_fetch_20250910") } },
+        },
+    },
 };
 
 /// The parts the engine stages for installing or enabling extension `id` on `computer`, as it
@@ -283,6 +291,18 @@ fn helperChanged(state: *const core.State, in: *const core.input.Body) ?HelperCh
         .stop_computer, .drop_computer => |ref| if (r.outcome == .ok) .{ .computer = ref.computer, .gen = null } else null,
         else => null,
     };
+}
+
+/// The generation of the helper a restore's swap of `computer` is launching, while it is out.
+fn swapOut(state: *const core.State, computer: ids.ComputerId) ?u32 {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .restore => |*w| if (w.computer == computer and w.save.taken) return switch (w.before) {
+            .running, .paused => w.helper_gen,
+            else => null,
+        },
+        else => {},
+    };
+    return null;
 }
 
 /// What a driver that answers every effect at the end of a history says an import sent.
@@ -838,6 +858,14 @@ pub fn World(comptime core_fault: core.Planted) type {
             switch (T) {
                 api.AskAnswer, api.AskDismiss, input.YesSpent, input.HoldEnded => {
                     const lines = w.state.ask_lines.constSlice();
+                    // A script names its line by a fingerprint chance never makes.
+                    if (T == api.AskAnswer and value.fingerprint[0] >= gen.scripted_fingerprint) for (lines) |*l| {
+                        if (!std.mem.eql(u8, &l.fingerprint, &value.fingerprint)) continue;
+                        value.computer = l.computer;
+                        value.line = l.line;
+                        value.revision = if (laws.rowOf(&w.state.computers, l.computer)) |c| c.ask_revision else 0;
+                        return;
+                    };
                     const pick: u32 = if (T == input.HoldEnded) @backingInt(value.how) else value.line;
                     if (lines.len > 0 and pick % 4 != 0) {
                         const l = &lines[pick % lines.len];
@@ -1245,6 +1273,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             var observation = a.observation;
             w.resolve(input.RawObservation, &observation);
             var exit: ?Helper = null;
+            var swap_exit: ?Helper = null;
             switch (observation) {
                 .link_requested => |*l| {
                     // A program asks from a computer that runs: when the one picked does not and
@@ -1256,9 +1285,13 @@ pub fn World(comptime core_fault: core.Planted) type {
                     if (laws.rowOf(&w.state.computers, l.computer) == null) w.cov.fault(.observation_of_nothing);
                 },
                 .computer_exited => |*e| {
-                    e.helper_gen = w.helperGen(e.computer, e.helper_gen);
+                    // While a restore's swap is out, the helper it launches exits as often as the
+                    // one it replaces.
+                    const launching = if (e.helper_gen % 2 == 0) swapOut(w.state, e.computer) else null;
+                    e.helper_gen = launching orelse w.helperGen(e.computer, e.helper_gen);
                     // A helper exits once.
                     if (w.isDead(e.computer, e.helper_gen)) return;
+                    if (launching) |of_the_swap| swap_exit = .{ .computer = e.computer, .gen = of_the_swap, .shown_gone = true };
                     if (laws.rowOf(&w.state.computers, e.computer) == null) w.cov.fault(.observation_of_nothing);
                     // The helper seen gone is the one that runs in the computer, as the world
                     // knows it from what its drivers launched, whatever the engine holds.
@@ -1308,9 +1341,13 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused by validation"),
                 // An exit the engine lost is told again: the helper is gone only once one is taken.
                 .lost => {},
-                .applied => if (exit) |h| {
-                    try w.dead.append(w.gpa, h);
-                    _ = w.live.remove(ids.raw(h.computer));
+                .applied => {
+                    if (exit) |h| {
+                        try w.dead.append(w.gpa, h);
+                        _ = w.live.remove(ids.raw(h.computer));
+                    }
+                    // Nothing is to be shown of it unless its swap ran (`tellHelper`).
+                    if (swap_exit) |h| try w.dead.append(w.gpa, h);
                 },
             }
         }
@@ -1402,6 +1439,13 @@ pub fn World(comptime core_fault: core.Planted) type {
             } else _ = w.live.remove(ids.raw(change.computer));
             for (w.dead.items) |*h| {
                 if (h.computer == change.computer) h.shown_gone = true;
+            }
+            // The helper a swap launched, seen gone before the swap was answered, runs no more.
+            const launched_gen = change.gen orelse return;
+            for (w.dead.items) |*h| {
+                if (h.computer != change.computer or h.gen != launched_gen) continue;
+                h.shown_gone = false;
+                _ = w.live.remove(ids.raw(change.computer));
             }
         }
 

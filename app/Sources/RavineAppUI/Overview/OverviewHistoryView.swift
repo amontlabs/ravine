@@ -24,12 +24,17 @@ enum HistoryDisplayKind: String, CaseIterable, Hashable, Identifiable, Sendable 
             return .lifecycle
         case .boundary:
             if case .detachSecret = entry.revert?.call { return .secret }
-            let lower = entry.title.lowercased()
-            if lower.contains("secret") { return .secret }
-            if lower.contains("link") { return .link }
+            if secretOpenings.contains(where: entry.title.hasPrefix) { return .secret }
+            if linkTitles.contains(entry.title) { return .link }
             return .network
         }
     }
+
+    /// How `HistoryBuilder` opens the title of a change of a secret and says a link was answered.
+    /// Only these words are read: the rest of a title holds names of hosts, computers and rules,
+    /// which may be any word.
+    private static let secretOpenings = ["Added secret ", "Deleted secret ", "Gave secret ", "Took secret "]
+    private static let linkTitles = ["Approved a browser sign-in link", "Denied a browser sign-in link"]
 }
 
 /// One active filter chip in History's 32pt bar.
@@ -92,6 +97,9 @@ struct OverviewHistoryView: View {
     let isFiltered: Bool
     let selectedEntryId: Binding<HistoryEntry.ID?>
     let confirmingEntryId: Binding<HistoryEntry.ID?>
+    /// The entry whose question to restore can be seen, as the list scrolls.
+    let seenQuestion: Binding<HistoryEntry.ID?>
+    let sightRequest: HistorySightRequest?
 
     @State private var listHasMore = false
     @Environment(\.palette) private var palette
@@ -131,6 +139,13 @@ struct OverviewHistoryView: View {
                                         if confirmingEntryId.wrappedValue == entry.id {
                                             confirmingEntryId.wrappedValue = nil
                                         }
+                                    },
+                                    onQuestionSeen: { seen in
+                                        if seen {
+                                            seenQuestion.wrappedValue = entry.id
+                                        } else if seenQuestion.wrappedValue == entry.id {
+                                            seenQuestion.wrappedValue = nil
+                                        }
                                     }
                                 )
                                 .id(entry.id)
@@ -150,6 +165,10 @@ struct OverviewHistoryView: View {
                         withAnimation(Motion.hover) {
                             scroller.scrollTo(id)
                         }
+                    }
+                    .onChange(of: sightRequest, initial: true) { _, request in
+                        guard let request, request.entry == confirmingEntryId.wrappedValue else { return }
+                        scroller.scrollTo(request.entry, anchor: .center)
                     }
                 }
             }
@@ -221,6 +240,7 @@ private struct HistoryRow: View {
     let onOpen: @MainActor () -> Void
     let onAskRestore: @MainActor () -> Void
     let onCancelRestore: @MainActor () -> Void
+    let onQuestionSeen: @MainActor (Bool) -> Void
 
     @State private var hovering = false
     @State private var restoreMine: Submission?
@@ -245,7 +265,7 @@ private struct HistoryRow: View {
                     .foregroundStyle(palette.ink2)
                     .lineLimit(1)
                     .frame(width: timeWidth, alignment: .leading)
-                    .help(entry.time.map { $0.formatted(date: .abbreviated, time: .standard) } ?? "Not yet in the record")
+                    .help(entry.time.map { WorkbenchFormat.fullMoment(ns: TimelineTime.ns($0)) } ?? "Not yet in the record")
 
                 computerColumn
                     .frame(width: computerWidth, alignment: .leading)
@@ -287,6 +307,8 @@ private struct HistoryRow: View {
 
             if isConf, let (computerId, checkpointId, revert) = restoreCall {
                 inlineRestoreConfirm(computerId: computerId, checkpointId: checkpointId, revert: revert)
+                    .onScrollVisibilityChange(threshold: 0.9) { onQuestionSeen($0) }
+                    .onDisappear { onQuestionSeen(false) }
             }
         }
         .padding(.leading, 14)
@@ -386,10 +408,8 @@ private struct HistoryRow: View {
 
     private var timeText: String {
         guard entry.source != .liveEvent, let time = entry.time else { return "Recent" }
-        if Calendar.current.isDateInToday(time) {
-            return WorkbenchFormat.clock(ns: TimelineTime.ns(time))
-        }
-        return time.formatted(.dateTime.month(.abbreviated).day())
+        let ns = TimelineTime.ns(time)
+        return WorkbenchFormat.calendar().isDateInToday(time) ? WorkbenchFormat.clock(ns: ns) : WorkbenchFormat.date(ns: ns)
     }
 
     @ViewBuilder private var computerColumn: some View {

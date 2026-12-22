@@ -46,6 +46,10 @@ fn say(comptime fmt: []const u8, args: anytype) void {
     };
 }
 
+fn sayLine(line: []const u8) void {
+    say("{s}", .{line});
+}
+
 pub const PrepArgs = struct {
     cfg: runner.prep.Config,
     libkrun: ?[]const u8 = null,
@@ -269,7 +273,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .guard => |rest| daemon.gvproxy.runGuardArgs(rest),
         .prep, .run, .bad => {},
     }
-    hardenProcess() catch |err| switch (err) {
+    prepareProcess() catch |err| switch (err) {
         error.OpenFailed => {
             say("standard input, output and error could not be opened", .{});
             return 1;
@@ -288,6 +292,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .prep => |p| runPrep(p),
         .run => |r| runManaged(r),
     };
+}
+
+/// What the process is made before it opens anything of a computer's.
+fn prepareProcess() !void {
+    try hardenProcess();
+    // Refused, the helper serves what the limit it was given holds, as it says.
+    process.raiseOpenFiles() catch say("the limit on open files could not be raised: many connections at once may be refused", .{});
 }
 
 /// Opens libkrun where it is found: `given`, the environment's, or beside the program.
@@ -344,16 +355,28 @@ fn runPrep(p: PrepArgs) u8 {
     };
 }
 
-/// Computers whose helpers publish a socket in `{data}/h` now, this one among them: each gets
-/// its share of the Mac's budget for gvproxy.
-fn computersRunning(data: []const u8) u32 {
+/// Computers whose helpers live now, and this one, `computer`: each gets its share of the Mac's
+/// budget for gvproxy. A helper holds its computer's lock for as long as it lives, and asking for a
+/// lock never waits, whatever state the other helper is in; its socket stays when it ends, and one
+/// that takes no connection would hold this start up.
+///
+/// The share is fixed here, at the start: a computer that starts or stops later changes no other's,
+/// so the shares of computers started one after the other may add up to more than the budget.
+fn computersRunning(data: []const u8, computer: u64) u32 {
     var buf: sys.PathBuf = undefined;
-    const h = sys.pathZ(&buf, "{s}/h", .{data}) catch return 1;
-    const names = sys.listDir(std.heap.c_allocator, h) catch return 1;
+    const computers = sys.pathZ(&buf, "{s}/computers", .{data}) catch return 1;
+    const names = sys.listDir(std.heap.c_allocator, computers) catch return 1;
     defer sys.freeNames(std.heap.c_allocator, names);
     var n: u32 = 1;
     for (names) |name| {
-        if (std.mem.endsWith(u8, name, ".sock")) n += 1;
+        const id = computerId(std.mem.cutPrefix(u8, name, "c-") orelse continue) orelse continue;
+        if (id == computer) continue;
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/{s}/{s}", .{ computers, name, daemon.lock.file_name }) catch continue;
+        // No helper ever ran in a folder without a lock, and none is made there.
+        _ = sys.stat(path) catch continue;
+        const free = daemon.lock.probeFree(path) catch continue;
+        n += @intFromBool(!free);
     }
     return n;
 }
@@ -382,11 +405,13 @@ fn runManaged(r: RunArgs) u8 {
         .data = r.data,
         .generation = r.generation,
         .kernel = kernel,
-        .gvproxy = .{ .program = gv, .guard = exe, .computers = computersRunning(r.data) },
+        .gvproxy = .{ .program = gv, .guard = exe, .computers = computersRunning(r.data, r.computer) },
         .lifeline = r.lifeline,
         .vcpus = r.cpus,
         .ram_mib = r.mem,
         .roots = runner.managed.defaultRoots(),
+        .shipped_roots = if (sys.is_darwin) runner.managed.mac_roots.read else null,
+        .say = sayLine,
     }) catch |err| {
         say("computer {x:0>16}, generation {d}: {t}", .{ r.computer, r.generation, err });
         return 1;
@@ -506,6 +531,56 @@ test "the guard takes gvproxy's path and passes every argument after it on" {
         .guard => |rest| try testing.expectEqual(@as(usize, daemon.gvproxy.guard_argv_max + 1), rest.len),
         .prep, .run, .bad => return error.TestUnexpectedResult,
     }
+}
+
+test "a helper started with launchd's few open files may hold every connection it serves" {
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        // The soft limit launchd gives a job.
+        var limit: std.c.rlimit = undefined;
+        if (std.c.getrlimit(.NOFILE, &limit) != 0) std.c._exit(110);
+        limit.cur = 256;
+        if (std.c.setrlimit(.NOFILE, &limit) != 0) std.c._exit(111);
+        prepareProcess() catch std.c._exit(112);
+        // The boundary serves 1,024 connections at once, each with the computer's end and the
+        // host's.
+        for (0..2 * 1024) |_| if (std.c.dup(0) < 0) std.c._exit(1);
+        std.c._exit(0);
+    }
+    var code: c_int = 0;
+    try testing.expectEqual(pid, std.c.waitpid(pid, &code, 0));
+    try testing.expectEqual(@as(c_int, 0), code);
+}
+
+test "a computer's share of the Mac's budget counts the computers that run, not the sockets left" {
+    const dir = try daemon.lock.TestDir.make();
+    defer sys.removeTree(testing.allocator, dir.path(), 4) catch |err| std.debug.print("left behind: {t}\n", .{err});
+    for ([_][]const u8{ "h", "computers" }) |name| {
+        var b: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&b, "{s}/{s}", .{ dir.path(), name }));
+    }
+    // This computer ran before, another is stopped, a third runs, and a fourth never started.
+    // libkrun ends a helper's process when its guest powers off: its socket stays. The third's
+    // answers nobody, as when its queue is full: its lock says that it lives.
+    var live: ?daemon.lock.Lock = null;
+    defer if (live) |*l| l.release();
+    for ([_]u64{ 1, 2, 3, 4 }) |id| {
+        var folder: [18]u8 = undefined;
+        var b: sys.PathBuf = undefined;
+        const own = try sys.pathZ(&b, "{s}/computers/{s}", .{ dir.path(), daemon.lease.folderName(&folder, id) });
+        try sys.mkdirPrivate(own);
+        if (id == 4) continue;
+        var buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const l = try daemon.control.Listener.open(try daemon.control.socketPath(&buf, dir.path(), id));
+        sys.close(l.fd);
+        var lb: sys.PathBuf = undefined;
+        var lock = try daemon.lock.tryTake(try sys.pathZ(&lb, "{s}/{s}", .{ own, daemon.lock.file_name })) orelse return error.TestUnexpectedResult;
+        if (id == 3) live = lock else lock.release();
+    }
+    try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 1));
+    try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 9));
+    try testing.expectEqual(@as(u32, 1), computersRunning(dir.path(), 3));
 }
 
 test "the helper's process can write no core file" {

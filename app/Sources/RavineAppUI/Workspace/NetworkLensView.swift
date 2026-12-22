@@ -19,7 +19,7 @@ struct NetworkLensView: View {
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
     var onOpenInspector: (@MainActor () -> Void)? = nil
     var onCloseInspector: (@MainActor () -> Void)? = nil
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
@@ -171,7 +171,7 @@ enum NetworkHostTally {
         var endedIds: [String: Set<UInt64>] = [:]
         var endedNoId: [String: Int] = [:]
         for line in lines where line.kind == .hostReached && line.is == .fact {
-            guard let host = line.fields["host"]?.stringValue else { continue }
+            guard let host = line.reachedHost else { continue }
             var entry = byHost[host] ?? Entry(host: host)
             if line.fields["denied"]?.boolValue == true {
                 entry.refused += 1
@@ -368,7 +368,7 @@ private struct NetworkHostInspector: View {
     let whole: SpanWholeness
     let onOpenBoundary: @MainActor (String) -> Void
     let onClose: @MainActor () -> Void
-    var onJumpToLine: (@MainActor (UInt64) -> Void)?
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)?
 
     @Environment(\.palette) private var palette
 
@@ -435,7 +435,8 @@ private struct NetworkHostInspector: View {
                     let refused = line.fields["denied"]?.boolValue == true
                     let out = line.fields["bytes_out"]?.uint64Value ?? 0
                     let inc = line.fields["bytes_in"]?.uint64Value ?? 0
-                    let trailing = refused
+                    let counted = line.fields["bytes_out"] != nil || line.fields["bytes_in"] != nil
+                    let trailing = refused || !counted
                         ? WorkbenchFormat.clock(ns: line.timeNs)
                         : "↑ \(WorkbenchFormat.bytes(out)) ↓ \(WorkbenchFormat.bytes(inc))"
                     WorkbenchInspectorLinkRow(
@@ -443,7 +444,7 @@ private struct NetworkHostInspector: View {
                         text: refused ? "refused" : "reached",
                         textColor: refused ? palette.carmine : palette.ink,
                         trailing: trailing,
-                        action: { onJumpToLine?(line.seq) })
+                        action: { onJumpToLine?(line.lineID) })
                 }
             }
         }
@@ -462,43 +463,5 @@ private struct NetworkHostInspector: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-    }
-}
-
-// MARK: - Computer settings
-
-/// How current the settings followed with the engine's state are, by the connection: the engine's
-/// now while it is followed, being read while the app connects or reads it again, and what was
-/// last read while it is not connected.
-enum SettingsFreshness: Equatable {
-    case now, reading, offline
-
-    init(_ connection: ConnectionState) {
-        self = switch connection {
-        case .live: .now
-        case .syncing, .resyncing: .reading
-        case .disconnected: .offline
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .now: "Now"
-        case .reading: "Reading"
-        case .offline: "Offline"
-        }
-    }
-
-    var tone: StatusBadge.Tone {
-        self == .now ? .positive : .neutral
-    }
-
-    /// What the badge speaks for: not the seen and denied hosts, read on their own.
-    var help: String {
-        switch self {
-        case .now: "As the engine has it now"
-        case .reading: "Reading the engine's state again"
-        case .offline: "Last read from the engine"
-        }
     }
 }

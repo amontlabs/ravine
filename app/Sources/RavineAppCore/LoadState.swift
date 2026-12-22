@@ -285,10 +285,13 @@ public struct RecordLog: Equatable, Sendable {
     /// Whether `lines` has non-decreasing `timeNs`, maintained incrementally so callers like
     /// `StratumProfile` can stop scanning once past the rolling time window.
     private(set) var timestampsMonotonic = true
+    /// What the record's first `computer_added` line read says of where its computer came from. It
+    /// stays when the line itself was left out to stay within the bounds.
+    private(set) var added: ReceiptCut.AddedLine?
 
     public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
         lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.isTruncated == rhs.isTruncated
-            && lhs.byteCount == rhs.byteCount && lhs.lastSeq == rhs.lastSeq
+            && lhs.byteCount == rhs.byteCount && lhs.lastSeq == rhs.lastSeq && lhs.added == rhs.added
     }
 
     public init(lines: [RecordLine] = []) {
@@ -324,12 +327,12 @@ public struct RecordLog: Equatable, Sendable {
     }
 
     /// Whether this log and `other` hold the same lines byte for byte, including the truncation
-    /// flag. Swift's `String ==` treats canonically equivalent Unicode sequences as equal; this
+    /// flag and where the computer came from. Swift's `String ==` treats canonically equivalent Unicode sequences as equal; this
     /// compares raw UTF-8 bytes so a re-read that changes only encoding counts as a change. A
     /// line is decoded from its bytes alone (`RecordLine.decode(line:)`), so the same bytes are
     /// the same line.
     public func sameBytes(as other: RecordLog?) -> Bool {
-        guard let other, isTruncated == other.isTruncated, lines.count == other.lines.count,
+        guard let other, isTruncated == other.isTruncated, added == other.added, lines.count == other.lines.count,
               unreadable.count == other.unreadable.count
         else {
             return false
@@ -363,6 +366,10 @@ public struct RecordLog: Equatable, Sendable {
         return x.elementsEqual(y)
     }
 
+    private static func saysOrigin(_ line: RecordLine) -> Bool {
+        line.kind == .event(.computerAdded) && line.is == .fact
+    }
+
     @discardableResult
     public mutating func merge(_ new: [RecordLine]) -> Bool {
         merge(entries: new.map(RecordEntry.line))
@@ -376,6 +383,16 @@ public struct RecordLog: Equatable, Sendable {
     @discardableResult
     public mutating func merge(entries new: [RecordEntry]) -> Bool {
         guard !new.isEmpty else { return false }
+        var addedReplaced = false
+        for entry in new {
+            if case .line(let line) = entry, Self.saysOrigin(line) {
+                if let held = added, held.seq < line.seq { continue }
+                added = ReceiptCut.AddedLine(line)
+            } else if let seq = entry.seq, seq == added?.seq {
+                added = nil
+                addedReplaced = true
+            }
+        }
 
         // O(k) fast path: `new` is strictly increasing and lies strictly past every held entry.
         var strictTail = lastHeldPosition.map { new[0].position > $0 } ?? true
@@ -472,6 +489,10 @@ public struct RecordLog: Equatable, Sendable {
             }
         }
         timestampsMonotonic = mono
+        // The line that said it is another one now: the first that still does, if any, among those held.
+        if addedReplaced, let line = lines.first(where: Self.saysOrigin), added.map({ line.seq < $0.seq }) ?? true {
+            added = ReceiptCut.AddedLine(line)
+        }
         return changed
     }
 

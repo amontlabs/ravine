@@ -340,6 +340,179 @@ describe('persistent shell router (nav.ts)', () => {
     expect(scrollTo).toHaveBeenCalled();
   });
 
+  /**
+   * A home and a Workshop on a page whose scroll is followed, with real back and forward steps. As on the real page,
+   * a home that kept the Technical walkthrough names it in an address that names none.
+   */
+  const visits = () => {
+    // Every test starts at the Workshop's address (test-setup.ts).
+    window.history.replaceState(null, '', '/');
+    const dom = mountShell('home');
+    let y = 0;
+    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
+    vi.spyOn(window, 'scrollTo').mockImplementation(((to: ScrollToOptions) => { y = to.top ?? 0; }) as typeof window.scrollTo);
+    const home = makeController('home', dom.main).controller;
+    const workshop = makeController('workshop').controller;
+    const stage = { kept: 'overview' };
+    const name = (film: string) => {
+      stage.kept = film;
+      window.history.replaceState(window.history.state, '', `/?watch=${film}`);
+    };
+    home.activate = (url) => {
+      stage.kept = url.searchParams.get('watch') ?? stage.kept;
+      if (!url.searchParams.has('watch') && stage.kept === 'architecture') name(stage.kept);
+    };
+    activeNav = installNavigation({ initial: home, loaders: { home: async () => home, workshop: async () => workshop }, prewarmOnIdle: false });
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    return {
+      ...dom,
+      settle,
+      name,
+      y: () => y,
+      scrollBy: (to: number) => {
+        y = to;
+        window.dispatchEvent(new Event('scroll'));
+      },
+      go: async (href: string) => {
+        await activeNav!.navigate(href);
+        await settle();
+      },
+      /** A back or forward step. The browser moves the scroll, here to `restored`, before the page hears of it. */
+      step: async (by: -1 | 1, restored = 33) => {
+        const arrived = new Promise<void>((done) => {
+          window.addEventListener('popstate', () => {
+            window.dispatchEvent(new Event('scroll'));
+            done();
+          }, { once: true });
+        });
+        y = restored;
+        window.history.go(by);
+        await arrived;
+        await settle();
+      },
+    };
+  };
+
+  it('brings each page back where it was left, though the browser moves the scroll before the page changes', async () => {
+    const page = visits();
+    page.scrollBy(700);
+    page.workshopLink.click();
+    await page.settle();
+    // The Workshop moves between its own addresses without asking the router.
+    window.history.pushState(null, '', '/workshop#area/rules');
+    page.scrollBy(500);
+    page.homeLink.click();
+    await page.settle();
+    page.scrollBy(120);
+
+    await page.step(-1, 500);
+    expect(page.y()).toBe(500);
+    page.scrollBy(300);
+    await page.step(1, 120);
+    expect(page.y()).toBe(120);
+    await page.step(-1, 120);
+    expect(page.y()).toBe(300);
+  });
+
+  it('keeps the places of two visits apart, though both have the same address', async () => {
+    const page = visits();
+    page.name('architecture');
+    page.scrollBy(700);
+    await page.go('/workshop');
+    // The brand link: a new visit, which the stage names like the first one.
+    await page.go('/');
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(0);
+    await page.step(-1);
+    await page.step(1);
+    expect(page.y()).toBe(0);
+    await page.step(-1);
+    await page.step(-1);
+    expect(page.y()).toBe(700);
+  });
+
+  it('finds the place left under the address it was left at, though Home renames it on arriving', async () => {
+    const page = visits();
+    page.scrollBy(700);
+    await page.go('/workshop');
+    await page.go('/?watch=architecture');
+    await page.step(-1);
+    await page.step(-1);
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(700);
+  });
+
+  it('does the same going forward to a home entry the stage renames', async () => {
+    const page = visits();
+    page.scrollBy(50);
+    await page.go('/workshop');
+    await page.go('/');
+    page.scrollBy(700);
+    await page.step(-1);
+    await page.step(-1);
+    // The Technical walkthrough is chosen on the first visit: the later one still says just `/`.
+    page.name('architecture');
+    await page.step(1);
+    await page.step(1);
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(700);
+  });
+
+  it('gives up a page still loading when Back or Forward is used meanwhile', async () => {
+    const { shell, workshopLink } = mountShell('home');
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const home = makeController('home', document.querySelector('main')!).controller;
+    let arrive!: (controller: RouteController) => void;
+    activeNav = installNavigation({
+      initial: home,
+      loaders: { home: async () => home, workshop: () => new Promise((done) => { arrive = done; }) },
+      prewarmOnIdle: false,
+    });
+    workshopLink.click();
+    window.history.replaceState(null, '', '/?watch=architecture');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    arrive(makeController('workshop').controller);
+    await new Promise((done) => setTimeout(done, 0));
+    expect(shell.querySelector('main')).toBe(home.main);
+    expect(window.location.pathname).toBe('/');
+  });
+
+  it('does not send the browser to a page given up when its load then fails', async () => {
+    const { workshopLink, homeLink } = mountShell('home');
+    const assign = vi.fn();
+    // The window as it is, with a location whose full navigations are only recorded.
+    const location = new Proxy({} as Location, {
+      get: (_, key) => (key === 'assign' ? assign : Reflect.get(window.location, key)),
+    });
+    const win = new Proxy(window, {
+      get: (target, key) => {
+        if (key === 'location') return location;
+        const value = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    const home = makeController('home', document.querySelector('main')!).controller;
+    let fail!: (error: Error) => void;
+    activeNav = installNavigation({
+      initial: home,
+      loaders: { home: async () => home, workshop: () => new Promise((_, reject) => { fail = reject; }) },
+      prewarmOnIdle: false,
+      win,
+    });
+    workshopLink.click();
+    homeLink.click();
+    await new Promise((done) => setTimeout(done, 0));
+    fail(new Error('the chunk is gone'));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(assign).not.toHaveBeenCalled();
+    // The page asked for last still gets the full navigation when its load fails.
+    workshopLink.click();
+    fail(new Error('the chunk is gone'));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);

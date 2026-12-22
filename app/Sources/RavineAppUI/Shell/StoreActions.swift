@@ -96,9 +96,7 @@ extension RavineStore {
 
     /// How many requests each computer holds for an answer now; none for a computer that holds none.
     var heldRequests: [UInt64: Int] {
-        (projection?.askLines ?? []).reduce(into: [:]) { counts, line in
-            if line.status == .held { counts[line.computer, default: 0] += 1 }
-        }
+        (projection?.askLines ?? []).heldByComputer
     }
 
     /// Why the last action on `key` was not done, while none is under way on it: what a control
@@ -170,6 +168,16 @@ struct DestructiveConfirmation: Equatable, Identifiable {
         switch kind {
         case .stop: return row.state.canStop
         default: return true
+        }
+    }
+}
+
+extension Sequence where Element == AskLineRow {
+    /// How many requests each computer holds now: one that ended unanswered, or is answered,
+    /// waits no more.
+    var heldByComputer: [UInt64: Int] {
+        reduce(into: [:]) { counts, line in
+            if line.status == .held { counts[line.computer, default: 0] += 1 }
         }
     }
 }

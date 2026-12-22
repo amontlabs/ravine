@@ -65,7 +65,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         let data = launcher.config.dataDirectory
         self.fleet = FleetStore(
             local: store, registry: HostRegistry(dataDirectory: data),
-            transportFactory: FleetStore.sshTransports(dataDirectory: data),
+            transportFactory: FleetStore.sshTransports,
             dataDirectory: data)
         super.init()
     }
@@ -93,6 +93,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.applicationIconImage = RavineIconRenderer.appIconImage()
         NSApp.activate()
+        KeyboardFocusTracker.shared.install()
         fleet.start()
     }
 
@@ -128,7 +129,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             override: overrideChoice
         )
         switch plan {
-        case .quitAppOnly, .keepRunningAndQuit:
+        case .quitUnconnected:
+            finishQuittingApp(limit: Self.stopLimit + Self.engineExitLimit) { store, fleet, launcher in
+                await QuitWork.stopUnconnectedEngine(
+                    store: store, fleet: fleet, launcher: launcher, within: Self.stopLimit + Self.engineExitLimit)
+            }
+        case .keepRunningAndQuit:
             finishQuittingAppOnly()
         case .stopIdleEngineAndQuit:
             finishStoppingEngineAndQuit()
@@ -233,11 +239,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         // Prevent any reconnect loop in the store from respawning `ravine-engine` once it exits.
         launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
-            let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
-            await store.stop()
-            // Remote engines are their hosts' own: only the connections and relays end.
-            await fleet.stopRemoteHosts()
-            if stopError == nil {
+            await QuitWork.stopEngine(store: store, fleet: fleet) {
                 _ = await launcher.waitForEngineExit(timeout: Self.engineExitLimit)
             }
             self?.replyOnce()
@@ -250,17 +252,26 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishQuittingAppOnly() {
+        finishQuittingApp(limit: Self.stopLimit) { store, fleet, _ in
+            await QuitWork.leaveEngine(store: store, fleet: fleet)
+        }
+    }
+
+    /// Runs `work`, then quits; quits once `limit` has passed whether it has ended or not.
+    private func finishQuittingApp(
+        limit: Duration, _ work: @escaping @MainActor (RavineStore, FleetStore, EngineLauncher) async -> Void
+    ) {
         let store = store
         let fleet = fleet
-        engineLauncher.suppressAutoStart()
+        let launcher = engineLauncher
+        launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
-            await store.stop()
-            await fleet.stopRemoteHosts()
+            await work(store, fleet, launcher)
             self?.replyOnce()
         }
         quitTimeoutTask?.cancel()
         quitTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.stopLimit)
+            try? await Task.sleep(for: limit)
             self?.replyOnce()
         }
     }
