@@ -249,9 +249,12 @@ public final class FleetStore {
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
-    /// Holds each add and removal whose write of `hosts.json` has not ended.
-    @ObservationIgnored private let registryChanges = DispatchGroup()
+    /// Holds each add whose write of `hosts.json` has not ended, and each removal until the host's
+    /// SSH entries are gone too.
+    @ObservationIgnored private let hostChanges = DispatchGroup()
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
+    /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
+    @ObservationIgnored private var abandonedSyncs: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
@@ -571,7 +574,9 @@ public final class FleetStore {
         var stamped = entry
         if let registry {
             let now = nowNs()
-            let saved = try await changeRegistry { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
+            hostChanges.enter()
+            defer { hostChanges.leave() }
+            let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
             stamped = saved.first { $0.name == entry.name } ?? entry
         } else if stamped.addedAtNs == nil {
             stamped.addedAtNs = nowNs()
@@ -603,14 +608,16 @@ public final class FleetStore {
     }
 
     private func takeOut(_ name: String) async throws(HostRegistryError) {
+        hostChanges.enter()
+        defer { hostChanges.leave() }
         if let registry {
-            _ = try await changeRegistry { () throws(HostRegistryError) in try registry.remove(name: name) }
+            _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
         }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
         registryError = nil
         let host = HostID.remote(name)
-        let inflightSync = syncTasks.removeValue(forKey: name)
-        inflightSync?.cancel()
+        let inflightSyncs = [syncTasks.removeValue(forKey: name), abandonedSyncs.removeValue(forKey: name)]
+        for sync in inflightSyncs { sync?.cancel() }
         syncDirty.remove(name)
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
@@ -627,7 +634,7 @@ public final class FleetStore {
         store?.connectionObserver = nil
         store?.projectionObserver = nil
         let transport = transports.removeValue(forKey: name)
-        await inflightSync?.value
+        for sync in inflightSyncs { await sync?.value }
         if let dropper = hostSshDropper {
             _ = await Self.runBlockingIO { dropper(name) }
         }
@@ -662,15 +669,6 @@ public final class FleetStore {
             }
         }
         return try outcome.get()
-    }
-
-    /// Runs an add's or a removal's write of `hosts.json`, which `stopRemoteHosts` waits for.
-    private func changeRegistry(
-        _ change: @escaping @Sendable () throws(HostRegistryError) -> [HostEntry]
-    ) async throws(HostRegistryError) -> [HostEntry] {
-        registryChanges.enter()
-        defer { registryChanges.leave() }
-        return try await Self.runBlockingIO(change)
     }
 
     private func attach(_ entry: HostEntry) {
@@ -1238,13 +1236,16 @@ public final class FleetStore {
     }
 
     /// Stops following the remote hosts and ends their relays, then waits for the adds and removals
-    /// already asked for to be written. Another process can hold the lock of `hosts.json` for as
-    /// long as it likes, so the caller bounds the wait. This Mac's store is left to its owner, which
+    /// already asked for to end. Another process can hold the lock of `hosts.json` for as long as it
+    /// likes, so the caller bounds the wait. This Mac's store is left to its owner, which
     /// stops it with its own engine.
     public func stopRemoteHosts() async {
         started = false
         remoteHostsStopped = true
-        for (_, task) in syncTasks { task.cancel() }
+        for (name, task) in syncTasks {
+            task.cancel()
+            abandonedSyncs[name] = task
+        }
         syncTasks.removeAll()
         syncDirty.removeAll()
         for (_, task) in updateTasks { task.cancel() }
@@ -1258,7 +1259,7 @@ public final class FleetStore {
             transports[host.name]?.shutDown()
         }
         await withCheckedContinuation { written in
-            registryChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
+            hostChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
         }
     }
 

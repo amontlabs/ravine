@@ -51,13 +51,14 @@ final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
     func shutDown() { lock.withLock { shutDowns += 1 } }
 }
 
-/// The lock of `hosts.json`, held as `ravine` holds it until `release`.
+/// The lock of `hosts.json`, held as `ravine` holds it until `release`. Taking it waits for the
+/// store's own short writes, such as when a host was last seen.
 private final class HostsLock {
     private var fd: Int32
 
     init(folder: URL) throws {
         fd = open(folder.appendingPathComponent(".hosts.json.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        try #require(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+        try #require(fd >= 0 && flock(fd, LOCK_EX) == 0)
     }
 
     func release() {
@@ -92,7 +93,8 @@ final class FleetHarness {
 
     init(
         remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
-        localFactory: EngineSessionController.ClientFactory? = nil, hostSshDropper: FleetStore.HostSshDropper? = nil
+        localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
+        hostSshDropper: FleetStore.HostSshDropper? = nil
     ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -122,7 +124,7 @@ final class FleetHarness {
             },
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: FleetHarness.noCliLink, hostSshDropper: hostSshDropper,
+            cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
     }
 
@@ -568,6 +570,44 @@ final class FleetHarness {
         dropped.signal()
         await stopping.value
         try await removing.value
+        await h.cleanUp()
+    }
+
+    /// The entries of a host taken out go after a sync of it still running has written its own,
+    /// though quitting has let go of that sync meanwhile.
+    @Test func aRemovalDropsTheSshEntriesAfterASyncTheQuitLetGoOf() async throws {
+        let syncing = DispatchSemaphore(value: 0)
+        let synced = DispatchSemaphore(value: 0)
+        let order = Mutex<[String]>([])
+        let h = try FleetHarness(
+            hostSshSyncer: { _ in
+                syncing.signal()
+                synced.wait()
+                order.withLock { $0.append("synced") }
+                return HostSshSyncResult(ok: true)
+            },
+            hostSshDropper: { _ in
+                order.withLock { $0.append("dropped") }
+                return HostSshDropResult(ok: true)
+            })
+        h.fleet.scheduleSshSync(for: "devbox")
+        try await waitUntil("devbox syncs") { syncing.wait(timeout: .now()) == .success }
+        let lock = try HostsLock(folder: h.folder)
+        var asked = false
+        let removing = Task {
+            asked = true
+            try await h.fleet.removeHost("devbox")
+        }
+        try await waitUntil("the removal is asked for") { asked }
+        let stopping = Task { await h.fleet.stopRemoteHosts() }
+        try await waitUntil("devbox's connection ended") { h.transport("devbox")?.shutDownCount == 1 }
+        lock.release()
+        try await waitUntil("devbox is taken out") { h.fleet.hosts == [.local] }
+        #expect(try await !poll(timeout: .milliseconds(50), step: .milliseconds(2)) { order.withLock { !$0.isEmpty } })
+        synced.signal()
+        try await removing.value
+        await stopping.value
+        #expect(order.withLock { $0 } == ["synced", "dropped"])
         await h.cleanUp()
     }
 
