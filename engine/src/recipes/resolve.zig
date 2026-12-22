@@ -62,7 +62,9 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Human-readable details of a resolve refusal or failure.
+/// Human-readable details of a resolve refusal or failure. Much of it is what the resolve
+/// computer said, which is untrusted, and a person's terminal prints it: every text is kept
+/// printable.
 pub const Report = struct {
     package_buf: [catalog.package_name_max]u8 = undefined,
     package_len: u8 = 0,
@@ -86,6 +88,22 @@ pub const Report = struct {
     fn setLogTail(r: *Report, tail: []const u8) void {
         @memcpy(r.log_tail_buf[0..tail.len], tail);
         r.log_tail_len = tail.len;
+        makePrintable(r.log_tail_buf[0..tail.len], true);
+    }
+
+    /// Puts `?` in place of every byte of `text` that is part of no character a person sees.
+    /// Ends of lines and tabs stay when `lines`.
+    fn makePrintable(text: []u8, lines: bool) void {
+        var i: usize = 0;
+        while (i < text.len) {
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+            const shown = len != 0 and i + len <= text.len and shown: {
+                const cp = std.unicode.utf8Decode(text[i..][0..len]) catch break :shown false;
+                break :shown io.printable.isShown(cp) or (lines and (cp == '\n' or cp == '\t'));
+            };
+            if (!shown) text[i] = '?';
+            i += if (shown) len else 1;
+        }
     }
 
     pub fn setPackage(r: *Report, name: []const u8) void {
@@ -112,11 +130,17 @@ pub const Report = struct {
         const n = @min(msg.len, r.detail_buf.len);
         @memcpy(r.detail_buf[0..n], msg[0..n]);
         r.detail_len = n;
+        makePrintable(r.detail_buf[0..n], false);
     }
 
     pub fn setDetailFmt(r: *Report, comptime fmt: []const u8, args: anytype) void {
-        const slice = std.fmt.bufPrint(&r.detail_buf, fmt, args) catch r.detail_buf[0..];
-        r.detail_len = slice.len;
+        var w: Writer = .fixed(&r.detail_buf);
+        w.print(fmt, args) catch |err| switch (err) {
+            // What fits is what is said.
+            error.WriteFailed => {},
+        };
+        r.detail_len = w.end;
+        makePrintable(r.detail_buf[0..w.end], false);
     }
 };
 
@@ -892,7 +916,8 @@ fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const 
     } else |err| switch (err) {
         error.OutOfMemory, error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {},
     }
-    report.log_tail_len = builder.readTail(s, host_log_path, &report.log_tail_buf).len;
+    var tail: [builder.log_tail_max]u8 = undefined;
+    report.setLogTail(builder.readTail(s, host_log_path, &tail));
 }
 
 const store = @import("store.zig");
