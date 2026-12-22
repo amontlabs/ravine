@@ -1031,6 +1031,20 @@ test "data that lands with no change of size changes the inode too: both are the
     try w.expect(f + 1, .{ .matched = run_a });
 }
 
+test "a gap after a name's report, before a checkpoint its commit comes after, is a gap and no hidden act" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2500, .gen = 1 };
+    const name = try entry(500, "made");
+    // The transaction runs on past a checkpoint: the file was made before its moment, and the ring
+    // lost a report between the two.
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = name } });
+    try w.lostAct();
+    try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 19, .boundary = 0 });
+    const f = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = name }});
+    try w.expect(f, .{ .unattributed = .gap });
+}
+
 test "a file with more names than four keeps its opinions, and so does everything after it" {
     var w = try W.init();
     defer w.deinit();

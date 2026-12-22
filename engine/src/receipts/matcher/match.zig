@@ -347,8 +347,9 @@ const Summary = struct {
     reason: ?Reason = null,
     /// The lowest number of a report that accounts for it.
     lowest: Number = std.math.maxInt(Number),
-    /// What accounts for it is not known: raw writes to the filesystem's own blocks touch it, or a
-    /// report or a fact the matcher had no room for could change the answer.
+    /// What accounts for it is not known: a gap may have cut the reports of its file's transaction,
+    /// raw writes to the filesystem's own blocks touch it, or a report or a fact the matcher had no
+    /// room for could change the answer.
     gap: bool = false,
 
     fn add(self: *Summary, author: Author, n: Number) void {
@@ -1334,7 +1335,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             } else try self.fold(r.count, r.body.file().?, tid, below);
             switch (result) {
                 .matched => self.account(sum, j),
-                .mismatch, .cancelled_out, .kernel_gap => {},
+                // The report lost could be another run's, of the same act.
+                .kernel_gap => sum.gap = true,
+                .mismatch, .cancelled_out => {},
             }
         }
 
