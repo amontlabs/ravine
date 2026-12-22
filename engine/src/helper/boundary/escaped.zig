@@ -470,27 +470,38 @@ const Collect = struct {
 };
 
 test "the hex detectors find what they find when every byte is read" {
+    // The hex views leave out a value written as it is, which `foundAny` says of each alone. The
+    // guard asks all its detectors at once, and the others search that value: its answer is the
+    // same after every piece.
+    const SecretDetectors = @import("guard.zig").SecretDetectors;
     try redact.eachHexText(struct {
         fn check(set: *const match.Set, text: []const u8, rnd: std.Random) !void {
-            for ([_]bool{ false, true }) |odd| {
-                var near = try Detector.init(testing.allocator, set, .{ .hex = true, .hex_odd = odd });
-                defer near.deinit(testing.allocator);
-                var all = try Detector.init(testing.allocator, set, .{ .hex = true, .hex_odd = odd });
-                defer all.deinit(testing.allocator);
-                all.un.opts.near = null;
-                var at: usize = 0;
-                while (at < text.len) {
-                    const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
-                    near.feed(text[at..][0..n]);
-                    all.feed(text[at..][0..n]);
-                    at += n;
-                    try testing.expectEqual(all.pending(), near.pending());
-                    try testing.expectEqual(all.found_escaped, near.found_escaped);
-                }
-                near.finish();
-                all.finish();
-                try testing.expectEqual(all.found_escaped, near.found_escaped);
+            var near = try SecretDetectors.init(testing.allocator, set);
+            defer near.deinit(testing.allocator);
+            var all = try SecretDetectors.init(testing.allocator, set);
+            defer all.deinit(testing.allocator);
+            all.hex.un.opts.near = null;
+            all.hex_odd.un.opts.near = null;
+            var at: usize = 0;
+            while (at < text.len) {
+                const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
+                near.feedPlain(text[at..][0..n]);
+                all.feedPlain(text[at..][0..n]);
+                at += n;
+                try same(&all, &near);
             }
+            near.finish();
+            all.finish();
+            try same(&all, &near);
+        }
+
+        fn same(all: *const SecretDetectors, near: *const SecretDetectors) !void {
+            for ([_]*const Detector{ &all.hex, &all.hex_odd }, [_]*const Detector{ &near.hex, &near.hex_odd }) |a, n| {
+                try testing.expectEqual(a.pending(), n.pending());
+                try testing.expectEqual(a.found_escaped, n.found_escaped);
+            }
+            try testing.expectEqual(all.found(), near.found());
+            try testing.expectEqual(all.pending(), near.pending());
         }
     }.check);
 }
