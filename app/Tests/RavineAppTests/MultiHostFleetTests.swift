@@ -1893,6 +1893,7 @@ final class FleetHarness {
     @Test func onlyAServerKnownNewerAsksForThisMacsUpdate() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
         let untold = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9, tellsRunningEngine: false)
+        let same = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9)
         @MainActor final class Badges {
             var seen: [String] = []
             func follow(_ fleet: FleetStore, _ host: HostID) {
@@ -1905,6 +1906,8 @@ final class FleetHarness {
         // Nothing tells the release; then an install that ends well while the engine from before runs on.
         for (checks, ends, last) in [
             ([untold], [ServerInstallOutcome.ok], "Different version"), ([older], [.ok], "Update failed"),
+            // The service has this Mac's release, before or since the update, and another engine answers.
+            ([same], [.ok], "Other engine"), ([older, older, same], [.ok], "Other engine"),
         ] {
             try await updating(checks, unsupported: true, ends: ends, stays: true) { fleet, _, _, _ in
                 let badges = Badges()
@@ -1913,6 +1916,11 @@ final class FleetHarness {
                 #expect(!badges.seen.contains("Update Mac app"), "\(badges.seen)")
                 // Once known to be older, it stays so: through the update, and until it connects.
                 #expect(badges.seen.count { $0 == "Different version" } <= 1, "\(badges.seen)")
+                if last == "Other engine" {
+                    #expect(OnboardingCopy.otherEngineNote(hostName: "devbox", version: "0.2.0")
+                        == "Ravine on devbox is of this Mac's release (0.2.0), but another engine answers there. "
+                        + "This Mac connects once the one of 0.2.0 runs in its place. ssh still works.")
+                }
             }
         }
     }

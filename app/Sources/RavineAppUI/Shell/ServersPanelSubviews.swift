@@ -15,7 +15,7 @@ enum OnboardingCopy {
     static func reachabilityColor(_ reachability: HostReachability, palette: Palette) -> Color {
         switch reachability {
         case .live, .connecting: palette.ink3
-        case .updating, .updateMacApp, .noSharedProtocol: palette.amberText
+        case .updating, .updateMacApp, .noSharedProtocol, .otherEngine: palette.amberText
         case .offline, .updateFailed: palette.crimsonText
         }
     }
@@ -55,6 +55,11 @@ enum OnboardingCopy {
             + "and which release runs there could not be read. ssh still works."
     }
 
+    static func otherEngineNote(hostName: String, version: String) -> String {
+        "Ravine on \(hostName) is of this Mac's release (\(version)), but another engine answers there. "
+            + "This Mac connects once the one of \(version) runs in its place. ssh still works."
+    }
+
     static func updateFailedNote(hostName: String, from: String?, to: String, needs: ServerNeed? = nil) -> String {
         if let needs {
             let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
@@ -78,7 +83,7 @@ enum OnboardingCopy {
                 return (text, true)
             }
             return nil
-        case .live, .connecting, .offline:
+        case .live, .connecting, .offline, .otherEngine:
             if case .newer(let remote) = fleet.serverUpdateState[host.id],
                let text = remote, !text.isEmpty, text != fleet.localVersion
             {
@@ -687,6 +692,9 @@ struct ServerDetailView: View {
                         } else if case .noSharedProtocol(let local) = reach {
                             OnboardingNoteBox(
                                 tone: .amber, text: OnboardingCopy.noSharedProtocolNote(hostName: host.name, localVersion: local))
+                        } else if case .otherEngine(let version) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber, text: OnboardingCopy.otherEngineNote(hostName: host.name, version: version))
                         } else if case .updateFailed(let from, let to, let needs) = reach {
                             OnboardingNoteBox(
                                 tone: .amber,

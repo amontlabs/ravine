@@ -37,7 +37,7 @@ extension HostReachability {
     var connectionMark: EngineConnection {
         switch self {
         case .live: .connected
-        case .connecting, .updating, .updateMacApp, .noSharedProtocol: .connecting
+        case .connecting, .updating, .updateMacApp, .noSharedProtocol, .otherEngine: .connecting
         case .offline, .updateFailed: .disconnected
         }
     }
