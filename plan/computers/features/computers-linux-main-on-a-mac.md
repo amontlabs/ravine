@@ -106,19 +106,22 @@ which `app-shows-only-real-states` forbids. The observation, and its cell in `mo
 state, belong in this feature, whatever `computer-stops-by-itself` later decides about starting it
 again.
 
-**A pause that lands late.** A pause that times out stays queued (libkrun patch `0004`) and lands
-after the engine has moved the computer back to running. One SSH client that stops reading freezes
-vsock and libkrun's event loop, so pause and stop time out. Test: `ssh computer 'cat /dev/zero' |
-sleep 600`, then pause, resume and stop; each answers within its deadline.
+**A pause that lands late.** A pause that times out stays queued (`pause_wait`, in the
+[`RAVINE.md`](https://github.com/amontlabs/libkrun/blob/ravine/RAVINE.md) of `amontlabs/libkrun`)
+and lands after the engine has moved the computer back to running. One SSH client that stops reading
+freezes vsock and libkrun's event loop, so pause and stop time out. Test:
+`ssh computer 'cat /dev/zero' | sleep 600`, then pause, resume and stop; each answers within its
+deadline.
 
 **The disk the journal tap reads** (`research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit`).
 
-- libkrun patch `0003` gives the write hook a write's bytes by reading the guest's buffer a second
-  time, after the write. A guest thread that rewrote the buffer in between made the hook record bytes
-  that are not on the disk in 192 of 300 writes. The same code sized a host buffer by descriptors
-  that all point at the same guest pages: 64 MiB for a computer with 1 MiB of memory. The fix copies
-  each piece once into a bounce buffer of at most 1 MiB (21 of 21 tests).
+- libkrun's write hook (`RAVINE.md` of `amontlabs/libkrun`) got a write's bytes by reading the
+  guest's buffer a second time, after the write. A guest thread that rewrote the buffer in between
+  made the hook record bytes that are not on the disk in 192 of 300 writes. The same code sized a
+  host buffer by descriptors that all point at the same guest pages: 64 MiB for a computer with
+  1 MiB of memory. The fix copies each piece once into a bounce buffer of at most 1 MiB (21 of 21
+  tests).
 - The root filesystem goes on the whole disk, and Ravine's kernel sets
   `CONFIG_BLK_DEV_WRITE_MOUNTED=n`. Shown on Linux 7.0: with root on `/dev/vda1`, the option refuses
   writes there and accepts the same bytes through `/dev/vda` or a loop device over it. With the

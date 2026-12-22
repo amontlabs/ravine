@@ -74,6 +74,8 @@ const FakeState = struct {
     read_only: [2]bool = @splat(false),
     console_out: c_int = -2,
     net_fd: c_int = -1,
+    /// The device that owns `net_fd`: freed, it closes it.
+    net_device: ?usize = null,
     net_mac: [6]u8 = @splat(0),
     port_numbers: [8]u32 = @splat(0),
     port_listen: [8]bool = @splat(false),
@@ -104,6 +106,7 @@ const FakeState = struct {
         s.read_only = @splat(false);
         s.console_out = -2;
         s.net_fd = -1;
+        s.net_device = null;
         s.net_mac = @splat(0);
         s.n_ports = 0;
         s.write_hook = null;
@@ -141,6 +144,11 @@ const FakeState = struct {
             return;
         }
         s.alive[i] = false;
+        if (s.net_device == i) {
+            if (c.close(s.net_fd) != 0) s.bad_frees += 1;
+            s.net_fd = -1;
+            s.net_device = null;
+        }
         for (0..s.next) |k| if (s.alive[k] and s.parent[k] == i) s.freeLocked(k);
     }
 
@@ -161,7 +169,8 @@ const FakeState = struct {
         s.parent[i] = s.index(owner);
     }
 
-    fn text(str: krun.KrunStr) []const u8 {
+    /// The bytes of a `KrunStr` or a `KrunPath`.
+    fn text(str: anytype) []const u8 {
         const p = str.data orelse return "";
         return p[0..str.len];
     }
@@ -218,10 +227,10 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
             return "fake";
         }
         fn error_code(_: krun.KrunError) callconv(.c) u32 {
-            return 9;
+            return @truncate(krun.error_vm_control_internal);
         }
         fn error_result(_: krun.KrunError) callconv(.c) u64 {
-            return krun.error_vmm_internal;
+            return krun.error_vm_control_internal;
         }
         fn error_message(_: krun.KrunError, _: krun.KrunPushStr) callconv(.c) void {}
         fn destroy(h: krun.KrunHandle) callconv(.c) void {
@@ -244,7 +253,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
             st().free(b);
             return st().new();
         }
-        fn block_new(_: krun.KrunStr, path: krun.KrunStr, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunBlockDevice {
+        fn block_new(_: krun.KrunStr, path: krun.KrunPath, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunBlockDevice {
             const s = st();
             if (s.disks == 0) {
                 const p = FakeState.text(path);
@@ -273,16 +282,18 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
             st().done_hook = hook;
             return krun.result_success;
         }
-        fn net_new(_: krun.KrunStr, fd: c_int, mac: krun.KrunBytes, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunNetDevice {
+        fn net_new(_: krun.KrunStr, fd: c_int, mac: *const [6]u8, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunNetDevice {
             const s = st();
+            const dev = s.new();
+            s.net_mac = mac.*;
             s.net_fd = fd;
-            if (mac.data) |m| @memcpy(&s.net_mac, m[0..6]);
-            return s.new();
+            s.net_device = s.index(dev);
+            return dev;
         }
         fn vsock_new(_: u64, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunVsockDevice {
             return st().new();
         }
-        fn vsock_port(_: krun.KrunVsockDevice, port: u32, path: krun.KrunStr, listen: bool) callconv(.c) void {
+        fn vsock_port(_: krun.KrunVsockDevice, port: u32, path: krun.KrunPath, listen: bool) callconv(.c) void {
             const s = st();
             const p = FakeState.text(path);
             s.port_numbers[s.n_ports] = port;
@@ -298,7 +309,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         fn rng_new(_: *krun.KrunError) callconv(.c) krun.KrunRngDevice {
             return st().new();
         }
-        fn payload_external(_: krun.KrunStr, _: u32, _: krun.KrunStr, cmd: krun.KrunStr, _: *krun.KrunError) callconv(.c) krun.KrunPayload {
+        fn payload_external(_: krun.KrunPath, _: u32, _: krun.KrunPath, cmd: krun.KrunStr, _: *krun.KrunError) callconv(.c) krun.KrunPayload {
             const s = st();
             const t = FakeState.text(cmd);
             s.cmdline_len = @min(t.len, s.cmdline_buf.len);
@@ -308,31 +319,31 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         fn builder_new() callconv(.c) krun.KrunVmmBuilder {
             return st().new();
         }
-        fn builder_vcpus(_: *krun.KrunVmmBuilder, n: u8, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        fn builder_vcpus(_: krun.KrunVmmBuilder, n: u8, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             st().vcpus = n;
             return krun.result_success;
         }
-        fn builder_ram(_: *krun.KrunVmmBuilder, mib: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        fn builder_ram(_: krun.KrunVmmBuilder, mib: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             st().ram_mib = mib;
             return krun.result_success;
         }
-        fn builder_payload(b: *krun.KrunVmmBuilder, p: krun.KrunPayload) callconv(.c) void {
-            st().adopt(p, b.*);
+        fn builder_payload(b: krun.KrunVmmBuilder, p: krun.KrunPayload) callconv(.c) void {
+            st().adopt(p, b);
         }
-        fn builder_devices(b: *krun.KrunVmmBuilder, m: krun.KrunMmioDeviceManager) callconv(.c) void {
-            st().adopt(m, b.*);
+        fn builder_devices(b: krun.KrunVmmBuilder, m: krun.KrunDeviceManager) callconv(.c) void {
+            st().adopt(m, b);
         }
-        fn builder_acpi(_: *krun.KrunVmmBuilder, _: bool, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        fn builder_acpi(_: krun.KrunVmmBuilder, _: bool, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             return krun.result_success;
         }
-        fn builder_shutdown(_: *krun.KrunVmmBuilder, _: bool) callconv(.c) void {}
-        fn builder_ring(_: *krun.KrunVmmBuilder, bytes: usize) callconv(.c) void {
+        fn builder_shutdown(_: krun.KrunVmmBuilder, _: bool) callconv(.c) void {}
+        fn builder_ring(_: krun.KrunVmmBuilder, bytes: usize) callconv(.c) void {
             st().ring_bytes = bytes;
         }
-        fn builder_build(b: *krun.KrunVmmBuilder, _: *krun.KrunError) callconv(.c) krun.KrunVmm {
+        fn builder_build(b: krun.KrunVmmBuilder, _: *krun.KrunError) callconv(.c) krun.KrunVmm {
             const s = st();
             const vmm = s.new();
-            s.adopt(b.*, vmm);
+            s.adopt(b, vmm);
             return vmm;
         }
         fn vmm_handle(_: krun.KrunVmm, _: *krun.KrunError) callconv(.c) krun.KrunVmmHandle {
@@ -346,7 +357,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         }
         /// The machine runs until the helper asks the guest to power off, then its loop returns,
         /// as a stand-in for libkrun's ending of the process.
-        fn vmm_run(v: krun.KrunVmm) callconv(.c) void {
+        fn vmm_run_and_exit(v: krun.KrunVmm, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
             s.runs += 1;
             while (!s.shutdown_asked.load(.acquire)) sleepUs(500);
@@ -354,9 +365,8 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
                 for (0..s.last_reports) |i| rings.write(200 + i, managed.root_devs[0], 1);
                 rings.unmap();
             }
-            if (s.net_fd >= 0) _ = c.close(s.net_fd);
-            s.net_fd = -1;
             s.free(v);
+            return krun.error_start_internal;
         }
         fn pause_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             _ = st().pauses.fetchAdd(1, .acq_rel);
@@ -368,7 +378,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         }
         fn shutdown(_: krun.KrunVmmHandle, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
-            if (s.shutdown_fails) return krun.error_vmm_feature_disabled;
+            if (s.shutdown_fails) return krun.error_vm_control_unsupported;
             s.shutdown_asked.store(true, .release);
             return krun.result_success;
         }
@@ -420,7 +430,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         .krun_vmm_handle = T.vmm_handle,
         .krun_vmm_ravine_ring_address = T.ring_addr,
         .krun_vmm_ravine_ring_size = T.ring_len,
-        .krun_vmm_run = T.vmm_run,
+        .krun_vmm_run_and_exit = T.vmm_run_and_exit,
         .krun_vmm_destroy = T.destroy,
         .krun_vmm_handle_pause_wait = T.pause_wait,
         .krun_vmm_handle_resume_wait = T.resume_wait,

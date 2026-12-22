@@ -82,6 +82,15 @@ if [[ "$require_vm" == "1" ]]; then
     exit 1
   fi
 fi
+# vm/stage.sh --local-libkrun marks the runtime it leaves. A developer's own libkrun goes into a
+# debug build, never into a release.
+vm_manifest="$(dirname "$opt_libkrun")/MANIFEST.json"
+if [[ "$config" == "release" && -f "$vm_manifest" ]] &&
+   grep -Eq '"libkrun_source"[[:space:]]*:[[:space:]]*"local"' "$vm_manifest"; then
+  echo "bundle-app.sh: $opt_libkrun is a local libkrun build ($vm_manifest)" >&2
+  echo "bundle-app.sh: run vm/stage.sh to stage the pinned libkrun first" >&2
+  exit 1
+fi
 
 linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
 linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)

@@ -1,6 +1,7 @@
 //! The helper's reader of the computer's console, `/dev/hvc0` (`computers-linux-main-on-a-mac`,
-//! "What the computer makes the Mac write"; libkrun patch `0018`). Every byte is the guest's, and
-//! root in the guest writes what it likes, as fast as it likes:
+//! "What the computer makes the Mac write"; `RAVINE.md` of `amontlabs/libkrun` lists the commits
+//! that escape and limit libkrun's own console log). Every byte is the guest's, and root in the
+//! guest writes what it likes, as fast as it likes:
 //!
 //! - every byte that is not printable ASCII is written as an escape (`\x1b`, `\t`, `\\`), so no
 //!   escape sequence, OSC (52 writes the clipboard), C0 or C1 control reaches a terminal that

@@ -10,8 +10,10 @@ Third-party components and patch series in this repository keep their own
 licenses:
 - Linux kernel patches under vm/kernel/ are licensed under GPL-2.0-only,
   matching the upstream Linux kernel.
-- Patch series under vm/libkrun/ and vm/gvproxy/ apply to upstream Apache-2.0
-  projects (libkrun and gvisor-tap-vsock).
+- The patch series under vm/gvproxy/ applies to gvisor-tap-vsock, an upstream
+  Apache-2.0 project.
+- Ravine's fork of libkrun, pinned in vm/libkrun/PIN, is at
+  https://github.com/amontlabs/libkrun and keeps libkrun's Apache-2.0 license.
 - IBM Plex fonts under app/Sources/RavineAppUI/Resources/Fonts/ are licensed
   under the SIL Open Font License 1.1 (see OFL.txt beside them).
 - Third-party assets under films/kit/ carry their own licenses (see

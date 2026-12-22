@@ -350,7 +350,7 @@ test('non-engine docs/plan/website/films/vm-kernel edits skip engine-tests, engi
     'films/overview.mp4',
     'vm/kernel/ravine-arm64.config',
     'vm/kernel/build.sh',
-    'vm/libkrun/patches/0001-fix.patch',
+    'vm/libkrun/PIN',
     'vm/gvproxy/verify-patches.sh',
     'vm/stage.sh',
     'tools/plan/bin/plan',

@@ -1,27 +1,26 @@
 //! The helper's binding to libkrun (`computers-linux-main-on-a-mac`, Cluster A `RavineHelper`), the
-//! virtual machine monitor of a Linux computer, built with Ravine's patches 0001 to 0026
-//! (`vm/libkrun/`). On a Mac the guest is arm64 and its kernel a raw `Image`; on x86_64 Linux the
-//! guest is x86_64, its kernel an ELF `vmlinux` and its devices described in ACPI tables
-//! (`kernelFormat`, `acpiTables`).
+//! virtual machine monitor of a Linux computer: Ravine's fork of libkrun v2.0.0, `amontlabs/libkrun`,
+//! at the commit `vm/libkrun/PIN` names. On a Mac the guest is arm64 and its kernel a raw `Image`;
+//! on x86_64 Linux the guest is x86_64, its kernel an ELF `vmlinux` and its devices described in
+//! ACPI tables (`kernelFormat`, `acpiTables`).
 //!
 //! libkrun is opened at run time with `dlopen` and every symbol the helper calls is resolved at
 //! once (`Lib.open`), so the engine builds and its tests run on a machine with no libkrun. A test
 //! hands `Lib.fromTable` a table of its own functions instead.
 //!
-//! The C types are those of `include/libkrun.h` as the patched tree generates it. Every handle
-//! is a `void *`. Who owns a handle after a call, as libkrun's generated C interface does it:
+//! The C types are those of the fork's `include/libkrun.h`. Every handle is a `void *`, passed by
+//! value. Who owns a handle after a call:
 //!
 //! - a device given to `krun_mmio_device_manager_add`, a payload given to
 //!   `krun_vmm_builder_payload` and a device manager given to `krun_vmm_builder_devices` belong
 //!   to what they were given to;
 //! - `krun_console_builder_build` and `krun_vmm_builder_build` consume their builder, built or
-//!   not;
-//! - a builder step that fails (`krun_vmm_builder_vcpus`, `krun_vmm_builder_ram_mib`) consumes
-//!   the builder and writes null into the caller's slot;
-//! - `krun_net_device_new_unixgram_fd` keeps its descriptor as a bare number, closed by
-//!   nothing until the network worker starts once the machine runs: for a machine that never
-//!   runs, `Vm.build` and `Vm.deinit` close it;
-//! - `krun_vmm_run` consumes the machine; the handle from `krun_vmm_handle` is the caller's;
+//!   not; every other builder step leaves it the caller's, also when it fails;
+//! - `krun_net_device_new_unixgram_fd` owns its descriptor from the call on: it closes it on
+//!   failure or when the unbuilt device is freed; once `krun_vmm_builder_build` succeeds, vCPU
+//!   threads already hold the device bus so the descriptor closes when the process exits;
+//! - `krun_vmm_run_and_exit` consumes the machine, also when it fails; the handle from
+//!   `krun_vmm_handle` is the caller's;
 //! - an error written to `err_out` is the caller's, freed with `krun_error_destroy`.
 //!
 //! `Vm.build` frees every handle it made when a later step fails, and every error it is given.
@@ -38,6 +37,8 @@ pub const KrunError = KrunHandle;
 pub const KrunPushStr = KrunHandle;
 pub const KrunAttachDevice = KrunHandle;
 pub const KrunMmioDeviceManager = KrunHandle;
+/// `KrunMmioDeviceManager | KrunPciDeviceManager`.
+pub const KrunDeviceManager = KrunHandle;
 pub const KrunConsoleBuilder = KrunHandle;
 pub const KrunConsoleDevice = KrunHandle;
 pub const KrunBlockDevice = KrunHandle;
@@ -66,6 +67,9 @@ pub const KrunBytes = extern struct {
     len: usize,
 };
 
+/// `KrunPath`, a `KrunBytes`: UTF-8 on a Mac, any bytes but NUL on Linux, not terminated.
+pub const KrunPath = KrunBytes;
+
 /// `KrunVtableHandle`: a temporary object for a borrowed parameter, `KRUN_TEMP_OBJ`.
 pub const KrunVtableHandle = extern struct {
     type_tag: u32,
@@ -73,6 +77,9 @@ pub const KrunVtableHandle = extern struct {
     vtable_ptr: ?*const anyopaque,
     user_data: ?*const anyopaque,
 };
+
+/// `KRUN_PUSH_STR_TYPE_TAG`, the `type_tag` of a `KrunPushStrVtable`.
+pub const push_str_type_tag: u32 = 16777228;
 
 /// `KrunPushStrVtable`: where `krun_error_message` writes an error's text.
 pub const KrunPushStrVtable = extern struct {
@@ -83,14 +90,12 @@ pub const KrunPushStrVtable = extern struct {
     push: ?*const fn (self_data: ?*anyopaque, s: KrunStr) callconv(.c) bool,
 };
 
-pub const push_str_type_tag: u32 = 16777228;
-
 pub const kernel_format_elf: u32 = 0;
 pub const kernel_format_raw: u32 = 1;
 pub const disk_format_raw: u32 = 0;
 
 /// The format of the guest kernel of a host of `arch`: libkrun loads an x86_64 kernel as an ELF
-/// `vmlinux`, which it enters over PVH, and an arm64 kernel as a raw `Image` (patch 0007).
+/// `vmlinux`, which it enters over PVH, and an arm64 kernel as a raw `Image`.
 pub fn kernelFormat(arch: std.Target.Cpu.Arch) u32 {
     return switch (arch) {
         .x86_64 => kernel_format_elf,
@@ -99,7 +104,7 @@ pub fn kernelFormat(arch: std.Target.Cpu.Arch) u32 {
 }
 
 /// Whether the guest of a host of `arch` gets ACPI tables. An x86_64 guest finds its
-/// virtio-mmio devices and its power button in them, and powers off through them (patch 0026);
+/// virtio-mmio devices and its power button in them, and powers off through them;
 /// an arm64 guest has a device tree, and libkrun refuses the tables there.
 pub fn acpiTables(arch: std.Target.Cpu.Arch) bool {
     return switch (arch) {
@@ -132,16 +137,37 @@ pub const log_options_no_env: u32 = 1;
 /// over by descriptor is already connected, and libkrun ignores the flag there.
 pub const net_flags_vfkit: u32 = 1;
 
-const vmm_error_tag: u64 = 16777217 << 32;
-pub const error_vmm_invalid_param: KrunResult = vmm_error_tag | 1;
-pub const error_vmm_missing_config: KrunResult = vmm_error_tag | 2;
-pub const error_vmm_out_of_range: KrunResult = vmm_error_tag | 3;
-pub const error_vmm_file_not_found: KrunResult = vmm_error_tag | 4;
-pub const error_vmm_resource_alloc: KrunResult = vmm_error_tag | 5;
-pub const error_vmm_bad_fd: KrunResult = vmm_error_tag | 6;
-pub const error_vmm_feature_disabled: KrunResult = vmm_error_tag | 7;
-pub const error_vmm_boot_error: KrunResult = vmm_error_tag | 8;
-pub const error_vmm_internal: KrunResult = vmm_error_tag | 9;
+/// `KRUN_ERROR_CONFIGURATION_*`: what the devices, the builders and `krun_vmm_builder_build` fail
+/// with.
+const configuration_error_tag: u64 = 16777248 << 32;
+pub const error_configuration_invalid_arg: KrunResult = configuration_error_tag | 1;
+pub const error_configuration_internal: KrunResult = configuration_error_tag | 2;
+pub const error_configuration_conflicting: KrunResult = configuration_error_tag | 3;
+
+/// `KRUN_ERROR_PAYLOAD_*`: what loading the kernel fails with.
+const payload_error_tag: u64 = 16777249 << 32;
+pub const error_payload_file_io: KrunResult = payload_error_tag | 1;
+pub const error_payload_libkrunfw: KrunResult = payload_error_tag | 2;
+pub const error_payload_unsupported: KrunResult = payload_error_tag | 3;
+pub const error_payload_internal: KrunResult = payload_error_tag | 4;
+pub const error_payload_libkrunfw_abi_mismatch: KrunResult = payload_error_tag | 5;
+
+/// `KRUN_ERROR_START_*`: what `krun_vmm_run_and_exit` fails with.
+const start_error_tag: u64 = 16777250 << 32;
+pub const error_start_internal: KrunResult = start_error_tag | 1;
+
+/// `KRUN_ERROR_VM_CONTROL_*`: what a `KrunVmmHandle` fails with.
+const vm_control_error_tag: u64 = 16777251 << 32;
+pub const error_vm_control_unsupported: KrunResult = vm_control_error_tag | 1;
+pub const error_vm_control_internal: KrunResult = vm_control_error_tag | 2;
+pub const error_vm_control_disconnected: KrunResult = vm_control_error_tag | 3;
+pub const error_vm_control_timed_out: KrunResult = vm_control_error_tag | 4;
+
+/// `KRUN_ERROR_LOG_*`: what `krun_init_log` fails with.
+const log_error_tag: u64 = 16777252 << 32;
+pub const error_log_already_initialized: KrunResult = log_error_tag | 1;
+pub const error_log_target: KrunResult = log_error_tag | 2;
+pub const error_log_internal: KrunResult = log_error_tag | 3;
 
 /// The virtio-net features Ravine offers: CSUM, GUEST_CSUM, GUEST_TSO4, GUEST_UFO, HOST_TSO4 and
 /// HOST_UFO, those of libkrun's examples.
@@ -151,11 +177,9 @@ pub const ravine_net_features: u32 = (1 << 0) | (1 << 1) | (1 << 7) | (1 << 10) 
 /// keeps root in the guest out of the running kernel.
 pub const default_cmdline = "root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity";
 
-/// `int32_t (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len)` (patches 0002,
-/// 0003, 0008).
+/// `int32_t (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len)`.
 pub const CWriteHook = fn (user: ?*const anyopaque, kind: u32, offset: u64, len: u64) callconv(.c) i32;
-/// `void (*)(const void *user, uint64_t offset, const uint8_t *data, uint64_t len)` (patches
-/// 0003, 0016).
+/// `void (*)(const void *user, uint64_t offset, const uint8_t *data, uint64_t len)`.
 pub const CWrittenHook = fn (user: ?*const anyopaque, offset: u64, data: ?[*]const u8, len: u64) callconv(.c) void;
 
 /// Every symbol the helper calls, by its C name, with its type from `libkrun.h`.
@@ -178,7 +202,7 @@ pub const Syms = struct {
     krun_console_builder_destroy: *const fn (handle: KrunConsoleBuilder) callconv(.c) void,
     krun_console_device_destroy: *const fn (handle: KrunConsoleDevice) callconv(.c) void,
 
-    krun_block_device_new: *const fn (id: KrunStr, disk_image_path: KrunStr, format: u32, err_out: *KrunError) callconv(.c) KrunBlockDevice,
+    krun_block_device_new: *const fn (id: KrunStr, disk_image_path: KrunPath, format: u32, err_out: *KrunError) callconv(.c) KrunBlockDevice,
     krun_block_device_set_read_only: *const fn (handle: KrunBlockDevice, read_only: bool) callconv(.c) void,
     krun_block_device_set_sync_mode: *const fn (handle: KrunBlockDevice, sync_mode: u32) callconv(.c) void,
     krun_block_device_set_write_hook: *const fn (handle: KrunBlockDevice, hook: ?*const anyopaque, user: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult,
@@ -186,11 +210,11 @@ pub const Syms = struct {
     krun_block_device_set_done_hook: *const fn (handle: KrunBlockDevice, done: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult,
     krun_block_device_destroy: *const fn (handle: KrunBlockDevice) callconv(.c) void,
 
-    krun_net_device_new_unixgram_fd: *const fn (id: KrunStr, fd: c_int, mac: KrunBytes, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice,
+    krun_net_device_new_unixgram_fd: *const fn (id: KrunStr, fd: c_int, mac: *const [6]u8, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice,
     krun_net_device_destroy: *const fn (handle: KrunNetDevice) callconv(.c) void,
 
     krun_vsock_device_new: *const fn (cid: u64, tsi_features: u32, err_out: *KrunError) callconv(.c) KrunVsockDevice,
-    krun_vsock_device_add_unix_port: *const fn (handle: KrunVsockDevice, port: u32, path: KrunStr, listen: bool) callconv(.c) void,
+    krun_vsock_device_add_unix_port: *const fn (handle: KrunVsockDevice, port: u32, path: KrunPath, listen: bool) callconv(.c) void,
     krun_vsock_device_destroy: *const fn (handle: KrunVsockDevice) callconv(.c) void,
 
     krun_balloon_device_new: *const fn (err_out: *KrunError) callconv(.c) KrunBalloonDevice,
@@ -200,24 +224,24 @@ pub const Syms = struct {
     krun_rng_device_new: *const fn (err_out: *KrunError) callconv(.c) KrunRngDevice,
     krun_rng_device_destroy: *const fn (handle: KrunRngDevice) callconv(.c) void,
 
-    krun_payload_load_external: *const fn (kernel_path: KrunStr, format: u32, initrd_path: KrunStr, cmdline: KrunStr, err_out: *KrunError) callconv(.c) KrunPayload,
+    krun_payload_load_external: *const fn (kernel_path: KrunPath, format: u32, initrd_path: KrunPath, cmdline: KrunStr, err_out: *KrunError) callconv(.c) KrunPayload,
     krun_payload_destroy: *const fn (handle: KrunPayload) callconv(.c) void,
 
     krun_vmm_builder_new: *const fn () callconv(.c) KrunVmmBuilder,
-    krun_vmm_builder_vcpus: *const fn (handle: *KrunVmmBuilder, count: u8, err_out: *KrunError) callconv(.c) KrunResult,
-    krun_vmm_builder_ram_mib: *const fn (handle: *KrunVmmBuilder, mib: u32, err_out: *KrunError) callconv(.c) KrunResult,
-    krun_vmm_builder_payload: *const fn (handle: *KrunVmmBuilder, payload: KrunPayload) callconv(.c) void,
-    krun_vmm_builder_devices: *const fn (handle: *KrunVmmBuilder, devices: KrunMmioDeviceManager) callconv(.c) void,
-    krun_vmm_builder_acpi: *const fn (handle: *KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult,
-    krun_vmm_builder_shutdown_support: *const fn (handle: *KrunVmmBuilder, enabled: bool) callconv(.c) void,
-    krun_vmm_builder_ravine_ring: *const fn (handle: *KrunVmmBuilder, bytes: usize) callconv(.c) void,
-    krun_vmm_builder_build: *const fn (handle: *KrunVmmBuilder, err_out: *KrunError) callconv(.c) KrunVmm,
+    krun_vmm_builder_vcpus: *const fn (handle: KrunVmmBuilder, count: u8, err_out: *KrunError) callconv(.c) KrunResult,
+    krun_vmm_builder_ram_mib: *const fn (handle: KrunVmmBuilder, mib: u32, err_out: *KrunError) callconv(.c) KrunResult,
+    krun_vmm_builder_payload: *const fn (handle: KrunVmmBuilder, payload: KrunPayload) callconv(.c) void,
+    krun_vmm_builder_devices: *const fn (handle: KrunVmmBuilder, devices: KrunDeviceManager) callconv(.c) void,
+    krun_vmm_builder_acpi: *const fn (handle: KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult,
+    krun_vmm_builder_shutdown_support: *const fn (handle: KrunVmmBuilder, enabled: bool) callconv(.c) void,
+    krun_vmm_builder_ravine_ring: *const fn (handle: KrunVmmBuilder, bytes: usize) callconv(.c) void,
+    krun_vmm_builder_build: *const fn (handle: KrunVmmBuilder, err_out: *KrunError) callconv(.c) KrunVmm,
     krun_vmm_builder_destroy: *const fn (handle: KrunVmmBuilder) callconv(.c) void,
 
     krun_vmm_handle: *const fn (handle: KrunVmm, err_out: *KrunError) callconv(.c) KrunVmmHandle,
     krun_vmm_ravine_ring_address: *const fn (handle: KrunVmm) callconv(.c) u64,
     krun_vmm_ravine_ring_size: *const fn (handle: KrunVmm) callconv(.c) u64,
-    krun_vmm_run: *const fn (handle: KrunVmm) callconv(.c) void,
+    krun_vmm_run_and_exit: *const fn (handle: KrunVmm, err_out: *KrunError) callconv(.c) KrunResult,
     krun_vmm_destroy: *const fn (handle: KrunVmm) callconv(.c) void,
 
     krun_vmm_handle_pause_wait: *const fn (handle: KrunVmmHandle, timeout_ms: u32, err_out: *KrunError) callconv(.c) KrunResult,
@@ -229,7 +253,7 @@ pub const Syms = struct {
 // What a failed call said.
 
 /// The failed call and what libkrun said of it. The message is kept in part: its first
-/// `head_max` bytes and its last `tail_max`, where the patches put what a waited pause or
+/// `head_max` bytes and its last `tail_max`, where libkrun puts what a waited pause or
 /// resume left the machine in.
 pub const Diag = struct {
     /// The C function that failed, or the symbol `Lib.open` did not find.
@@ -295,12 +319,15 @@ fn str(s: []const u8) KrunStr {
     return .{ .data = s.ptr, .len = s.len };
 }
 
-/// A string libkrun reads as absent when empty: a null `data`. An empty string with a pointer is
-/// a path of its own, `""`, which libkrun tries to open (the initrd: "can't read initramfs
-/// metadata").
-fn optStr(s: []const u8) KrunStr {
+fn pathOf(s: []const u8) KrunPath {
+    return .{ .data = s.ptr, .len = s.len };
+}
+
+/// A path libkrun reads as absent when empty: a null `data`. An empty path with a pointer is a
+/// path of its own, `""`, which libkrun tries to open.
+fn optPath(s: []const u8) KrunPath {
     if (s.len == 0) return .{ .data = null, .len = 0 };
-    return str(s);
+    return pathOf(s);
 }
 
 // The library.
@@ -384,7 +411,7 @@ pub const Lib = struct {
             if (err.* != null) lib.record(result_success, err, step, null);
             return handle;
         }
-        lib.record(error_vmm_internal, err, step, diag);
+        lib.record(error_configuration_internal, err, step, diag);
         return error.Krun;
     }
 
@@ -410,7 +437,7 @@ pub const Lib = struct {
 
 // The block device's write hook.
 
-/// The kind of a change to a disk, as the write hook is told it (patch 0003).
+/// The kind of a change to a disk, as the write hook is told it.
 pub const WriteKind = enum(u32) { write = 0, write_zeroes = 1, discard = 2 };
 
 /// What the write hook answers before a change.
@@ -419,7 +446,7 @@ pub const HookVerdict = enum {
     proceed,
     /// The change lands, and `written` is called with its bytes (a write only).
     capture,
-    /// A discard completes and leaves the disk as it is (patch 0008).
+    /// A discard completes and leaves the disk as it is.
     drop_discard,
     /// The request fails with an I/O error and the disk is unchanged.
     fail,
@@ -438,15 +465,15 @@ pub const BlockHook = struct {
     ctx: *anyopaque,
     before: *const fn (ctx: *anyopaque, kind: WriteKind, offset: u64, len: u64) HookVerdict,
     /// The bytes of a write `before` answered `capture` to, once they landed, in pieces of at
-    /// most 1 MiB (patch 0016). `data` lives only during the call.
+    /// most 1 MiB. `data` lives only during the call.
     written: ?*const fn (ctx: *anyopaque, offset: u64, data: []const u8) void = null,
     /// Once a change `before` answered `proceed` or `capture` to is done with the disk, landed
-    /// (`ok`) or failed, after its last `written` (patch 0024). Never for a change it failed or
+    /// (`ok`) or failed, after its last `written`. Never for a change it failed or
     /// whose discard it dropped.
     done: ?*const fn (ctx: *anyopaque, kind: WriteKind, offset: u64, len: u64, ok: bool) void = null,
 };
 
-/// The C type of libkrun's done hook (patch 0024).
+/// The C type of libkrun's done hook.
 pub const CDoneHook = fn (user: ?*const anyopaque, kind: u32, offset: u64, len: u64, ok: bool) callconv(.c) void;
 
 /// libkrun's write hook. A kind it does not know, a verdict that does not fit the kind, or a
@@ -521,20 +548,20 @@ pub const Disk = struct {
 /// names, only through `krun_console_builder_add_default_console`, and gives it a terminal
 /// there; a port added by `krun_console_builder_add_inout_port` has none and is never hvc0.
 pub const Console = union(enum) {
-    /// What the guest writes to hvc0 goes to libkrun's log, escaped and bounded (patch 0018).
+    /// What the guest writes to hvc0 goes to libkrun's log, escaped and bounded.
     log,
     /// hvc0 is this terminal, the slave end of a pty the helper opened: what the guest writes
     /// reaches it as it is, and the helper reads the master end into its `console`. libkrun
-    /// keeps a duplicate and sets the terminal raw when the machine starts. A descriptor that is
-    /// not a terminal is refused: libkrun would send hvc0 to its log instead, unseen.
+    /// borrows it and sets the terminal raw when the machine starts; the caller must keep it
+    /// open until the machine is gone. A descriptor that is not a terminal is refused: libkrun
+    /// would send hvc0 to its log instead, unseen.
     pty: c_int,
 };
 
 pub const Net = struct {
     id: []const u8 = "net0",
     /// One end of a datagram socketpair; gvproxy has the other. `Vm.build` owns it from the
-    /// call on: a failed build closes it, a built machine holds it until `run`, where libkrun's
-    /// network worker takes it, or `deinit`, which closes it.
+    /// call on: a failed build closes it, and a built machine hands ownership to libkrun.
     fd: c_int,
     mac: [6]u8,
     features: u32 = ravine_net_features,
@@ -559,7 +586,7 @@ pub const VmConfig = struct {
     vcpus: u8,
     ram_mib: u32,
     /// The guest kernel in the format of `kernelFormat`: on a Mac a raw arm64 `Image`, read
-    /// straight from its file (patch 0007); on x86_64 Linux an ELF `vmlinux`.
+    /// straight from its file; on x86_64 Linux an ELF `vmlinux`.
     kernel_path: []const u8,
     /// Empty: no initrd.
     initrd_path: []const u8 = "",
@@ -567,18 +594,15 @@ pub const VmConfig = struct {
     console: ?Console = null,
     /// The root disk first.
     disks: []const Disk,
-    /// Made last of the devices: libkrun holds its descriptor as a bare number until the
-    /// network worker starts, so `Vm.build` and `Vm.deinit` close it for a machine that never
-    /// ran.
     net: ?Net = null,
     vsock: ?Vsock = null,
     /// Free pages given back to the Mac, in the mode named, or no balloon.
     balloon: ?u32 = free_page_reporting_replace,
     rng: bool = true,
     /// The device `Handle.shutdown` signals the guest through: a GPIO key on a Mac, an ACPI
-    /// power button on x86_64 Linux (patch 0026).
+    /// power button on x86_64 Linux.
     shutdown_support: bool = true,
-    /// The shared ring's size (patches 0005 and 0025); 0 for none.
+    /// The shared ring's size; 0 for none.
     ring_bytes: usize = 0,
 };
 
@@ -587,16 +611,17 @@ pub const HandleError = error{ Krun, AlreadyRun, LibClosed };
 pub const RingError = error{ NoRing, Unaligned, TooSmall, TooLarge };
 pub const RunError = error{
     AlreadyRun,
-    /// `krun_vmm_run` returned: it does only when the event loop failed. The machine is gone.
+    /// `krun_vmm_run_and_exit` returned: it does only when the machine could not start. The
+    /// machine is gone.
     EventLoopExited,
 };
 pub const WaitError = error{
     /// The timeout passed before the machine took the request; it is withdrawn and the machine
-    /// is as it was (patch 0022).
+    /// is as it was.
     Withdrawn,
-    /// A pause a vCPU did not answer in time was undone: the machine runs (patch 0023).
+    /// A pause a vCPU did not answer in time was undone: the machine runs.
     LeftRunning,
-    /// A resume reached some vCPUs late: each runs again as it answers (patch 0023).
+    /// A resume reached some vCPUs late: each runs again as it answers.
     ResumeLate,
     /// This machine cannot pause, or has no shutdown device.
     FeatureDisabled,
@@ -607,8 +632,6 @@ pub const Vm = struct {
     lib: *Lib,
     /// Null once `run` took it.
     vmm: KrunVmm,
-    /// The network descriptor while libkrun holds it as a bare number: until `run`.
-    net_fd: ?c_int,
     ring_address: u64,
     ring_size: u64,
 
@@ -616,10 +639,9 @@ pub const Vm = struct {
     /// error libkrun gave is freed, the network descriptor is closed, and `diag` names the
     /// call.
     pub fn build(lib: *Lib, cfg: *const VmConfig, diag: ?*Diag) BuildError!Vm {
-        const net_fd: ?c_int = if (cfg.net) |n| n.fd else null;
-        // libkrun closes nothing it was handed before the network worker starts, and a machine
-        // not built never starts it.
-        errdefer if (net_fd) |fd| {
+        // The network descriptor until libkrun is handed it, which closes it from then on.
+        var unowned_net_fd: ?c_int = if (cfg.net) |n| n.fd else null;
+        errdefer if (unowned_net_fd) |fd| {
             _ = std.c.close(fd);
         };
         // Before any call into libkrun: the library is not closed under the build.
@@ -633,13 +655,13 @@ pub const Vm = struct {
         var devices: KrunMmioDeviceManager = s.krun_mmio_device_manager_new();
         errdefer if (devices) |h| s.krun_mmio_device_manager_destroy(h);
         const manager = devices orelse {
-            lib.record(error_vmm_resource_alloc, &err, "krun_mmio_device_manager_new", diag);
+            lib.record(error_configuration_internal, &err, "krun_mmio_device_manager_new", diag);
             return error.Krun;
         };
 
         if (cfg.console) |con| {
             const cb = s.krun_console_device_builder() orelse {
-                lib.record(error_vmm_resource_alloc, &err, "krun_console_device_builder", diag);
+                lib.record(error_configuration_internal, &err, "krun_console_device_builder", diag);
                 return error.Krun;
             };
             const out: c_int = switch (con) {
@@ -656,7 +678,7 @@ pub const Vm = struct {
         }
 
         for (cfg.disks) |disk| {
-            const dev = try lib.checkHandle(s.krun_block_device_new(str(disk.id), str(disk.path), disk_format_raw, &err), &err, "krun_block_device_new", diag);
+            const dev = try lib.checkHandle(s.krun_block_device_new(str(disk.id), pathOf(disk.path), disk_format_raw, &err), &err, "krun_block_device_new", diag);
             errdefer s.krun_block_device_destroy(dev);
             s.krun_block_device_set_read_only(dev, disk.read_only);
             s.krun_block_device_set_sync_mode(dev, disk.sync_mode);
@@ -677,7 +699,7 @@ pub const Vm = struct {
 
         if (cfg.vsock) |v| {
             const dev = try lib.checkHandle(s.krun_vsock_device_new(v.cid, v.tsi_features, &err), &err, "krun_vsock_device_new", diag);
-            for (v.ports) |p| s.krun_vsock_device_add_unix_port(dev, p.port, str(p.path), p.listen);
+            for (v.ports) |p| s.krun_vsock_device_add_unix_port(dev, p.port, pathOf(p.path), p.listen);
             s.krun_mmio_device_manager_add(manager, dev);
         }
 
@@ -693,46 +715,43 @@ pub const Vm = struct {
         }
 
         var payload: KrunPayload = try lib.checkHandle(
-            s.krun_payload_load_external(str(cfg.kernel_path), kernelFormat(builtin.cpu.arch), optStr(cfg.initrd_path), str(cfg.cmdline), &err),
+            s.krun_payload_load_external(pathOf(cfg.kernel_path), kernelFormat(builtin.cpu.arch), optPath(cfg.initrd_path), str(cfg.cmdline), &err),
             &err,
             "krun_payload_load_external",
             diag,
         );
         errdefer if (payload) |h| s.krun_payload_destroy(h);
 
-        // The network last of the devices: what could fail before it has.
         if (cfg.net) |n| {
-            const mac: KrunBytes = .{ .data = &n.mac, .len = n.mac.len };
-            const dev = try lib.checkHandle(s.krun_net_device_new_unixgram_fd(str(n.id), n.fd, mac, n.features, n.flags, &err), &err, "krun_net_device_new_unixgram_fd", diag);
+            unowned_net_fd = null;
+            const dev = try lib.checkHandle(s.krun_net_device_new_unixgram_fd(str(n.id), n.fd, &n.mac, n.features, n.flags, &err), &err, "krun_net_device_new_unixgram_fd", diag);
             s.krun_mmio_device_manager_add(manager, dev);
         }
 
         var builder: KrunVmmBuilder = s.krun_vmm_builder_new();
-        errdefer if (builder) |h| s.krun_vmm_builder_destroy(h);
-        if (builder == null) {
-            lib.record(error_vmm_resource_alloc, &err, "krun_vmm_builder_new", diag);
+        errdefer if (builder) |b| s.krun_vmm_builder_destroy(b);
+        const b = builder orelse {
+            lib.record(error_configuration_internal, &err, "krun_vmm_builder_new", diag);
             return error.Krun;
-        }
-        // A failed step consumes the builder and nulls `builder`.
-        try lib.check(s.krun_vmm_builder_vcpus(&builder, cfg.vcpus, &err), &err, "krun_vmm_builder_vcpus", diag);
-        try lib.check(s.krun_vmm_builder_ram_mib(&builder, cfg.ram_mib, &err), &err, "krun_vmm_builder_ram_mib", diag);
+        };
+        try lib.check(s.krun_vmm_builder_vcpus(b, cfg.vcpus, &err), &err, "krun_vmm_builder_vcpus", diag);
+        try lib.check(s.krun_vmm_builder_ram_mib(b, cfg.ram_mib, &err), &err, "krun_vmm_builder_ram_mib", diag);
         if (acpiTables(builtin.cpu.arch)) {
-            try lib.check(s.krun_vmm_builder_acpi(&builder, true, &err), &err, "krun_vmm_builder_acpi", diag);
+            try lib.check(s.krun_vmm_builder_acpi(b, true, &err), &err, "krun_vmm_builder_acpi", diag);
         }
-        s.krun_vmm_builder_payload(&builder, payload);
+        s.krun_vmm_builder_payload(b, payload);
         payload = null;
-        s.krun_vmm_builder_devices(&builder, manager);
+        s.krun_vmm_builder_devices(b, manager);
         devices = null;
-        s.krun_vmm_builder_shutdown_support(&builder, cfg.shutdown_support);
-        if (cfg.ring_bytes > 0) s.krun_vmm_builder_ravine_ring(&builder, cfg.ring_bytes);
-        const built = s.krun_vmm_builder_build(&builder, &err);
+        s.krun_vmm_builder_shutdown_support(b, cfg.shutdown_support);
+        if (cfg.ring_bytes > 0) s.krun_vmm_builder_ravine_ring(b, cfg.ring_bytes);
         // Built or not, the builder is gone.
         builder = null;
+        const built = s.krun_vmm_builder_build(b, &err);
         const vmm = try lib.checkHandle(built, &err, "krun_vmm_builder_build", diag);
         return .{
             .lib = lib,
             .vmm = vmm,
-            .net_fd = net_fd,
             .ring_address = s.krun_vmm_ravine_ring_address(vmm),
             .ring_size = s.krun_vmm_ravine_ring_size(vmm),
         };
@@ -740,7 +759,7 @@ pub const Vm = struct {
 
     fn validate(cfg: *const VmConfig) error{ BadConfig, ConsoleNotATty }!void {
         if (cfg.vcpus == 0 or cfg.ram_mib == 0 or cfg.disks.len == 0) return error.BadConfig;
-        // A `KrunStr` must be UTF-8.
+        // A `KrunStr` must be UTF-8, and a `KrunPath` too on a Mac.
         if (!utf8(cfg.kernel_path) or !utf8(cfg.initrd_path) or !utf8(cfg.cmdline)) return error.BadConfig;
         if (cfg.console) |con| switch (con) {
             .log => {},
@@ -780,29 +799,27 @@ pub const Vm = struct {
         return .{ .lib = vm.lib, .ptr = ptr };
     }
 
-    /// Runs the machine on this thread until the guest stops it; libkrun then ends the process.
-    /// It returns only when the event loop failed: the machine and its ring are gone, and the
-    /// network worker may have taken the descriptor.
+    /// Runs the machine on this thread until the guest stops it; libkrun then ends the process
+    /// with the guest's exit status, or with 1 if its event loop failed. It returns only when the
+    /// machine could not start: the machine, its ring and its network descriptor are gone.
     pub fn run(vm: *Vm) RunError!void {
         const vmm = vm.vmm orelse return error.AlreadyRun;
         vm.vmm = null;
-        // From here the network worker may own the descriptor: it is never closed here again.
-        // If the event loop fails before the worker started, the descriptor stays open until
-        // the helper, which exits once `run` returns, ends and the kernel closes it.
-        vm.net_fd = null;
-        vm.lib.syms.krun_vmm_run(vmm);
+        var err: KrunError = null;
+        const r = vm.lib.syms.krun_vmm_run_and_exit(vmm, &err);
         vm.ring_address = 0;
         vm.ring_size = 0;
+        // Frees the error.
+        vm.lib.record(r, &err, "krun_vmm_run_and_exit", null);
         return error.EventLoopExited;
     }
 
-    /// Frees the machine, unless `run` took it, and its network descriptor if it never ran.
-    /// Once. Handles taken stay valid until their own `deinit`.
+    /// Frees the machine handle, unless `run` took it. Once. Handles taken stay valid until
+    /// their own `deinit`. Note that `krun_vmm_destroy` does not stop started vCPU threads, so
+    /// the helper exits after a post-build failure rather than continuing in the same process.
     pub fn deinit(vm: *Vm) void {
         if (vm.vmm) |vmm| vm.lib.syms.krun_vmm_destroy(vmm);
         vm.vmm = null;
-        if (vm.net_fd) |fd| _ = std.c.close(fd);
-        vm.net_fd = null;
         vm.ring_address = 0;
         vm.ring_size = 0;
         vm.lib.release();
@@ -820,7 +837,7 @@ pub const Handle = struct {
         h.lib.release();
     }
 
-    /// Pauses the machine and returns once every vCPU is paused (patches 0004, 0022, 0023).
+    /// Pauses the machine and returns once every vCPU is paused.
     pub fn pauseWait(h: Handle, timeout_ms: u32, diag: ?*Diag) WaitError!void {
         var err: KrunError = null;
         const r = h.lib.syms.krun_vmm_handle_pause_wait(h.ptr, timeout_ms, &err);
@@ -834,7 +851,7 @@ pub const Handle = struct {
         return h.waited(r, &err, "krun_vmm_handle_resume_wait", diag);
     }
 
-    /// Asks the guest to power off, through the GPIO device.
+    /// Asks the guest to power off, through the device of `VmConfig.shutdown_support`.
     pub fn shutdown(h: Handle, diag: ?*Diag) WaitError!void {
         var err: KrunError = null;
         const r = h.lib.syms.krun_vmm_handle_shutdown(h.ptr, &err);
@@ -846,8 +863,8 @@ pub const Handle = struct {
         var local: Diag = .{};
         const d = diag orelse &local;
         h.lib.record(r, err, step, d);
-        if (d.result == error_vmm_feature_disabled) return error.FeatureDisabled;
-        if (d.says("timed out and withdrawn")) return error.Withdrawn;
+        if (d.result == error_vm_control_unsupported) return error.FeatureDisabled;
+        if (d.result == error_vm_control_timed_out) return error.Withdrawn;
         if (d.says("the VM was left running")) return error.LeftRunning;
         if (d.says("the VM runs again as each vCPU asked to resume answers")) return error.ResumeLate;
         return error.Failed;
@@ -869,7 +886,7 @@ const Mock = struct {
     var dead_uses: u32 = 0;
 
     var fail_name: []const u8 = "";
-    var fail_result: KrunResult = error_vmm_internal;
+    var fail_result: KrunResult = error_configuration_internal;
     var fail_message: []const u8 = "";
 
     var read_only: [4]bool = @splat(false);
@@ -899,8 +916,11 @@ const Mock = struct {
     var console_out: c_int = -2;
     /// Whether port 0 is the guest's console, hvc0: only `add_default_console` makes it one.
     var hvc0: bool = false;
-    /// The network descriptor libkrun holds as a bare number until its worker starts.
-    var net_fd_held: c_int = -1;
+    /// The network descriptor the mock owns and the device it lives in.
+    var net_fd: c_int = -1;
+    var net_device: ?usize = null;
+    /// How often the mock closed the network descriptor.
+    var net_closes: u32 = 0;
     var runs: u32 = 0;
     var log_level: u32 = 99;
 
@@ -911,7 +931,7 @@ const Mock = struct {
         bad_frees = 0;
         dead_uses = 0;
         fail_name = "";
-        fail_result = error_vmm_internal;
+        fail_result = error_configuration_internal;
         fail_message = "";
         read_only = @splat(false);
         sync_modes = @splat(0);
@@ -935,7 +955,9 @@ const Mock = struct {
         ring_size = 0;
         console_out = -2;
         hvc0 = false;
-        net_fd_held = -1;
+        net_fd = -1;
+        net_device = null;
+        net_closes = 0;
         runs = 0;
         log_level = 99;
     }
@@ -966,7 +988,26 @@ const Mock = struct {
             return;
         }
         alive[i] = false;
+        if (net_device == i) {
+            net_device = null;
+            closeNet(net_fd);
+        }
         for (0..next) |c| if (alive[c] and parent[c] == i) free(&tokens[c]);
+    }
+
+    /// Closes the network descriptor and at once gives its number to another file, as another
+    /// thread may: a second close then closes that file, which `expectNetClosedOnce` sees.
+    fn closeNet(fd: c_int) void {
+        net_closes += 1;
+        _ = std.c.dup2(std.c.STDERR_FILENO, fd);
+        net_fd = -1;
+    }
+
+    /// The mock closed the network descriptor `fd`, and nobody closed its number again.
+    fn expectNetClosedOnce(fd: c_int) !void {
+        try testing.expectEqual(1, net_closes);
+        try testing.expect(isOpen(fd));
+        _ = std.c.close(fd);
     }
 
     fn adopt(child: KrunHandle, owner: KrunHandle) void {
@@ -1040,7 +1081,7 @@ const Mock = struct {
         if (failing("krun_console_builder_build", err_out)) return null;
         return new();
     }
-    fn block_new(id: KrunStr, path: KrunStr, format: u32, err_out: *KrunError) callconv(.c) KrunBlockDevice {
+    fn block_new(id: KrunStr, path: KrunPath, format: u32, err_out: *KrunError) callconv(.c) KrunBlockDevice {
         _ = id;
         _ = path;
         _ = format;
@@ -1072,15 +1113,20 @@ const Mock = struct {
         done_hook = done;
         return if (failing("krun_block_device_set_done_hook", err_out)) fail_result else result_success;
     }
-    fn net_new(id: KrunStr, fd: c_int, mac: KrunBytes, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice {
+    fn net_new(id: KrunStr, fd: c_int, mac: *const [6]u8, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice {
         _ = id;
-        // libkrun keeps the number and closes nothing until the network worker starts.
-        net_fd_held = fd;
-        if (failing("krun_net_device_new_unixgram_fd", err_out)) return null;
+        // libkrun owns the descriptor from here, and closes it when it makes no device.
+        if (failing("krun_net_device_new_unixgram_fd", err_out)) {
+            closeNet(fd);
+            return null;
+        }
         net_features = features;
         net_flags = flags;
-        if (mac.data) |m| @memcpy(&net_mac, m[0..6]);
-        return new();
+        net_mac = mac.*;
+        const dev = new();
+        net_fd = fd;
+        net_device = index(dev);
+        return dev;
     }
     fn vsock_new(cid: u64, tsi: u32, err_out: *KrunError) callconv(.c) KrunVsockDevice {
         _ = cid;
@@ -1088,7 +1134,7 @@ const Mock = struct {
         if (failing("krun_vsock_device_new", err_out)) return null;
         return new();
     }
-    fn vsock_port(d: KrunVsockDevice, port: u32, path: KrunStr, listen: bool) callconv(.c) void {
+    fn vsock_port(d: KrunVsockDevice, port: u32, path: KrunPath, listen: bool) callconv(.c) void {
         _ = d;
         _ = port;
         _ = path;
@@ -1107,7 +1153,7 @@ const Mock = struct {
         if (failing("krun_rng_device_new", err_out)) return null;
         return new();
     }
-    fn payload_external(kernel: KrunStr, format: u32, initrd: KrunStr, cmd: KrunStr, err_out: *KrunError) callconv(.c) KrunPayload {
+    fn payload_external(kernel: KrunPath, format: u32, initrd: KrunPath, cmd: KrunStr, err_out: *KrunError) callconv(.c) KrunPayload {
         _ = kernel;
         initrd_absent = initrd.data == null;
         initrd_len = initrd.len;
@@ -1120,58 +1166,46 @@ const Mock = struct {
     fn builder_new() callconv(.c) KrunVmmBuilder {
         return new();
     }
-    fn builder_vcpus(b: *KrunVmmBuilder, count: u8, err_out: *KrunError) callconv(.c) KrunResult {
+    fn builder_vcpus(b: KrunVmmBuilder, count: u8, err_out: *KrunError) callconv(.c) KrunResult {
+        use(b);
         vcpus = count;
-        if (failing("krun_vmm_builder_vcpus", err_out)) {
-            free(b.*);
-            b.* = null;
-            return fail_result;
-        }
-        return result_success;
+        return if (failing("krun_vmm_builder_vcpus", err_out)) fail_result else result_success;
     }
-    fn builder_ram(b: *KrunVmmBuilder, mib: u32, err_out: *KrunError) callconv(.c) KrunResult {
+    fn builder_ram(b: KrunVmmBuilder, mib: u32, err_out: *KrunError) callconv(.c) KrunResult {
+        use(b);
         ram_mib = mib;
-        if (failing("krun_vmm_builder_ram_mib", err_out)) {
-            free(b.*);
-            b.* = null;
-            return fail_result;
-        }
-        return result_success;
+        return if (failing("krun_vmm_builder_ram_mib", err_out)) fail_result else result_success;
     }
-    fn builder_acpi(b: *KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult {
+    fn builder_acpi(b: KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult {
+        use(b);
         acpi = enabled;
-        if (failing("krun_vmm_builder_acpi", err_out)) {
-            free(b.*);
-            b.* = null;
-            return fail_result;
-        }
-        return result_success;
+        return if (failing("krun_vmm_builder_acpi", err_out)) fail_result else result_success;
     }
-    fn builder_payload(b: *KrunVmmBuilder, p: KrunPayload) callconv(.c) void {
-        adopt(p, b.*);
+    fn builder_payload(b: KrunVmmBuilder, p: KrunPayload) callconv(.c) void {
+        adopt(p, b);
     }
-    fn builder_devices(b: *KrunVmmBuilder, m: KrunMmioDeviceManager) callconv(.c) void {
-        adopt(m, b.*);
+    fn builder_devices(b: KrunVmmBuilder, m: KrunDeviceManager) callconv(.c) void {
+        adopt(m, b);
     }
-    fn builder_shutdown(b: *KrunVmmBuilder, on: bool) callconv(.c) void {
+    fn builder_shutdown(b: KrunVmmBuilder, on: bool) callconv(.c) void {
         _ = b;
         _ = on;
     }
-    fn builder_ring(b: *KrunVmmBuilder, bytes: usize) callconv(.c) void {
+    fn builder_ring(b: KrunVmmBuilder, bytes: usize) callconv(.c) void {
         _ = b;
         ring_bytes = bytes;
     }
-    fn builder_build(b: *KrunVmmBuilder, err_out: *KrunError) callconv(.c) KrunVmm {
-        const old = index(b.*);
+    fn builder_build(b: KrunVmmBuilder, err_out: *KrunError) callconv(.c) KrunVmm {
+        const old = index(b);
         if (failing("krun_vmm_builder_build", err_out)) {
-            free(b.*);
+            free(b);
             return null;
         }
         const vmm = new();
         for (0..next) |c| if (alive[c] and parent[c] == old) {
             parent[c] = index(vmm);
         };
-        free(b.*);
+        free(b);
         return vmm;
     }
     fn vmm_handle(v: KrunVmm, err_out: *KrunError) callconv(.c) KrunVmmHandle {
@@ -1187,13 +1221,12 @@ const Mock = struct {
         _ = v;
         return ring_size;
     }
-    /// The network worker starts and owns the descriptor; the event loop then fails and the
-    /// call returns, as `krun_vmm_run` does only on a fatal error.
-    fn vmm_run(v: KrunVmm) callconv(.c) void {
+    /// Fails to start, the one way the call returns.
+    fn vmm_run_and_exit(v: KrunVmm, err_out: *KrunError) callconv(.c) KrunResult {
         runs += 1;
-        if (net_fd_held >= 0) _ = std.c.close(net_fd_held);
-        net_fd_held = -1;
         free(v);
+        err_out.* = new();
+        return error_start_internal;
     }
     fn use(h: KrunHandle) void {
         const i = index(h);
@@ -1261,7 +1294,7 @@ const Mock = struct {
         .krun_vmm_handle = vmm_handle,
         .krun_vmm_ravine_ring_address = ring_addr,
         .krun_vmm_ravine_ring_size = ring_len,
-        .krun_vmm_run = vmm_run,
+        .krun_vmm_run_and_exit = vmm_run_and_exit,
         .krun_vmm_destroy = destroy,
         .krun_vmm_handle_pause_wait = pause_wait,
         .krun_vmm_handle_resume_wait = resume_wait,
@@ -1347,8 +1380,19 @@ test "the C types have libkrun.h's layout on this machine" {
     try testing.expectEqual(8, @sizeOf(KrunResult));
     try testing.expectEqual(@sizeOf(usize), @sizeOf(KrunHandle));
     try testing.expectEqual(0x4C83, ravine_net_features);
-    try testing.expectEqual((16777217 << 32) | 7, error_vmm_feature_disabled);
-    try testing.expectEqual((16777217 << 32) | 9, error_vmm_internal);
+    try testing.expectEqual(KrunBytes, KrunPath);
+    try testing.expectEqual(16777228, push_str_type_tag);
+    try testing.expectEqual((16777248 << 32) | 1, error_configuration_invalid_arg);
+    try testing.expectEqual((16777248 << 32) | 2, error_configuration_internal);
+    try testing.expectEqual((16777248 << 32) | 3, error_configuration_conflicting);
+    try testing.expectEqual((16777249 << 32) | 1, error_payload_file_io);
+    try testing.expectEqual((16777249 << 32) | 5, error_payload_libkrunfw_abi_mismatch);
+    try testing.expectEqual((16777250 << 32) | 1, error_start_internal);
+    try testing.expectEqual((16777251 << 32) | 1, error_vm_control_unsupported);
+    try testing.expectEqual((16777251 << 32) | 2, error_vm_control_internal);
+    try testing.expectEqual((16777251 << 32) | 3, error_vm_control_disconnected);
+    try testing.expectEqual((16777251 << 32) | 4, error_vm_control_timed_out);
+    try testing.expectEqual((16777252 << 32) | 1, error_log_already_initialized);
     try testing.expectEqualStrings("root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity", default_cmdline);
     try testing.expectEqual(0, kernel_format_elf);
     try testing.expectEqual(1, kernel_format_raw);
@@ -1447,7 +1491,9 @@ test "a machine with every device builds, runs until its event loop fails, and f
     try testing.expect(Mock.hvc0);
     try testing.expectEqual(f.pty[1], Mock.console_out);
     try testing.expectEqual(1 << 20, Mock.ring_bytes);
-    // libkrun holds the network descriptor, open, until its worker starts.
+    // libkrun owns the network descriptor, open while the machine lives.
+    try testing.expectEqual(f.net[0], Mock.net_fd);
+    try testing.expectEqual(0, Mock.net_closes);
     try testing.expect(isOpen(f.net[0]));
 
     const region = try vm.ringSlice();
@@ -1463,18 +1509,18 @@ test "a machine with every device builds, runs until its event loop fails, and f
     h.deinit();
     try testing.expectError(error.EventLoopExited, vm.run());
     try testing.expectEqual(1, Mock.runs);
-    // The network worker took the descriptor; the ring went with the machine.
-    try testing.expect(!isOpen(f.net[0]));
+    // The ring and the descriptor went with the machine.
     try testing.expectError(error.NoRing, vm.ringSlice());
     try testing.expectError(error.AlreadyRun, vm.run());
     try testing.expectError(error.StillInUse, lib.close());
     vm.deinit();
+    try Mock.expectNetClosedOnce(f.net[0]);
     try lib.close();
     try testing.expectEqual(0, Mock.live());
     try testing.expectEqual(0, Mock.bad_frees);
 }
 
-test "a machine never run is freed with all it holds, its network descriptor closed" {
+test "a machine never run is freed with all it holds, its network descriptor closed once" {
     Mock.reset();
     var lib = Lib.fromTable(Mock.table);
     var f: Fixture = undefined;
@@ -1485,7 +1531,7 @@ test "a machine never run is freed with all it holds, its network descriptor clo
     try testing.expectError(error.NoRing, vm.ringSlice());
     try testing.expect(isOpen(f.net[0]));
     vm.deinit();
-    try testing.expect(!isOpen(f.net[0]));
+    try Mock.expectNetClosedOnce(f.net[0]);
     try testing.expectEqual(0, Mock.live());
     try testing.expectEqual(0, Mock.bad_frees);
     try lib.close();
@@ -1503,6 +1549,7 @@ test "the library stays open while a machine or a handle it made is not freed" {
     const h = try vm.handle(null);
     try testing.expectError(error.StillInUse, lib.close());
     vm.deinit();
+    try Mock.expectNetClosedOnce(f.net[0]);
     // The handle still holds it.
     try testing.expectError(error.StillInUse, lib.close());
     h.deinit();
@@ -1561,7 +1608,7 @@ test "every call that fails leaves nothing behind: no handle, no error, no descr
     for (steps) |step| {
         Mock.reset();
         Mock.fail_name = step;
-        Mock.fail_result = error_vmm_invalid_param;
+        Mock.fail_result = error_configuration_invalid_arg;
         Mock.fail_message = "invalid parameter: the mock says no";
         var lib = Lib.fromTable(Mock.table);
         var f: Fixture = undefined;
@@ -1571,12 +1618,18 @@ test "every call that fails leaves nothing behind: no handle, no error, no descr
         var diag: Diag = .{};
         try testing.expectError(error.Krun, Vm.build(&lib, &cfg, &diag));
         try testing.expectEqualStrings(step, diag.step);
-        try testing.expectEqual(error_vmm_invalid_param, diag.result);
+        try testing.expectEqual(error_configuration_invalid_arg, diag.result);
         try testing.expectEqualStrings("invalid parameter: the mock says no", diag.message());
         try testing.expectEqual(0, Mock.live());
         try testing.expectEqual(0, Mock.bad_frees);
-        // The network descriptor is closed whether or not libkrun was handed it.
-        try testing.expect(!isOpen(f.net[0]));
+        try testing.expectEqual(0, Mock.dead_uses);
+        // The network descriptor is closed once: by libkrun once it was handed it, else by the
+        // build.
+        if (Mock.net_closes > 0) {
+            try Mock.expectNetClosedOnce(f.net[0]);
+        } else {
+            try testing.expect(!isOpen(f.net[0]));
+        }
         try lib.close();
     }
 }
@@ -1613,7 +1666,7 @@ test "a log that cannot start is reported and its error freed" {
 
 test "a ring at no address, off its alignment, too small or past the address space is refused" {
     var lib = Lib.fromTable(Mock.table);
-    var vm: Vm = .{ .lib = &lib, .vmm = null, .net_fd = null, .ring_address = 0, .ring_size = 1 << 20 };
+    var vm: Vm = .{ .lib = &lib, .vmm = null, .ring_address = 0, .ring_size = 1 << 20 };
     try testing.expectError(error.NoRing, vm.ringSlice());
     vm.ring_address = 0x10000;
     vm.ring_size = 0;
@@ -1636,13 +1689,13 @@ test "a ring at no address, off its alignment, too small or past the address spa
 
 test "a waited pause or resume tells what it left the machine in, and frees its error" {
     const cases = [_]struct { step: []const u8, result: KrunResult, message: []const u8, want: WaitError }{
-        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vmm_internal, .message = "pause: timed out and withdrawn; it will not happen", .want = error.Withdrawn },
-        .{ .step = "krun_vmm_handle_resume_wait", .result = error_vmm_internal, .message = "resume: timed out and withdrawn; it will not happen", .want = error.Withdrawn },
-        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vmm_internal, .message = "pause: vcpu 3: no answer within 1s" ++ &@as([600]u8, @splat(' ')) ++ "; the VM was left running", .want = error.LeftRunning },
-        .{ .step = "krun_vmm_handle_resume_wait", .result = error_vmm_internal, .message = "resume: vcpu 1: no answer; the VM runs again as each vCPU asked to resume answers", .want = error.ResumeLate },
-        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vmm_feature_disabled, .message = "feature disabled", .want = error.FeatureDisabled },
-        .{ .step = "krun_vmm_handle_shutdown", .result = error_vmm_feature_disabled, .message = "feature disabled", .want = error.FeatureDisabled },
-        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vmm_internal, .message = "vm control: channel closed", .want = error.Failed },
+        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vm_control_timed_out, .message = "timed out and withdrawn before the VM started the request", .want = error.Withdrawn },
+        .{ .step = "krun_vmm_handle_resume_wait", .result = error_vm_control_timed_out, .message = "", .want = error.Withdrawn },
+        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vm_control_internal, .message = "pause: vcpu 3: no answer within 1s" ++ &@as([600]u8, @splat(' ')) ++ "; the VM was left running", .want = error.LeftRunning },
+        .{ .step = "krun_vmm_handle_resume_wait", .result = error_vm_control_internal, .message = "resume: vcpu 1: no answer; the VM runs again as each vCPU asked to resume answers", .want = error.ResumeLate },
+        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vm_control_unsupported, .message = "unsupported", .want = error.FeatureDisabled },
+        .{ .step = "krun_vmm_handle_shutdown", .result = error_vm_control_unsupported, .message = "unsupported", .want = error.FeatureDisabled },
+        .{ .step = "krun_vmm_handle_pause_wait", .result = error_vm_control_disconnected, .message = "the VM control connection is closed", .want = error.Failed },
     };
     for (cases) |case| {
         Mock.reset();
@@ -1664,7 +1717,8 @@ test "a waited pause or resume tells what it left the machine in, and frees its 
     // The caller's record names the call and keeps the message's start.
     Mock.reset();
     Mock.fail_name = "krun_vmm_handle_pause_wait";
-    Mock.fail_message = "pause: timed out and withdrawn; it will not happen";
+    Mock.fail_result = error_vm_control_timed_out;
+    Mock.fail_message = "pause: timed out and withdrawn before the VM started the request";
     var lib = Lib.fromTable(Mock.table);
     var diag: Diag = .{};
     try testing.expectError(error.Withdrawn, (Handle{ .lib = &lib, .ptr = &Mock.tokens[0] }).pauseWait(1, &diag));
@@ -1757,6 +1811,7 @@ test "a disk whose hook has no done hook sets none" {
     try testing.expect(Mock.written_hook != null);
     try testing.expect(Mock.done_hook == null);
     vm.deinit();
+    try Mock.expectNetClosedOnce(f.net[0]);
     try testing.expectEqual(0, Mock.live());
     try testing.expectEqual(0, Mock.bad_frees);
     try lib.close();
@@ -1772,6 +1827,7 @@ test "a handle outlives the machine it was taken from, and is freed once, by its
     var vm = try Vm.build(&lib, &cfg, null);
     const h = try vm.handle(null);
     vm.deinit();
+    try Mock.expectNetClosedOnce(f.net[0]);
     try h.pauseWait(1000, null);
     try testing.expectEqual(0, Mock.dead_uses);
     try testing.expectError(error.StillInUse, lib.close());
@@ -1797,6 +1853,7 @@ test "a closed library builds nothing and calls nothing, and a handle that fails
     try testing.expectError(error.EventLoopExited, vm.run());
     try testing.expectError(error.AlreadyRun, vm.handle(null));
     vm.deinit();
+    try Mock.expectNetClosedOnce(f.net[0]);
     try lib.close();
     try lib.close();
     try testing.expectEqual(0, Mock.live());

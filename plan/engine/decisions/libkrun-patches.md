@@ -27,3 +27,17 @@ adds the hook: `krun_block_device_set_write_hook(handle, hook, user)`, called be
 the disk with a range checked to lie inside it. Both build, and 19 unit tests pass; no virtual
 machine ran them, since the container has no KVM. Sending them upstream is outward-facing, so it
 waits for polarzero, and the `Signed-off-by` line libkrun requires has to be polarzero's.
+
+## From a patch folder to a fork
+
+An agent's part, 22 December 2026. Ravine's changes to libkrun moved from 26 patch files in
+`vm/libkrun/patches/`, applied to upstream's `main` of 23 November 2026, to the fork
+[`amontlabs/libkrun`](https://github.com/amontlabs/libkrun). Its `ravine` branch is
+an upstream release plus Ravine's commits, and `vm/libkrun/PIN` pins the fork's tag and commit. The
+fork's [`RAVINE.md`](https://github.com/amontlabs/libkrun/blob/ravine/RAVINE.md) says where each of
+the 26 patches went.
+
+- Nine draft pull requests are open upstream, [#1109](https://github.com/libkrun/libkrun/pull/1109)
+  to [#1117](https://github.com/libkrun/libkrun/pull/1117).
+- The write hooks on the disk and the shared ring stay in the fork: they are specific to Ravine and
+  are not submitted upstream.

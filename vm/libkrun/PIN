@@ -1,0 +1,12 @@
+# Pinned Ravine fork of libkrun (https://github.com/amontlabs/libkrun).
+# Updated by vm/libkrun/bump.sh <tag>.
+LIBKRUN_REPO=amontlabs/libkrun
+LIBKRUN_UPSTREAM_TAG=v2.0.0
+LIBKRUN_TAG=ravine-v2.0.0-r3
+LIBKRUN_COMMIT=92c07474f940c601d78f5461a72358905cba5cdb
+# Optional prebuilt release binary SHA-256s from
+# https://github.com/amontlabs/libkrun/releases/tag/$LIBKRUN_TAG
+# Populated by vm/libkrun/bump.sh once the tag release is published; when empty,
+# CI builds from LIBKRUN_COMMIT.
+LIBKRUN_SHA256_DARWIN_ARM64=90d6a9e68a228cbe22cde31babfd9e96f15c4f7c2aa10e89f148cf77671f7ecc
+LIBKRUN_SHA256_LINUX_X86_64=f98390736f4bb6c022890888f0d4efac6fd1c7b2f5e054f5021da62cc4cf6adc
