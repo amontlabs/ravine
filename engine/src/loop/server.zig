@@ -2770,7 +2770,8 @@ pub const Engine = struct {
         /// The text of `name`: cut to fit, with `…` where it is; and, with `noted`, or when another
         /// name reads the same, whether it is written escaped, the digest a cut one is known by,
         /// and last a number. A name can be the very text another is given with its note, so a
-        /// text given before is never given again. It is searched last, as it is handed out.
+        /// text given before is never given again. It is searched last, as it is handed out: where a
+        /// secret is so short that it is in every note, two names may read the same.
         fn give(n: *Names, name: *const recorder.named.Shown, noted: bool) error{OutOfMemory}![]const u8 {
             const known_by = name.digest[0..@min(name.digest.len, 64)];
             const said = known_by.len > 0 or name.escaped;
@@ -2783,6 +2784,7 @@ pub const Engine = struct {
             else if (known_by.len > 0) &.{known_by} else if (name.escaped) &.{"escaped"} else &.{});
             const base = try n.written(name, words);
             const count = try n.numbered.getOrPutValue(n.arena, base, if (said) 0 else 1);
+            var before: []const u8 = base;
             while (true) {
                 count.value_ptr.* += 1;
                 const number = count.value_ptr.*;
@@ -2793,6 +2795,9 @@ pub const Engine = struct {
                 else
                     try n.written(name, try std.fmt.allocPrint(n.arena, "{d}", .{number}));
                 if (!(try n.given.getOrPut(n.arena, text)).found_existing) return text;
+                // The number does not show.
+                if (number > 1) if (std.mem.eql(u8, text, before)) return text;
+                before = text;
             }
         }
 
@@ -2812,6 +2817,8 @@ pub const Engine = struct {
                 text = try std.mem.concat(n.arena, u8, &.{ begins, if (whole) "" else more, note });
                 text = try recorder.search.cleaned(n.arena, n.guard, text, .{ .escaped = name.escaped });
                 if (text.len <= n.max) return text;
+                // Nothing of the name is left to take away, and the note is still too long.
+                if (room == 0) return io.printable.cut(text, n.max);
                 text = name.text;
             }
         }
@@ -7408,6 +7415,50 @@ test "an export stays JSON where a value is taken out of a text longer than what
     }
     try std.testing.expect(blocks > 24);
     try std.testing.expect(std.mem.count(u8, bytes, "ravine-secret-") >= 3 * 24);
+}
+
+test "a list of hosts and a diff are answered whatever secret there is, one of a single letter too" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "e", "(", "2", "\\", "x", "f", "s", "-", "0", "\u{2026}", "escaped", " " }) |value| {
+        errdefer std.debug.print("value {s}\n", .{value});
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.opts.driver.supports_diff = true;
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const scope = try e.rt.recording.scopeFor(1);
+        // Names held as their bytes, two of them reading alike once each is escaped.
+        for ([_][]const u8{ "104,255,255", "104,255,254", "104,255", "254" }) |list| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.bufPrint(&buf, "host=[{s}]", .{list}) });
+        }
+        for ([_][]const u8{ "[47,104,255]", "[47,104,92,120,102,102]", "[47,255,104]", "[47,255,103]" }) |list| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.bufPrint(&buf, "op=\"create\";path={s};size=1", .{list}) });
+        }
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        try e.rt.vault.putSearched(@fromBackingInt(91), value);
+        try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
+        const seen = e.reply.read.network_list_hosts.seen.constSlice();
+        try std.testing.expect(seen.len > 0);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+        switch (e.reply.read) {
+            .checkpoints_diff => |*page| try std.testing.expectEqual(@as(usize, 4), page.rows.len),
+            // The word is one of the lines' own, as their check has always had it.
+            .refused => |code| try std.testing.expectEqual(api.ErrorCode.not_allowed, code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 test "a name cut to fit is cut between its escapes, never in one" {
