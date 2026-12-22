@@ -455,11 +455,15 @@ pub const Root = struct {
     /// The root is a file and a Git config (`isGitConfigFile`).
     git_config: bool = false,
     /// The root's path from the top of the repository that holds it ("" when it is the top or
-    /// in none), and the files of patterns from that top down to the root's folder.
+    /// in none), and the `.gitignore` files from that top down to the root's folder.
     prefix: compose.Path = .{},
     above: []PatternFile,
-    /// What the configs of Git say for the repository that holds the root, or of none.
-    settings: Settings = .{},
+    /// The repositories above whose patterns apply to it, from the top down: the one that holds it,
+    /// and each folder on the way that may be one for Git. In none, what the person's configs say.
+    holders: []Holder = &.{},
+
+    /// Where its top is in `prefix`, and the first file of `above` in it.
+    const Holder = struct { top: compose.Path.Length = .{}, first: usize = 0, settings: Settings };
 
     /// Opens `source`, an absolute path, and reads what the walk needs from outside it.
     pub fn open(gpa: std.mem.Allocator, source: []const u8, opts: *const Options) Error!Root {
@@ -507,9 +511,7 @@ pub const Root = struct {
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
             // repository reads its own when it is walked.
-            if (!root.place.dot_git and !try isRepositoryTop(gpa, fd, opts)) {
-                try root.findRepository(opts);
-            }
+            if (!root.place.dot_git and try topOf(gpa, fd, opts) != .plain) try root.findRepository(opts);
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -537,8 +539,9 @@ pub const Root = struct {
         r.above = &.{};
         r.prefix.deinit(r.gpa);
         r.prefix = .{};
-        r.settings.deinit(r.gpa);
-        r.settings = .{};
+        for (r.holders) |*holder| holder.settings.deinit(r.gpa);
+        r.gpa.free(r.holders);
+        r.holders = &.{};
     }
 
     /// Looks up through the physical parents of the root, device and inode, for the top of a
@@ -550,7 +553,7 @@ pub const Root = struct {
         const gpa = r.gpa;
         // `below` is how long the prefix is with the name of the level's child.
         // `name` is null when that child is not found by its name: only a repository above needs it.
-        const Level = struct { fd: Fd, name: ?[]u8, below: compose.Path.Length = .{} };
+        const Level = struct { fd: Fd, name: ?[]u8, top: Top = .none, below: compose.Path.Length = .{} };
         var levels: std.ArrayList(Level) = .empty;
         defer {
             for (levels.items) |l| {
@@ -565,7 +568,8 @@ pub const Root = struct {
         // The path of the folder whose parent is looked at.
         var path: []const u8 = realPathOf(r.fd, &path_buf) orelse "";
         if (opts.hooks.above) |h| h(opts.hooks.ctx);
-        var found = false;
+        // How many levels up the outermost repository found is.
+        var n: usize = 0;
         while (true) {
             const cannot = "Ravine cannot look through the folders above {s} for what Git ignores in it.";
             if (levels.items.len == above_max) return stop(opts, cannot, .{path});
@@ -593,19 +597,25 @@ pub const Root = struct {
                 if (name) |text| gpa.free(text);
                 return err;
             };
-            if (try isRepositoryTop(gpa, parent, opts)) {
-                found = true;
-                break;
-            }
+            const top = try topOf(gpa, parent, opts);
+            levels.items[levels.items.len - 1].top = top;
+            if (top != .none) n = levels.items.len;
+            if (top == .plain) break;
             cur_fd = parent;
             cur = pm;
             path = std.fs.path.dirnamePosix(path) orelse "";
         }
-        if (!found) {
-            r.settings = try Settings.read(gpa, opts, null, r.fd);
+        var holders: std.ArrayList(Holder) = .empty;
+        errdefer {
+            for (holders.items) |*holder| holder.settings.deinit(gpa);
+            holders.deinit(gpa);
+        }
+        if (n == 0) {
+            try holders.ensureTotalCapacityPrecise(gpa, 1);
+            holders.appendAssumeCapacity(.{ .settings = try Settings.read(gpa, opts, null, r.fd) });
+            r.holders = try holders.toOwnedSlice(gpa);
             return;
         }
-        const n = levels.items.len;
         // The root's path from the top: the names from the top down.
         var prefix: compose.Path = .{};
         errdefer prefix.deinit(gpa);
@@ -627,24 +637,25 @@ pub const Root = struct {
             }
             files.deinit(gpa);
         }
-        const top = levels.items[n - 1].fd;
-        if (try Repository.open(gpa, top, opts)) |repository| {
-            defer repository.close();
-            r.settings = try Settings.read(gpa, opts, &repository, top);
-            if (r.settings.info) |bytes| try addPatterns(gpa, &files, .top, try gpa.dupe(u8, bytes));
-        }
+        try holders.ensureTotalCapacityPrecise(gpa, n);
         // From the top (the last level) down to the root's folder (the first).
         var base: compose.Path.Length = .{};
         i = n;
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
+            if (levels.items[i].top != .none) {
+                const repository = (try Repository.open(gpa, dir_fd, opts)) orelse return error.SourceChanged;
+                defer repository.close();
+                holders.appendAssumeCapacity(.{ .top = base, .first = files.items.len, .settings = try Settings.read(gpa, opts, &repository, dir_fd) });
+            }
             if (try readPatterns(gpa, dir_fd, ".gitignore", opts, .not_followed, null)) |bytes| {
                 try addPatterns(gpa, &files, prefix.upTo(base), bytes);
             }
             // The next folder down is named by this level's child.
             base = levels.items[i].below;
         }
+        r.holders = try holders.toOwnedSlice(gpa);
         r.above = try files.toOwnedSlice(gpa);
         r.prefix = prefix;
     }
@@ -737,8 +748,9 @@ fn readPatterns(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, opts: *con
 }
 
 /// The repository a folder is the top of, as Git tells one (`is_git_directory`): its Git
-/// directory has a `HEAD` Git takes (`headOf`), and `objects` and `refs` where its `commondir` says or in itself. A
-/// `.git` that leads to none makes no repository: the one above goes on through it.
+/// directory has a `HEAD` Git takes (`headOf`), and `objects` and `refs`, where its `commondir`
+/// says or in itself, that may be entered. A `.git` that leads to none makes no repository: the
+/// one above goes on through it.
 const Repository = struct {
     /// The Git directory: the `.git` folder, or the folder a `.git` file names.
     gitdir: Fd,
@@ -747,16 +759,22 @@ const Repository = struct {
     /// The ref its `HEAD` names, empty for a commit; null when that cannot be told.
     head_buf: [head_max]u8 = undefined,
     head_len: ?usize = null,
+    /// Whether it is made as Git makes one. Where it is not, Git may take its folder for a part of
+    /// the repository above, now or in another version, and what either reading ignores stays
+    /// behind.
+    plain: bool = true,
 
     fn open(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Repository {
-        var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, opts)) orelse return null, .common = null };
+        var found: Repository = .{ .gitdir = undefined, .common = null };
+        found.gitdir = (try openGitDir(gpa, top, opts, &found.plain)) orelse return null;
         var kept = false;
         defer if (!kept) found.close();
         if (hasKind(found.gitdir, "commondir", .file, .followed)) {
-            found.common = (try openCommonDir(gpa, found.gitdir, opts)) orelse return null;
+            found.common = (try openCommonDir(gpa, found.gitdir, opts, &found.plain)) orelse return null;
         }
         switch (headOf(found.gitdir, &found.head_buf)) {
             .none => return null,
+            .unread => found.plain = false,
             .unknown => {},
             .ref => |named| {
                 // The ref stands somewhere in what was read: it is moved to where it is kept.
@@ -764,7 +782,10 @@ const Repository = struct {
                 found.head_len = named.len;
             },
         }
-        if (!hasObjects(found.shared())) return null;
+        for ([_][*:0]const u8{ "objects", "refs" }) |name| {
+            if (!mayEnter(found.shared(), name)) return null;
+            if (!hasKind(found.shared(), name, .directory, .followed)) found.plain = false;
+        }
         kept = true;
         return found;
     }
@@ -793,16 +814,18 @@ const Repository = struct {
     }
 };
 
-/// Whether the folder open on `fd` is the top of a repository.
-fn isRepositoryTop(gpa: std.mem.Allocator, fd: Fd, opts: *const Options) Error!bool {
-    const repository = (try Repository.open(gpa, fd, opts)) orelse return false;
-    repository.close();
-    return true;
+/// Whether a folder is the top of a repository, and one made as Git makes them.
+const Top = enum { none, odd, plain };
+
+fn topOf(gpa: std.mem.Allocator, fd: Fd, opts: *const Options) Error!Top {
+    const repository = (try Repository.open(gpa, fd, opts)) orelse return .none;
+    defer repository.close();
+    return if (repository.plain) .plain else .odd;
 }
 
 /// What the `.git` of the folder `top` leads to: the folder itself, or the one its file names
 /// (`gitdir: <path>`, read from `top` when relative); null when that is no folder.
-fn openGitDir(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Fd {
+fn openGitDir(gpa: std.mem.Allocator, top: Fd, opts: *const Options, plain: *bool) Error!?Fd {
     const m = statWith(top, ".git", .followed) catch |err| switch (err) {
         error.NotFound => return null,
         error.AccessDenied, error.Failed => return stopAt(opts, top, ".git", unreadable),
@@ -816,22 +839,32 @@ fn openGitDir(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Fd {
     defer gpa.free(bytes);
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
-    return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], "\r\n"), opts);
+    return openNamed(top, bytes[prefix.len..], opts, plain);
 }
 
 /// The common directory that the `commondir` of the Git directory `gitdir` names (a linked
 /// worktree's: where `info` and the objects are), read from `gitdir` when relative; null when it
 /// has none.
-fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, opts: *const Options) Error!?Fd {
+fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, opts: *const Options, plain: *bool) Error!?Fd {
     const bytes = (try readPatternFile(gpa, gitdir, "commondir", opts, .followed, null)) orelse return null;
     defer gpa.free(bytes);
-    return openDirFollowing(gitdir, std.mem.trimEnd(u8, bytes, "\r\n"), opts);
+    return openNamed(gitdir, bytes, opts, plain);
+}
+
+/// The folder that `text`, all of a `.git` file's path or of a `commondir`, names from `dir`. Git
+/// takes the line ends off it, then reads it up to its first zero byte, which it never writes: one
+/// that has any is not `plain`.
+fn openNamed(dir: Fd, text: []const u8, opts: *const Options, plain: *bool) Error!?Fd {
+    const whole = std.mem.trimEnd(u8, text, "\r\n");
+    if (whole.len == 0) return null;
+    const path = std.mem.sliceTo(whole, 0);
+    if (path.len < whole.len) plain.* = false;
+    return openDirFollowing(dir, if (path.len == 0) "." else path, opts);
 }
 
 /// The folder `path` names from `dir`, its links followed as Git follows them; null when it is
 /// not there.
 fn openDirFollowing(dir: Fd, path: []const u8, opts: *const Options) Error!?Fd {
-    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return null;
     var buf: sys.PathBuf = undefined;
     const z = sys.pathZ(&buf, "{s}", .{path}) catch return error.SourceUnreadable;
     while (true) {
@@ -882,23 +915,37 @@ const Settings = struct {
     /// The excludes files in force. Git reads one; where Ravine cannot tell which, or where the
     /// repository's stands in place of the user's, each is read, and what any of them ignores
     /// stays behind.
-    excludes: std.ArrayList(Excludes) = .empty,
+    excludes: std.ArrayList(Patterns) = .empty,
     /// The ways to match case: the disk's own, and any other a config may ask for. What is ignored
     /// in either stays behind.
     exact: bool = true,
     folded: bool = false,
     /// The patterns of the repository's `info/exclude`.
-    info: ?[]u8 = null,
+    info: ?Patterns = null,
 
-    const Excludes = struct { bytes: []u8, patterns: std.ArrayList(ignore.Pattern) };
+    /// The patterns of one file, which apply from the top of the repository.
+    const Patterns = struct {
+        bytes: []u8,
+        list: std.ArrayList(ignore.Pattern) = .empty,
+
+        /// Those of `bytes`, which it owns from here on.
+        fn of(gpa: std.mem.Allocator, bytes: []u8) ignore.ParseError!Patterns {
+            var p: Patterns = .{ .bytes = bytes };
+            errdefer p.deinit(gpa);
+            try ignore.parse(gpa, &p.list, .top, bytes);
+            return p;
+        }
+
+        fn deinit(p: *Patterns, gpa: std.mem.Allocator) void {
+            p.list.deinit(gpa);
+            gpa.free(p.bytes);
+        }
+    };
 
     fn deinit(s: *Settings, gpa: std.mem.Allocator) void {
-        for (s.excludes.items) |*e| {
-            e.patterns.deinit(gpa);
-            gpa.free(e.bytes);
-        }
+        for (s.excludes.items) |*e| e.deinit(gpa);
         s.excludes.deinit(gpa);
-        if (s.info) |bytes| gpa.free(bytes);
+        if (s.info) |*info| info.deinit(gpa);
     }
 
     /// Reads them for the repository whose top is `top`; with none, only the user's.
@@ -941,7 +988,9 @@ const Settings = struct {
         for ([_]*const Config{ &user, &own }) |config| {
             for (config.excludes.items) |*named| try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
         }
-        if (repository) |r| s.info = try r.infoExclude(gpa, opts, &reach.?);
+        if (repository) |r| if (try r.infoExclude(gpa, opts, &reach.?)) |bytes| {
+            s.info = try patternsOf(gpa, bytes);
+        };
         if (user.to_default or own.to_default) if (xdg_git) |d| {
             try s.addExcludes(gpa, opts, sys.pathZ(&buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable, null, null);
         };
@@ -957,14 +1006,17 @@ const Settings = struct {
 
     fn addExcludes(s: *Settings, gpa: std.mem.Allocator, opts: *const Options, path: []const u8, asked: ?Asked, reach: ?*const Reach) Error!void {
         const bytes = (try readExcludesFile(gpa, path, opts, asked, reach)) orelse return;
-        errdefer gpa.free(bytes);
-        var patterns: std.ArrayList(ignore.Pattern) = .empty;
+        var patterns = try patternsOf(gpa, bytes);
         errdefer patterns.deinit(gpa);
-        ignore.parse(gpa, &patterns, .top, bytes) catch |err| switch (err) {
-            error.TooComplex => return stopOver(opts, path, asked, too_complex),
-            error.OutOfMemory => return error.OutOfMemory,
+        try s.excludes.append(gpa, patterns);
+    }
+
+    fn patternsOf(gpa: std.mem.Allocator, bytes: []u8) Error!Patterns {
+        return Patterns.of(gpa, bytes) catch |err| switch (err) {
+            // A file is read only when the matcher takes all of it (`ignore.readsWhole`).
+            error.TooComplex => error.SourceUnreadable,
+            error.OutOfMemory => error.OutOfMemory,
         };
-        try s.excludes.append(gpa, .{ .bytes = bytes, .patterns = patterns });
     }
 };
 
@@ -1466,6 +1518,8 @@ const head_max = 255;
 const Head = union(enum) {
     /// No head for Git.
     none,
+    /// It is there and cannot be read, as one that is only in iCloud.
+    unread,
     /// A head for Git, that names more than was read.
     unknown,
     /// The ref it names, empty for one that names a commit.
@@ -1476,32 +1530,38 @@ const Head = union(enum) {
 /// link must lead into `refs/`, a file must say `ref: refs/…` or begin with a commit's id.
 fn headOf(fd: Fd, buf: *[head_max]u8) Head {
     const m = statAt(fd, "HEAD") catch return .none;
-    const text = switch (m.kind) {
-        .symlink => buf[0 .. std.math.cast(usize, c.readlinkat(fd, "HEAD", buf, buf.len)) orelse return .none],
+    const text, const linked = switch (m.kind) {
+        .symlink => .{ buf[0 .. std.math.cast(usize, c.readlinkat(fd, "HEAD", buf, buf.len)) orelse return .none], true },
         .file => blk: {
-            const file = openAt(fd, "HEAD", .file) catch return .none;
+            const file = openAt(fd, "HEAD", .file) catch return .unread;
             defer sys.close(file);
-            break :blk buf[0 .. sys.preadFull(file, buf, 0) catch return .none];
+            break :blk .{ buf[0 .. sys.preadFull(file, buf, 0) catch return .unread], false };
         },
         .directory, .other => return .none,
     };
-    const ref = switch (m.kind) {
-        .symlink => text,
-        .file, .directory, .other => if (std.mem.startsWith(u8, text, "ref:")) std.mem.trim(u8, text["ref:".len..], " \t\r\n") else "",
-    };
+    const ref = if (linked) text else if (std.mem.startsWith(u8, text, "ref:")) std.mem.trim(u8, text["ref:".len..], " \t\r\n") else "";
     if (std.mem.startsWith(u8, ref, "refs/")) return if (text.len < buf.len) .{ .ref = ref } else .unknown;
     const id_len = 40;
-    if (m.kind == .symlink or text.len < id_len) return .none;
+    if (linked or text.len < id_len) return .none;
     for (text[0..id_len]) |ch| {
         if (!std.ascii.isHex(ch)) return .none;
     }
     return .{ .ref = "" };
 }
 
-/// Whether `objects` and `refs` are in `fd`, or their links there: the projects of an Android
-/// tree share theirs through links.
+/// Whether `name` in `dir`, its links followed, may be entered: all that Git asks of the `objects`
+/// and `refs` of a Git directory, whatever they are.
+fn mayEnter(dir: Fd, name: [*:0]const u8) bool {
+    return c.faccessat(dir, name, c.X_OK, 0) == 0;
+}
+
+/// Whether `objects` and `refs` are in `fd`, as folders or as Git takes them, or their links there:
+/// the projects of an Android tree share theirs through links.
 fn hasObjects(fd: Fd) bool {
-    return hasKind(fd, "objects", .directory, .followed) and hasKind(fd, "refs", .directory, .followed);
+    for ([_][*:0]const u8{ "objects", "refs" }) |name| {
+        if (!hasKind(fd, name, .directory, .followed) and !mayEnter(fd, name)) return false;
+    }
+    return true;
 }
 
 /// Whether the folder open on `fd` is laid out as a Git directory, as Git's `is_git_directory`
@@ -1806,18 +1866,27 @@ const Walker = struct {
     path: std.ArrayList(u8) = .empty,
     /// The root's prefix then the path below the root: the path from the outermost top.
     full: compose.Path = .{},
+    /// The patterns of the `.gitignore` files on the way, each from its folder's place in `full`.
     set: ignore.Set,
-    /// The path in `full` of the top of the repository in force, its settings, and its first
-    /// pattern.
-    scope_top: compose.Path.Length = .{},
-    scope_settings: *const Settings,
-    scope_first: usize = 0,
+    /// The repository in force; null where no pattern applies.
+    scope: ?*const Scope = null,
     /// The folders being walked, the root first: where a link's text is read from.
     dirs: std.ArrayList(Fd) = .empty,
     /// Reusable slab holding null-terminated names across directories.
     names: NameSlab = .{},
     /// What is read of a file on its way to `out`: one buffer for the whole walk.
     piece: [64 * 1024]u8 = undefined,
+
+    /// A repository whose patterns apply.
+    const Scope = struct {
+        /// Where its top is in `full`, and its first pattern in `set`.
+        top: compose.Path.Length,
+        first: usize,
+        settings: *const Settings,
+        /// The one around it, when Git may take its folder for a part of that one: the patterns of
+        /// both apply.
+        around: ?*const Scope,
+    };
 
     fn deinit(w: *Walker) void {
         w.path.deinit(w.gpa);
@@ -1831,24 +1900,31 @@ const Walker = struct {
         if (w.opts.stopping) |s| if (s.load(.acquire)) return error.Stopping;
     }
 
-    /// Whether the entry `full` is at is ignored, in any of the ways Git may read its name and the
-    /// settings of the repository.
+    /// Whether the entry `full` is at is ignored, in any of the ways Git may read its name, the
+    /// settings of its repository, and which repository that is.
     fn ignored(w: *Walker, is_dir: bool) Error!bool {
-        const rel = w.full.below(w.scope_top);
-        if (try w.ignoredSpelled(rel, .written, is_dir)) return true;
-        return !rel.isOne() and try w.ignoredSpelled(rel, .composed, is_dir);
+        var each = w.scope;
+        while (each) |scope| : (each = scope.around) {
+            if (try w.ignoredSpelled(scope, .written, is_dir)) return true;
+            if (!w.full.below(scope.top).isOne() and try w.ignoredSpelled(scope, .composed, is_dir)) return true;
+        }
+        return false;
     }
 
-    fn ignoredSpelled(w: *Walker, rel: compose.Spelled, spelling: compose.Spelling, is_dir: bool) Error!bool {
-        if (w.scope_settings.exact and try w.ignoredAs(rel, spelling, is_dir, false)) return true;
-        return w.scope_settings.folded and try w.ignoredAs(rel, spelling, is_dir, true);
+    fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
+        if (scope.settings.exact and try w.ignoredAs(scope, spelling, is_dir, false)) return true;
+        return scope.settings.folded and try w.ignoredAs(scope, spelling, is_dir, true);
     }
 
-    fn ignoredAs(w: *Walker, rel: compose.Spelled, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
+    fn ignoredAs(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
         const stopping = w.opts.stopping;
-        if (try w.set.decide(w.scope_first, rel, spelling, is_dir, fold, stopping)) |says| return says;
-        for (w.scope_settings.excludes.items) |*e| {
-            if (try ignore.decideIn(e.patterns.items, rel, spelling, is_dir, fold, stopping) orelse false) return true;
+        if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, stopping)) |says| return says;
+        const rel = w.full.below(scope.top);
+        if (scope.settings.info) |*info| {
+            if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, stopping)) |says| return says;
+        }
+        for (scope.settings.excludes.items) |*e| {
+            if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, stopping) orelse false) return true;
         }
         return false;
     }
@@ -1891,6 +1967,13 @@ const Walker = struct {
             error.TooComplex => return error.SourceUnreadable,
             error.OutOfMemory => return error.OutOfMemory,
         };
+        const scopes = try w.gpa.alloc(Scope, root.holders.len);
+        defer w.gpa.free(scopes);
+        for (root.holders, scopes) |*holder, *scope| {
+            scope.* = .{ .top = holder.top, .first = w.set.firstOf(holder.first), .settings = &holder.settings, .around = w.scope };
+            w.scope = scope;
+        }
+        defer w.scope = null;
         switch (root.meta.kind) {
             .directory => {
                 try w.count(0);
@@ -1912,14 +1995,11 @@ const Walker = struct {
     fn walkDir(w: *Walker, fd: Fd, depth: u32, place: Place) Error!void {
         const set_mark = w.set.mark();
         defer w.set.popTo(set_mark);
-        const saved_top = w.scope_top;
-        const saved_first = w.scope_first;
-        const saved_settings = w.scope_settings;
+        const around = w.scope;
         var own_settings: Settings = .{};
+        var own: Scope = undefined;
         defer {
-            w.scope_top = saved_top;
-            w.scope_first = saved_first;
-            w.scope_settings = saved_settings;
+            w.scope = around;
             own_settings.deinit(w.gpa);
         }
         try w.dirs.append(w.gpa, fd);
@@ -1935,16 +2015,17 @@ const Walker = struct {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {
                 defer repository.close();
-                w.scope_top = w.full.length();
-                w.scope_first = w.set.patterns.items.len;
                 own_settings = try Settings.read(w.gpa, w.opts, &repository, fd);
-                w.scope_settings = &own_settings;
-                if (own_settings.info) |bytes| try w.push(.top, bytes);
+                own = .{ .top = w.full.length(), .first = w.set.patterns.items.len, .settings = &own_settings, .around = if (repository.plain) null else around };
+                w.scope = &own;
             };
             if (listed.has.gitignore) {
                 if (try readPatterns(w.gpa, fd, ".gitignore", w.opts, .not_followed, null)) |bytes| {
                     defer w.gpa.free(bytes);
-                    try w.push(w.full.below(w.scope_top), bytes);
+                    w.set.push(w.full.below(.{}), bytes) catch |err| switch (err) {
+                        error.TooComplex => return error.SourceUnreadable,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
                 }
             }
         }
@@ -1953,13 +2034,6 @@ const Walker = struct {
             const span = w.names.spans.items[idx];
             try w.entry(fd, span, depth, dir_place);
         }
-    }
-
-    fn push(w: *Walker, base: compose.Spelled, bytes: []const u8) Error!void {
-        w.set.push(base, bytes) catch |err| switch (err) {
-            error.TooComplex => return error.SourceUnreadable,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
     }
 
     fn entry(w: *Walker, dir: Fd, span: NameSpan, depth: u32, place: Place) Error!void {
@@ -2167,7 +2241,7 @@ const Walker = struct {
 /// but the files of patterns and, when their remotes are rewritten, the Git configs, whose size
 /// changes.
 pub fn plan(gpa: std.mem.Allocator, root: *const Root, opts: *const Options) Error!Plan {
-    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .plan, .out = null, .set = ignore.Set.init(gpa), .scope_settings = &root.settings };
+    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .plan, .out = null, .set = ignore.Set.init(gpa) };
     defer w.deinit();
     try w.run();
     return .{ .entries = w.entries, .bytes = w.summary.bytes, .summary = w.summary };
@@ -2187,7 +2261,7 @@ pub fn stream(gpa: std.mem.Allocator, root: *const Root, opts: *const Options, o
 
 /// `stream`, saying in `progress` how far it went even when it fails.
 pub fn streamTracked(gpa: std.mem.Allocator, root: *const Root, opts: *const Options, out: *Writer, progress: ?*Progress) Error!Summary {
-    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .stream, .out = out, .set = ignore.Set.init(gpa), .scope_settings = &root.settings, .progress = progress };
+    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .stream, .out = out, .set = ignore.Set.init(gpa), .progress = progress };
     defer w.deinit();
     try w.run();
     out.flush() catch return error.WriteFailed;

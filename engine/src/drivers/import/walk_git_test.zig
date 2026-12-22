@@ -925,6 +925,85 @@ test "files imported: the excludes files a config names in every way Git reads a
     }
 }
 
+test "files imported: a folder is a repository of its own where Git takes it for one, whatever its .git is made of" {
+    if (c.geteuid() == 0) return;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const Way = enum { objects_file, refs_file, objects_closed, refs_closed, objects_shut_file, git_file, common, git_file_line, head_closed };
+    const cases = [_]struct { way: Way, own: bool }{
+        // Git asks only whether `objects` and `refs` may be entered.
+        .{ .way = .objects_file, .own = true },
+        .{ .way = .refs_file, .own = true },
+        .{ .way = .objects_closed, .own = false },
+        .{ .way = .refs_closed, .own = false },
+        .{ .way = .objects_shut_file, .own = false },
+        // It reads a path up to its first zero byte.
+        .{ .way = .git_file, .own = true },
+        .{ .way = .common, .own = true },
+        .{ .way = .git_file_line, .own = false },
+        .{ .way = .head_closed, .own = false },
+    };
+    for (cases) |case| {
+        const rel = @tagName(case.way);
+        errdefer std.debug.print("case {s}\n", .{rel});
+        const outer = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", outer });
+        const sub = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/sub", .{rel}));
+        const git = switch (case.way) {
+            .git_file, .common, .git_file_line => try std.fmt.allocPrint(a, "{s}/store", .{rel}),
+            else => try std.fmt.allocPrint(a, "{s}/sub/.git", .{rel}),
+        };
+        try makeGitDir(&tmp, git);
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/info", .{git}));
+        const at = struct {
+            fn f(t: *fixture.Tmp, dir: []const u8, name: []const u8) ![:0]const u8 {
+                return t.path(try std.fmt.allocPrint(t.arena.allocator(), "{s}/{s}", .{ dir, name }));
+            }
+        }.f;
+        const which = if (case.way == .refs_file or case.way == .refs_closed) "refs" else "objects";
+        switch (case.way) {
+            .objects_file, .refs_file, .objects_shut_file => {
+                try fixture.expectRun(&.{ "/bin/rm", "-r", try at(&tmp, git, which) });
+                const file = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ git, which }), "");
+                _ = c.chmod(file.ptr, if (case.way == .objects_shut_file) 0o644 else 0o755);
+            },
+            .objects_closed, .refs_closed => _ = c.chmod((try at(&tmp, git, which)).ptr, 0o600),
+            .head_closed => _ = c.chmod((try at(&tmp, git, "HEAD")).ptr, 0),
+            .git_file => _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/.git", .{rel}), "gitdir: ../store\x00junk"),
+            .git_file_line => _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/.git", .{rel}), "gitdir: ../store\n\x00"),
+            .common => {
+                _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/linked", .{rel}));
+                for ([_][2][]const u8{ .{ "linked/HEAD", "ref: refs/heads/main\n" }, .{ "linked/commondir", "../store\x00junk\n" }, .{ "sub/.git", "gitdir: ../linked\n" } }) |file| {
+                    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+                }
+            },
+        }
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/info/exclude", .{git}), "inner.txt\n");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), "outer.txt\n/sub/anchored.txt\n*.log\n");
+        // One the folder's own patterns take back from those above, in either reading of it.
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/.gitignore", .{rel}), "!back.log\n/own.txt\n");
+        for ([_][]const u8{ "inner.txt", "outer.txt", "anchored.txt", "back.log", "own.txt", "keep.txt" }) |name| {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/{s}", .{ rel, name }), try std.fmt.allocPrint(a, "ID-{s}.", .{std.fs.path.stem(name)}));
+        }
+        // Git says which patterns apply in it, and none of what they ignore is sent.
+        const top = try fixture.run(a, &.{ "git", "-C", sub, "rev-parse", "--show-toplevel" }, "", home);
+        try testing.expectEqual(case.own, top.code == 0 and std.mem.endsWith(u8, std.mem.trimEnd(u8, top.out, "\n"), "/sub"));
+        for ([_][]const u8{ outer, sub }) |root| {
+            var walked = try walkTo(root, &.{ .home = home });
+            defer walked.deinit();
+            const left: []const []const u8 = if (case.own) &.{ "ID-inner.", "ID-own." } else &.{ "ID-outer.", "ID-anchored.", "ID-own." };
+            for (left) |id| {
+                if (!walked.holds(id)) continue;
+                std.debug.print("{s} was sent from {s}\n", .{ id, root });
+                return error.TestUnexpectedResult;
+            }
+            for ([_][]const u8{ "ID-back.", "ID-keep." }) |id| try testing.expect(walked.holds(id));
+        }
+    }
+}
+
 test "files imported: every excludes file a config that came with the folder sets is read, whatever its HEAD names" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
