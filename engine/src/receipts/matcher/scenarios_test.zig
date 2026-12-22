@@ -756,10 +756,12 @@ test "a file that never had a name at a commit is its maker's from its making to
         if (taken) try w.take(&tally);
         if (written) try w.expect(try w.commit(23, &.{ inodeChange(key, .{ .size = true }, 9000), blocksFact(key, 9000, 6000, 3) }), want);
         if (taken) try w.take(&tally);
-        // Closed: freed over two transactions.
-        try w.expect(try w.commit(24, &.{inodeBeside(key, .{ .size = true }, 0, .{ .freed = true })}), want);
+        // Closed: freed over two transactions. Made with no report where some names are not seen, it can
+        // have had one there.
+        const freed: FactOpinion = if (how == .hidden and forgotten) .{ .unattributed = .gap } else want;
+        try w.expect(try w.commit(24, &.{inodeBeside(key, .{ .size = true }, 0, .{ .freed = true })}), freed);
         if (taken) try w.take(&tally);
-        try w.expect(try w.commit(25, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), want);
+        try w.expect(try w.commit(25, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), freed);
     };
 }
 

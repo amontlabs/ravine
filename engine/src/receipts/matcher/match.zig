@@ -2057,7 +2057,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 last.lands = false;
                 last.did = .{};
                 last.taken = .{};
-                // The inode changed in what no fact names, as a link made changes it.
+                // The inode changed in what no fact names, as a link made changes it, or was made with no
+                // name shown.
                 var rest = false;
                 var to = from;
                 while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
@@ -2066,7 +2067,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
-                    if (h.op == .change and h.parts.rest and !h.is.freed and !h.is.accessed) rest = true;
+                    if ((h.op == .change and h.parts.rest and !h.is.freed and !h.is.accessed) or h.isUnnamed()) rest = true;
                     if (h.op == .unlink or h.isUnnamed()) last.removal = all[to];
                     switch (h.op) {
                         .create, .change => if (last.state == null or commit_n >= last.state_at) {
