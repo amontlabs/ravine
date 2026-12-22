@@ -1010,6 +1010,80 @@ test "an input only the whole call's validation refuses is said by its name and 
     try r.stop(gpa);
 }
 
+/// Runs `args`, which the engine refuses with `code`: the sentence a person reads holds `says`,
+/// what happened to this call and what to do, and none of `never`, the words of another call.
+fn refusedSaying(data: []const u8, args: []const []const u8, code: api.ErrorCode, says: []const u8, never: []const u8) !void {
+    const ran = try runIn(data, args, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try testing.expectEqualStrings("", ran.out);
+    var buf: [128]u8 = undefined;
+    try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "The engine refused the call: {s}. ", .{@tagName(code)}));
+    try expectHolds(ran.err, says);
+    try expectLacks(ran.err, never);
+}
+
+test "a refusal several calls share is said in the words of the call it refused" {
+    var tmp = try support.TmpDir.make("cmd-refusal-words");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var secret_id: u64 = 0;
+    {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        for ([_][]const u8{ "api", "web" }) |name| {
+            _ = (try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(name), .network_mode = .open } } })).accepted.computer;
+            try support.waitIdle(data);
+        }
+        var add: api.SecretAdd = .{ .name = try api.SecretName.init("tok"), .allowed_hosts = .{}, .value = try api.SecretValue.init("cafe-4711-value") };
+        add.allowed_hosts.append(try api.Host.init("api.example.com")) catch unreachable;
+        secret_id = @backingInt((try cl.call(&.{ .secrets = .{ .add = add } })).accepted.secret.secret);
+        try support.waitIdle(data);
+        _ = (try cl.call(&.{ .secrets = .{ .attach = .{ .secret = @fromBackingInt(secret_id), .computer = @fromBackingInt(1), .env_var = try api.EnvVar.init("TOK") } } })).accepted;
+        try support.waitIdle(data);
+    }
+    var secret_buf: [20]u8 = undefined;
+    const secret = num(&secret_buf, secret_id);
+    const no_ask: [64]u8 = @splat('0');
+
+    // `expired`: an ask that changed, or ended, since it was shown; never a link.
+    try refusedSaying(data, &.{ "network", "answer-ask", "api", &no_ask, "1", "deny", "0" }, .expired, "ravine network list-asks", "link");
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "api", &no_ask, "1" }, .expired, "ravine network list-asks", "link");
+    // `unknown_checkpoint`: only a receipt has a checkpoint it ends at.
+    for ([_][]const []const u8{ &.{ "checkpoints", "restore", "api", "99" }, &.{ "checkpoints", "fork", "api", "99", "copy" } }) |args| {
+        try refusedSaying(data, args, .unknown_checkpoint, "ravine checkpoints list", "receipt");
+    }
+    try refusedSaying(data, &.{ "receipts", "get", "--computer", "api", "--from", "98", "--to", "99" }, .unknown_checkpoint, "a receipt ends at", "ravine checkpoints restore");
+    // `invalid_input`: what the engine found wrong with this call, once it looked at its state.
+    try refusedSaying(data, &.{ "computers", "setup", "api", "open" }, .invalid_input, "already has this name", "as it is");
+    try refusedSaying(data, &.{ "secrets", "attach", secret, "api", "OTHER" }, .invalid_input, "attached to this computer already", "as it is");
+    try refusedSaying(data, &.{ "secrets", "detach", secret, "web" }, .invalid_input, "not attached to this computer", "as it is");
+    // A name is looked up: it is no id.
+    try refusedSaying(data, &.{ "computers", "get", "nope" }, .unknown_computer, "id or this name", "driver");
+
+    const short = try runProgram(&.{ "--data", data, "secrets", "add", "short", "--host", "api.example.com", "--value-stdin" }, "seven77");
+    defer short.deinit();
+    try short.expectCode(1);
+    try expectHolds(short.err, "at least 8 bytes");
+    try expectLacks(short.err, "seven77");
+
+    {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        _ = (try cl.call(&.{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } })).accepted.op;
+        try support.waitIdle(data);
+    }
+    // `computer_running`: the engine stops with no computer named.
+    try refusedSaying(data, &.{ "engine", "stop" }, .computer_running, "--force", "The computer is running");
+    try refusedSaying(data, &.{ "computers", "drop", "api" }, .computer_running, "stop it first", "--force");
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();
@@ -1239,6 +1313,8 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
     try expectLacks(try live.text("network", "list_rules", &.{m}), "acme");
     try testing.expectEqualStrings("api.acme.dev", (try live.one("network", "list_hosts", &.{m})).get("allowed").?.array.items[0].string);
     _ = try live.one("extensions", "enable", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    try refusedSaying(d, &.{ "extensions", "enable", m, "acme", "--digest", digest }, .extension_enabled, "already enabled on this computer", "disable");
     try support.waitIdle(d);
     try expectHolds(try live.text("network", "list_rules", &.{m}), "allow-acme-search");
     _ = try live.one("extensions", "disable", &.{ m, "acme" });

@@ -81,7 +81,11 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
             failed = .output_failed;
         },
     };
-    return finish(world, req.json, failed);
+    const action: ?table.Action = switch (req.what) {
+        .run => |*parsed| parsed.action,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => null,
+    };
+    return finish(world, req.json, action, failed);
 }
 
 /// Carries out a command line read: null when it was done, else its failure. Running out of
@@ -148,7 +152,7 @@ fn writeVersion(w: *Writer, json: bool) Writer.Error!void {
 }
 
 /// Says the failure, if any, and gives the exit code.
-fn finish(world: *const World, json: bool, failed: ?Failure) u8 {
+fn finish(world: *const World, json: bool, action: ?table.Action, failed: ?Failure) u8 {
     const f = failed orelse {
         // What a command that was done still said on standard error, such as what a computer
         // still needs, goes out with it.
@@ -158,17 +162,18 @@ fn finish(world: *const World, json: bool, failed: ?Failure) u8 {
         };
         return 0;
     };
-    report(world, json, f) catch |err| switch (err) {
+    report(world, json, action, f) catch |err| switch (err) {
         // Standard error cannot be written: the exit code alone says what happened.
         error.WriteFailed => {},
     };
     return @backingInt(failure.exitOf(f));
 }
 
-fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
+/// Says `f`, a failure of `action` when the command line named one.
+fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Error!void {
     switch (f.*) {
         .usage => |*u| try help.writeProblem(w, u),
-        .refused => |code| try w.print("The engine refused the call: {s}. {s}", .{ @tagName(code), failure.aboutCode(code) }),
+        .refused => |code| try w.print("The engine refused the call: {s}. {s}", .{ @tagName(code), if (action) |a| failure.aboutRefusal(code, a) else failure.aboutCode(code) }),
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => try w.writeAll(failure.about(f.*)),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => try w.writeAll(failure.about(f.*)),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => try w.writeAll(failure.about(f.*)),
@@ -189,12 +194,12 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
     }
 }
 
-fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
+fn report(world: *const World, json: bool, action: ?table.Action, f: Failure) Writer.Error!void {
     const w = world.err;
     if (json) {
         var buf: [2048]u8 = undefined;
         var message: Writer = .fixed(&buf);
-        writeMessage(&message, &f) catch |err| switch (err) {
+        writeMessage(&message, action, &f) catch |err| switch (err) {
             // A message longer than the buffer is cut.
             error.WriteFailed => {},
         };
@@ -202,7 +207,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         return w.flush();
     }
     try w.writeAll("ravine: ");
-    try writeMessage(w, &f);
+    try writeMessage(w, action, &f);
     try w.writeAll("\n");
     switch (f) {
         // A refused input is no wrong command line: no usage is shown.

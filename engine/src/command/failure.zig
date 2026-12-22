@@ -282,7 +282,58 @@ pub fn exitOf(f: Failure) Exit {
     };
 }
 
-/// What a refusal of the engine means, in a sentence.
+/// What a refusal of the engine means for the call it refused, in a sentence, and what to do
+/// next where there is something to do. Several calls share a code: each case here is what the
+/// core refuses that call for. A call whose refusal says no more than the code has `aboutCode`.
+pub fn aboutRefusal(code: api.ErrorCode, action: table.Action) []const u8 {
+    const own: ?[]const u8 = switch (code) {
+        .expired => switch (action) {
+            .network_answer_ask => "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks, and answer it with the line and the revision printed there.",
+            .network_dismiss_ask => "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks.",
+            .links_approve => "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
+            else => null,
+        },
+        .unknown_checkpoint => switch (action) {
+            .checkpoints_restore, .checkpoints_fork, .checkpoints_diff => "The computer has no checkpoint of this id. ravine checkpoints list prints those it has.",
+            else => null,
+        },
+        .invalid_input => switch (action) {
+            .computers_setup, .checkpoints_fork => "A computer already has this name: give another.",
+            .secrets_attach => "The secret is attached to this computer already, or another secret is under this variable there: detach that one first.",
+            .secrets_detach => "The secret is not attached to this computer.",
+            // The value itself is never repeated, nor which of these it breaks.
+            .secrets_add => "A secret's value is one line of at least 8 bytes, and neither a name, a host nor a record of Ravine's holds it already: this one was not kept.",
+            .network_add_rule => "The computer already has another rule of this id: give another id, or remove that rule first.",
+            .network_answer_ask => "This answer adds a rule that would change nothing, since one of the computer's rules decides the request already: allow it once, or deny it.",
+            else => null,
+        },
+        .operation_under_way => switch (action) {
+            .engine_stop => "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
+            .secrets_delete => "The secret is being attached to a computer, detached from one or deleted: wait until that ends.",
+            .network_answer_ask => "The request is answered already, or an operation is under way on the computer: ravine network list-asks shows which.",
+            .network_dismiss_ask => "The request still waits for your answer: answer it with ravine network answer-ask. Only one that ended is dismissed.",
+            .ports_close => "The port is being opened or closed, or an operation is under way on its computer: wait until that ends.",
+            else => null,
+        },
+        .computer_running => switch (action) {
+            .engine_stop => "A computer is not stopped: stop it first, or stop the engine alone with --force, which leaves computers running.",
+            else => null,
+        },
+        .extension_enabled => switch (action) {
+            .extensions_enable => "The extension is already enabled on this computer.",
+            else => null,
+        },
+        .not_allowed => switch (action) {
+            .receipts_export => "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
+            .network_list_hosts, .network_list_rules, .network_list_asks, .checkpoints_diff, .links_list_pending, .record_query, .record_opinions, .receipts_list, .receipts_get, .panels_show => "The engine does not print this: it might show a secret's value.",
+            else => null,
+        },
+        else => null,
+    };
+    return own orelse aboutCode(code);
+}
+
+/// What a refusal of the engine means whatever the call, in a sentence.
 pub fn aboutCode(code: api.ErrorCode) []const u8 {
     return switch (code) {
         .engine_unreachable => "No engine answers on the data directory's socket.",
@@ -296,20 +347,20 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .table_full => "A table of the engine is full.",
         .record_behind => "The record has not caught up with the engine yet.",
         .outcome_unknown => "The call was sent, and whether it was carried out is unknown. Look before you send it again.",
-        .not_allowed => "The engine does not allow this: a call from inside a computer, or an export inside the engine's data, through a link, or over a directory that holds more than an earlier bundle.",
+        .not_allowed => "The engine does not allow this: a call from inside a computer, a text that might show a secret's value, or an export inside the engine's data, through a link, or over a directory that holds more than an earlier bundle.",
         .disk_too_small => "The disk has too little room for this.",
-        .unknown_computer => "No computer has this id.",
+        .unknown_computer => "No computer has this id or this name.",
         .invalid_state => "The computer is not in a state this action applies to.",
-        .operation_under_way => "An operation is already under way on this computer.",
+        .operation_under_way => "An operation is already under way on what the call names: wait until it ends.",
         .computer_running => "The computer is running: stop it first.",
         .invalid_host => "This is not a host the engine takes.",
         .duplicate_secret_name => "A secret already has this name.",
         .empty_hosts => "A secret needs at least one host.",
         .unknown_secret => "No secret has this id.",
-        .unknown_checkpoint => "No checkpoint has this id where it is named: the checkpoint a receipt ends at is the computer's own, and the one it starts from is the computer's or one of a computer it was forked from, at or before the checkpoint of the fork.",
+        .unknown_checkpoint => "No checkpoint has this id where it is named. For a receipt, the checkpoint a receipt ends at is the computer's own, and the one it starts from is the computer's or one of a computer it was forked from, at or before the checkpoint of the fork.",
         .unknown_link => "No link waits with this id.",
         .port_busy => "The port is already in use.",
-        .expired => "The link waited too long and has expired.",
+        .expired => "What the call names is out of date: a link that waited too long, or a held request that changed since it was shown.",
         .unknown_port => "No port has this id.",
         .not_supported_in_mvp => "This is not available yet.",
         .unknown_receipt => "No receipt has this id.",
@@ -320,7 +371,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .changed_since_shown => "The extension's manifest is not the one whose grants were shown: nothing changed. Look at its grants again and confirm their digest.",
         .unknown_extension => "No extension has this id.",
         .shipped_with_ravine => "This extension ships with Ravine: it is never removed, and its id is never another's.",
-        .extension_enabled => "The extension is enabled on a computer, or a change of it is under way there: disable it first.",
+        .extension_enabled => "The extension is enabled on a computer, or a change of it is under way there: disable it there first.",
         .manifest_refused => "The engine refused the extension's manifest.",
         .already_imported => "An extension of this id is already imported.",
         .extension_installed => "The extension is already installed on this computer: enable it instead.",
