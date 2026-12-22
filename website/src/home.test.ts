@@ -543,6 +543,27 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('keeps the address naming the walkthrough on the stage when Home is shown again', () => {
+    const { controller } = setup('?watch=architecture');
+    controller.suspend();
+    // The brand link leads to the plain address; the stage keeps the walkthrough it had.
+    window.history.pushState(null, '', '/');
+    controller.resume();
+    expect(controller.active()).toBe('architecture');
+    expect(window.location.search).toBe('?watch=architecture');
+    // An address that names one is left as it was written.
+    controller.suspend();
+    window.history.pushState(null, '', '/?watch=architecture&from=a-share');
+    controller.resume('architecture');
+    expect(window.location.search).toBe('?watch=architecture&from=a-share');
+    controller.select('overview', { syncUrl: false });
+    controller.suspend();
+    window.history.pushState(null, '', '/?watch=overview');
+    controller.resume('overview');
+    expect(window.location.search).toBe('?watch=overview');
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

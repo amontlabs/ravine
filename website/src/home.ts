@@ -1749,6 +1749,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         return;
       }
       engine.resume();
+      // An address that names no walkthrough takes the name of the one the stage kept.
+      if (!nextFilm) syncQuery(current);
       if (engine.currentFilm() !== activeModule && activeModule.createStage) {
         const isIdle = state === 'idle';
         engine.load(activeModule, isIdle ? activeModule.previewTime : visualTime, {
