@@ -1565,6 +1565,7 @@ test "files imported: a folder above that cannot be opened ends the import only 
             try testing.expect(std.mem.indexOf(u8, out.written(), "KEPT-FILE") != null);
             try testing.expectEqual(case.tops.len == 0, std.mem.indexOf(u8, out.written(), "SECRET-FILE") != null);
         } else |err| {
+            errdefer std.debug.print("{s}: {s}\n", .{ @errorName(err), why.text() });
             try testing.expectEqual(error.SourceUnreadable, err);
             try testing.expect(case.ends);
         }
@@ -1645,6 +1646,120 @@ test "files imported: a checkout that shares another's Git directory through lin
 // Whole repositories, hand-made and random, held against the real Git
 // ---------------------------------------------------------------------------------------------
 
+/// One repository in another, `sub` in `repo`, with what a hand can write in place of
+/// what Git does: each file is put over what `git init` made.
+const Shape = struct {
+    files: []const [2][]const u8,
+};
+
+const on_head = [_][]const u8{
+    "ref: refs/heads/main\n",
+    "ref: refs/heads/feature/x\n",
+    "ref: refs/heads/Main\n",
+    "ref: refs/heads/.invalid\n",
+    "ref: refs/remotes/o/main\n",
+    "5845f98838c97f955775009bea141c8e442b692c\n",
+    "ref: refs/heads/main extra\n",
+};
+const conditions = [_][]const u8{
+    "onbranch:main",       "onbranch:m*",     "onbranch:*",               "onbranch:**",     "onbranch:feature/",
+    "onbranch:feature/**", "onbranch:**/x",   "onbranch:f*/x",            "onbranch:MAIN",   "onbranch:[mf]*",
+    "onbranch:",           "onbranch:/main",  "onbranch:refs/heads/main", "onbranch:ma\\in", "onbranch:?ain",
+    "gitdir:",             "gitdir:/",        "gitdir:sub/",              "gitdir:sub",      "gitdir:sub/.git",
+    "gitdir:**/sub/**",    "gitdir:s?b/.git", "gitdir:SUB/",              "gitdir/i:SUB/",   "gitdir/i:",
+    "gitdir:./",           "gitdir:./.git",   "gitdir:~/",                "gitdir:**/.git",  "gitdir:*",
+    "gitdir:[s]ub/",       "GITDIR:sub/",     "gitdir :sub/",             "unknown:x",       "",
+};
+const shapes = [_]Shape{
+    // A worktree's own config, which counts where the extension says so.
+    .{ .files = &.{ .{ "more", "[extensions]\n\tworktreeConfig = true\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[extensions]\n\tworktreeConfig = true\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[extensions]\n\tworktreeConfig\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[extensions]\n\tworktreeConfig = false\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[include]\n\tpath = more\n" }, .{ "more", "[extensions]\n\tworktreeConfig = true\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = false\n" }, .{ "config.worktree", rules_config } } },
+    .{ .files = &.{ .{ "config", "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n" }, .{ "config.worktree", rules_config } } },
+    // Heads that are none, or barely one.
+    .{ .files = &.{ .{ "HEAD", "5845f98838c97f955775009bea141c8e442b692\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "5845F98838C97F955775009BEA141C8E442B692C\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref:\x0brefs/heads/main\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref:\x00refs/heads/main\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref: refs/heads/" ++ long_name[0..234] }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref: refs/heads/" ++ long_name[0..235] }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref: refs/heads/" ++ long_name[0..240] }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "HEAD", "ref:" ++ @as([250]u8, @splat(' ')) ++ "refs/heads/main\n" }, .{ "info/exclude", two_rules } } },
+    // Files in place of the `.git` folder, and where they lead.
+    .{ .files = &.{ .{ "../.git", "gitdir: ../store\r\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "../.git", "gitdir: ../store \n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "../.git", "gitdir: ../store\nmore\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "../.git", "gitdir:../store\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "../.git", bom ++ "gitdir: ../store\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "../.git", "gitdir: \x00../store\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "commondir", "../store \n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "commondir", ".\r\r\n" }, .{ "info/exclude", two_rules } } },
+    .{ .files = &.{ .{ "commondir", ".\x00/none\n" }, .{ "info/exclude", two_rules } } },
+    // Lines of patterns that end oddly.
+    .{ .files = &.{.{ "../.gitignore", "a.txt\x00\nb.txt \x00\nc.txt\r\nd.txt \r\ne.txt\\ \n" }} },
+    .{ .files = &.{.{ "../.gitignore", "a.txt\\\nb.txt\\\\\nc.txt  \nd.txt\\  \ne.txt\r\r\n" }} },
+    .{ .files = &.{.{ "../.gitignore", "\x00a.txt\n!b.txt\x00\n*.txt \\\n\ra.txt\nc.txt \x00 \n" }} },
+    .{ .files = &.{.{ "../.gitignore", "*.txt\n!a.txt\\\n!b.txt \r\n!c.txt\x00x\n!d.txt\\ \n" }} },
+};
+const long_name: [240]u8 = @splat('b');
+const two_rules = "a.txt\nsecret.txt\n";
+const rules_config = "[core]\n\texcludesFile = .git/rules\n";
+
+test "files imported: no file the real Git ignores is sent, whatever shape a hand gives a repository's Git files" {
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
+    try fixture.eachCase(8, shapes.len + conditions.len, @as(*const fixture.GitTemplate, &git_tpl), struct {
+        fn run(tpl: *const fixture.GitTemplate, gpa: std.mem.Allocator, case: usize) !void {
+            var tmp = try fixture.Tmp.makeWith(gpa);
+            defer tmp.remove();
+            const a = tmp.arena.allocator();
+            errdefer std.debug.print("shape {d}\n", .{case});
+            const home = try tmp.mkdir("home");
+            for ([_][]const u8{ "repo", "repo/sub" }) |rel| {
+                _ = try tmp.mkdir(rel);
+                try tpl.cloneInto(a, try tmp.path(rel));
+            }
+            _ = try tmp.writeFile("repo/.gitignore", "b.txt\n/sub/c.txt\n");
+            for ([_][]const u8{ "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "e.txt ", "d.txt ", "a.txt\\", "secret.txt", "keep" }, 0..) |name, i| {
+                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/sub/{s}", .{name}), try std.fmt.allocPrint(a, "ID-{d}.", .{i}));
+            }
+            const git = "repo/sub/.git";
+            for ([_][2][]const u8{ .{ "rules", two_rules }, .{ "none", "" }, .{ "more", rules_config }, .{ "less", "[core]\n\texcludesFile = .git/none\n" } }) |file| {
+                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ git, file[0] }), file[1]);
+            }
+            if (case < shapes.len) {
+                const files = shapes[case].files;
+                const moved = std.mem.eql(u8, files[0][0], "../.git");
+                if (moved) try fixture.rename(try tmp.path(git), try tmp.path("repo/store"));
+                for (files) |file| {
+                    const rel = if (std.mem.startsWith(u8, file[0], "../")) try std.fmt.allocPrint(a, "repo/sub/{s}", .{file[0][3..]}) else try std.fmt.allocPrint(a, "{s}/{s}", .{ if (moved) "repo/store" else git, file[0] });
+                    _ = try tmp.writeFile(rel, file[1]);
+                }
+                // Asked in `sub`, and from the repository around it. Where Git fails it ignores nothing.
+                for ([_][]const u8{ "repo/sub", "repo" }) |rel| {
+                    const said = try fixture.run(a, &.{ "git", "-C", try tmp.path(rel), "ls-files", "-o" }, "", home);
+                    if (said.code == 0) try expectNoneIgnoredSent(&tmp, rel, home);
+                }
+                return;
+            }
+            // The condition on each head, where its include brings the excludes file, and where it
+            // brings an empty one after it.
+            const condition = conditions[case - shapes.len];
+            for (on_head) |head| {
+                _ = try tmp.writeFile(git ++ "/HEAD", head);
+                for ([_][2][]const u8{ .{ "", "more" }, .{ rules_config, "less" } }) |way| {
+                    errdefer std.debug.print("{s} on {s}", .{ condition, head });
+                    _ = try tmp.writeFile(git ++ "/config", try std.fmt.allocPrint(a, "{s}[includeIf \"{s}\"]\n\tpath = {s}\n", .{ way[0], condition, way[1] }));
+                    try expectNoneIgnoredSent(&tmp, "repo/sub", home);
+                }
+            }
+        }
+    }.run);
+}
+
 const acute = "\u{e9}";
 const apart = "e\u{301}";
 const bom = "\u{feff}";
@@ -1687,6 +1802,8 @@ const World = struct {
     disk_folds: bool,
     files: usize = 0,
     tops: std.ArrayList([]const u8) = .empty,
+    /// The tops whose config holds a line Git writes nowhere: an import that comes to one ends.
+    odd: std.ArrayList([]const u8) = .empty,
 
     const names = [_][]const u8{ "a", "b", "d", "key", "KEY.txt", "x.txt", "y.log", "cl" ++ acute, "cl" ++ apart, apart ++ "t" ++ apart, acute ++ ".txt", apart ++ ".txt", bom ++ "k", "\u{1112}\u{1161}\u{11ab}", "\u{212b}" };
     const ascii_names = 7;
@@ -1767,9 +1884,30 @@ const World = struct {
             6 => try config.appendSlice(w.a, "\texcludesFile = /dev/null\n"),
             else => {},
         };
+        if (!w.exact) switch (w.r.uintLessThan(u8, 14)) {
+            0 => try config.appendSlice(w.a, "[core]\n\texcludesFile = .git/ru\tles\n"),
+            1 => try config.appendSlice(w.a, "[includeIf \"gitdir:\"]\n\tpath = more\n"),
+            2 => try config.appendSlice(w.a, "[core]\n\texcludesFile = .git/rules\n[includeIf \"onbranch:m**\"]\n\tpath = less\n"),
+            3 => try config.appendSlice(w.a, "[core]\r\n\texcludesFile = .git/rules\r\n"),
+            4...7 => |which| {
+                try w.odd.append(w.a, dir);
+                try config.appendSlice(w.a, ([_][]const u8{
+                    "[core]\n\rexcludesFile = .git/rules\n",
+                    "[x][core]\n\texcludesFile = .git/rules\n",
+                    "[core]\n\tignorecase = false\n\rignorecase = true\n",
+                    "[core]\n\texcludesFile = .git/rules\n[core]\r[x]\n\texcludesFile = /dev/null\n",
+                })[which - 4]);
+            },
+            else => {},
+        };
         const git = try w.at(dir, ".git");
         _ = try w.tmp.writeFile(try w.at(git, "config"), config.items);
-        _ = try w.tmp.writeFile(try w.at(git, "HEAD"), "ref: refs/heads/main\n");
+        // Names of branches that Git takes, and that it takes for none.
+        const heads = [_][]const u8{ "main", "main", "main", "m/x", "m..b", "m b", "m.lock", "main\nfoo", "m/", "m~1", "main." };
+        const head = heads[if (w.exact) 0 else w.r.uintLessThan(usize, heads.len)];
+        _ = try w.tmp.writeFile(try w.at(git, "HEAD"), try std.fmt.allocPrint(w.a, "ref: refs/heads/{s}\n", .{head}));
+        _ = try w.tmp.writeFile(try w.at(git, "ru\tles"), try w.lines(2));
+        _ = try w.tmp.writeFile(try w.at(git, "less"), "[core]\n\texcludesFile = /dev/null\n");
         _ = try w.tmp.writeFile(try w.at(git, "more"), "[core]\n\texcludesFile = .git/rules\n\tprecomposeunicode = true\n");
         _ = try w.tmp.writeFile(try w.at(git, "config.worktree"), "[core]\n\texcludesFile = .git/rules\n");
         _ = try w.tmp.writeFile(try w.at(git, "rules"), try w.lines(2));
@@ -1825,7 +1963,15 @@ const World = struct {
             }
         }
         for (w.tops.items) |top| {
-            var walked = try walkTo(try w.tmp.path(top), &.{ .home = home });
+            const may_end = for (w.odd.items) |inner| {
+                if (std.mem.startsWith(u8, inner, top) and (inner.len == top.len or inner[top.len] == '/')) break true;
+            } else false;
+            var why: walk.Why = .{};
+            var walked = walkTo(try w.tmp.path(top), &.{ .home = home, .why = &why }) catch |err| {
+                if (may_end and std.mem.indexOf(u8, why.text(), "is not written as Git writes one") != null) continue;
+                std.debug.print("walked from {s}: {s}\n", .{ top, why.text() });
+                return err;
+            };
             defer walked.deinit();
             try testing.expect(!walked.holds("ENV-SECRET"));
             var all: std.StringHashMapUnmanaged(void) = .empty;
