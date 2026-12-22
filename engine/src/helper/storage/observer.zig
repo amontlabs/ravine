@@ -937,6 +937,7 @@ pub const Observer = struct {
         const alone = !self.in_call;
         if (alone) self.beginCall();
         defer if (alone) self.endCall();
+        self.dropWritten(first, (bytes.len + block_size - 1) / block_size);
         self.log_said = false;
         self.grew = false;
         const n = bytes.len / block_size;
@@ -960,6 +961,7 @@ pub const Observer = struct {
     /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
     /// nothing is believed of them any more.
     pub fn unread(self: *Observer, reason: GapReason, first: u64, n: u64) void {
+        self.dropWritten(first, n);
         self.gap(.{ .reason = reason, .block = first });
         self.version +%= 1;
         const range: ext4.Range = .{ .start = first, .len = n };
@@ -995,6 +997,20 @@ pub const Observer = struct {
     }
 
     // --- The log.
+
+    /// The guest wrote blocks `first..first+n`: lets go of each copy kept of what lay there. Every write
+    /// passes here before anything else is made of it, so that a copy kept is what the disk holds at its
+    /// position, or there is none.
+    fn dropWritten(self: *Observer, first: u64, n: u64) void {
+        if (self.jfree.items.len == self.jcache.len) return;
+        for (self.jruns) |r| {
+            const from = @max(first, r.pblk);
+            const to = @min(first +| n, r.pblk + r.len);
+            if (from >= to) continue;
+            const at: usize = @intCast(r.pos + (from - r.pblk));
+            for (at..at + @as(usize, @intCast(to - from))) |pos| self.dropCopy(pos);
+        }
+    }
 
     /// The guest wrote `data` at position `pos` of the journal.
     fn journalWritten(self: *Observer, pos: u32, data: *const Block) void {
@@ -1101,14 +1117,21 @@ pub const Observer = struct {
     /// Keeps a journal block until its transaction commits. When there is no room the transaction in
     /// flight is larger than is kept, which is a gap once it commits, and nothing of it is kept.
     fn keepJournal(self: *Observer, pos: u32, data: *const Block) void {
-        if (self.jslot[pos] == none) {
-            self.jslot[pos] = self.jfree.pop() orelse {
-                self.dropKept();
-                self.skipping = true;
-                return;
-            };
-        }
-        self.jcache[self.jslot[pos]] = .{ .pos = pos, .live = true, .data = data.* };
+        const i = self.jfree.pop() orelse {
+            self.dropKept();
+            self.skipping = true;
+            return;
+        };
+        self.jslot[pos] = i;
+        self.jcache[i] = .{ .pos = pos, .live = true, .data = data.* };
+    }
+
+    fn dropCopy(self: *Observer, pos: usize) void {
+        const i = self.jslot[pos];
+        if (i == none) return;
+        self.jcache[i].live = false;
+        self.jslot[pos] = none;
+        self.jfree.appendAssumeCapacity(i);
     }
 
     /// The commit block of the next transaction landed at `pos`.
@@ -1324,6 +1347,7 @@ pub const Observer = struct {
         self.epoch +%= 1;
         self.short = false;
         self.commit_at = null;
+        self.dropKept();
         if (self.shadow_at.map.count() > 0) for (self.shadows, 0..) |*s, i| {
             if (self.shadow_at.get(s.block) == @as(u32, @intCast(i))) self.dropShadow(s.block);
         };
@@ -1333,8 +1357,7 @@ pub const Observer = struct {
         self.forgetFiles();
     }
 
-    /// Follows the log again from the superblock on the disk, `x`: nothing known before is believed
-    /// but what the guest is writing now.
+    /// Follows the log again from the superblock on the disk, `x`: nothing known before is believed.
     fn again(self: *Observer, x: Place) void {
         self.lose();
         self.tail = x;
@@ -1368,16 +1391,12 @@ pub const Observer = struct {
         return .{ .ctx = self, .get = get };
     }
 
-    /// Lets go of every journal block kept: their transaction was applied, or is given up.
+    /// Lets go of every journal block kept: their transaction was applied, or is given up, or where the
+    /// log goes is not known any more.
     fn dropKept(self: *Observer) void {
         self.skipping = false;
         if (self.jfree.items.len == self.jcache.len) return;
-        for (self.jcache, 0..) |*s, i| {
-            if (!s.live) continue;
-            s.live = false;
-            self.jslot[s.pos] = none;
-            self.jfree.appendAssumeCapacity(@intCast(i));
-        }
+        for (self.jcache) |*s| if (s.live) self.dropCopy(s.pos);
     }
 
     /// How far position `pos` lies after `from` round the log.
@@ -4649,6 +4668,79 @@ test "a copy in the journal written over hides no change of its block" {
         // The log is looked up by then: each of the three writes is a gap.
         if (over) try testing.expectEqual(@as(usize, 4), r.rec.gaps()) else try testing.expectEqual(@as(usize, 1), r.facts(.change));
     }
+}
+
+test "a copy written over before its transaction commits is not what the commit is read from" {
+    const Way = enum {
+        /// By a block of jbd2's of another transaction than the next.
+        refused,
+        /// By one while the superblock says that the log is empty.
+        refused_empty,
+        /// In its first 512 bytes alone.
+        part,
+        /// By zeroes too many to read.
+        zeroes,
+    };
+    var believed: usize = 0;
+    for (std.enums.values(Way)) |over| {
+        const r = try Rig.init(64, false);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        if (over != .refused_empty) {
+            r.logical[46 * block_size] = 1;
+            try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+        }
+        // Where the next transaction's copy goes, root writes the block of the inode table as it is.
+        const b = image.inodeBlock(11);
+        const copy = image.journal_block + j.head + 1;
+        const at: usize = @intCast(copy * block_size);
+        const as_is = r.disk[@intCast(b * block_size)..][0..block_size].*;
+        r.write(&obs, copy, &as_is);
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        // Then other bytes over it: a gap, and the copy is not what the disk holds any more.
+        var forged = as_is;
+        switch (over) {
+            .refused, .refused_empty => {
+                std.mem.writeInt(u32, forged[0..4], jbd2.magic, .big);
+                std.mem.writeInt(u32, forged[4..8], 7, .big);
+                std.mem.writeInt(u32, forged[8..12], j.seq -% 1, .big);
+                std.mem.writeInt(u16, forged[(11 - 1) * image.inode_size ..][0..2], 0o104755, .little);
+                r.write(&obs, copy, &forged);
+            },
+            .part => {
+                std.mem.writeInt(u16, forged[image.inode_size..][0..2], 0o100666, .little);
+                r.disk[at..][0..block_size].* = forged;
+                r.seen[at..][0..block_size].* = forged;
+                obs.written(copy, forged[0..512]);
+            },
+            .zeroes => {
+                forged = @splat(0);
+                r.disk[at..][0..block_size].* = forged;
+                r.seen[at..][0..block_size].* = forged;
+                obs.unread(.zeroes_unread, copy, 1);
+            },
+        }
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        try r.readNames(&obs);
+        r.rec.events.clearRetainingCapacity();
+        // The rest of a transaction that gives the block: the log gives what root wrote last.
+        try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);
+        r.disk[at..][0..block_size].* = forged;
+        r.feed(&obs, &.{copy});
+        const given = logGives(r.disk, b) orelse return error.TestUnexpectedResult;
+        try testing.expect(!std.mem.eql(u8, &given, &as_is));
+        if (r.gapsOf(.transaction) != 1) {
+            std.debug.print("over {t}\n", .{over});
+            believed += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), believed);
 }
 
 test "a journal superblock that moves the tail past what was not written in place is a gap" {

@@ -460,7 +460,7 @@ const World = struct {
         const rand = w.rand;
         const pos = 1 + rand.uintLessThan(u32, journal_len - 1);
         const spare = w.spare.of(0);
-        switch (rand.uintLessThan(u8, 13)) {
+        switch (rand.uintLessThan(u8, 14)) {
             // A block as it was, in its place or over a copy in the journal, or in both.
             0...3 => {
                 const x = w.past.items[rand.uintLessThan(usize, w.past.items.len)];
@@ -539,6 +539,7 @@ const World = struct {
                 if (rand.uintLessThan(u8, 3) > 0) image.sealJournal(spare);
                 try w.queue.append(gpa, .{ .b = journal, .data = spare.*, .part = part });
             },
+            12 => try w.twice(),
             // Anything, anywhere but over the superblock.
             else => {
                 spare.* = w.disk.of(rand.uintLessThan(u64, blocks)).*;
@@ -548,6 +549,37 @@ const World = struct {
         }
         if (rand.uintLessThan(u8, 3) == 0) try w.join();
         if (rand.uintLessThan(u8, 3) == 0) w.aim = rand.uintLessThan(u32, 40);
+    }
+
+    /// Root writes the copy of a transaction that comes next, then other bytes over it, which begin as a
+    /// block of another transaction or are a part of the block, and then the rest of that transaction.
+    fn twice(w: *World) !void {
+        const rand = w.rand;
+        @memcpy(w.spare.img, w.mem.img);
+        w.spare.of(journal).* = w.own.of(journal).*;
+        const sup = w.j.super(w.own.img) orelse return;
+        const copy = journal + sup.next(w.j.head);
+        const b = image.inodeBlock(image.first_ino + rand.uintLessThan(u32, 24));
+        var forged = w.j;
+        var touched: std.ArrayList(u64) = .empty;
+        defer touched.deinit(gpa);
+        forged.commit(w.spare.img, w.spare.img, &.{b}, &touched, gpa) catch return;
+        try w.put(copy, w.spare.of(copy));
+        const over = w.spare.of(0);
+        over.* = w.spare.of(copy).*;
+        const part = rand.boolean();
+        if (part) over[rand.uintLessThan(usize, 256)] ^= 1 else {
+            std.mem.writeInt(u32, over[0..4], jbd2.magic, .big);
+            std.mem.writeInt(u32, over[4..8], rand.uintLessThan(u32, 8), .big);
+            std.mem.writeInt(u32, over[8..12], w.j.seq -% 1, .big);
+        }
+        try w.queue.append(gpa, .{ .b = copy, .data = over.*, .part = part });
+        // Its log may be looked up again before the rest.
+        if (rand.boolean()) {
+            w.settleAll();
+            w.steps(1000);
+        }
+        for (touched.items) |x| if (x != copy) try w.put(x, w.spare.of(x));
     }
 
     /// Makes one write of blocks that lie one after another among those root writes, and of the one after
