@@ -142,8 +142,12 @@ public struct FleetSshDetails: Equatable, Sendable {
     public let alias: String
     public let user: String
     public let configText: String
-    public let command: String
+    /// Nil when the computer's name cannot be used with ssh.
+    public let command: String?
     public let installed: Bool
+
+    /// Said where the command would stand.
+    public static let nameRefused = "this computer's name cannot be used with ssh"
 }
 
 /// Every host the app follows: this Mac and each registered remote host, one independent
@@ -1364,9 +1368,12 @@ public final class FleetStore {
         return sshCommandFor(host: ref.host, bareAlias: bare)
     }
 
-    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state.
-    public func sshCommandFor(host: HostID, bareAlias: String) -> String {
-        let qualified = Self.sshWord(host.qualifiedName(bareAlias), alias: bareAlias)
+    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state. Nil for a
+    /// name the engine writes no ssh entry for: a server names its computers, and the command is
+    /// pasted in a shell, so such a name is neither quoted nor changed into one that fits.
+    public func sshCommandFor(host: HostID, bareAlias: String) -> String? {
+        guard SshInfo.validAlias(bareAlias) else { return nil }
+        let qualified = host.qualifiedName(bareAlias)
         if localSshInclude.isEnabled { return "ssh \(qualified)" }
         let ravineConf = localSshInclude.ravineConfPath
         let hasRavineConf: Bool
@@ -1379,14 +1386,6 @@ public final class FleetStore {
         }
         let confPath = hasRavineConf ? ravineConf : (host.isRemote ? localSshInclude.remoteConfigPath : localSshInclude.localConfigPath)
         return "ssh -F \"\(confPath)\" \(qualified)"
-    }
-
-    /// `name` as a command gives it to `ssh`. A server names its computers: a name that is no alias
-    /// is quoted, after `--`, so neither the shell nor `ssh` reads anything else in it.
-    private static func sshWord(_ name: String, alias: String) -> String {
-        if SshInfo.validAlias(alias) { return name }
-        let shown = String(String.UnicodeScalarView(name.unicodeScalars.filter { $0.properties.generalCategory != .control }))
-        return "-- '" + shown.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.

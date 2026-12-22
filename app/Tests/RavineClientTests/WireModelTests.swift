@@ -358,6 +358,36 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(throws: RavineError.self) { try RavineJSON.decode(ComputerSummary.self, from: json(missing)) }
     }
 
+    /// The names the app gives to `ssh` are those the engine writes an entry for: `validAlias` here
+    /// answers as the engine's own does on every name the engine's test holds it to.
+    @Test func anAliasIsWhatTheEngineTakesAsOne() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: repository.appendingPathComponent("engine/src/ssh/names.zig"), encoding: .utf8)
+        /// The names between the braces that follow `start`, as Zig reads them.
+        func names(after start: String, in text: Substring) throws -> [String] {
+            let list = try #require(text.range(of: start).map { text[$0.upperBound...] })
+            let end = try #require(list.range(of: "}", range: list.range(of: "\n").map { list.startIndex..<$0.lowerBound })
+                ?? list.range(of: "\n    }"))
+            return try list[..<end.lowerBound].matches(of: /"((?:[^"\\]|\\.)*)"/).map { match in
+                try JSONDecoder().decode(
+                    String.self, from: Data("\"\(match.1.replacing("\\x", with: "\\u00").replacing("\\'", with: "'"))\"".utf8))
+            }
+        }
+        let test = try #require(source.range(of: "test \"an alias is").map { source[$0.lowerBound...] })
+        let taken = try names(after: "[_][]const u8{", in: test)
+        let refused = try names(after: "const bad = [_][]const u8{", in: test)
+        #expect(taken.count >= 6 && taken.contains("try-bun"))
+        #expect(refused.count >= 30 && refused.contains("localhost") && refused.contains("a\\b") && refused.contains("a\0b"))
+        for name in taken { #expect(SshInfo.validAlias(name), "\(name)") }
+        for name in refused { #expect(!SshInfo.validAlias(name), "\(name)") }
+
+        let longest = try #require(Int(source.firstMatch(of: /pub const alias_max = (\d+);/)?.1 ?? ""))
+        #expect(SshInfo.validAlias(String(repeating: "a", count: longest)))
+        #expect(!SshInfo.validAlias(String(repeating: "a", count: longest + 1)))
+    }
+
     @Test func everyOtherReadDecodes() throws {
         let computer = try RavineJSON.decode(ComputerSummary.self, from: json("""
         {"v":9,"id":1,"name":"main","state":"paused","network_mode":"open","ssh_alias":"ravine-main",

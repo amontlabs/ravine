@@ -402,7 +402,7 @@ private struct TopBar: View {
 
                 waitingPill(activeId: active.id)
 
-                if let alias = active.sshAlias {
+                if let alias = active.sshAlias, SshInfo.validAlias(alias) {
                     sshCopyButton(computer: active, alias: alias)
                 }
             }
@@ -524,7 +524,7 @@ private struct TopBar: View {
                     fleet: fleetStore,
                     computerName: computer.name,
                     shortCommand: shortCommand,
-                    fallbackCommand: fleetStore.sshCommandFor(host: fleetHost.host, bareAlias: alias))
+                    fallbackCommand: command)
             }
         }
     }

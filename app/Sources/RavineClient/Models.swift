@@ -746,10 +746,13 @@ extension SshInfo {
         sshCommand = try c.decode(String.self, forKey: .sshCommand)
     }
 
-    /// A computer's name as ssh takes it (`validAlias` in `engine/src/ssh/names.zig`): lower-case
-    /// letters, digits and `-`, a letter first.
+    /// A computer's name the engine writes an ssh entry for (`validAlias` in
+    /// `engine/src/ssh/names.zig`): 1 to 32 bytes of lower-case letters, digits and `-`, a letter
+    /// first, and never `localhost`. No shell and no `ssh` reads such a name as anything but itself,
+    /// so it goes into a command unquoted.
     public static func validAlias(_ s: String) -> Bool {
-        guard let first = s.utf8.first, (0x61...0x7a).contains(first), s.utf8.count <= 64 else { return false }
+        guard let first = s.utf8.first, (0x61...0x7a).contains(first), s.utf8.count <= 32 else { return false }
+        guard s != "localhost" else { return false }
         return s.utf8.allSatisfy { (0x61...0x7a).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2d }
     }
 }

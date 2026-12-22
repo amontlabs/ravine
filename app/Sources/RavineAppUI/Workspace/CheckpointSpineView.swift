@@ -1225,6 +1225,7 @@ private struct SpineMorePopover: View {
                 if let sshCommand { Clipboard.copy(sshCommand) }
                 onClose()
             }
+            .help(sshCommand == nil ? presentation.command : "")
             MachinedMenuRow(title: "SSH details…", symbol: "doc.text") {
                 page = .ssh
             }
@@ -1368,7 +1369,7 @@ struct SpineSshPresentation: Equatable {
                 alias: details.alias,
                 user: details.user,
                 configText: details.configText,
-                command: details.command,
+                command: details.command ?? FleetSshDetails.nameRefused,
                 copyCommand: details.command)
         }
         // Fallback when shown outside a FleetStore (e.g. standalone previews): still never
@@ -1376,6 +1377,11 @@ struct SpineSshPresentation: Equatable {
         let bareAlias = info?.sshAlias ?? fallbackAlias ?? computer.name
         let qualified = host.qualifiedName(bareAlias)
         let user = info?.user ?? "agent"
+        guard SshInfo.validAlias(bareAlias) else {
+            return SpineSshPresentation(
+                alias: qualified, user: user, configText: "not installed",
+                command: FleetSshDetails.nameRefused, copyCommand: nil)
+        }
         if host.isRemote {
             let cmd = "ssh \(qualified)"
             return SpineSshPresentation(
