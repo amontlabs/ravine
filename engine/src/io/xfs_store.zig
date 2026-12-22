@@ -491,35 +491,25 @@ pub fn growStoreWith(path: [:0]const u8, growth: Growth, root: bool, tool: Tool)
     };
     if (!before.growable()) return error.NotAStoreFile;
     const backing = before.backing_file orelse return error.NotAStoreFile;
-    const loop = loopName(before.source.slice()) orelse return error.NotAStoreFile;
     var file_buf: sys.PathBuf = undefined;
     const file = sys.pathZ(&file_buf, "{s}", .{backing.slice()}) catch return error.Failed;
-    const file_before = (sys.stat(file) catch return error.Failed).size;
-    // The store's size is its loop device's, which is its file's unless a growth was cut short
-    // after the file was extended: the same request then finishes it.
-    const target = try grownSize(loopBytes(loop) orelse return error.Failed, growth);
-    if (!root) return error.NeedsRoot;
-
-    if (file_before < target) try extendFile(file, file_before, target);
     var source_buf: sys.PathBuf = undefined;
     const source = sys.pathZ(&source_buf, "{s}", .{before.source.slice()}) catch return error.Failed;
     var point_buf: sys.PathBuf = undefined;
     const point = sys.pathZ(&point_buf, "{s}", .{before.mount_point.slice()}) catch return error.Failed;
-    // The loop device reads its file's new size, then XFS takes all of the device.
-    if (try tool(&[_:null]?[*:0]const u8{ "losetup", "-c", source.ptr }) != 0) return error.Failed;
-    if (try tool(&[_:null]?[*:0]const u8{ "xfs_growfs", point.ptr }) != 0) return error.Failed;
+    const file_before, const file_after = try growFile(file, source, point, growth, root, tool, .{});
     const after = status(path) catch return error.Failed;
     if (after.total_bytes <= before.total_bytes) return error.Failed;
     return .{
         .file_before = file_before,
-        .file_after = (sys.stat(file) catch return error.Failed).size,
+        .file_after = file_after,
         .total_before = before.total_bytes,
         .total_after = after.total_bytes,
     };
 }
 
 /// The size of the loop device `name` (`loop7`), which the kernel says in sectors of 512 bytes.
-fn loopBytes(name: []const u8) ?u64 {
+fn loopBytes(_: ?*anyopaque, name: []const u8) ?u64 {
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "/sys/block/{s}/size", .{name}) catch return null;
     var text_buf: [32]u8 = undefined;
@@ -528,39 +518,98 @@ fn loopBytes(name: []const u8) ?u64 {
     return std.math.mul(u64, sectors, 512) catch null;
 }
 
-/// Makes the file at `path`, of `from` bytes, `to` bytes long, every block of the growth
-/// allocated: a store never runs out of room its size promised. A drive that allocates nothing
-/// ahead grows the file all the same, with holes.
-fn extendFile(path: [:0]const u8, from: u64, to: u64) GrowError!void {
-    const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0));
-    if (fd < 0) return switch (c.errno(fd)) {
-        .ACCES, .PERM => error.NeedsRoot,
-        else => error.Failed,
-    };
+/// The size of the XFS file system mounted at `point`, its log and its own tables with it, as
+/// `statfs` does not give it.
+fn fsBytes(_: ?*anyopaque, point: [:0]const u8) ?u64 {
+    // `struct xfs_fsop_geom_v1`, which `XFS_IOC_FSGEOMETRY_V1` fills.
+    const Geometry = extern struct { blocksize: u32, others: [7]u32, datablocks: u64, rest: [9]u64 };
+    comptime std.debug.assert(@sizeOf(Geometry) == 112);
+    const fd = sys.openDir(point) catch return null;
     defer sys.close(fd);
+    var geometry: Geometry = undefined;
+    if (ioctl(fd, std.os.linux.IOCTL.IOR('X', 100, Geometry), &geometry) != 0) return null;
+    return std.math.mul(u64, geometry.datablocks, geometry.blocksize) catch null;
+}
+
+extern "c" fn ioctl(fd: c.fd_t, request: c_ulong, ...) c_int;
+
+const AllocateError = error{ NoSpace, Unsupported, Failed };
+
+/// Gives the file `fd` the blocks of `[from, to)`, and that length.
+fn allocateBlocks(_: ?*anyopaque, fd: sys.Fd, from: u64, to: u64) AllocateError!void {
+    if (!is_linux) return error.Unsupported;
     const at = std.math.cast(c.off_t, from) orelse return error.Failed;
     const more = std.math.cast(c.off_t, to - from) orelse return error.Failed;
     while (true) {
         const rc = fallocate(fd, 0, at, more);
-        if (rc == 0) break;
-        switch (c.errno(rc)) {
+        if (rc == 0) return;
+        return switch (c.errno(rc)) {
             .INTR => continue,
-            .NOSPC, .DQUOT => {
-                // What did fit was kept, and fills the drive: nothing is changed.
-                sys.truncate(fd, from) catch return error.Failed;
-                return error.NoSpace;
-            },
-            .OPNOTSUPP => {
-                sys.truncate(fd, to) catch return error.Failed;
-                break;
-            },
-            else => return error.Failed,
-        }
+            .NOSPC, .DQUOT => error.NoSpace,
+            .OPNOTSUPP => error.Unsupported,
+            else => error.Failed,
+        };
     }
-    sys.flush(fd) catch return error.Failed;
 }
 
 extern "c" fn fallocate(fd: c.fd_t, mode: c_int, offset: c.off_t, len: c.off_t) c_int;
+
+/// What a growth asks of the kernel.
+const Kernel = struct {
+    ctx: ?*anyopaque = null,
+    fs_bytes: *const fn (ctx: ?*anyopaque, point: [:0]const u8) ?u64 = fsBytes,
+    loop_bytes: *const fn (ctx: ?*anyopaque, name: []const u8) ?u64 = loopBytes,
+    allocate: *const fn (ctx: ?*anyopaque, fd: sys.Fd, from: u64, to: u64) AllocateError!void = allocateBlocks,
+};
+
+/// Grows the file at `file`, the store of the loop device `source` mounted at `point`, and all that
+/// is on it. The sizes of the file, before and after. The file is locked from the look at its size
+/// until the file system took the new one: of two growths, the second starts from what the first
+/// made.
+fn growFile(file: [:0]const u8, source: [:0]const u8, point: [:0]const u8, growth: Growth, root: bool, tool: Tool, kernel: Kernel) GrowError![2]u64 {
+    const loop = loopName(source) orelse return error.NotAStoreFile;
+    if (!root) {
+        _ = try grownSize(kernel.fs_bytes(kernel.ctx, point) orelse return error.Failed, growth);
+        return error.NeedsRoot;
+    }
+    const fd = c.open(file.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0));
+    if (fd < 0) return switch (c.errno(fd)) {
+        .ACCES, .PERM => error.NeedsRoot,
+        else => error.Failed,
+    };
+    // The lock goes with it.
+    defer sys.close(fd);
+    sys.lockExclusiveWait(fd) catch return error.Failed;
+    const before = (sys.fstat(fd) catch return error.Failed).size;
+    const held = kernel.loop_bytes(kernel.ctx, loop) orelse return error.Failed;
+    // The store's size is its file system's, which is its loop device's and its file's unless a
+    // growth was cut short once one of them was larger: the same request then finishes it.
+    const target = try grownSize(kernel.fs_bytes(kernel.ctx, point) orelse return error.Failed, growth);
+    if (before < target) try extendFile(fd, before, target, loop, held, kernel);
+    // The loop device reads its file's new size, then XFS takes all of the device.
+    if (try tool(&[_:null]?[*:0]const u8{ "losetup", "-c", source.ptr }) != 0) return error.Failed;
+    if (try tool(&[_:null]?[*:0]const u8{ "xfs_growfs", point.ptr }) != 0) return error.Failed;
+    return .{ before, (sys.fstat(fd) catch return error.Failed).size };
+}
+
+/// Makes the store's file `fd`, of `from` bytes and locked, `to` bytes long, every block of the
+/// growth allocated: a store never runs out of room its size promised. A drive that allocates
+/// nothing ahead grows the file all the same, with holes. The loop device `loop` had `held` bytes.
+fn extendFile(fd: sys.Fd, from: u64, to: u64, loop: []const u8, held: u64, kernel: Kernel) GrowError!void {
+    kernel.allocate(kernel.ctx, fd, from, to) catch |err| switch (err) {
+        error.NoSpace => {
+            // What did fit was kept, and fills the drive: it is given back, unless the loop device
+            // was told of it meanwhile, by a program that takes no lock, and may hold data there.
+            const now = kernel.loop_bytes(kernel.ctx, loop) orelse return error.Failed;
+            if (now != held or held > from) return error.Failed;
+            sys.truncate(fd, from) catch return error.Failed;
+            return error.NoSpace;
+        },
+        error.Unsupported => sys.truncate(fd, to) catch return error.Failed,
+        error.Failed => return error.Failed,
+    };
+    sys.flush(fd) catch return error.Failed;
+}
 
 /// Where the system keeps the tools a growth runs. No `PATH` of whoever called is searched: the
 /// tools run as root.
@@ -755,6 +804,7 @@ test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a s
     const file_before = (try sys.stat(file)).size;
 
     try testing.expectError(error.NotLarger, growStoreWith(path, .{ .to = file_before }, true, noTool));
+    try testing.expectEqual(file_before, fsBytes(null, path).?);
     try testing.expectError(error.NotLarger, growStoreWith(path, .{ .to = before.total_bytes }, true, noTool));
     try testing.expectError(error.NotLarger, growStoreWith(path, .{ .by = 0 }, true, noTool));
     try testing.expectError(error.NeedsRoot, growStoreWith(path, .{ .by = 64 * grow_unit }, false, noTool));
@@ -770,6 +820,125 @@ test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a s
     try testing.expectEqual(before.total_bytes, grown.total_before);
     try testing.expect(grown.total_after > grown.total_before);
     try testing.expectEqual(grown.total_after, (try status(path)).total_bytes);
+
+    // Many at once, each by as much: none is lost, and none is undone by another.
+    try @import("testdir.zig").runCasesParallel(4, path, struct {
+        fn run(_: usize, _: std.mem.Allocator, store: [:0]const u8) !void {
+            for (0..4) |_| _ = try growStoreWith(store, .{ .by = 16 * grow_unit }, true, runTool);
+        }
+    }.run);
+    try testing.expectEqual(grown.file_after + 16 * 16 * grow_unit, (try sys.stat(file)).size);
+    try testing.expectEqual(grown.file_after + 16 * 16 * grow_unit, fsBytes(null, path).?);
+}
+
+/// A machine whose store is a file of the test, its loop device and its file system two numbers.
+/// Every step of a growth is refused to another meanwhile.
+const FakeStore = struct {
+    var file: [:0]const u8 = "";
+    /// The size of the loop device, and of the file system on it.
+    var loop: u64 = 0;
+    var fs: u64 = 0;
+    /// The drive holds no larger file.
+    var room: u64 = std.math.maxInt(u64);
+    /// Another program tells the loop device its file's size while blocks are being given.
+    var meddled: bool = false;
+    /// The tool that dies.
+    var dies: []const u8 = "";
+    var unlocked: usize = 0;
+
+    const kernel: Kernel = .{ .fs_bytes = fsSize, .loop_bytes = loopSize, .allocate = allocate };
+
+    fn step() void {
+        const fd = sys.open(file, .read) catch return;
+        defer sys.close(fd);
+        sys.lockExclusive(fd) catch return;
+        unlocked += 1;
+    }
+
+    fn loopSize(_: ?*anyopaque, _: []const u8) ?u64 {
+        step();
+        return loop;
+    }
+
+    fn fsSize(_: ?*anyopaque, _: [:0]const u8) ?u64 {
+        step();
+        return fs;
+    }
+
+    fn allocate(_: ?*anyopaque, fd: sys.Fd, from: u64, to: u64) AllocateError!void {
+        step();
+        if ((sys.fstat(fd) catch return error.Failed).size != from) return error.Failed;
+        // What does fit is kept, as ext4 does.
+        sys.truncate(fd, @min(to, room)) catch return error.Failed;
+        if (meddled) loop = @min(to, room);
+        if (to > room) return error.NoSpace;
+    }
+
+    fn tool(argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
+        step();
+        const name = std.mem.span(argv[0].?);
+        if (std.mem.eql(u8, name, dies)) return 1;
+        if (std.mem.eql(u8, name, "losetup")) loop = (sys.stat(file) catch return error.Failed).size else fs = loop;
+        return 0;
+    }
+
+    fn grow(growth: Growth) GrowError![2]u64 {
+        return growFile(file, "/dev/loop7", "/srv/ravine", growth, true, tool, kernel);
+    }
+
+    fn expect(file_size: u64, loop_size: u64, fs_size: u64) !void {
+        try testing.expectEqual(file_size, (try sys.stat(file)).size);
+        try testing.expectEqual(loop_size, loop);
+        try testing.expectEqual(fs_size, fs);
+        try testing.expectEqual(@as(usize, 0), unlocked);
+    }
+};
+
+test "a store's file is one growth's at a time, and never made smaller than what is on it" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    try @import("testdir.zig").writeFile(td.path(), "store", "");
+    var buf: sys.PathBuf = undefined;
+    const S = FakeStore;
+    S.file = try sys.pathZ(&buf, "{s}/store", .{td.path()});
+    const mb = grow_unit;
+    {
+        const fd = try sys.open(S.file, .read_write_create);
+        defer sys.close(fd);
+        try sys.truncate(fd, 4 * mb);
+    }
+    S.loop = 4 * mb;
+    S.fs = 4 * mb;
+    try testing.expectEqual([2]u64{ 4 * mb, 6 * mb }, try S.grow(.{ .by = 2 * mb }));
+    try S.expect(6 * mb, 6 * mb, 6 * mb);
+
+    // One with no room gives back what it took.
+    S.room = 8 * mb;
+    try testing.expectError(error.NoSpace, S.grow(.{ .to = 9 * mb }));
+    try S.expect(6 * mb, 6 * mb, 6 * mb);
+
+    // One cut once the file was longer, then asked again; and one asked for more than there is
+    // room for in its place, which leaves the file as long as it found it.
+    S.dies = "losetup";
+    try testing.expectError(error.Failed, S.grow(.{ .to = 7 * mb }));
+    try S.expect(7 * mb, 6 * mb, 6 * mb);
+    try testing.expectError(error.NoSpace, S.grow(.{ .to = 9 * mb }));
+    try S.expect(7 * mb, 6 * mb, 6 * mb);
+    S.dies = "xfs_growfs";
+    try testing.expectError(error.Failed, S.grow(.{ .to = 7 * mb }));
+    S.dies = "";
+    try S.expect(7 * mb, 7 * mb, 6 * mb);
+    _ = try S.grow(.{ .to = 7 * mb });
+    try S.expect(7 * mb, 7 * mb, 7 * mb);
+    try testing.expectError(error.NotLarger, S.grow(.{ .to = 7 * mb }));
+    _ = try S.grow(.{ .to = 8 * mb });
+    try S.expect(8 * mb, 8 * mb, 8 * mb);
+
+    // The loop device took a new size meanwhile: what it holds is not cut off.
+    S.room = 10 * mb;
+    S.meddled = true;
+    try testing.expectError(error.Failed, S.grow(.{ .to = 12 * mb }));
+    try S.expect(10 * mb, 10 * mb, 8 * mb);
 }
 
 test "a table of any length, and a line of any length, is read to its end: never an outer mount in place of the one that holds the path" {
