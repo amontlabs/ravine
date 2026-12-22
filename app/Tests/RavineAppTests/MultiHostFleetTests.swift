@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import Synchronization
 import Testing
 
 @testable import RavineAppCore
@@ -665,7 +666,7 @@ final class FleetHarness {
                   User me
                 """
             try Data(installedText.utf8).write(to: userCfg)
-            fleet.refreshLocalSshInclude()
+            await fleet.refreshLocalSshInclude().value
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
             #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
             let installedPresented = SpineSshPresentation.resolve(
@@ -682,7 +683,7 @@ final class FleetHarness {
                   Include "\(realData)/ssh/remote.conf"
                 """
             try Data(misplacedText.utf8).write(to: userCfg)
-            fleet.refreshLocalSshInclude()
+            await fleet.refreshLocalSshInclude().value
             #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
             let misplacedPresented = SpineSshPresentation.resolve(
                 store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
@@ -1531,6 +1532,67 @@ final class FleetHarness {
             #expect(gate.lock.withLock { gate.totalCalls } >= 1)
             #expect(gate.lock.withLock { gate.maxConcurrent } == 1, "runSshSyncNow must never overlap with scheduleSshSync")
         }
+    }
+
+    /// Reading `~/.ssh/config` and the CLI link can block, so after the fleet is made neither a
+    /// view's refresh nor the one after a sync does it on the main thread; and a read that a
+    /// change overtook never puts back what was there before the change.
+    @Test func thisMacsSetupIsReadOffTheMainThreadAndNeverUndoesAChange() async throws {
+        final class Setup: Sendable {
+            let state = Mutex((reads: 0, onMain: 0, enabled: true, holdNext: false))
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+
+            func read() -> Bool {
+                let (enabled, held) = state.withLock { s in
+                    s.reads += 1
+                    if Thread.isMainThread { s.onMain += 1 }
+                    defer { s.holdNext = false }
+                    return (s.enabled, s.holdNext)
+                }
+                if held {
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 2)
+                }
+                return enabled
+            }
+        }
+        let ssh = Setup()
+        let cli = Setup()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-setup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: registry,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
+            sshIncludeUninstaller: {
+                ssh.state.withLock { $0.enabled = false }
+                return .absent(dataDirectory: "/d")
+            },
+            cliLinkReader: {
+                LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
+            },
+            hostSshSyncer: { _ in HostSshSyncResult(ok: true) })
+        ssh.state.withLock { $0 = (0, 0, true, false) }
+        cli.state.withLock { $0 = (0, 0, false, false) }
+
+        await fleet.refreshCliLinkState().value
+        #expect(fleet.cliLinkState.status == .absent)
+        fleet.scheduleSshSync(for: "devbox")
+        try await waitUntil("the sync read the include again") { ssh.state.withLock { $0.reads } == 1 }
+
+        ssh.state.withLock { $0.holdNext = true }
+        let overtaken = fleet.refreshLocalSshInclude()
+        try await waitUntil("the read is under way") { ssh.entered.wait(timeout: .now()) == .success }
+        fleet.disableLocalSsh()
+        ssh.release.signal()
+        await overtaken.value
+        #expect(!fleet.localSshInclude.isEnabled)
+        #expect(ssh.state.withLock { $0.onMain } == 0 && cli.state.withLock { $0.onMain } == 0)
+        await fleet.stopRemoteHosts()
     }
 
     @Test func uninstallAndRemoveHostDropsRegistryAndReturnsKeptDataDir() async throws {

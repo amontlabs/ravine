@@ -255,6 +255,8 @@ public final class FleetStore {
     @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
+    /// Counts the changes made to this Mac's SSH include and CLI link.
+    @ObservationIgnored private var localSetupChanges: UInt64 = 0
     @ObservationIgnored private var ravineConfExistsCache: (path: String, exists: Bool) = ("", false)
     @ObservationIgnored private let seenWriter = SeenWriter()
 
@@ -732,8 +734,11 @@ public final class FleetStore {
         syncTasks[hostName] = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             let result = await Self.runBlockingIO { syncer(hostName) }
-            guard let self else { return }
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else { return }
+            if result.ok {
+                await self.refreshLocalSshInclude().value
+                guard !Task.isCancelled else { return }
+            }
             self.syncTasks.removeValue(forKey: hostName)
             guard self.remoteStores[hostName] != nil else {
                 self.syncDirty.remove(hostName)
@@ -742,7 +747,6 @@ public final class FleetStore {
             let host = HostID.remote(hostName)
             if result.ok {
                 self.sshSyncErrors[host] = nil
-                self.refreshLocalSshInclude()
             } else {
                 self.sshSyncErrors[host] = result.message ?? result.error ?? "SSH sync failed."
             }
@@ -1071,9 +1075,31 @@ public final class FleetStore {
 
     @discardableResult
     private func applyLocalSetupOp<T>(
-        _ op: () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>, clearErrorOnSuccess: Bool = true
+        _ op: () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) -> T {
-        switch op() {
+        localSetupChanges += 1
+        return keepLocalSetup(op(), into: path, clearErrorOnSuccess: true)
+    }
+
+    /// Reads a part of this Mac's setup off the main actor. A read that a change overtook may
+    /// hold what was there before it, so it is read again.
+    private func rereadLocalSetup<T: Sendable>(
+        _ read: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
+    ) async {
+        var changes: UInt64
+        var found: Result<T, RavineError>
+        repeat {
+            changes = localSetupChanges
+            found = await Self.runBlockingIO(read)
+        } while changes != localSetupChanges
+        keepLocalSetup(found, into: path, clearErrorOnSuccess: false)
+    }
+
+    @discardableResult
+    private func keepLocalSetup<T>(
+        _ found: Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>, clearErrorOnSuccess: Bool
+    ) -> T {
+        switch found {
         case .success(let next):
             self[keyPath: path] = next
             if clearErrorOnSuccess { localSetupError = nil }
@@ -1090,7 +1116,10 @@ public final class FleetStore {
     @discardableResult public func disableLocalSsh() -> LocalSshIncludeState {
         let next = applyLocalSetupOp(sshIncludeUninstallerOp, into: \.localSshInclude); refreshRavineConfCacheAsync(); return next
     }
-    public func refreshCliLinkState() { _ = applyLocalSetupOp(cliLinkReaderOp, into: \.cliLinkState, clearErrorOnSuccess: false) }
+    /// Re-reads the CLI link of this Mac; the task ends once the state shows it.
+    @discardableResult public func refreshCliLinkState() -> Task<Void, Never> {
+        Task { await rereadLocalSetup(cliLinkReaderOp, into: \.cliLinkState) }
+    }
     @discardableResult public func installCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkInstallerOp, into: \.cliLinkState) }
     @discardableResult public func removeCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkRemoverOp, into: \.cliLinkState) }
 
@@ -1155,10 +1184,13 @@ public final class FleetStore {
         for host in remoteHosts { remoteStores[host.name]?.start() }
     }
 
-    /// Re-reads whether this Mac's `~/.ssh/config` includes Ravine's SSH entries files.
-    public func refreshLocalSshInclude() {
-        _ = applyLocalSetupOp(sshIncludeReaderOp, into: \.localSshInclude, clearErrorOnSuccess: false)
-        refreshRavineConfCacheAsync()
+    /// Re-reads whether this Mac's `~/.ssh/config` includes Ravine's SSH entries files; the task
+    /// ends once the state shows it.
+    @discardableResult public func refreshLocalSshInclude() -> Task<Void, Never> {
+        Task {
+            await rereadLocalSetup(sshIncludeReaderOp, into: \.localSshInclude)
+            refreshRavineConfCacheAsync()
+        }
     }
 
     /// Stops following the remote hosts and ends their relays. This Mac's store is left to its
