@@ -34,20 +34,33 @@ import Testing
 
     // MARK: Gaps
 
-    /// A receipt names the gaps of its own span: those whose lines the app holds are listed once,
-    /// and one whose line is past what the app holds is still listed.
-    @Test func aGapOfAReceiptIsListedOnce() {
-        func gap(_ seq: UInt64) -> RecordLine {
+    /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
+    /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
+    @Test func aGapOfAReceiptIsListedOnceAndNeverLost() {
+        func gap(_ seq: UInt64, _ kind: String = "gap", _ fields: [String: Any]? = nil) -> RecordLine {
             Wire.recordLine(
                 seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000,
-                kind: "gap", fields: ["count": ["id": 5], "first": 3, "missing": Int(seq)], outside: "recorder")
+                kind: kind, fields: fields ?? ["count": ["id": 5], "first": Int(seq), "missing": 2], outside: "recorder")
+        }
+        /// The fact as the engine writes it: the line's own fields, as JSON.
+        func fact(_ first: Int) -> PresentedFact {
+            fact("{\"count\":{\"id\":5},\"first\":\(first),\"missing\":2}")
         }
         func fact(_ text: String) -> PresentedFact { PresentedFact(kind: .gap, factKind: .gap, text: text) }
-        let both = DiffGapItem.of(lines: [gap(4), gap(9)], receiptGaps: [fact("a"), fact("b")], computer: 1, pin: nil)
-        #expect(both.map(\.seq) == [9, 4])
-        let cut = DiffGapItem.of(lines: [gap(9)], receiptGaps: [fact("a"), fact("b")], computer: 1, pin: nil)
-        #expect(cut.map(\.seq) == [9, nil])
-        #expect(cut.last?.text == "a", "the older one, whose line is no longer held")
+        func listed(_ lines: [RecordLine], _ facts: [PresentedFact]) -> [UInt64?] {
+            DiffGapItem.of(lines: lines, receiptGaps: facts, computer: 1, pin: nil).map(\.seq)
+        }
+        #expect(listed([gap(4), gap(9)], [fact(4), fact(9)]) == [9, 4])
+        #expect(listed([gap(15_000)], [fact(10)]) == [15_000, nil], "another gap, whose line is not held")
+        #expect(listed([gap(20), gap(21), gap(22)], [fact(1), fact(2), fact(3)]).count == 6)
+        #expect(listed([gap(4), gap(9)], [fact(1), fact(4)]) == [9, 4, nil])
+        let disk: [String: Any] = ["count": ["id": 6, "n": 40], "reason": "paused_by_fault", "block": 0]
+        #expect(listed([gap(4, "disk_gap", disk)], [fact("{\"count\":{\"id\":6,\"n\":40},\"reason\":\"paused_by_fault\",\"block\":0}")]) == [4])
+        // What cannot be told apart is listed twice: a silence, which can come twice at one place, a
+        // fact cut to fit, and one that names no count.
+        #expect(listed([gap(4, "silence", ["count": ["id": 5], "after": 3])], [fact("{\"count\":{\"id\":5},\"after\":3}")]) == [4, nil])
+        #expect(listed([gap(4)], [fact("{\"count\":{\"id\":5},\"first\":4,\"miss")]) == [4, nil])
+        #expect(listed([gap(4, "disk_gap", ["reason": "overflow"])], [fact("{\"reason\":\"overflow\"}")]) == [4, nil])
         // A gap a program inside reports is not one Ravine found.
         let said = Wire.recordLine(
             seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: "report",

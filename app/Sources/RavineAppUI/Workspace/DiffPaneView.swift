@@ -473,8 +473,9 @@ struct DiffGapItem: Identifiable, Equatable {
     var why: String? = nil
     var tampered = false
 
-    /// The record's gap lines, newest first, then the gaps the receipt names whose lines are past what
-    /// the app holds: its oldest, since both hold the gaps of one span.
+    /// The record's gap lines, newest first, then the gaps the receipt names, but for those whose own
+    /// line is listed. The receipt sends its oldest facts and the app holds the newest lines, so
+    /// neither list has every gap of the span: one that cannot be told apart is listed twice.
     @MainActor
     static func of(lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?) -> [DiffGapItem] {
         let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
@@ -488,10 +489,23 @@ struct DiffGapItem: Identifiable, Equatable {
                 why: line.fields["why"]?.stringValue,
                 tampered: LensVerifyMark.isTampered(line, computer: computer, pin: pin))
         }
-        let named = receiptGaps.prefix(max(0, receiptGaps.count - recorded.count)).enumerated().map { index, fact in
+        let held = Set(lines.lazy.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.fields))
+        let named = receiptGaps.enumerated().filter { _, fact in !(fieldsNamingALine(fact.text).map(held.contains) ?? false) }
+        return Array(recorded) + named.map { index, fact in
             DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil)
         }
-        return Array(recorded) + named
+    }
+
+    /// The fields of the line a fact was written from, when they name that line alone: the engine
+    /// writes a fact as its line's own fields. A numbered line of a source holds its count and its
+    /// number, and the recorder writes the lines missing at one place of a count once. Nil for a text
+    /// cut to fit, for a line of no count, and for a silence, which a source can fall into twice at
+    /// one place.
+    private static func fieldsNamingALine(_ fact: String) -> [String: JSONValue]? {
+        guard let fields = try? JSONDecoder().decode([String: JSONValue].self, from: Data(fact.utf8)),
+              case .object(let count)? = fields["count"], count["n"] != nil || fields["missing"] != nil
+        else { return nil }
+        return fields
     }
 }
 
