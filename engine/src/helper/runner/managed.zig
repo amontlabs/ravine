@@ -1292,7 +1292,7 @@ pub const Runner = struct {
     fn decide(r: *Runner, cmd: *const control.Command) control.Reply {
         return switch (cmd.*) {
             .ping => .ok,
-            .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch } },
+            .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch, .fault = r.pausedFor() } },
             .apply_policy => |a| r.applyPolicy(&a),
             .attach_secret => |a| r.attachSecret(&a),
             .detach_secret => |d| r.detachSecret(d.id),
@@ -1304,6 +1304,15 @@ pub const Runner = struct {
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
+        };
+    }
+
+    /// The disk fault the computer is paused for, as `status` names it; empty when it is not
+    /// paused, or for none.
+    pub fn pausedFor(r: *const Runner) []const u8 {
+        return switch (r.phase) {
+            .paused => if (!r.hook_ready) "" else if (r.hook.faultWhy()) |why| @tagName(why) else "",
+            .waiting, .holding, .booted, .exited => "",
         };
     }
 

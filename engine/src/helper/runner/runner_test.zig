@@ -2694,7 +2694,7 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
 
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.pauseOnFault();
     switch (try mon.next()) {
         .paused_by_fault => {},
@@ -2712,7 +2712,7 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     // A copy failed: the store takes no change until the computer goes on.
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.mutex.lock();
     run.r.pauseOnFault();
     run.r.mutex.unlock();
@@ -2725,9 +2725,50 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.stop();
 }
 
+fn expectFault(r: *managed.Runner, want: []const u8) !void {
+    const cl = try client(r);
+    defer closeClient(cl);
+    try cl.send(.status);
+    switch (try cl.next()) {
+        .status => |s| try testing.expectEqualStrings(want, s.fault),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// `status` says why a computer is paused for as long as it is paused for a disk fault, and for
+/// nothing else.
+fn caseStatusSaysWhy(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const hook = &run.r.hook;
+    try expectFault(run.r, "");
+    try expectOk(try ask(run.r, .pause));
+    try expectFault(run.r, "");
+    try expectOk(try ask(run.r, .@"resume"));
+    for ([_]bool{ true, false, true }) |full| {
+        {
+            run.r.mutex.lock();
+            defer run.r.mutex.unlock();
+            // Met, and the machine not paused for it yet: it is as running as `status` says.
+            hook.fault(full);
+            try testing.expectEqual(control.Phase.booted, run.r.phase);
+            try testing.expectEqualStrings("", run.r.pausedFor());
+            run.r.pauseOnFault();
+        }
+        try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+        try expectFault(run.r, if (full) "no_space" else "failed");
+        try expectOk(try ask(run.r, .@"resume"));
+        try expectFault(run.r, "");
+    }
+    try run.stop();
+}
+
 /// A copy that failed: the store takes no change, and the helper has the computer to pause.
 fn copyFailed(r: *managed.Runner) void {
-    r.hook.fault();
+    r.hook.fault(false);
     r.mutex.lock();
     r.pauseOnFault();
     r.mutex.unlock();
@@ -2882,7 +2923,7 @@ fn caseFaultPauseEndsHolds(slot: usize) !void {
         .parked => {},
         .go, .refuse => return error.TestUnexpectedResult,
     }
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.mutex.lock();
     run.r.pauseOnFault();
     run.r.mutex.unlock();
@@ -3017,7 +3058,7 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     // The pause's own gap is the disk tap's first line, which the observer never gave.
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.pauseOnFault();
     const link = run.r.link orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
@@ -3061,6 +3102,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseResumeAfterFault,
+        caseStatusSaysWhy,
         caseResumeRefusedAfterFault,
         caseResumeLateAfterFault,
         caseResumeFailedNobodyKnows,
@@ -3439,7 +3481,7 @@ test "a fault told as the computer was resumed is not told again when it is paus
         run.r.mutex.lock();
         defer run.r.mutex.unlock();
         run.r.hook.beginResume();
-        run.r.hook.fault();
+        run.r.hook.fault(false);
         run.r.tellUntold();
         try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
         // The resume is answered, and the computer runs, with a fault of its own to be paused for.
@@ -3456,7 +3498,7 @@ test "a fault told as the computer was resumed is not told again when it is paus
         else => return error.TestUnexpectedResult,
     }
     try expectOk(try ask(run.r, .@"resume"));
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     switch (try mon.next()) {
         .paused_by_fault => {},
         else => return error.TestUnexpectedResult,

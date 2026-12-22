@@ -381,7 +381,10 @@ pub const Phase = enum { waiting, holding, booted, paused, exited };
 pub const Reply = union(enum) {
     ok: void,
     err: struct { code: ErrCode },
-    status: struct { generation: u64, phase: Phase, policy_epoch: u64 },
+    /// `fault` says why the helper itself paused the computer: `no_space` when the Mac's disk was
+    /// full, `failed` for another failure of the disk. Empty, and left out of the line, when it did
+    /// not.
+    status: struct { generation: u64, phase: Phase, policy_epoch: u64, fault: []const u8 = "" },
     /// A computer asked to open a sign-in link: the engine shows it.
     link_requested: struct { url: []const u8 },
     /// A sign-in's callback port is done: taken or closed.
@@ -1018,6 +1021,18 @@ test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot 
     try testing.expectEqual(@as(usize, 103), (try socketPath(&buf, dir[0..79], std.math.maxInt(u64))).len);
     try testing.expectError(error.PathTooLong, socketPath(&buf, &dir, 1));
     try testing.expect(socket.path_len_max >= socket_path_max);
+}
+
+test "a status names a fault only when there is one, and is today's line when there is none" {
+    var buf: [256]u8 = undefined;
+    const line = try json.writeLine(&buf, Reply{ .status = .{ .generation = 7, .phase = .paused, .policy_epoch = 3 } });
+    try testing.expectEqualStrings("{\"status\":{\"generation\":7,\"phase\":\"paused\",\"policy_epoch\":3}}\n", line);
+    var scratch: [512]u8 align(json.scratch_align) = undefined;
+    // An older helper's line has no such field: it names none.
+    try testing.expectEqualStrings("", (try json.parse(Reply, line[0 .. line.len - 1], &scratch)).status.fault);
+    const why = try json.writeLine(&buf, Reply{ .status = .{ .generation = 7, .phase = .paused, .policy_epoch = 3, .fault = "no_space" } });
+    try testing.expectEqualStrings("{\"status\":{\"generation\":7,\"phase\":\"paused\",\"policy_epoch\":3,\"fault\":\"no_space\"}}\n", why);
+    try testing.expectEqualStrings("no_space", (try json.parse(Reply, why[0 .. why.len - 1], &scratch)).status.fault);
 }
 
 test "commands round-trip as one line each, and every reply comes back" {
