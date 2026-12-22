@@ -2532,8 +2532,10 @@ const Exchange = struct {
     /// A request read whole before it is sent, as it came, until it is.
     held: std.ArrayList(u8) = .empty,
     held_share: Share,
-    /// The program ended what it sends while its reply was waited for, and the host was told.
+    /// The program ended what it sends while its reply was waited for.
     program_ended: bool = false,
+    /// Whether the host was told so: once no whole request is left to send it.
+    host_told: bool = false,
     /// The host ended a reply that lasts until it closes without saying so in TLS.
     cut_short: bool = false,
     /// The last request got a whole reply.
@@ -3780,6 +3782,12 @@ const Exchange = struct {
         }
     };
 
+    /// Whether the head of another request came whole. One that did not, from a program that ended
+    /// its side, never will.
+    fn holdsRequest(self: *const Exchange) bool {
+        return (http1.headEnd(self.cbuf[0..self.clen]) catch null) != null;
+    }
+
     /// Waits until `s` is ready for `event`, or something else moved meanwhile: what is left of
     /// the request's body goes on, whatever the exchange waits for, and once none is, the host is
     /// told when the program ends. The caller tries again.
@@ -3812,16 +3820,18 @@ const Exchange = struct {
             // What it sends meanwhile is the start of its next request.
             switch (try client.tryRead(self.cbuf[self.clen..])) {
                 .moved => |n| self.clen += n,
-                .ended => {
-                    // It left, or is only done sending: the host is told what Ravine was told,
-                    // and stops its work or answers, as it would without Ravine.
-                    self.program_ended = true;
-                    upstream.endWriting(!client.cut_short);
-                    return;
-                },
+                .ended => self.program_ended = true,
                 .want_read, .want_write => {},
             }
-            program.events |= c.POLL.IN;
+            if (!self.program_ended) program.events |= c.POLL.IN;
+        }
+        if (self.program_ended and !self.host_told and self.upload == null and !self.holdsRequest()) {
+            // It left, or is only done sending: the host is told what Ravine was told, and stops
+            // its work or answers, as it would without Ravine. A request that is already here is
+            // sent first.
+            self.host_told = true;
+            upstream.endWriting(!client.cut_short);
+            return;
         }
         // A socket nothing is asked of would still say that its other side is gone, and end every
         // wait at once.
@@ -9323,6 +9333,32 @@ test "a program told to send its body sends the whole of it, though the reply ca
         }
         try testing.expectEqual(size, got);
     };
+}
+
+test "a request sent ahead reaches its host though the program then ends its side, and the host is told after it" {
+    const first = "GET /1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const second = "GET /2 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    // What comes after them can never be a whole request.
+    for ([_][]const u8{ "", "GET /3 HTTP/1.1\r\nHost: api" }) |half| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const b = try TlsConn.open(h, "api.example.com");
+        defer b.close();
+        var buf: [4096]u8 = undefined;
+        try b.program.writeAll(try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ first, second, half }), 5000);
+        b.program.endWriting(true);
+        try testing.expectEqualStrings(first, try TlsConn.read(&b.host, &buf, first.len));
+        // Long enough for Ravine to see that the program ended its side.
+        pauseMs(100);
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        try b.host.writeAll(reply, 5000);
+        try testing.expectEqualStrings(second, try TlsConn.read(&b.host, &buf, second.len));
+        // Nothing more comes: the host is told so while it works on the last one.
+        try testing.expectEqual(@as(usize, 0), try b.host.read(&buf, 5000));
+        try testing.expect(!b.host.cut_short);
+        try b.host.writeAll(reply, 5000);
+        try testing.expectEqualStrings(reply ++ reply, try TlsConn.read(&b.program, &buf, 2 * reply.len));
+    }
 }
 
 test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
