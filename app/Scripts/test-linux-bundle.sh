@@ -129,6 +129,25 @@ if "$stage" --check --out "$bad_gvproxy" >/dev/null 2>&1; then
   exit 1
 fi
 
+# A file cut short loses its section table, at its end, and with it the list of the libraries it
+# links: it is refused, and so is a file with none.
+cut="$tmp/cut"
+cp -R "$valid" "$cut"
+make_elf "$cut/ravine-helper" 3 62 libc.so.6 libssl.so.3
+size="$(wc -c <"$cut/ravine-helper" | tr -d ' ')"
+head -c "$((size - 1))" "$cut/ravine-helper" >"$cut/ravine-helper.part"
+mv "$cut/ravine-helper.part" "$cut/ravine-helper"
+if "$stage" --check --out "$cut" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a ravine-helper cut short" >&2
+  exit 1
+fi
+make_elf "$cut/ravine-helper" 3 62 libc.so.6
+printf '\0\0' | dd of="$cut/ravine-helper" bs=1 seek=60 conv=notrunc status=none
+if "$stage" --check --out "$cut" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a ravine-helper with no section table" >&2
+  exit 1
+fi
+
 # 6. Planted fault: unsafe optimize mode refused.
 if "$stage" --optimize fast --bins-only --out "$tmp/unused" >/dev/null 2>&1; then
   echo "test-linux-bundle.sh: --optimize fast was accepted" >&2

@@ -345,33 +345,35 @@ def inspect_elf(path):
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
 
+    # The section table says which libraries the file links, and it ends the file: a file
+    # without it, or cut short, is one whose libraries cannot be read.
+    if not e_shoff or not e_shnum or e_shentsize < 64 or e_shoff + e_shnum * e_shentsize > len(data):
+        raise SystemExit(f"stage-linux-server.sh: {path} has no whole section table: it is cut short or damaged")
+
     needed = []
-    if e_shoff and e_shnum:
-        shdrs = []
-        for i in range(e_shnum):
-            off = e_shoff + i * e_shentsize
-            if off + 64 > len(data):
-                break
-            sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize = struct.unpack_from(
-                "<IIQQQQIIQQ", data, off
-            )
-            shdrs.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
-        for sh_type, sh_offset, sh_size, sh_link, sh_entsize in shdrs:
-            if sh_type == 6 and sh_link < len(shdrs):  # SHT_DYNAMIC
-                _, str_off, str_size, _, _ = shdrs[sh_link]
-                strtab = data[str_off : str_off + str_size]
-                entsize = sh_entsize or 16
-                pos = sh_offset
-                end = sh_offset + sh_size
-                while pos + 16 <= end and pos + 16 <= len(data):
-                    d_tag, d_val = struct.unpack_from("<qQ", data, pos)
-                    pos += entsize
-                    if d_tag == 0:
-                        break
-                    if d_tag == 1:  # DT_NEEDED
-                        nul = strtab.find(b"\x00", d_val)
-                        if nul != -1:
-                            needed.append(strtab[d_val:nul].decode("utf-8", "replace"))
+    shdrs = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize = struct.unpack_from(
+            "<IIQQQQIIQQ", data, off
+        )
+        shdrs.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in shdrs:
+        if sh_type == 6 and sh_link < len(shdrs):  # SHT_DYNAMIC
+            _, str_off, str_size, _, _ = shdrs[sh_link]
+            strtab = data[str_off : str_off + str_size]
+            entsize = sh_entsize or 16
+            pos = sh_offset
+            end = sh_offset + sh_size
+            while pos + 16 <= end and pos + 16 <= len(data):
+                d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+                pos += entsize
+                if d_tag == 0:
+                    break
+                if d_tag == 1:  # DT_NEEDED
+                    nul = strtab.find(b"\x00", d_val)
+                    if nul != -1:
+                        needed.append(strtab[d_val:nul].decode("utf-8", "replace"))
     return e_type, needed
 
 specs = [
