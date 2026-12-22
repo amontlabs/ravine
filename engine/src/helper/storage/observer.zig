@@ -974,8 +974,9 @@ pub const Observer = struct {
         for (self.jruns) |r| {
             if (!overlap(range, r.pblk, r.len)) continue;
             switch (self.following) {
-                .off => {},
-                .found, .whole, .lost, .again => if (within(range, self.fsBlockOf(0))) self.lose() else self.again(self.tail),
+                // Where the log goes is not known, and this says nothing of it.
+                .off, .lost => {},
+                .found, .whole, .again => if (within(range, self.fsBlockOf(0))) self.lose() else self.again(self.tail),
             }
             return;
         }
@@ -4119,7 +4120,7 @@ test "a copy past where a superblock said the empty log starts, written over onc
 }
 
 test "after a journal superblock that is not taken, every write to the journal is said until one is" {
-    for ([_]enum { part, shape, whole }{ .part, .shape, .whole }) |how| {
+    for ([_]enum { part, shape, whole }{ .part, .shape, .whole }) |how| for ([_]bool{ false, true }) |cut| {
         const r = try Rig.init(64, false);
         defer r.deinit();
         try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
@@ -4155,6 +4156,12 @@ test "after a journal superblock that is not taken, every write to the journal i
         try testing.expect(r.rec.gaps() > 0);
         try r.readNames(&obs);
         try testing.expect(logGives(r.disk, image.root_block) != null);
+        // A part of a block written over the journal says no better where the log is.
+        if (cut) {
+            const cut_at = (image.journal_block + 3) * block_size;
+            obs.written(image.journal_block + 3, r.seen[cut_at..][0..512]);
+            try r.readNames(&obs);
+        }
         r.rec.events.clearRetainingCapacity();
         const forged = renamedRoot(r.logical, 12);
         r.write(&obs, image.journal_block + 10, &forged);
@@ -4170,7 +4177,7 @@ test "after a journal superblock that is not taken, every write to the journal i
         r.feed(&obs, &.{});
         try testing.expectEqual(@as(usize, 0), r.rec.gaps());
         try testing.expectEqual(@as(usize, 1), r.facts(.create));
-    }
+    };
 }
 
 test "a transaction that revokes a block the filesystem holds is a gap from the log's start on, and the names are read again" {
