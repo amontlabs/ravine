@@ -8,7 +8,7 @@ export const STAGE_W = 1920;
 export const STAGE_H = 1080;
 
 /**
- * Takes the agents and boundaries of a frame when the optical chamber (threeStage.ts) draws them.
+ * Takes the agents and boundaries of a frame when the optical chamber (chamber.ts) draws them.
  * Positions arrive exactly as the closed-form maths placed them.
  */
 export interface OpticSink {

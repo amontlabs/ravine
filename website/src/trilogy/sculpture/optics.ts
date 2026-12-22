@@ -1,9 +1,9 @@
 // Decides whether the optical chamber may load, and keeps one shared WebGL2 chamber warm across
 // Home and Workshop switches so shaders compile once per visit and never stall navigation.
-// Kept apart from threeStage.ts so the check itself never pulls WebGL shaders into the first bundle.
-import type { Optics, OpticsView } from './threeStage';
+// Kept apart from chamber.ts so the check itself never pulls WebGL shaders into the first bundle.
+import type { Optics, OpticsView } from './chamber';
 
-export type { Optics, OpticsFrame, OpticsView } from './threeStage';
+export type { Optics, OpticsFrame, OpticsView } from './chamber';
 export { FLEX_SAMPLES } from './flexSamples';
 
 export interface OpticsLease {
@@ -52,7 +52,7 @@ export function opticsAllowed(exportMode: boolean): boolean {
 
 /** Loads the raw WebGL2 chamber chunk and builds a standalone chamber on the given canvas; null if anything fails. */
 export function loadOptics(canvas: HTMLCanvasElement, view: OpticsView): Promise<Optics | null> {
-  return import('./threeStage').then((m) => m.createOptics(canvas, view)).catch(() => null);
+  return import('./chamber').then((m) => m.createOptics(canvas, view)).catch(() => null);
 }
 
 function mountShared(
@@ -88,7 +88,7 @@ function mountShared(
 
 /**
  * Synchronously claims the shared WebGL2 chamber if it has already compiled. Returns null on cold
- * first load before three.js has been fetched, letting callers paint 2D immediately and upgrade.
+ * first load before the chamber's chunk has been fetched, letting callers paint 2D immediately and upgrade.
  */
 export function acquireOpticsSync(
   host: HTMLElement,

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Optics, OpticsView } from './threeStage';
+import type { Optics, OpticsView } from './chamber';
 
 const created: Array<{ optics: Optics; canvas: HTMLCanvasElement; triggerLost: () => void; dispose: ReturnType<typeof vi.fn> }> = [];
 
-vi.mock('./threeStage', () => ({
+vi.mock('./chamber', () => ({
   createOptics: vi.fn((canvas: HTMLCanvasElement, _view: OpticsView): Optics => {
     const lost: Array<() => void> = [];
     const dispose = vi.fn();

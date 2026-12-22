@@ -409,7 +409,7 @@ export function createSculptureStage(
   let reduced = false;
   let last: { poster: boolean; t: number; motionT: number } | null = null;
 
-  // The optical chamber (threeStage.ts): shared across Home and Workshop so switching routes
+  // The optical chamber (chamber.ts): shared across Home and Workshop so switching routes
   // reattaches the already-compiled WebGL2 layer on frame 0 without a shader-compile stall.
   let opticsLease: OpticsLease | null = null;
   let optics: Optics | null = null;
