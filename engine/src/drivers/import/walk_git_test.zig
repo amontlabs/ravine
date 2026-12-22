@@ -3,11 +3,13 @@
 //! links, and a root reached through a link.
 
 const std = @import("std");
+const io = @import("io");
 const builtin = @import("builtin");
 const walk = @import("walk.zig");
 const fixture = @import("fixture_test.zig");
 
 const c = std.c;
+const sys = io.sys;
 const testing = std.testing;
 const makeGitDir = fixture.makeGitDir;
 const Writer = std.Io.Writer;
@@ -1184,4 +1186,250 @@ test "files imported: a checkout that shares another's Git directory through lin
     var walked = try walkTo(outer, &.{ .home = home });
     defer walked.deinit();
     try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole repositories, hand-made and random, held against the real Git
+// ---------------------------------------------------------------------------------------------
+
+const acute = "\u{e9}";
+const apart = "e\u{301}";
+const bom = "\u{feff}";
+
+/// Lines and names someone found a file to be sent with, or might: each is held in every setting.
+const hand_made = [_]struct { patterns: []const u8, names: []const []const u8 }{
+    .{ .patterns = "resume*\n", .names = &.{ "resume\u{301} prive\u{301}.pdf", "resumes" } },
+    .{ .patterns = "cle*\ncl???.txt\n", .names = &.{ "cl" ++ apart ++ ".txt", "cle.txt", "clef" } },
+    .{ .patterns = "*.txt\n!cl" ++ acute ++ ".txt\n", .names = &.{ "cl" ++ apart ++ ".txt", "a.txt" } },
+    .{ .patterns = "*.txt\n!cl" ++ apart ++ ".txt\n", .names = &.{ "cl" ++ acute ++ ".txt", "a.txt" } },
+    .{ .patterns = "*.txt\n!cl" ++ apart ++ ".txt\n", .names = &.{ "cl" ++ apart ++ ".txt", "a.txt" } },
+    .{ .patterns = acute ++ "t" ++ acute ++ "/\n", .names = &.{ apart ++ "t" ++ apart ++ "/key", apart ++ "t" ++ acute } },
+    .{ .patterns = apart ++ "t" ++ apart ++ "/\n", .names = &.{ apart ++ "t" ++ apart ++ "/key", acute ++ "x/key" } },
+    .{ .patterns = "cl[" ++ acute ++ "e]*\n*[!a-z].log\n", .names = &.{ "cl" ++ apart ++ ".txt", "cl" ++ acute, apart ++ ".log", "a.log" } },
+    .{ .patterns = "secret\n" ++ bom ++ "!secret\n", .names = &.{ "secret", bom ++ "secret" } },
+    .{ .patterns = bom ++ bom ++ "!x\n*\n!*/\n", .names = &.{ "x", bom ++ "x" } },
+    .{ .patterns = "*" ++ bom ++ "key\n", .names = &.{ bom ++ "key", "key" } },
+    .{ .patterns = "x\n" ++ bom ++ "cl" ++ acute ++ "\n", .names = &.{ bom ++ "cl" ++ apart, "cl" ++ apart } },
+    .{ .patterns = "sec\x00ret\n!sec\x00\nsec\n", .names = &.{ "sec", "secret" } },
+    .{ .patterns = "\u{212b}*\n\u{1112}\u{1161}\u{11ab}\n", .names = &.{ "\u{212b}ngstrom", "A\u{30a}ngstrom", "\u{d55c}" } },
+    .{ .patterns = "=\u{338}" ++ acute ++ "\n", .names = &.{ "=\u{338}" ++ apart, "\u{2260}" ++ acute } },
+    .{ .patterns = "*.txt\n!KEY.txt\n", .names = &.{ "key.txt", "a.txt" } },
+    .{ .patterns = "KEY.txt\nBuild/\n", .names = &.{ "key.txt", "build/x" } },
+    .{ .patterns = "/**\n!/a/\n!/a/k*\n/a/key\n", .names = &.{ "a/key", "a/kept", "b/kept" } },
+    .{ .patterns = "a\\\n\\!x\n\\#y\nz\\ \nw  \n", .names = &.{ "a", "!x", "#y", "z ", "w" } },
+};
+
+/// What `core.precomposeunicode` may be, and what a repository made elsewhere has: nothing.
+const settings = [_][]const u8{ "true", "false", "unset" };
+
+/// One random repository with others in it, its configs and the user's.
+const World = struct {
+    tmp: *fixture.Tmp,
+    a: std.mem.Allocator,
+    r: std.Random,
+    tpl: *const fixture.GitTemplate,
+    /// Names and patterns of ASCII alone, one excludes file and one way to match case: the walk
+    /// then says exactly what Git does.
+    exact: bool,
+    files: usize = 0,
+    tops: std.ArrayList([]const u8) = .empty,
+
+    const names = [_][]const u8{ "a", "b", "d", "key", "KEY.txt", "x.txt", "y.log", "cl" ++ acute, "cl" ++ apart, apart ++ "t" ++ apart, acute ++ ".txt", apart ++ ".txt", bom ++ "k", "\u{1112}\u{1161}\u{11ab}", "\u{212b}" };
+    const ascii_names = 7;
+    const atoms = [_][]const u8{ "a", "b", "d", "key", "KEY", "x.txt", "*", "?", "**", "*.txt", "*.log", "[ab]", "[!a]", "a*", "k??", "y.log", "cl" ++ acute, "cl" ++ apart, "cl?", "cl??", "cl???", "cle*", "*" ++ acute ++ "*", "*" ++ apart, "[" ++ acute ++ "]*", acute ++ ".txt", "\u{d55c}", bom, "\u{212b}" };
+    const ascii_atoms = 16;
+
+    fn at(w: *World, dir: []const u8, name: []const u8) ![]const u8 {
+        return if (dir.len == 0) name else std.fmt.allocPrint(w.a, "{s}/{s}", .{ dir, name });
+    }
+
+    fn chance(w: *World, of: u32) bool {
+        return w.r.uintLessThan(u32, of) == 0;
+    }
+
+    fn file(w: *World, rel: []const u8) !void {
+        if (fixture.lexists(try w.tmp.path(rel))) return;
+        w.files += 1;
+        _ = try w.tmp.writeFile(rel, try std.fmt.allocPrint(w.a, "ID-{d}.", .{w.files}));
+    }
+
+    fn lines(w: *World, n: usize) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (0..n) |_| {
+            if (w.chance(3)) try out.append(w.a, '!');
+            if (w.chance(4)) try out.append(w.a, '/');
+            for (0..1 + w.r.uintLessThan(usize, 2)) |i| {
+                if (i > 0) try out.append(w.a, '/');
+                try out.appendSlice(w.a, atoms[w.r.uintLessThan(usize, if (w.exact) ascii_atoms else atoms.len)]);
+            }
+            if (w.chance(5)) try out.append(w.a, '/');
+            try out.append(w.a, '\n');
+        }
+        return out.items;
+    }
+
+    /// Fills `dir` with folders, files, ignore files and, now and then, a repository of its own or
+    /// a `.git` that is none.
+    fn fill(w: *World, dir: []const u8, depth: usize) !void {
+        if (!w.chance(3)) _ = try w.tmp.writeFile(try w.at(dir, ".gitignore"), try w.lines(1 + w.r.uintLessThan(usize, 4)));
+        _ = try w.tmp.writeFile(try w.at(dir, if (w.exact) ".env.key" else ".env.cl" ++ apart), "ENV-SECRET");
+        for (0..5) |_| {
+            const rel = try w.at(dir, names[w.r.uintLessThan(usize, if (w.exact) ascii_names else names.len)]);
+            if (fixture.lexists(try w.tmp.path(rel))) continue;
+            if (depth == 0 or w.chance(2)) {
+                try w.file(rel);
+                continue;
+            }
+            _ = try w.tmp.mkdir(rel);
+            if (w.chance(5)) {
+                try w.repository(rel, settings[w.r.uintLessThan(usize, 3)]);
+            } else if (w.chance(6)) {
+                const none = try w.at(rel, ".git");
+                if (w.chance(2)) _ = try w.tmp.mkdir(none) else {
+                    try makeGitDir(w.tmp, none);
+                    _ = try w.tmp.writeFile(try w.at(none, "HEAD"), if (w.chance(2)) "" else "ref: nowhere\n");
+                }
+            }
+            try w.fill(rel, depth - 1);
+        }
+    }
+
+    /// Makes `dir` the top of a repository, its config as one of many.
+    fn repository(w: *World, dir: []const u8, precompose: []const u8) !void {
+        try w.tops.append(w.a, dir);
+        try w.tpl.cloneInto(w.a, try w.tmp.path(dir));
+        var config: std.ArrayList(u8) = .empty;
+        try config.appendSlice(w.a, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n");
+        if (!std.mem.eql(u8, precompose, "unset")) try config.print(w.a, "\tprecomposeunicode = {s}\n", .{precompose});
+        const case = w.r.uintLessThan(usize, if (w.exact) 2 else 3);
+        if (case < 2) try config.print(w.a, "\tignorecase = {s}\n", .{([_][]const u8{ "true", "false" })[case]});
+        if (!w.exact) switch (w.r.uintLessThan(u8, 8)) {
+            0 => try config.appendSlice(w.a, "\texcludesFile = .git/rules\n"),
+            1 => try config.appendSlice(w.a, "\texcludesFile = :(optional).git/rules\n"),
+            2 => try config.appendSlice(w.a, "\texcludesFile = ~/.gitignore_team\n\texcludesFile = :(optional).git/none\n"),
+            3 => try config.appendSlice(w.a, "[include]\n\tpath = more\n"),
+            4 => try config.appendSlice(w.a, "[includeIf \"onbranch:m*\"]\n\tpath = more\n[includeIf \"gitdir:**/none/**\"]\n\tpath = ../../../home/.gitconfig\n"),
+            5 => try config.appendSlice(w.a, "[extensions]\n\tworktreeConfig = true\n"),
+            6 => try config.appendSlice(w.a, "\texcludesFile = /dev/null\n"),
+            else => {},
+        };
+        const git = try w.at(dir, ".git");
+        _ = try w.tmp.writeFile(try w.at(git, "config"), config.items);
+        _ = try w.tmp.writeFile(try w.at(git, "HEAD"), "ref: refs/heads/main\n");
+        _ = try w.tmp.writeFile(try w.at(git, "more"), "[core]\n\texcludesFile = .git/rules\n\tprecomposeunicode = true\n");
+        _ = try w.tmp.writeFile(try w.at(git, "config.worktree"), "[core]\n\texcludesFile = .git/rules\n");
+        _ = try w.tmp.writeFile(try w.at(git, "rules"), try w.lines(2));
+        _ = try w.tmp.writeFile(try w.at(git, "info/exclude"), try w.lines(1));
+    }
+
+    fn user(w: *World) !void {
+        for ([_][]const u8{ "home", "home/.config", "home/.config/git" }) |dir| _ = try w.tmp.mkdir(dir);
+        for ([_][]const u8{ "home/.gitignore_team", "home/work", "home/.config/git/ignore" }) |rel| _ = try w.tmp.writeFile(rel, try w.lines(2));
+        _ = try w.tmp.writeFile("home/work.cfg", "[core]\n\texcludesFile = ~/work\n");
+        const configs = [_][]const u8{
+            "",
+            "[core]\n\texcludesFile = ~/.gitignore_team\n",
+            "[core]\n\texcludesFile = ~/.gitignore_team\n[includeIf \"gitdir:**/d/**\"]\n\tpath = work.cfg\n",
+            "[includeIf \"gitdir/i:**/KEY/**\"]\n\tpath = work.cfg\n[core]\n\tprecomposeunicode = true\n",
+            "[include]\n\tpath = work.cfg\n[core]\n\tignorecase = true\n",
+        };
+        _ = try w.tmp.writeFile("home/.gitconfig", configs[w.r.uintLessThan(usize, configs.len)]);
+    }
+
+    /// Every file below `dir`, by what is in it.
+    fn under(w: *World, dir: []const u8, out: *std.StringHashMapUnmanaged(void)) !void {
+        const list = try sys.listDir(w.a, try w.tmp.path(dir));
+        for (list) |name| {
+            if (std.mem.eql(u8, name, ".git") or std.mem.startsWith(u8, name, ".env")) continue;
+            const rel = try w.at(dir, name);
+            const info = try sys.stat(try w.tmp.path(rel));
+            switch (info.kind) {
+                .directory => try w.under(rel, out),
+                .file => try out.put(w.a, try w.tmp.readFile(w.a, "", rel), {}),
+                .symlink, .socket, .other => {},
+            }
+        }
+    }
+
+    /// Holds the walk of each repository against what Git says there.
+    fn hold(w: *World) !void {
+        const home = try w.tmp.path("home");
+        const by_top = try w.a.alloc(std.StringHashMapUnmanaged(void), w.tops.items.len);
+        for (w.tops.items, by_top) |top, *ignored| {
+            ignored.* = .empty;
+            const said = try fixture.run(w.a, &.{ "git", "-C", try w.tmp.path(top), "ls-files", "-o", "-i", "--exclude-standard", "-z" }, "", home);
+            if (said.code != 0) {
+                std.debug.print("git in {s}: {s}\n", .{ top, said.out });
+                return error.TestUnexpectedResult;
+            }
+            var listed = std.mem.splitScalar(u8, said.out, 0);
+            while (listed.next()) |name| {
+                if (name.len == 0 or std.mem.startsWith(u8, std.fs.path.basename(name), ".env")) continue;
+                const rel = try w.at(top, std.mem.trimEnd(u8, name, "/"));
+                // A repository inside this one is named as a folder.
+                if (name[name.len - 1] == '/') try w.under(rel, ignored) else try ignored.put(w.a, try w.tmp.readFile(w.a, "", rel), {});
+            }
+        }
+        for (w.tops.items) |top| {
+            var walked = try walkTo(try w.tmp.path(top), &.{ .home = home });
+            defer walked.deinit();
+            try testing.expect(!walked.holds("ENV-SECRET"));
+            var all: std.StringHashMapUnmanaged(void) = .empty;
+            try w.under(top, &all);
+            var each = all.keyIterator();
+            while (each.next()) |id| {
+                if (!std.mem.startsWith(u8, id.*, "ID-")) continue;
+                const sent = walked.holds(id.*);
+                // What the repository says, and each one inside it: none above it is asked.
+                const left = for (w.tops.items, by_top) |inner, *ignored| {
+                    const inside = std.mem.startsWith(u8, inner, top) and (inner.len == top.len or inner[top.len] == '/');
+                    if (inside and ignored.contains(id.*)) break true;
+                } else false;
+                if (sent and left) {
+                    std.debug.print("{s}, walked from {s}: Git ignores it, and it was sent\n", .{ id.*, top });
+                    return error.TestUnexpectedResult;
+                }
+                if (w.exact and !sent and !left) {
+                    std.debug.print("{s}, walked from {s}: Git does not ignore it, and it was left\n", .{ id.*, top });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+};
+
+test "files imported: no file the real Git ignores is sent, over hand-made and random repositories, configs and names" {
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
+    const random = 240;
+    try fixture.eachCase(8, hand_made.len * settings.len + random, @as(*const fixture.GitTemplate, &git_tpl), struct {
+        fn run(tpl: *const fixture.GitTemplate, gpa: std.mem.Allocator, case: usize) !void {
+            var tmp = try fixture.Tmp.makeWith(gpa);
+            defer tmp.remove();
+            errdefer std.debug.print("kept to look at: case {d}\n", .{case});
+            var prng = std.Random.DefaultPrng.init(0x617_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
+            const by_hand = case < hand_made.len * settings.len;
+            var w: World = .{ .tmp = &tmp, .a = tmp.arena.allocator(), .r = prng.random(), .tpl = tpl, .exact = !by_hand and case % 4 == 0 };
+            _ = try tmp.mkdir("repo");
+            if (by_hand) {
+                const row = hand_made[case / settings.len];
+                _ = try tmp.mkdir("home");
+                try w.repository("repo", settings[case % settings.len]);
+                for ([_][]const u8{ "rules", "info/exclude" }) |rel| _ = try tmp.writeFile(try w.at("repo/.git", rel), "");
+                _ = try tmp.writeFile("repo/.gitignore", row.patterns);
+                _ = try tmp.writeFile("repo/.env.cl" ++ apart, "ENV-SECRET");
+                for (row.names) |name| {
+                    if (std.fs.path.dirname(name)) |dir| if (!fixture.lexists(try tmp.path(try w.at("repo", dir)))) {
+                        _ = try tmp.mkdir(try w.at("repo", dir));
+                    };
+                    try w.file(try w.at("repo", name));
+                }
+            } else {
+                try w.user();
+                try w.repository("repo", settings[case % settings.len]);
+                try w.fill("repo", 3);
+            }
+            try w.hold();
+        }
+    }.run);
 }
