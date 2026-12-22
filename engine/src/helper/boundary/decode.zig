@@ -58,7 +58,7 @@ pub fn versions() []const u8 {
     return std.mem.span(ravine_codec_versions());
 }
 
-pub const Kind = enum(c_int) { gzip = 1, zlib = 2, raw_deflate = 3, zstd = 4, brotli = 5 };
+pub const Kind = enum(c_int) { gzip = 1, zlib = 2, raw_deflate = 3, zstd = 4, brotli = 5, messages = 6 };
 
 pub const Error = error{
     /// The bytes are not what the coding says.
@@ -93,10 +93,10 @@ pub const Decoder = struct {
         return self;
     }
 
-    /// A raw deflate stream, as the messages of a WebSocket carry.
+    /// The raw deflate stream the messages of a WebSocket carry, each message a piece of it.
     pub fn initRaw(limit: u64) Error!Decoder {
         var self: Decoder = .{ .coding = .deflate, .limit = limit, .sniffed = true };
-        try self.open(.raw_deflate);
+        try self.open(.messages);
         return self;
     }
 
@@ -139,6 +139,14 @@ pub const Decoder = struct {
             if (input.len == 0 and made < scratch.len) return;
             if (used == 0 and made == 0) return;
         }
+    }
+
+    /// A message of the stream `initRaw` reads is whole: decodes what its sender left out of it
+    /// (RFC 7692, 7.2.2), unless the message ended the stream itself. The limit counts again
+    /// from here.
+    pub fn endMessage(self: *Decoder, scratch: []u8, sink: anytype) Error!void {
+        if (!self.atEnd()) try self.feed("\x00\x00\xff\xff", scratch, sink);
+        self.decoded = 0;
     }
 
     /// Whether the bytes so far end where the coded stream ends.

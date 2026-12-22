@@ -2003,10 +2003,7 @@ const HostFrames = struct {
         const sc = f.comp_scratch orelse return error.BadCoding;
         var sink: CompSink = .{ .f = f };
         if (f.comp_dec) |*d| {
-            // RFC 7692 Section 7.2.2: append 0x00 0x00 0xff 0xff tail to finish the message.
-            try d.feed("\x00\x00\xff\xff", sc, &sink);
-            // Reset per-message decompression budget while keeping LZ77 dictionary if context takeover is active.
-            d.decoded = 0;
+            try d.endMessage(sc, &sink);
         }
         if (f.comp_detectors) |*d| d.finish();
         try f.refuseFound();
@@ -2269,14 +2266,13 @@ const Tap = struct {
                 };
             }
             if (t.dec) |*d| {
-                d.feed("\x00\x00\xff\xff", t.scratch, t.body) catch {
+                d.endMessage(t.scratch, t.body) catch {
                     t.unread += 1;
                     t.msg_failed = false;
                     d.deinit();
                     t.dec = null;
                     return;
                 };
-                d.decoded = 0;
             }
             t.body.endDocument();
             if (t.no_context_takeover) {
@@ -8047,5 +8043,59 @@ test "a reply with no body passes whatever coding its head names, on a host that
         // The connection carries another request.
         const again = try t.once("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &buf, buf[2048..]);
         try testing.expect(std.mem.endsWith(u8, again.program, "ok"));
+    }
+}
+
+const deflate_line = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+
+/// A text or binary message of `plain`, compressed. With `last_block`, its deflate stream ends
+/// with a block marked last, as RFC 7692 (7.2.3.4) lets a sender end it.
+fn compressedMessage(out: *std.ArrayList(u8), plain: []const u8, opcode: ws.Opcode, last_block: bool, mask: ?[4]u8) !void {
+    const gpa = testing.allocator;
+    if (last_block) {
+        // One stored block, marked last, then the empty byte the RFC asks for.
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        var head: [5]u8 = undefined;
+        head[0] = 1;
+        std.mem.writeInt(u16, head[1..3], @intCast(plain.len), .little);
+        std.mem.writeInt(u16, head[3..5], ~@as(u16, @intCast(plain.len)), .little);
+        try bytes.appendSlice(gpa, &head);
+        try bytes.appendSlice(gpa, plain);
+        try bytes.append(gpa, 0);
+        try ws.writeFrame(out, gpa, opcode, true, true, mask, bytes.items);
+        return;
+    }
+    var comp: [1024]u8 = undefined;
+    const n = ravine_bench_compress(3, plain.ptr, plain.len, &comp, comp.len, 0);
+    try testing.expect(n > 0);
+    try ws.writeFrame(out, gpa, opcode, true, true, mask, comp[0..n]);
+}
+
+test "a compressed WebSocket message that ends its stream with a last block passes, and so do those after it" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, deflate_line);
+        for ([_]bool{ true, false, true, true }) |last_block| {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(testing.allocator);
+            try compressedMessage(&frame, "hello from the host", .text, last_block, null);
+            try t.host.write(frame.items);
+            try expectNext(t.program, frame.items);
+        }
+        // One that is nothing but a reference to the message before it, twice: the bytes before
+        // the stream ended are still there to refer to.
+        try t.host.write("\xc1\x05" ++ "\xca\xc0\x14\x02\x00");
+        try expectNext(t.program, "\xc1\x05" ++ "\xca\xc0\x14\x02\x00");
+        // A value in one is still found.
+        if (policy_text.ptr == reads_without_secret.ptr) continue;
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(testing.allocator);
+        try compressedMessage(&frame, "echo VAL-k-0123456789abcdef", .text, true, null);
+        try t.host.write(frame.items);
+        try testing.expect(try t.program.ended());
     }
 }
