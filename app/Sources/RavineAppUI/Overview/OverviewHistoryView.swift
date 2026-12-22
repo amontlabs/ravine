@@ -97,6 +97,9 @@ struct OverviewHistoryView: View {
     let isFiltered: Bool
     let selectedEntryId: Binding<HistoryEntry.ID?>
     let confirmingEntryId: Binding<HistoryEntry.ID?>
+    /// The entry whose question to restore can be seen, as the list scrolls.
+    let seenQuestion: Binding<HistoryEntry.ID?>
+    let sightRequest: HistorySightRequest?
 
     @State private var listHasMore = false
     @Environment(\.palette) private var palette
@@ -136,6 +139,13 @@ struct OverviewHistoryView: View {
                                         if confirmingEntryId.wrappedValue == entry.id {
                                             confirmingEntryId.wrappedValue = nil
                                         }
+                                    },
+                                    onQuestionSeen: { seen in
+                                        if seen {
+                                            seenQuestion.wrappedValue = entry.id
+                                        } else if seenQuestion.wrappedValue == entry.id {
+                                            seenQuestion.wrappedValue = nil
+                                        }
                                     }
                                 )
                                 .id(entry.id)
@@ -155,6 +165,10 @@ struct OverviewHistoryView: View {
                         withAnimation(Motion.hover) {
                             scroller.scrollTo(id)
                         }
+                    }
+                    .onChange(of: sightRequest, initial: true) { _, request in
+                        guard let request, request.entry == confirmingEntryId.wrappedValue else { return }
+                        scroller.scrollTo(request.entry, anchor: .center)
                     }
                 }
             }
@@ -226,6 +240,7 @@ private struct HistoryRow: View {
     let onOpen: @MainActor () -> Void
     let onAskRestore: @MainActor () -> Void
     let onCancelRestore: @MainActor () -> Void
+    let onQuestionSeen: @MainActor (Bool) -> Void
 
     @State private var hovering = false
     @State private var restoreMine: Submission?
@@ -292,6 +307,8 @@ private struct HistoryRow: View {
 
             if isConf, let (computerId, checkpointId, revert) = restoreCall {
                 inlineRestoreConfirm(computerId: computerId, checkpointId: checkpointId, revert: revert)
+                    .onScrollVisibilityChange(threshold: 0.9) { onQuestionSeen($0) }
+                    .onDisappear { onQuestionSeen(false) }
             }
         }
         .padding(.leading, 14)

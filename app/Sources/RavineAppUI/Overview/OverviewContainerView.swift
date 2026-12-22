@@ -16,6 +16,9 @@ struct OverviewContainerView: View {
 
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
+    /// The entry whose question to restore can be seen.
+    @State private var seenQuestion: HistoryEntry.ID?
+    @State private var sightRequest: HistorySightRequest?
     @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
     /// The checkpoint the arrow keys stopped at last.
     @State private var steppedCheckpoint: OverviewCheckpointStep.Stop?
@@ -152,7 +155,9 @@ struct OverviewContainerView: View {
                             if next != nil { crosshairOverride = nil }
                         }
                     ),
-                    confirmingEntryId: $confirmingEntryId
+                    confirmingEntryId: $confirmingEntryId,
+                    seenQuestion: $seenQuestion,
+                    sightRequest: sightRequest
                 )
                 .frame(maxHeight: .infinity)
             }
@@ -177,7 +182,7 @@ struct OverviewContainerView: View {
                 guard !WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window) else { return false }
                 let mods = event.modifierFlags.intersection([.command, .option, .control])
                 if event.keyCode == UInt16(kVK_Return), mods == .command, canConfirmRestore {
-                    confirmInlineRestore(shown: historyCollapsed ? [] : shownEntries)
+                    answerInlineRestore(all: allEntries, shown: shownEntries)
                     return true
                 }
                 guard !WindowKeyEventMonitor.isTypingInField(window), mods.isEmpty else { return false }
@@ -335,15 +340,28 @@ struct OverviewContainerView: View {
     }
 
     /// Restores the checkpoint whose confirmation is on screen.
-    private func confirmInlineRestore(shown: [HistoryEntry]) {
-        guard let (computerId, checkpointId, revert) = OverviewInlineRestore.asked(confirmingEntryId, shown: shown),
-              store.connectionState.isLive,
-              store.actions[revert.action.key] == nil,
-              !store.computerIsHeld(computerId)
-        else { return }
-        let pinnedHistory = revert.history
-        confirmingEntryId = nil
-        _ = store.submit(.restoreCheckpoint(computer: computerId, checkpoint: checkpointId), history: pinnedHistory)
+    private func answerInlineRestore(all: [HistoryEntry], shown: [HistoryEntry]) {
+        switch OverviewInlineRestore.answer(confirmingEntryId, in: all, shown: shown, seen: historyCollapsed ? nil : seenQuestion) {
+        case .restore(let computerId, let checkpointId, let revert):
+            guard store.connectionState.isLive, store.actions[revert.action.key] == nil, !store.computerIsHeld(computerId)
+            else { return }
+            confirmingEntryId = nil
+            _ = store.submit(.restoreCheckpoint(computer: computerId, checkpoint: checkpointId), history: revert.history)
+        case .bringIntoSight(let id):
+            if !shown.contains(where: { $0.id == id }) { clearFilters() }
+            historyCollapsed = false
+            sightRequest = HistorySightRequest(entry: id)
+        case .nothing:
+            break
+        }
+    }
+
+    private func clearFilters() {
+        searchQuery = ""
+        displayKinds = []
+        store.historyCategories = []
+        store.historyComputers = []
+        chipOrder = []
     }
 
     private func handleOverviewEscape() {
@@ -361,17 +379,40 @@ struct OverviewContainerView: View {
     }
 }
 
+/// Asks History to scroll to an entry. Each asking is its own, for an entry scrolled away again.
+struct HistorySightRequest: Equatable {
+    let entry: HistoryEntry.ID
+    private let asking = UUID()
+
+    init(entry: HistoryEntry.ID) { self.entry = entry }
+}
+
 /// The restore a row of History asks to confirm.
 enum OverviewInlineRestore {
-    /// What ⌘↩ restores: the entry asked about, only while its row, which names the checkpoint and
-    /// the computer, is among those the list shows.
-    static func asked(
-        _ id: HistoryEntry.ID?, shown: [HistoryEntry]
+    /// The restore the entry `id` can ask to confirm.
+    private static func asked(
+        _ id: HistoryEntry.ID, in all: [HistoryEntry]
     ) -> (computer: UInt64, checkpoint: UInt64, revert: HistoryRevertAction)? {
-        guard let id, let revert = shown.first(where: { $0.id == id })?.revert,
+        guard let revert = all.first(where: { $0.id == id })?.revert,
               case .restoreCheckpoint(let computer, let checkpoint) = revert.call
         else { return nil }
         return (computer, checkpoint, revert)
+    }
+
+    /// What ⌘↩ does about the question asked: it answers one that can be seen, since the question
+    /// names the checkpoint and the computer, and brings any other into sight.
+    enum Answer: Equatable {
+        case restore(computer: UInt64, checkpoint: UInt64, HistoryRevertAction)
+        case bringIntoSight(HistoryEntry.ID)
+        case nothing
+    }
+
+    /// `shown` are the entries the search and the filters let through, `seen` the one whose question
+    /// is on screen.
+    static func answer(_ id: HistoryEntry.ID?, in all: [HistoryEntry], shown: [HistoryEntry], seen: HistoryEntry.ID?) -> Answer {
+        guard let id, let question = asked(id, in: all) else { return .nothing }
+        guard seen == id, shown.contains(where: { $0.id == id }) else { return .bringIntoSight(id) }
+        return .restore(computer: question.computer, checkpoint: question.checkpoint, question.revert)
     }
 }
 

@@ -262,18 +262,21 @@ import Testing
 
     // MARK: Restoring
 
-    /// A restore asked about on a row the search has since hidden is not made: nothing on screen
-    /// says what it would restore.
-    @Test func aRestoreIsConfirmedOnlyWhileItsRowShows() {
+    /// ⌘↩ answers a question only while it can be seen: else it brings its row into sight, whether the
+    /// search hid it, History is folded or it was scrolled away, and restores nothing.
+    @Test func aRestoreIsConfirmedOnlyWhileItsRowIsSeen() {
         let revert = HistoryRevertAction(history: "h1", call: .restoreCheckpoint(computer: 1, checkpoint: 5))
         let asked = HistoryEntry(
             id: "h1:7", eventSeq: 7, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #5 of web",
             kind: .fact, source: .record(lineSeq: 7), revert: revert)
         let other = Self.entry("Allowed example.com on web", id: "h1:8")
-        #expect(OverviewInlineRestore.asked("h1:7", shown: [other, asked])?.checkpoint == 5)
-        #expect(OverviewInlineRestore.asked("h1:7", shown: [other]) == nil)
-        #expect(OverviewInlineRestore.asked("h1:8", shown: [other, asked]) == nil)
-        #expect(OverviewInlineRestore.asked(nil, shown: [asked]) == nil)
+        let all = [other, asked]
+        #expect(OverviewInlineRestore.answer("h1:7", in: all, shown: all, seen: "h1:7") == .restore(computer: 1, checkpoint: 5, revert))
+        #expect(OverviewInlineRestore.answer("h1:7", in: all, shown: all, seen: nil) == .bringIntoSight("h1:7"), "scrolled away")
+        #expect(OverviewInlineRestore.answer("h1:7", in: all, shown: [other], seen: "h1:7") == .bringIntoSight("h1:7"), "hidden by the search")
+        #expect(OverviewInlineRestore.answer("h1:7", in: [other], shown: [other], seen: nil) == .nothing, "no longer in History")
+        #expect(OverviewInlineRestore.answer("h1:8", in: all, shown: all, seen: "h1:8") == .nothing)
+        #expect(OverviewInlineRestore.answer(nil, in: all, shown: all, seen: nil) == .nothing)
     }
 
     // MARK: The way
