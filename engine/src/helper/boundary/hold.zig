@@ -633,7 +633,12 @@ pub const Table = struct {
     /// back. `dir` null keeps nothing on disk. Preferred over `init` whenever `t` is already at
     /// its final address, so `pthread_cond_t` is initialized in place.
     pub fn initInPlace(t: *Table, gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8) Error!void {
-        t.* = .{ .gpa = gpa, .hooks = hooks, .version = version };
+        return t.initWith(gpa, hooks, version, dir, .{});
+    }
+
+    /// `initInPlace` with `faults` planted before the log is read. Tests only.
+    pub fn initWith(t: *Table, gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8, faults: Faults) Error!void {
+        t.* = .{ .gpa = gpa, .hooks = hooks, .version = version, .faults = faults };
         errdefer t.deinit();
         net.monotonicCond(&t.changed);
         if (dir) |d| {
@@ -748,16 +753,25 @@ pub const Table = struct {
                 let_go = true;
             } else t.late.appendAssumeCapacity(l);
         }
+        // All of them wait before the first is applied: applying one can write the log again, from
+        // what the table holds.
         for (answers.items) |a| {
             if (t.isSpent(a.key, a.gen) or t.findLate(a.key, a.gen) != null or t.findPending(a.key, a.gen) != null) continue;
             try t.reserveYes();
+            t.pending.appendAssumeCapacity(a);
+        }
+        // Those before `i` wait for a later version.
+        var i: usize = 0;
+        while (i < t.pending.items.len) {
+            const a = t.pending.items[i];
             const waits = a.version > t.version;
-            if (a.answer.yes() and (damaged or (if (waits) t.pending.items.len >= pending_max else t.late.items.len >= late_max))) {
+            if (a.answer.yes() and (damaged or (if (waits) i >= pending_max else t.late.items.len >= late_max))) {
+                _ = t.pending.orderedRemove(i);
                 t.letGo(a.key, a.gen);
                 let_go = true;
-            } else if (waits and t.pending.items.len < pending_max) {
-                t.pending.appendAssumeCapacity(a);
-            } else t.applyLocked(a);
+            } else if (waits and i < pending_max) {
+                i += 1;
+            } else t.applyLocked(t.pending.orderedRemove(i));
         }
         // Written again without what was let go, so that no later start finds it. A log that could
         // not be is read whole next time.
@@ -1005,16 +1019,16 @@ pub const Table = struct {
         if (t.isSpent(late.key, late.gen) or t.findLate(late.key, late.gen) != null) return;
         if (builtin.is_test and t.faults.forget_late) return;
         if (t.late.items.len >= late_max) return t.letGo(late.key, late.gen);
-        var l = late;
-        if (!l.logged) {
-            var fp_buf: [fp_text_max]u8 = undefined;
-            if (t.append("L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) })) {
-                l.logged = true;
-            } else |err| switch (err) {
-                error.LogFailed, error.Unsure => {},
-            }
-        }
-        t.late.appendAssumeCapacity(l);
+        // In the table before its line is written: that write can write the log again, from what the
+        // table holds, and without it the yes would have no line at all.
+        t.late.appendAssumeCapacity(late);
+        const l = &t.late.items[t.late.items.len - 1];
+        if (l.logged) return;
+        var fp_buf: [fp_text_max]u8 = undefined;
+        t.append("L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) }) catch |err| switch (err) {
+            error.LogFailed, error.Unsure => return,
+        };
+        l.logged = true;
     }
 
     /// Forgets a yes there is no room to keep. It is not spent: the engine's line stays answered,

@@ -2049,3 +2049,72 @@ test "the log written again while the second of two owed spends is written leave
     try testing.expect(t.spentYes(other.key, 1));
     try testing.expectEqual(@as(usize, 0), t.counts().late);
 }
+
+test "a yes given back as the log is written again keeps a line in it, though the disk fails once more" {
+    var dir: TmpDir = .{};
+    try dir.make("back-unlogged");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const f = request("api.example.com", "x");
+    const other = request("other.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = undefined;
+        const y = try releasedBy(&t, &w, &f);
+        // An answer taken unsure: the next write writes the log again whole.
+        t.faults.flush_fails = 2;
+        t.faults.cut_fails = true;
+        _ = try t.answer(once(&other, 1));
+        try testing.expect(t.unsure);
+        // The new log is in place, and no line can follow it.
+        t.faults.folder_flush_fails = true;
+        t.giveBack(y, &f);
+        try testing.expect(!t.unsure);
+        try testing.expect(t.findLate(f.key, 1) != null);
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.findLate(f.key, 1) != null);
+    try testing.expect(t.findLate(other.key, 1) != null);
+}
+
+test "the log written again while a helper starts keeps the answers it has yet to apply" {
+    var dir: TmpDir = .{};
+    try dir.make("start-rewrite");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const first = request("api.example.com", "x");
+    const second = request("other.example", "y");
+    const waits = request("third.example", "z");
+    try writeLog(&dir, &.{ .{ .f = &first, .version = 1 }, .{ .f = &second, .version = 1 }, .{ .f = &waits, .version = 5 } });
+    {
+        // The first yes's line is not durable and cannot be cut off, so the second's writes the log
+        // again.
+        var t: Table = undefined;
+        try t.initWith(testing.allocator, rules.hooks(), 1, dir.path, .{ .flush_fails = 1, .cut_fails = true });
+        defer t.deinit();
+        try testing.expect(!t.torn);
+        try testing.expectEqual(@as(usize, 2), t.counts().late);
+        try testing.expectEqual(@as(usize, 1), t.counts().pending);
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 2), t.counts().late);
+    try testing.expectEqual(@as(usize, 1), t.counts().pending);
+}
+
+/// Writes a log of Allow once answers, each as line 1 of its fingerprint.
+fn writeLog(dir: *const TmpDir, answers: []const struct { f: *const Fingerprint, version: u64 }) !void {
+    var buf: [1024]u8 = undefined;
+    var n: usize = 0;
+    for (answers) |a| n += (try std.fmt.bufPrint(buf[n..], "A {x} 1 allow-once {d}\n", .{ a.f.key, a.version })).len;
+    var p: [300]u8 = undefined;
+    const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    try testing.expectEqual(@as(isize, @intCast(n)), std.c.write(fd, &buf, n));
+}
