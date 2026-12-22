@@ -397,8 +397,26 @@ public struct RavineAppScenes: Scene {
     }
 }
 
-/// The menu bar item: the mark, and the count of held requests that wait for the owner on every
-/// server while one waits.
+/// What the menu bar item says is waiting for the owner: the requests held and the links asked to
+/// open, on every server reached. Nothing of a server not reached can be answered.
+struct MenuBarWaiting: Equatable {
+    let count: Int
+
+    @MainActor
+    init(fleet: FleetStore) {
+        let links = fleet.hosts.reduce(0) { sum, host in
+            guard fleet.reachability(of: host).isLive else { return sum }
+            return sum + (fleet.store(for: host)?.projection?.links.count ?? 0)
+        }
+        count = fleet.pendingAsks.count + links
+    }
+
+    /// Beside the mark; nil while nothing waits.
+    var badge: String? { count > 0 ? "\(count)" : nil }
+    var accessibilityLabel: String { count > 0 ? "Ravine, \(count) waiting" : "Ravine" }
+}
+
+/// The menu bar item: the mark, and the count of what waits for the owner while something does.
 private struct MenuBarLabel: View {
     let fleet: FleetStore
     let icon: NSImage
@@ -408,14 +426,14 @@ private struct MenuBarLabel: View {
     }
 
     var body: some View {
-        let waiting = fleet.pendingAsks.count
+        let waiting = MenuBarWaiting(fleet: fleet)
         HStack(spacing: 4) {
             Image(nsImage: icon)
-            if waiting > 0 {
-                Text("\(waiting)")
+            if let badge = waiting.badge {
+                Text(badge)
             }
         }
-        .accessibilityLabel(waiting > 0 ? "Ravine, \(waiting) waiting" : "Ravine")
+        .accessibilityLabel(waiting.accessibilityLabel)
         // The menu bar item lives as long as the app: previews follow every host's state from here.
         .onChange(of: previewKeeps, initial: true) {
             PreviewWindows.shared.sync(fleet: fleet)
