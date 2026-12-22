@@ -26,6 +26,8 @@ const text = (selector: string, from: Document = doc) =>
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.doUnmock('./trilogy/sculpture/architecture');
   window.localStorage.clear();
   document.body.innerHTML = '';
   window.history.replaceState(null, '', '/');
@@ -312,8 +314,6 @@ describe('live trilogy stage', () => {
     expect(controller.active()).toBe('architecture');
     expect(document.querySelectorAll('.st-scene-layer[data-scene="proofs"]')).toHaveLength(1);
     controller.destroy();
-    vi.doUnmock('./trilogy/sculpture/architecture');
-    vi.unstubAllGlobals();
   });
 
   it('switches films on tab click and keyboard arrows and keeps the URL in sync', () => {
