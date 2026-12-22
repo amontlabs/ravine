@@ -876,3 +876,25 @@ test "a Google part that names a file by an address outside Google's Files has G
         try expectTools(.gemini, case[0], case[1]);
     }
 }
+
+test "a stream whose last line is [DONE] was read whole" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const first = "data: {\"id\":\"r\",\"model\":\"m\",\"choices\":[]}\n\n";
+    for ([_][]const u8{ "data: [DONE]\n\n", "data: [DONE]\n", "data: [DONE]" }) |end| {
+        errdefer std.log.err("ending in \"{f}\"", .{std.zig.fmtString(end)});
+        const text = try std.mem.concat(gpa, u8, &.{ first, end });
+        defer gpa.free(text);
+        out.clearRetainingCapacity();
+        const r = try replyWhole(.openai_chat, .events, text, &out);
+        try testing.expectEqual(@as(u64, 1), r.documents);
+        try testing.expectEqual(@as(u64, 0), r.unread);
+    }
+    // One cut inside its last document was not, nor one cut inside the mark.
+    for ([_][]const u8{ "data: {\"id\"", "data: [DO" }) |end| {
+        const text = try std.mem.concat(gpa, u8, &.{ first, end });
+        defer gpa.free(text);
+        out.clearRetainingCapacity();
+        try testing.expectEqual(@as(u64, 1), (try replyWhole(.openai_chat, .events, text, &out)).unread);
+    }
+}

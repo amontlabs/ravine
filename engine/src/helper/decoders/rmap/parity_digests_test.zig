@@ -9,6 +9,8 @@
 //! - `capacities`: each text and slot of the maps one byte short of, at and past its capacity.
 //!
 //! A map changed on purpose changes some of them: the test prints the lists as they then read.
+//! The seventh of `mutated` holds a stream that ends at its `[DONE]` with no empty line after it,
+//! which is read whole here and was one document not read by the hand-written decoders.
 
 pub const cases = [_]u64{
     0x5fab6399074c454b,
@@ -618,7 +620,7 @@ pub const mutated = [_]u64{
     0xbaa53aab8ff9bdff,
     0xc55d3fea90fa7693,
     0x4cadd3f82d63ca03,
-    0x9c9ac65962611407,
+    0x33a3e23a90c752a2,
     0x014971ab1c272735,
     0xc1bb75e86e419be6,
     0xf2fd44bb4b4569a3,
