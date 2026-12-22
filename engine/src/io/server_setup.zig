@@ -1107,6 +1107,7 @@ const Push = struct {
     }
 
     /// The files as a POSIX ustar archive, each 0600: none can run before the script checked it.
+    /// Once the session takes no more, no file is read and nothing is reported.
     fn sendArchive(self: *Push) InstallError!void {
         var sent: std.EnumArray(InstallPhase, u64) = .initFill(0);
         var phase: ?InstallPhase = null;
@@ -1115,6 +1116,7 @@ const Push = struct {
             if (phase != payload.phase) self.report(payload.phase, 0, total);
             phase = payload.phase;
             self.send(&tar.buildFileHeader(payload.name, 0o600, file.size, 0));
+            if (self.send_failed) return;
             var buf: [64 * 1024]u8 = undefined;
             var offset: u64 = 0;
             while (offset < file.size) {
@@ -1128,6 +1130,7 @@ const Push = struct {
                 self.report(payload.phase, sent.get(payload.phase), total);
             }
             self.send(tar.pad_zeros[0..tar.padLen(file.size)]);
+            if (self.send_failed) return;
         }
         // Two empty blocks end an archive.
         for (0..2) |_| self.send(&tar.pad_zeros);
@@ -2090,6 +2093,79 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
             try testing.expectEqualStrings(cases[idx].detail, res.detail.?);
         }
     }.run);
+}
+
+/// A push whose session is one end of a socket pair, the test holding the other. Every program is
+/// one file of `file_size` bytes, and no file of the runtime reads.
+const PushRig = struct {
+    ours: sys.Fd,
+    theirs: sys.Fd,
+    file: sys.Fd,
+    bundle: Bundle = .{},
+    opts: InstallOptions = undefined,
+    /// The session is closed at the first report that has sent `leave_at` bytes of `leave_in`.
+    leave_in: InstallPhase,
+    leave_at: u64,
+    runtime_reported: bool = false,
+
+    const file_size = 30;
+
+    /// Fills `rig`, which stays where it is: the push reports to it.
+    fn make(rig: *PushRig, td: *const testdir.TestDir, leave_in: InstallPhase, leave_at: u64) !void {
+        try testdir.writeFile(td.path(), "payload", &@as([file_size]u8, @splat('p')));
+        var path_buf: sys.PathBuf = undefined;
+        const file = try sys.open(try sys.pathZ(&path_buf, "{s}/payload", .{td.path()}), .read);
+        errdefer sys.close(file);
+        var pair: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        for (pair) |fd| {
+            socket.noSigpipe(fd);
+            socket.makeRoom(fd, 32 * 1024);
+        }
+        rig.* = .{ .ours = pair[0], .theirs = pair[1], .file = file, .leave_in = leave_in, .leave_at = leave_at };
+        for (payload_files, &rig.bundle.files) |payload, *entry| {
+            entry.* = .{ .fd = if (payload.phase == .programs) file else -1, .size = file_size, .sha256_hex = @splat('0') };
+            rig.bundle.totals.getPtr(payload.phase).* += file_size;
+        }
+        rig.opts = .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = "", .progress_fn = progress, .progress_ctx = rig };
+    }
+
+    fn remove(rig: *PushRig) void {
+        for ([_]sys.Fd{ rig.ours, rig.theirs, rig.file }) |fd| {
+            if (fd >= 0) sys.close(fd);
+        }
+    }
+
+    fn push(rig: *PushRig) Push {
+        return .{ .gpa = testing.allocator, .opts = &rig.opts, .bundle = &rig.bundle, .fd = rig.ours };
+    }
+
+    fn progress(ctx: ?*anyopaque, phase: InstallPhase, sent: u64, _: u64) void {
+        const rig: *PushRig = @ptrCast(@alignCast(ctx.?));
+        if (phase == .runtime) rig.runtime_reported = true;
+        if (phase != rig.leave_in or sent != rig.leave_at or rig.theirs < 0) return;
+        sys.close(rig.theirs);
+        rig.theirs = -1;
+    }
+};
+
+test "a push whose session takes no more stops at once, after a file as before the next" {
+    var td = try testdir.make();
+    defer td.remove();
+    var programs: u64 = 0;
+    for (payload_files) |payload| programs += if (payload.phase == .programs) PushRig.file_size else 0;
+    // The session leaves once the last program is sent, before the zeros that fill its block; then
+    // once the runtime is announced, before the header of its first file.
+    for ([_]struct { InstallPhase, u64 }{ .{ .programs, programs }, .{ .runtime, 0 } }) |leaves| {
+        var rig: PushRig = undefined;
+        try rig.make(&td, leaves[0], leaves[1]);
+        defer rig.remove();
+        var push = rig.push();
+        defer push.deinit();
+        try push.sendArchive();
+        try testing.expect(push.send_failed);
+        try testing.expectEqual(leaves[0] == .runtime, rig.runtime_reported);
+    }
 }
 
 test "LineReader drains overlong line until newline so trailing text cannot spoof next marker" {
