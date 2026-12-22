@@ -452,7 +452,7 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
     if (res.root_command) |cmd| {
         try w.print("Root command required before setup:\n  {s}\n", .{cmd});
     }
-    if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before.\n");
+    if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before. If its engine runs there and does not answer, a newer release takes its place; or uninstall Ravine there with ravine server uninstall <name> and set it up again, which keeps the computers and their data.\n");
     const refusal: ?[]const u8 = switch (res.outcome) {
         // An install is the next step there, and the server's service has it refused. One that has this
         // release in its path is registered with nothing installed.
