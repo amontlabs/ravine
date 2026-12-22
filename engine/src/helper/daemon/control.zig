@@ -453,55 +453,40 @@ pub const End = enum {
     failed,
 };
 
-/// Newline-framed reader shared by `Session` and `Client`, wiping only the consumed bytes.
-const PipeSplitter = struct {
-    const Step = union(enum) { line: usize, full, closed, failed };
+/// The bytes read off a connection and not yet taken as frames, one line each. What a frame held is
+/// wiped as it is dropped: it may be a secret's value.
+const Frames = struct {
+    buf: [frame_max]u8 = @splat(0),
+    len: usize = 0,
 
-    fn nextLine(buf: *[frame_max]u8, len: *usize, fd: Fd) Step {
+    /// The length of the frame at the start of `buf`, read until its newline came: `drop` it, and
+    /// the newline after it, once it is done with.
+    fn next(f: *Frames, fd: Fd) union(enum) { line: usize, full, closed, failed } {
+        var seen: usize = 0;
         while (true) {
-            if (std.mem.indexOfScalar(u8, buf[0..len.*], '\n')) |nl| return .{ .line = nl };
-            if (len.* == buf.len) return .full;
-            const n = socket.recvSome(fd, buf[len.*..]) catch return .failed;
+            if (std.mem.indexOfScalarPos(u8, f.buf[0..f.len], seen, '\n')) |nl| return .{ .line = nl };
+            if (f.len == f.buf.len) return .full;
+            seen = f.len;
+            const n = socket.recvSome(fd, f.buf[f.len..]) catch return .failed;
             const got = n orelse return .failed;
             if (got == 0) return .closed;
-            len.* += got;
+            f.len += got;
         }
     }
 
-    fn consume(buf: *[frame_max]u8, len: *usize, n: usize) void {
-        const rest = len.* - n;
-        std.mem.copyForwards(u8, buf[0..rest], buf[n..len.*]);
-        std.crypto.secureZero(u8, buf[rest..len.*]);
-        len.* = rest;
-    }
-
-    fn wipe(buf: *[frame_max]u8, len: *usize) void {
-        const n = @min(len.*, buf.len);
-        std.crypto.secureZero(u8, buf[0..n]);
-        len.* = 0;
-    }
-};
-
-/// Serialized line/descriptor writer shared by `Session` and `Client`.
-const PipeWriter = struct {
-    fn writeLocked(lock: ?*sys.Mutex, fd: Fd, bytes: []const u8) error{SendFailed}!void {
-        if (lock) |m| m.lock();
-        defer if (lock) |m| m.unlock();
-        return socket.sendAll(fd, bytes);
-    }
-
-    fn writeJsonWiped(out: *[frame_max]u8, fd: Fd, v: anytype) error{ SendFailed, TooLong, BadText }!void {
-        const line = try json.writeLine(out, v);
-        defer std.crypto.secureZero(u8, out[0..line.len]);
-        socket.sendAll(fd, line) catch return error.SendFailed;
+    /// Drops the first `n` bytes.
+    fn drop(f: *Frames, n: usize) void {
+        const rest = f.len - n;
+        std.mem.copyForwards(u8, f.buf[0..rest], f.buf[n..f.len]);
+        std.crypto.secureZero(u8, f.buf[rest..f.len]);
+        f.len = rest;
     }
 };
 
 /// The buffers of one connection a helper serves. Large: the caller keeps it, not the stack of
 /// a small thread.
 pub const Session = struct {
-    buf: [frame_max]u8 = @splat(0),
-    len: usize = 0,
+    in: Frames = .{},
     scratch: Scratch align(json.scratch_align) = @splat(0),
     used: json.Used = .{},
     out: [frame_max]u8 = @splat(0),
@@ -517,14 +502,14 @@ pub const Session = struct {
         // macOS gives an accepted socket the listener's O_NONBLOCK: the waits are the timeouts'.
         if (!blocking(fd)) return .failed;
         socket.setTimeouts(fd, timeout_ms);
-        s.len = 0;
+        s.in.len = 0;
         s.used = .{};
         defer s.wipe();
         while (true) {
-            switch (PipeSplitter.nextLine(&s.buf, &s.len, fd)) {
-                .line => |nl| {
-                    const end = s.handle(fd, s.buf[0..nl], h);
-                    PipeSplitter.consume(&s.buf, &s.len, nl + 1);
+            switch (s.in.next(fd)) {
+                .line => |len| {
+                    const end = s.handle(fd, s.in.buf[0..len], h);
+                    s.in.drop(len + 1);
                     if (end) |e| return e;
                 },
                 .full => {
@@ -608,7 +593,9 @@ pub const Session = struct {
 
     /// Writes `bytes` whole, under the session's write lock when it has one.
     fn send(s: *Session, fd: Fd, bytes: []const u8) error{SendFailed}!void {
-        return PipeWriter.writeLocked(s.write_lock, fd, bytes);
+        if (s.write_lock) |m| m.lock();
+        defer if (s.write_lock) |m| m.unlock();
+        return socket.sendAll(fd, bytes);
     }
 
     fn sendDescriptor(s: *Session, fd: Fd, given: Fd) error{SendFailed}!void {
@@ -618,7 +605,7 @@ pub const Session = struct {
     }
 
     fn wipe(s: *Session) void {
-        PipeSplitter.wipe(&s.buf, &s.len);
+        s.in.drop(s.in.len);
         s.used.wipe(&s.scratch);
     }
 };
@@ -636,8 +623,7 @@ pub fn blocking(fd: Fd) bool {
 /// The engine's end of a helper's control socket.
 pub const Client = struct {
     fd: Fd,
-    buf: [frame_max]u8 = @splat(0),
-    len: usize = 0,
+    in: Frames = .{},
     scratch: Scratch align(json.scratch_align) = @splat(0),
     used: json.Used = .{},
     out: [frame_max]u8 = @splat(0),
@@ -653,14 +639,16 @@ pub const Client = struct {
             return error.WrongPeer;
         }
         socket.setTimeouts(fd, timeout_ms);
-        cl.len = 0;
+        cl.in.len = 0;
         cl.used = .{};
         cl.fd = fd;
     }
 
     /// Sends one command. The bytes that held it, a secret's value among them, are wiped.
     pub fn send(cl: *Client, cmd: Command) Error!void {
-        try PipeWriter.writeJsonWiped(&cl.out, cl.fd, cmd);
+        const line = try json.writeLine(&cl.out, cmd);
+        defer std.crypto.secureZero(u8, cl.out[0..line.len]);
+        try socket.sendAll(cl.fd, line);
     }
 
     /// The next reply or event. Its slices lie in the scratch and hold until the next call.
@@ -668,20 +656,20 @@ pub const Client = struct {
     pub fn next(cl: *Client) Error!Reply {
         cl.used.wipe(&cl.scratch);
         errdefer cl.wipe();
-        return switch (PipeSplitter.nextLine(&cl.buf, &cl.len, cl.fd)) {
-            .line => |nl| blk: {
-                const r = json.parseTracked(Reply, cl.buf[0..nl], &cl.scratch, &cl.used) catch return error.BadReply;
-                PipeSplitter.consume(&cl.buf, &cl.len, nl + 1);
-                break :blk r;
+        switch (cl.in.next(cl.fd)) {
+            .line => |len| {
+                const r = json.parseTracked(Reply, cl.in.buf[0..len], &cl.scratch, &cl.used) catch return error.BadReply;
+                cl.in.drop(len + 1);
+                return r;
             },
-            .full => error.TooLong,
-            .closed => error.Closed,
-            .failed => error.RecvFailed,
-        };
+            .full => return error.TooLong,
+            .closed => return error.Closed,
+            .failed => return error.RecvFailed,
+        }
     }
 
     fn wipe(cl: *Client) void {
-        PipeSplitter.wipe(&cl.buf, &cl.len);
+        cl.in.drop(cl.in.len);
         cl.used.wipe(&cl.scratch);
     }
 
@@ -1101,7 +1089,7 @@ test "a secret's value is wiped from every buffer that held its frame" {
     // While the session still runs, between frames: nothing of either value in its buffers.
     try cl.send(.status);
     _ = try cl.next();
-    try testing.expect(!holds(&test_session.buf, "SECRET") and !holds(&test_session.buf, "\\u0053ECRET"));
+    try testing.expect(!holds(&test_session.in.buf, "SECRET") and !holds(&test_session.in.buf, "\\u0053ECRET"));
     try testing.expect(!holds(&test_session.scratch, "SECRET"));
     // A value past its bound is refused before any handler sees it, and wiped all the same.
     var long: [secrets.value_max + 1]u8 = @splat('S');
@@ -1111,8 +1099,8 @@ test "a secret's value is wiped from every buffer that held its frame" {
     try testing.expect(!holds(&cl.out, "SECRET"));
     pair.closeOne(0);
     try testing.expectEqual(End.closed, served.join());
-    try testing.expect(!holds(&test_session.buf, "SECRET") and !holds(&test_session.scratch, "SECRET"));
-    try testing.expect(std.mem.allEqual(u8, &test_session.buf, 0));
+    try testing.expect(!holds(&test_session.in.buf, "SECRET") and !holds(&test_session.scratch, "SECRET"));
+    try testing.expect(std.mem.allEqual(u8, &test_session.in.buf, 0));
 }
 
 test "a peer that is not the helper's user, and a frame too long, are refused" {
@@ -1382,7 +1370,7 @@ test "an escaped secret is wiped from the session after a frame refused midway" 
     _ = try ask(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"\\u0053ECRETX\",\"x\":1}}\n", &out);
     _ = try ask(pair.fds[0], "{\"ping\":{}}\n", &out);
     try testing.expect(!holds(&test_session.scratch, "SECRETX"));
-    try testing.expect(!holds(&test_session.buf, "ECRETX"));
+    try testing.expect(!holds(&test_session.in.buf, "ECRETX"));
     pair.closeOne(0);
     _ = served.join();
 }
@@ -1393,13 +1381,13 @@ test "a client wipes what it read when a reply is malformed, cut short or too lo
     const cl = clientOn(pair.fds[0]);
     try socket.sendAll(pair.fds[1], "{\"link_requested\":{\"url\":\"SECRETX\"}} junk\n");
     try testing.expectError(error.BadReply, cl.next());
-    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &cl.in.buf, 0));
     try testing.expect(std.mem.allEqual(u8, &cl.scratch, 0));
     // Cut short by the end of the stream.
     try socket.sendAll(pair.fds[1], "{\"link_requested\":{\"url\":\"SECRETY");
     pair.closeOne(1);
     try testing.expectError(error.Closed, cl.next());
-    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &cl.in.buf, 0));
     try testing.expect(std.mem.allEqual(u8, &cl.scratch, 0));
 }
 
@@ -1416,7 +1404,7 @@ test "a client wipes a reply too long for its buffer" {
     const t = try std.Thread.spawn(.{}, T.feed, .{pair.fds[1]});
     try testing.expectError(error.TooLong, cl.next());
     t.join();
-    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &cl.in.buf, 0));
 }
 
 test "a data directory with a NUL byte is refused" {
@@ -1592,7 +1580,7 @@ test "a secret's name and placeholder are wiped from every buffer, refused or ha
     try cl.send(.status);
     _ = try cl.next();
     for ([_][]const u8{ "VALUEAA", "NAMEAA", "PHOLDERAA", "VALUEBB", "NAMEBB", "PHOLDERBB", "VALUECC", "NAMECC", "PHOLDERCC", "\\u004eAMECC" }) |needle| {
-        try testing.expect(!holds(&test_session.buf, needle));
+        try testing.expect(!holds(&test_session.in.buf, needle));
         try testing.expect(!holds(&test_session.scratch, needle));
     }
     try testing.expect(!holds(&cl.out, "VALUEBB") and !holds(&cl.out, "NAMEBB"));
@@ -1602,7 +1590,7 @@ test "a secret's name and placeholder are wiped from every buffer, refused or ha
     // The session's exit wipes the rest.
     pair.closeOne(0);
     try testing.expectEqual(End.closed, served.join());
-    try testing.expect(std.mem.allEqual(u8, &test_session.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &test_session.in.buf, 0));
     try testing.expect(std.mem.allEqual(u8, &test_session.scratch, 0));
 }
 
