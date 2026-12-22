@@ -1374,6 +1374,14 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
 /// Removes the three fixed user-owned Ravine install paths locally under `home_dir` without sudo,
 /// leaving `remote_data_dir` (or `<home_dir>/.local/share/ravine`) completely untouched.
 pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_dir: ?[]const u8) UninstallError!UninstallResult {
+    return uninstallLocalWith(gpa, home_dir, remote_data_dir, if (builtin.os.tag == .linux) runUserSystemctl else null);
+}
+
+/// Runs systemctl with these words: whether it ran and said yes.
+const Systemctl = *const fn (words: []const [:0]const u8) bool;
+
+/// `uninstallLocal`, told how the user's systemd is asked; null where there is none.
+fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_dir: ?[]const u8, systemctl: ?Systemctl) UninstallError!UninstallResult {
     if (home_dir.len == 0 or home_dir[0] != '/') return error.InvalidHomeDir;
     if (std.mem.indexOfScalar(u8, home_dir, 0) != null) return error.InvalidHomeDir;
     if (remote_data_dir) |d| {
@@ -1387,8 +1395,10 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         try std.fmt.allocPrint(gpa, "{s}/.local/share/ravine", .{home_clean});
     errdefer gpa.free(kept_data);
 
-    if (builtin.os.tag == .linux) {
-        runUserSystemctlQuiet(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" });
+    if (systemctl) |run| {
+        // As the script does: only an engine that still runs keeps its files.
+        if (!run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }) and
+            run(&.{ "systemctl", "--user", "is-active", "--quiet", "ravine-engine.service" })) return error.WriteFailed;
     }
 
     var res: UninstallResult = .{ .outcome = .ok };
@@ -1399,9 +1409,7 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         res.removed_service = true;
     }
 
-    if (builtin.os.tag == .linux) {
-        runUserSystemctlQuiet(&.{ "systemctl", "--user", "daemon-reload" });
-    }
+    if (systemctl) |run| _ = run(&.{ "systemctl", "--user", "daemon-reload" });
 
     var lib_buf: sys.PathBuf = undefined;
     const lib_z = try sys.pathZ(&lib_buf, "{s}/.local/lib/ravine", .{home_clean});
@@ -1546,13 +1554,13 @@ fn waitFor(fd: sys.Fd, events: i16, deadline: socket.Deadline) bool {
     }
 }
 
-fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
+fn runUserSystemctl(args: []const [:0]const u8) bool {
     const paths = [_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" };
     const bin = for (paths) |p| {
         if (c.access(p.ptr, c.X_OK) == 0) break p;
-    } else return;
+    } else return false;
     var argv: [8]?[*:0]const u8 = @splat(null);
-    if (args.len >= argv.len) return;
+    if (args.len >= argv.len) return false;
     for (args, 0..) |a, i| argv[i] = a.ptr;
     const pid = proc.spawn(.{
         .path = bin,
@@ -1560,8 +1568,11 @@ fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
         .stdin = .dev_null,
         .stdout = .dev_null,
         .stderr = .dev_null,
-    }) catch return;
-    _ = proc.wait(pid);
+    }) catch return false;
+    return switch (proc.wait(pid)) {
+        .exited => |code| code == 0,
+        .signalled, .gone => false,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2228,6 +2239,18 @@ test "an uninstall whose service cannot be stopped removes nothing and says it f
     defer again.deinit(testing.allocator);
     try testing.expectEqual(UninstallOutcome.ok, again.outcome);
     try rig.expectNone(unit_path);
+
+    // The same on this machine.
+    try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
+    try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
+    const Stuck = struct {
+        fn run(asked: []const [:0]const u8) bool {
+            return std.mem.eql(u8, asked[2], "is-active");
+        }
+    };
+    try testing.expectError(error.WriteFailed, uninstallLocalWith(testing.allocator, rig.home, null, Stuck.run));
+    try rig.expectFile(unit_path, "unit");
+    try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
 }
 
 test "what an install cut short left on the server is removed by the next one, and not what a running one uses" {
