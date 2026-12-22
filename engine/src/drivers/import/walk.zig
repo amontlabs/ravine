@@ -1022,7 +1022,7 @@ const Settings = struct {
             if (each_its_own) try own.read(sys.pathZ(&buf, "{s}/config.worktree", .{where.gitdir.?}) catch return error.SourceUnreadable, null);
             // The config a linked worktree shares says where the repository's own files are, and
             // Git goes by it in the linked one only where each may have a config of its own.
-            if (r.common == null or each_its_own) try own.checkWorktree();
+            if (r.common == null or each_its_own) try own.checkWorktree(r.common != null or isSubmodules(where.gitdir.?));
         }
 
         for ([_]*const Config{ &user, &own }) |config| {
@@ -1147,16 +1147,10 @@ const Reach = struct {
     fn isGitFile(path: []const u8, role: Role) bool {
         const name = std.fs.path.basenamePosix(path);
         const folder = std.fs.path.dirnamePosix(path) orelse return false;
-        const git = switch (role) {
+        return isGitDirAt(switch (role) {
             .patterns => if (std.mem.eql(u8, name, "exclude") and std.mem.eql(u8, std.fs.path.basenamePosix(folder), "info")) std.fs.path.dirnamePosix(folder) orelse return false else return false,
             .config => if (isConfigName(name, false)) folder else return false,
-        };
-        var buf: sys.PathBuf = undefined;
-        const z = sys.pathZ(&buf, "{s}", .{git}) catch return false;
-        const fd = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
-        if (fd < 0) return false;
-        defer sys.close(fd);
-        return isGitDir(fd);
+        });
     }
 
     /// Whether `path` is where a person keeps their Git setup: `~/.gitconfig`, `~/.gitignore` and
@@ -1352,18 +1346,32 @@ const Config = struct {
         }
     }
 
-    /// Ends the walk when the `core.worktree` in force puts the repository's files in a folder above
-    /// the one that holds its `.git`: Git then reads its patterns from there, and those between the
-    /// two.
-    fn checkWorktree(g: *const Config) Error!void {
+    /// Ends the walk when the `core.worktree` in force puts the repository's files elsewhere than in
+    /// the folder that holds its `.git`: Git then takes its patterns from there. That of a submodule
+    /// or a linked worktree, `placed` by Git, may name a folder that was moved or copied since: it
+    /// ends the walk only when the files start above, where Git reads patterns the walk does not.
+    fn checkWorktree(g: *const Config, placed: bool) Error!void {
         const by = g.worktree orelse return;
         const gitdir = g.where.gitdir orelse return;
-        var path_buf: sys.PathBuf = undefined;
-        const path = if (by.path.len > 0 and by.path[0] == '/') by.path else sys.pathZ(&path_buf, "{s}/{s}", .{ gitdir, by.path }) catch return;
-        var real_buf: [sys.path_max]u8 = undefined;
-        const at = realPath(path, &real_buf) orelse return;
         const top = g.where.top orelse return;
-        if (at.len < top.len and Reach.isIn(top, at)) return stop(g.opts, "Line {d} of {s} says that the files of the repository in {s} start at {s}, above it, and Ravine reads what Git ignores from the folder of the .git alone. Take the line out, then import again.", .{ by.line, by.config, top, at });
+        var path_buf: sys.PathBuf = undefined;
+        const path = if (by.path.len > 0 and by.path[0] == '/') by.path else sys.pathZ(&path_buf, "{s}/{s}", .{ gitdir, by.path }) catch by.path;
+        // By what it is: a path may spell the folder's name otherwise than the disk does.
+        if (isFolder(path, top)) return;
+        var real_buf: [sys.path_max]u8 = undefined;
+        const real = realPath(path, &real_buf);
+        if (placed and !(if (real) |at| Reach.isIn(top, at) else false)) return;
+        return stop(g.opts, "Line {d} of {s} says that the files of the repository in {s} start at {s}, and Ravine reads what Git ignores from the folder of the .git alone. Take the line out, then import again.", .{ by.line, by.config, top, real orelse path });
+    }
+
+    /// Whether both paths lead to one folder.
+    fn isFolder(a: []const u8, b: []const u8) bool {
+        var bufs: [2]sys.PathBuf = undefined;
+        var metas: [2]Meta = undefined;
+        for ([_][]const u8{ a, b }, &bufs, &metas) |path, *buf, *m| {
+            m.* = statWith(c.AT.FDCWD, sys.pathZ(buf, "{s}", .{path}) catch return false, .followed) catch return false;
+        }
+        return metas[0].sameFile(metas[1]);
     }
 
     fn is(got: []const u8, key: []const u8) bool {
@@ -1674,6 +1682,26 @@ fn hasObjects(fd: Fd) bool {
 fn isGitDir(fd: Fd) bool {
     if (!hasHead(fd)) return false;
     return hasKind(fd, "commondir", .file, .followed) or hasObjects(fd);
+}
+
+/// `isGitDir` of the folder at `path`.
+fn isGitDirAt(path: []const u8) bool {
+    var buf: sys.PathBuf = undefined;
+    const z = sys.pathZ(&buf, "{s}", .{path}) catch return false;
+    const fd = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+    if (fd < 0) return false;
+    defer sys.close(fd);
+    return isGitDir(fd);
+}
+
+/// Whether the Git directory at `gitdir` is a submodule's: below the `modules` of another, where
+/// Git keeps it under the submodule's name, which may hold slashes.
+fn isSubmodules(gitdir: []const u8) bool {
+    var path = gitdir;
+    while (std.fs.path.dirnamePosix(path)) |folder| : (path = folder) {
+        if (std.mem.eql(u8, std.fs.path.basenamePosix(folder), "modules") and isGitDirAt(std.fs.path.dirnamePosix(folder) orelse return false)) return true;
+    }
+    return false;
 }
 
 /// Where the folder open on `fd`, which `meta` describes, sits: in a Git directory when it or a

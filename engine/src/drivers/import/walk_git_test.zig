@@ -1024,14 +1024,66 @@ test "files imported: a repository whose config places its files higher up ends 
     try fixture.expectRun(&.{ "git", "-C", sub, "config", "core.worktree", "../.." });
     try testing.expect(try gitIgnoresFor(home, sub, "secret.txt") and try gitIgnoresFor(home, sub, "second.txt"));
     for ([_][]const u8{ outer, sub }) |root| try expectStopped(root, home, &.{ "Line ", "outer/sub/.git/config", "start at " });
-    // One that names the folder itself, as a submodule's does, or one that is no part of the way
-    // to it changes nothing.
-    for ([_][]const u8{ "..", home }) |place| {
+    // One that names the folder itself, as a submodule's does, changes nothing, however it is spelled.
+    for ([_][]const u8{ "..", sub, if (foldsCase(home)) "../../SUB" else "../../sub" }) |place| {
         try fixture.expectRun(&.{ "git", "-C", sub, "--work-tree=.", "config", "core.worktree", place });
         var walked = try walkTo(sub, &.{ .home = home });
         defer walked.deinit();
         try testing.expect(walked.holds("KEPT-FILE"));
     }
+}
+
+test "files imported: a repository whose config places its files in another folder ends the import, but for a submodule's or a linked worktree's" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const around = try tmp.mkdir("around");
+    const repo = try tmp.mkdir("around/repo");
+    _ = try tmp.mkdir("around/repo/lower");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    // Read from `lower`, as Git reads it, it names a file there.
+    _ = try tmp.writeFile("around/repo/.git/info/exclude", "/hidden.txt\n");
+    _ = try tmp.writeFile("around/repo/lower/hidden.txt", "ID-1.");
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.worktree", "../lower" });
+    try testing.expect(try gitIgnoresFor(home, try tmp.path("around/repo/lower"), "hidden.txt"));
+    const at = std.mem.count(u8, try tmp.readFile(a, "around/repo", ".git/config"), "\n");
+    for ([_][]const u8{ "../lower", home, "../../none", "" }) |place| {
+        errdefer std.debug.print("core.worktree = {s}\n", .{place});
+        try fixture.expectRun(&.{ "git", "config", "-f", try tmp.path("around/repo/.git/config"), "core.worktree", place });
+        for ([_][]const u8{ repo, around }) |root| try expectStopped(root, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{at}), "around/repo/.git/config says", "start at " });
+    }
+
+    // A submodule's folder that was copied, or given another name, by hand: its Git directory names
+    // the one Git made. So may a linked worktree's.
+    const whole = try tmp.mkdir("whole");
+    const from = try tmp.mkdir("from");
+    const commit = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i" };
+    for ([_][]const u8{ from, whole }) |top| {
+        try fixture.expectRun(&.{ "git", "init", "-q", top });
+        try fixture.expectRun(&(.{ "git", "-C", top } ++ commit));
+    }
+    try fixture.expectRun(&.{ "git", "-C", whole, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from, "libs/sub" });
+    _ = try tmp.writeFile("whole/libs/sub/keep.txt", "ID-2.");
+    try fixture.expectRun(&.{ "/bin/cp", "-R", try tmp.path("whole/libs/sub"), try tmp.path("whole/libs/copy") });
+    const linked = try tmp.path("whole/linked");
+    try fixture.expectRun(&.{ "git", "-C", whole, "worktree", "add", "-q", linked });
+    _ = try tmp.writeFile("whole/linked/keep.txt", "ID-2.");
+    try fixture.expectRun(&.{ "git", "-C", whole, "config", "extensions.worktreeConfig", "true" });
+    try fixture.expectRun(&.{ "git", "-C", linked, "config", "--worktree", "core.worktree", home });
+    for (0..2) |renamed| {
+        if (renamed == 1) try fixture.rename(try tmp.path("whole/libs/sub"), try tmp.path("whole/libs/bus"));
+        for ([_][]const u8{ "whole", "whole/linked", "whole/libs/copy", if (renamed == 1) "whole/libs/bus" else "whole/libs/sub" }) |rel| {
+            var why: walk.Why = .{};
+            errdefer std.debug.print("{s}: {s}\n", .{ rel, why.text() });
+            var walked = try walkTo(try tmp.path(rel), &.{ .home = home, .why = &why });
+            defer walked.deinit();
+            try testing.expect(walked.holds("ID-2."));
+        }
+    }
+    // Above it, Git reads other patterns there too.
+    try fixture.expectRun(&.{ "git", "config", "-f", try tmp.path("whole/.git/modules/libs/sub/config"), "core.worktree", whole });
+    try expectStopped(try tmp.path("whole/libs/copy"), home, &.{ "modules/libs/sub/config says", "start at " });
 }
 
 test "files imported: a repository's files are where Git takes its configs to say last" {
