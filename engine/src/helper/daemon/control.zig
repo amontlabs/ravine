@@ -410,7 +410,8 @@ pub const Reply = union(enum) {
 pub const Held = struct {
     fingerprint: []const u8,
     host: []const u8,
-    /// The port of a connection held whole; 0 for a request Ravine read.
+    /// The port it goes to; for a request Ravine read, 0 when it is 443. An empty `method`, not
+    /// the port, tells a connection held whole.
     port: u16 = 0,
     method: []const u8 = "",
     path: []const u8 = "",
