@@ -63,12 +63,12 @@ const Bench = struct {
     fn call(self: *Bench, c: api.MutationCall) !void {
         const got = try self.calls.?.call(&c);
         try testing.expect(got == .accepted);
-        try support.waitIdle(self.tmp.path());
+        try waitIdle(self.tmp.path());
     }
 
     fn setupMain(self: *Bench) !u64 {
         const got = try self.calls.?.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
-        try support.waitIdle(self.tmp.path());
+        try waitIdle(self.tmp.path());
         return @backingInt(got.accepted.computer.computer);
     }
 
@@ -132,9 +132,22 @@ fn linesWith(text: []const u8, needles: []const []const u8) usize {
     return n;
 }
 
+/// The longest a test waits for what must come. On a disk that other programs keep busy, one
+/// rename of the engine's has taken ten seconds.
+const wait_max_ns = 60 * std.time.ns_per_s;
+
+/// Waits until the engine of the data folder `data` has nothing under way.
+fn waitIdle(data: []const u8) !void {
+    const deadline = (try sys.tryAwakeNs()) + wait_max_ns;
+    while (true) return support.waitIdle(data) catch |err| switch (err) {
+        error.Timeout => if ((try sys.tryAwakeNs()) < deadline) continue else err,
+        else => err,
+    };
+}
+
 /// Waits until the recorder acknowledged every line of each of `streams`.
 fn waitHeld(link: *rec.Link, streams: []const rec.Stream) !void {
-    const deadline = (try sys.tryAwakeNs()) + 10 * std.time.ns_per_s;
+    const deadline = (try sys.tryAwakeNs()) + wait_max_ns;
     var backoff: support.Backoff = .{};
     while ((try sys.tryAwakeNs()) < deadline) {
         var all = true;
@@ -787,7 +800,7 @@ test "while a count that ended with its helper alive is not taken up again, each
             // though the link stays.
             .refused => r.link.?.put(.disk_tap, "file_change", "{"),
         }
-        const until = (try sys.tryAwakeNs()) + 10 * std.time.ns_per_s;
+        const until = (try sys.tryAwakeNs()) + wait_max_ns;
         while (linesWith(try r.b.record(r.arena.allocator(), r.main), &.{ "\"kind\":\"gap\"", "\"missing\":null" }) == 0) {
             if ((try sys.tryAwakeNs()) > until) return error.Timeout;
             sys.sleepMs(2);
@@ -1084,7 +1097,7 @@ const History = struct {
 
     /// The driver holds one effect: waits for it.
     fn effectHeld(h: *History) !void {
-        const until = (try sys.tryAwakeNs()) + 10 * std.time.ns_per_s;
+        const until = (try sys.tryAwakeNs()) + wait_max_ns;
         var backoff: support.Backoff = .{};
         while (true) {
             h.b.mock.mutex.lock();
@@ -1125,7 +1138,7 @@ const History = struct {
         }
         h.b.mock.mode = .complete;
         _ = h.b.mock.release(.ok);
-        try support.waitIdle(h.b.tmp.path());
+        try waitIdle(h.b.tmp.path());
     }
 
     fn step(h: *History) !void {
@@ -1250,7 +1263,7 @@ test "a fork's diff from the checkpoint it was made of holds its files whose lin
     _ = parent.diskEvent(diskFact(.create, 2, 1), null);
     try waitHeld(parent, &.{.disk_tap});
     const made = try b.calls.?.call(&.{ .checkpoints = .{ .fork = .{ .computer = @fromBackingInt(main), .checkpoint = @fromBackingInt(1), .name = try api.ComputerName.init("fork") } } });
-    try support.waitIdle(b.tmp.path());
+    try waitIdle(b.tmp.path());
     const fork = @backingInt(made.accepted.computer.computer);
     try b.call(.{ .computers = .{ .start = .{ .computer = @fromBackingInt(fork) } } });
     // A fork's disk has no checkpoint of its own.
