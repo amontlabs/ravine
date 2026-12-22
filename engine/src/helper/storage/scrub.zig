@@ -664,6 +664,19 @@ test "the scrub finds the secrets of directories in many pieces" {
     for ([_][]const u8{ "claudejsonsecret", "hostkeysecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
 }
 
+test "a directory of more blocks than the scrub reads is a broken directory" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const long = 4097;
+    const d = try testing.allocator.alloc(u8, (64 + long) * block_size);
+    defer testing.allocator.free(d);
+    try image.format(d, true);
+    try image.makeDir(d, 13, 64, image.root_ino, image.root_block, "root");
+    image.writeInode(d, 13, 0x41ED, long * block_size, 2, 64, long, 1);
+    for (64..64 + long) |b| emptyDirBlock(d, b);
+    try testing.expectError(error.Dirent, scrubbed(&sim, d, &.{"RAVINETOK-"}));
+}
+
 test "the scrub finds a token split across a file's blocks that are not next to each other" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();

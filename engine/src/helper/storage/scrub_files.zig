@@ -179,7 +179,11 @@ pub const Fs = struct {
             }
         };
         var f: Find = .{ .name = name, .ino = ino };
-        try self.entries(dir, &f, Find.visit);
+        self.entries(dir, &f, Find.visit) catch |err| switch (err) {
+            // A lookup in a directory of more blocks than are read says the directory is broken.
+            error.TooMany => return error.Dirent,
+            else => |e| return e,
+        };
         return f.found;
     }
 

@@ -309,9 +309,9 @@ pub fn applyOne(
     skip_batch: ?u32,
 ) ChainError!u64 {
     const idx_len = try s.size(idx);
+    var ahead: Ahead = .{ .data = data, .data_len = try s.size(data) };
     const count = idx_len / index.entry_size;
     if (count > disk_blocks * entries_per_block_max + 64) return error.Damaged;
-    var ahead: Ahead = .{ .data = data, .data_len = try s.size(data) };
     var written: u64 = 0;
     var chunk: [index.entry_size * 128]u8 = undefined;
     var at: u64 = 0;
