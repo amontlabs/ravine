@@ -1558,8 +1558,11 @@ fn scrubWindowRef(window: []u8, starts: usize, tokens: []const []const u8, dirty
 test "the scrub's fast window scan does what the scan of each token in turn does" {
     const tokens = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29." };
     const pieces = [_][]const u8{
-        "ghp_",                                                                   "ghp_abc",     "github_pat_11AB", "glpat-x", "sk-ant-api03-k",                                                                   "xoxb-1-2", "ya29.a0", "gh", "g", "sk-", "x",
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n-----END RSA PRIVATE KEY-----\n", "-----BEGIN ", "-----",           "-",       "-----BEGIN OPENSSH PRIVATE KEY-----\n\x00\x00-----END OPENSSH PRIVATE KEY-----\n", "\x00",     "\n",      " ",
+        "ghp_",                                                                   "ghp_abc",     "github_pat_11AB",           "glpat-x", "sk-ant-api03-k",                                                                   "xoxb-1-2", "ya29.a0", "gh", "g",                                                                                               "sk-",                                                                      "x",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n-----END RSA PRIVATE KEY-----\n", "-----BEGIN ", "-----",                     "-",       "-----BEGIN OPENSSH PRIVATE KEY-----\n\x00\x00-----END OPENSSH PRIVATE KEY-----\n", "\x00",     "\n",      " ",
+        // Keys on one line: whole, with no end, cut by a page.
+         "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIVATE KEY-----\\n\"", "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\nAbCd...", "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\x00\x00\x01\x37MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\"",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",                                       "\\n",         "-----END PRIVATE KEY-----",
     };
     const window_len = 3 * block_size;
     var prng = std.Random.DefaultPrng.init(0x5c4b);
