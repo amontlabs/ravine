@@ -349,4 +349,120 @@ struct EngineLauncherTests {
         }
         #expect(launcher.launchCount == 0)
     }
+
+    /// A launcher whose engine listens once `listening` is set, its child exiting once the engine
+    /// is stopped, and a store and fleet that use it.
+    @MainActor
+    private final class Starting {
+        let engine = FakeEngine()
+        /// A process of its own, so that its exit is seen as an engine's.
+        let child: SpawnedEngine
+        let launcher: EngineLauncher
+        let store: RavineStore
+        let fleet: FleetStore
+
+        init(onSpawn: @escaping @Sendable () -> Void = {}, spawns: Bool = true) throws {
+            var pid: pid_t = 0
+            var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("sleep"), strdup("60"), nil]
+            defer { for argument in arguments { free(argument) } }
+            try #require(posix_spawn(&pid, "/bin/sleep", nil, nil, &arguments, nil) == 0)
+            child = SpawnedEngine(pid: pid, reapedBySystem: true)
+            let engine = engine, child = child
+            let up = Listening()
+            self.up = up
+            let launcher = EngineLauncher(
+                config: EngineLaunchConfig(
+                    dataDirectory: "/nonexistent/ravine-quit", executableDirectory: "/app/MacOS", environment: [:],
+                    startupTimeout: .seconds(5), pollInterval: .milliseconds(5), restartCooldown: .seconds(5)),
+                openClient: { _ throws(RavineError) in
+                    guard up.isUp, !engine.engineStopped else { throw .failed(.engineUnreachable, message: "starting") }
+                    return try engine.connect()
+                },
+                spawnProcess: { _, _ in
+                    onSpawn()
+                    return child
+                },
+                fileExists: { _ in spawns }, isExecutable: { _ in spawns })
+            self.launcher = launcher
+            store = RavineStore(clientFactory: { () throws(RavineError) in try launcher.open() }, followTimeoutMs: 25)
+            fleet = FleetStore(
+                local: store, registry: nil,
+                transportFactory: { SSHRelayTransport(endpoint: $0.endpoint) }, cliLinkReader: FleetHarness.noCliLink)
+        }
+
+        deinit { if !child.hasExited { kill(child.pid, SIGKILL) } }
+
+        let up: Listening
+        final class Listening: Sendable {
+            private let state = Mutex(false)
+            var isUp: Bool { state.withLock { $0 } }
+            func start() { state.withLock { $0 = true } }
+        }
+
+        /// Quits as the app does when it is not connected.
+        func quit(within limit: Duration = .seconds(2)) async {
+            launcher.suppressAutoStart()
+            let exits = Task {
+                while !engine.engineStopped, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
+                if engine.engineStopped { kill(child.pid, SIGTERM) }
+            }
+            await QuitWork.stopUnconnectedEngine(store: store, fleet: fleet, launcher: launcher, within: limit)
+            exits.cancel()
+        }
+    }
+
+    /// Quitting right after the app opened stops the engine it is starting: nothing is left running
+    /// in the background.
+    @MainActor @Test func quittingWhileTheEngineStartsStopsIt() async throws {
+        let s = try Starting()
+        s.store.start()
+        try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
+        #expect(!s.store.connectionState.isLive)
+        let quitting = Task { await s.quit() }
+        try await Task.sleep(for: .milliseconds(20))
+        s.up.start()
+        await quitting.value
+        #expect(s.engine.engineStopped && s.child.hasExited)
+    }
+
+    /// The same when the quit comes as the engine is being spawned.
+    @MainActor @Test func quittingWhileTheEngineIsSpawnedStopsIt() async throws {
+        let spawning = DispatchSemaphore(value: 0)
+        let spawned = DispatchSemaphore(value: 0)
+        let s = try Starting(onSpawn: {
+            spawning.signal()
+            spawned.wait()
+        })
+        s.store.start()
+        try await waitUntil("the engine is being spawned") { spawning.wait(timeout: .now()) == .success }
+        let quitting = Task { await s.quit() }
+        try await Task.sleep(for: .milliseconds(20))
+        spawned.signal()
+        s.up.start()
+        await quitting.value
+        #expect(s.engine.engineStopped && s.child.hasExited)
+    }
+
+    /// An engine that is not idle, or that this app does not manage, is left running.
+    @MainActor @Test(arguments: [true, false])
+    func quittingBeforeTheAppConnectsLeavesAnEngineInUse(managed: Bool) async throws {
+        let s = try Starting(spawns: false)
+        s.engine.locked { s.engine.managedByApp = managed }
+        if managed {
+            let client = try s.engine.connect()
+            _ = try client.computersSetup(name: "api", networkMode: .limited)
+            client.close()
+        }
+        s.up.start()
+        await s.quit()
+        #expect(!s.engine.engineStopped)
+    }
+
+    /// With no engine and none starting, the quit waits for nothing.
+    @MainActor @Test(.timeLimit(.minutes(2))) func quittingWithNoEngineEndsAtOnce() async throws {
+        let s = try Starting(spawns: false)
+        // Ends long before this limit only when it does not wait it out.
+        await s.quit(within: .seconds(3600))
+        #expect(!s.engine.engineStopped)
+    }
 }

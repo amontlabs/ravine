@@ -320,6 +320,8 @@ public final class EngineLauncher: Sendable {
         var lastLaunchAttempt: ContinuousClock.Instant?
         var launchCount: Int = 0
         var autoStartSuppressed: Bool = false
+        /// `open` was let start an engine and has not said yet how that went.
+        var spawning: Bool = false
     }
 
     private let state = Mutex(State())
@@ -362,6 +364,33 @@ public final class EngineLauncher: Sendable {
     }
 
     private static let launcherIO = DispatchQueue(label: "dev.ravine.launcher-io", qos: .utility)
+
+    /// Stops the engine of this launcher's data directory if the app manages it and it is idle, and
+    /// waits for its exit, for a quit with no connection to ask on: an engine still being started
+    /// is waited for until it can be asked. Call `suppressAutoStart` first.
+    public func stopIdleEngine(within limit: Duration) async {
+        let deadline = ContinuousClock.now + limit
+        while ContinuousClock.now < deadline {
+            let starting = state.withLock { s in s.spawning || s.activeChild.map { !$0.hasExited } ?? false }
+            let asked: Result<Void, RavineError> = await withCheckedContinuation { continuation in
+                Self.launcherIO.async { [self] in
+                    continuation.resume(returning: Result { () throws(RavineError) in
+                        let client = try openClient(config.dataDirectory)
+                        defer { client.close() }
+                        try client.engineStop(force: false, appManagedOnly: true)
+                    })
+                }
+            }
+            switch asked {
+            case .success:
+                await waitForEngineExit(timeout: deadline - ContinuousClock.now)
+                return
+            case .failure(let error):
+                guard error.code == .engineUnreachable, starting else { return }
+            }
+            do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
+        }
+    }
 
     /// Waits off the main actor until the engine for this launcher's data directory has exited and
     /// released its directory `flock`, or until `timeout` elapses. Works both when this app
@@ -440,6 +469,7 @@ public final class EngineLauncher: Sendable {
                 return (nil, false)
             }
             s.lastLaunchAttempt = now
+            s.spawning = true
             return (nil, true)
         }
 
@@ -454,10 +484,12 @@ public final class EngineLauncher: Sendable {
         do {
             spawned = try spawnProcess(plan, config)
         } catch {
+            state.withLock { $0.spawning = false }
             throw fallbackError
         }
 
         state.withLock { s in
+            s.spawning = false
             s.activeChild = spawned
             s.launchCount += 1
         }

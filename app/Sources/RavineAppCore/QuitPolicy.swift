@@ -137,8 +137,9 @@ public struct ActiveComputersSummary: Equatable, Sendable {
 
 /// Immediate plan computed when a quit is requested.
 public enum QuitPlan: Equatable, Sendable {
-    /// Not connected to a live engine: close the store and exit immediately.
-    case quitAppOnly
+    /// Not connected to a live engine: close the store, stop an app-launched engine that is still
+    /// starting, then exit.
+    case quitUnconnected
     /// Connected and completely idle: stop an app-launched engine cleanly, then exit.
     case stopIdleEngineAndQuit
     /// One or more computers are active and the preference is `.ask`.
@@ -154,7 +155,7 @@ public enum QuitPlan: Equatable, Sendable {
         savedBehavior: QuitBehavior,
         override: QuitBehavior? = nil
     ) -> QuitPlan {
-        guard isLive, let projection else { return .quitAppOnly }
+        guard isLive, let projection else { return .quitUnconnected }
         let summary = ActiveComputersSummary(projection: projection)
         if summary.isIdle {
             return .stopIdleEngineAndQuit
@@ -415,6 +416,16 @@ public enum QuitWork {
         await store.stop()
         if stopError == nil { await waitForEngineExit() }
         await remoteHosts
+    }
+
+    /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
+    /// if it is idle, waits for its exit, and closes every connection.
+    public static func stopUnconnectedEngine(
+        store: RavineStore, fleet: FleetStore, launcher: EngineLauncher, within limit: Duration
+    ) async {
+        async let engine: Void = launcher.stopIdleEngine(within: limit)
+        await leaveEngine(store: store, fleet: fleet)
+        await engine
     }
 
     /// Closes every connection and leaves every engine running.

@@ -129,7 +129,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             override: overrideChoice
         )
         switch plan {
-        case .quitAppOnly, .keepRunningAndQuit:
+        case .quitUnconnected:
+            finishQuittingApp(limit: Self.stopLimit + Self.engineExitLimit) { store, fleet, launcher in
+                await QuitWork.stopUnconnectedEngine(
+                    store: store, fleet: fleet, launcher: launcher, within: Self.stopLimit + Self.engineExitLimit)
+            }
+        case .keepRunningAndQuit:
             finishQuittingAppOnly()
         case .stopIdleEngineAndQuit:
             finishStoppingEngineAndQuit()
@@ -247,16 +252,26 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishQuittingAppOnly() {
+        finishQuittingApp(limit: Self.stopLimit) { store, fleet, _ in
+            await QuitWork.leaveEngine(store: store, fleet: fleet)
+        }
+    }
+
+    /// Runs `work`, then quits; quits once `limit` has passed whether it has ended or not.
+    private func finishQuittingApp(
+        limit: Duration, _ work: @escaping @MainActor (RavineStore, FleetStore, EngineLauncher) async -> Void
+    ) {
         let store = store
         let fleet = fleet
-        engineLauncher.suppressAutoStart()
+        let launcher = engineLauncher
+        launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
-            await QuitWork.leaveEngine(store: store, fleet: fleet)
+            await work(store, fleet, launcher)
             self?.replyOnce()
         }
         quitTimeoutTask?.cancel()
         quitTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.stopLimit)
+            try? await Task.sleep(for: limit)
             self?.replyOnce()
         }
     }

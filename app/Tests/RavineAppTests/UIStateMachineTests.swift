@@ -585,8 +585,8 @@ struct QuitPolicyTests {
 
     @Test func disconnectedQuitsAppOnlyWithoutPrompting() {
         let p = Self.projection(computers: [(1, "main", "running")])
-        #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitAppOnly)
-        #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitAppOnly)
+        #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitUnconnected)
+        #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitUnconnected)
     }
 
     @Test func idleStopsAppEngineDirectlyWhateverTheSetting() {
