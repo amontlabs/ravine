@@ -138,6 +138,10 @@ pub const DiskTap = struct {
         fn reaches(g: *const Gap, s: *const Stretch) bool {
             return g.lo < s.id and g.hi > s.before;
         }
+
+        fn toldBy(g: *const Gap, s: *const Stretch, told: ?*const Stretch) bool {
+            return g.reaches(s) and !(if (told) |before| g.reaches(before) else false);
+        }
     };
 
     pub fn deinit(t: *DiskTap, gpa: std.mem.Allocator) void {
@@ -542,8 +546,10 @@ pub const DiskTap = struct {
     }
 
     /// Whether `l` belongs to the stretch `s`; null for a line that is cut by its place or its
-    /// number, as all others are.
-    pub fn holds(t: *const DiskTap, l: *const Line, s: *const Stretch) ?bool {
+    /// number, as all others are. `told` is the stretch before `s` in the same answer, if any: a gap
+    /// that reaches both is told there, once. The stretches a gap reaches follow one another, so
+    /// no earlier one need be asked.
+    pub fn holds(t: *const DiskTap, l: *const Line, s: *const Stretch, told: ?*const Stretch) ?bool {
         if (receipts.fromOutside(l, "disk_tap")) {
             if (isMark(l)) return false;
             const since = receipts.intField(l.object, "since") orelse return null;
@@ -560,7 +566,7 @@ pub const DiskTap = struct {
             return true;
         }
         const g = t.gapAt(l) orelse return null;
-        return g.reaches(s);
+        return g.toldBy(s, told);
     }
 
     /// The disk tap's count whose lines a line of the recorder says are missing.
@@ -593,7 +599,7 @@ pub const DiskTap = struct {
     }
 
     /// The lines that hold all `holds` may keep for `s`: after the first number, up to the second.
-    pub fn window(t: *const DiskTap, s: *const Stretch) ?[2]u64 {
+    pub fn window(t: *const DiskTap, s: *const Stretch, told: ?*const Stretch) ?[2]u64 {
         var first: u64 = no_end;
         var last: u64 = 0;
         for (t.spans.items) |*sp| {
@@ -602,7 +608,7 @@ pub const DiskTap = struct {
             first = @min(first, sp.first);
             last = @max(last, sp.last);
         }
-        for (t.gaps.items) |*g| if (g.reaches(s)) {
+        for (t.gaps.items) |*g| if (g.toldBy(s, told)) {
             first = @min(first, g.seq);
             last = @max(last, g.last);
         };

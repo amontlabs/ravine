@@ -380,6 +380,8 @@ pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []c
         const known = tap.stretchOf(at.mark.checkpoint);
         if (known) |*s| unsaid.add(tap.said(s));
         const stretch = known orelse DiskTap.Stretch{ .id = 0, .seq = 0, .before = 0, .restored = false };
+        // The stretch before, when the receipt goes over it too.
+        const told: ?DiskTap.Stretch = if (previous) |p| (if (start_at == null or p.mark.index > start_at.?) tap.stretchOf(p.mark.checkpoint) else null) else null;
         if (known != null and tap.names()) {
             const older = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
             const by_number = @max(if (cutByNumbers(&from_cuts, &end_cuts)) older else first, at.restored_at orelse 0);
@@ -387,7 +389,7 @@ pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []c
             var kept: std.ArrayList(Line) = .empty;
             for (lines, 0..) |*l, i| {
                 if (i == at.mark.index) continue;
-                const belongs = tap.holds(l, &stretch) orelse
+                const belongs = tap.holds(l, &stretch, if (told) |*s| s else null) orelse
                     (i >= by_number and i < at.mark.index and inStretch(l, after_seq, &from_cuts, &end_cuts));
                 if (belongs) try kept.append(arena, l.*);
             }
@@ -2310,6 +2312,20 @@ test "a checkpoint's receipt holds the files made in its span wherever their lin
         failed += 1;
     };
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "a receipt over several checkpoints has each line once, and a gap that may be of two of them is told by the first" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (tap_cases) |case| {
+        if (!std.mem.startsWith(u8, case.what, "a gap up to a mark put in at the moment")) continue;
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, null, 2));
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, null, 3));
+        // From 1 to 3: checkpoints 2 and 3, and the one gap both may miss.
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, 1, 3));
+        return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "a file named after a checkpoint is in the receipt of the next one and in no other, in whatever order the lines came" {

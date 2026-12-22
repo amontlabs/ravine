@@ -895,6 +895,8 @@ test "an ordinary stop, and an ordinary restore, leave a gap in the checkpoint b
     try waitHeld(r.link.?, &.{.disk_tap});
     try testing.expectEqualStrings("-", try r.says(3, 4));
     try testing.expectEqualStrings("", try r.says(4, 5));
+    // Over both, the gap is told once.
+    try testing.expectEqualStrings("-", try r.says(3, 5));
 }
 
 test "a Mac that lost its power leaves a gap, and nothing on its way, in the checkpoint of the stopped computer" {
@@ -1169,6 +1171,8 @@ const History = struct {
                 const got = try h.b.reads.?.read(&.{ .receipts = .{ .@"export" = .{ .target = target, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
                 defer got.deinit(gpa);
                 try testing.expectEqualStrings(try receipts.render(arena, &r, .markdown, true, true), got.bytes);
+                var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                for (r.lines) |*l| try testing.expect(!(try seen.getOrPut(arena, l.seq)).found_existing);
             }
         }
     }

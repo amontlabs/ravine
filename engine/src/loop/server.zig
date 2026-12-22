@@ -3135,11 +3135,15 @@ pub const Engine = struct {
         var unsaid: receipts.DiskTap.Said = .{};
         for (ways) |pieces| unsaid.add(unsaidOf(pieces));
         putUnsaid(out, unsaid);
+        // Both ways may hold one gap: it is told once.
+        var told: std.AutoHashMapUnmanaged(struct { *const receipt_index.Index, u64 }, void) = .empty;
         for (ways) |pieces| {
             var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.gaps) };
             defer src.deinit();
             while (try src.next()) |l| {
-                if (!pieces[src.piece].p.index.disk.saysMissing(l)) continue;
+                const index = pieces[src.piece].p.index;
+                if (!index.disk.saysMissing(l)) continue;
+                if ((try told.getOrPut(arena, .{ index, l.seq })).found_existing) continue;
                 if (self.linesLeak(l[0..1])) return self.refuse(.not_allowed);
                 if (out.facts.isFull()) out.omitted_facts +|= 1 else putFact(out, .gap, try receipts.factText(arena, l, guarded));
             }
@@ -3439,6 +3443,8 @@ pub const Engine = struct {
         cut: ?struct { look_after: u64, end: recorder.Located, from: ?recorder.Located } = null,
         disk: ?struct {
             stretch: receipts.DiskTap.Stretch,
+            /// The stretch before it, when it is of the same answer.
+            told: ?receipts.DiskTap.Stretch,
             after: u64,
             upto: u64,
         } = null,
@@ -3466,7 +3472,7 @@ pub const Engine = struct {
         fn holds(pc: *const Piece, l: *const receipts.Line, from_cuts: *const receipts.Cutoffs, end_cuts: *const receipts.Cutoffs) bool {
             if (pc.disk) |*d| {
                 if (l.seq == d.stretch.seq) return false;
-                if (pc.p.index.disk.holds(l, &d.stretch)) |held| return held;
+                if (pc.p.index.disk.holds(l, &d.stretch, if (d.told) |*t| t else null)) |held| return held;
                 if (l.seq <= pc.placedAfter() or l.seq > pc.upto) return false;
             }
             return receipts.inStretch(l, pc.after, from_cuts, end_cuts);
@@ -3502,8 +3508,9 @@ pub const Engine = struct {
                     .from = if (previous) |pv| pv.at else null,
                 };
                 if (stretch) |*s| if (tap.names()) {
-                    const w = tap.window(s) orelse .{ after, after };
-                    piece.disk = .{ .stretch = s.*, .after = w[0], .upto = w[1] };
+                    const told = if (previous) |pv| (if (pv.at.seq > start_seq) tap.stretchOf(pv.checkpoint) else null) else null;
+                    const w = tap.window(s, if (told) |*t| t else null) orelse .{ after, after };
+                    piece.disk = .{ .stretch = s.*, .told = told, .after = w[0], .upto = w[1] };
                     // The stretch ends with the checkpoint's own line.
                     try pieces.append(arena, .{ .p = p.*, .after = end.at.seq - 1, .upto = end.at.seq });
                 };
