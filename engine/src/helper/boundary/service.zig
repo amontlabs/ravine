@@ -1176,6 +1176,17 @@ fn waitFor(counter: *std.atomic.Value(u32), n: u32) !void {
     }
 }
 
+/// Waits until no call counts bytes of a body. A call lets its own go just after its reply is sent,
+/// so a program that has the reply may look first.
+fn waitNoBodies(shared: *relay.Shared) !void {
+    const deadline = net.monotonicMs() + 2000;
+    while (shared.service_bodies.load(.acquire) != 0) {
+        if (net.monotonicMs() >= deadline) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
 fn waitParked(h: *relay.Harness, n: usize) !void {
     const deadline = net.monotonicMs() + 2000;
     var step_ns: isize = 100 * std.time.ns_per_us;
@@ -1931,7 +1942,7 @@ test "a call no body could let through is refused before any of its body is read
     try testing.expectEqual(@as(u32, 0), service.connects.load(.acquire));
     // A call a rule may let through by a field of its body is read whole first, and goes on.
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, chatCall("llama3:8b", ""), &buf)));
-    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.acquire));
+    try waitNoBodies(b.h.shared);
 }
 
 test "a call whose rules read no field of its body goes on to the service before its body has come, its body passed on as it comes" {
@@ -1982,7 +1993,7 @@ test "bodies read whole for their fields count against what a computer's calls m
     try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, request, &buf)));
     try testing.expect(std.mem.find(u8, try b.lines(), "\"rule\":\"cloud\",\"rule_version\":1,\"field\":\"model\",\"value\":null") != null);
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.acquire));
+    try waitNoBodies(b.h.shared);
 }
 
 const show_body = "{\"model\":\"llama\"}";
@@ -2139,7 +2150,7 @@ test "service readBody refunds unused reservation across many small reads and bo
     const full = try std.fmt.bufPrint(&req_buf, "{s}{s}", .{ head, body });
     var reply_buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, full, &reply_buf)));
-    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.monotonic));
+    try waitNoBodies(b.h.shared);
 }
 
 /// A connection of the channel whose call's body is read on its own, the program's side held by
