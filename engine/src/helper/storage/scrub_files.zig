@@ -28,8 +28,11 @@ const Block = ext4.Block;
 
 /// The most blocks of one directory read.
 const dir_blocks_max = 4096;
-/// The most extents of one file read.
-const file_extents_max = 4096;
+/// The most extents of one file read: 1 GiB written one block here and one there. A disk with a
+/// file in more pieces fails the scrub.
+const file_extents_max = 1 << 18;
+/// The most blocks of one file's extent tree: each holds 340 extents, a tree half full 170.
+const file_tree_max = 2048;
 /// The most symbolic links followed on one path: past them the kernel says the path loops.
 const links_max = 40;
 /// The longest target of a link kept in its inode, and of one kept in a block: the kernel keeps a
@@ -139,6 +142,7 @@ pub const Fs = struct {
     sums: bool,
     seed: u32,
     exts: []ext4.Extent,
+    tree: []u64,
     /// The superblock as the scrub leaves it: the orphan list grows as files are removed.
     sb: [1024]u8,
     /// The inodes on the orphan list.
@@ -152,6 +156,8 @@ pub const Fs = struct {
     linked_blocks: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8, where: *Where) Error!Fs {
+        const exts = try gpa.alloc(ext4.Extent, file_extents_max);
+        errdefer gpa.free(exts);
         return .{
             .gpa = gpa,
             .s = s,
@@ -160,7 +166,8 @@ pub const Fs = struct {
             .reader = reader,
             .sums = meta_csum.metadataCsum(sb),
             .seed = meta_csum.seed(sb),
-            .exts = try gpa.alloc(ext4.Extent, file_extents_max),
+            .exts = exts,
+            .tree = try gpa.alloc(u64, file_tree_max),
             .sb = sb[0..1024].*,
             .where = where,
         };
@@ -168,6 +175,7 @@ pub const Fs = struct {
 
     pub fn deinit(self: *Fs) void {
         self.gpa.free(self.exts);
+        self.gpa.free(self.tree);
         self.orphans.deinit(self.gpa);
     }
 
@@ -206,8 +214,7 @@ pub const Fs = struct {
 
     /// The extents of `inode`, in the order of its blocks.
     fn extentsOf(self: *Fs, inode: *const ext4.Inode) Error![]const ext4.Extent {
-        var tree: [64]u64 = undefined;
-        const got = try ext4.extents(self.geo, inode, self.reader, self.exts, &tree);
+        const got = try ext4.extents(self.geo, inode, self.reader, self.exts, self.tree);
         return self.exts[0..got.extents];
     }
 

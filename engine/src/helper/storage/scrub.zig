@@ -1354,3 +1354,58 @@ test "B10: login_token_prefixes covers OpenAI API key prefixes" {
     try testing.expect(has_proj);
     try testing.expect(has_svc);
 }
+
+test "a file in more than four thousand pieces does not refuse the fork" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const pieces = 5000;
+    const per_leaf = 340;
+    const leaves = (pieces + per_leaf - 1) / per_leaf;
+    const first = 64;
+    const d = try testing.allocator.alloc(u8, (first + 2 * pieces) * block_size);
+    defer testing.allocator.free(d);
+    try image.format(d, true);
+    // A database written here and there: every block of the file is apart from the next. The tree is
+    // its root, one index block (30), and its leaves (31 on).
+    image.writeInode(d, 26, 0x8180, pieces * block_size, 1, 0, 0, 1);
+    image.setInodeUsed(d, 26, true);
+    const put16 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u16, b[o..][0..2], @intCast(v), .little);
+        }
+    }.f;
+    const put32 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u32, b[o..][0..4], @intCast(v), .little);
+        }
+    }.f;
+    const root = inodeBytes(d, 26)[40..100];
+    put16(root, 2, 1);
+    put16(root, 6, 2);
+    put32(root, 16, 30);
+    const top = d[30 * block_size ..][0..block_size];
+    put16(top, 0, 0xF30A);
+    put16(top, 2, leaves);
+    put16(top, 4, per_leaf);
+    put16(top, 6, 1);
+    for (0..leaves) |l| {
+        put32(top, 12 + 12 * l, l * per_leaf);
+        put32(top, 16 + 12 * l, 31 + l);
+        const leaf = d[(31 + l) * block_size ..][0..block_size];
+        const n = @min(per_leaf, pieces - l * per_leaf);
+        put16(leaf, 0, 0xF30A);
+        put16(leaf, 2, n);
+        put16(leaf, 4, per_leaf);
+        for (0..n) |i| {
+            put32(leaf, 12 + 12 * i, l * per_leaf + i);
+            put16(leaf, 16 + 12 * i, 1);
+            put32(leaf, 20 + 12 * i, first + 2 * (l * per_leaf + i));
+        }
+    }
+    // A token across the last two pieces.
+    const end = (first + 2 * (pieces - 1)) * block_size;
+    @memcpy(d[end - block_size - 7 ..][0..7], "RAVINET");
+    @memcpy(d[end..][0..15], "OK-v1fragsecret");
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
+}
