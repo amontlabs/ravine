@@ -3336,6 +3336,10 @@ const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/helper/boundary/test/guard_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
     .{ .path = "src/helper/decoders/rmap/lockstep.zig", .reason = "what the tests and fuzz targets compare the reading maps with" },
     .{ .path = "src/helper/decoders/trace.zig", .reason = "the readings as text the tests and fuzz targets compare" },
+    .{ .path = "src/helper/decoders/events.zig", .reason = "the events a wire reader gives as text, which the readers' tests and fuzz targets compare" },
+    .{ .path = "src/io/sim_sys.zig", .reason = "the machine in memory that tests and simulators run on in place of `sys.real`" },
+    .{ .path = "src/io/testdir.zig", .reason = "the private directories tests write in" },
+    .{ .path = "src/ssh/testconf.zig", .reason = "the SSH settings the tests of the managed entry and of the proxy read" },
 };
 
 /// The file that declares `Command`, what the engine asks a helper.
@@ -3363,15 +3367,6 @@ pub const ShipsReport = struct {
 /// Whether `path` is a file of tests: named `_test.zig`, or the core's file of tests.
 fn isTestFile(path: []const u8) bool {
     return std.mem.endsWith(u8, path, "_test.zig") or std.mem.eql(u8, path, "src/core_test.zig");
-}
-
-/// The first and last tokens of each test at the top of the file.
-fn testRanges(gpa: std.mem.Allocator, tree: *const Ast) !std.ArrayList([2]Ast.TokenIndex) {
-    var out: std.ArrayList([2]Ast.TokenIndex) = .empty;
-    for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) try out.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
-    }
-    return out;
 }
 
 /// The first and last tokens of each test at the top of the file, and of each constant, variable
@@ -3535,7 +3530,7 @@ fn walkFile(gpa: std.mem.Allocator, files: *const Files, modules: []const Module
     errdefer w.deinit(gpa);
     var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
     defer tree.deinit(gpa);
-    var tests = try testRanges(gpa, &tree);
+    var tests = try testOnlyRanges(gpa, &tree);
     defer tests.deinit(gpa);
     // Names are slices of `source`, which outlives the walk.
     for (0..tree.nodes.len) |i| {
@@ -3633,8 +3628,9 @@ const Walks = struct {
 };
 
 /// The files of the tree that what ships is built from: from the roots, every import outside the
-/// tests whose name is used, in its file or, when it is `pub`, read through `.` from a file
-/// reached that names its file: `parent.sub`, never a field or an enum value of the same name.
+/// tests, and outside what only they name (`testOnlyRanges`), whose name is used, in its file or,
+/// when it is `pub`, read through `.` from a file reached that names its file: `parent.sub`, never
+/// a field or an enum value of the same name.
 fn reachShipped(gpa: std.mem.Allocator, walks: *Walks, reached: *std.StringHashMapUnmanaged(void)) !void {
     const files = walks.files;
     var roots: std.StringHashMapUnmanaged(void) = .empty;
@@ -5558,6 +5554,17 @@ test "a file of src that nothing shipped builds in is refused; one imported and 
     }) |file| {
         const with = base ++ [_][2][]const u8{file};
         try testing.expectEqual(@as(usize, 1), (try shippedTree(&with, only)).unreached);
+    }
+    // Imported by what a test alone calls: refused. The same function called by what ships: not.
+    for ([_]struct { []const u8, usize }{ .{ "", 1 }, .{ "    _ = made();\n", 0 } }) |case| {
+        const calls, const want = case;
+        const source = try std.fmt.allocPrintSentinel(testing.allocator, "const stand_in = @import(\"stand_in.zig\");\npub fn main() void {{\n{s}}}\nfn made() u8 {{\n    return stand_in.one();\n}}\ntest {{\n    _ = made();\n}}\n", .{calls}, 0);
+        defer testing.allocator.free(source);
+        const helped = [_][2][]const u8{
+            .{ "src/main_engine.zig", source },
+            .{ "src/stand_in.zig", "pub fn one() u8 {\n    return 1;\n}\n" },
+        };
+        try testing.expectEqual(want, (try shippedTree(&helped, only)).unreached);
     }
     // A field of a container named like an import, an enum value named like a `pub` import, and
     // a field of another value named like it, use neither: the files are refused.
