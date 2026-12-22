@@ -1130,7 +1130,7 @@ private struct OverviewAxisCanvasRepresentable: NSViewRepresentable {
 }
 
 /// 28pt CoreGraphics Retina axis bar drawing adaptive ticks, neutral/amber `HH:MM` NOW
-/// timestamp, and a solid Clay rounded pill with `e1` `HH:MM:SS` text when History's crosshair
+/// timestamp, and a solid Clay rounded pill with `e1` text, the crosshair's moment, when History's crosshair
 /// is active, hiding any tick text that would collide with the pill.
 @MainActor
 final class OverviewAxisCanvasNSView: NSView {
@@ -1188,7 +1188,7 @@ final class OverviewAxisCanvasNSView: NSView {
         var pillRect: CGRect?
         var pillLabel: OverviewLabel?
         if let crossNs = crosshairNs, let cx = crossX {
-            let label = OverviewLabel(WorkbenchFormat.clock(ns: crossNs), font: font)
+            let label = OverviewLabel(WorkbenchFormat.moment(ns: crossNs), font: font)
             let bx = max(0, min(W - label.width - 10, cx - label.width / 2 - 5))
             pillRect = CGRect(x: bx, y: 4, width: label.width + 10, height: 16)
             pillLabel = label
@@ -2156,11 +2156,11 @@ final class OverviewTimelineCanvasNSView: NSView {
             let tipY = p.y + 38 > bounds.height ? max(4, p.y - 32) : max(4, p.y + 14)
             if let cp = hit.checkpoint {
                 let desc = cp.label.flatMap { $0.isEmpty ? nil : $0 } ?? cp.trigger.title.lowercased()
-                let meta = "· \(hit.lane.name) · \(WorkbenchFormat.clock(ns: cp.createdAtNs))"
+                let meta = "· \(hit.lane.name) · \(WorkbenchFormat.moment(ns: cp.createdAtNs))"
                 onHoverTooltip?(OverviewTooltipState(checkpointNumber: cp.id, headline: desc, meta: meta, position: CGPoint(x: tipX, y: tipY)))
             } else {
                 let tNs = model.range.timeNs(at: p.x, width: bounds.width)
-                let meta = "· \(WorkbenchFormat.clock(ns: tNs))"
+                let meta = "· \(WorkbenchFormat.moment(ns: tNs))"
                 onHoverTooltip?(OverviewTooltipState(checkpointNumber: nil, headline: hit.lane.name, meta: meta, position: CGPoint(x: tipX, y: tipY)))
             }
         } else {

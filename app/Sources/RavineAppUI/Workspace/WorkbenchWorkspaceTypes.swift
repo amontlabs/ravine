@@ -208,11 +208,15 @@ enum WorkbenchFormat {
         return String(decoding: utf8, as: UTF8.self)
     }
 
-    /// Local `4 Dec 14:02` using lock-free `localtime_r`.
-    static func day(ns: Int64) -> String {
-        let (tm, _) = localParts(ns: ns)
-        let month = months[max(0, min(11, Int(tm.tm_mon)))]
-        return "\(tm.tm_mday) \(month) \(hourMinute(ns: ns))"
+    /// A moment as read on the day of `nowNs`: its clock alone that day, with its date before it on
+    /// another (`4 Dec 14:02:11`), and with its year too in another year.
+    static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
+        let clock = seconds ? clock(ns: ns) : hourMinute(ns: ns)
+        let (then, _) = localParts(ns: ns)
+        let (now, _) = localParts(ns: nowNs)
+        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return clock }
+        let date = "\(then.tm_mday) \(month(Int(then.tm_mon) + 1))"
+        return then.tm_year == now.tm_year ? "\(date) \(clock)" : "\(date) \(Int(then.tm_year) + 1900) \(clock)"
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.

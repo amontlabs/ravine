@@ -1091,7 +1091,7 @@ private struct SpineEndpointsPopover: View {
 
     private func markDetail(_ mk: OpticalSpineMark) -> String {
         let desc = (mk.name?.isEmpty == false ? mk.name! : mk.trigger.title.lowercased())
-        return "\(desc) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))"
+        return "\(desc) · \(WorkbenchFormat.moment(ns: mk.createdAtNs, seconds: false))"
     }
 }
 

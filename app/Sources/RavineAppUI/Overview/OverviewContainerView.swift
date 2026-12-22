@@ -535,7 +535,7 @@ private struct OverviewHistoryHeaderBar: View {
     private var foldedSummary: String? {
         guard let last = latestEntry else { return nil }
         let timeStr: String = if let t = last.time {
-            WorkbenchFormat.clock(ns: TimelineTime.ns(t))
+            WorkbenchFormat.moment(ns: TimelineTime.ns(t))
         } else {
             "recent"
         }

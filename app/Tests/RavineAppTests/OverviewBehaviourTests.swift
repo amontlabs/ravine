@@ -77,6 +77,18 @@ import Testing
         #expect(ten.ticks(width: 500, calendar: calendar).map(\.text) == ["2018", "2020", "2022", "2024", "2026"])
     }
 
+    // MARK: Dates
+
+    /// A moment of another day says its day, and one of another year its year.
+    @Test func aMomentOfAnotherDaySaysItsDay() {
+        let calendar = Calendar.current
+        let now = Self.ns(2026, 12, 22, 14, 37, in: calendar)
+        #expect(WorkbenchFormat.moment(ns: Self.ns(2026, 12, 22, 9, 5, in: calendar), nowNs: now) == "09:05:00")
+        #expect(WorkbenchFormat.moment(ns: Self.ns(2026, 12, 21, 23, 59, in: calendar), nowNs: now) == "21 Dec 23:59:00")
+        #expect(WorkbenchFormat.moment(ns: Self.ns(2025, 12, 22, 14, 37, in: calendar), nowNs: now) == "22 Dec 2025 14:37:00")
+        #expect(WorkbenchFormat.moment(ns: Self.ns(2026, 12, 21, 23, 59, in: calendar), nowNs: now, seconds: false) == "21 Dec 23:59")
+    }
+
     // MARK: Kinds of change
 
     static func entry(
