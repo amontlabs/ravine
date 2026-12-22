@@ -283,7 +283,7 @@ const Channel = struct {
     }
 
     fn answer(self: *Channel, status: []const u8, words: []const u8) void {
-        var body_buf: [512]u8 = undefined;
+        var body_buf: [refusal.text_max + 1]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "{s}\n", .{words}) catch return;
         var buf: [1024]u8 = undefined;
         const text = http1.formatPlainReply(&buf, status, body) orelse return;
