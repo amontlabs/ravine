@@ -25,4 +25,10 @@ import Testing
             }
         }
     }
+
+    /// The engine of a server reads the path it is given on its own disk, where it is another file.
+    @Test func aPathOfThisMacIsNotSentToAServer() {
+        #expect(NewComputerPanel.takesCopyIn(on: .local))
+        #expect(!NewComputerPanel.takesCopyIn(on: devbox))
+    }
 }

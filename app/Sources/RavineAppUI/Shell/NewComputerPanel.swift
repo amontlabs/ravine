@@ -37,6 +37,10 @@ struct NewComputerPanel: View {
         return fleet.store(for: picked) != nil ? picked : fleet.selectedHost
     }
 
+    /// Whether a file or folder of this Mac can be copied in on `host`: the engine reads the path on
+    /// its own disk, so a server would copy what it has there, or nothing.
+    static func takesCopyIn(on host: HostID) -> Bool { !host.isRemote }
+
     private var host: HostID { Self.shownHost(picked: pickedHost, in: fleet) }
 
     /// The store of `host`: the setup is sent to its engine, and its state is shown.
@@ -172,7 +176,10 @@ struct NewComputerPanel: View {
         .onChange(of: name) { formChanged() }
         .onChange(of: choice) { formChanged() }
         .onChange(of: copyIn) { formChanged() }
-        .onChange(of: host) { formChanged() }
+        .onChange(of: host) {
+            if !Self.takesCopyIn(on: host) { copyIn = ImportChoice() }
+            formChanged()
+        }
         .onChange(of: source) {
             // A computer made from a recipe takes no copy-in: one chosen before is let go.
             if pickedRecipe != nil { copyIn = ImportChoice() }
@@ -241,7 +248,14 @@ struct NewComputerPanel: View {
             if pickedRecipe == nil {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader(DesignCopy.Imports.copyIn)
-                    ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                    if Self.takesCopyIn(on: host) {
+                        ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                    } else {
+                        Text(DesignCopy.Imports.onServer)
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if copyIn.source != nil {
                         ImportOptionSwitches(choice: $copyIn, ids: .newComputer)
                     }
@@ -413,7 +427,7 @@ struct NewComputerPanel: View {
             return
         }
         if copyIn.source != nil {
-            guard let spec = copyIn.spec else { return }
+            guard Self.takesCopyIn(on: host), let spec = copyIn.spec else { return }
             mine.record(store.submit(.setUpComputerWithCopyIn(name: name, networkMode: choice, copyIn: spec), history: history))
         } else {
             mine.record(store.submit(.setUpComputer(name: name, networkMode: choice), history: history))
