@@ -1084,6 +1084,34 @@ test "a refusal several calls share is said in the words of the call it refused"
     try r.stop(gpa);
 }
 
+test "extensions list says that imported extensions could not be read, with --json as well" {
+    var tmp = try support.TmpDir.make("cmd-store-refused");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try tmp.sub(&dir_buf, "extensions");
+    try sys.mkdirPrivate(dir);
+    try sys.writeFileAtomic(dir, "acme.json", "not a manifest");
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    const text = try runIn(tmp.path(), &.{ "extensions", "list" }, .{});
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectHolds(text.err, "the engine could not read the extensions you imported: ");
+    const json = try runIn(tmp.path(), &.{ "extensions", "list", "--json" }, .{});
+    defer json.deinit();
+    try json.expectCode(0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const said = try jsonLines(arena_state.allocator(), json.err);
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("imports_not_read", str(said[0], "warning"));
+    try expectHolds(str(said[0], "message"), "could not read the extensions you imported: ");
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

@@ -1005,10 +1005,16 @@ fn extensionsList(s: *Session) RunError!?Failure {
     if (!s.json and all.len == 0) try out.print("{s}\n", .{table.specOf(.extensions_list).empty});
     // Imports the engine could not read at its start are not listed: it says why.
     if (jsonField(jsonField(&parsed.value, "store") orelse &parsed.value, "refused")) |why| switch (why.*) {
-        .string => |t| if (!s.json) {
-            try s.world.err.writeAll("ravine: the engine could not read the extensions you imported: ");
-            try text.writeEscaped(s.world.err, t);
-            try s.world.err.writeAll(". Only those Ravine ships are listed.\n");
+        .string => |t| {
+            const message = try std.fmt.allocPrint(s.world.gpa, "the engine could not read the extensions you imported: {s}. Only those Ravine ships are listed.", .{t});
+            defer s.world.gpa.free(message);
+            if (s.json) {
+                try jsonl.noticeLine(s.world.err, "imports_not_read", message);
+            } else {
+                try s.world.err.writeAll("ravine: ");
+                try text.writeEscaped(s.world.err, message);
+                try s.world.err.writeAll("\n");
+            }
         },
         .null, .bool, .integer, .float, .number_string, .object, .array => {},
     };

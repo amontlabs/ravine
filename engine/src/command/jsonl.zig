@@ -186,6 +186,14 @@ pub fn hostWarningLine(w: *Writer, warning: []const u8, host: []const u8, messag
     try line(w, HostWarning, &.{ .warning = warning, .host = host, .message = message });
 }
 
+const Notice = struct { warning: []const u8, message: []const u8 };
+
+/// A line on standard error for what a command that was done leaves to say, of no computer and
+/// no host.
+pub fn noticeLine(w: *Writer, warning: []const u8, message: []const u8) Error!void {
+    try line(w, Notice, &.{ .warning = warning, .message = message });
+}
+
 const Warning = struct { warning: []const u8, computer: u64, host: ?[]const u8, message: []const u8 };
 
 /// A line `secrets attach --json` prints on standard error: what a secret's host still needs.
