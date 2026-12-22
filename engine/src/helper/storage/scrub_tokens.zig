@@ -31,12 +31,15 @@ pub fn tokenChar(c: u8) bool {
 /// The end of the token of prefix `t` that starts at `i` in `bytes`, where its characters stop, or
 /// null when packed bytes hold the prefix by chance: too few characters follow it to make a token,
 /// and what lies before it and what lies after them are both no text. Zeros there would break a
-/// compressed or an encrypted file. A text splits a token in more ways than can be told (an escape,
+/// compressed or an encrypted file. Two zeros right after them are no chance. A text splits a token in more ways than can be told (an escape,
 /// a wrapped line, two joined texts, the end of a page of a database), and a program that reads it
 /// has the login back unless its prefix is gone.
 pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
     const end = runEnd(bytes, i + t.len, token_span_max);
     if (t.len > chance_max or end - i >= token_min) return end;
+    // The number of the next page, where a page of a database ends in the token: it starts with two
+    // zeros in one of fewer than 65,536 pages. By chance they follow one prefix in 65,536.
+    if (std.mem.startsWith(u8, bytes[end..], &.{ 0, 0 })) return end;
     for ([_]Window{ near, wide }) |w| {
         if (textIn(bytes, i -| w.len, i) + (w.len -| i) >= w.text) return end;
         const seen = @min(w.len, bytes.len - end);
