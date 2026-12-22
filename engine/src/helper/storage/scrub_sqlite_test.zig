@@ -1410,3 +1410,21 @@ test "a scrub that meets a call that fails says so, whatever it was reading" {
     }
     return error.TestUnexpectedResult;
 }
+
+test "a journal that SQLite has not flushed yet, which nothing reads, is emptied after a secret" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const states = try growing(a, r, &secrets, .{ .page = 512 }, 40, 10);
+    const db = try a.dupe(u8, states[3]);
+    const journal = try journalOf(a, 512, states[3], states[0], 0);
+    // It writes the start bytes and the number of images once all of them are on the disk.
+    @memset(journal[0..12], 0);
+    try forkJournal(db, journal);
+    try expectLaw(a, (try Reader.read(a, states[3])).rows.items, (try Reader.read(a, db)).rows.items);
+    try secrets.expectGone(db);
+    try secrets.expectGone(journal);
+}

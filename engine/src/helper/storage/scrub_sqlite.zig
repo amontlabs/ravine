@@ -434,9 +434,15 @@ pub const Journal = struct {
         return std.mem.startsWith(u8, start, &start_bytes);
     }
 
-    /// Whether a file starts as a journal does that SQLite is done with and kept.
+    /// Whether a file starts as a journal that SQLite reads nothing of: one it is done with and kept, or one
+    /// whose images it has not flushed yet, which gets its first 12 bytes after them.
     pub fn isBlank(start: []const u8) bool {
-        return start.len >= head_size and std.mem.allEqual(u8, start[0..head_size], 0);
+        if (start.len < head_size or !std.mem.allEqual(u8, start[0..12], 0)) return false;
+        return std.mem.allEqual(u8, start[12..head_size], 0) or (isSector(u32At(start, 20)) and pageSize(u32At(start, 24)) != null);
+    }
+
+    fn isSector(size: u32) bool {
+        return size >= 32 and size <= page_max and std.math.isPowerOfTwo(size);
     }
 
     /// Reads `f` as SQLite does after a crash; null when it puts nothing of it back. `images` gets each
@@ -446,7 +452,7 @@ pub const Journal = struct {
         var head: [head_size]u8 = undefined;
         try room.cache.read(f, 0, &head);
         const sector = u32At(&head, 20);
-        if (!isStart(&head) or sector < 32 or sector > page_max or !std.math.isPowerOfTwo(sector)) return null;
+        if (!isStart(&head) or !isSector(sector)) return null;
         var j: Journal = .{ .file = f, .page = pageSize(u32At(&head, 24)) orelse return null, .sector = sector, .pages = u32At(&head, 16) };
         var walk: Walk = .{ .j = &j };
         while (try walk.next(room)) |step| switch (step) {
