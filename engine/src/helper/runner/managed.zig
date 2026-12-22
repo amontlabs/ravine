@@ -1321,7 +1321,11 @@ pub const Runner = struct {
         r.bridge.flushFacts();
         const m = r.matcher orelse return failed;
         const next = r.bridge.kernelNext();
-        m.checkpoint(.{ .count = m.count(), .kernel = next, .kernel_at_line = next, .commit = r.bridge.last_commit orelse 0, .boundary = 0 }) catch return failed;
+        m.checkpoint(.{ .count = m.count(), .kernel = next, .kernel_at_line = next, .commit = r.bridge.last_commit orelse 0, .boundary = 0 }) catch |err| switch (err) {
+            // The checkpoint is on the disk whatever the matcher holds: without its moment, a gap
+            // reaches the facts after it from further back, never less far.
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => r.undecided += 1,
+        };
         return .ok;
     }
 

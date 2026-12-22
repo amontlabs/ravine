@@ -2557,6 +2557,28 @@ fn caseFaultPauseEndsHolds(slot: usize) !void {
     try run.stop();
 }
 
+fn caseCheckpointPastMatcherMoments(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // Every moment the matcher keeps is taken, as after that many checkpoints of one run.
+    run.r.bridge_mutex.lock();
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    m.counts.moment_len = matcher.types.limits.moments;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    // The checkpoint is on the disk, and forks as any other.
+    var fb: [storage.io.name_max]u8 = undefined;
+    var pb: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.data_name(&fb, 1) }));
+    run.r.bridge_mutex.lock();
+    m.counts.moment_len = 0;
+    run.r.bridge_mutex.unlock();
+    try run.stop();
+}
+
 fn caseFactLineAfterFaultGap(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -2611,6 +2633,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseFactLineAfterFaultGap,
         caseResumeAfterFault,
         caseFaultPauseEndsHolds,
+        caseCheckpointPastMatcherMoments,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,
