@@ -175,6 +175,23 @@ import Testing
         await h.cleanUp()
     }
 
+    /// The panel lists eight computers: one that needs you is never among "1 more in Overview".
+    @Test func theMenuBarsPanelListsFirstTheComputersThatNeedYou() async throws {
+        let h = Harness()
+        try await h.start()
+        var ids: [UInt64] = []
+        for n in 1...10 { ids.append(try await h.setUpComputer("c\(n)")) }
+        for c in [ids[8], ids[9]] { try await go(h, .start(computer: c)) }
+        try await pause(h, ids[9])
+        _ = try #require(h.engine.requestLink(ids[8]))
+        try await h.converge("a link asked")
+        let peers = h.store.fleetSummary.computers
+        #expect(peers.map(\.id) == ids)
+        #expect(MenuBarDeck.ordered(peers, held: [:]).map(\.id) == [ids[8], ids[9]] + ids[0..<8])
+        #expect(MenuBarDeck.ordered(peers, held: [ids[3]: 1]).map(\.id).prefix(3) == [ids[3], ids[8], ids[9]])
+        await h.stop()
+    }
+
     @Test func aServersPauseNamesTheServer() {
         #expect(UserText.paused("work", for: .diskFull, on: .remote("mini"))
             == "work was paused: the disk of mini was full. Resume it once there is room.")
