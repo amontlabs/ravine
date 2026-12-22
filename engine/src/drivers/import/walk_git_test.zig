@@ -1145,3 +1145,43 @@ test "files imported: a file that is only in iCloud stops the import only when i
     try testing.expectError(error.SourceUnreadable, walkTo(root, &.{ .why = &why, .hooks = .{ .in_icloud = Cloud.all } }));
     try testing.expect(std.mem.indexOf(u8, why.text(), "notes.txt is only in iCloud") != null);
 }
+
+test "files imported: a checkout that shares another's Git directory through links is a repository of its own" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    // The objects moved to another disk.
+    const moved = try tmp.mkdir("moved");
+    try fixture.expectRun(&.{ "git", "init", "-q", moved });
+    try fixture.rename(try tmp.path("moved/.git/objects"), try tmp.path("objects-elsewhere"));
+    try fixture.symlink("../../objects-elsewhere", try tmp.path("moved/.git/objects"));
+    // As `git-new-workdir` makes one: all but `HEAD` is a link into the first checkout's.
+    const first = try tmp.mkdir("first");
+    try fixture.expectRun(&.{ "git", "init", "-q", first });
+    const outer = try tmp.mkdir("outer");
+    try fixture.expectRun(&.{ "git", "init", "-q", outer });
+    _ = try tmp.writeFile("outer/.gitignore", "keep.txt\n");
+    for ([_][]const u8{ "workdir", "outer/workdir" }) |rel| {
+        _ = try tmp.mkdir(rel);
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/.git", .{rel}));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.git/HEAD", .{rel}), "ref: refs/heads/main\n");
+        for ([_][]const u8{ "config", "refs", "objects", "info", "hooks" }) |name| {
+            try fixture.symlink(try std.fmt.allocPrint(a, "{s}/.git/{s}", .{ first, name }), try tmp.path(try std.fmt.allocPrint(a, "{s}/.git/{s}", .{ rel, name })));
+        }
+    }
+    for ([_][]const u8{ "moved/.git/info/exclude", "first/.git/info/exclude" }) |rel| _ = try tmp.writeFile(rel, "secret*\n");
+    for ([_][]const u8{ "moved", "workdir", "outer/workdir" }) |rel| {
+        const top = try tmp.path(rel);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{rel}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/keep.txt", .{rel}), "KEPT-FILE");
+        try testing.expect(try gitIgnores(top, "secret.txt") and !try gitIgnores(top, "keep.txt"));
+        var walked = try walkTo(top, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
+    }
+    // From the outer repository, whose patterns end at it.
+    var walked = try walkTo(outer, &.{ .home = home });
+    defer walked.deinit();
+    try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
+}
