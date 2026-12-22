@@ -2,8 +2,8 @@
 //! `.gitignore` files, of `.git/info/exclude` and of the user's global excludes, matched the way
 //! Git's `dir.c` and `wildmatch.c` match them.
 //!
-//! - A line is a pattern unless it is blank or starts with `#`; a trailing `\r` and trailing
-//!   spaces not escaped with `\` are dropped.
+//! - A line is a pattern unless it is blank or starts with `#`; a trailing `\r`, a zero byte and
+//!   what follows it, and trailing spaces not escaped with `\` are dropped.
 //! - `!` re-includes what an earlier pattern ignored; a trailing `/` matches only a directory; a
 //!   pattern with no other `/` matches the last component of a path at any depth, and one with a
 //!   `/` matches the whole path below the folder of its file.
@@ -187,7 +187,7 @@ pub fn parse(gpa: std.mem.Allocator, out: *std.ArrayList(Pattern), base: []const
         var line = raw;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         if (line.len == 0 or line[0] == '#') continue;
-        line = trimTrailingSpaces(line);
+        line = trimTrailingSpaces(std.mem.sliceTo(line, 0));
         var p: Pattern = .{ .text = line, .negate = false, .dir_only = false, .basename = false, .base = base };
         if (p.text.len > 0 and p.text[0] == '!') {
             p.negate = true;
@@ -645,12 +645,22 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
     }.run);
 }
 
-test "the matcher agrees with git check-ignore on random patterns of many stars" {
+/// What random patterns and the paths held against them are made of.
+const Alphabet = struct { atoms: []const []const u8, bytes: []const u8 };
+const alphabets = [_]Alphabet{
+    // Many stars, over few letters.
+    .{ .atoms = &.{ "a", "b", "A", "*", "*", "**", "**/", "/**/", "/", "?", "a*", "*a", "a**", "[ab]", "[!b]", "\\a" }, .bytes = "aaabA" },
+    // What an editor or a hostile project may leave in a line.
+    .{ .atoms = &.{ "a", "a", "a", "ab", "b", " ", "  ", "\\ ", "\\", "\r", "\t", "\x00", "\x00", "#", "!", "/", "//", "*", "[", "]", "[ a]", "\xff", "\xef\xbb\xbf" }, .bytes = "aab #!\\\r\t[]\xff" },
+};
+
+test "the matcher agrees with git check-ignore on random lines of many stars and of odd bytes" {
     var git_tpl = try fixture.GitTemplate.init(testing.allocator);
     defer git_tpl.deinit();
-    try fixture.eachCase(16, 8, @as(*const fixture.GitTemplate, &git_tpl), struct {
+    try fixture.eachCase(8, 40, @as(*const fixture.GitTemplate, &git_tpl), struct {
         fn run(tpl: *const fixture.GitTemplate, w_gpa: std.mem.Allocator, case: usize) !void {
-            const atoms = [_][]const u8{ "a", "b", "A", "*", "*", "**", "**/", "/**/", "/", "?", "a*", "*a", "a**", "[ab]", "[!b]", "\\a" };
+            const atoms = alphabets[case % 2].atoms;
+            const letters = alphabets[case % 2].bytes;
             var prng = std.Random.DefaultPrng.init(0x57A2_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const r = prng.random();
             var tmp = try fixture.Tmp.makeWith(w_gpa);
@@ -659,12 +669,12 @@ test "the matcher agrees with git check-ignore on random patterns of many stars"
             const top = try tmp.mkdir("repo");
             const home = try tmp.mkdir("home");
             try tpl.cloneInto(w_gpa, top);
-            const fold = case % 2 == 0;
+            const fold = case % 4 < 2;
 
             var lines: std.ArrayList(u8) = .empty;
-            for (0..6) |_| {
+            for (0..12) |_| {
                 if (r.uintLessThan(u8, 4) == 0) try lines.append(a, '!');
-                for (0..2 + r.uintLessThan(usize, 7)) |_| try lines.appendSlice(a, atoms[r.uintLessThan(usize, atoms.len)]);
+                for (0..1 + r.uintLessThan(usize, 7)) |_| try lines.appendSlice(a, atoms[r.uintLessThan(usize, atoms.len)]);
                 try lines.append(a, '\n');
             }
             _ = try tmp.writeFile("repo/.gitignore", lines.items);
@@ -678,7 +688,7 @@ test "the matcher agrees with git check-ignore on random patterns of many stars"
                 const parts = 1 + r.uintLessThan(usize, 4);
                 for (0..parts) |i| {
                     if (i > 0) try input.append(a, '/');
-                    for (0..1 + r.uintLessThan(usize, 4)) |_| try input.append(a, "aaabA"[r.uintLessThan(usize, 5)]);
+                    for (0..1 + r.uintLessThan(usize, 4)) |_| try input.append(a, letters[r.uintLessThan(usize, letters.len)]);
                 }
                 try input.append(a, 0);
             }
@@ -698,7 +708,7 @@ test "the matcher agrees with git check-ignore on random patterns of many stars"
                     if (try decideIn(patterns.items, path[0..slash], true, fold, null) orelse false) break true;
                 } else try decideIn(patterns.items, path, false, fold, null) orelse false;
                 if (git_ignored != ours) {
-                    std.debug.print("disagree on {s}: git {} (pattern {s}), ours {}, of\n{s}", .{ path, git_ignored, pattern, ours, lines.items });
+                    std.debug.print("disagree on {f}: git {} (pattern {f}), ours {}, of {f}\n", .{ std.zig.fmtString(path), git_ignored, std.zig.fmtString(pattern), ours, std.zig.fmtString(lines.items) });
                     return error.TestUnexpectedResult;
                 }
                 seen += 1;
