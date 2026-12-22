@@ -639,6 +639,49 @@ test "a field that one byte alone would make the end of a cut key's line stays" 
     try testing.expectEqualStrings(t.want.written(), out);
 }
 
+test "a header or an end line reads no further than its own dashes" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(4, 40, &bytes);
+    // A certificate and its key on one line, joined by spaces as a shell joins them.
+    var t: Text = .{};
+    defer t.deinit();
+    try t.put("-----BEGIN CERTIFICATE-----", .{});
+    for (body) |line| try t.put(" {s}", .{line});
+    try t.put(" -----END CERTIFICATE----- ", .{});
+    try t.putKey("-----BEGIN PRIVATE KEY-----");
+    for (body) |line| {
+        try t.put(" ", .{});
+        try t.putKey(line);
+    }
+    try t.put(" ", .{});
+    try t.putKey("-----END PRIVATE KEY-----");
+    try t.put(" next\n", .{});
+    const out = try scrubbed(t.has.written());
+    defer gpa.free(out);
+    try testing.expectEqualStrings(t.want.written(), out);
+
+    // A title that stops inside a header or an end line, a field of capitals or digits, and the text.
+    for ([_][]const u8{ "-----BEGIN PRIV", "-----BEGIN PRIVATE K", "-----END PRIV" }) |title| {
+        for ([_][]const u8{ "2", "DONE", "01KD3V5Z8QH4T0YB2N6R9XWMCE", "0B0C6B1E-AAAA-4BBB-8CCC-1234567890AB" }) |field| {
+            var row: Text = .{};
+            defer row.deinit();
+            try row.put("\x07{s}{s}", .{ title, field });
+            try row.putKey("-----BEGIN PRIVATE KEY-----");
+            for (body) |line| {
+                try row.put("\n", .{});
+                try row.putKey(line);
+            }
+            try row.put("\n", .{});
+            try row.putKey("-----END PRIVATE KEY-----");
+            try row.put("\x01", .{});
+            const is = try scrubbed(row.has.written());
+            defer gpa.free(is);
+            errdefer std.debug.print("text of {s} and {s}\n", .{ title, field });
+            try testing.expectEqualStrings(row.want.written(), is);
+        }
+    }
+}
+
 test "base64 near a text that only names a key's lines stays" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(40, 40, &bytes);

@@ -305,11 +305,13 @@ fn nextDashes(window: []const u8, from: usize) ?usize {
 }
 
 /// The end of the header or the end line at `at`, which starts with `marker`, when it is a private
-/// key's: a label of capitals, digits, spaces and dashes, and `PRIVATE KEY-----`.
+/// key's: a label of capitals, digits, spaces and dashes, and `PRIVATE KEY-----`. Five dashes end
+/// it: behind them stands another marker.
 fn markerEnd(window: []const u8, at: usize, marker: []const u8) ?usize {
     const line = window[at..@min(window.len, at + marker_max)];
     if (!std.mem.startsWith(u8, line, marker)) return null;
     const t = std.mem.indexOfPos(u8, line, marker.len, tail) orelse return null;
+    if (std.mem.indexOf(u8, line[marker.len..t], "-----") != null) return null;
     for (line[marker.len..t]) |c| switch (c) {
         'A'...'Z', '0'...'9', ' ', '-' => {},
         else => return null,
