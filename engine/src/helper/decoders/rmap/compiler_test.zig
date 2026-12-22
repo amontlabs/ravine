@@ -1137,14 +1137,14 @@ fn readInPieces(p: *const program.Program, side: @import("../facts.zig").Side, f
     const body = @import("body.zig");
     const b = try gpa.create(body.Body(lockstep.Log));
     defer gpa.destroy(b);
-    var log: lockstep.Log = .{ .gpa = gpa };
-    defer log.deinit();
-    try b.init(p, side, framing, &log);
+    var reading: lockstep.Log = .{ .gpa = gpa };
+    defer reading.deinit();
+    try b.init(p, side, framing, &reading);
     var at: usize = 0;
     while (at < doc.len) : (at += size) b.plain(doc[at..@min(at + size, doc.len)]);
     b.finish();
     out.clearRetainingCapacity();
-    try out.appendSlice(gpa, log.out.items);
+    try out.appendSlice(gpa, reading.out.items);
 }
 
 test "a path in parentheses with its condition is read as README.md says" {

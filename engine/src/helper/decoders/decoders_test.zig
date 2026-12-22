@@ -898,3 +898,9 @@ test "a stream whose last line is [DONE] was read whole" {
         try testing.expectEqual(@as(u64, 1), (try replyWhole(.openai_chat, .events, text, &out)).unread);
     }
 }
+
+test "an address in a list after an object is one the provider fetches, by the key of the list" {
+    const url = "{\"image_url\":[{\"detail\":\"low\"},\"https://example.org/a.png\"]}";
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
+}
