@@ -1141,6 +1141,8 @@ const Walker = struct {
     dirs: std.ArrayList(Fd) = .empty,
     /// Reusable slab holding null-terminated names across directories.
     names: NameSlab = .{},
+    /// What is read of a file on its way to `out`: one buffer for the whole walk.
+    piece: [64 * 1024]u8 = undefined,
 
     fn deinit(w: *Walker) void {
         w.path.deinit(w.gpa);
@@ -1435,30 +1437,28 @@ const Walker = struct {
         try w.count(before.size);
         w.summary.files += 1;
         try w.header(.{ .path = w.path.items, .kind = .file, .mode = before.mode, .mtime = mtimeOf(before), .size = before.size });
-        var buf: [64 * 1024]u8 = undefined;
         var off: u64 = 0;
-        var first = true;
-        while (off < before.size) {
+        var ended = false;
+        while (!ended) {
             try w.checkStop();
-            const want: usize = @intCast(@min(@as(u64, buf.len), before.size - off));
-            const n = c.pread(fd, &buf, want, @intCast(off));
+            // One byte more than is left is asked for: the read that takes the last bytes then
+            // also says that the file ends there.
+            const left = before.size - off;
+            const want: usize = @intCast(@min(@as(u64, w.piece.len), left + 1));
+            const n = c.pread(fd, &w.piece, want, @intCast(off));
             if (n < 0) switch (c.errno(n)) {
                 .INTR => continue,
                 else => return error.SourceUnreadable,
             };
-            if (n == 0) return error.SourceChanged;
             const got: usize = @intCast(n);
-            try w.data(buf[0..got]);
-            off += got;
-            if (first) {
-                first = false;
+            ended = got == left and want > left;
+            if (got > left or (got == 0 and !ended)) return error.SourceChanged;
+            try w.data(w.piece[0..got]);
+            if (off == 0) {
                 if (w.opts.hooks.mid_read) |h| h(w.opts.hooks.ctx, dir, name);
             }
+            off += got;
         }
-        var one: [1]u8 = undefined;
-        const extra = c.pread(fd, &one, 1, @intCast(off));
-        if (extra > 0) return error.SourceChanged;
-        if (extra < 0) return error.SourceUnreadable;
         const after = statAt(fd, null) catch return error.SourceUnreadable;
         if (!after.sameContent(before)) return error.SourceChanged;
         try w.pad(before.size);
