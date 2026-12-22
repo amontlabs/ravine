@@ -996,6 +996,30 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try r.stop(gpa);
 }
 
+test "an input only the whole call's validation refuses is said by its name and as not sent" {
+    var tmp = try support.TmpDir.make("cmd-unsent");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // The parser takes each word alone; the call they make together is one no engine takes.
+    for ([_][]const []const u8{
+        &.{ "network", "add-rule", "1", "r1", "allow", "example.com", "--path", "no-slash" },
+        &.{ "network", "add-rule", "1", "r1", "allow", "example.com", "--method", "two words" },
+        &.{ "network", "add-rule", "1", "Not An Id", "deny", "example.com" },
+    }) |args| {
+        const ran = try runIn(tmp.path(), args, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try testing.expectEqualStrings("", ran.out);
+        try expectHolds(ran.err, "and it is not sent: invalid_input.");
+        try expectLacks(ran.err, "The engine refused the call");
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

@@ -848,18 +848,39 @@ fn listPages(s: *Session, comptime action: Action, first: *const PayloadOf(actio
     return null;
 }
 
-/// A mutating call: what the engine accepted, or its refusal (`Client.call` validates locally in
-/// place before sending).
-fn mutate(s: *Session, c: *const api.MutationCall) RunError!?Failure {
+/// How a mutating call ended.
+const Asked = union(enum) { accepted: api.Accepted, failed: Failure };
+
+/// Carries out a mutating call, and prints what the engine accepted. An input its validation
+/// refuses whatever its state is refused by its name before anything is sent, and said so.
+fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
     const cl = try s.calls();
-    const reply = try cl.call(c);
-    switch (reply) {
-        .refused => |code| return .{ .refused = code },
-        .accepted => |*a| {
-            if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
+    if (unsent(cl, c)) |failed| return .{ .failed = failed };
+    switch (try cl.call(c)) {
+        .refused => |code| return .{ .failed = .{ .refused = code } },
+        .accepted => |a| {
+            try showAccepted(s, &a);
+            return .{ .accepted = a };
         },
     }
-    return null;
+}
+
+/// The refusal the engine's validation gives `c` whatever its state, or null.
+fn unsent(cl: *Client, c: *const api.MutationCall) ?Failure {
+    const code = cl.refusedBeforeSending(c) orelse return null;
+    return .{ .usage = .{ .scope = .{}, .problem = .{ .invalid = code } } };
+}
+
+fn showAccepted(s: *Session, a: *const api.Accepted) RunError!void {
+    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
+}
+
+/// A mutating call whose answer is all there is to print.
+fn mutate(s: *Session, c: *const api.MutationCall) RunError!?Failure {
+    return switch (try ask(s, c)) {
+        .accepted => null,
+        .failed => |f| f,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1350,7 +1371,7 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
             .problem = if (p.optNumber(.secrets_add, "value_fd")) |n| .{ .closed_fd = n } else .closed_stdin,
         } },
     }
-    const cl = try s.calls();
+    _ = try s.calls();
 
     var buf: secret_input.Buffer = undefined;
     defer std.crypto.secureZero(u8, &buf);
@@ -1388,14 +1409,7 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
     // The bytes read are wiped as soon as the call holds them, before the engine is waited on
     // (`mvp-api-v2`): the call is the one copy left, and it is wiped when this returns.
     std.crypto.secureZero(u8, &buf);
-    const reply = try cl.call(&c);
-    switch (reply) {
-        .refused => |code| return .{ .refused = code },
-        .accepted => |*a| {
-            if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
-        },
-    }
-    return null;
+    return mutate(s, &c);
 }
 
 /// Streams every page of line-oriented JSONL reads (`record query` or `record opinions`), reusing
@@ -1784,6 +1798,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 
     const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
     const cl = try s.calls();
+    if (unsent(cl, &setup)) |failed| return failed;
     // Opened before the setup is asked, so its end is told on it. The build may have taken
     // long: the name is looked at again, since with no computer of it no setup waits for a
     // stamp left under it (`recipes.claim`).
@@ -1815,7 +1830,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const made: api.ComputerAccepted = switch (reply) {
         .refused => |code| return .{ .refused = code },
         .accepted => |*a| blk: {
-            if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
+            try showAccepted(s, a);
             break :blk switch (a.*) {
                 .computer => |x| x,
                 .unchanged, .op, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
@@ -1996,34 +2011,30 @@ fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
 /// failure it names. Ctrl-C stops the wait, never the copy.
 fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     const world = s.world;
-    const cl = try s.calls();
+    _ = try s.calls();
     // Opened before the call, so no event of the copy comes before it.
     const f = try s.follows();
     defer f.close();
-    const reply = try cl.call(c);
     // An import is waited for by its operation: a line of another import of the same computer,
     // asked by another client before this one, is not this copy's end. A copy-in's line comes
     // from its setup, its start or its import, each its own operation, so it is waited for by
     // the computer its setup made, which no other copy holds meanwhile.
     var op: ?api.OperationId = null;
-    const computer: api.ComputerId = switch (reply) {
-        .refused => |code| return .{ .refused = code },
-        .accepted => |*a| blk: {
-            if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
-            break :blk switch (a.*) {
-                .computer => |x| x.computer,
-                .op => |id| switch (c.*) {
-                    .computers => |*cc| switch (cc.*) {
-                        .import => |*i| inner: {
-                            op = id;
-                            break :inner i.computer;
-                        },
-                        .setup, .start, .stop, .pause, .@"resume", .drop => return error.ProtocolViolation,
+    const computer: api.ComputerId = switch (try ask(s, c)) {
+        .failed => |failed| return failed,
+        .accepted => |a| switch (a) {
+            .computer => |x| x.computer,
+            .op => |id| switch (c.*) {
+                .computers => |*cc| switch (cc.*) {
+                    .import => |*i| inner: {
+                        op = id;
+                        break :inner i.computer;
                     },
-                    .network, .secrets, .checkpoints, .links, .ports, .extensions => return error.ProtocolViolation,
+                    .setup, .start, .stop, .pause, .@"resume", .drop => return error.ProtocolViolation,
                 },
-                .unchanged, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
-            };
+                .network, .secrets, .checkpoints, .links, .ports, .extensions => return error.ProtocolViolation,
+            },
+            .unchanged, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
         },
     };
     try world.out.flush();
@@ -2197,17 +2208,12 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
         .allow => .{ .allow_host = hc },
         .read => .{ .read_host = hc },
     } };
-    const cl = try s.calls();
-    const reply = try cl.call(&c);
-    const op = switch (reply) {
-        .refused => |code| return .{ .refused = code },
-        .accepted => |*a| blk: {
-            if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
-            break :blk switch (a.*) {
-                .unchanged => return null,
-                .op => |op| op,
-                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
-            };
+    const op = switch (try ask(s, &c)) {
+        .failed => |failed| return failed,
+        .accepted => |a| switch (a) {
+            .unchanged => return null,
+            .op => |op| op,
+            .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
         },
     };
     const start = sys.tryAwakeNs() catch |err| switch (err) {
