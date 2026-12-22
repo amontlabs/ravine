@@ -837,7 +837,7 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
     for (tokens) |tok| {
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, out, from, tok)) |i| {
-            const end = storage.scrub_files.tokenEnd(out, i, tok) orelse {
+            const end = storage.scrub_tokens.tokenEnd(out, i, tok) orelse {
                 from = i + 1;
                 continue;
             };

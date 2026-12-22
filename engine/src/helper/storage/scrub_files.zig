@@ -21,6 +21,7 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
+const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
 
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
@@ -851,15 +852,6 @@ pub const Fs = struct {
     }
 };
 
-/// The longest token overwritten past its prefix.
-pub const token_span_max = 512;
-/// The shortest token, its prefix and what follows. The tokens of every program known are of 26
-/// bytes or more. Four bytes that are a prefix come by chance once in each GiB of compressed or
-/// encrypted files, and zeros there would break the file: with these eight more, once in many
-/// disks.
-pub const token_min = 12;
-/// The longest prefix of a token.
-pub const prefix_max = 64;
 /// How far past a block a key that starts in it is read before the window moves on.
 pub const pem_max = 16384;
 /// The blocks a key that starts in a block can run into.
@@ -1146,14 +1138,6 @@ fn tokenAt(window: []const u8, i: usize, tokens: []const []const u8) bool {
     return false;
 }
 
-/// The end of the token of prefix `t` that starts at `i` in `bytes`, or null when too few token
-/// characters follow the prefix for one.
-pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
-    var end = i + t.len;
-    while (end < bytes.len and end - i < t.len + token_span_max and tokenChar(bytes[end])) end += 1;
-    return if (end - i < token_min) null else end;
-}
-
 fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []const u8, dirty: []bool) bool {
     var any = false;
     for (tokens) |t| {
@@ -1257,11 +1241,6 @@ fn maskEntries(block: *Block, tokens: []const []const u8) bool {
         at += rec;
     }
     return any;
-}
-
-/// Whether `c` can be part of a token after its prefix.
-pub fn tokenChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
 }
 
 const testing = std.testing;

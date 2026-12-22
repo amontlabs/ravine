@@ -20,6 +20,7 @@ pub const jbd2 = @import("jbd2.zig");
 pub const image = @import("image.zig");
 pub const scrub = @import("scrub.zig");
 pub const scrub_files = @import("scrub_files.zig");
+pub const scrub_tokens = @import("scrub_tokens.zig");
 pub const fork = @import("fork.zig");
 pub const observer = @import("observer.zig");
 pub const diskprep = @import("diskprep.zig");
@@ -58,6 +59,7 @@ test {
     _ = image;
     _ = scrub;
     _ = scrub_files;
+    _ = scrub_tokens;
     _ = fork;
     _ = observer;
     _ = diskprep;

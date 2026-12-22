@@ -9,8 +9,8 @@
 //! 3. main's private SSH host keys and its agents' login files are removed, and the blocks of
 //!    files on the orphan list punched (`scrub_files.zig`);
 //! 4. every regular file is read in the order of its own blocks, and every copy of a known
-//!    program's token (its prefix and the token characters after it, `token_min` bytes at least)
-//!    and every PEM private key
+//!    program's token (its prefix and the token characters after it, `scrub_tokens.zig`) and
+//!    every PEM private key
 //!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
 //!    also when it runs from one block into another that is not next to it on the disk;
 //!    A token in the name of a file, in a link's target held in its inode, or in an extended
@@ -33,13 +33,12 @@ const ext4 = @import("ext4.zig");
 const jbd2 = @import("jbd2.zig");
 const meta_csum = @import("csum.zig");
 const files = @import("scrub_files.zig");
+const token_forms = @import("scrub_tokens.zig");
 
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
-pub const token_span_max = files.token_span_max;
-pub const token_min = files.token_min;
-pub const prefix_max = files.prefix_max;
+pub const prefix_max = token_forms.prefix_max;
 pub const pem_max = files.pem_max;
 /// The most journal extents followed.
 const journal_extents_max = 64;
@@ -452,7 +451,7 @@ pub fn holdsToken(bytes: []const u8, tokens: []const []const u8) bool {
         // Each turn looks at one place the prefix is at, past the last.
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
-            if (files.tokenEnd(bytes, i, t) != null) return true;
+            if (token_forms.tokenEnd(bytes, i, t) != null) return true;
         }
     }
     return false;
@@ -1512,4 +1511,56 @@ test "a folder elsewhere on the disk whose blocks cannot be read does not refuse
     std.mem.writeInt(u32, inodeBytes(d, 13)[60..64], 9999, .little);
     try image.makeFile(d, 26, 30, image.root_block, "notes.txt", "RAVINETOK-v1abc");
     try testing.expect(!holdsToken(try scrubbed(&sim, d, &.{"RAVINETOK-"}), &.{"RAVINETOK-"}));
+}
+
+test "a token that a text file splits is erased where its prefix is, however few characters come before the split" {
+    // Each text gives a program back one token, though its bytes hold no twelve of them together.
+    const texts = [_][]const u8{
+        // JSON's escapes, at once and after some characters; the same in shell, C, Python and JS.
+        "{\"token\":\"ghp_\\u0030123456789abcdefghijABCDEFGHIJ012345\"}",
+        "{\"token\":\"ghp_0123\\u003456789abcdefghijABCDEFGHIJ012345\"}",
+        "{\"line\":\"ghp_\\u001b[0m0123456789abcdefghij\"}",
+        "TOKEN=ghp_01\\\n23456789abcdefghijABCDEFGHIJ012345",
+        "t = 'ghp_\\x30123456789abcdefghijABCDEFGHIJ012345'",
+        // A terminal's colours, as `grep --color ghp_` leaves them in a log.
+        "\x1b[01;31mghp_\x1b[m\x1b[K0123456789abcdefghij",
+        // An address, a page, a mail, a line that was wrapped, and a text joined of two.
+        "https://x.example/?t=ghp_%30123456789abcdefghij",
+        "<b>ghp_</b>0123456789abcdefghijABCDEFGHIJ012345",
+        "<p>ghp_01&#50;3456789abcdefghijABCDEFGHIJ012345</p>",
+        "the token ghp_0=\r\n123456789abcdefghijABCDEFGHIJ012345",
+        "the token ghp_0=31=3223456789abcdefghijABCDEFGHIJ012345",
+        "  token: ghp_01234\n    56789abcdefghijABCDEFGHIJ012345",
+        "> ghp_01234\r\n> 56789abcdefghijABCDEFGHIJ012345",
+        "const t = \"ghp_\" + \"0123456789abcdefghijABCDEFGHIJ012345\";",
+        "TOKEN=\"ghp_\"0123456789abcdefghijABCDEFGHIJ012345",
+        "ghp_\xE2\x80\x8B0123456789abcdefghijABCDEFGHIJ012345",
+    };
+    for (texts) |text| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        try image.makeFile(d, 26, 30, image.root_block, "chat.log", text);
+        const out = try scrubbed(&sim, d, &login_token_prefixes);
+        if (std.mem.indexOf(u8, out, "ghp_") != null) {
+            std.debug.print("still there: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // What only names a prefix is no token.
+    const names = [_][]const u8{
+        "if (t.startsWith(\"ghp_\")) return \"github\";",
+        "const prefixes = [_][]const u8{ \"ghp_\", \"gho_\", \"ghu_\", \"ghs_\" };",
+        "ghp_\ngho_\nghu_\nghs_\n",
+        "a token starts with ghp_ and has 40 characters",
+    };
+    for (names) |text| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        try image.makeFile(d, 26, 30, image.root_block, "main.zig", text);
+        try testing.expectEqualStrings(text, (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0..text.len]);
+    }
 }
