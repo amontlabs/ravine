@@ -94,7 +94,7 @@ fn placeOf(fs: *const Fs, ino: u32, kind: Kind) ?usize {
     return if (i < list.len and list[i].ino == ino and list[i].kind == kind and !list[i].taken) i else null;
 }
 
-/// Puts each log and each journal beside its database. A folder that cannot be read finds none.
+/// Puts each log and each journal beside its database. A folder that is broken finds none.
 fn pair(fs: *Fs) Error!void {
     fs.past_link = false;
     const before = fs.counter.blocks;
@@ -105,7 +105,9 @@ fn pair(fs: *Fs) Error!void {
             .journal => placeOf(fs, n.ino, .journal) orelse placeOf(fs, n.ino, .blank),
         } orelse continue;
         const found = fs.find(n.folder, n.name[0..n.len], null) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
+            // The folder's blocks were read when its names were: one that does not read now is the
+            // Mac's disk failing.
+            error.OutOfMemory, error.Unreadable => |e| return e,
             else => continue,
         } orelse continue;
         const db = &fs.aside.items[placeOf(fs, found.ino, .database) orelse continue];
@@ -262,6 +264,7 @@ pub fn scrubAside(fs: *Fs, stream: *files.Stream, tokens: []const []const u8, cl
     defer fs.gpa.destroy(work);
     work.* = .{ .fs = fs, .stream = stream, .tokens = tokens, .clean = clean, .room = try sqlite.Room.create(fs.gpa) };
     defer fs.gpa.destroy(work.room);
+    work.room.unsealed = fs.planted.log_not_sealed;
     for (fs.aside.items) |a| {
         if (a.taken) continue;
         work.n = 0;

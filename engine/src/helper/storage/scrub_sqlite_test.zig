@@ -1378,3 +1378,35 @@ test "a forged database ends the scrub and writes in its own blocks only" {
         for (known) |token| try testing.expect(std.mem.find(u8, is, token) == null);
     };
 }
+
+test "a scrub that meets a call that fails says so, whatever it was reading" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(6);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const states = try growing(a, r, &secrets, .{ .page = 512 }, 10, 5);
+    var wal = try Log.start(a, 512, true, 5);
+    try wal.commit(states[0], states[1], true);
+    var disk = try Disk.make(a, states[0].len + wal.out.items.len);
+    _ = try disk.add("state.db", states[0]);
+    _ = try disk.add("state.db-wal", wal.out.items);
+    image.sealAll(disk.bytes);
+    for (1..100_000) |call| {
+        var sim = io_mod.SimStorageIo.init(gpa, 1);
+        defer sim.deinit();
+        const s = sim.storage();
+        const h = try s.create("fork.tmp", true);
+        defer s.close(h);
+        try s.pwrite(h, disk.bytes, 0);
+        sim.fault = .{ .at = sim.calls + call, .effect = .no_space };
+        const done = scrub.scrub(gpa, s, h, &prefixes);
+        if (!sim.struck) {
+            try testing.expect(call > 20);
+            return done;
+        }
+        if (done) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    return error.TestUnexpectedResult;
+}
