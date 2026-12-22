@@ -1390,9 +1390,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   chapterBtn?.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || !chapterMenuOpen) return;
-    event.preventDefault();
-    closeChapterMenu(true);
+    if (!chapterMenuOpen) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeChapterMenu(true);
+    } else if (event.key === 'Tab') closeChapterMenu();
   });
 
   chapterMenu?.addEventListener('keydown', (event) => {
@@ -1400,6 +1402,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const idx = chapterButtons.indexOf(document.activeElement as HTMLButtonElement);
     if (event.key === 'Escape') {
       event.preventDefault();
+      closeChapterMenu(true);
+    } else if (event.key === 'Tab') {
+      // Not prevented: the browser moves on from the button.
       closeChapterMenu(true);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();

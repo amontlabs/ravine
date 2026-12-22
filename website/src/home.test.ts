@@ -628,6 +628,26 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('closes the chapter menu on the Tab key, wherever the browser takes focus next', () => {
+    const { controller } = setup();
+    controller.play();
+    const button = document.querySelector<HTMLElement>('[data-stage-chapter-btn]')!;
+    const menu = document.querySelector<HTMLElement>('[data-stage-chapter-menu]')!;
+    // Safari's Tab may leave the page for its own controls, and then no element takes focus.
+    for (const from of ['.stage-chapter-item', '[data-stage-chapter-btn]']) {
+      button.click();
+      const target = document.querySelector<HTMLElement>(from)!;
+      target.focus();
+      const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      expect(menu.hidden, from).toBe(true);
+      // The browser still moves on, from the menu's button.
+      expect(event.defaultPrevented, from).toBe(false);
+      expect(document.activeElement, from).toBe(button);
+    }
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.
