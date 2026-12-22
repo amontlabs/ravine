@@ -653,7 +653,8 @@ const script_head: []const u8 =
     \\    ROUTE=""
     \\    follow "$1"
     \\  }
-    \\  # Removes every file an install puts in a directory of its own from the directory $1, and it when nothing else is in it.
+    \\  # Removes from the directory $1 every file an install puts in one of its own, and the directory
+    \\  # when nothing else is in it.
     \\  take_files() {
     \\    for file in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux .manifest; do
     \\      if [ -d "$1/$file" ] && [ ! -L "$1/$file" ]; then continue; fi
