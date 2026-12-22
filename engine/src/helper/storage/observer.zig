@@ -587,6 +587,8 @@ pub const Observer = struct {
     kept_len: u32 = 0,
     /// The transaction in flight is larger than is kept: it is dropped.
     skipping: bool = false,
+    /// Where the commit block of the next transaction landed in the write being told.
+    commit_at: ?u32 = null,
     /// The first transaction missed, until the next one starts.
     resumes: ?u32 = null,
     /// The first transaction followed since the last one missed.
@@ -915,6 +917,11 @@ pub const Observer = struct {
     /// A write the guest landed: `bytes` from filesystem block `first`. A tail that is not a whole
     /// block is a gap. Contiguous `data=ordered` blocks for the same target coalesce into one fact.
     /// Outside `beginCall` and `endCall`, it is a call of its own.
+    ///
+    /// All of the write is on the disk before its first block is told, and a transaction is compared
+    /// with what the disk holds: one that commits in the write is applied once all its blocks were told,
+    /// so that none it gives is taken for what was there before. No kernel writes a commit block with
+    /// anything else.
     pub fn written(self: *Observer, first: u64, bytes: []const u8) void {
         const alone = !self.in_call;
         if (alone) self.beginCall();
@@ -934,6 +941,7 @@ pub const Observer = struct {
         self.say(&pending);
         self.ended.len = 0;
         if (bytes.len % block_size != 0) self.unread(.partial_block, first + n, 1);
+        self.applyCommit();
     }
 
     /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
@@ -1026,7 +1034,7 @@ pub const Observer = struct {
                 self.resumes = null;
             }
         }
-        const kept = !self.skipping and self.keepJournal(pos, data);
+        if (!self.skipping) self.keepJournal(pos, data);
         if (!commit) return;
         if (self.over and !looking) self.gap(rewritten);
         self.over = false;
@@ -1035,12 +1043,17 @@ pub const Observer = struct {
             self.gap(.{ .reason = .resync, .commit = seq });
             self.dropKept();
             self.version +%= 1;
-        } else if (kept) {
-            self.committed(&sup, pos);
-        } else {
-            self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = seq });
-            self.miss(&sup, pos);
-        }
+        } else self.commit_at = pos;
+    }
+
+    /// Applies the transaction whose commit block landed in the write just told, if one did.
+    fn applyCommit(self: *Observer) void {
+        const pos = self.commit_at orelse return;
+        self.commit_at = null;
+        const sup = self.sup orelse return;
+        if (!self.skipping) return self.committed(&sup, pos);
+        self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = self.next.seq });
+        self.miss(&sup, pos);
     }
 
     /// Whether a transaction that the log keeps lies over position `pos`: from its tail up to the
@@ -1062,19 +1075,17 @@ pub const Observer = struct {
         return if (len == 0) sup.maxlen - sup.first else len;
     }
 
-    /// Keeps a journal block until its transaction commits. False when there is no room: the
-    /// transaction in flight is larger than is kept, which is a gap once it commits, and nothing of
-    /// it is kept.
-    fn keepJournal(self: *Observer, pos: u32, data: *const Block) bool {
+    /// Keeps a journal block until its transaction commits. When there is no room the transaction in
+    /// flight is larger than is kept, which is a gap once it commits, and nothing of it is kept.
+    fn keepJournal(self: *Observer, pos: u32, data: *const Block) void {
         if (self.jslot[pos] == none) {
             self.jslot[pos] = self.jfree.pop() orelse {
                 self.dropKept();
                 self.skipping = true;
-                return false;
+                return;
             };
         }
         self.jcache[self.jslot[pos]] = .{ .pos = pos, .live = true, .data = data.* };
-        return true;
     }
 
     /// The commit block of the next transaction landed at `pos`.
@@ -1243,6 +1254,7 @@ pub const Observer = struct {
         self.short = false;
         self.over = false;
         self.resumes = null;
+        self.commit_at = null;
         if (self.shadow_at.map.count() > 0) for (self.shadows, 0..) |*s, i| {
             if (self.shadow_at.get(s.block) == @as(u32, @intCast(i))) self.dropShadow(s.block);
         };
@@ -3718,6 +3730,54 @@ test "a block with no room for its copy is written in place with what the log ho
 /// Root in the guest writes `data` over position `pos` of the small disk's journal.
 fn overLog(r: *Rig, obs: *Observer, pos: u32, data: *const Block) void {
     r.write(obs, image.journal_block + pos, data);
+}
+
+/// The root's block of `img` with the name "a" given to inode `ino`.
+fn renamedRoot(img: []const u8, ino: u32) Block {
+    var forged = img[image.root_block * block_size ..][0..block_size].*;
+    const at = std.mem.indexOfScalar(u8, forged[24..], 'a').? + 24;
+    std.mem.writeInt(u32, forged[at - 8 ..][0..4], ino, .little);
+    return forged;
+}
+
+test "a commit block and a block it gives, in one write, are told: the block is not compared with itself" {
+    for ([_]bool{ true, false }) |one_write| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        try image.makeFile(r.disk, 13, 41, image.root_block, "c", "two");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        // The log has come to three blocks before the journal's end, and the root's block lies right
+        // after it. Root's own transaction gives that block, with "a" for inode 13.
+        r.logical[image.root_block * block_size ..][0..block_size].* = renamedRoot(r.logical, 13);
+        var j: image.Journal = .{ .head = image.journal_blocks - 3 };
+        try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+        const commit_at = image.journal_block + image.journal_blocks - 1;
+        try testing.expectEqual(commit_at + 1, image.root_block);
+        r.feed(&obs, &.{commit_at});
+        r.rec.events.clearRetainingCapacity();
+        r.disk[image.root_block * block_size ..][0..block_size].* = r.logical[image.root_block * block_size ..][0..block_size].*;
+        if (one_write) {
+            const at: usize = @intCast(commit_at * block_size);
+            @memcpy(r.seen[at..][0 .. 2 * block_size], r.disk[at..][0 .. 2 * block_size]);
+            obs.written(commit_at, r.seen[at..][0 .. 2 * block_size]);
+            // The block was written before what gives it was told: a gap, and the names are read again.
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+            try testing.expect(obs.names.of(11) == null);
+            try r.readNames(&obs);
+        } else {
+            r.land(&obs, commit_at);
+            r.land(&obs, image.root_block);
+            try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+            try testing.expectEqual(@as(usize, 1), r.facts(.unlink));
+            try testing.expectEqual(@as(usize, 1), r.facts(.link));
+        }
+        try testing.expect(obs.names.of(11) == null);
+        try testing.expectEqual(@as(u32, 2), obs.names.of(13).?.parent);
+    }
 }
 
 test "a copy in the journal written over, then its block in place: each is said" {
