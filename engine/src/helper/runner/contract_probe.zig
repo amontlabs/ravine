@@ -16,6 +16,10 @@ pub const Want = enum { ok, bad_command, refused, failed };
 
 pub const Error = error{ ContractAnswerWrong, UnexpectedReply };
 
+/// How long the helper has to answer: long, for a checkpoint and a fork flush files, and a disk
+/// that other programs keep busy can hold a flush for half a minute. The answer ends the wait.
+pub const answer_ms = 90_000;
+
 fn replyKind(r: control.Reply) ?Want {
     return switch (r) {
         .ok => .ok,
@@ -32,7 +36,7 @@ fn replyKind(r: control.Reply) ?Want {
 /// Sends `cmd` on a connection of its own and fails unless its answer is of kind `want`.
 pub fn expectAnswer(path: []const u8, cmd: control.Command, want: Want) !void {
     var cl: control.Client = undefined;
-    try cl.open(path, sys.geteuid(), 5000);
+    try cl.open(path, sys.geteuid(), answer_ms);
     defer cl.close();
     try cl.send(cmd);
     const got = replyKind(try cl.next()) orelse return error.UnexpectedReply;
@@ -43,7 +47,7 @@ pub fn expectAnswer(path: []const u8, cmd: control.Command, want: Want) !void {
 /// with; null when it is refused.
 fn openKeyed(path: []const u8, id: u64, host_port: u16, gen: u64) !?[64]u8 {
     var cl: control.Client = undefined;
-    try cl.open(path, sys.geteuid(), 5000);
+    try cl.open(path, sys.geteuid(), answer_ms);
     defer cl.close();
     try cl.send(.{ .open_keyed_preview = .{ .port_id = id, .host_port = host_port, .helper_gen = gen } });
     switch (try cl.next()) {
@@ -93,7 +97,7 @@ pub fn expectBadFrame(path: []const u8, frame: []const u8) !void {
 /// The policy epoch the helper's `status` says it applies.
 pub fn policyEpoch(path: []const u8) !u64 {
     var cl: control.Client = undefined;
-    try cl.open(path, sys.geteuid(), 5000);
+    try cl.open(path, sys.geteuid(), answer_ms);
     defer cl.close();
     try cl.send(.status);
     return switch (try cl.next()) {
@@ -105,7 +109,7 @@ pub fn policyEpoch(path: []const u8) !u64 {
 /// The generation the helper's `status` says it is.
 pub fn generation(path: []const u8) !u64 {
     var cl: control.Client = undefined;
-    try cl.open(path, sys.geteuid(), 5000);
+    try cl.open(path, sys.geteuid(), answer_ms);
     defer cl.close();
     try cl.send(.status);
     return switch (try cl.next()) {

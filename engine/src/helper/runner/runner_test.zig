@@ -711,7 +711,7 @@ fn expectRegistered(data: [:0]const u8, computer: u64) !void {
 fn client(r: *managed.Runner) !*control.Client {
     const cl = try gpa.create(control.Client);
     errdefer gpa.destroy(cl);
-    try cl.open(r.socketPath(), sys.geteuid(), 5000);
+    try cl.open(r.socketPath(), sys.geteuid(), contract_probe.answer_ms);
     return cl;
 }
 
