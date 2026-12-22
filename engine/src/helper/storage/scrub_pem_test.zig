@@ -522,6 +522,46 @@ test "a whole key of one line goes whatever marks stand on its two sides" {
     }
 }
 
+// Each line of a log says when it was written and how bad it is, and neither stays the same.
+test "a whole key goes from a log whose lines start with different words" {
+    const before = [_][]const u8{
+        "2026-12-22T10:04:59Z INFO  deploy: ", "2026-12-22T10:04:59Z WARN  deploy: ",
+        "2026-12-22T10:05:00Z DEBUG agent[0x7f3a]: ", "2026-12-22T10:05:00Z INFO  agent[0xb21c]: ",
+        "[err] ", "[out] ",
+    };
+    var bytes: [64][64]u8 = undefined;
+    for ([_][2]usize{ .{ 1, 64 }, .{ 2, 64 }, .{ 3, 64 }, .{ 5, 64 }, .{ 7, 20 }, .{ 26, 48 } }) |size| {
+        const body = makeBody(size[0], size[1], &bytes);
+        for (0..before.len) |first| {
+            var t: Text = .{};
+            defer t.deinit();
+            var at = first;
+            try t.put("{s}wrote the key\n{s}", .{ before[at], before[(at + 1) % before.len] });
+            try t.putKey("-----BEGIN PRIVATE KEY-----");
+            for (body) |line| {
+                at += 1;
+                try t.put("\n{s}", .{before[(at + 1) % before.len]});
+                try t.putKey(line);
+            }
+            try t.put("\n{s}", .{before[at % before.len]});
+            try t.putKey("-----END PRIVATE KEY-----");
+            try t.put("\n{s}done, sha256 {s}\n", .{ before[at % before.len], "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" });
+            const out = try scrubbed(t.has.written());
+            defer gpa.free(out);
+            errdefer std.debug.print("{d} lines, from {d}\n", .{ size[0], first });
+            try testing.expectEqualStrings(t.want.written(), out);
+        }
+    }
+    // Checksums between a text that names the header and one that names the end line are no lines.
+    const sums = "The file starts with -----BEGIN PRIVATE KEY-----.\n" ++
+        "a.txt 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n" ++
+        "photo.png 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae\n" ++
+        "It ends with -----END PRIVATE KEY-----.\n";
+    const kept = try scrubbed(sums);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings(sums, kept);
+}
+
 test "a certificate or a public key that is cut stays when a private key's end line follows" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(12, 64, &bytes);

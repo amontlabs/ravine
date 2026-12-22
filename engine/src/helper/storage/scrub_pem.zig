@@ -189,12 +189,18 @@ const Key = struct {
         };
         // The last line of a key is as short as it comes.
         const between = if (text.head and key.lines.len > 1) key.gap(key.lines.len - 1) else null;
+        const wide = n;
         if (text.tail and key.lines.len > 0) if (lastRun(key.window, key.lines[key.lines.len - 1].to, text.to, between)) |run| {
             key.runs[n] = run;
             n += 1;
             key.lines.len += 1;
         };
         key.block = key.isBlock();
+        if (key.block and n == wide) if (lastOfLog(key.window, key.lines[key.lines.len - 1].to, text.to)) |run| {
+            key.runs[n] = run;
+            n += 1;
+            key.lines.len += 1;
+        };
         if (start == null) return;
         key.part = key.isPart();
         if (!key.part and key.lines[0].chars < line_min) key.lines = key.runs[1..n];
@@ -203,19 +209,24 @@ const Key = struct {
     /// Whether the lines between a header and an end line are as wide as programs make them, with like
     /// marks between them. The marks beside the header and the end line may then be others, as in
     /// source code that goes on after each line with a backslash. A key of one line has no such marks:
-    /// that it stands close to both is what shows it.
+    /// that it stands close to both is what shows it. Neither has a key in a log, where the words
+    /// before one line are not those before the next: there each line is one of base64 besides.
     fn isBlock(key: *const Key) bool {
         const n = key.lines.len;
         if (!key.text.head or !key.text.tail or n == 0) return false;
-        if (n == 1 and !(key.near(0) and key.near(1))) return false;
         const width = key.lines[0].chars;
         if (std.mem.indexOfScalar(usize, &usual_widths, width) == null or key.lines[n - 1].chars > width) return false;
         const mark = key.gap(1);
+        var alike = n > 1;
         for (1..n) |i| {
             const between = key.gap(i);
             if (i + 1 < n and key.lines[i].chars != width) return false;
-            if (between.len > mark_max or like(mark, between, .start) == null or like(mark, between, .end) == null) return false;
+            if (between.len > mark_max) return false;
+            if (like(mark, between, .start) == null or like(mark, between, .end) == null) alike = false;
         }
+        if (alike) return true;
+        if (!key.near(0) or !key.near(n)) return false;
+        for (key.lines) |line| if (line.chars == width and !isMixed(key.window, line)) return false;
         return true;
     }
 
@@ -393,6 +404,22 @@ fn lastRun(window: []const u8, from: usize, to: usize, between: ?[]const u8) ?Ru
     return null;
 }
 
+/// The short last line of a whole key in a log, whose words before it are no other line's: the first
+/// run that ends a line of the text and is no word nor number.
+fn lastOfLog(window: []const u8, from: usize, to: usize) ?Run {
+    var at = from;
+    while (nextRun(window, at, to)) |run| : (at = run.to) {
+        if (run.to == to) return null;
+        const ends = switch (window[run.to]) {
+            '\n', '\r' => true,
+            '\\' => escapeAt(window[run.to..to]) > 0,
+            else => false,
+        };
+        if (ends and isCased(window[run.from..run.to])) return run;
+    }
+    return null;
+}
+
 fn isNumber(run: []const u8) bool {
     return std.mem.indexOfNone(u8, run, "0123456789") == null;
 }
@@ -552,8 +579,12 @@ fn isShown(cut: []const u8, rest: []const u8, side: Side) bool {
     const run = part orelse return false;
     if (run.chars < part_min) return false;
     // Few words hold both, and few parts of a line lack one of them.
-    const letters = text[run.from..run.to];
-    return std.mem.indexOfAny(u8, letters, std.ascii.lowercase) != null and std.mem.indexOfAny(u8, letters, std.ascii.uppercase) != null;
+    return isCased(text[run.from..run.to]);
+}
+
+/// Whether `run` holds both a small letter and a capital, as few words do.
+fn isCased(run: []const u8) bool {
+    return std.mem.indexOfAny(u8, run, std.ascii.lowercase) != null and std.mem.indexOfAny(u8, run, std.ascii.uppercase) != null;
 }
 
 /// Whether `mark` holds a word, other than those of the two lines of a key with a password.
