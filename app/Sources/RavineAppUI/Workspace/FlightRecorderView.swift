@@ -358,7 +358,7 @@ enum WorkbenchRecordFormatter {
                 switch f["state"]?.stringValue {
                 // A resume and a restore end in this state too.
                 case "running": return "Running"
-                case "paused": return "Paused"
+                case "paused": return DesignCopy.StateWord.paused(f["pause_cause"]?.stringValue.flatMap(PauseCause.init(rawValue:)))
                 case "stopped": return "Stopped"
                 case let state?: return state.replacingOccurrences(of: "_", with: " ").capitalized
                 default: return WorkspaceRecordText.summary(line, on: host)

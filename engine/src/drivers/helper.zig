@@ -29,7 +29,9 @@
 //!   whichever connection it comes on. The monitor keeps one connection to each running helper,
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
 //!   the sink as `computer_exited`. A helper the driver stops itself is no longer watched first:
-//!   its end is the stop's result.
+//!   its end is the stop's result. What a helper says once, a link or the end of a hold, it says with
+//!   a number and again until it is told `taken` (`helper_runner.owed`), which it is once the engine
+//!   has it in its log: a full sink, a start not done yet or a crash loses none.
 //! - **An import has a thread of its own.** Copying a folder from the Mac into a computer can take
 //!   minutes: imports run on the import threads, never on the workers that carry every
 //!   computer's stops, revokes and detaches. There is one import thread for each computer the
@@ -196,6 +198,15 @@ const computer_locks_max = 2 * workers_max + core.limits.computers + 1;
 /// How long a lifeline whose claims time out is let be at most before it is asked for again.
 const claim_pause_max_ms = 60_000;
 const ping_line = "{\"ping\":{}}\n";
+/// Opens the monitor's connection. `numbered` comes first, so that the helper says nothing here
+/// without the number it is to be told `taken` by; one that does not know the command refuses it, and
+/// says each thing once. After `ping`, `ask_again` has it tell again of every request it holds: asks
+/// are raised again whenever the monitor comes back.
+const hello = "{\"numbered\":{}}\n" ++ ping_line ++ "{\"ask_again\":{}}\n";
+/// The lines of `hello`, each of which the helper answers.
+const hello_lines = 3;
+const status_line = "{\"status\":{}}\n";
+const status_why_line = "{\"status_why\":{}}\n";
 /// The longest line the monitor reads from a helper: a sign-in link with its escapes.
 const line_max = 16 * 1024;
 const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.len;
@@ -480,6 +491,21 @@ const Watched = struct {
     len: usize = 0,
     /// Awake time before which `life(computer)` need not be re-probed while `fd` is connected.
     next_life_ns: u64 = 0,
+    /// The helper is to be asked its `status` on the monitor's connection: whether it holds the
+    /// computer paused, as it does by itself when the disk is full. At each new connection, at each
+    /// word of it that it paused the computer, when it answers again after a silence, and after the
+    /// result of each operation that held the computer. The monitor waits for no answer.
+    look: bool = false,
+    /// Its `status` was asked on the connection that stands, and is not answered yet.
+    asked: bool = false,
+    /// It refused `status_why`: a helper from before it, which is asked `status` and names no cause.
+    says_no_why: bool = false,
+    /// A resume was sent, or is about to be, and is neither answered nor given up: nothing is asked
+    /// meanwhile.
+    resume_out: bool = false,
+    /// A resume began since `status` was last asked: the answer may be older than it, and says
+    /// nothing (`old_never_lands`).
+    resume_since: bool = false,
     /// The latest set of listeners this helper reported: handed to the engine again after the
     /// result of a start or a restore, which a set read before it may have preceded.
     listeners: ?core.input.ListenersSeen = null,
@@ -617,8 +643,6 @@ pub const HelperDriver = struct {
     ssh_failures: std.atomic.Value(u64) = .init(0),
     /// Attached secrets a start could not hand its helper: the vault held no value of them.
     secrets_missing: std.atomic.Value(u64) = .init(0),
-    /// Helpers that reported pausing after a storage fault (`B20f`).
-    fault_pauses: std.atomic.Value(u64) = .init(0),
     /// Computers found stale with no place left to note it: their helper was killed at once.
     stale_overflow: std.atomic.Value(u64) = .init(0),
 
@@ -640,7 +664,7 @@ pub const HelperDriver = struct {
     }
 
     pub fn driver(self: *HelperDriver) driver_mod.Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .preview_key_fn = previewKey, .supports_diff = true };
+        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .taken_fn = engineHas, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .preview_key_fn = previewKey, .supports_diff = true };
     }
 
     /// The alias of the computer named `name`, its name when ssh takes it as a host: a
@@ -1055,7 +1079,7 @@ pub const HelperDriver = struct {
     fn notIssued(self: *HelperDriver, sink: *Sink, row: *const EffectRow) void {
         if (narrowingOf(&row.effect)) |n| self.markStale(n);
         const outcome: Outcome = if (isImport(&row.effect)) .gave_up else .{ .failed = .failed };
-        self.completeNow(sink, row, outcome);
+        self.answer(sink, row, outcome, null);
     }
 
     /// Whether `effect` is an import, which runs on the import threads.
@@ -1070,12 +1094,16 @@ pub const HelperDriver = struct {
         };
     }
 
-    fn completeNow(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome) void {
-        sink.complete(row, outcome) catch |err| switch (err) {
+    /// Hands the engine the result of `row`, whoever carried it out or could not. The engine takes no
+    /// pause of a computer an operation holds: what its helper said meanwhile was let go, and it is
+    /// asked again now, after the result.
+    fn answer(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome, summary: ?api.ImportSummary) void {
+        sink.completeWith(row, outcome, summary) catch |err| switch (err) {
             error.Full => {
                 _ = self.dropped.fetchAdd(1, .monotonic);
             },
         };
+        if (heldBy(&row.effect)) |computer| self.lookAt(@backingInt(computer));
     }
 
     fn isBusy(self: *const HelperDriver, id: core.ids.EffectId) bool {
@@ -1326,11 +1354,7 @@ pub const HelperDriver = struct {
         if (turn.holder != null and !self.holderDone(job, came, at.?)) return;
         const outcome = if (turn.holder != null) job.deletion.outcome else came;
         if (outcome) |o| {
-            if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
-                error.Full => {
-                    _ = self.dropped.fetchAdd(1, .monotonic);
-                },
-            };
+            if (self.sink) |s| self.answer(s, &job.row, o, job.summary);
             // A set read before the result carried a generation the engine did not hold yet: it
             // is handed over again after it.
             switch (job.row.effect) {
@@ -1417,7 +1441,7 @@ pub const HelperDriver = struct {
             .start_computer => |e| self.startComputer(client, job, e),
             .stop_computer => |e| self.stopComputer(client, job, @backingInt(e.computer)),
             .pause_computer => |e| self.simple(client, @backingInt(e.computer), .pause),
-            .resume_computer => |e| self.simple(client, @backingInt(e.computer), .@"resume"),
+            .resume_computer => |e| self.resumeComputer(client, @backingInt(e.computer)),
             .drop_computer => |e| self.drop(client, job, @backingInt(e.computer)),
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .answer_ask => |*e| self.answerAsk(client, e),
@@ -2890,6 +2914,7 @@ pub const HelperDriver = struct {
     /// caller holds `watch_mutex`.
     fn speaksAgain(self: *HelperDriver, w: *Watched) void {
         w.silent = false;
+        w.look = true;
         self.trust(w.computer);
         const now = sys.tryAwakeNs() catch return self.sayListening(w);
         if (now -| w.silent_from_ns > @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.sayListening(w);
@@ -2903,17 +2928,18 @@ pub const HelperDriver = struct {
         const observation: driver_mod.Observation = switch (r) {
             .link_requested => |l| blk: {
                 const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
-                const url = api.Url.init(l.url) catch return self.dropEvent();
+                const url = api.Url.init(l.url) catch return self.neverTaken(locked_w, l.n);
                 break :blk .{ .link_requested = .{ .computer = @fromBackingInt(id), .helper_gen = gen, .url = url } };
             },
             .port_finished => |p| .{ .port_finished = .{ .port = @fromBackingInt(p.port_id) } },
+            // It says that something happened, once: what holds now is what its `status` answers.
             .paused_by_fault => {
-                _ = self.fault_pauses.fetchAdd(1, .monotonic);
+                if (locked_w) |w| w.look = true else self.lookAt(id);
                 return;
             },
             .held, .yes_spent, .hold_ended => blk: {
                 const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
-                break :blk holdObservation(id, gen, r) orelse return self.dropEvent();
+                break :blk holdObservation(id, gen, r) orelse return self.neverTaken(locked_w, numberOf(r));
             },
             .listeners => |l| blk: {
                 const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
@@ -2923,9 +2949,53 @@ pub const HelperDriver = struct {
             },
             .ok, .err, .status, .preview_opened => return,
         };
-        sink.observe(observation) catch |err| switch (err) {
+        // One with a number comes on the monitor's connection alone, and is said again when the sink
+        // has no room for it.
+        const n = numberOf(r);
+        (if (locked_w != null and n != 0)
+            sink.observeSaid(observation, .{ .computer = @fromBackingInt(id), .helper_gen = locked_w.?.generation, .n = n })
+        else
+            sink.observe(observation)) catch |err| switch (err) {
             error.Full => self.dropEvent(),
         };
+    }
+
+    /// The number of what the helper says until it is told `taken`; 0 of anything else.
+    fn numberOf(r: control.Reply) u64 {
+        return switch (r) {
+            inline .link_requested, .hold_ended => |e| e.n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => 0,
+        };
+    }
+
+    /// What the helper said as `n` is nothing the engine takes: it is told so, for it would say it
+    /// again.
+    fn neverTaken(self: *HelperDriver, locked_w: ?*Watched, n: u64) void {
+        self.dropEvent();
+        if (locked_w) |w| if (n != 0) self.tellTaken(w, n);
+    }
+
+    /// The engine has what a helper said, or will never take it: the helper that said it is told, on
+    /// the monitor's connection. With none open, it says it again once one is, and is told then.
+    fn engineHas(ctx: *anyopaque, said: driver_mod.Said) void {
+        const self = of(ctx);
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(@backingInt(said.computer)) orelse return;
+        if (w.generation == said.helper_gen) self.tellTaken(w, said.n);
+    }
+
+    /// The caller holds `watch_mutex`. The socket never waits.
+    fn tellTaken(self: *HelperDriver, w: *Watched, n: u64) void {
+        const fd = w.fd orelse return;
+        var buf: [64]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{{\"taken\":{{\"n\":{d}}}}}\n", .{n}) catch return;
+        const sent = socket.sendSome(fd, line) catch 0;
+        if (sent != line.len) {
+            self.closeWatched(w);
+            return self.wakeMonitor();
+        }
+        w.unanswered += 1;
     }
 
     /// Keeps `seen` as the latest set of the helper the monitor watches, when it is that one.
@@ -2934,6 +3004,71 @@ pub const HelperDriver = struct {
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(@backingInt(seen.computer)) orelse return;
         if (w.generation == seen.helper_gen) w.listeners = seen.*;
+    }
+
+    /// Has the monitor ask the watched helper of computer `id` whether it holds the computer paused.
+    fn lookAt(self: *HelperDriver, id: u64) void {
+        {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            const w = self.watchedOf(id) orelse return;
+            w.look = true;
+        }
+        self.wakeMonitor();
+    }
+
+    /// Asks the helper of `w` its `status`, with why it paused the computer, when it is to be asked
+    /// and can be: once it answered all it was asked before, so that a refusal is known for the
+    /// answer to this. The caller holds `watch_mutex`.
+    fn askStatus(self: *HelperDriver, w: *Watched) void {
+        if (!w.look or w.asked or w.resume_out or w.silent or w.unanswered > 0) return;
+        const fd = w.fd orelse return;
+        const line: []const u8 = if (w.says_no_why) status_line else status_why_line;
+        const sent = socket.sendSome(fd, line) catch 0;
+        if (sent != line.len) return self.closeWatched(w);
+        w.look = false;
+        w.asked = true;
+        w.resume_since = false;
+    }
+
+    /// The helper of `w` answered its `status` on the monitor's connection: that it holds the
+    /// computer paused is told, and nothing else. The caller holds `watch_mutex`, so that a resume
+    /// begins either after what this puts in the sink, which the engine then takes while the resume
+    /// holds the computer, or before it, and the answer is asked for again.
+    fn statusSeen(self: *HelperDriver, w: *Watched, generation: u64, phase: control.Phase, fault: []const u8) void {
+        if (!w.asked) return;
+        w.asked = false;
+        if (w.resume_since) {
+            w.look = true;
+            return;
+        }
+        if (generation != w.generation) return;
+        switch (phase) {
+            .paused => {},
+            .waiting, .holding, .booted, .exited => return,
+        }
+        const sink = self.sink orelse return;
+        const cause: ?api.PauseCause = if (fault.len == 0) null else if (std.mem.eql(u8, fault, "no_space")) .disk_full else .disk_failed;
+        sink.observe(.{ .computer_paused = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation, .cause = cause } }) catch |err| switch (err) {
+            // A pause always finds its computer's place.
+            error.Full => self.dropEvent(),
+        };
+    }
+
+    /// Resumes computer `id`. An answer of its helper's from before the resume says nothing of the
+    /// computer from here on, and none is asked for until the resume is answered or given up.
+    fn resumeComputer(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Outcome {
+        self.resumeOut(id, true);
+        defer self.resumeOut(id, false);
+        return self.simple(client, id, .@"resume");
+    }
+
+    fn resumeOut(self: *HelperDriver, id: u64, out: bool) void {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(id) orelse return;
+        w.resume_out = out;
+        if (out) w.resume_since = true;
     }
 
     /// Hands the engine again the latest set of listeners computer `id`'s watched helper
@@ -3509,6 +3644,7 @@ pub const HelperDriver = struct {
                     w.fd = fresh;
                     w.len = 0;
                     w.unanswered = hello_lines;
+                    w.look = true;
                     // Who it is, while the connection stands.
                     if (peer.Peer.of(fresh, sys.geteuid())) |process| {
                         if (w.process) |*old| old.close();
@@ -3521,6 +3657,7 @@ pub const HelperDriver = struct {
 
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
+                self.askStatus(w);
                 if (w.fd) |fd| {
                     fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
                     at[n] = i;
@@ -3699,18 +3836,12 @@ pub const HelperDriver = struct {
         var buf: [socket.path_len_max + 1]u8 = undefined;
         const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
         const conn = socket.connectStarted(path) catch return null;
-        // After `ping`, the helper tells again of every request it holds: asks are raised again
-        // whenever the monitor comes back.
-        const hello = ping_line ++ "{\"ask_again\":{}}\n";
         const sent = !conn.pending and socket.peerIs(conn.fd, sys.geteuid()) and
             (socket.sendSome(conn.fd, hello) catch 0) == hello.len;
         if (sent) return conn.fd;
         sys.close(conn.fd);
         return null;
     }
-
-    /// The lines `connectTo` sends, each of which the helper answers.
-    const hello_lines = 2;
 
     /// Tells the engine that it reaches the helper of `w`, on a new connection or after it was away:
     /// the answers it has not confirmed are sent to it now.
@@ -3737,14 +3868,27 @@ pub const HelperDriver = struct {
             defer used.wipe(&self.scratch);
             if (control_json.parseTracked(control.Reply, buf[0..nl], &self.scratch, &used)) |r| {
                 switch (r) {
-                    // What it was asked last is answered: it is there.
-                    .ok, .err, .status, .preview_opened => {
-                        w.unanswered -|= 1;
-                        if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
-                    },
+                    // The answer to `status_why`, when it was asked: what was asked before it is
+                    // answered, and what is asked after it is a `ping` or a `taken`, which none
+                    // refuses. An older helper is asked `status` from then on.
+                    .err => |e| if (w.asked) {
+                        w.asked = false;
+                        switch (e.code) {
+                            .bad_command => if (!w.says_no_why) {
+                                w.says_no_why = true;
+                                w.look = true;
+                            },
+                            .frame_too_long, .refused, .failed => {},
+                        }
+                    } else self.answered(w),
+                    .ok, .preview_opened => self.answered(w),
+                    // Not one of `unanswered`: no other question waits for it.
+                    .status => |s| self.statusSeen(w, s.generation, s.phase, s.fault),
                     .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
                 }
                 self.deliverUnasked(w.computer, w, r);
+                // An answer that could not be written ended the connection, and this line's buffer.
+                if (w.fd == null) return;
             } else |err| switch (err) {
                 error.Invalid => self.dropEvent(),
             }
@@ -3755,6 +3899,13 @@ pub const HelperDriver = struct {
         if (w.len == buf.len) self.closeWatched(w);
     }
 
+    /// One of the lines sent on the monitor's connection is answered. What the helper was asked last
+    /// is answered: it is there.
+    fn answered(self: *HelperDriver, w: *Watched) void {
+        w.unanswered -|= 1;
+        if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
+    }
+
     fn closeWatched(self: *HelperDriver, w: *Watched) void {
         if (w.fd) |fd| sys.close(fd);
         w.fd = null;
@@ -3763,6 +3914,7 @@ pub const HelperDriver = struct {
         w.len = 0;
         w.next_life_ns = 0;
         w.unanswered = 0;
+        w.asked = false;
     }
 
     /// Lets go of the claim under way of a helper no longer watched.
@@ -3790,6 +3942,18 @@ pub const HelperDriver = struct {
         w.* = .{};
     }
 };
+
+/// The computer that the operation behind `effect` holds in the engine, when its helper may hold it
+/// paused once the operation ended.
+fn heldBy(effect: *const core.Effect) ?core.ids.ComputerId {
+    return switch (effect.*) {
+        inline .start_computer, .stop_computer, .pause_computer, .resume_computer, .restore_checkpoint, .create_checkpoint, .import_files => |*e| e.computer,
+        // A computer being made or dropped runs no helper, and none of these holds its computer.
+        .setup_computer, .drop_computer, .fork_computer => null,
+        .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => null,
+        .answer_ask, .attach_secret, .detach_secret, .delete_secret, .open_link, .open_port, .close_port => null,
+    };
+}
 
 /// What an import sent and left behind, as the protocol tells it: field by field, every field of
 /// the one named in the other.

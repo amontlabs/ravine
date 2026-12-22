@@ -711,7 +711,7 @@ fn expectRegistered(data: [:0]const u8, computer: u64) !void {
 fn client(r: *managed.Runner) !*control.Client {
     const cl = try gpa.create(control.Client);
     errdefer gpa.destroy(cl);
-    try cl.open(r.socketPath(), sys.geteuid(), 5000);
+    try cl.open(r.socketPath(), sys.geteuid(), contract_probe.answer_ms);
     return cl;
 }
 
@@ -770,8 +770,17 @@ fn readBlock(path: [:0]const u8, block: u64, out: *[storage.ext4.block_size]u8) 
 
 /// A monitor: a connection that sent `ping` and waits for what the helper sends unasked.
 fn monitor(r: *managed.Runner) !*control.Client {
+    return monitorWith(r, false);
+}
+
+/// `monitor`, of an engine that answers what the helper says once with `taken` when `numbered`.
+fn monitorWith(r: *managed.Runner, numbered: bool) !*control.Client {
     const cl = try client(r);
     errdefer closeClient(cl);
+    if (numbered) {
+        try cl.send(.numbered);
+        try expectOk(try cl.next());
+    }
     try cl.send(.ping);
     try expectOk(try cl.next());
     // A connection is a monitor once its ping's answer is sent, a moment after the peer may
@@ -1104,6 +1113,169 @@ fn caseLinkReachesMonitors(slot: usize) !void {
         else => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(@as(u64, 1), run.r.links.refused);
+    try run.stop();
+}
+
+/// What `mon` is told as it asks again, up to the answer: each event of the kinds a helper says
+/// once, in order, as `<kind> <what>;`.
+fn askedAgain(mon: *control.Client, out: []u8) ![]const u8 {
+    var numbers: [4]u64 = @splat(0);
+    return askedAgainWith(mon, out, &numbers);
+}
+
+/// `askedAgain`, with the number of each line that has one, in order.
+fn askedAgainWith(mon: *control.Client, out: []u8, numbers: *[4]u64) ![]const u8 {
+    var wr: std.Io.Writer = .fixed(out);
+    var n: usize = 0;
+    try mon.send(.ask_again);
+    while (true) switch (try mon.next()) {
+        .ok => return wr.buffered(),
+        .link_requested => |l| {
+            try wr.print("link {s};", .{l.url});
+            numbers[n] = l.n;
+            n += 1;
+        },
+        .port_finished => |p| try wr.print("port {d};", .{p.port_id}),
+        .hold_ended => |e| {
+            try wr.print("ended {s};", .{e.how});
+            numbers[n] = e.n;
+            n += 1;
+        },
+        .held => |h| try wr.print("held {s};", .{h.host}),
+        .listeners => {},
+        .yes_spent, .paused_by_fault, .status, .err, .preview_opened => return error.TestUnexpectedResult,
+    };
+}
+
+test "a link asked for and a request given up are told to each engine that asks until one has them, and once to one that knows no numbers" {
+    const hold = @import("boundary").hold;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    {
+        var b: sys.PathBuf = undefined;
+        var frame: [signin.browser.frame_max]u8 = undefined;
+        const fd = try io.socket.connect(try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()}));
+        defer sys.close(fd);
+        try io.socket.sendAll(fd, try signin.browser.encode(&frame, "https://example.com/login"));
+        // The links' thread closes its end once it is done with the frame.
+        _ = try hungUp(fd, 5000);
+    }
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    // Three requests are held; two are given up, and the program of one sends it again.
+    var held: [4]hold.Waiter = .{
+        .{ .fp = .ofConnection("api.example.com", 443) },
+        .{ .fp = .ofConnection("cdn.example.com", 443) },
+        .{ .fp = .ofConnection("www.example.com", 443) },
+        .{ .fp = .ofConnection("api.example.com", 443) },
+    };
+    for (held[0..3]) |*h| switch (try holds.admit(h, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    };
+    // Whatever the test finds, no thread of the runner is left with a waiter of this frame.
+    errdefer holds.endAll();
+    for (held[0..2]) |*h| {
+        const gone: hold.Outcome = holds.wait(h, std.math.maxInt(i64), {}, struct {
+            fn gone(_: void) bool {
+                return true;
+            }
+        }.gone, 1);
+        try testing.expectEqual(hold.Ended.closed, gone.refuse);
+    }
+    switch (try holds.admit(&held[3], .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    var buf: [512]u8 = undefined;
+    // The end of the request sent again is not told: it would close the line of the one held now.
+    const now = "held api.example.com;held www.example.com;";
+    const other = "held www.example.com;held api.example.com;";
+    const said = "link https://example.com/login;ended closed;";
+    var numbers: [2][4]u64 = @splat(@splat(0));
+    // An engine that read them and died before it saved them says nothing: the next is told.
+    for (&numbers) |*of| {
+        const mon = try monitorWith(run.r, true);
+        defer closeClient(mon);
+        const told = try askedAgainWith(mon, &buf, of);
+        try testing.expect(std.mem.startsWith(u8, told, said));
+        try testing.expect(std.mem.eql(u8, told[said.len..], now) or std.mem.eql(u8, told[said.len..], other));
+        try testing.expect(of[0] != 0 and of[1] != 0 and of[0] != of[1]);
+    }
+    try testing.expectEqual(numbers[0], numbers[1]);
+    {
+        const mon = try monitorWith(run.r, true);
+        defer closeClient(mon);
+        try mon.send(.{ .taken = .{ .n = numbers[0][0] } });
+        // What is said meanwhile on this connection comes before the answers.
+        _ = try askedAgainWith(mon, &buf, &numbers[1]);
+        const rest = try askedAgainWith(mon, &buf, &numbers[1]);
+        try testing.expect(std.mem.startsWith(u8, rest, "ended closed;held "));
+        try testing.expectEqual(numbers[0][1], numbers[1][0]);
+    }
+    // An engine from before numbers is told what is left, once, without one.
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    numbers[1] = @splat(9);
+    const told = try askedAgainWith(mon, &buf, &numbers[1]);
+    try testing.expect(std.mem.startsWith(u8, told, "ended closed;held "));
+    try testing.expectEqual(@as(u64, 0), numbers[1][0]);
+    const rest = try askedAgain(mon, &buf);
+    try testing.expect(std.mem.eql(u8, rest, now) or std.mem.eql(u8, rest, other));
+    holds.endAll();
+    try run.stop();
+}
+
+fn portFinished(r: *managed.Runner) bool {
+    r.ports.mutex.lock();
+    defer r.ports.mutex.unlock();
+    const p = r.ports.slots[0] orelse return false;
+    return p.finished.load(.acquire);
+}
+
+test "a callback port done while no engine is there is told to each that asks again until it is closed" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const port = try freeLoopbackPort();
+    var link_buf: [256]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
+    try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+    var buf: [512]u8 = undefined;
+    {
+        // One still open and waiting for its callback says nothing.
+        const mon = try monitor(run.r);
+        defer closeClient(mon);
+        try testing.expectEqualStrings("", try askedAgain(mon, &buf));
+    }
+    const browser = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer sys.close(browser);
+    io.socket.setTimeouts(browser, 5000);
+    var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(@as(c_int, 0), c.connect(browser, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var request: [256]u8 = undefined;
+    try io.socket.sendAll(browser, try std.fmt.bufPrint(&request, "GET /callback?code=1&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port}));
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!portFinished(run.r)) {
+        if (waited_us >= 5_000_000) return error.TestUnexpectedResult;
+        waited_us += backoffUs(&step_us, 5_000);
+    }
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    // The event itself may still be on its way as the first engine asks: it says the same.
+    for (0..2) |_| {
+        const told = try askedAgain(mon, &buf);
+        try testing.expect(told.len > 0);
+        try testing.expectEqual(told.len, "port 9;".len * std.mem.count(u8, told, "port 9;"));
+    }
+    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
+    // Closed for good: nothing is left to say of it.
+    try testing.expectEqualStrings("", try askedAgain(mon, &buf));
     try run.stop();
 }
 
@@ -2765,7 +2937,7 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
 
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.pauseOnFault();
     switch (try mon.next()) {
         .paused_by_fault => {},
@@ -2783,7 +2955,7 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     // A copy failed: the store takes no change until the computer goes on.
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.mutex.lock();
     run.r.pauseOnFault();
     run.r.mutex.unlock();
@@ -2796,9 +2968,66 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.stop();
 }
 
+fn expectFault(r: *managed.Runner, want: []const u8) !void {
+    const cl = try client(r);
+    defer closeClient(cl);
+    try cl.send(.status_why);
+    switch (try cl.next()) {
+        .status => |s| try testing.expectEqualStrings(want, s.fault),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// `status_why` says why a computer is paused for as long as it is paused for a disk fault, and for
+/// nothing else. `status` never does.
+/// Asks `status` as any engine does, and compares the line that comes back.
+fn expectStatusLine(r: *managed.Runner, want: []const u8) !void {
+    const cl = try client(r);
+    defer closeClient(cl);
+    try io.socket.sendAll(cl.fd, "{\"status\":{}}\n");
+    var line: [512]u8 = undefined;
+    var n: usize = 0;
+    while (n == 0 or line[n - 1] != '\n') {
+        const got = (try io.socket.recvSome(cl.fd, line[n..])) orelse return error.TestUnexpectedResult;
+        if (got == 0) return error.TestUnexpectedResult;
+        n += got;
+    }
+    try testing.expectEqualStrings(want, line[0..n]);
+}
+
+fn caseStatusSaysWhy(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const hook = &run.r.hook;
+    try expectFault(run.r, "");
+    try expectOk(try ask(run.r, .pause));
+    try expectFault(run.r, "");
+    try expectOk(try ask(run.r, .@"resume"));
+    for ([_]bool{ true, false, true }) |full| {
+        {
+            run.r.mutex.lock();
+            defer run.r.mutex.unlock();
+            // Met, and the machine not paused for it yet: it is as running as `status` says.
+            hook.fault(full);
+            try testing.expectEqual(control.Phase.booted, run.r.phase);
+            try testing.expectEqualStrings("", run.r.pausedFor());
+            run.r.pauseOnFault();
+        }
+        // Every byte an engine from before this reads: its reader takes no name it does not know.
+        try expectStatusLine(run.r, "{\"status\":{\"generation\":1,\"phase\":\"paused\",\"policy_epoch\":1}}\n");
+        try expectFault(run.r, if (full) "no_space" else "failed");
+        try expectOk(try ask(run.r, .@"resume"));
+        try expectFault(run.r, "");
+    }
+    try run.stop();
+}
+
 /// A copy that failed: the store takes no change, and the helper has the computer to pause.
 fn copyFailed(r: *managed.Runner) void {
-    r.hook.fault();
+    r.hook.fault(false);
     r.mutex.lock();
     r.pauseOnFault();
     r.mutex.unlock();
@@ -2953,7 +3182,7 @@ fn caseFaultPauseEndsHolds(slot: usize) !void {
         .parked => {},
         .go, .refuse => return error.TestUnexpectedResult,
     }
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.mutex.lock();
     run.r.pauseOnFault();
     run.r.mutex.unlock();
@@ -3054,7 +3283,13 @@ fn caseBoundaryLogLastCount(slot: usize) !void {
     out.budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 1, .lines_ns = 1 };
     _ = c.pthread_mutex_unlock(&out.mutex);
     for (0..3) |_| out.write("\"kind\":\"lookup\"", .{});
+    // Then calls that are written whatever the budget holds, past what one file does.
+    out.file_max = 2048;
+    for (0..40) |n| try testing.expect(out.put("\"kind\":\"service-call\",\"call\":{d}", .{n}));
+    var older_buf: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&older_buf, "{s}/boundary.log.1", .{w.dir()}));
     try run.stop();
+    try expectRegistered(w.data(), computer_id);
     var pb: sys.PathBuf = undefined;
     const text = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/boundary.log", .{w.dir()}), 1 << 20);
     defer gpa.free(text);
@@ -3088,7 +3323,7 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     // The pause's own gap is the disk tap's first line, which the observer never gave.
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     run.r.pauseOnFault();
     const link = run.r.link orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
@@ -3138,6 +3373,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseResumeAfterFault,
+        caseStatusSaysWhy,
         caseResumeRefusedAfterFault,
         caseResumeLateAfterFault,
         caseResumeFailedNobodyKnows,
@@ -3516,7 +3752,7 @@ test "a fault told as the computer was resumed is not told again when it is paus
         run.r.mutex.lock();
         defer run.r.mutex.unlock();
         run.r.hook.beginResume();
-        run.r.hook.fault();
+        run.r.hook.fault(false);
         run.r.tellUntold();
         try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
         // The resume is answered, and the computer runs, with a fault of its own to be paused for.
@@ -3533,7 +3769,7 @@ test "a fault told as the computer was resumed is not told again when it is paus
         else => return error.TestUnexpectedResult,
     }
     try expectOk(try ask(run.r, .@"resume"));
-    run.r.hook.fault();
+    run.r.hook.fault(false);
     switch (try mon.next()) {
         .paused_by_fault => {},
         else => return error.TestUnexpectedResult,

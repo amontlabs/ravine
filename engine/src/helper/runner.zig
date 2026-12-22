@@ -11,6 +11,7 @@
 //! - `managed_record`: the computer's lines sent to the engine's recorder, and the matcher's
 //!   opinions kept apart from them;
 //! - `serve`: the control socket served to every connection at once;
+//! - `owed`: what the helper says once, kept while no engine is there to take it;
 //! - `contract_probe`: the contract that socket keeps, run against the helper and the engine's
 //!   fake of it alike;
 //! - `process`: the program's own path, its libkrun, its stop signals and the console's pty.
@@ -20,6 +21,7 @@
 
 pub const process = @import("runner/process.zig");
 pub const serve = @import("runner/serve.zig");
+pub const owed = @import("runner/owed.zig");
 pub const prep = @import("runner/prep.zig");
 pub const managed = @import("runner/managed.zig");
 pub const managed_net = @import("runner/managed_net.zig");
@@ -30,6 +32,7 @@ pub const contract_probe = @import("runner/contract_probe.zig");
 test {
     _ = process;
     _ = serve;
+    _ = owed;
     _ = prep;
     _ = managed;
     _ = artifacts;

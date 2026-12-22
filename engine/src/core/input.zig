@@ -154,6 +154,15 @@ pub const ListenersSeen = struct {
     listeners: api.List(api.Listener, limits.listeners_per_computer),
 };
 
+/// The helper of generation `helper_gen` of `computer` answered that it holds the computer paused.
+/// `cause` is why it paused it by itself, as it says with the answer; null when it named none.
+pub const ComputerPaused = struct { computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause };
+
+/// Names what a helper says until it is told that the engine has it: the computer and the generation
+/// of the helper, and the number the helper gave it. It goes beside the observation, never into the
+/// log.
+pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 };
+
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {
     link_requested: AskedLink = 1,
@@ -165,6 +174,7 @@ pub const RawObservation = union(enum(u8)) {
     hold_ended: HoldEnded = 6,
     helper_listening: HelperListening = 7,
     listeners_seen: ListenersSeen = 8,
+    computer_paused: ComputerPaused = 9,
 };
 
 /// What a driver saw without being asked, once validated.
@@ -177,6 +187,7 @@ pub const Observation = union(enum(u8)) {
     hold_ended: HoldEnded = 6,
     helper_listening: HelperListening = 7,
     listeners_seen: ListenersSeen = 8,
+    computer_paused: ComputerPaused = 9,
 };
 
 pub const Clock = struct { awake_ns: u64 };
@@ -263,6 +274,7 @@ fn observedInto(o: *const RawObservation, out: *Body) ValidationError!void {
         .yes_spent => |y| dst.* = .{ .yes_spent = y },
         .hold_ended => |e| dst.* = .{ .hold_ended = e },
         .helper_listening => |l| dst.* = .{ .helper_listening = l },
+        .computer_paused => |p| dst.* = .{ .computer_paused = p },
         .listeners_seen => |*l| dst.* = .{ .listeners_seen = l.* },
     }
 }
@@ -368,7 +380,7 @@ fn check(body: *const Body, comptime verify_callback_port: bool) ValidationError
                     if (try callbackPortWith(url, .any) != l.callback_port) return error.InvalidInput;
                 }
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .computer_paused => {},
             .listeners_seen => |*l| {
                 const ports = l.listeners.checkedSlice() orelse return error.InvalidInput;
                 // Lowest first, each once: a listener is told apart by its port alone.

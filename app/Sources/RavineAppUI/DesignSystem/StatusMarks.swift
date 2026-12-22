@@ -1,11 +1,13 @@
+import RavineAppCore
 import RavineClient
 import SwiftUI
 
 // MARK: - Computer state
 
 extension ComputerState {
-    /// The state in plain words, shown beside the mark and read by VoiceOver.
-    var title: String {
+    /// The state in plain words, shown beside the mark and read by VoiceOver. `cause` is why it is
+    /// paused, when nobody asked for it.
+    func title(_ cause: PauseCause?) -> String {
         switch self {
         case .settingUp: "Setting up"
         case .stopped: "Stopped"
@@ -13,7 +15,7 @@ extension ComputerState {
         case .running: "Running"
         case .stopping: "Stopping"
         case .pausing: "Pausing"
-        case .paused: "Paused"
+        case .paused: DesignCopy.StateWord.paused(cause)
         case .resuming: "Resuming"
         case .dropping: "Dropping"
         case .restoring: "Restoring"
@@ -22,12 +24,49 @@ extension ComputerState {
     }
 }
 
+extension DesignCopy.StateWord {
+    /// Paused, and why when nobody asked for it.
+    static func paused(_ cause: PauseCause?) -> String {
+        switch cause {
+        case .diskFull: pausedDiskFull
+        case .diskFailed: pausedDiskFailed
+        case nil: paused
+        }
+    }
+}
+
+extension ComputerState {
+    /// The state in few words, for a narrow place beside its mark: the mark's two bars say that it is
+    /// paused, and the words why. What is written so gives `workbenchWord` as its tooltip and to
+    /// VoiceOver.
+    func wordBesideMark(_ cause: PauseCause?) -> String {
+        guard self == .paused, let cause else { return workbenchWord(cause) }
+        return switch cause {
+        case .diskFull: DesignCopy.StateWord.diskFull
+        case .diskFailed: DesignCopy.StateWord.diskFailed
+        }
+    }
+}
+
+extension ComputerRow {
+    /// Its state in the workbench's words, with why it is paused when nobody asked for it.
+    var stateWord: String { state.workbenchWord(pauseCause) }
+    var stateWordBesideMark: String { state.wordBesideMark(pauseCause) }
+}
+
+extension FleetComputerSummary {
+    var stateWord: String { state.workbenchWord(pauseCause) }
+    var stateWordBesideMark: String { state.wordBesideMark(pauseCause) }
+}
+
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are
 /// paused, a hollow ring is stopped, a broken ring is not observed, and a ring with a pulsing
 /// center is a change in progress.
 /// Under Reduce Motion the center stays lit and does not pulse.
 struct ComputerStatusMark: View {
     let state: ComputerState
+    /// Why it is paused, when nobody asked for it.
+    let cause: PauseCause?
     /// Writes the state's name beside the mark.
     var showsTitle: Bool = false
 
@@ -41,15 +80,15 @@ struct ComputerStatusMark: View {
             mark
                 .frame(width: side, height: side)
             if showsTitle {
-                Text(state.title)
+                Text(state.title(cause))
                     .font(.ravine(.small))
                     .foregroundStyle(state == .running ? palette.ink : palette.ink2)
                     .lineLimit(1)
             }
         }
-        .help(state.title)
+        .help(state.title(cause))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(state.title)
+        .accessibilityLabel(state.title(cause))
     }
 
     @ViewBuilder private var mark: some View {

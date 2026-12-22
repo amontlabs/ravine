@@ -421,6 +421,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else if (vault_keychain) |*k| k else &io.keychain.system;
     const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = chosen, .keychain = kc, .managed_by_app = run.managed_by_app }) catch |err| {
         say("ravine-engine: {s}", .{failureName(err)});
+        switch (err) {
+            error.VersionUnsupported => if (loop.store_mod.newerFormat(&io.sys.real, dir)) |newer| {
+                say("ravine-engine: a newer Ravine wrote this data ({t} format {d}, and this one reads up to {d}). Open it with that version or a later one.", .{ newer.what, newer.format, newer.reads() });
+            },
+            else => {},
+        }
         // The vault says why it did not hand the values back.
         if (vault) |*v| switch (v.problem) {
             .none => {},

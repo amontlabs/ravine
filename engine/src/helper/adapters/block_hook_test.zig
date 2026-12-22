@@ -217,17 +217,17 @@ test "what a command says of a fault while the worker makes a change waits for n
     // As in the middle of a change: the worker has the lock, and none of these asks for it.
     r.hook.mutex.lock();
     defer r.hook.mutex.unlock();
-    r.hook.fault();
+    r.hook.fault(false);
     try testing.expectEqual(@as(u32, 1), r.hook.faults());
     r.hook.beginResume();
     // The copy of a change that came before the resume fails now: the answer leaves it.
-    r.hook.fault();
+    r.hook.fault(false);
     r.hook.unpause();
     try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(u32, 2), r.hook.faults());
     // Refused after a fault of its own: paused for one or the other, and counted once.
     r.hook.beginResume();
-    r.hook.fault();
+    r.hook.fault(false);
     r.hook.stayPaused();
     try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(u32, 3), r.hook.faults());
@@ -1033,4 +1033,49 @@ test "a computer that goes on is not paused for the fault it was resumed from, a
     r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 8 * bs, bs));
     try testing.expect(r.hook.pausedByFault());
+}
+
+test "a disk with no room and another failure are told apart, each until the computer goes on" {
+    var r: Rig = undefined;
+    try r.init(64, true);
+    defer r.deinit();
+    const Why = bh.Hook.Why;
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.sim.fault = .{ .at = r.sim.op_calls[@backingInt(sio.Op.write)] + 1, .op = .write, .effect = .no_space };
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // Another met while it stands is not a second one, and takes nothing back of the first.
+    r.hook.fault(false);
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // The next, once the computer went on, is of its own kind.
+    r.hook.beginResume();
+    r.hook.unpause();
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.hook.fault(false);
+    try testing.expectEqual(Why.failed, r.hook.faultWhy());
+    // So is one met before a resume is answered, whatever the resume was from.
+    r.hook.beginResume();
+    r.hook.fault(true);
+    r.hook.unpause();
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    r.hook.beginResume();
+    r.hook.fault(false);
+    r.hook.unpause();
+    try testing.expectEqual(Why.failed, r.hook.faultWhy());
+    // A disk that runs out of room while the computer is paused for another failure says so.
+    r.hook.fault(true);
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // A resume refused, though a change came meanwhile, leaves it paused for what it was.
+    r.hook.beginResume();
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 2 * bs, bs));
+    try r.done(.write, 2 * bs, bs, true);
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.hook.stayPaused();
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    r.hook.unpause();
+    // A flush of the disk that fails says the same as a copy.
+    r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
+    var taken: [delta.moments_max]u64 = undefined;
+    try testing.expectError(error.NoSpace, r.hook.flushDisk(&taken));
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
 }

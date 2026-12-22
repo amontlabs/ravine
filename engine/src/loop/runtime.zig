@@ -172,7 +172,31 @@ pub const Runtime = struct {
     /// durable: the record catches up from the ring, from the last event each scope holds,
     /// before the next input is taken. The ring holds two inputs' events, so nothing is lost.
     record_behind: bool = false,
+    /// What helpers said that the engine has, by the names they gave it.
+    had: Had = .{},
     stats: Stats = .{},
+
+    /// The last names given to `fromHelper` that the engine is done with. A helper that did not hear
+    /// so, its connection lost, says the same again: a link answered since is not shown again.
+    const Had = struct {
+        names: [room]input.Said = undefined,
+        len: usize = 0,
+        next: usize = 0,
+
+        /// More than the helpers that lost their connections at once are likely to say again.
+        const room = 256;
+
+        fn holds(h: *const Had, said: input.Said) bool {
+            for (h.names[0..h.len]) |x| if (std.meta.eql(x, said)) return true;
+            return false;
+        }
+
+        fn add(h: *Had, said: input.Said) void {
+            h.names[h.next] = said;
+            h.next = (h.next + 1) % room;
+            h.len = @max(h.len, if (h.next == 0) room else h.next);
+        }
+    };
 
     pub const Stats = struct {
         inputs_flushed: u64 = 0,
@@ -200,6 +224,7 @@ pub const Runtime = struct {
         rt.clock_due = null;
         rt.crash_after_flushes = opts.crash_after_flushes;
         rt.record_behind = false;
+        rt.had = .{};
         rt.stats = .{};
         rt.dir = try datadir.openWithSys(ops, opts.data);
         errdefer rt.dir.release();
@@ -547,6 +572,47 @@ pub const Runtime = struct {
         };
         try rt.applyInput(&in, null, sink);
         try rt.publish(sink);
+    }
+
+    /// Takes in what a helper says until it is told that the engine has it (`helper_runner.owed`).
+    /// Returns whether it is to be told now: what it said is in the log, was there already, or will
+    /// never be taken. False when it cannot be taken yet, for the vault's gate or the state its
+    /// computer is in: the helper says it again.
+    pub fn fromHelper(rt: *Runtime, observation: input.RawObservation, said: input.Said, sink: anytype) InputError!bool {
+        if (rt.had.holds(said)) return true;
+        var raw: input.Raw = .{ .observation = observation };
+        if (!rt.vaultComplete() and inputs.dropWhileGated(&raw)) {
+            rt.stats.gated += 1;
+            return false;
+        }
+        const fate: core.Fate = fate: {
+            switch (inputs.redactObservation(&rt.vault, &raw)) {
+                .keep => {},
+                .drop => {
+                    rt.stats.dropped += 1;
+                    break :fate .settled;
+                },
+            }
+            const in = input.validate(&raw) catch |err| switch (err) {
+                error.InvalidInput, error.InvalidHost, error.VersionUnsupported => break :fate .settled,
+            };
+            const fate = core.fateOf(rt.store.state, &in.body.observation);
+            switch (fate) {
+                .now => {
+                    try rt.applyInput(&in, null, sink);
+                    try rt.publish(sink);
+                },
+                .later, .settled => {},
+            }
+            break :fate fate;
+        };
+        switch (fate) {
+            .later => return false,
+            .now, .settled => {
+                rt.had.add(said);
+                return true;
+            },
+        }
     }
 
     /// Stages one part of an extension's install or enable, made by the engine from a manifest it
@@ -1283,6 +1349,40 @@ test "a Keychain that refuses or is locked fails the add before the core sees it
         .refused, .registered => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(@as(usize, 1), c.kc.count());
+}
+
+test "what a helper says is told taken once it is in the log, never before, and changes nothing said again" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    _ = try c.accepted(.{ .computers = .{ .start = .{ .computer = main } } });
+    try c.drive();
+    const gen = callerRow(c, main).helper_gen;
+    const link: input.RawObservation = .{ .link_requested = .{ .computer = main, .helper_gen = gen, .url = try api.Url.init("https://example.com/login") } };
+    const said: input.Said = .{ .computer = main, .helper_gen = gen, .n = 1 };
+    // The machine stops before the slot is durable: nothing is told, and the next engine takes it.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .crash };
+    try testing.expectError(error.WriteFailed, c.rt.fromHelper(link, said, c.sink()));
+    try restartAfterCrash(c);
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    try testing.expect(try c.rt.fromHelper(link, said, c.sink()));
+    try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
+    // The word was lost with the engine: its log has the link.
+    try restartAfterCrash(c);
+    try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
+    try testing.expect(try c.rt.fromHelper(link, said, c.sink()));
+    try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
+    // The word was lost with the connection, and the link answered meanwhile: it is not asked again.
+    _ = try c.accepted(.{ .links = .{ .deny = .{ .link = c.rt.state().links.items[0].id } } });
+    try testing.expect(try c.rt.fromHelper(link, said, c.sink()));
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    // The program asks for the same link once more: it is another one.
+    var next = said;
+    next.n = 2;
+    try testing.expect(try c.rt.fromHelper(link, next, c.sink()));
+    try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
 }
 
 test "an add whose item is written and whose slot is lost leaves the value searched for, and the call sent again adds it" {

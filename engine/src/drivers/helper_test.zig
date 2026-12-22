@@ -247,7 +247,7 @@ const Seen = struct {
     fn exitOf(s: *const Seen, computer: u64) ?u32 {
         for (s.all()) |o| switch (o) {
             .computer_exited => |e| if (e.computer == cid(computer)) return e.helper_gen,
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         };
         return null;
     }
@@ -256,9 +256,21 @@ const Seen = struct {
     fn exited(s: *const Seen, computer: u64, gen: u32) bool {
         for (s.all()) |o| switch (o) {
             .computer_exited => |e| if (e.computer == cid(computer) and e.helper_gen == gen) return true,
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         };
         return false;
+    }
+
+    /// The last pause seen of `computer`.
+    fn pausedOf(s: *const Seen, computer: u64) ?core.input.ComputerPaused {
+        var last: ?core.input.ComputerPaused = null;
+        for (s.all()) |o| switch (o) {
+            .computer_paused => |p| if (p.computer == cid(computer)) {
+                last = p;
+            },
+            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+        };
+        return last;
     }
 
     /// How many times `computer`'s helper was said to be reached.
@@ -266,7 +278,7 @@ const Seen = struct {
         var n: usize = 0;
         for (s.all()) |o| switch (o) {
             .helper_listening => |l| n += @intFromBool(l.computer == cid(computer)),
-            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen, .computer_paused => {},
         };
         return n;
     }
@@ -278,7 +290,7 @@ const Seen = struct {
             .listeners_seen => |l| if (l.computer == cid(computer)) {
                 last = l;
             },
-            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .computer_paused => {},
         };
         return last;
     }
@@ -291,6 +303,7 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d.outcome,
+            .said => {},
             .observation => |o| seen.add(o),
         };
         waited_us += backoffUs(&step_us, 2_000);
@@ -300,12 +313,16 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
 }
 
 /// Waits until `want` holds of what the sink handed out, taking every observation into `seen`.
+fn isPaused(s: *const Seen) bool {
+    return s.pausedOf(1) != null;
+}
+
 fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !void {
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
-            .driver => {},
+            .driver, .said => {},
             .observation => |o| seen.add(o),
         };
         if (want(seen)) return;
@@ -390,6 +407,20 @@ const Fake = struct {
     waiting_statuses: u32 = 0,
     /// It says it stops, and runs on.
     ignores_stop: bool = false,
+    /// Where its computer is once it booted, and the disk fault it is paused for, if any.
+    phase: control.Phase = .booted,
+    fault: []const u8 = "",
+    /// It pauses the computer when asked to, and its answer is lost with the connection.
+    loses_pause: bool = false,
+    /// It keeps its answer to the monitor's next `status`, as it is then, or to the next resume,
+    /// which it carries out, until `sendHeld`.
+    holds_status: bool = false,
+    /// It is from before `status_why`: it refuses it, and its `status` says nothing of a fault.
+    says_no_why: bool = false,
+    holds_resume: bool = false,
+    held_fd: ?sys.Fd = null,
+    held_line: [256]u8 = undefined,
+    held_len: usize = 0,
 
     // What the helper was asked.
     counts: std.EnumArray(CommandTag, usize) = .initFill(0),
@@ -734,6 +765,17 @@ const Fake = struct {
         };
     }
 
+    /// Its answer to `status`, with `fault` as why it is paused. The mutex is held.
+    fn where(f: *Fake, fault: []const u8) control.Reply {
+        const gen = leasedGeneration(f.data, f.id) orelse return .{ .err = .{ .code = .failed } };
+        const phase = phase: {
+            if (f.waiting_statuses == 0) break :phase f.phase;
+            f.waiting_statuses -= 1;
+            break :phase .waiting;
+        };
+        return .{ .status = .{ .generation = gen, .phase = phase, .policy_epoch = if (f.policy) |p| p.epoch else 1, .fault = fault } };
+    }
+
     /// Records `cmd` and answers it; true when the helper then exits.
     fn handle(f: *Fake, fd: sys.Fd, cmd: control.Command) bool {
         f.mutex.lock();
@@ -745,14 +787,12 @@ const Fake = struct {
                 e.* = fd;
                 break;
             },
-            .status => r = if (leasedGeneration(f.data, f.id)) |gen|
-                .{ .status = .{ .generation = gen, .phase = phase: {
-                    if (f.waiting_statuses == 0) break :phase .booted;
-                    f.waiting_statuses -= 1;
-                    break :phase .waiting;
-                }, .policy_epoch = if (f.policy) |p| p.epoch else 1 } }
-            else
-                .{ .err = .{ .code = .failed } },
+            .status => r = f.where(""),
+            // A helper from before `status_why` does not know it.
+            .status_why => r = if (f.says_no_why) .{ .err = .{ .code = .bad_command } } else f.where(switch (f.phase) {
+                .paused => f.fault,
+                .waiting, .holding, .booted, .exited => "",
+            }),
             .apply_policy => |a| {
                 r = f.apply_reply;
                 switch (r) {
@@ -825,8 +865,24 @@ const Fake = struct {
                 @memcpy(f.fork_dir[0..k.dest_dir.len], k.dest_dir);
                 f.fork_dir_len = k.dest_dir.len;
             },
-            .pause => r = f.pause_reply,
-            .@"resume", .connect, .stop, .lifeline, .register_launch, .answer, .ask_again => {},
+            .pause => {
+                r = f.pause_reply;
+                switch (r) {
+                    .ok => f.phase = .paused,
+                    else => {},
+                }
+                if (f.loses_pause) {
+                    _ = c.shutdown(fd, 2);
+                    return false;
+                }
+            },
+            .@"resume" => {
+                f.phase = .booted;
+                f.fault = "";
+            },
+            // A helper from before numbers: it says each thing once, with none.
+            .numbered, .taken => r = .{ .err = .{ .code = .bad_command } },
+            .connect, .stop, .lifeline, .register_launch, .answer, .ask_again => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -835,15 +891,57 @@ const Fake = struct {
                 return false;
             },
         };
+        const keeps = switch (cmd) {
+            .status, .status_why => f.holds_status and f.isEventsLocked(fd),
+            .@"resume" => f.holds_resume,
+            else => false,
+        };
+        if (keeps) {
+            @memcpy(f.held_line[0..line.len], line);
+            f.held_len = line.len;
+            f.held_fd = fd;
+            f.holds_status = false;
+            f.holds_resume = false;
+            return false;
+        }
         socket.sendAll(fd, line) catch |err| switch (err) {
             error.SendFailed => f.troubles += 1,
         };
         return switch (cmd) {
             .stop => !f.ignores_stop,
-            .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
+            .ping, .status, .status_why, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
+            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again, .numbered, .taken => false,
             .open_forward, .open_preview, .open_keyed_preview => false,
         };
+    }
+
+    /// The computer's disk is full: the helper pauses it, and tells who listens.
+    fn pauseForFault(f: *Fake, fault: []const u8) void {
+        {
+            f.mutex.lock();
+            defer f.mutex.unlock();
+            f.phase = .paused;
+            f.fault = fault;
+        }
+        f.emit(.paused_by_fault) catch |err| switch (err) {
+            // With no engine there, it told nobody.
+            error.NoListener, error.TooLong, error.BadText => {},
+        };
+    }
+
+    fn holdsAnswer(f: *Fake) bool {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        return f.held_fd != null;
+    }
+
+    /// Sends the answer it kept.
+    fn sendHeld(f: *Fake) !void {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        const fd = f.held_fd orelse return error.TestUnexpectedResult;
+        f.held_fd = null;
+        try socket.sendAll(fd, f.held_line[0..f.held_len]);
     }
 
     fn asked(f: *Fake, tag: CommandTag) usize {
@@ -1082,6 +1180,7 @@ fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d,
+            .said => {},
             .observation => {},
         };
         waited_us += backoffUs(&step_us, 2_000);
@@ -1903,7 +2002,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                         if (d.effect == one.id) answered[0] = true;
                         if (d.effect == two.id) answered[1] = true;
                     },
-                    .observation => {},
+                    .observation, .said => {},
                 };
                 waited_us += backoffUs(&step_us, 2_000);
             }
@@ -2878,11 +2977,10 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
             try testing.expectEqual(@as(u64, 2), f.fork_id);
 
-            try f.emit(.paused_by_fault);
-            var waited_us: u64 = 0;
-            var step_us: u64 = 250;
-            while (b.driver.fault_pauses.load(.acquire) == 0 and waited_us < 2_000_000) waited_us += backoffUs(&step_us, 2_000);
-            try testing.expectEqual(@as(usize, 1), b.driver.fault_pauses.load(.acquire));
+            f.pauseForFault("no_space");
+            try waitSeen(b.sink, &b.seen, isPaused);
+            const p = b.seen.pausedOf(1) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(api.PauseCause.disk_full, p.cause);
         }
 
         // B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline
@@ -2935,7 +3033,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                         .helper_listening => |l| {
                             if (@backingInt(l.computer) == 4 and l.helper_gen == 6) n += 1;
                         },
-                        .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+                        .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen, .computer_paused => {},
                     };
                     return n;
                 }
@@ -3250,7 +3348,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                     for (s.all()) |o| switch (o) {
                         .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
                         .port_finished => |p| port = port or @backingInt(p.port) == 12,
-                        .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+                        .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
                     };
                     return link and port and s.listenersOf(4) != null;
                 }
@@ -3981,7 +4079,7 @@ fn isReachedAt(comptime id: u64) fn (*const Seen) bool {
         fn reached(s: *const Seen) bool {
             for (s.all()) |o| switch (o) {
                 .helper_listening => |l| if (l.computer == cid(id)) return true,
-                .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+                .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen, .computer_paused => {},
             };
             return false;
         }
@@ -4212,7 +4310,7 @@ test "a deletion some of whose holders are done when the driver is let go answer
     ender.join();
     while (b.sink.take()) |p| switch (p) {
         .driver => |d| try testing.expect(d.effect != deletion.id),
-        .observation => {},
+        .observation, .said => {},
     };
     try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
 
@@ -4875,4 +4973,236 @@ test "a start given up before its helper took the computer ends that helper" {
     const lives = c.kill(pid, @fromBackingInt(0)) == 0;
     if (lives) _ = c.kill(pid, c.SIG.KILL);
     try testing.expect(!lives);
+}
+
+fn waitFor(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!done(ctx)) {
+        if (waited_us >= 10_000_000) return error.TestUnexpectedResult;
+        waited_us += backoffUs(&step_us, 2_000);
+    }
+}
+
+fn statusAsked(f: *Fake) bool {
+    return f.asked(.status_why) >= 1;
+}
+
+/// No effect is under way: what comes after its result was done too.
+fn idle(d: *HelperDriver) bool {
+    d.mutex.lock();
+    defer d.mutex.unlock();
+    for (d.busy) |e| if (e != null) return false;
+    return true;
+}
+
+/// The helper of computer 1 answered its last `status`, and is not to be asked another.
+fn asksNothing(d: *HelperDriver) bool {
+    d.watch_mutex.lock();
+    defer d.watch_mutex.unlock();
+    for (&d.watched) |*w| if (w.used and w.computer == 1) return !w.look and !w.asked;
+    return false;
+}
+
+const resume_1: core.Effect = .{ .resume_computer = .{ .computer = @fromBackingInt(1) } };
+
+test "a computer its helper paused for a full disk is seen paused, with why" {
+    for ([_]struct { []const u8, ?api.PauseCause, bool }{
+        .{ "no_space", .disk_full, false },
+        .{ "failed", .disk_failed, false },
+        // A newer helper's word for it.
+        .{ "worn_out", .disk_failed, false },
+        // An older helper names none, and is asked `status` once it refused to say why.
+        .{ "no_space", null, true },
+    }) |case| {
+        const fault, const cause, const older = case;
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        {
+            f.mutex.lock();
+            defer f.mutex.unlock();
+            f.says_no_why = older;
+        }
+        b.sink.setLive(&.{cid(1)});
+        try waitFor(&f, statusAsked);
+        try testing.expect(b.seen.pausedOf(1) == null);
+        f.pauseForFault(fault);
+        try waitSeen(b.sink, &b.seen, isPaused);
+        const p = b.seen.pausedOf(1) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(core.input.ComputerPaused{ .computer = cid(1), .helper_gen = 1, .cause = cause }, p);
+        if (older) try testing.expect(f.asked(.status) > 0);
+    }
+}
+
+test "a computer paused while no engine was there is seen paused by the next one" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    // The engine ends, and the disk fills before the next one starts.
+    const config = b.driver.config;
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    b.driver.deinit();
+    b.driver = try HelperDriver.init(testing.allocator, config);
+    f.pauseForFault("no_space");
+    b.driver.driver().attach(b.sink);
+    b.driver.driver().setView(b.world.view());
+    try waitSeen(b.sink, &b.seen, isPaused);
+    try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
+}
+
+test "a pause whose answer is lost, though it was done, is seen" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    try waitFor(&f, statusAsked);
+    f.loses_pause = true;
+    try testing.expectEqual(.gave_up, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
+    b.seen = .{};
+    try waitSeen(b.sink, &b.seen, isPaused);
+    try testing.expectEqual(null, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
+}
+
+test "a status older than a resume changes nothing, and is asked again" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    try waitFor(&f, statusAsked);
+    // The helper answers that the computer is paused, and the answer is on its way as a resume is
+    // asked and done.
+    {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        f.holds_status = true;
+    }
+    f.pauseForFault("no_space");
+    try waitFor(&f, Fake.holdsAnswer);
+    const before = f.asked(.status_why);
+    try testing.expectEqual(ok, try b.run(resume_1));
+    try testing.expectEqual(before, f.asked(.status_why));
+    try f.sendHeld();
+    const Again = struct { f: *Fake, before: usize };
+    try waitFor(Again{ .f = &f, .before = before }, struct {
+        fn done(a: Again) bool {
+            return a.f.asked(.status_why) > a.before;
+        }
+    }.done);
+    try testing.expectEqual(ok, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
+    try waitSeen(b.sink, &b.seen, isPaused);
+    // Paused by you, and not for the disk: the answer from before the resume was never told.
+    for (b.seen.all()) |o| switch (o) {
+        .computer_paused => |p| try testing.expectEqual(null, p.cause),
+        else => {},
+    };
+}
+
+test "a pause that no thread took has the helper asked again, after its result" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    try waitFor(&f, statusAsked);
+    // The engine took a pause of yours, and the disk fills before the driver is handed it: the
+    // engine lets go of what the helper says, since the pause holds the computer.
+    f.pauseForFault("no_space");
+    try waitFor(b.driver, idle);
+    try waitSeen(b.sink, &b.seen, isPaused);
+    try waitFor(b.driver, asksNothing);
+    while (b.sink.take()) |_| {}
+    b.seen = .{};
+    const row = rowOf(.{ .pause_computer = .{ .computer = cid(1) } });
+    const gpa = b.driver.gpa;
+    b.driver.gpa = testing.failing_allocator;
+    b.driver.driver().issue(&row, b.sink);
+    b.driver.gpa = gpa;
+    // The failure puts the row back to running: only a pause seen after it shows it paused.
+    switch (b.sink.take() orelse return error.TestUnexpectedResult) {
+        .driver => |d| try testing.expectEqual(Outcome{ .failed = .failed }, d.outcome),
+        .observation, .said => return error.TestUnexpectedResult,
+    }
+    try waitSeen(b.sink, &b.seen, isPaused);
+}
+
+test "no status is asked while a resume is out, and one is asked once it is answered" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    try waitFor(&f, statusAsked);
+    f.pauseForFault("no_space");
+    try waitSeen(b.sink, &b.seen, isPaused);
+    // The connection, the start's end and the pause each had it asked: the last answer is in too.
+    const Port = struct {
+        fn at(comptime port: u64) fn (*const Seen) bool {
+            return struct {
+                fn has(s: *const Seen) bool {
+                    for (s.all()) |o| switch (o) {
+                        .port_finished => |p| if (@backingInt(p.port) == port) return true,
+                        else => {},
+                    };
+                    return false;
+                }
+            }.has;
+        }
+    };
+    try waitFor(b.driver, idle);
+    try f.emit(.{ .port_finished = .{ .port_id = 49 } });
+    try waitSeen(b.sink, &b.seen, Port.at(49));
+    try waitFor(b.driver, asksNothing);
+    while (b.sink.take()) |_| {}
+    b.seen = .{};
+    {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        f.holds_resume = true;
+    }
+    const before = f.asked(.status_why);
+    const row = rowOf(resume_1);
+    b.driver.driver().issue(&row, b.sink);
+    try waitFor(&f, Fake.holdsAnswer);
+    // The computer runs, and its disk is full again at once, before the resume is answered.
+    f.pauseForFault("no_space");
+    const Looks = struct { d: *HelperDriver };
+    try waitFor(Looks{ .d = b.driver }, struct {
+        fn done(l: Looks) bool {
+            l.d.watch_mutex.lock();
+            defer l.d.watch_mutex.unlock();
+            const w = for (&l.d.watched) |*w| {
+                if (w.used and w.computer == 1) break w;
+            } else return false;
+            return w.look and w.resume_out;
+        }
+    }.done);
+    // Two whole turns of the monitor, each woken and ended by a line of the helper's.
+    for (0..2) |n| {
+        try f.emit(.{ .port_finished = .{ .port_id = 50 + n } });
+        try if (n == 0) waitSeen(b.sink, &b.seen, Port.at(50)) else waitSeen(b.sink, &b.seen, Port.at(51));
+    }
+    try testing.expectEqual(before, f.asked(.status_why));
+    try testing.expect(b.seen.pausedOf(1) == null);
+    try f.sendHeld();
+    try waitSeen(b.sink, &b.seen, isPaused);
+    try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
 }

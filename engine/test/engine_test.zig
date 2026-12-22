@@ -335,8 +335,9 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 2..10 are older formats before v11; 13 is a later format. Format 11 is migrated on load.
-    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 13 }) |format| {
+    // 2..10 are older formats before v11; one past the newest is a later format. Format 11 is
+    // migrated on load, and 12 is the one written with no computer paused for its disk.
+    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, core.codec.state_format_version + 1 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -347,7 +348,7 @@ test "a saved state of a later or an earlier format is refused by name" {
         const p = try tmp.sub(&buf, "engine/state.a");
         const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
         defer gpa.free(bytes);
-        try std.testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, bytes[8..10], .little));
+        try std.testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, bytes[8..10], .little));
         std.mem.writeInt(u16, bytes[8..10], format, .little);
         core.codec.resealState(bytes);
         {
@@ -1303,10 +1304,10 @@ test "Hello.versions negotiates highest shared version across live clients and f
     const refused = try cl8.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 5000, .last = 5010 } } });
     try testing.expectEqual(api.Reply{ .refused = .version_unsupported }, refused);
 
-    // 3. Non-overlapping breaking versions ([7], [10]) fail closed with error.VersionUnsupported.
+    // 3. Non-overlapping breaking versions ([7], [11]) fail closed with error.VersionUnsupported.
     try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{7} }));
-    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
-    try testing.expectError(error.VersionUnsupported, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{11} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{11} }));
 }
 
 test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 while preserving computers, checkpoints, history, and secrets" {
@@ -1350,7 +1351,7 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
         try sys.writeFileAtomic(try tmp.sub(&pbuf, "engine"), "log", "");
     }
 
-    // Boot Engine on the v11 state file: migrates to v12 and keeps everything intact!
+    // Boot Engine on the v11 state file: migrates to today's format and keeps everything intact!
     {
         const r = try support.Running.start(gpa, opts);
         defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
@@ -1373,8 +1374,87 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
         var pbuf: sys.PathBuf = undefined;
         const migrated = try sys.readFileAlloc(gpa, try tmp.sub(&pbuf, "engine/state.b"), core.codec.state_size_max);
         defer gpa.free(migrated);
-        try testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, migrated[8..10], .little));
+        try testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, migrated[8..10], .little));
     }
+}
+
+test "a computer its helper paused is told with why to a client that knows it, and paused alone, with no reading again, to an older one" {
+    var tmp = try support.TmpDir.make("eng-paused");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer cl.close();
+    try testing.expectEqual(@as(u16, 10), cl.negotiatedVersion());
+    const comp = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("work"), .network_mode = .limited } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+
+    const Way = struct { offered: []const u16, version: u16, cause: ?api.PauseCause };
+    const ways = [_]Way{
+        .{ .offered = &.{10}, .version = 10, .cause = .disk_full },
+        .{ .offered = &.{ 8, 9 }, .version = 9, .cause = null },
+        .{ .offered = &.{8}, .version = 8, .cause = null },
+    };
+    var followers: [ways.len]*client_mod.Follower = undefined;
+    for (&followers, ways) |*f, way| {
+        f.* = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = way.offered });
+        try testing.expectEqual(way.version, f.*.negotiatedVersion());
+    }
+    defer for (followers) |f| f.close();
+    const gen = followers[0].view().computers.items[0].helper_gen;
+    try mock.observe(.{ .computer_paused = .{ .computer = comp, .helper_gen = gen, .cause = .disk_full } });
+    for (followers, ways) |f, way| {
+        for (0..40) |_| {
+            switch (try f.poll(200)) {
+                .resynced => return error.TestUnexpectedResult,
+                .events, .none => {},
+            }
+            if (f.view().computers.items[0].state == .paused) break;
+        }
+        try testing.expectEqual(api.ComputerState.paused, f.view().computers.items[0].state);
+        try testing.expectEqual(way.cause, f.view().computers.items[0].pause_cause);
+    }
+
+    // What each reads says the same: the whole state, the list of computers and one of them.
+    for (ways) |way| {
+        const reader = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = way.offered });
+        defer reader.close();
+        const snap = (try reader.snapshot()).ok;
+        defer gpa.destroy(snap);
+        try testing.expectEqual(way.cause, snap.computers.items[0].pause_cause);
+        const list = try reader.readReply(&.{ .computers = .list });
+        defer gpa.destroy(list);
+        try testing.expectEqual(api.ComputerState.paused, list.computers_list.rows.items[0].state);
+        try testing.expectEqual(way.cause, list.computers_list.rows.items[0].pause_cause);
+        const one = try reader.readReply(&.{ .computers = .{ .get = .{ .computer = comp } } });
+        defer gpa.destroy(one);
+        try testing.expectEqual(way.cause, one.computers_get.pause_cause);
+    }
+
+    // An event version 8 has not reaches a client of version 9 as it reaches one of today's.
+    _ = try accepted(try cl.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 4000, .last = 4010 } } }));
+    for (followers[0..2]) |f| {
+        for (0..40) |_| {
+            switch (try f.poll(200)) {
+                .resynced => return error.TestUnexpectedResult,
+                .events, .none => {},
+            }
+            if (f.view().port_grants.len == 1) break;
+        }
+        try testing.expectEqual(@as(u16, 1), f.view().port_grants.len);
+    }
+
+    // It is resumed as one you paused, and says no more why it was.
+    _ = try accepted(try cl.call(&.{ .computers = .{ .@"resume" = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+    const snap = (try cl.snapshot()).ok;
+    defer gpa.destroy(snap);
+    try testing.expectEqual(api.ComputerState.running, snap.computers.items[0].state);
+    try testing.expectEqual(null, snap.computers.items[0].pause_cause);
 }
 
 test "protocol v8 follower stays live without ProtocolViolation across preview port open, state transitions, and close" {

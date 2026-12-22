@@ -66,7 +66,7 @@ import Testing
             #"{"seq":\#(op),"ends_input":true,"event":{"kind":"files_imported","data":{"computer":3,"op":\#(op),"spec":{"source":"/a/build","dest":"build","include_ignored":false,"include_env":false,"https_remotes":false},"outcome":{"kind":"done"},"summary":null}}}"#
         }
         func ignored(_ more: String) throws -> [Bool] {
-            try FollowResult.decodeEvents(json(#"{"v":9,"events":[\#(line(4)),\#(line(5))]\#(more)}"#)).map {
+            try FollowResult.decodeEvents(json(#"{"v":10,"events":[\#(line(4)),\#(line(5))]\#(more)}"#)).map {
                 guard case .filesImported(let e) = $0.event else { return false }
                 return e.ignoredFolder
             }
@@ -76,7 +76,7 @@ import Testing
     }
 
     @Test func theImportOperationKindDecodes() throws {
-        let row = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":9,"id":4,"computer":2,"kind":"import_files"}"#))
+        let row = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":10,"id":4,"computer":2,"kind":"import_files"}"#))
         #expect(row.kind == .importFiles)
     }
 

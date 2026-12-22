@@ -379,7 +379,11 @@ enum RecordLineWords {
             if let verdict = text("verdict") {
                 out = out + " \(["allow": "allowed", "deny": "denied"][verdict] ?? plain(verdict))"
             }
-            if text("by") == "you" {
+            // A call refused whatever the rules say was not refused by the rule, or the person, that
+            // let it go on: the reason says what did.
+            if text("verdict") == "refused", let why = text("why") {
+                out = out + ", \(plain(why))"
+            } else if text("by") == "you" {
                 out = out + " by you"
             } else if let rule = text("rule") {
                 out = out + " by \(name: rule)"

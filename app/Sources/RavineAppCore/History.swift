@@ -264,7 +264,7 @@ public enum HistoryBuilder {
                 let before = states.removeValue(forKey: c)
                 if before == .settingUp { return make(.lifecycle, c, "Setup failed for \(name(c))") }
                 return make(.lifecycle, c, "Dropped \(name(c))")
-            case .computerState(let c, let state):
+            case .computerState(let c, let state, let cause):
                 let before = states[c]
                 states[c] = state
                 // Nothing is said of a state whose state before is not known, or that follows
@@ -274,6 +274,9 @@ public enum HistoryBuilder {
                 case (.starting, .running): return make(.lifecycle, c, "Started \(name(c))")
                 case (.resuming, .running): return make(.lifecycle, c, "Resumed \(name(c))")
                 case (.pausing, .paused): return make(.lifecycle, c, "Paused \(name(c))")
+                // Nobody asked for it: its disk was full or failed, or a pause came too late for
+                // its answer.
+                case (.running, .paused): return make(.lifecycle, c, "Paused \(name(c))\(cause.map { ": \(UserText.why($0))" } ?? "")")
                 case (.stopping, .stopped): return make(.lifecycle, c, "Stopped \(name(c))")
                 case (_, .notObserved): return make(.lifecycle, c, "Lost sight of \(name(c))")
                 default: return nil

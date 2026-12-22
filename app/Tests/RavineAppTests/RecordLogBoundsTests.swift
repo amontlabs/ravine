@@ -49,7 +49,7 @@ import Testing
             raw: raw)
     }
 
-    static func unreadable(_ seq: UInt64?, after: UInt64? = nil, ordinal: Int = 0, text: String = "{\"v\":9}") -> UnreadableRecordLine {
+    static func unreadable(_ seq: UInt64?, after: UInt64? = nil, ordinal: Int = 0, text: String = "{\"v\":10}") -> UnreadableRecordLine {
         UnreadableRecordLine(seq: seq, after: after, ordinal: ordinal, raw: text, reason: "RecordLine: no prev")
     }
 

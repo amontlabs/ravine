@@ -43,6 +43,7 @@ enum Wire {
                     "hosts": c.hosts, "read_hosts": c.readHosts,
                     "ask_unlisted": c.askUnlisted, "ask_revision": c.askRevision,
                     "services": c.services.map { ["port": $0.port, "name": $0.name, "grant": $0.grant] as [String: Any] },
+                    "pause_cause": c.pauseCause.map { $0.rawValue as Any } ?? NSNull(),
                 ] as [String: Any]
             },
             "secrets": p.secrets.map { ["id": $0.id, "name": $0.name, "hosts": $0.hosts] as [String: Any] },
