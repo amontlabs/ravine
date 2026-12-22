@@ -766,7 +766,8 @@ private enum SpineModelBuilder {
         fallbackNowNs: Int64? = nil
     ) -> OpticalSpineModel {
         // Only fall back to wall-clock time when a brand-new computer has neither lines nor
-        // checkpoints yet (bucketed to 10s so view re-evaluations never bust StrataKey).
+        // checkpoints yet, in steps of 10s: the spine starts there, and draws every image again
+        // when its start moves.
         let emptyFallbackNowNs = fallbackNowNs ?? ((GrainBenchClock.nowNs() / 10_000_000_000) * 10_000_000_000)
         let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
         let chain = Array(ancestors.reversed()) + [computer.id]
@@ -850,9 +851,8 @@ private enum SpineModelBuilder {
         let isLive = computer.state != .stopped
         let lastObserved = [ownFeed.log.lines.last?.timeNs, marks.last?.createdAtNs, ownStartNs]
             .compactMap { $0 }.max() ?? t0Ns
-        // Keep `t1Ns` purely data-derived so SwiftUI re-renders never churn `StrataKey`.
-        // `OpticalSpineCanvasNSView.resolvedTimeBounds` advances the live right edge strictly
-        // on its throttled `scheduleLiveRefresh` cadence (`0.5s..60s`).
+        // The newest moment the data holds. `OpticalSpineCanvasNSView` moves the live end past it
+        // to its own clock's now, each time it is handed a model and on its own refresh.
         let t1Ns = max(lastObserved, t0Ns &+ 60_000_000_000)
 
         let verifyFailSeq = ownFeed.verifyFailure?.seq
