@@ -261,11 +261,12 @@ final class FleetHarness {
             #expect(try Data(contentsOf: registry.fileURL) == old)
             #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
 
-            // The name could not be flushed: the save says so, and the next one does it all again.
+            // The name could not be flushed: the server is in the list, and the next save flushes it again.
             let name = Flushes(failing: 2)
             registry.flush = name.flush
-            #expect(throws: HostRegistryError.self) { try registry.add(mini, nowNs: 20) }
-            #expect(name.seen.last == folder.lastPathComponent)
+            #expect(try registry.add(mini, nowNs: 20).map(\.name) == ["devbox", "mini"])
+            #expect(name.seen.count == 2 && name.seen.last == folder.lastPathComponent)
+            #expect(try registry.load().map(\.name) == ["devbox", "mini"])
             let again = Flushes(failing: nil)
             registry.flush = again.flush
             try registry.noteSeen(name: "devbox", nowNs: 30)

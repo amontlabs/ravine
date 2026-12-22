@@ -148,8 +148,8 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
 
 /// The remote hosts the app and `ravine` share, in `{data}/hosts.json`:
 /// `{"v":1,"hosts":[{"name":…,"ssh_target":…,"remote_data_dir":…,"added_at_ns":…,"last_seen_ns":…}]}`.
-/// Every write replaces the file whole (`rename`), mode 0600, so a reader never sees half of it, and
-/// is on the disk before it is said to be done, so a power cut leaves the old list or the new one.
+/// Every write replaces the file whole (`rename`), mode 0600, its bytes on the disk first: a reader
+/// never sees half of it, and a power cut leaves the old list or the new one.
 public struct HostRegistry: Sendable {
     public let fileURL: URL
 
@@ -295,12 +295,13 @@ public struct HostRegistry: Sendable {
             unlink(temp)
             throw .writeFailed(failure)
         }
-        // The file's new name is an entry of the directory. When it cannot be put on the disk the
-        // list may be the old one after a power cut: the next save writes it all again.
+        // The list is the new one from here on, for the app and for `ravine`. Its name is an entry of
+        // the directory: when that cannot be put on the disk the save is done all the same, a power
+        // cut can bring the old list back, and the next save flushes the directory again.
         let folder = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard folder >= 0 else { throw .writeFailed(why()) }
+        guard folder >= 0 else { return }
         defer { _ = Darwin.close(folder) }
-        guard flush(folder) else { throw .writeFailed(why()) }
+        _ = flush(folder)
     }
 
     private static func write(_ data: Data, to fd: Int32) -> Bool {
