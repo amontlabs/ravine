@@ -212,6 +212,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let chapterMenuOpen = false;
   let transcriptOpen = false;
   let fsQuietTimer = 0;
+  // Whether the keyboard was the last to move the focus. Only then do the controls it is on stay over a fullscreen
+  // film: a click, or a focus the page gives, does not hold them.
+  let keyboardFocus = false;
 
   let chapterButtons: HTMLButtonElement[] = [];
   let transcriptLineButtons: { btn: HTMLButtonElement; start: number; end: number }[] = [];
@@ -330,7 +333,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         state === 'playing' &&
         !scrubbing &&
         !chapterMenuOpen &&
-        !stage.querySelector('[data-stage-controls]')?.contains(document.activeElement)
+        !(keyboardFocus && controlsEl?.contains(document.activeElement))
       ) {
         stage.classList.add('is-fs-quiet');
       }
@@ -404,8 +407,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       hideSubtitle();
       closeChapterMenu();
     }
-    if (focusLeaves) toggleBtn?.focus();
+    if (focusLeaves) {
+      keyboardFocus = false;
+      toggleBtn?.focus();
+    }
     if (next === 'ended' && focusInsideStage) {
+      keyboardFocus = false;
       const target = nextBtn && !nextBtn.hidden ? nextBtn : workshopLink;
       target?.focus();
     }
@@ -557,6 +564,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         titleSpan.textContent = s.title;
         btn.append(timeSpan, titleSpan);
         btn.addEventListener('click', () => {
+          keyboardFocus = false;
           closeChapterMenu(chapterMenu.contains(document.activeElement));
           seek(s.start);
           if (state !== 'playing') play();
@@ -1320,7 +1328,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const focused = document.activeElement === nextBtn;
     select(next, { autoplay: true });
     // Between the two films the stage is idle for a moment, so the start itself does not see this button.
-    if (focused) toggleBtn?.focus();
+    if (focused) {
+      keyboardFocus = false;
+      toggleBtn?.focus();
+    }
   });
 
   ccBtn?.addEventListener('click', () => {
@@ -1379,8 +1390,18 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const onFsActivity = () => {
     if (stage.classList.contains('is-fullscreen')) scheduleFsQuiet();
   };
-  stage.addEventListener('pointermove', onFsActivity);
-  stage.addEventListener('pointerdown', onFsActivity);
+  const onFsPointer = () => {
+    keyboardFocus = false;
+    onFsActivity();
+  };
+  stage.addEventListener('pointermove', onFsPointer);
+  stage.addEventListener('pointerdown', onFsPointer);
+  // Heard before the key acts, wherever the focus is: hidden controls come back first.
+  const onFsKey = (event: KeyboardEvent) => {
+    if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey) keyboardFocus = true;
+    onFsActivity();
+  };
+  document.addEventListener('keydown', onFsKey, true);
 
   // Chapter menu interactions
   chapterBtn?.addEventListener('click', (event) => {
@@ -1393,6 +1414,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (!chapterMenuOpen) return;
     if (event.key === 'Escape') {
       event.preventDefault();
+      keyboardFocus = true;
       closeChapterMenu(true);
     } else if (event.key === 'Tab') closeChapterMenu();
   });
@@ -1402,6 +1424,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const idx = chapterButtons.indexOf(document.activeElement as HTMLButtonElement);
     if (event.key === 'Escape') {
       event.preventDefault();
+      keyboardFocus = true;
       closeChapterMenu(true);
     } else if (event.key === 'Tab') {
       // Not prevented: the browser moves on from the button.
@@ -1623,7 +1646,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   stage.addEventListener('keydown', (event) => {
-    onFsActivity();
     handleShortcut(event, event.target as HTMLElement | null);
   });
 
@@ -1807,6 +1829,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
       document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('keydown', onFsKey, true);
       document.removeEventListener('keydown', onDocKeyDown);
       document.removeEventListener('visibilitychange', onVisibility);
     },

@@ -706,6 +706,219 @@ describe('live trilogy stage', () => {
   });
 });
 
+// In fullscreen the controls and the pointer go after a moment without use, and stay for a keyboard moving through them.
+describe('the controls over a fullscreen film', () => {
+  let shown: Element | null = null;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    shown = null;
+    Reflect.deleteProperty(document, 'fullscreenEnabled');
+    Reflect.deleteProperty(document, 'fullscreenElement');
+    Reflect.deleteProperty(HTMLElement.prototype, 'requestFullscreen');
+  });
+
+  const open = () => {
+    Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, value: true });
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => shown });
+    Object.defineProperty(HTMLElement.prototype, 'requestFullscreen', {
+      configurable: true,
+      value(this: HTMLElement) {
+        shown = this;
+        document.dispatchEvent(new Event('fullscreenchange'));
+        return Promise.resolve();
+      },
+    });
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const audio = document.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    vi.spyOn(audio, 'play').mockImplementation(() => Promise.resolve());
+    vi.spyOn(audio, 'pause').mockImplementation(() => {});
+    const controller = mountStage(document.body)!;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const q = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+    const stage = q('[data-video-stage]');
+    const focused = () => (document.activeElement ?? document.body) as HTMLElement;
+    const key = (name: string) => {
+      const target = focused();
+      const event = new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      // A browser clicks the button that Enter or Space is pressed on.
+      if ((name === 'Enter' || name === ' ') && target.tagName === 'BUTTON' && !event.defaultPrevented) target.click();
+    };
+    return {
+      controller,
+      audio,
+      q,
+      stage,
+      focused,
+      key,
+      /** Tab moves the focus to `el`. */
+      tabTo: (el: HTMLElement) => {
+        key('Tab');
+        el.focus();
+      },
+      click: (el: HTMLElement) => {
+        el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        el.focus();
+        el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+        el.click();
+      },
+      end: () => audio.dispatchEvent(new Event('ended')),
+      wait: () => vi.advanceTimersByTime(3000),
+      hidden: () => stage.classList.contains('is-fs-quiet'),
+    };
+  };
+  type Page = ReturnType<typeof open>;
+
+  const goFullAndPlay = (p: Page) => {
+    p.click(p.q('[data-video-play]'));
+    p.click(p.q('[data-stage-fullscreen]'));
+  };
+  const rows: Array<[string, (p: Page) => void]> = [
+    ['Play was clicked and F pressed', (p) => {
+      p.click(p.q('[data-video-play]'));
+      p.key('f');
+    }],
+    ['Enter was pressed on Play, then F', (p) => {
+      p.tabTo(p.q('[data-video-play]'));
+      p.key('Enter');
+      p.key('f');
+    }],
+    ['the end card moved on to the Technical overview', (p) => {
+      goFullAndPlay(p);
+      p.end();
+      p.click(p.q('[data-video-next]'));
+    }],
+    ['Replay was clicked', (p) => {
+      goFullAndPlay(p);
+      p.end();
+      p.click(p.q('[data-video-replay]'));
+    }],
+    ['a chapter was chosen with the mouse', (p) => {
+      goFullAndPlay(p);
+      p.click(p.q('[data-stage-chapter-btn]'));
+      p.click(document.querySelectorAll<HTMLElement>('.stage-chapter-item')[2]);
+    }],
+  ];
+  for (const [name, visit] of rows) {
+    it(`hides them after ${name}`, () => {
+      const p = open();
+      visit(p);
+      expect(p.stage.classList.contains('is-fullscreen')).toBe(true);
+      expect(p.stage.classList.contains('is-playing')).toBe(true);
+      expect(p.hidden()).toBe(false);
+      p.wait();
+      expect(p.hidden()).toBe(true);
+      p.controller.destroy();
+    });
+  }
+
+  it('keeps them for a keyboard moving through them, until the mouse is used', () => {
+    const p = open();
+    goFullAndPlay(p);
+    for (const control of ['[data-stage-toggle]', '[data-stage-speed]', '[data-stage-scrub]']) {
+      p.tabTo(p.q(control));
+      p.wait();
+      expect(p.hidden(), control).toBe(false);
+    }
+    // Acting on the control the keyboard is on leaves it there.
+    p.tabTo(p.q('[data-stage-speed]'));
+    p.key('Enter');
+    p.wait();
+    expect(p.hidden()).toBe(false);
+    // Escape takes the keyboard from the chapter menu back to its button.
+    p.tabTo(p.q('[data-stage-chapter-btn]'));
+    p.key('Enter');
+    p.key('Escape');
+    p.wait();
+    expect(p.hidden()).toBe(false);
+    p.stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true }));
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    p.tabTo(p.q('[data-stage-toggle]'));
+    p.click(p.q('[data-stage-cc]'));
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    p.controller.destroy();
+  });
+
+  it('brings them back before a key acts, wherever the focus is', () => {
+    const p = open();
+    goFullAndPlay(p);
+    const scrub = p.q('[data-stage-scrub]');
+    let seenHidden: boolean | null = null;
+    scrub.addEventListener('keydown', () => {
+      seenHidden = p.hidden();
+    });
+    p.click(scrub);
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    p.key('ArrowRight');
+    expect(seenHidden).toBe(false);
+    expect(p.hidden()).toBe(false);
+    // A click on the film leaves the focus on the page itself, outside the stage.
+    p.focused().blur();
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    p.key('m');
+    expect(p.hidden()).toBe(false);
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    p.controller.destroy();
+  });
+
+  it('over random use, hides them unless the keyboard put the focus on one', () => {
+    const controls = ['[data-stage-toggle]', '[data-stage-chapter-btn]', '[data-stage-speed]', '[data-stage-cc]', '[data-stage-mute]', '[data-stage-scrub]'];
+    for (let seed = 1; seed <= 200; seed++) {
+      let state = seed * 2654435761;
+      const random = (n: number) => {
+        state = (Math.imul(state ^ (state >>> 15), 2246822507) + 0x6d2b79f5) >>> 0;
+        return state % n;
+      };
+      const p = open();
+      goFullAndPlay(p);
+      // The reference: whether the keyboard was the last to put the focus where it is.
+      let byKeyboard = false;
+      const is = (name: string) => p.stage.classList.contains(`is-${name}`);
+      const menu = () => p.q('[data-stage-chapter-menu]');
+      const items = () => [...document.querySelectorAll<HTMLElement>('.stage-chapter-item')];
+      const trace: string[] = [];
+      for (let step = 0; step < 30; step++) {
+        const control = controls[random(controls.length)];
+        const moves: Array<[string, () => void]> = [];
+        if (!menu().hidden) {
+          const item = items()[random(items().length)];
+          moves.push(['Enter on a chapter', () => { item.focus(); p.key('Enter'); byKeyboard = false; }]);
+          moves.push(['click a chapter', () => { p.click(item); byKeyboard = false; }]);
+          moves.push(['Escape', () => { p.key('Escape'); byKeyboard = true; }]);
+          moves.push(['Tab from the menu', () => { p.key('Tab'); byKeyboard = true; }]);
+        } else if (is('ended')) {
+          const button = items().length && p.q('[data-video-next]').hidden ? '[data-video-replay]' : ['[data-video-replay]', '[data-video-next]'][random(2)];
+          moves.push([`click ${button}`, () => { p.click(p.q(button)); byKeyboard = false; }]);
+          moves.push([`Enter on ${button}`, () => { p.tabTo(p.q(button)); p.key('Enter'); byKeyboard = false; }]);
+        } else {
+          moves.push([`Tab to ${control}`, () => { p.tabTo(p.q(control)); byKeyboard = true; }]);
+          moves.push([`click ${control}`, () => { p.click(p.q(control)); byKeyboard = false; }]);
+          moves.push(['move the mouse', () => { p.stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true })); byKeyboard = false; }]);
+          moves.push(['Enter', () => { p.key('Enter'); }]);
+          moves.push(['a shortcut', () => { p.key(['k', 'm', 'c', 'ArrowRight'][random(4)]); }]);
+          if (is('playing')) moves.push(['the end', () => { p.end(); byKeyboard = false; }]);
+        }
+        const [name, move] = moves[random(moves.length)];
+        trace.push(name);
+        move();
+        // Long enough for a film's code to be given up on, which starts the wait again.
+        vi.advanceTimersByTime(20_000);
+        const inControls = p.q('[data-stage-controls]').contains(document.activeElement);
+        const expected = is('playing') && menu().hidden && !(byKeyboard && inControls);
+        expect(p.hidden(), `seed ${seed}: ${trace.join(', ')}`).toBe(expected);
+      }
+      p.controller.destroy();
+      vi.useRealTimers();
+    }
+  }, 60_000);
+});
+
 // A film's drawing code arrives over the network. These hold it back, so the wait can be looked at.
 describe('a walkthrough whose drawing code has not arrived', () => {
   type Code = { arrive(): void; fail(): void; requests: number };
