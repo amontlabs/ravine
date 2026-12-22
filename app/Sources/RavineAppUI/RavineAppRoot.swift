@@ -408,6 +408,10 @@ struct MenuBarWaiting: Equatable {
     }
 
     let count: Int
+    /// This Mac's links, which the panel lists one by one with their answers.
+    let links: [LinkRow]
+    /// This Mac's held requests, by computer.
+    let held: [UInt64: Int]
     /// This Mac's held requests, and what waits on every other server. This Mac's links are not
     /// here: the panel lists each with its answers.
     let places: [Place]
@@ -425,6 +429,10 @@ struct MenuBarWaiting: Equatable {
         }
         self.count = count
         self.places = places
+        // The last state read stays shown when the engine goes: nothing in it can be answered.
+        let answered = fleet.reachability(of: .local).isLive
+        links = answered ? fleet.local.projection?.links ?? [] : []
+        held = answered ? fleet.local.heldRequests : [:]
     }
 
     /// Beside the mark; nil while nothing waits.

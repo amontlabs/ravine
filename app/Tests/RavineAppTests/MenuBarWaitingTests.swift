@@ -49,4 +49,32 @@ import Testing
         #expect(MenuBarWaiting(fleet: h.fleet).places.map(\.host) == [.local])
         await h.cleanUp()
     }
+
+    /// The panel lists what the number counts: with this Mac's engine gone, no link or request of
+    /// it, though the last state the app read still holds both.
+    @Test func nothingOfAnEngineThatIsGoneIsListedAsWaiting() async throws {
+        let h = try FleetHarness(remotes: [:])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
+        let id = try #require(h.localEngine.currentState.computers.first?.id)
+        let link = try #require(h.localEngine.requestLink(id))
+        _ = h.localEngine.holdRequest(id, host: "api.github.com")
+        try await h.settle(.local, h.localEngine, "the link")
+        try await h.eventually("the held request") { h.fleet.pendingAsks.count == 1 }
+        let live = MenuBarWaiting(fleet: h.fleet)
+        #expect(live.links.map(\.id) == [link])
+        #expect(live.held == [id: 1])
+        #expect(live.badge == "2")
+
+        h.localEngine.crash()
+        try await h.eventually("the engine gone") { !h.fleet.reachability(of: .local).isLive }
+        #expect(h.fleet.local.projection?.links.count == 1)
+        let gone = MenuBarWaiting(fleet: h.fleet)
+        #expect(gone.badge == nil)
+        #expect(gone.links.isEmpty)
+        #expect(gone.held.isEmpty)
+        #expect(gone.places.isEmpty)
+        await h.cleanUp()
+    }
 }

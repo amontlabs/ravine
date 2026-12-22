@@ -20,9 +20,9 @@ struct MenuBarDeck: View {
     private static let computerLimit = 8
 
     var body: some View {
-        let links = store.projection?.links ?? []
         let peers = store.fleetSummary.computers
-        let places = MenuBarWaiting(fleet: fleet).places
+        let waiting = MenuBarWaiting(fleet: fleet)
+        let links = waiting.links, places = waiting.places
 
         VStack(alignment: .leading, spacing: 0) {
             connection
@@ -63,7 +63,7 @@ struct MenuBarDeck: View {
                 Hairline()
             }
 
-            computers(peers)
+            computers(peers, waiting: waiting)
             Hairline()
 
             HStack(spacing: 4) {
@@ -114,7 +114,7 @@ struct MenuBarDeck: View {
     }
 
     @ViewBuilder
-    private func computers(_ peers: [FleetComputerSummary]) -> some View {
+    private func computers(_ peers: [FleetComputerSummary], waiting: MenuBarWaiting) -> some View {
         if store.projection == nil {
             Text("Ravine is waiting for the engine.")
                 .font(.ravine(.small))
@@ -136,7 +136,10 @@ struct MenuBarDeck: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(peers.prefix(Self.computerLimit), id: \.id) { computer in
-                    DeckComputerRow(store: store, computer: computer) {
+                    DeckComputerRow(
+                        store: store, computer: computer, held: waiting.held[computer.id, default: 0],
+                        links: waiting.links.count { $0.computer == computer.id }
+                    ) {
                         shell.close()
                         fleet.select(host: .local)
                         store.openComputer(computer.id)
@@ -263,6 +266,9 @@ private struct DeckLinkRow: View {
 private struct DeckComputerRow: View {
     let store: RavineStore
     let computer: FleetComputerSummary
+    /// How many of its requests and links wait for an answer that can be given now.
+    let held: Int
+    let links: Int
     let open: @MainActor () -> Void
 
     /// The destructive action that waits for a confirmation in this row.
@@ -283,7 +289,7 @@ private struct DeckComputerRow: View {
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    ShellComputerAlerts(computer: computer, held: store.heldRequests[id, default: 0])
+                    ShellComputerAlerts(computer: computer, held: held, links: links)
                 }
                 Spacer(minLength: 8)
                 if busy {

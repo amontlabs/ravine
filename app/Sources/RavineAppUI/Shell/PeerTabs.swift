@@ -84,15 +84,14 @@ struct ShellAperture: View {
 
 struct ShellComputerAlerts: View {
     let computer: FleetComputerSummary
-    /// How many requests it holds for an answer.
+    /// How many of its requests and links wait for an answer.
     let held: Int
+    let links: Int
 
     var body: some View {
         HStack(spacing: 4) {
             if held > 0 { AlertChip(tone: .amber, text: "\(held) held") }
-            if computer.waitingLinkCount > 0 {
-                AlertChip(tone: .amber, text: computer.waitingLinkCount == 1 ? "1 link" : "\(computer.waitingLinkCount) links")
-            }
+            if links > 0 { AlertChip(tone: .amber, text: links == 1 ? "1 link" : "\(links) links") }
             if computer.recentRefusedCount > 0 { AlertChip(tone: .carmine, text: "\(computer.recentRefusedCount) refused") }
             if computer.hasRecentGap { AlertChip(tone: .amber, text: "gap") }
             if computer.hasVerifyFailure { AlertChip(tone: .carmine, text: "verify") }
