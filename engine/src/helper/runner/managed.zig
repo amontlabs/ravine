@@ -1317,89 +1317,69 @@ pub const Runner = struct {
         return .ok;
     }
 
+    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) control.Reply {
+        r.forkInto(target_id, dest_dir, if (fork_id != 0) fork_id else target_id) catch |err| return switch (err) {
+            error.Refused => refused,
+            error.Failed => failed,
+        };
+        return .ok;
+    }
+
     /// Forks checkpoint `target_id` into `dest_dir`: its disk, scrubbed of logins, and the
     /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
     /// so a disk in `dest_dir` never boots as its parent; anything that fails leaves `dest_dir`
     /// as it found it.
-    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) control.Reply {
-        if (!r.hook_ready) return failed;
-        const fid = if (fork_id != 0) fork_id else target_id;
+    fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) error{ Refused, Failed }!void {
+        if (!r.hook_ready) return error.Failed;
         var db: sys.PathBuf = undefined;
-        const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return refused;
+        const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return error.Refused;
         var dd: sys.PathBuf = undefined;
-        const dest_disk = sys.pathZ(&dd, "{s}/{s}", .{ dest_dir, storage.chain.disk_name }) catch return refused;
+        const dest_disk = sys.pathZ(&dd, "{s}/{s}", .{ dest_dir, storage.chain.disk_name }) catch return error.Refused;
         var tb: sys.PathBuf = undefined;
-        const dest_token = sys.pathZ(&tb, "{s}/fork.token", .{dest_dir}) catch return refused;
+        const dest_token = sys.pathZ(&tb, "{s}/fork.token", .{dest_dir}) catch return error.Refused;
         // Never over a disk that is there.
-        if (sys.stat(dest_disk)) |_| return refused else |err| switch (err) {
+        if (sys.stat(dest_disk)) |_| return error.Refused else |err| switch (err) {
             error.NotFound => {},
-            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return failed,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Failed,
         }
         var made_dir = true;
         sys.mkdirPrivate(dest) catch |err| switch (err) {
             // There already, with no disk in it: it stays as it is.
             error.WriteFailed => made_dir = false,
         };
-        var token_written = false;
-        const undo = struct {
-            fn f(dir_made: bool, token: bool, d: [:0]const u8, t: [:0]const u8) void {
-                if (token) sys.unlink(t) catch |err| switch (err) {
-                    error.WriteFailed => {},
-                };
-                if (dir_made) sys.rmdir(d) catch |err| switch (err) {
-                    error.WriteFailed => {},
-                };
-            }
-        }.f;
+        errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
         {
             // The store is the write hook's: no change lands while the fork reads it.
             r.hook.mutex.lock();
             defer r.hook.mutex.unlock();
-            const st = if (r.store) |*s| s else {
-                undo(made_dir, false, dest, dest_token);
-                return failed;
-            };
+            const st = if (r.store) |*s| s else return error.Failed;
             // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
-            const chain = storage.chain.Chain.load(st.s) catch {
-                undo(made_dir, false, dest, dest_token);
-                return failed;
-            };
+            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
             const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
                 std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
-            if (!known) {
-                undo(made_dir, false, dest, dest_token);
-                return refused;
-            }
-            storage.fork.make(st, .{ .checkpoint = target_id }, fid, &login_token_prefixes) catch {
-                undo(made_dir, false, dest, dest_token);
-                return failed;
-            };
+            if (!known) return error.Refused;
+            storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes) catch return error.Failed;
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
-        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fid)) catch {
-            undo(made_dir, false, dest, dest_token);
-            return failed;
-        };
-        const ok = blk: {
-            var raw: [8]u8 = undefined;
-            sys.randomBytes(&raw) catch break :blk false;
-            var token: [17]u8 = undefined;
-            lease.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
-            token[16] = '\n';
-            sys.writeFileAtomic(dest, "fork.token", &token) catch break :blk false;
-            token_written = true;
-            sys.rename(made, dest_disk) catch break :blk false;
-            break :blk true;
-        };
-        if (ok) return .ok;
+        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fork_id)) catch return error.Failed;
         // Left for the next start's cleanup when it cannot go now: an unrecorded fork is
         // removed then.
-        sys.unlink(made) catch |err| switch (err) {
+        errdefer sys.unlink(made) catch |err| switch (err) {
             error.WriteFailed => {},
         };
-        undo(made_dir, token_written, dest, dest_token);
-        return failed;
+        var raw: [8]u8 = undefined;
+        sys.randomBytes(&raw) catch return error.Failed;
+        var token: [17]u8 = undefined;
+        lease.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
+        token[16] = '\n';
+        sys.writeFileAtomic(dest, "fork.token", &token) catch return error.Failed;
+        errdefer sys.unlink(dest_token) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        sys.rename(made, dest_disk) catch return error.Failed;
     }
 };
 
