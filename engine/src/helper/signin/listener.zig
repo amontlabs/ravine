@@ -769,11 +769,17 @@ fn sendStatic(fd: Fd, response: []const u8, timeout_ms: u32) void {
     _ = c.shutdown(fd, c.SHUT.WR);
 }
 
-const response_400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_413 = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_410 = "HTTP/1.1 410 Gone\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nThis sign-in already ended\n";
+const response_400 = bare("400 Bad Request", "");
+const response_404 = bare("404 Not Found", "");
+const response_413 = bare("413 Content Too Large", "");
+const response_431 = bare("431 Request Header Fields Too Large", "");
+const response_410 = bare("410 Gone", "This sign-in already ended\n");
+
+/// An answer in plain text. A browser keeps none of them: it would keep a 410 for good, and show it
+/// in place of what answers at this address once the port is another program's.
+fn bare(comptime status: []const u8, comptime text: []const u8) []const u8 {
+    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, text.len, text });
+}
 
 test {
     _ = answer;

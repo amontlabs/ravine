@@ -1238,3 +1238,29 @@ test "a reply with no end is let go at its bound" {
     try testing.expectEqualStrings(answers.received_page, bytes[0..n]);
     try testing.expect(g.taken <= listener.reply_max and g.taken > listener.reply_max - 2 * 4096);
 }
+
+test "no answer of the listener is kept by a browser" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/callback", "st");
+    defer l.close();
+    var buf: [512]u8 = undefined;
+    const big = "GET /callback?state=st HTTP/1.1\r\nX: " ++ @as([listener.request_max]u8, @splat('x'));
+    var post: [256]u8 = undefined;
+    const long = try std.fmt.bufPrint(&post, "POST /callback?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Length: 999999\r\n\r\n", .{port});
+    const asked = [_]struct { u16, []const u8 }{
+        .{ 400, "garbage\r\n\r\n" },
+        .{ 404, "GET /favicon.ico HTTP/1.0\r\n\r\n" },
+        .{ 413, long },
+        .{ 431, big[0..listener.request_max] },
+        .{ 200, callback(&buf, port, "/callback", "code=1&state=st") },
+        // A browser keeps a 410 for good unless it is told not to, and shows it in place of
+        // whatever answers at the address later.
+        .{ 410, "GET / HTTP/1.0\r\n\r\n" },
+    };
+    for (asked) |case| {
+        const answer = try roundTrip(&l, false, port, case[1]);
+        try testing.expectEqual(case[0], answer.status);
+        try testing.expect(contains(answer.text(), "\r\nCache-Control: no-store\r\n"));
+    }
+}
