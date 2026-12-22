@@ -2848,7 +2848,7 @@ pub const Engine = struct {
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
-                if (host.as_text and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
+                if (host.text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
@@ -6507,7 +6507,7 @@ test "the index takes a checkpoint, goes back to one, and finds a computer's fir
     try std.testing.expectEqual(@as(?u64, null), only.parent);
     try std.testing.expectEqual(@as(u64, 0), only.restored_at);
     try std.testing.expectEqual(@as(?recorder.Located, null), p.index.added);
-    try std.testing.expectEqual(@as(?u64, null), p.index.restored_to);
+    try std.testing.expectEqual(@as(usize, 0), p.index.restored.items.len);
     // The engine's own `computer_added` line is the computer's first.
     try scope.append(t, "computer_added", engineSource(e), RawFields{ .text = "computer_id=80" });
     try scope.commit();
