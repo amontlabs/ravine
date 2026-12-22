@@ -263,7 +263,7 @@ private struct DeckComputerRow: View {
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    ShellComputerAlerts(computer: computer)
+                    ShellComputerAlerts(computer: computer, held: store.heldRequests[id, default: 0])
                 }
                 Spacer(minLength: 8)
                 if busy {

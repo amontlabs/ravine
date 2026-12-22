@@ -64,4 +64,25 @@ import Testing
         #expect(ExtensionsPanel.shownRow(selected: nil, rows: ["a"]) == "a")
         #expect(ExtensionsPanel.shownRow(selected: "b", rows: []) == nil)
     }
+
+    /// A request held by a computer that is not shown says so in the title bar and the switcher: it
+    /// waits only for a time.
+    @Test func aRequestHeldByAnotherComputerNeedsYou() async throws {
+        let h = Harness()
+        try await h.start()
+        let shown = try await h.setUpComputer("shown", mode: .limited)
+        let other = try await h.setUpComputer("other", mode: .limited)
+        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 0)
+        _ = h.engine.holdRequest(other, host: "registry.npmjs.org")
+        try await h.eventually("the held request") { h.store.heldRequests == [other: 1] }
+        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 1)
+        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: other) == 0)
+        let peers = h.store.fleetSummary.computers
+        #expect(PeerSwitcherLayer.orderedPeers(peers, held: h.store.heldRequests).map(\.name) == ["other", "shown"])
+        // One that needs you twice over counts once.
+        _ = h.engine.requestLink(other)
+        try await h.eventually("the link") { h.store.projection?.links.count == 1 }
+        #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 1)
+        await h.stop()
+    }
 }

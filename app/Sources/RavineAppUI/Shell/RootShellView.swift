@@ -400,7 +400,7 @@ private struct TopBar: View {
 
                 ComputerSwitcher(store: store, shell: shell, computer: active)
 
-                waitingPill(fleet, activeId: active.id)
+                waitingPill(activeId: active.id)
 
                 if let alias = active.sshAlias {
                     sshCopyButton(computer: active, alias: alias)
@@ -454,8 +454,8 @@ private struct TopBar: View {
     }
 
     @ViewBuilder
-    private func waitingPill(_ fleet: FleetSummary, activeId: UInt64) -> some View {
-        let otherPeers = fleet.otherPeersWaitingCount(excluding: activeId)
+    private func waitingPill(activeId: UInt64) -> some View {
+        let otherPeers = PeerSwitcherLayer.othersWaiting(in: store, excluding: activeId)
         if otherPeers > 0 {
             let spoken = otherPeers == 1
                 ? "1 other computer needs you"

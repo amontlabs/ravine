@@ -93,6 +93,13 @@ extension RavineStore {
         }
     }
 
+    /// How many requests each computer holds for an answer now; none for a computer that holds none.
+    var heldRequests: [UInt64: Int] {
+        (projection?.askLines ?? []).reduce(into: [:]) { counts, line in
+            if line.status == .held { counts[line.computer, default: 0] += 1 }
+        }
+    }
+
     /// Why the last action on `key` was not done, while none is under way on it: what a control
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey) -> String? {

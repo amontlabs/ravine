@@ -58,6 +58,16 @@ struct ComputerSwitcher: View {
     }
 }
 
+/// What waits for the owner, in words: `1 held request, 2 links`.
+enum WaitingWords {
+    static func of(held: Int, links: Int) -> String {
+        var parts: [String] = []
+        if held > 0 { parts.append(held == 1 ? "1 held request" : "\(held) held requests") }
+        if links > 0 { parts.append(links == 1 ? "1 link" : "\(links) links") }
+        return parts.joined(separator: ", ")
+    }
+}
+
 struct ShellAperture: View {
     let store: RavineStore
     let computer: FleetComputerSummary
@@ -74,9 +84,12 @@ struct ShellAperture: View {
 
 struct ShellComputerAlerts: View {
     let computer: FleetComputerSummary
+    /// How many requests it holds for an answer.
+    let held: Int
 
     var body: some View {
         HStack(spacing: 4) {
+            if held > 0 { AlertChip(tone: .amber, text: "\(held) held") }
             if computer.waitingLinkCount > 0 {
                 AlertChip(tone: .amber, text: computer.waitingLinkCount == 1 ? "1 link" : "\(computer.waitingLinkCount) links")
             }
@@ -90,19 +103,21 @@ struct ShellComputerAlerts: View {
 /// Compact mono flag badges matching `.flag.w`, `.flag.g`, `.flag.f` in `design/workbench/index.html`.
 struct SwitcherFlagBadges: View {
     let computer: FleetComputerSummary
+    /// How many requests it holds for an answer.
+    let held: Int
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         HStack(spacing: 4) {
-            if computer.waitingLinkCount > 0 {
-                Text(verbatim: "\(computer.waitingLinkCount)")
+            if held + computer.waitingLinkCount > 0 {
+                Text(verbatim: "\(held + computer.waitingLinkCount)")
                     .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.amber)
                     .padding(.horizontal, 4)
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.amberWash))
-                    .help(computer.waitingLinkCount == 1 ? "1 link waiting" : "\(computer.waitingLinkCount) links waiting")
+                    .help(WaitingWords.of(held: held, links: computer.waitingLinkCount))
             }
             if computer.hasRecentGap {
                 Text("gap")
@@ -148,20 +163,26 @@ struct PeerSwitcherLayer: View {
     private static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
     private static let visibleRows = 12
 
-    /// Sorts computers needing attention (waiting links, recent end gap, failed verify) first
+    /// Sorts computers needing attention (held requests, waiting links, recent end gap, failed verify) first
     /// while preserving relative order inside each group.
-    static func orderedPeers(_ peers: [FleetComputerSummary]) -> [FleetComputerSummary] {
-        let flagged = peers.filter(isFlagged)
-        let quiet = peers.filter { !isFlagged($0) }
+    static func orderedPeers(_ peers: [FleetComputerSummary], held: [UInt64: Int] = [:]) -> [FleetComputerSummary] {
+        let flagged = peers.filter { isFlagged($0, held: held[$0.id, default: 0]) }
+        let quiet = peers.filter { !isFlagged($0, held: held[$0.id, default: 0]) }
         return flagged + quiet
     }
 
-    static func isFlagged(_ computer: FleetComputerSummary) -> Bool {
-        computer.waitingLinkCount > 0 || computer.hasRecentGap || computer.hasVerifyFailure
+    static func isFlagged(_ computer: FleetComputerSummary, held: Int = 0) -> Bool {
+        held > 0 || computer.waitingLinkCount > 0 || computer.hasRecentGap || computer.hasVerifyFailure
+    }
+
+    /// How many computers other than `computer` have something that needs the person.
+    static func othersWaiting(in store: RavineStore, excluding computer: UInt64) -> Int {
+        let held = store.heldRequests
+        return store.fleetSummary.computers.count { $0.id != computer && isFlagged($0, held: held[$0.id, default: 0]) }
     }
 
     var body: some View {
-        let peers = Self.orderedPeers(store.fleetSummary.computers)
+        let peers = Self.orderedPeers(store.fleetSummary.computers, held: store.heldRequests)
         let ghosts = pendingGhosts
         let ids = peers.map(\.id)
         let anchor = shell.switcherAnchor
@@ -328,7 +349,7 @@ struct PeerSwitcherLayer: View {
                     .foregroundStyle(palette.ink3)
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                SwitcherFlagBadges(computer: computer)
+                SwitcherFlagBadges(computer: computer, held: store.heldRequests[computer.id, default: 0])
             }
             .frame(height: Self.rowHeight)
         }
