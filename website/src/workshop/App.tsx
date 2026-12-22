@@ -44,6 +44,8 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   const [featSearch, setFeatSearch] = useState('');
 
   const notes = useNotes(loadNotes);
+  const routeRef = useRef(route);
+  routeRef.current = route;
 
   const updateRoute = useCallback((next: RouteState, push = false) => {
     setRoute(next);
@@ -63,6 +65,9 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   // Takes the page's address as the route, opening the row it names.
   const readAddress = useCallback(() => {
     const parsed = parseRoute(window.location.hash, plan);
+    // A search typed since would stand over the view this address names.
+    const shown = routeRef.current;
+    if (parsed.area !== shown.area || parsed.lens !== shown.lens || parsed.openKey !== shown.openKey) setFeatSearch('');
     lastScrolledTargetRef.current = null;
     setRoute(parsed);
     const key = parsed.openKey;

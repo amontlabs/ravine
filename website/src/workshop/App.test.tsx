@@ -196,6 +196,16 @@ describe('Workshop App', () => {
     main.remove();
   });
 
+  it('shows the address it goes back to, not the search typed since', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} />);
+    await user.type(screen.getByLabelText('Search features'), 'fork');
+    window.history.replaceState(null, '', '/workshop#built');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Built' })).toBeInTheDocument());
+    expect(screen.getByLabelText('Search features')).toHaveValue('');
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);
