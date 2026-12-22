@@ -197,11 +197,23 @@ const Known = struct {
         k.by_ino = try Table(u32, u32).init(gpa, cap);
         try k.run_free.ensureTotalCapacityPrecise(gpa, cap);
         try k.file_free.ensureTotalCapacityPrecise(gpa, cap);
-        for (0..cap) |i| {
-            k.run_free.appendAssumeCapacity(@intCast(cap - 1 - i));
-            k.file_free.appendAssumeCapacity(@intCast(cap - 1 - i));
-        }
+        k.clear();
         return k;
+    }
+
+    /// Forgets every file.
+    fn clear(self: *Known) void {
+        self.count = 0;
+        self.by_ino.clear();
+        self.oldest = none;
+        self.newest = none;
+        self.run_free.clearRetainingCapacity();
+        self.file_free.clearRetainingCapacity();
+        const cap = self.runs.len;
+        for (0..cap) |i| {
+            self.run_free.appendAssumeCapacity(@intCast(cap - 1 - i));
+            self.file_free.appendAssumeCapacity(@intCast(cap - 1 - i));
+        }
     }
 
     fn deinit(self: *Known, gpa: std.mem.Allocator) void {
@@ -1793,9 +1805,13 @@ pub const Observer = struct {
 
     // --- Names and paths.
 
-    /// Changes of names were missed, or may have been: none kept is sure any more. They are read
-    /// again from the disk once the log is followed again.
+    /// Changes were missed, or may have been: no name kept is sure any more, nor which file a
+    /// block is of. The names are read again from the disk once the log is followed again, and a
+    /// file's blocks are known again once its inode changes.
     fn lose(self: *Observer) void {
+        self.owners.clear();
+        self.dirs.clear();
+        self.learnRoot();
         switch (self.reading) {
             .off => return,
             .adrift, .in_place, .log, .names => {},
@@ -3025,6 +3041,33 @@ test "a file made and removed in one commit is not told" {
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 0), r.facts(.change) + r.facts(.create));
     try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+}
+
+test "after a transaction missed, no block is told as a file's until its inode is seen again" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.makeFile(11, "a", 30);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The file is removed in a transaction that is torn, and its block is another file's next,
+    // whose bytes are written before the transaction that says so.
+    removeFile(r, 11, image.root_block, "a");
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.disk[(image.journal_block + j.head - 2) * block_size + 9] ^= 0xFF;
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.transaction));
+    var data: Block = @splat(1);
+    obs.written(30, &data);
+    try testing.expectEqual(@as(usize, 0), r.facts(.write));
+    // Seen again, a file's writes are its own.
+    try r.makeFile(12, "b", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    obs.written(30, &data);
+    try testing.expectEqual(@as(u64, 12), r.rec.find(.write).?.file.?.ino);
 }
 
 test "a write in place says the size and the mode of the file it is of" {
