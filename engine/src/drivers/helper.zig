@@ -385,14 +385,34 @@ const Job = struct {
     snap: Snapshot = .{},
     /// What an import sent and left behind, once it ran.
     summary: ?api.ImportSummary = null,
-    /// The computer whose helper it asks, when it is one's.
-    computer: ?u64 = null,
+    /// What it holds up while it runs.
+    holds: Holds = .{},
+    /// The worker at it; null for an import thread, and before one takes it.
+    at: ?usize = null,
 
     fn deinit(job: *Job, gpa: std.mem.Allocator) void {
         for (job.snap.secrets) |*s| std.crypto.secureZero(u8, &s.value);
         gpa.free(job.snap.secrets);
         if (job.snap.names) |n| gpa.free(n);
         gpa.destroy(job);
+    }
+};
+
+/// What a job may wait on, which is what the workers are shared out by (`mayTake`).
+const Holds = struct {
+    /// The computers whose locks it takes, and may wait for their helpers with. A deletion of a
+    /// secret has the one holder it is at: the others are not held up by that one's helper.
+    locks: [2]?u64 = @splat(null),
+    /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
+    /// pause, a resume, a port.
+    asks: ?u64 = null,
+
+    fn locking(h: *const Holds) bool {
+        return h.locks[0] != null;
+    }
+
+    fn locksOf(h: *const Holds, id: u64) bool {
+        return h.locks[0] == id or h.locks[1] == id;
     }
 };
 
@@ -469,23 +489,13 @@ const Lane = struct {
     head: usize = 0,
     len: usize = 0,
 
-    /// The first job in line whose computer has fewer than `most` of the jobs under way, `serving`;
-    /// null when there is none.
-    fn popFor(lane: *Lane, serving: []const ?u64, most: usize) ?*Job {
-        for (0..lane.len) |i| {
-            const job = lane.jobs[(lane.head + i) % queue_capacity];
-            if (job.computer) |id| {
-                var n: usize = 0;
-                for (serving) |s| n += @intFromBool(s == id);
-                if (n >= most) continue;
-            }
-            // Those before it keep their order, one place later, and it goes first.
-            var at = i;
-            while (at > 0) : (at -= 1) lane.jobs[(lane.head + at) % queue_capacity] = lane.jobs[(lane.head + at - 1) % queue_capacity];
-            lane.jobs[lane.head] = job;
-            return lane.pop();
-        }
-        return null;
+    /// Takes the job `i` places behind the first out of the line; the others keep their order.
+    fn take(lane: *Lane, i: usize) *Job {
+        const job = lane.jobs[(lane.head + i) % queue_capacity];
+        var at = i;
+        while (at > 0) : (at -= 1) lane.jobs[(lane.head + at) % queue_capacity] = lane.jobs[(lane.head + at - 1) % queue_capacity];
+        lane.jobs[lane.head] = job;
+        return lane.pop().?;
     }
 
     /// Takes `job`; the caller saw room for it.
@@ -525,8 +535,11 @@ pub const HelperDriver = struct {
     imports: Lane = .{},
     /// The effects queued or under way: one per operation, and the import threads'.
     busy: [queue_capacity + workers_max + import_threads]?core.ids.EffectId = @splat(null),
-    /// The computer of the job each worker is at.
-    serving: [workers_max]?u64 = @splat(null),
+    /// What the job each worker is at holds up; null for a worker at none.
+    serving: [workers_max]?Holds = @splat(null),
+    /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
+    /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
+    doubted: [core.limits.computers]u64 = @splat(0),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
@@ -545,7 +558,8 @@ pub const HelperDriver = struct {
     names_seq: u64 = 0,
 
     // Every computer shares these locks: none is held over a wait for a helper, a program or the
-    // disk, and what waits holds the lock of its own computer alone (`lockComputer`).
+    // disk, and what waits holds the lock of its own computer alone (`lockComputer`). `mutex` may be
+    // taken while `watch_mutex` is held, never the other way.
     watch_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
     /// Guards `stale`; taken before `watch_mutex`, never after it.
@@ -801,6 +815,7 @@ pub const HelperDriver = struct {
         self.importers_spawned = 0;
         self.importers_idle = 0;
         self.busy = @splat(null);
+        self.doubted = @splat(0);
         self.sink = null;
         self.mutex.unlock();
         // The monitor's connections end with it; its helpers keep their places.
@@ -875,7 +890,7 @@ pub const HelperDriver = struct {
         const job = self.snapshot(row) catch |err| switch (err) {
             error.OutOfMemory, error.NoView => return self.notIssued(sink, row),
         };
-        job.computer = computerOf(job);
+        job.holds = holdsOf(job);
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
         const lane = if (is_import) &self.imports else &self.queue;
@@ -1159,16 +1174,106 @@ pub const HelperDriver = struct {
         while (self.next(&self.queue, null, at)) |job| self.serve(client, job, at);
     }
 
-    /// The computer whose helper `job` asks, or whose lock it takes; null for one of no computer or
-    /// of several.
-    fn computerOf(job: *const Job) ?u64 {
+    /// What `job` holds up from the start.
+    fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
-            inline .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .answer_ask, .create_checkpoint, .restore_checkpoint, .open_port, .import_files => |*e| @backingInt(e.computer),
-            inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| @backingInt(e.change.computer),
-            .fork_computer => |*e| @backingInt(e.source),
-            .close_port => job.snap.port_computer,
-            .delete_secret, .open_link => null,
+            inline .setup_computer, .start_computer, .stop_computer, .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
+            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.source), @backingInt(e.fork) } },
+            .delete_secret => |*e| .{ .locks = .{ if (e.holders.len > 0) @backingInt(e.holders.constSlice()[0]) else null, null } },
+            inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
+            .close_port => .{ .asks = job.snap.port_computer },
+            // An import takes no lock, asks no helper, and has its own threads.
+            .open_link, .import_files => .{},
         };
+    }
+
+    /// Whether a worker may take `job` now, the other workers at what they are at, so that computers
+    /// whose helpers hang leave workers to the others. The caller holds `mutex`.
+    ///
+    /// - One job at a time takes a computer's lock: a second would only wait for it.
+    /// - Such jobs leave one worker, so that what asks a helper without a lock, an answer to a
+    ///   request held above all, never waits for them.
+    /// - Of these, a computer has at most half of the workers.
+    /// - A doubted computer (`doubted`) has one worker for all of its jobs.
+    fn mayTake(self: *const HelperDriver, job: *const Job) bool {
+        const workers: usize = @min(self.config.workers, workers_max);
+        if (job.holds.locking()) {
+            var locking: usize = 0;
+            for (&self.serving) |*one| if (one.*) |*h| {
+                locking += @intFromBool(h.locking());
+            };
+            if (locking >= @max(1, workers -| 1)) return false;
+        }
+        switch (job.row.effect) {
+            // It comes to each holder in turn.
+            .delete_secret => |*e| for (e.holders.constSlice()) |holder| {
+                if (!self.mayLock(@backingInt(holder))) return false;
+            },
+            else => for (job.holds.locks) |one| if (one) |id| {
+                if (!self.mayLock(id)) return false;
+            },
+        }
+        const id = job.holds.asks orelse return true;
+        const under_way = self.underWay(id);
+        if (self.isDoubted(id)) return under_way.locks + under_way.asks == 0;
+        return under_way.asks < @max(1, workers / 2);
+    }
+
+    /// Whether no worker is at a job that keeps one more from taking computer `id`'s lock.
+    fn mayLock(self: *const HelperDriver, id: u64) bool {
+        const under_way = self.underWay(id);
+        return under_way.locks == 0 and (under_way.asks == 0 or !self.isDoubted(id));
+    }
+
+    /// How many workers are at a job that takes computer `id`'s lock, and at one that asks its helper
+    /// without it.
+    fn underWay(self: *const HelperDriver, id: u64) struct { locks: usize, asks: usize } {
+        var locks: usize = 0;
+        var asks: usize = 0;
+        for (&self.serving) |*one| if (one.*) |*h| {
+            locks += @intFromBool(h.locksOf(id));
+            asks += @intFromBool(h.asks == id);
+        };
+        return .{ .locks = locks, .asks = asks };
+    }
+
+    fn isDoubted(self: *const HelperDriver, id: u64) bool {
+        return std.mem.indexOfScalar(u64, &self.doubted, id) != null;
+    }
+
+    /// Notes that computer `id`'s helper let something asked of it time out.
+    fn doubt(self: *HelperDriver, id: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.isDoubted(id)) return;
+        // Every computer has a place: one that goes gives its own back.
+        const free = std.mem.indexOfScalar(u64, &self.doubted, 0) orelse return;
+        self.doubted[free] = id;
+    }
+
+    /// Notes that computer `id`'s helper answered, or is gone.
+    fn trust(self: *HelperDriver, id: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const at = std.mem.indexOfScalar(u64, &self.doubted, id) orelse return;
+        self.doubted[at] = 0;
+        self.lookAgain();
+    }
+
+    /// Notes that `job` comes to the lock of computer `id`, and is done with the one before.
+    fn comesTo(self: *HelperDriver, job: *const Job, id: u64) void {
+        const at = job.at orelse return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.serving[at] = .{ .locks = .{ id, null } };
+        self.lookAgain();
+    }
+
+    /// Has the workers with nothing to do look at the queue again: a job they passed over may be
+    /// taken now. The caller holds `mutex`.
+    fn lookAgain(self: *HelperDriver) void {
+        if (self.queue.len > 0) _ = c.pthread_cond_broadcast(&self.queue.cond);
     }
 
     /// An import thread: one import at a time, so that a long copy never holds a worker.
@@ -1181,6 +1286,7 @@ pub const HelperDriver = struct {
     /// Runs `job` and hands its result to the sink, unless the driver is being let go. `at` is the
     /// worker's place; an import thread has none.
     fn serve(self: *HelperDriver, client: *control.Client, job: *Job, at: ?usize) void {
+        job.at = at;
         const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
             error.Stopping => null,
         };
@@ -1204,24 +1310,24 @@ pub const HelperDriver = struct {
         self.unmarkBusy(job.row.id);
         if (at) |i| {
             self.serving[i] = null;
-            // One of its computer's that was passed over may be taken now.
-            if (self.queue.len > 0) _ = c.pthread_cond_signal(&self.queue.cond);
+            self.lookAgain();
         }
         self.mutex.unlock();
         job.deinit(self.gpa);
     }
 
-    /// The next job of `lane`, or null once the driver is let go. The workers, each at its place
-    /// `at`, never all come to one computer: a helper that hangs leaves half of them to the others.
+    /// The next job of `lane`, or null once the driver is let go: for the worker at place `at`, the
+    /// first in line that it may take (`mayTake`).
     fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (self.stopping.load(.acquire)) return null;
             if (at) |i| {
-                const most = @max(1, @min(self.config.workers, workers_max) / 2);
-                if (lane.popFor(&self.serving, most)) |job| {
-                    self.serving[i] = job.computer;
+                for (0..lane.len) |behind| {
+                    if (!self.mayTake(lane.jobs[(lane.head + behind) % queue_capacity])) continue;
+                    const job = lane.take(behind);
+                    self.serving[i] = job.holds;
                     return job;
                 }
             } else if (lane.pop()) |job| return job;
@@ -1257,7 +1363,7 @@ pub const HelperDriver = struct {
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
-            .delete_secret => |*e| self.deleteSecret(client, e),
+            .delete_secret => |*e| self.deleteSecret(client, job, e),
             .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
@@ -1878,7 +1984,7 @@ pub const HelperDriver = struct {
                 // A helper that ended by itself may have left its job loaded, or something
                 // running in its scope.
                 self.bootout(id);
-                return .stopped;
+                return self.stoppedNow(id);
             },
             .alive, .unknown => {},
         }
@@ -1888,16 +1994,22 @@ pub const HelperDriver = struct {
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
-            return .stopped;
+            return self.stoppedNow(id);
         }
         if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
-            return .stopped;
+            return self.stoppedNow(id);
         }
         if (w) |old| self.watchAgain(&old);
         return .still_running;
+    }
+
+    /// The helper of computer `id` is gone: nothing is asked of it that could wait.
+    fn stoppedNow(self: *HelperDriver, id: u64) Stop {
+        self.trust(id);
+        return .stopped;
     }
 
     /// Lets go of what a helper that is gone left: its lifeline, and its process once reaped.
@@ -2212,11 +2324,12 @@ pub const HelperDriver = struct {
 
     /// Wipes the secret from every holder: done only once each running holder confirmed, and a
     /// holder whose helper is gone holds nothing.
-    fn deleteSecret(self: *HelperDriver, client: *control.Client, e: *const core.effects.DeleteSecret) Stopping!Outcome {
+    fn deleteSecret(self: *HelperDriver, client: *control.Client, job: *const Job, e: *const core.effects.DeleteSecret) Stopping!Outcome {
         const secret: u64 = @backingInt(e.secret);
         var outcome: Outcome = .ok;
         for (e.holders.constSlice()) |holder| {
             const id: u64 = @backingInt(holder);
+            self.comesTo(job, id);
             const m = self.lockComputer(id);
             defer self.unlockComputer(m);
             var dir_buf: sys.PathBuf = undefined;
@@ -2568,6 +2681,10 @@ pub const HelperDriver = struct {
                 return .lost;
             };
             switch (r) {
+                .ok, .err, .status => self.trust(id),
+                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
+            }
+            switch (r) {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
@@ -2609,6 +2726,7 @@ pub const HelperDriver = struct {
 
     /// Marks the watched helper of computer `id` silent, and has the monitor ask whether it is.
     fn markSilent(self: *HelperDriver, id: u64) void {
+        self.doubt(id);
         {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
@@ -2979,6 +3097,7 @@ pub const HelperDriver = struct {
         sys.close(w.claim.?);
         w.claim = null;
         w.silent = true;
+        self.doubt(w.computer);
         w.claim_pause_ms = @min(@max(self.config.lifeline_retry_ms, w.claim_pause_ms *| 2), claim_pause_max_ms);
         w.lifeline_next_ns = now +| @as(u64, w.claim_pause_ms) * std.time.ns_per_ms;
     }
@@ -3462,6 +3581,7 @@ pub const HelperDriver = struct {
                         w.unanswered -|= 1;
                         if (w.unanswered == 0 and w.silent) {
                             w.silent = false;
+                            self.trust(w.computer);
                             self.sayListening(w);
                         }
                     },
@@ -3500,6 +3620,7 @@ pub const HelperDriver = struct {
             // An exit always has its place.
             error.Full => self.dropEvent(),
         };
+        self.trust(w.computer);
         self.releaseWatched(w);
     }
 
