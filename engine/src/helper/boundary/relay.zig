@@ -8400,6 +8400,112 @@ fn expectNext(p: Peer, want: []const u8) !void {
     try testing.expectEqualStrings(want, buf[0..n]);
 }
 
+/// `python3 -m http.server`, as a person starts it to serve a folder. It answers in `HTTP/1.0`.
+pub const PythonServer = struct {
+    pid: c.pid_t,
+    port: u16,
+    dir: std.testing.TmpDir,
+
+    pub const page = "<p>a page of a folder on this computer</p>\n";
+
+    pub fn start() !PythonServer {
+        var dir = std.testing.tmpDir(.{});
+        errdefer dir.cleanup();
+        try dir.dir.writeFile(testing.io, .{ .sub_path = "page.html", .data = page });
+        var path_buf: [128]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}", .{&dir.sub_path}, 0);
+        const free = try net.listenTcp(net.Address.loopback(0));
+        const port = net.boundPort(free);
+        net.close(free);
+        var port_buf: [8]u8 = undefined;
+        const port_text = try std.fmt.bufPrintSentinel(&port_buf, "{d}", .{port}, 0);
+        const argv = [_:null]?[*:0]const u8{ "/usr/bin/env", "python3", "-m", "http.server", port_text, "--bind", "127.0.0.1", "--directory", path };
+        const pid = c.fork();
+        if (pid < 0) return error.NoFork;
+        if (pid == 0) {
+            const nowhere = c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+            for (0..3) |fd| _ = c.dup2(nowhere, @intCast(fd));
+            _ = c.execve("/usr/bin/env", &argv, c.environ);
+            c._exit(127);
+        }
+        const server: PythonServer = .{ .pid = pid, .port = port, .dir = dir };
+        for (0..200) |_| {
+            const fd = net.connectLoopback(port, 1000, -1) catch {
+                pauseMs(50);
+                continue;
+            };
+            net.close(fd);
+            return server;
+        }
+        _ = c.kill(pid, .KILL);
+        return error.NoServer;
+    }
+
+    pub fn stop(p: *PythonServer) void {
+        _ = c.kill(p.pid, .KILL);
+        var status: c_int = 0;
+        _ = c.waitpid(p.pid, &status, 0);
+        p.dir.cleanup();
+    }
+};
+
+test "a small server that answers in HTTP/1.0 is read as any other host, for one request a connection" {
+    var server = try PythonServer.start();
+    defer server.stop();
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_][2][]const u8{
+        .{ "/page.html", PythonServer.page },
+        .{ "/", "Directory listing for /" },
+        .{ "/none", "Error code: 404" },
+    }) |ask| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.make(h, "api.example.com");
+        defer t.close();
+        const to_server = try net.connectLoopback(server.port, 5000, -1);
+        const same = c.dup2(to_server, t.conn.upstream.fd);
+        net.close(to_server);
+        try testing.expectEqual(t.conn.upstream.fd, same);
+        t.thread = try std.Thread.spawn(.{}, TestConn.run, .{t});
+        var buf: [4096]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\nHost: api.example.com\r\n\r\n", .{ask[0]});
+        try t.program.write(request);
+        const reply = try t.program.message(&buf);
+        try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.0 "));
+        try testing.expect(std.mem.find(u8, reply, ask[1]) != null);
+        try testing.expect(try t.program.ended());
+    };
+}
+
+test "a reply in HTTP/1.0 ends by its length or with its connection, which is not used again" {
+    const Case = struct { reply: []const u8, closes: bool = false, taken: bool = true };
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_]Case{
+        .{ .reply = "HTTP/1.0 200 OK\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\nthe whole body" },
+        .{ .reply = "HTTP/1.0 200 OK\r\n\r\nall of it until the end", .closes = true },
+        // Read by its chunks, or as they stand: two readers would take it for two replies.
+        .{ .reply = "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .taken = false },
+    }) |case| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        try t.program.write(request ++ request);
+        try expectNext(t.host, request);
+        try t.host.write(case.reply);
+        if (case.closes) _ = c.shutdown(t.host.fd, c.SHUT.WR);
+        if (case.taken) {
+            try expectNext(t.program, case.reply);
+        } else {
+            var buf: [1024]u8 = undefined;
+            try testing.expect(std.mem.startsWith(u8, try t.program.message(&buf), "HTTP/1.1 502 "));
+        }
+        try testing.expect(try t.program.ended());
+        // The second request is not sent on it.
+        try testing.expect(try t.host.ended());
+        try testing.expectEqual(!case.taken, std.mem.find(u8, try h.lines(), "bad-transfer-encoding") != null);
+    };
+}
+
 /// The head of a request that uploads `n` bytes.
 fn uploadHead(comptime n: usize) []const u8 {
     return std.fmt.comptimePrint("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: {d}\r\n\r\n", .{n});

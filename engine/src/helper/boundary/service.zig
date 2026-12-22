@@ -1550,6 +1550,24 @@ test "in a closed computer the channel still serves a granted call, while the ne
     try testing.expectEqual(@as(u32, 2), service.connects.load(.acquire));
 }
 
+test "a granted service that answers in HTTP/1.0 is reached as any other, one call a connection" {
+    var server = try relay.PythonServer.start();
+    defer server.stop();
+    var rules_buf: [256]u8 = undefined;
+    var cfg_buf: [1024]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", server.port, 1, try withPort(&rules_buf, all_rule, server.port)));
+    defer b.close();
+    const p = try b.connect(server.port);
+    defer net.close(p.fd);
+    try p.write("GET /page.html HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [4096]u8 = undefined;
+    const reply = try p.message(&buf);
+    try testing.expectEqualStrings("HTTP/1.0 200", statusOf(reply));
+    try testing.expect(std.mem.endsWith(u8, reply, relay.PythonServer.page));
+    try testing.expect(try p.ended());
+}
+
 test "a call to a granted service nothing listens on is refused and recorded" {
     const free = try net.listenTcp(net.Address.loopback(0));
     const port = net.boundPort(free);

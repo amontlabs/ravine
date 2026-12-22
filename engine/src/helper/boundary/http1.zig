@@ -1,5 +1,5 @@
 //! A strict reader of HTTP/1.1 heads and body framing, for the connections the boundary ends
-//! (`ending-the-encrypted-connection`).
+//! (`ending-the-encrypted-connection`). A reply may come in HTTP/1.0 too (`Response.parse`).
 //!
 //! The boundary reads a request, and the host reads it again. Whatever the two could read
 //! differently is a way to pass a request unread, or to get a secret swapped into a request the
@@ -730,12 +730,18 @@ pub const Response = struct {
         return false;
     }
 
+    /// Reads a reply's head. An older host's, in `HTTP/1.0`, is taken too, as a small server on a
+    /// person's own computer often is one: its body ends by its length or with the connection, which
+    /// is not used again whatever it says. That version has no chunks: some readers would take them
+    /// as such and some as they stand, so one that names a transfer coding is refused. So is one
+    /// that comes before the reply, or that switches protocols.
     pub fn parse(r: *Response, head: []const u8) Refusal!void {
         const line_end = try firstLine(head);
         const line = head[0..line_end];
         // "HTTP/1.1 200" and then nothing, or a space and a reason.
         if (line.len < 12) return error.BadStatusLine;
-        if (!std.mem.eql(u8, line[0..9], "HTTP/1.1 ")) return error.BadVersion;
+        const older = std.mem.eql(u8, line[0..9], "HTTP/1.0 ");
+        if (!older and !std.mem.eql(u8, line[0..9], "HTTP/1.1 ")) return error.BadVersion;
         var status: u16 = 0;
         for (line[9..12]) |c| {
             if (c < '0' or c > '9') return error.BadStatusLine;
@@ -752,6 +758,10 @@ pub const Response = struct {
         r.status = status;
         r.fields = .{};
         try r.fields.parse(head, line_end + 2);
+        if (!older) return;
+        if (status < 200) return error.BadVersion;
+        if (r.fields.chunked) return error.BadTransferEncoding;
+        r.fields.connection_close = true;
     }
 
     /// How the reply's body is framed, given the method of the request it answers.
@@ -1067,7 +1077,20 @@ test "a reply's status and body framing" {
     try r.parse("HTTP/1.1 200 OK\r\n\r\n");
     try testing.expectEqual(BodyKind.until_close, r.body(false));
     try testing.expectError(error.LengthAndChunked, r.parse("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"));
-    try testing.expectError(error.BadVersion, r.parse("HTTP/1.0 200 OK\r\n\r\n"));
+    // An older host's: its body ends by its length or by the close, and its connection is not used
+    // again, whatever it says.
+    try r.parse("HTTP/1.0 200 OK\r\n\r\n");
+    try testing.expectEqual(BodyKind.until_close, r.body(false));
+    try testing.expect(r.fields.connection_close);
+    try r.parse("HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n");
+    try testing.expectEqual(BodyKind{ .length = 5 }, r.body(false));
+    try testing.expect(r.fields.connection_close);
+    try testing.expectError(error.BadTransferEncoding, r.parse("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    // It has no reply before the reply, and switches to nothing.
+    try testing.expectError(error.BadVersion, r.parse("HTTP/1.0 100 Continue\r\n\r\n"));
+    try testing.expectError(error.BadVersion, r.parse("HTTP/1.0 101 Switching Protocols\r\n\r\n"));
+    try testing.expectError(error.BadVersion, r.parse("HTTP/0.9 200 OK\r\n\r\n"));
+    try testing.expectError(error.BadVersion, r.parse("HTTP/2.0 200 OK\r\n\r\n"));
     try testing.expectError(error.BadStatusLine, r.parse("HTTP/1.1 20x OK\r\n\r\n"));
 }
 
