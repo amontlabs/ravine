@@ -1765,16 +1765,18 @@ pub const Observer = struct {
 
     /// Lets go of the copies of the blocks the transaction revokes: the kernel that starts writes none
     /// of those the log had until then, and each that waited is said as a block of the filesystem's own.
-    /// A kernel revokes only what it freed. When the filesystem still holds one that waited, or the
-    /// transaction gave `own` itself, what the log said of it is taken back: one gap says so for the
-    /// transaction, and the names and files are read again.
+    /// A kernel revokes only what it freed. When the filesystem still holds one that waited, when one is
+    /// of its own tables, or when the transaction gave `own` itself, what the log said of it is taken
+    /// back: one gap says so for the transaction, and the names and files are read again.
     fn takeBack(self: *Observer, sup: *const jbd2.Super, own: ?u64) void {
         var held = own;
         var freed: ?FileFact = null;
         var revokes = self.txn.revokes(sup, self.source());
         while (revokes.next()) |b| {
-            if (!self.newest(b).waits()) continue;
-            if (held == null and !self.isFreed(b)) held = b;
+            const waited = self.newest(b).waits();
+            // The kernel's own write of the superblock lets its copy go, which the log still gives.
+            if (held == null and (if (waited) !self.isFreed(b) else self.isStatic(b))) held = b;
+            if (!waited) continue;
             self.settle(b);
             if (freed) |*f| {
                 if (joins(f, b)) continue;
@@ -4314,6 +4316,37 @@ test "a revoke of the block that lists a file's is a gap, whatever the bitmap sa
     // Whose the blocks it listed are is not known.
     r.write(&obs, 42, &@as(Block, @splat(1)));
     try testing.expectEqual(@as(usize, 0), r.facts(.write));
+}
+
+test "a revoke of one of the filesystem's own tables is a gap, whether a copy of it waits or not" {
+    const r = try ubuntuRig();
+    defer r.deinit();
+    std.mem.writeInt(u32, r.disk[1024 + 0x60 ..][0..4], ext4.le32(r.disk, 1024 + 0x60) | ext4.incompat_recover, .little);
+    meta_csum.sealSuper(r.disk[1024..2048]);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    // A transaction gives block 0 with another first inode, which no kernel writes in place.
+    std.mem.writeInt(u32, r.logical[1024 + 0x54 ..][0..4], 99, .little);
+    meta_csum.sealSuper(r.logical[1024..2048]);
+    try j.commit(r.logical, r.disk, &.{0}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The superblock as it was but for the time it was written, in place: the kernel's own write.
+    var own = r.disk[0..block_size].*;
+    std.mem.writeInt(u32, own[1024 + 0x30 ..][0..4], 12345, .little);
+    meta_csum.sealSuper(own[1024..2048]);
+    r.write(&obs, 0, &own);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // The log still gives the first, until a transaction revokes it.
+    try testing.expect(logGives(r.disk, 0) != null);
+    r.logical[46 * block_size] = 1;
+    try j.revoke(r.disk, &[_]u32{0}, &r.touched, testing.allocator);
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expect(logGives(r.disk, 0) == null);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.taken_back));
 }
 
 test "a block a transaction both gives and revokes is not said as given, and its bytes in place are" {
