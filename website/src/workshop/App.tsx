@@ -109,6 +109,8 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
       event.preventDefault();
       main.tabIndex = -1;
       main.focus({ preventScroll: true });
+      // What the link would have scrolled to on its own, clear of the header (`scroll-padding-top`).
+      main.scrollIntoView?.({ block: 'start' });
     };
     document.addEventListener('click', skip);
     return () => document.removeEventListener('click', skip);

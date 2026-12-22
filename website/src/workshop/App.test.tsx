@@ -188,10 +188,15 @@ describe('Workshop App', () => {
     const main = document.body.appendChild(Object.assign(document.createElement('main'), { id: 'main' }));
     render(<App data={REAL_DATA} />, { container: main });
     const focus = vi.spyOn(main, 'focus');
+    // jsdom scrolls nothing and has no scrollIntoView: the test only hears that it is asked for.
+    const shown = vi.fn();
+    main.scrollIntoView = shown;
     await user.click(skip);
     await new Promise((done) => setTimeout(done, 0));
     // The focus the page gives leaves the scroll where it is.
     expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+    // The link itself brings the start of the content into sight.
+    expect(shown.mock.calls).toEqual([[{ block: 'start' }]]);
     expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
     expect(window.location.hash).toBe('#area/core');
     expect(document.activeElement).toBe(main);
