@@ -2962,9 +2962,10 @@ pub const Engine = struct {
     }
 
     /// The rows of a diff a page of which was handed out and whose last was not, so that its next
-    /// pages read no line again, kept while the client that reads them is connected. The lines between two checkpoints never change, so neither do
-    /// the rows; what the vault searches for may, and a value it did not search for when the
-    /// lines were read may be in any of them.
+    /// pages read no line again, kept while the client that reads them is connected. They are what
+    /// the record held when its first page was read, so that every page is of one list; a first page
+    /// is always of the record as it is. What the vault searches for may change in between, and a
+    /// value it did not search for when the lines were read may be in any of them.
     const KeptDiff = struct {
         computer: api.ComputerId,
         from: api.CheckpointId,
@@ -2977,7 +2978,11 @@ pub const Engine = struct {
         /// The connection handed the last page: when it closes, nothing asks for the next one.
         reader: ?*const Conn = null,
 
+        /// Whether `d` asks for the rows after some of these: from a row there is, past the
+        /// first. A first page is always read again, and so is one at a place no page ends.
         fn answers(k: *const KeptDiff, d: *const api.Diff, vault: *const secret_vault.Vault) bool {
+            const after = d.after orelse return false;
+            if (after == 0 or after >= k.rows.len) return false;
             return k.computer == d.computer and k.from == d.from and k.to == d.to and k.values_kept == vault.values_kept;
         }
     };
@@ -2990,7 +2995,7 @@ pub const Engine = struct {
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
     /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
     /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
-    /// restore, reverse order, or across forks; `mvp-api-v3`). The first page reads the record;
+    /// restore, reverse order, or across forks; `mvp-api-v3`). A first page reads the record;
     /// those after it are read from the rows it made (`KeptDiff`).
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
         const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
@@ -6574,6 +6579,15 @@ test "the pages of a diff after its first read none of the record's lines again,
         after = page.next orelse break;
     }
     try std.testing.expectEqual(@as(usize, 200), rows);
+
+    // A first page is read from the record again, and so is one that begins where no row is: what
+    // it asks for is not in the rows kept. The page after one goes on from them.
+    const Asked = struct { after: ?u32, reads: bool };
+    for ([_]Asked{ .{ .after = null, .reads = true }, .{ .after = null, .reads = true }, .{ .after = 48, .reads = false }, .{ .after = 200, .reads = true }, .{ .after = std.math.maxInt(u32), .reads = true } }) |asked| {
+        const before = sim.op_calls.get(.pread);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = asked.after } } }, api.version));
+        try std.testing.expectEqual(asked.reads, sim.op_calls.get(.pread) > before);
+    }
 
     // A page of other checkpoints between two pages changes neither's rows.
     const ask: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = 150 } } };
