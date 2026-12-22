@@ -1185,6 +1185,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    ASKED="$SERVED_PATH"
     \\    if [ -n "$NAMED" ]; then ASKED="$LIB/$NAMED/ravine"; fi
     \\    OWN="${ASKED%/ravine}/ravine-engine"
+    \\    if [ ! -f "$ASKED" ]; then ASKED=""; fi
     \\    see_main
     \\    whose "$OWN"
     \\    if [ "$1" != look ] || [ "$SUB" != running ] || [ "$ITS" = no ]; then
@@ -4552,6 +4553,12 @@ test "an engine that ends once started gives its place back" {
         try testing.expectEqualStrings(if (before == .own_silent) "Ravine 0.2.0 did not start on this server, so what ran before runs there again." else "Ravine 0.2.0 did not start on this server, so 0.1.4 runs there again.", res.detail.?);
         if (before == .own_silent) try testing.expectEqual(null, res.found_version) else try testing.expectEqualStrings("0.1.4", res.found_version.?);
         try testing.expect(res.journal_command != null);
+        if (before == .own_silent) {
+            // Nothing can ask it, so it answers by going on: that takes seconds, and not two minutes.
+            const systemctl = try rig.log("systemctl.log");
+            defer gpa.free(systemctl);
+            try testing.expect(std.mem.count(u8, systemctl, "SubState") < 30);
+        }
         // The service is what it was, to the byte, and runs; nothing else is left.
         try rig.expectFile(unit_path, unit);
         try rig.shell("systemctl --user is-active", .{});
