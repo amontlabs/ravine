@@ -440,7 +440,8 @@ pub const RewriteError = error{ Malformed, Mismatch, TooLong };
 
 /// Rewrites the upstream answer `msg`, asked under `upstream_id`, to the query `q`, into `out`:
 /// - the answer section keeps only the records of the name asked and the names it is an alias
-///   of (CNAME), with no `HTTPS` or `SVCB` record and no address no connection reaches;
+///   of (CNAME), with no `HTTPS` or `SVCB` record and no address no connection reaches, nor any
+///   address when the answer is an error;
 /// - the authority section keeps only its SOA, for the time a "no such name" is remembered;
 /// - the additional section keeps nothing but Ravine's own OPT record, if the computer sent one.
 /// Every name is written uncompressed, and every TTL at most `ttl_max`.
@@ -513,6 +514,8 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
                         if (rdlen != 16) return error.Malformed;
                         break :a .{ .ip6 = msg[rdata_at..][0..16].*, .port = 0 };
                     };
+                    // An answer that says it failed, or that there is no such name, gives none.
+                    if (rcode != rcode_noerror) continue;
                     if (egress.isDeniedIp(a)) {
                         r.denied += 1;
                         continue;
@@ -1544,6 +1547,13 @@ const MockUpstream = struct {
         var w: Writer = .{ .out = out };
         w.int16(q.id);
         const missing = std.mem.startsWith(u8, name, "missing.");
+        // One that says it failed, and gives an address all the same.
+        if (std.mem.startsWith(u8, name, "failed-with-address.")) {
+            for ([_]u16{ flag_qr | flag_rd | flag_ra | rcode_servfail, 1, 1, 0, 0 }) |v| w.int16(v);
+            w.bytes(q.question);
+            rr(&w, 0xc000 | 12, type_a, 300, &.{ 93, 184, 216, 34 });
+            return out[0..w.n];
+        }
         // A resolver that could not find out: it says so, with no record.
         if (std.mem.startsWith(u8, name, "servfail.")) {
             for ([_]u16{ flag_qr | flag_rd | flag_ra | rcode_servfail, 1, 0, 0, 0 }) |v| w.int16(v);
@@ -2397,6 +2407,21 @@ test "the boundary's own lookup the resolver could not answer is not a name with
     defer mock.stop();
     try testing.expect(resolveHost(mock.upstream(), "servfail.example.com", 443) == .no_answer);
     try testing.expect(resolveHost(mock.upstream(), "missing.example.com", 443) == .not_found);
+}
+
+test "an address in an answer that says it failed is not taken, for a connection nor for a program" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    try testing.expect(resolveHost(mock.upstream(), "failed-with-address.example.com", 443) == .no_answer);
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const a = try Read.of(t.r.answer(testQuery(53, "failed-with-address.example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(rcode_servfail, a.rcode);
+    try testing.expectEqual(@as(u16, 0), a.an);
+    try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "failed-with-address.example.com"));
 }
 
 test "an answer over TCP that says it is cut is refused, and none of its addresses remembered" {
