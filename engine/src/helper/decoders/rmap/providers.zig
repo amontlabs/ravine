@@ -34,19 +34,20 @@ pub const Set = struct {
         return &set.programs[@backingInt(format)];
     }
 
-    /// The map a request's path picks, and the model the path names: the first map whose route
+    /// The format whose map a request's path picks, and the model the path names: the first map whose route
     /// the path ends as, in the order the maps are listed.
     pub fn route(set: *const Set, path: []const u8) ?Route {
-        for (&set.programs) |*p| {
-            if (p.routes(path)) return .{ .program = p, .model = p.modelInPath(path) };
+        for (texts, &set.programs) |t, *p| {
+            if (p.routes(path)) return .{ .format = t[0], .model = p.modelInPath(path) };
         }
         return null;
     }
 };
 
 pub const Route = struct {
-    program: *const program.Program,
-    model: ?[]const u8,
+    format: facts.Format,
+    /// The model the path names, for a format that names it there.
+    model: ?[]const u8 = null,
 };
 
 test "the maps are listed in the order of the formats" {

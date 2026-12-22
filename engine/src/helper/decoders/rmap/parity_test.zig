@@ -637,7 +637,7 @@ test "a path picks its format, and the model it names, through the maps" {
         if (p[1]) |name| {
             const g = got orelse return error.TestUnexpectedResult;
             const v = via orelse return error.TestUnexpectedResult;
-            try testing.expectEqualStrings(name, g.program.formatName());
+            try testing.expectEqualStrings(name, set.of(g.format).formatName());
             try testing.expectEqualStrings(name, v.format.name());
             if (p[2]) |model| {
                 try testing.expectEqualStrings(model, g.model orelse return error.TestUnexpectedResult);

@@ -154,7 +154,7 @@ pub const Reader = struct {
                             // What came of a ref, an argument or a capability before the byte
                             // that broke it is given, as it is when the bytes come one by one.
                             switch (r.line) {
-                                .ref, .arg_text, .cap => r.pieceSoFar(bytes[run..i], sink),
+                                .ref, .arg_text, .cap => pieceSoFar(bytes[run..i], sink),
                                 .start, .old, .new, .word, .arg_oid, .caps, .ended => {},
                             }
                             return err;
@@ -168,7 +168,7 @@ pub const Reader = struct {
         // A piece of what is under way, up to the end of these bytes.
         switch (r.state) {
             .payload => switch (r.line) {
-                .ref, .arg_text, .cap => r.pieceSoFar(bytes[run..], sink),
+                .ref, .arg_text, .cap => pieceSoFar(bytes[run..], sink),
                 .start, .old, .new, .word, .arg_oid, .caps, .ended => {},
             },
             .length, .done, .failed => {},
@@ -177,7 +177,7 @@ pub const Reader = struct {
 
     /// A piece of a string under way that is not its last: none when empty, as JSON's tokenizer
     /// gives none, so that where the bytes are cut gives no event of its own.
-    fn pieceSoFar(_: *const Self, bytes: []const u8, sink: anytype) void {
+    fn pieceSoFar(bytes: []const u8, sink: anytype) void {
         if (bytes.len > 0) sink.event(.{ .string = .{ .bytes = bytes, .last = false } });
     }
 

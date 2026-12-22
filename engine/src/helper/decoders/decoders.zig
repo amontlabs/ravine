@@ -50,11 +50,7 @@ pub const Account = facts.Account;
 pub const Runner = facts.Runner;
 pub const Count = facts.Count;
 
-pub const Route = struct {
-    format: Format,
-    /// The model the path names, for the format that names it there.
-    model: ?[]const u8 = null,
-};
+pub const Route = rmap.providers.Route;
 
 /// The format of a request, by its path without the query, and the model the path names. Null
 /// when no map reads it, or when the maps could not be loaded.
@@ -68,10 +64,7 @@ pub const Route = struct {
 /// not read.
 pub fn route(path: []const u8) ?Route {
     const set = shipped() orelse return null;
-    for (rmap.providers.texts, &set.programs) |t, *p| {
-        if (p.routes(path)) return .{ .format = t[0], .model = p.modelInPath(path) };
-    }
-    return null;
+    return set.route(path);
 }
 
 /// The shipped maps, compiled once for the process, the first time they are asked for.

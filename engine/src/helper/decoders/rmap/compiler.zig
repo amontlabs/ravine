@@ -80,14 +80,7 @@ const TokKind = enum {
     punct,
     eof,
 
-    fn is(a: TokKind, b: TokKind) bool {
-        return switch (a) {
-            inline else => |tag| switch (b) {
-                tag => true,
-                else => false,
-            },
-        };
-    }
+    const is = program.Same(TokKind).is;
 };
 
 const Tok = struct {
@@ -381,17 +374,6 @@ const Parser = struct {
         if (p.n_conds >= program.cond_items_max) return error.ProgramTooLarge;
         p.conds[p.n_conds] = item;
         p.n_conds += 1;
-    }
-
-    fn resetList(ps: *Parser, regs: []const Reg) Error!program.Range {
-        const p = ps.p;
-        if (@as(usize, p.n_resets) + regs.len > program.resets_max) return error.ProgramTooLarge;
-        const from = p.n_resets;
-        for (regs) |r| {
-            p.resets[p.n_resets] = r;
-            p.n_resets += 1;
-        }
-        return .{ .from = from, .n = @intCast(regs.len) };
     }
 
     fn takeRegList(ps: *Parser) Error!program.Range {
@@ -865,7 +847,10 @@ const Parser = struct {
             ps.in_whole = true;
             defer ps.in_whole = false;
             try ps.block();
-            _ = try ps.emit(.{ .reset = try ps.resetList(&.{scratch}) });
+            if (ps.p.n_resets >= program.resets_max) return error.ProgramTooLarge;
+            ps.p.resets[ps.p.n_resets] = scratch;
+            _ = try ps.emit(.{ .reset = .{ .from = ps.p.n_resets, .n = 1 } });
+            ps.p.n_resets += 1;
             ps.patch(skip, ps.p.n_ops);
             return;
         }

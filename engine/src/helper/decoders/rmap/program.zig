@@ -68,6 +68,21 @@ pub const Range = struct {
     }
 };
 
+/// Whether two values of the enum `E` are the same: the helper compares no tag with `==`, which
+/// forgets what a case added later needs.
+pub fn Same(comptime E: type) type {
+    return struct {
+        pub fn is(a: E, b: E) bool {
+            return switch (a) {
+                inline else => |tag| switch (b) {
+                    tag => true,
+                    else => false,
+                },
+            };
+        }
+    };
+}
+
 /// How long a register keeps its value: until the document ends, or for the whole body.
 pub const Lifetime = enum { doc, body };
 
@@ -95,14 +110,7 @@ pub const RegKind = enum {
         };
     }
 
-    pub fn is(a: RegKind, b: RegKind) bool {
-        return switch (a) {
-            inline else => |tag| switch (b) {
-                tag => true,
-                else => false,
-            },
-        };
-    }
+    pub const is = Same(RegKind).is;
 };
 
 pub const RegDecl = struct {
@@ -134,14 +142,7 @@ pub const SlotState = enum {
     cut,
     unclear,
 
-    pub fn is(a: SlotState, b: SlotState) bool {
-        return switch (a) {
-            inline else => |tag| switch (b) {
-                tag => true,
-                else => false,
-            },
-        };
-    }
+    pub const is = Same(SlotState).is;
 };
 
 /// How a text is matched against a list of literal strings.
@@ -355,14 +356,7 @@ pub const ArmWhen = enum {
     one,
     any,
 
-    pub fn is(a: ArmWhen, b: ArmWhen) bool {
-        return switch (a) {
-            inline else => |tag| switch (b) {
-                tag => true,
-                else => false,
-            },
-        };
-    }
+    pub const is = Same(ArmWhen).is;
 };
 
 pub const Arm = struct {
