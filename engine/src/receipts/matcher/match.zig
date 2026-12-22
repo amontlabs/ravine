@@ -70,12 +70,16 @@
 //!   does every fact that rests on what it would have said.
 //!
 //! With no one taking the opinions nothing is let go, and the tables fill.
+//!
+//! No fact, sync or name walks all the reports or facts of its file: `lists.zig` puts those of a
+//! file in order at the first question of a round, and each is then answered by a search.
 
 const std = @import("std");
 const types = @import("types.zig");
 const counts_mod = @import("counts.zig");
 const procs_mod = @import("procs.zig");
 const files_mod = @import("files.zig");
+const lists_mod = @import("lists.zig");
 
 const Count = types.Count;
 const Number = types.Number;
@@ -94,6 +98,9 @@ const Procs = procs_mod.Procs;
 const Author = procs_mod.Author;
 const Files = files_mod.Files;
 const Change = files_mod.Change;
+const List = lists_mod.List;
+const Ended = lists_mod.Ended;
+const Fold = lists_mod.Fold;
 
 pub const Error = types.Error || error{
     /// A restore or a fork asked for a new count while the paused guest's ring still held
@@ -150,6 +157,7 @@ pub const Size = struct {
 /// What the helper saw at one time: how far the ring was drained and the boundary's number.
 pub const Mark = struct { count: Count, drained: Number, boundary: u64 };
 
+const is_test = @import("builtin").is_test;
 const nil: u32 = std.math.maxInt(u32);
 const never: Tid = std.math.maxInt(Tid);
 /// The mark of a commit whose facts were not given to the matcher's rules yet.
@@ -437,18 +445,6 @@ const Forgotten = struct {
     }
 };
 
-/// The outcome of folding a file's name and attribute reports of one transaction.
-const Fold = enum {
-    matched,
-    /// So do those of names in directories the disk source sees: of the others it says nothing.
-    matched_seen,
-    mismatch,
-    cancelled_out,
-    kernel_gap,
-    /// The disk never said what they are to be held against.
-    nothing,
-};
-
 /// What the reports that account for one fact say, however many there are.
 const Summary = struct {
     /// What of the fact no report accounts for yet.
@@ -457,7 +453,11 @@ const Summary = struct {
     run: ?RunId = null,
     several: bool = false,
     touched: bool = false,
+    /// Why the first report that accounts for it has no run, and its number.
     reason: ?Reason = null,
+    reason_n: Number = std.math.maxInt(Number),
+    /// A report says the name the fact shows.
+    told: bool = true,
     /// The lowest number of a report that accounts for it.
     lowest: Number = std.math.maxInt(Number),
     /// What accounts for it is not known: a gap may have cut the reports of its file's transaction,
@@ -494,10 +494,23 @@ const Summary = struct {
                     if (x != y) self.several = true;
                 } else self.run = x;
             },
-            .none => |why| if (self.reason == null) {
+            .none => |why| if (self.reason == null or n < self.reason_n) {
                 self.reason = why;
+                self.reason_n = n;
             },
         }
+    }
+
+    /// What a part of the reports say, `other`, whose needs are what those of `self` left.
+    fn merge(self: *Summary, other: *const Summary) void {
+        self.needs = other.needs;
+        self.any = self.any or other.any;
+        self.gap = self.gap or other.gap;
+        self.touched = self.touched or other.touched;
+        self.several = self.several or other.several or (self.run != null and other.run != null and self.run.? != other.run.?);
+        if (self.run == null) self.run = other.run;
+        if (self.reason == null) self.reason = other.reason;
+        self.lowest = @min(self.lowest, other.lowest);
     }
 
     fn opinion(self: *const Summary) FactOpinion {
@@ -522,36 +535,22 @@ pub const Said = union(enum) {
 /// Where a taker of opinions stands: `took` marks everything before it.
 pub const Cursor = struct { fact: u32, line: u32, report: u32 };
 
-/// The syncs of one file reported below a number, and what was last asked of its facts: a file
-/// can have thousands of open writes (a log beside a database that syncs), and each asks the same.
-const SyncList = struct {
+/// What accounted for a fact decided this round: another of the same file and commit that says the
+/// same has the same answer.
+const Answered = struct {
     round: u64 = 0,
     count: Count = 0,
     key: FileKey = undefined,
-    below: Number = 0,
-    len: u8 = 0,
-    /// It has more than are listed.
-    more: bool = false,
-    /// One of them has no opinion yet.
-    open: bool = false,
-    heads: [32]Number = undefined,
-    nexts: [32]Tid = undefined,
+    commit: Tid = 0,
+    mark: Number = 0,
+    says: Says = undefined,
+    sum: Summary = undefined,
+
+    const Says = struct { op: types.FileOp, parts: u8, is: u8, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
 };
 
-/// The last commit that ended the account of a file's reports, those of its own transaction only
-/// when numbered below `below`.
-const Ended = struct {
-    at: Tid,
-    below: Number,
-
-    fn ends(self: Ended, tid: Tid, n: Number) bool {
-        return tid < self.at or (tid == self.at and n < self.below);
-    }
-};
-
-/// What accounted for the last fact decided: another of the same file and commit that says the
-/// same has the same answer.
-const Answered = struct { round: u64, count: Count, key: FileKey, commit: Tid, mark: Number, op: types.FileOp, parts: Parts, is: @FieldType(HeldFile, "is"), sum: Summary };
+/// What the facts not decided yet hold a sync back by.
+const OpenFacts = struct { round: u64 = 0, count: Count = 0, commit: u64 = std.math.maxInt(u64), mark: Number = std.math.maxInt(Number) };
 
 const report_buckets = 32768;
 const dir_buckets = 16384;
@@ -566,6 +565,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
 pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
     return struct {
         const Self = @This();
+        const Lists = lists_mod.Lists(size.reports, size.facts);
 
         /// The device of the filesystem the disk source reads.
         root_dev: u32,
@@ -584,16 +584,19 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         said: [size.reports]ReportOpinion,
         report_len: u32,
         report_next: u64,
-        /// Reports neither gone nor free.
+        /// Reports neither gone nor free, and how many of them are syncs.
         report_live: u32,
+        sync_live: u32,
         /// The first report whose own opinion may still be open, and the first not taken.
         open_reports: u32,
         untaken_reports: u32,
         report_heads: [report_buckets]u32,
         report_tails: [report_buckets]u32,
         dir_heads: [dir_buckets]u32,
-        /// The raw writes no settled commit has touched the blocks of.
+        /// The raw writes no settled commit has touched the blocks of, in the order of their
+        /// offsets, and how far those up to each reach.
         raws: [size.raws]u32,
+        raw_ends: [size.raws]u64,
         raw_len: u32,
 
         // Facts, in the order they are decided. Those of a commit not marked yet lie at the end
@@ -629,13 +632,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         blind: files_mod.Blind,
         /// The author of the report with the highest number, for the fault `smear_onto_latest_run`.
         latest: ?struct { count: Count, n: Number, author: Author },
-        /// The folds one decision asked for, kept while nothing they read can change.
-        folds: [64]struct { round: u64, count: Count, key: FileKey, tid: Tid, below: Number, fold: Fold },
         /// The second of the commits' time, or the commit, at which every write kept was last looked
         /// at.
         looked_at: u64,
-        syncs: [16]SyncList,
-        answered: ?Answered,
+        lists: Lists,
+        open_facts: OpenFacts,
+        /// The reports and facts looked at one by one, for the tests that hold the work to it.
+        steps: if (is_test) u64 else void,
+        answered: [16]Answered,
         round: u64,
         /// Something a report's opinion can hang on changed since reports were last settled.
         unsettled: bool,
@@ -649,7 +653,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// a table takes memory only as far as it was ever filled.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 50);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 53);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -661,6 +665,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.report_len = 0;
             self.report_next = 0;
             self.report_live = 0;
+            self.sync_live = 0;
             self.open_reports = 0;
             self.untaken_reports = 0;
             @memset(&self.report_heads, nil);
@@ -684,10 +689,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.settled, 0);
             @memset(&self.forgotten, .{});
             self.latest = null;
-            for (&self.folds) |*f| f.round = 0;
-            for (&self.syncs) |*s| s.* = .{};
+            self.lists.init();
+            self.open_facts = .{};
+            self.steps = if (is_test) 0 else {};
+            self.answered = @splat(.{});
             self.looked_at = 0;
-            self.answered = null;
             self.round = 1;
             self.unsettled = false;
             self.current = 0;
@@ -786,12 +792,76 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         self.dir_heads[b] = j * 2 + @as(u32, @intCast(which));
                     }
                 },
-                .blkwrite => {
-                    self.raws[self.raw_len] = j;
+                .blkwrite => |*b| {
+                    var at = self.raw_len;
+                    while (at > 0 and self.kept[self.raws[at - 1]].body.blkwrite.offset > b.offset) at -= 1;
+                    std.mem.copyBackwards(u32, self.raws[at + 1 .. self.raw_len + 1], self.raws[at..self.raw_len]);
+                    self.raws[at] = j;
                     self.raw_len += 1;
+                    self.reachOfRaws(at);
                 },
                 .setattr, .write, .sync, .tcp_syn, .udp_send, .egress, .plain => {},
             }
+        }
+
+        /// Says how far the raw writes up to each reach, from place `from` on.
+        fn reachOfRaws(self: *Self, from: u32) void {
+            for (from..self.raw_len) |i| {
+                const b = self.kept[self.raws[i]].body.blkwrite;
+                const end = b.offset +| b.len;
+                self.raw_ends[i] = if (i == 0) end else @max(end, self.raw_ends[i - 1]);
+            }
+        }
+
+        /// The raw writes that touch the blocks of a fact, the last first.
+        const RawsOf = struct {
+            m: *const Self,
+            h: *const HeldFile,
+            range: u32 = 0,
+            at: ?u32 = null,
+
+            fn next(it: *RawsOf) ?u32 {
+                while (it.range < it.h.range_count) {
+                    const b = it.h.ranges[it.range];
+                    const lo = it.m.partition_offset +| (b.start *| types.block_size);
+                    const hi = it.m.partition_offset +| ((b.start +| b.len) *| types.block_size);
+                    var at = it.at orelse @as(u32, @intCast(std.sort.partitionPoint(u32, it.m.raws[0..it.m.raw_len], At{ .m = it.m, .offset = hi }, At.before)));
+                    while (at > 0 and it.m.raw_ends[at - 1] > lo) {
+                        at -= 1;
+                        const j = it.m.raws[at];
+                        const w = it.m.kept[j].body.blkwrite;
+                        if (w.offset +| w.len <= lo or it.m.flags[j].gone or it.isBefore(w.offset, w.len)) continue;
+                        it.at = at;
+                        return j;
+                    }
+                    it.at = null;
+                    it.range += 1;
+                }
+                return null;
+            }
+
+            /// Whether a range before this one touches it too: it was given then.
+            fn isBefore(it: *const RawsOf, offset: u64, len: u64) bool {
+                for (it.h.ranges[0..it.range]) |b| {
+                    const lo = it.m.partition_offset +| (b.start *| types.block_size);
+                    const hi = it.m.partition_offset +| ((b.start +| b.len) *| types.block_size);
+                    if (offset < hi and lo < offset +| len) return true;
+                }
+                return false;
+            }
+
+            const At = struct {
+                m: *const Self,
+                offset: u64,
+
+                fn before(a: At, j: u32) bool {
+                    return a.m.kept[j].body.blkwrite.offset < a.offset;
+                }
+            };
+        };
+
+        fn rawsOf(self: *const Self, h: *const HeldFile) RawsOf {
+            return .{ .m = self, .h = h };
         }
 
         /// The reports of a bucket that are still read, in the order they were given; those gone
@@ -857,11 +927,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.dir_heads, nil);
             self.raw_len = 0;
             for (0..to) |j| self.linkReport(@intCast(j));
+            // The reports moved.
+            self.lists.begin();
         }
 
         fn leave(self: *Self, j: u32) void {
             self.flags[j].gone = true;
             self.report_live -= 1;
+            if (self.classes[j] == .sync) self.sync_live -= 1;
         }
 
         // --- what comes in ----------------------------------------------------------------
@@ -978,11 +1051,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (opinion) |o| self.said[j] = o;
             self.report_len += 1;
             self.report_live += 1;
+            if (class == .sync) self.sync_live += 1;
             self.linkReport(j);
             switch (k.body) {
                 // The first commit after it that touches its blocks may be there already.
-                .blkwrite => |b| for (self.facts[0..self.fact_len]) |*f| {
-                    if (f.count == r.count and f.mark > r.n) self.touchedBy(j, b.offset, b.len, f);
+                .blkwrite => |b| for (self.facts[0..self.fact_len]) |*f| switch (f.body) {
+                    .file => |*h| if (f.count == r.count and f.mark > r.n and self.touchesBlocks(h, b.offset, b.len)) {
+                        self.kept[j].closed_at = @min(self.kept[j].closed_at, f.commit);
+                    },
+                    .connection, .left_out => {},
                 },
                 .egress => self.meetConnection(j),
                 .name, .setattr, .write, .sync, .tcp_syn, .udp_send, .plain => {},
@@ -1230,9 +1307,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.fact_next += f.lines;
             self.fact_len += 1;
             self.linkFact(i);
-            for (self.raws[0..self.raw_len]) |j| {
-                const r = &self.kept[j];
-                if (r.count == f.count and r.n < mark_n) self.touchedBy(j, r.body.blkwrite.offset, r.body.blkwrite.len, f);
+            switch (f.body) {
+                .file => |*h| if (self.raw_len > 0) {
+                    var it = self.rawsOf(h);
+                    while (it.next()) |j| {
+                        const r = &self.kept[j];
+                        if (r.count == f.count and r.n < mark_n) r.closed_at = @min(r.closed_at, f.commit);
+                    }
+                },
+                .connection, .left_out => {},
             }
         }
 
@@ -1390,16 +1473,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn finish(self: *Self) Error!void {
             self.finished = true;
             self.unsettled = true;
-            self.round += 1;
+            self.beginRound();
             try self.settleReports();
         }
 
         // --- deciding facts ---------------------------------------------------------------
 
+        /// What was found out about files and facts is found out again.
+        fn beginRound(self: *Self) void {
+            self.round += 1;
+            self.lists.begin();
+        }
+
         /// Decides every fact that can be, in the order they were given, and every report that can
         /// be. Returns how many facts got their opinion.
         pub fn decide(self: *Self) Error!u32 {
-            self.round += 1;
+            self.beginRound();
             self.joinLeftOut();
             var n: u32 = 0;
             var ready: ?struct { count: Count, upto: Tid } = null;
@@ -1485,8 +1574,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             switch (f.body) {
                 .file => |*h| {
                     f.raw_only = self.rawOnly(f, h);
-                    f.ends = self.endsAccount(i);
-                    f.ends_below = self.endsBelow(i);
+                    if (h.file) |key| {
+                        const l = self.listOf(f.count, key);
+                        f.ends = endsAccount(h, f.raw_only, if (h.op == .unlink) self.namesUpTo(l, f.commit) else null);
+                        if (f.ends) f.ends_below = self.endsBelow(l, f);
+                    }
                     try self.accountsFile(i, &sum);
                     if (self.counts.diskGapUpTo(f.count, f.commit) or self.leftOutOf(f) or self.couldBeForgotten(f)) sum.gap = true;
                 },
@@ -1572,7 +1664,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     sum.gap = true;
                 },
                 // A name no report says is no other name's gap.
-                .mismatch => if (self.isNameHidden(j) and (!of_name or self.isNameTold(f))) {
+                .mismatch => if (self.isNameHidden(j) and (!of_name or sum.told)) {
                     sum.gap = true;
                 },
                 .cancelled_out => {},
@@ -1587,10 +1679,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const f = &self.facts[i];
             const h = &f.body.file;
             const c = f.commit;
-            for (self.raws[0..self.raw_len]) |j| {
+            var raws = self.rawsOf(h);
+            while (if (self.raw_len > 0) raws.next() else null) |j| {
                 const r = &self.kept[j];
-                if (self.flags[j].gone or !inWindow(r, f) or r.closed_at < c) continue;
-                if (!self.touchesBlocks(h, r.body.blkwrite.offset, r.body.blkwrite.len)) continue;
+                if (!inWindow(r, f) or r.closed_at < c) continue;
                 switch (h.op) {
                     .write => {},
                     .unowned => if (!f.raw_only) continue,
@@ -1606,137 +1698,353 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!h.is.own and !sum.any and self.forgotten[f.count].blocks and (f.count != self.current or self.blind.any(c))) sum.gap = true;
                 return;
             };
-            const alone = self.raw_len == 0;
-            if (alone) if (self.answered) |*a| {
-                const same = a.round == self.round and a.count == f.count and a.key.eql(key) and a.commit == c and a.mark == f.mark and a.op == h.op;
-                if (same and a.parts.bits() == h.parts.bits() and @as(u8, @bitCast(a.is)) == @as(u8, @bitCast(h.is))) {
-                    sum.* = a.sum;
-                    return;
-                }
+            const says: Answered.Says = .{
+                .op = h.op,
+                .parts = h.parts.bits(),
+                .is = @bitCast(h.is),
+                .raw_only = f.raw_only,
+                .needs = sum.needs.bits(),
+                .any = sum.any,
+                .gap = sum.gap,
+                // A name in a directory whose blocks are forgotten is not seen: which are said matters.
+                .told = !h.is.name or !self.forgotten[f.count].blocks or self.isNameTold(f, key),
+                .nameless = h.change.isNone(),
             };
-            defer if (alone) {
-                self.answered = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .op = h.op, .parts = h.parts, .is = h.is, .sum = sum.* };
-            };
+            const slot = &self.answered[(Files.hash(f.count, key) ^ says.parts ^ @as(u64, @backingInt(says.op)) *% 5) % self.answered.len];
+            const same = slot.round == self.round and slot.count == f.count and slot.key.eql(key) and slot.commit == c and slot.mark == f.mark and std.meta.eql(slot.says, says);
+            if (!same) {
+                var own: Summary = .{ .needs = sum.needs, .gap = sum.gap, .told = says.told };
+                try self.accountsKeyed(i, key, sum.any, &own);
+                slot.* = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .says = says, .sum = own };
+            }
+            sum.merge(&slot.sum);
+        }
+
+        /// The reports of the file that account for fact `i`. `raw`: a raw write does too.
+        fn accountsKeyed(self: *Self, i: u32, key: FileKey, raw: bool, sum: *Summary) Error!void {
+            const f = &self.facts[i];
+            const h = &f.body.file;
+            const c = f.commit;
             if (h.is.accessed) {
-                if (!sum.any) sum.reason = .no_key;
+                if (!raw) sum.reason = .no_key;
                 return;
             }
-            if (h.is.freed) return self.accountsFreeing(i, sum);
-            const ended = self.endedBefore(f.count, key, c);
+            const l = self.listOf(f.count, key);
+            if (h.is.freed) return self.accountsFreeing(i, l, sum);
+            const ended = self.lists.endedBefore(l, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
             const c_time = self.timeOf(f.count, c);
-            var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
+            if (h.is.name or data) for (self.within(l.names, if (data) c -| create_window else c, c)) |j| {
                 const r = &self.kept[j];
-                if (!inWindow(r, f) or !self.isOf(j, f.count, key)) continue;
-                const tid = self.tids[j];
-                switch (r.body) {
-                    .name => |*nm| {
-                        if (tid == c and h.is.name) {
-                            try self.accountFolded(sum, j, f, .all);
-                        } else if (creates(nm.op) and data and tid <= c and c - tid <= create_window) {
-                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f, .content);
-                        }
-                    },
-                    .setattr => |*sa| if (tid == c and h.op == .change) try self.accountFolded(sum, j, f, sa.sets),
-                    .write => {
-                        if (f.raw_only) continue;
-                        // Data lands at a writeback from the write's transaction on, never before,
-                        // and only its first landing is the write's: up to the transaction a sync
-                        // of the file after it made commit, and without one within the window.
-                        const lands = data and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time);
-                        // One `write(2)` can change the time in one transaction and the size in
-                        // the next: the report names the last, and accounts for a change of time
-                        // or size alone in the one before. Its data, and blocks allocated for it,
-                        // never land before it.
-                        const near: Parts = switch (h.op) {
-                            .change => if (h.is.truncate) .{} else if (c == tid) .content else if (c < tid and tid - c == 1 and !h.parts.blocks) .{ .size = true, .time = true } else .{},
-                            .write => if (c == tid) .all else .{},
-                            .create, .unowned, .link, .unlink, .rename => .{},
-                        };
-                        // Data that lands after its write moves no time: that is a later write's.
-                        const landed: Parts = if (!lands) .{} else if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
-                        self.accountWrite(sum, j, h.parts, near.with(landed));
-                    },
-                    .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                if (!inWindow(r, f)) continue;
+                if (h.is.name and self.tids[j] == c) {
+                    try self.accountFolded(sum, j, f, .all);
+                } else if (data and creates(r.body.name.op) and self.reaches(j, c, ended)) {
+                    try self.accountFolded(sum, j, f, .content);
+                }
+            };
+            if (h.op == .change) for (self.within(l.attributes, c, c)) |j| {
+                if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, self.kept[j].body.setattr.sets);
+            };
+            if (!f.raw_only) {
+                // Data that lands after its write moves no time: that is a later write's.
+                const landed: Parts = if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
+                // Data lands at a writeback from the write's transaction on, never before, and only its
+                // first landing is the write's: up to the transaction a sync of the file after it made
+                // commit, and without one within the window.
+                if (data) for (self.openWrites(l, ended, c)) |j| {
+                    if (inWindow(&self.kept[j], f) and self.reaches(j, c, ended) and self.landsHere(l, i, j, c_time)) self.accountWrite(sum, j, h.parts, landed);
+                };
+                // One `write(2)` can change the time in one transaction and the size in the next: the
+                // report names the last, and accounts for a change of time or size alone in the one
+                // before. Its data, and blocks allocated for it, never land before it.
+                const near: Parts = switch (h.op) {
+                    .change => if (h.is.truncate) .{} else .content,
+                    .write => .all,
+                    .create, .unowned, .link, .unlink, .rename => .{},
+                };
+                if (!near.isNone()) for (self.within(l.writes_by_tid, c, c)) |j| {
+                    if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, near);
+                };
+                if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                    if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, .{ .size = true, .time = true });
+                };
+            }
+            if (data and !sum.gap and self.couldWait(l, f, key)) sum.gap = true;
+            if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, l, sum, c_time, ended);
+        }
+
+        // --- a file's lists ---------------------------------------------------------------
+
+        /// The reports and facts of a file in order, made at the first question of a round.
+        fn listOf(self: *Self, c: Count, key: FileKey) *List {
+            if (self.lists.find(c, key)) |l| return l;
+            const l = self.lists.make(c, key);
+            const all = &self.lists.gathered;
+            var n: u32 = 0;
+            var writes: u32 = 0;
+            var names: u32 = 0;
+            var attributes: u32 = 0;
+            var it = self.reportsOf(c, key);
+            while (it.next()) |j| {
+                self.walked(1);
+                if (!self.isOf(j, c, key)) continue;
+                all[n] = j;
+                n += 1;
+                switch (self.classes[j]) {
+                    .write => writes += 1,
+                    .name => names += 1,
+                    .attribute => attributes += 1,
+                    .sync, .plain, .raw, .connection => {},
                 }
             }
-            if (data and !sum.gap and self.couldWait(f, key)) sum.gap = true;
-            if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, sum, c_time, ended);
+            l.writes = self.lists.span(writes);
+            l.writes_by_tid = self.lists.span(writes);
+            l.names = self.lists.span(names);
+            l.attributes = self.lists.span(attributes);
+            l.syncs = self.lists.span(n - writes - names - attributes);
+            var at = [_]u32{ l.writes.lo, l.names.lo, l.attributes.lo, l.syncs.lo };
+            for (all[0..n]) |j| {
+                const to = &at[
+                    switch (self.classes[j]) {
+                        .write => 0,
+                        .name => 1,
+                        .attribute => 2,
+                        .sync, .plain, .raw, .connection => 3,
+                    }
+                ];
+                self.lists.ids[to.*] = j;
+                to.* += 1;
+            }
+            @memcpy(self.lists.idsOf(l.writes_by_tid), self.lists.idsOf(l.writes));
+            for ([_]lists_mod.Span{ l.writes_by_tid, l.names, l.attributes }) |s| self.sortByTid(s);
+            self.showFacts(l);
+            if (l.shown.len > 0) {
+                // Of a fact kept, none asks for a write whose account ended before the first of them.
+                const first = self.lists.shownOf(l)[0].commit;
+                const by_tid = self.lists.idsOf(l.writes_by_tid);
+                while (l.open_from < by_tid.len and self.kept[by_tid[l.open_from]].closed_at < first) l.open_from += 1;
+            }
+            return l;
+        }
+
+        /// Counts what a test holds the work to.
+        fn walked(self: *Self, n: u64) void {
+            if (is_test) self.steps += n;
+        }
+
+        fn sortByTid(self: *Self, s: lists_mod.Span) void {
+            const ids = self.lists.idsOf(s);
+            const Before = struct {
+                fn less(m: *const Self, a: u32, b: u32) bool {
+                    return m.tids[a] < m.tids[b] or (m.tids[a] == m.tids[b] and a < b);
+                }
+            };
+            if (!std.sort.isSorted(u32, ids, @as(*const Self, self), Before.less)) std.sort.pdq(u32, ids, @as(*const Self, self), Before.less);
+        }
+
+        /// The facts of the file, a record for each commit.
+        fn showFacts(self: *Self, l: *List) void {
+            const all = &self.lists.gathered;
+            var n: u32 = 0;
+            var it = self.factsOf(l.count, l.key);
+            while (it.next()) |i| {
+                self.walked(1);
+                all[n] = i;
+                n += 1;
+            }
+            const Before = struct {
+                fn less(m: *const Self, a: u32, b: u32) bool {
+                    return m.facts[a].commit < m.facts[b].commit or (m.facts[a].commit == m.facts[b].commit and a < b);
+                }
+            };
+            if (!std.sort.isSorted(u32, all[0..n], @as(*const Self, self), Before.less)) std.sort.pdq(u32, all[0..n], @as(*const Self, self), Before.less);
+            l.shown = .{ .lo = self.lists.shown_len, .len = 0 };
+            const known = self.files.find(l.count, l.key);
+            var last: lists_mod.Shown = .{
+                .commit = 0,
+                .links = if (known) |x| x.links else 0,
+                .whole = if (known) |x| x.whole else false,
+                .state = if (known) |x| x.state else null,
+                .state_at = if (known) |x| x.state_at else 0,
+            };
+            var from: u32 = 0;
+            while (from < n) {
+                const commit_n = self.facts[all[from]].commit;
+                last.commit = commit_n;
+                last.names = .{};
+                last.named = false;
+                last.lands = false;
+                last.did = .{};
+                last.taken = .{};
+                var to = from;
+                while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
+                    const h = &self.facts[all[to]].body.file;
+                    if (h.op == .create) last.whole = true;
+                    last.links +|= h.links();
+                    last.names.sum +%= h.change.sum;
+                    if (h.is.name) last.named = true;
+                    if (h.is.lands) last.lands = true;
+                    if (h.op == .unlink) last.removal = all[to];
+                    switch (h.op) {
+                        .create, .change => if (last.state == null or commit_n >= last.state_at) {
+                            last.state = .{ .mode = h.mode, .size = h.size };
+                            last.state_at = commit_n;
+                        },
+                        .write, .unowned, .link, .unlink, .rename => {},
+                    }
+                }
+                const here = l.shown.len;
+                const left: ?i32 = if (last.whole) last.links else null;
+                for (all[from..to]) |i| {
+                    const g = &self.facts[i];
+                    const h = &g.body.file;
+                    const raw_only = if (g.opinion != null) g.raw_only else self.rawOnly(g, h);
+                    const taken = i < self.taken_facts;
+                    if (h.is.content and !raw_only) {
+                        last.did.content = true;
+                        if (taken) last.taken.content = true;
+                    }
+                    if (if (g.opinion != null) g.ends else endsAccount(h, raw_only, left)) {
+                        const below = if (g.opinion != null) g.ends_below else self.endsBelow(l, g);
+                        last.did.end(below);
+                        if (taken) last.taken.end(below);
+                    }
+                }
+                if (last.did.ends) last.last_end = here;
+                if (last.did.content) last.last_content = here;
+                self.lists.shown[self.lists.shown_len] = last;
+                self.lists.shown_len += 1;
+                l.shown.len += 1;
+                from = to;
+            }
+        }
+
+        /// Those of the reports in `s`, in the order of their transactions, of one from `lo` to `hi`.
+        fn within(self: *Self, s: lists_mod.Span, lo: Tid, hi: Tid) []const u32 {
+            const ids = self.lists.idsOf(s);
+            const from = self.tidPlace(ids, lo);
+            const to = if (hi == never) ids.len else self.tidPlace(ids, hi + 1);
+            self.walked(to - from);
+            return ids[from..to];
+        }
+
+        /// The first of the reports `ids` of transaction `tid` or a later one.
+        fn tidPlace(self: *const Self, ids: []const u32, tid: Tid) usize {
+            const Before = struct {
+                m: *const Self,
+                tid: Tid,
+
+                fn before(a: @This(), j: u32) bool {
+                    return a.m.tids[j] < a.tid;
+                }
+            };
+            return std.sort.partitionPoint(u32, ids, Before{ .m = self, .tid = tid }, Before.before);
+        }
+
+        /// The writes of a transaction up to `c` whose account `ended`, the last end before `c`, left
+        /// open.
+        fn openWrites(self: *Self, l: *const List, ended: ?Ended, c: Tid) []const u32 {
+            const ids = self.lists.idsOf(l.writes_by_tid);
+            var from: usize = l.open_from;
+            if (ended) |e| {
+                const Before = struct {
+                    m: *const Self,
+                    e: Ended,
+
+                    fn before(a: @This(), j: u32) bool {
+                        return a.e.ends(a.m.tids[j], a.m.kept[j].n);
+                    }
+                };
+                from = @max(from, std.sort.partitionPoint(u32, ids, Before{ .m = self, .e = e }, Before.before));
+            }
+            const to = if (c == never) ids.len else self.tidPlace(ids, c + 1);
+            if (from >= to) return &.{};
+            self.walked(to - from);
+            return ids[from..to];
+        }
+
+        /// The syncs of the file numbered below `below` are looked at, and no other.
+        fn joinSyncs(self: *Self, l: *List, below: Number) void {
+            const ids = self.lists.idsOf(l.syncs);
+            if (ids.len == 0) return;
+            if (l.heads == nil) {
+                const heads = self.lists.syncHeads(l);
+                for (ids, heads) |k, *h| h.* = self.kept[k].body.sync.head;
+                if (!std.sort.isSorted(Number, heads, {}, std.sort.asc(Number))) std.sort.pdq(Number, heads, {}, std.sort.asc(Number));
+                self.lists.unjoin(l);
+            } else if (below < l.below) self.lists.unjoin(l);
+            l.below = below;
+            while (l.joined < ids.len and self.kept[ids[l.joined]].n < below) {
+                self.walked(1);
+                const k = ids[l.joined];
+                self.lists.join(l, self.kept[k].body.sync.head, self.tids[k]);
+            }
         }
 
         /// The freeing of an inode is its last remover's: what is said of the last removal of one of
         /// its names is said of it.
-        fn accountsFreeing(self: *Self, i: u32, sum: *Summary) Error!void {
+        fn accountsFreeing(self: *Self, i: u32, l: *List, sum: *Summary) Error!void {
             const f = &self.facts[i];
-            const key = f.body.file.file.?;
-            const known = self.files.find(f.count, key);
+            const known = self.files.find(f.count, l.key);
             var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
             var said = if (known) |x| x.removed else null;
-            var facts = self.factsOf(f.count, key);
-            while (facts.next()) |g| {
-                const x = &self.facts[g];
-                if (x.body.file.op != .unlink or x.commit > f.commit or (at != null and x.commit < at.?)) continue;
-                at = x.commit;
-                said = x.opinion;
-            }
+            const shown = self.lists.upTo(l, f.commit);
+            if (shown) |x| if (x.removal) |g| if (at == null or self.facts[g].commit >= at.?) {
+                at = self.facts[g].commit;
+                said = self.facts[g].opinion;
+            };
             const removed = at orelse {
                 // No removal was seen: it was let go, or was before the count began, unless every
                 // name it was given is known and still there.
-                const left = self.namesAt(f.count, key, f.commit);
+                const left = self.namesUpTo(l, f.commit);
                 if (left == null or left.? <= 0) sum.gap = true;
                 return;
             };
             if (removed < f.commit) if (said) |o| return sum.as(o);
-            var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
-                if (self.classes[j] != .name or self.tids[j] != removed or !inWindow(&self.kept[j], f) or !self.isOf(j, f.count, key)) continue;
-                try self.accountFolded(sum, j, f, .all);
+            for (self.within(l.names, removed, removed)) |j| {
+                if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
             }
         }
 
         /// Whether the data that lands could be that of a write let go: one a sync of the file, which
         /// makes the fact's commit or a later one, brought past its minute, or one of a file whose
         /// blocks the disk source forgot.
-        fn couldWait(self: *Self, f: *const KeptFact, key: FileKey) bool {
+        fn couldWait(self: *Self, l: *List, f: *const KeptFact, key: FileKey) bool {
             if (self.isBlind(f.count, key.ino, f.commit)) return true;
             const some = if (self.files.find(f.count, key)) |x| x.waiting else self.files.forgotten_waiting;
             if (!some) return false;
-            const syncs = self.syncsOf(f.count, key, f.mark);
-            for (syncs.nexts[0..syncs.len]) |to| if (to >= f.commit) return true;
-            return syncs.more;
+            self.joinSyncs(l, f.mark);
+            return l.joined > 0 and l.latest >= f.commit;
         }
 
-        /// The change of an inode that nothing above accounts for, as an effect of another act of
+        /// What of a change of an inode nothing above accounts for, as an effect of another act of
         /// its commit.
-        fn accountsEffect(self: *Self, i: u32, sum: *Summary, c_time: ?u64, ended: ?Ended) Error!void {
+        fn accountsEffect(self: *Self, i: u32, l: *List, sum: *Summary, c_time: ?u64, ended: ?Ended) Error!void {
             const f = &self.facts[i];
             const h = &f.body.file;
-            const key = h.file.?;
+            const key = l.key;
             const c = f.commit;
-            const landing = h.parts.rest and self.landsIn(f.count, key, c);
-            var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
-                const r = &self.kept[j];
-                if (!inWindow(r, f) or !self.isOf(j, f.count, key)) continue;
-                const tid = self.tids[j];
-                switch (r.body) {
-                    .name => if (tid == c) try self.accountFolded(sum, j, f, .{ .rest = true }),
-                    .write => if (landing and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) self.accountWrite(sum, j, h.parts, .{ .rest = true }),
-                    .setattr, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+            if (h.parts.rest) {
+                for (self.within(l.names, c, c)) |j| {
+                    if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .{ .rest = true });
                 }
+                if (self.lists.inCommit(l, c)) |x| if (x.lands) for (self.openWrites(l, ended, c)) |j| {
+                    if (inWindow(&self.kept[j], f) and self.reaches(j, c, ended) and self.landsHere(l, i, j, c_time)) self.accountWrite(sum, j, h.parts, .{ .rest = true });
+                };
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
             var link = self.dir_heads[dirBucket(key.ino, c)];
             while (link != nil) {
                 const j = link / 2;
                 const which = link % 2;
+                self.walked(1);
                 const r = &self.kept[j];
                 link = r.next_dir[which];
                 if (self.flags[j].gone or self.tids[j] != c or !inWindow(r, f) or !h.parts.meets(.content)) continue;
                 const nm = &r.body.name;
                 if ((if (which == 0) nm.parent else nm.old_parent) != key.ino or nm.file.dev != key.dev) continue;
-                if (self.forgotten[f.count].left_out) |l| if (c <= l.hi) {
+                if (self.forgotten[f.count].left_out) |o| if (c <= o.hi) {
                     sum.gap = true;
                     continue;
                 };
@@ -1752,15 +2060,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     },
                 }
             }
-        }
-
-        /// Whether the file's data lands in commit `c`.
-        fn landsIn(self: *const Self, cnt: Count, key: FileKey, c: Tid) bool {
-            var it = self.factsOf(cnt, key);
-            while (it.next()) |g| {
-                if (self.facts[g].commit == c and self.facts[g].body.file.is.lands) return true;
-            }
-            return false;
         }
 
         /// Write report `j` accounts for the fact: a gap when its data could have landed before with
@@ -1783,101 +2082,35 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
         }
 
-        /// The first commit after raw write `j` that touches its blocks is the one it accounts
-        /// for: fact `f`, of a commit after it, is one of those.
-        fn touchedBy(self: *Self, j: u32, offset: u64, len: u64, f: *const KeptFact) void {
-            switch (f.body) {
-                .file => |*h| if (self.touchesBlocks(h, offset, len)) {
-                    self.kept[j].closed_at = @min(self.kept[j].closed_at, f.commit);
-                },
-                .connection, .left_out => {},
-            }
-        }
-
         /// Whether data landing in the fact's commit is within the reach of write `j`: up to the
         /// transaction a sync of the file, reported after it and before the fact's mark, made
         /// commit (the earliest, when several did), since its data is on the disk by then.
-        fn landsHere(self: *Self, i: u32, j: u32, c_time: ?u64) bool {
+        fn landsHere(self: *Self, l: *List, i: u32, j: u32, c_time: ?u64) bool {
             const f = &self.facts[i];
             const w = &self.kept[j];
-            if (self.syncReach(j, f.mark)) |reach| return f.commit <= reach;
+            if (self.syncReach(l, j, f.mark)) |reach| return f.commit <= reach;
             return self.inWriteReach(f.count, self.tids[j], w.body.write.time, f.commit, c_time);
         }
 
-        fn syncReach(self: *Self, j: u32, below: Number) ?Tid {
-            const w = &self.kept[j];
-            const key = w.body.write.file;
-            const list = self.syncsOf(w.count, key, below);
-            var reach: ?Tid = null;
-            for (list.heads[0..list.len], list.nexts[0..list.len]) |head, tid| {
-                if (head > w.n and (reach == null or tid < reach.?)) reach = tid;
-            }
-            if (!list.more) return reach;
-            var it = self.reportsOf(w.count, key);
-            while (it.next()) |k| {
-                const s = &self.kept[k];
-                if (self.classes[k] != .sync or s.n >= below or !self.isOf(k, w.count, key)) continue;
-                if (s.body.sync.head > w.n and (reach == null or self.tids[k] < reach.?)) reach = self.tids[k];
-            }
-            return reach;
-        }
-
-        /// The syncs of a file numbered below `below`, looked for once a round.
-        fn syncsOf(self: *Self, c: Count, key: FileKey, below: Number) *const SyncList {
-            const list = &self.syncs[@intCast((Files.hash(c, key) >> 50) % self.syncs.len)];
-            if (list.round == self.round and list.count == c and list.key.eql(key) and list.below == below) return list;
-            list.* = .{ .round = self.round, .count = c, .key = key, .below = below };
-            var it = self.reportsOf(c, key);
-            while (it.next()) |k| {
-                if (self.classes[k] != .sync or self.kept[k].n >= below or !self.isOf(k, c, key)) continue;
-                if (!self.flags[k].settled) list.open = true;
-                if (list.len == list.heads.len) {
-                    list.more = true;
-                    continue;
-                }
-                list.heads[list.len] = self.kept[k].body.sync.head;
-                list.nexts[list.len] = self.tids[k];
-                list.len += 1;
-            }
-            return list;
-        }
-
-        /// The last commit before `c` that landed the file's data (not wholly a raw write), cut it
-        /// to nothing or unlinked its last name, of the facts kept: null when none did. Every commit
-        /// before a fact's is delivered when it is decided, though one the comparer gave back may
-        /// come after it in the record.
-        fn endedBefore(self: *Self, cnt: Count, key: FileKey, c: Tid) ?Ended {
-            var last: ?Ended = null;
-            var it = self.factsOf(cnt, key);
-            while (it.next()) |g| {
-                const at = self.facts[g].commit;
-                if (at >= c or (last != null and at < last.?.at) or !self.endsAccount(g)) continue;
-                const below = self.endsBelow(g);
-                last = .{ .at = at, .below = if (last != null and last.?.at == at) @max(last.?.below, below) else below };
-            }
-            return last;
+        /// The transaction the earliest sync after write `j`, of those numbered below `below`, made
+        /// commit.
+        fn syncReach(self: *Self, l: *List, j: u32, below: Number) ?Tid {
+            if (l.syncs.len == 0) return null;
+            self.joinSyncs(l, below);
+            return self.lists.leastPast(l, self.kept[j].n);
         }
 
         /// The number the reports of the fact's own transaction are below that it ended the account
         /// of: a program that cuts a file and writes it (`> file`) can have both in one, and the
         /// data then lands in the next. A cut no report says ended them all.
-        fn endsBelow(self: *Self, i: u32) Number {
-            const f = &self.facts[i];
-            const most = std.math.maxInt(Number);
-            if (f.opinion != null) return f.ends_below;
+        fn endsBelow(self: *Self, l: *const List, f: *const KeptFact) Number {
             const h = &f.body.file;
-            const key = h.file orelse return most;
+            const most = std.math.maxInt(Number);
             if (!h.is.truncate or h.is.freed) return most;
             var last: ?Number = null;
-            var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
-                if (self.tids[j] != f.commit or !inWindow(&self.kept[j], f) or !self.isOf(j, f.count, key)) continue;
-                switch (self.kept[j].body) {
-                    .setattr => |*sa| if (sa.size == 0) {
-                        last = @max(last orelse 0, self.kept[j].n);
-                    },
-                    .name, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
-                }
+            for (self.within(l.attributes, f.commit, f.commit)) |j| {
+                const r = &self.kept[j];
+                if (inWindow(r, f) and r.body.setattr.size == 0) last = @max(last orelse 0, r.n);
             }
             return last orelse most;
         }
@@ -1891,33 +2124,21 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return if (ended) |e| !e.ends(tid, self.kept[j].n) else true;
         }
 
-        fn endsAccount(self: *Self, i: u32) bool {
-            const f = &self.facts[i];
-            if (f.opinion != null) return f.ends;
-            const h = &f.body.file;
+        /// Whether a fact ended the account of its file's writes, `left` names of it left after its
+        /// commit when they are all known: it cut the file to nothing, removed its last name, or landed
+        /// data that is not wholly raw writes. A hard link's name removed leaves the write in place.
+        fn endsAccount(h: *const HeldFile, raw_only: bool, left: ?i32) bool {
             if (h.is.truncate) return true;
-            // A hard link's name removed leaves the file, and the write, in place.
-            if (h.op == .unlink) if (h.file) |key| if (self.namesAt(f.count, key, f.commit)) |n| if (n <= 0) return true;
-            return h.is.lands and !self.rawOnly(f, h);
+            if (h.op == .unlink and left != null and left.? <= 0) return true;
+            return h.is.lands and !raw_only;
         }
 
         /// How many names the file has once commit `upto` was applied; null when it was there
         /// before anything was seen of it, and its names are not all known.
-        fn namesAt(self: *const Self, c: Count, key: FileKey, upto: Tid) ?i32 {
-            var whole = false;
-            var n: i32 = 0;
-            if (self.files.find(c, key)) |x| {
-                whole = x.whole;
-                n = x.links;
-            }
-            var it = self.factsOf(c, key);
-            while (it.next()) |i| {
-                const f = &self.facts[i];
-                if (f.commit > upto) continue;
-                if (f.body.file.op == .create) whole = true;
-                n +|= f.body.file.links();
-            }
-            return if (whole) n else null;
+        fn namesUpTo(self: *Self, l: *const List, upto: Tid) ?i32 {
+            if (self.lists.upTo(l, upto)) |x| return if (x.whole) x.links else null;
+            const x = self.files.find(l.count, l.key) orelse return null;
+            return if (x.whole) x.links else null;
         }
 
         /// Whether every block of a `write` or `unowned` fact is covered by raw writes the
@@ -1931,17 +2152,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             for (h.blocks()) |b| {
                 var pos = self.partition_offset +| (b.start *| types.block_size);
                 const end = self.partition_offset +| ((b.start +| b.len) *| types.block_size);
-                while (pos < end) {
-                    const from = pos;
-                    for (self.raws[0..self.raw_len]) |j| {
-                        const r = &self.kept[j];
-                        if (self.flags[j].gone or !inWindow(r, f) or r.closed_at < f.commit) continue;
-                        const w = r.body.blkwrite;
-                        // A range past the end of 64 bits ends there: the sum never wraps.
-                        if (w.offset <= pos and pos < w.offset +| w.len) pos = w.offset +| w.len;
+                // Those before the first that reaches past the start cover nothing of it.
+                const from = std.sort.partitionPoint(u64, self.raw_ends[0..self.raw_len], pos, struct {
+                    fn before(at: u64, reach: u64) bool {
+                        return reach <= at;
                     }
-                    if (pos == from) return false;
+                }.before);
+                for (self.raws[from..self.raw_len]) |j| {
+                    if (pos >= end) break;
+                    const r = &self.kept[j];
+                    const w = r.body.blkwrite;
+                    if (w.offset > pos) break;
+                    if (self.flags[j].gone or !inWindow(r, f) or r.closed_at < f.commit) continue;
+                    // A range past the end of 64 bits ends there: the sum never wraps.
+                    pos = @max(pos, w.offset +| w.len);
                 }
+                if (pos < end) return false;
             }
             return true;
         }
@@ -1999,15 +2225,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// `below`, and holds what they come to against what the disk shows of the transaction:
         /// the names it made and removed, and the state it left.
         fn fold(self: *Self, c: Count, key: FileKey, tid: Tid, below: Number) Error!Fold {
-            const h = Files.hash(c, key) ^ (@as(u64, tid) *% 0x9e3779b97f4a7c15);
-            const memo = &self.folds[@intCast((h >> 32) % self.folds.len)];
-            if (memo.round == self.round and memo.count == c and memo.key.eql(key) and memo.tid == tid and memo.below == below) return memo.fold;
-            const result = self.foldAnew(c, key, tid, below);
-            memo.* = .{ .round = self.round, .count = c, .key = key, .tid = tid, .below = below, .fold = result };
+            const l = self.listOf(c, key);
+            const memo = &l.folds[tid % l.folds.len];
+            if (memo.result) |x| if (memo.tid == tid and memo.below == below) return x;
+            const result = self.foldAnew(l, tid, below);
+            memo.* = .{ .tid = tid, .below = below, .result = result };
             return result;
         }
 
-        fn foldAnew(self: *Self, c: Count, key: FileKey, tid: Tid, below: Number) Fold {
+        fn foldAnew(self: *Self, l: *const List, tid: Tid, below: Number) Fold {
+            const c = l.count;
             var told: Change = .{};
             // Of the names in directories whose blocks the disk source knows.
             var told_seen: Change = .{};
@@ -2016,19 +2243,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             var only_removed = true;
             // The kernel reports a change a program repeats once: the attributes the transaction left
             // can be those of any of its reports, and a write can come after one that is not said.
-            const st = self.stateAfter(c, key, tid);
+            const st = if (self.lists.upTo(l, tid)) |x| x.state else if (self.files.find(c, l.key)) |x| x.state else null;
             var wrote = false;
+            for (self.within(l.writes_by_tid, tid, tid)) |j| {
+                wrote = self.kept[j].n < below;
+                if (wrote) break;
+            }
             var attributes = false;
             var mode: enum { unsaid, shown, not_shown } = .unsaid;
             var length: enum { unsaid, shown, not_shown } = .unsaid;
             var first_n: ?Number = null;
-            var it = self.reportsOf(c, key);
-            while (it.next()) |j| {
+            for ([_]lists_mod.Span{ l.names, l.attributes }) |s| for (self.within(s, tid, tid)) |j| {
                 const r = &self.kept[j];
-                if (self.tids[j] != tid or r.n >= below or !self.isOf(j, c, key)) continue;
+                if (r.n >= below) continue;
+                if (first_n == null or r.n < first_n.?) first_n = r.n;
                 switch (r.body) {
                     .name => |*nm| {
-                        if (first_n == null) first_n = r.n;
                         names = true;
                         told.sum +%= nm.change.sum +% nm.old.sum;
                         if (!self.isBlind(c, nm.parent, tid)) told_seen.sum +%= nm.change.sum;
@@ -2040,7 +2270,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         }
                     },
                     .setattr => |sa| {
-                        if (first_n == null) first_n = r.n;
                         attributes = true;
                         if (st) |x| {
                             if (sa.mode) |m| if ((x.mode & 0o7777) == (m & 0o7777)) {
@@ -2055,19 +2284,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             };
                         }
                     },
-                    .write => wrote = true,
-                    .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                    .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
-            }
-            var shown: Change = .{};
-            var seen = false;
-            var facts = self.factsOf(c, key);
-            while (facts.next()) |i| {
-                const f = &self.facts[i];
-                if (f.commit != tid) continue;
-                if (f.body.file.is.name) seen = true;
-                shown.sum +%= f.body.file.change.sum;
-            }
+            };
+            const here = self.lists.inCommit(l, tid);
+            const shown: Change = if (here) |x| x.names else .{};
+            const seen = if (here) |x| x.named else false;
             // A kernel gap from the group's first report to the commit's mark may have cut it.
             if (first_n) |lo| {
                 if (self.counts.gapIn(c, lo, below)) return .kernel_gap;
@@ -2077,36 +2299,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (!all and !told_seen.eql(shown)) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
-                if (only_removed and !seen and self.namesAt(c, key, tid) == null) return .nothing;
+                if (only_removed and !seen and self.namesUpTo(l, tid) == null) return .nothing;
                 return .mismatch;
             }
             if (attributes and st == null and !names) return .nothing;
             if (mode == .not_shown or (length == .not_shown and !wrote)) return .mismatch;
             return if (all) .matched else .matched_seen;
-        }
-
-        /// The file's mode and size once commit `tid` was applied, from its facts of the latest
-        /// commit up to it, whatever order they came in.
-        fn stateAfter(self: *const Self, c: Count, key: FileKey, tid: Tid) ?files_mod.State {
-            var st: ?files_mod.State = null;
-            var at: Tid = 0;
-            if (self.files.find(c, key)) |x| {
-                st = x.state;
-                at = x.state_at;
-            }
-            var it = self.factsOf(c, key);
-            while (it.next()) |i| {
-                const f = &self.facts[i];
-                if (f.commit > tid or (st != null and f.commit < at)) continue;
-                switch (f.body.file.op) {
-                    .create, .change => {
-                        st = .{ .mode = f.body.file.mode, .size = f.body.file.size };
-                        at = f.commit;
-                    },
-                    .write, .unowned, .link, .unlink, .rename => {},
-                }
-            }
-            return st;
         }
 
         // --- the reports' own opinions ----------------------------------------------------
@@ -2200,22 +2398,28 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// Whether a report of the file says the name fact `f` shows made or removed; so for a file made
         /// with none shown.
-        fn isNameTold(self: *Self, f: *const KeptFact) bool {
+        fn isNameTold(self: *Self, f: *const KeptFact, key: FileKey) bool {
             const change = f.body.file.change;
             if (change.isNone()) return true;
-            const key = f.body.file.file.?;
-            var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
-                if (self.tids[j] != f.commit or !self.isOf(j, f.count, key)) continue;
-                switch (self.kept[j].body) {
-                    .name => |*nm| {
-                        const both: Change = .{ .sum = nm.change.sum +% nm.old.sum };
-                        if (nm.change.eql(change) or nm.old.eql(change) or both.eql(change)) return true;
-                    },
-                    .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+            const all = &self.lists;
+            const made = if (all.told_of) |o| o.count == f.count and o.key.eql(key) and o.tid == f.commit else false;
+            if (!made) {
+                all.told_len = 0;
+                for (self.within(self.listOf(f.count, key).names, f.commit, f.commit)) |j| {
+                    const nm = &self.kept[j].body.name;
+                    for ([_]u128{ nm.change.sum, nm.old.sum, nm.change.sum +% nm.old.sum }) |sum| {
+                        all.told[all.told_len] = @truncate(sum);
+                        all.told_len += 1;
+                    }
                 }
+                std.sort.pdq(u64, all.told[0..all.told_len], {}, std.sort.asc(u64));
+                all.told_of = .{ .count = f.count, .key = key, .tid = f.commit };
             }
-            return false;
+            return std.sort.binarySearch(u64, all.told[0..all.told_len], @as(u64, @truncate(change.sum)), struct {
+                fn order(want: u64, x: u64) std.math.Order {
+                    return std.math.order(want, x);
+                }
+            }.order) != null;
         }
 
         /// A sync that returned: once every fact that can account for a write it settles is
@@ -2237,38 +2441,47 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // A fact of a commit up to `next_tid`, or one whose mark the sync is not below (the
             // sync cannot bound what it does not see), may still account for a write it
             // settles. A fact delivered from now on has a mark past the sync's.
-            for (self.facts[self.decided..self.fact_len]) |*g| {
-                if (g.count != r.count or g.commit == 0) continue;
-                if (g.commit <= next_tid or g.mark <= r.n) {
-                    if (closed) return self.settle(j, .{ .none = .kernel_gap });
-                    return;
-                }
+            const open = self.openFacts(r.count);
+            if (open.commit <= next_tid or open.mark <= r.n) {
+                if (closed) return self.settle(j, .{ .none = .kernel_gap });
+                return;
             }
+            const l = self.listOf(r.count, key);
+            const writes = self.lists.idsOf(l.writes);
+            while (l.unsynced_from < writes.len and !self.isOpenWrite(writes[l.unsynced_from])) l.unsynced_from += 1;
             var first: ?struct { tid: Tid, content_at: Tid } = null;
-            var it = self.reportsOf(r.count, key);
-            while (it.next()) |w| {
-                if (!self.isOpenWrite(w, r, head)) continue;
-                const k = &self.kept[w];
-                if (first == null or self.tids[w] < first.?.tid) first = .{ .tid = self.tids[w], .content_at = k.content_at };
+            var to = l.unsynced_from;
+            while (to < writes.len and self.kept[writes[to]].n < head) : (to += 1) {
+                const w = writes[to];
+                self.walked(1);
+                if (self.isOpenWrite(w) and (first == null or self.tids[w] < first.?.tid)) first = .{ .tid = self.tids[w], .content_at = self.kept[w].content_at };
             }
             const from = first orelse {
                 // Every write it settles is one a fact already accounts for: their data landed,
                 // so the sync is matched when it is the first sync of the file after one of them.
-                return self.settle(j, if (self.syncCoversAccounted(j)) .matched else .{ .none = .nothing_to_compare });
+                return self.settle(j, if (self.syncCoversAccounted(l, j)) .matched else .{ .none = .nothing_to_compare });
             };
-            var shown = from.content_at <= next_tid;
-            var facts = self.factsOf(r.count, key);
-            while (facts.next()) |i| {
-                const g = &self.facts[i];
-                if ((from.tid > g.commit and from.tid - g.commit > 1) or g.commit > next_tid) continue;
-                if (g.body.file.is.content and !g.raw_only) shown = true;
-            }
+            const last = if (self.lists.upTo(l, next_tid)) |x| x.last_content else null;
+            const shown = from.content_at <= next_tid or (last != null and self.lists.shownOf(l)[last.?].commit >= from.tid -| 1);
             const verdict: ReportOpinion = if (shown) .matched else if (self.notAllSeen(r.count, key, from.tid)) |why| .{ .none = why } else .mismatch;
             try self.settle(j, verdict);
-            it = self.reportsOf(r.count, key);
-            while (it.next()) |w| {
-                if (self.isOpenWrite(w, r, head)) try self.settle(w, verdict);
+            for (writes[l.unsynced_from..to]) |w| {
+                if (self.isOpenWrite(w)) try self.settle(w, verdict);
             }
+            l.unsynced_from = to;
+        }
+
+        /// The least commit and the least mark of the facts of files of count `c` not decided yet.
+        fn openFacts(self: *Self, c: Count) OpenFacts {
+            if (self.open_facts.round == self.round and self.open_facts.count == c) return self.open_facts;
+            var o: OpenFacts = .{ .round = self.round, .count = c };
+            for (self.facts[self.decided..self.fact_len]) |*g| {
+                if (g.count != c or g.commit == 0) continue;
+                o.commit = @min(o.commit, @as(u64, g.commit));
+                o.mark = @min(o.mark, g.mark);
+            }
+            self.open_facts = o;
+            return o;
         }
 
         /// Why the content of a file could have changed since transaction `from` with no fact that
@@ -2284,39 +2497,44 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return null;
         }
 
-        /// Whether report `w` is a write sync `r` settles: numbered below its head, accounted for
-        /// by no fact, and with no opinion yet.
-        fn isOpenWrite(self: *const Self, w: u32, r: *const Kept, head: Number) bool {
-            return self.classes[w] == .write and !self.kept[w].body.write.may and self.kept[w].n < head and !self.flags[w].accounted and !self.flags[w].settled and
-                self.isOf(w, r.count, r.body.sync.file);
+        /// Whether report `w` is a write a sync can settle: accounted for by no fact, and with no
+        /// opinion yet.
+        fn isOpenWrite(self: *const Self, w: u32) bool {
+            return !self.kept[w].body.write.may and !self.flags[w].accounted and !self.flags[w].settled;
         }
 
         /// Whether sync `j` is the first sync of its file after a write a fact accounts for,
         /// reported below its head.
-        fn syncCoversAccounted(self: *Self, j: u32) bool {
+        fn syncCoversAccounted(self: *Self, l: *List, j: u32) bool {
             const r = &self.kept[j];
-            const key = r.body.sync.file;
             const head = r.body.sync.head;
-            var synced: Number = 0;
+            const syncs = self.lists.idsOf(l.syncs);
+            while (l.synced_from < syncs.len and self.kept[syncs[l.synced_from]].n < r.n) : (l.synced_from += 1) {
+                l.synced = @max(l.synced, self.kept[syncs[l.synced_from]].body.sync.head);
+            }
+            var synced = l.synced;
             var written: Number = 0;
-            if (self.files.find(r.count, key)) |x| {
-                synced = x.synced_below;
+            if (self.files.find(r.count, l.key)) |x| {
+                synced = @max(synced, x.synced_below);
                 if (x.accounted_below <= head) written = x.accounted_below;
             }
-            var it = self.reportsOf(r.count, key);
-            while (it.next()) |k| {
-                const x = &self.kept[k];
-                if (!self.isOf(k, r.count, key)) continue;
-                switch (x.body) {
-                    .sync => |y| if (x.n < r.n) {
-                        synced = @max(synced, y.head);
-                    },
-                    .write => if (x.n < head and self.flags[k].accounted) {
-                        written = @max(written, x.n +| 1);
-                    },
-                    .name, .setattr, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+            const writes = self.lists.idsOf(l.writes);
+            const known = l.accounted != nil;
+            const accounted = self.lists.accountedOf(l);
+            if (!known) for (writes, accounted, 1..) |w, *a, i| {
+                self.walked(1);
+                a.* = if (self.flags[w].accounted) @intCast(i) else if (i > 1) accounted[i - 2] else 0;
+            };
+            const Before = struct {
+                m: *const Self,
+                head: Number,
+
+                fn before(a: @This(), w: u32) bool {
+                    return a.m.kept[w].n < a.head;
                 }
-            }
+            };
+            const below = std.sort.partitionPoint(u32, writes, Before{ .m = self, .head = head }, Before.before);
+            if (below > 0 and accounted[below - 1] > 0) written = @max(written, self.kept[writes[accounted[below - 1] - 1]].n +| 1);
             return written > synced;
         }
 
@@ -2392,7 +2610,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Lets go of everything settled that no decision to come reads, and makes room when what
         /// is open takes three quarters of the table. For the taker of the opinions, after `took`.
         pub fn letGo(self: *Self) Error!void {
-            self.round += 1;
+            self.beginRound();
             if (self.commit_len > size.commits / 2) self.dropCommits();
             self.letFactsGo();
             self.letReportsGo();
@@ -2403,6 +2621,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn letFactsGo(self: *Self) void {
             if (self.taken_facts == 0) return;
+            for (0..self.taken_facts) |i| {
+                const f = &self.facts[i];
+                if (f.count != self.current or f.body != .file or f.commit > self.settled[f.count]) continue;
+                self.noteReports(self.listOf(f.count, f.body.file.file orelse continue));
+            }
             // Connections stay a while: the device may report a packet of one again.
             var connections: u32 = 0;
             for (self.facts[0..self.taken_facts]) |*f| switch (f.body) {
@@ -2412,7 +2635,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const spare = connections -| size.facts / 16;
             var dropped: u32 = 0;
             var to: u32 = 0;
-            var noted: ?struct { key: FileKey, commit: Tid, ends: bool, below: Number, content: bool } = null;
             for (0..self.fact_len) |i| {
                 const f = &self.facts[i];
                 const stays = i >= self.taken_facts or (f.count == self.current and switch (f.body) {
@@ -2426,19 +2648,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .left_out => false,
                 });
                 if (!stays) {
-                    if (f.count == self.current and f.body == .file) if (f.body.file.file) |key| {
-                        const content = f.body.file.is.content and !f.raw_only;
-                        // The facts of a file in one commit say the same to its reports.
-                        const again = if (noted) |x| x.commit == f.commit and x.key.eql(key) and (!f.ends or (x.ends and x.below >= f.ends_below)) and (x.content or !content) else false;
-                        self.noteFact(f, key, content, !again);
-                        if (!again) noted = .{ .key = key, .commit = f.commit, .ends = f.ends, .below = f.ends_below, .content = content };
-                    };
+                    if (f.count == self.current and f.body == .file) if (f.body.file.file) |key| self.noteFact(f, key);
                     continue;
                 }
                 if (to != i) self.facts[to] = f.*;
                 to += 1;
             }
-            self.answered = null;
             const n = self.fact_len - to;
             if (n == 0) return;
             if (dropped > 0) self.forgotten[self.current].connection = true;
@@ -2448,30 +2663,50 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.fact_heads, nil);
             @memset(&self.fact_tails, nil);
             for (0..to) |i| self.linkFact(@intCast(i));
+            // The facts moved.
+            self.lists.begin();
         }
 
-        /// What a fact let go leaves for the decisions to come: to each open report of its file,
-        /// that its account ended or its content changed; to the file, its names and its state.
-        /// `to_reports` is false when a fact said the same to them already.
-        fn noteFact(self: *Self, f: *const KeptFact, key: FileKey, content: bool, to_reports: bool) void {
-            const h = &f.body.file;
-            const c = f.commit;
-            var it = self.reportsOf(f.count, key);
-            while (if (to_reports) it.next() else null) |j| {
-                if (!self.isOf(j, f.count, key)) continue;
-                const r = &self.kept[j];
-                const tid = self.tids[j];
-                switch (self.classes[j]) {
-                    .name, .write => {
-                        if (f.ends and (Ended{ .at = c, .below = f.ends_below }).ends(tid, r.n)) {
-                            r.closed_at = @min(r.closed_at, c);
-                            self.flags[j].ended = true;
-                        }
-                        if (content and tid <= c +| 1) r.content_at = @min(r.content_at, c);
-                    },
-                    .plain, .attribute, .sync, .raw, .connection => {},
+        /// What the facts of a file let go leave on each of its open reports: the first of their
+        /// commits, from its transaction on, that ended its account, and the first, from the one before
+        /// on, that changed the content.
+        fn noteReports(self: *Self, l: *List) void {
+            if (l.noted) return;
+            l.noted = true;
+            // No fact of a commit past the settled one is let go.
+            var all = self.lists.shownOf(l);
+            while (all.len > 0 and all[all.len - 1].commit > self.settled[l.count]) all.len -= 1;
+            for ([_]lists_mod.Span{ l.writes_by_tid, l.names }) |s| {
+                var end: usize = 0;
+                var after: usize = 0;
+                var changed: usize = 0;
+                for (self.lists.idsOf(s)) |j| {
+                    self.walked(1);
+                    const r = &self.kept[j];
+                    const tid = self.tids[j];
+                    while (changed < all.len and (!all[changed].taken.content or all[changed].commit < tid -| 1)) changed += 1;
+                    if (changed < all.len) r.content_at = @min(r.content_at, all[changed].commit);
+                    while (end < all.len and (!all[end].taken.ends or all[end].commit < tid)) end += 1;
+                    if (end == all.len) continue;
+                    var at = end;
+                    if (!(Ended{ .at = all[end].commit, .below = all[end].taken.below }).ends(tid, r.n)) {
+                        // The cut came before it: the next end is its own.
+                        after = @max(after, end + 1);
+                        while (after < all.len and !all[after].taken.ends) after += 1;
+                        at = after;
+                    }
+                    if (at == all.len) continue;
+                    r.closed_at = @min(r.closed_at, all[at].commit);
+                    self.flags[j].ended = true;
                 }
             }
+        }
+
+        /// What a fact let go leaves to its file: its names and its state.
+        fn noteFact(self: *Self, f: *const KeptFact, key: FileKey) void {
+            const h = &f.body.file;
+            const c = f.commit;
+            const content = h.is.content and !f.raw_only;
             const x = self.files.get(f.count, key);
             if (h.op == .create) x.whole = true;
             x.links +|= h.links();
@@ -2546,30 +2781,39 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 raws += 1;
             }
             self.raw_len = raws;
+            self.reachOfRaws(0);
         }
 
         /// Whether no fact to come can be write `j`'s: its data landed, or its file was cut or
         /// removed, or the transaction a sync of it made commit is settled.
         fn isOver(self: *Self, j: u32) bool {
-            const s = self.settled[self.kept[j].count];
-            if (self.kept[j].closed_at <= s) return true;
-            const reach = self.syncReach(j, std.math.maxInt(Number)) orelse return false;
+            const r = &self.kept[j];
+            const s = self.settled[r.count];
+            if (r.closed_at <= s) return true;
+            if (self.sync_live == 0) return false;
+            const reach = self.syncReach(self.listOf(r.count, r.body.write.file), j, std.math.maxInt(Number)) orelse return false;
             return reach <= s;
         }
 
         fn hasOpenSync(self: *Self, j: u32) bool {
-            const w = &self.kept[j];
-            return self.syncsOf(w.count, w.body.write.file, std.math.maxInt(Number)).open;
+            if (self.sync_live == 0) return false;
+            const l = self.listOf(self.kept[j].count, self.kept[j].body.write.file);
+            if (l.open_sync == null) {
+                l.open_sync = for (self.lists.idsOf(l.syncs)) |k| {
+                    self.walked(1);
+                    if (!self.flags[k].settled) break true;
+                } else false;
+            }
+            return l.open_sync.?;
         }
 
         /// Whether a write sync `j` bounds is still kept.
         fn settlesKept(self: *Self, j: u32) bool {
             const s = &self.kept[j];
-            var it = self.reportsOf(s.count, s.body.sync.file);
-            while (it.next()) |k| {
-                if (self.classes[k] == .write and self.kept[k].n < s.body.sync.head and self.isOf(k, s.count, s.body.sync.file)) return true;
-            }
-            return false;
+            const l = self.listOf(s.count, s.body.sync.file);
+            const writes = self.lists.idsOf(l.writes);
+            while (l.kept_from < writes.len and self.flags[writes[l.kept_from]].gone) l.kept_from += 1;
+            return l.kept_from < writes.len and self.kept[writes[l.kept_from]].n < s.body.sync.head;
         }
 
         /// Lets go of the commits settled, their time left with each write of theirs still open.
@@ -2643,7 +2887,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.report_live - open <= want) return;
                 if (self.classes[j] != .write or self.tids[j] > s) continue;
                 const r = &self.kept[j];
-                const left = self.namesAt(r.count, r.body.write.file, s);
+                const left = self.namesUpTo(self.listOf(r.count, r.body.write.file), s);
                 const over = self.isOver(j) or (left != null and left.? <= 0) or self.isExpired(j, s, latest);
                 if (!over) continue;
                 const x = self.files.get(r.count, r.body.write.file);

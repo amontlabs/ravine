@@ -6,6 +6,7 @@ pub const types = @import("types.zig");
 pub const counts = @import("counts.zig");
 pub const procs = @import("procs.zig");
 pub const files = @import("files.zig");
+pub const lists = @import("lists.zig");
 pub const match = @import("match.zig");
 
 pub const Matcher = match.Matcher;
@@ -21,6 +22,7 @@ test {
     _ = counts;
     _ = procs;
     _ = files;
+    _ = lists;
     _ = match;
     _ = @import("scenarios_test.zig");
 }

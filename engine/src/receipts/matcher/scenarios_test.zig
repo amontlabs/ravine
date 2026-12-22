@@ -1486,6 +1486,154 @@ test "facts left out past the last row are said in it" {
     for (seen) |x| try testing.expect(x);
 }
 
+/// What a guest can make one file or one commit ask of the matcher.
+const Load = enum {
+    /// Syncs of one file with nothing to bring, then a commit.
+    syncs,
+    /// The same, each after a write of the file.
+    synced_writes,
+    /// Names of one file made in one commit and removed in another.
+    names,
+    /// Names of one file made and removed by turns in one commit, beside those of another file, a raw
+    /// write pending.
+    names_by_turns,
+    /// Writes in place, each with its sync and its commit, all decided at once.
+    in_place,
+    /// The same, each decided as it comes.
+    in_place_each,
+    /// Different files, a write and a fact each.
+    files,
+    /// Names in a directory whose blocks the disk source forgot, with one no report says.
+    unseen_names,
+
+    /// The most the tables hold of it.
+    fn most(self: Load) u32 {
+        return switch (self) {
+            .syncs => types.limits.reports - 8,
+            .synced_writes => types.limits.reports / 2 - 8,
+            .names, .unseen_names => 65_000,
+            .names_by_turns => 32_000,
+            .in_place => types.limits.commits - 8,
+            .in_place_each => 16_000,
+            .files => 65_000,
+        };
+    }
+};
+
+/// How many reports and facts the matcher looks at one by one for `n` of a load, opinions taken and
+/// what is settled let go.
+fn stepsOf(load: Load, n: u32) !u64 {
+    var w = try W.init();
+    defer w.deinit();
+    const m = w.m;
+    const other: FileKey = .{ .dev = root_dev, .ino = 1001, .gen = 7 };
+    var tid: types.Tid = 20;
+    const c = m.count();
+    const T = struct {
+        fn named(i: u32) !types.Entry {
+            return entry(500 + i % 3, std.mem.asBytes(&i));
+        }
+        fn report(x: *W, body: Body) !void {
+            try x.m.report(.{ .count = x.m.count(), .n = x.n, .pser = 100, .body = body });
+            x.n += 1;
+        }
+        fn end(x: *W, t: types.Tid) !void {
+            try x.m.drained(x.m.count(), x.n);
+            try x.m.applied(x.m.count(), t);
+            try x.m.flush(x.m.count(), x.n, @as(u64, t) * std.time.ns_per_ms, t);
+            try x.m.delivered(x.m.count(), t);
+        }
+        fn step(x: *W) !void {
+            _ = try x.m.decide();
+            var at = x.m.untaken();
+            while (x.m.next(&at)) |_| {}
+            x.m.took(at);
+            try x.m.letGo();
+        }
+    };
+    m.steps = 0;
+    switch (load) {
+        .syncs, .synced_writes => {
+            for (0..n) |_| {
+                if (load == .synced_writes) try T.report(&w, write(notes, tid));
+                try T.report(&w, .{ .sync = .{ .file = notes, .next_tid = tid, .head = w.n } });
+            }
+            try m.fact(c, tid, 1, &inodeChange(notes, .{ .mtime = true }, 10));
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .names => for ([_]types.FileOp{ .link, .unlink }) |op| {
+            for (0..n) |i| {
+                const e = try T.named(@intCast(i));
+                try T.report(&w, .{ .name = .{ .op = if (op == .link) .link else .unlink, .file = notes, .tid = tid, .entry = e } });
+                try m.fact(c, tid, 1 + i, &.{ .op = op, .file = notes, .entry = e });
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+            tid += 1;
+        },
+        .names_by_turns => {
+            try T.report(&w, raw(70_000));
+            for (0..n) |i| {
+                const e = try T.named(@intCast(i));
+                const key = if (i % 4 < 2) notes else other;
+                const op: types.FileOp = if (i % 2 == 0) .link else .unlink;
+                try T.report(&w, .{ .name = .{ .op = if (op == .link) .link else .unlink, .file = key, .tid = tid, .entry = e } });
+                try m.fact(c, tid, 1 + i, &.{ .op = op, .file = key, .entry = e });
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .in_place, .in_place_each => {
+            for (0..n) |i| {
+                try T.report(&w, write(notes, tid));
+                try T.report(&w, .{ .sync = .{ .file = notes, .next_tid = tid, .head = w.n } });
+                try m.fact(c, tid, 1 + i, &wfact(notes, 5000 + i % 7));
+                try T.end(&w, tid);
+                if (load == .in_place_each) try T.step(&w);
+                tid += 1;
+            }
+            try T.step(&w);
+        },
+        .files => {
+            for (0..n) |i| {
+                const key: FileKey = .{ .dev = root_dev, .ino = 100_000 + i, .gen = 1 };
+                try T.report(&w, write(key, tid));
+                try m.fact(c, tid, 1 + i, &wfact(key, 5000 + i));
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .unseen_names => {
+            m.forgetBlocks(501, 0);
+            for (0..n) |i| {
+                const e = try T.named(@intCast(i));
+                if (i > 0) try T.report(&w, .{ .name = .{ .op = .link, .file = notes, .tid = tid, .entry = e } });
+                try m.fact(c, tid, 1 + i, &.{ .op = .link, .file = notes, .entry = e });
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+    }
+    return m.steps;
+}
+
+test "twice the syncs, names or writes of a file are twice the work, up to what the tables hold" {
+    for (std.enums.values(Load)) |load| {
+        const most = load.most();
+        var before: ?u64 = null;
+        for ([_]u32{ 16, 4, 2, 1 }) |part| {
+            const steps = try stepsOf(load, most / part);
+            const by = @as(u64, if (part == 4) 4 else 2);
+            errdefer std.debug.print("{t}: {d} of them take {d} steps, a part before that {?d}\n", .{ load, most / part, steps, before });
+            if (before) |b| try testing.expect(steps <= b * by * 5 / 4 + 1000);
+            // Each is looked at a few times, never once for each of the others.
+            try testing.expect(steps <= 16 * @as(u64, most / part) + 1000);
+            before = steps;
+        }
+    }
+}
+
 test "a write report reaches back one transaction only for a change of time or size, never for data" {
     var w = try W.init();
     defer w.deinit();
