@@ -255,9 +255,40 @@ pub fn keep(gpa: std.mem.Allocator, data: []const u8, host: []const u8, text: []
     return .{ .computers = listed.len, .pinned = pinned };
 }
 
+/// Held while what a host said is kept or removed, and while the entries are made of it.
+const lock_name = ".remote.conf.lock";
+
+/// Waits for the lock of the entries of the data directory `data`, which must be there, and takes
+/// it. The caller releases it.
+pub fn lockEntries(data: []const u8) error{ WriteFailed, NameTooLong }!sys.FileLock {
+    var path_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&path_buf, "{s}/ssh", .{data}));
+    return sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/ssh/{s}", .{ data, lock_name }), true) catch |err| switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.AlreadyLocked, error.LockFailed => error.WriteFailed,
+    };
+}
+
+pub const ForgetError = error{ BadHost, WriteFailed, ReadFailed, NameTooLong, OutOfMemory };
+
 /// Removes what is kept of `host`: its listing, its pinned keys, and their directory. A host of
-/// which nothing is kept is done already.
-pub fn forget(gpa: std.mem.Allocator, data: []const u8, host: []const u8) error{ BadHost, WriteFailed, ReadFailed, NameTooLong, OutOfMemory }!void {
+/// which nothing is kept is done already. Called once the host is off the list: a sync of it that
+/// ends later keeps nothing.
+pub fn forget(gpa: std.mem.Allocator, data: []const u8, host: []const u8) ForgetError!void {
+    // Nothing is kept where there is no directory for it, and none is made for that.
+    var path_buf: sys.PathBuf = undefined;
+    _ = sys.stat(try sys.pathZ(&path_buf, "{s}/ssh", .{data})) catch |err| switch (err) {
+        error.NotFound => return if (hosts.validName(host)) {} else error.BadHost,
+        error.NameTooLong => return error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+    };
+    var lock = try lockEntries(data);
+    defer lock.release();
+    return forgetLocked(gpa, data, host);
+}
+
+/// `forget`, for a caller that holds the lock.
+pub fn forgetLocked(gpa: std.mem.Allocator, data: []const u8, host: []const u8) ForgetError!void {
     if (!hosts.validName(host)) return error.BadHost;
     var dir_buf: sys.PathBuf = undefined;
     const dir = try hostDir(&dir_buf, data, host);

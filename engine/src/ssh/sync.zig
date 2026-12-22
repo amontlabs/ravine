@@ -149,6 +149,53 @@ pub const SignKeyResult = enum {
     /// Server returned an invalid, tampered, or unsafe certificate, or the stream failed.
     refused,
     write_failed,
+    /// The server is no more the one registered under this name: the certificate was not saved.
+    unregistered,
+};
+
+/// Whether `h` is still the server registered under its name in `real_data`, its address, its data
+/// directory and the time it was added being those of the list. An error when the list cannot tell.
+fn registered(gpa: std.mem.Allocator, real_data: []const u8, h: *const hosts.Host) error{ WriteFailed, NameTooLong, OutOfMemory }!bool {
+    var list = hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NameTooLong => return error.NameTooLong,
+        error.Damaged, error.ReadFailed => return error.WriteFailed,
+    };
+    defer list.deinit();
+    const now = list.find(h.name) orelse return false;
+    const same_data = if (now.remote_data_dir) |a| if (h.remote_data_dir) |b| std.mem.eql(u8, a, b) else false else h.remote_data_dir == null;
+    return same_data and now.added_at_ns == h.added_at_ns and std.mem.eql(u8, now.ssh_target, h.ssh_target);
+}
+
+/// What a server said, being kept in this machine's entries. They are locked meanwhile, and a
+/// server's removal takes the lock too, after it is off the list: what is kept of one that is no
+/// more is either not kept here or removed there.
+const Keeping = struct {
+    gpa: std.mem.Allocator,
+    real_data: []const u8,
+    h: *const hosts.Host,
+    lock: sys.FileLock,
+
+    const Error = error{ Unregistered, WriteFailed, NameTooLong, OutOfMemory };
+
+    /// Refused when `h` is not registered any more as it was. The caller releases `lock`.
+    fn begin(gpa: std.mem.Allocator, real_data: []const u8, h: *const hosts.Host) Error!Keeping {
+        var lock = try fleet.lockEntries(real_data);
+        errdefer lock.release();
+        if (!try registered(gpa, real_data, h)) return error.Unregistered;
+        return .{ .gpa = gpa, .real_data = real_data, .h = h, .lock = lock };
+    }
+
+    /// Once it is kept: a server taken off the list since `begin` has it removed again.
+    fn end(self: *const Keeping) Error!void {
+        if (try registered(self.gpa, self.real_data, self.h)) return;
+        fleet.forgetLocked(self.gpa, self.real_data, self.h.name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NameTooLong => return error.NameTooLong,
+            error.BadHost, error.WriteFailed, error.ReadFailed => return error.WriteFailed,
+        };
+        return error.Unregistered;
+    }
 };
 
 /// Returns true only when `ravine server sign-key` failed because the remote server runs an
@@ -207,8 +254,9 @@ pub fn signKeyOnHost(
                     error.BadSignature,
                     => return .refused,
                 };
-                fleet.saveCert(gpa, real_data, h.name, said.stdout) catch |err| switch (err) {
+                saveCertOf(gpa, real_data, h, said.stdout) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
+                    error.Unregistered => return .unregistered,
                     error.BadHost, error.BadCert, error.WriteFailed, error.NameTooLong => return .write_failed,
                 };
                 return .signed;
@@ -218,6 +266,27 @@ pub fn signKeyOnHost(
         },
         .signalled, .gone => return .refused,
     }
+}
+
+fn saveCertOf(gpa: std.mem.Allocator, real_data: []const u8, h: *const hosts.Host, line: []const u8) (Keeping.Error || fleet.CertError)!void {
+    var keeping = try Keeping.begin(gpa, real_data, h);
+    defer keeping.lock.release();
+    try fleet.saveCert(gpa, real_data, h.name, line);
+    try keeping.end();
+}
+
+fn removeCertOf(gpa: std.mem.Allocator, real_data: []const u8, h: *const hosts.Host) (Keeping.Error || error{BadHost})!void {
+    var keeping = try Keeping.begin(gpa, real_data, h);
+    defer keeping.lock.release();
+    try fleet.removeCert(real_data, h.name);
+}
+
+fn keepOf(gpa: std.mem.Allocator, real_data: []const u8, h: *const hosts.Host, listing: []const u8) (Keeping.Error || fleet.KeepError)!fleet.Kept {
+    var keeping = try Keeping.begin(gpa, real_data, h);
+    defer keeping.lock.release();
+    const kept = try fleet.keep(gpa, real_data, h.name, listing);
+    try keeping.end();
+    return kept;
 }
 
 /// What syncing one host over SSH produced.
@@ -236,12 +305,15 @@ pub const HostSyncResult = union(enum) {
     unknown_form,
     damaged_listing,
     write_failed,
+    /// The server is no more the one registered under this name: nothing more of it was kept.
+    unregistered,
 };
 
 /// Signs this machine's public key `key_line` with `h`'s SSH user CA via `ravine server sign-key`
 /// (falling back to `ravine host authorize-key` on older servers without `server sign-key`),
 /// fetches `ssh-entries`, keeps what `h` listed in `{real_data}/ssh/remote/<host>/`, and ensures
-/// `{real_data}/ssh/ravine.conf` is in place.
+/// `{real_data}/ssh/ravine.conf` is in place. Nothing is kept of a server that is no more the one
+/// `h` names once it answered.
 pub fn syncHost(
     gpa: std.mem.Allocator,
     opts: RunOpts,
@@ -260,6 +332,7 @@ pub fn syncHost(
         .unreachable_host => return .unreachable_host,
         .refused => return .authorize_failed,
         .write_failed => return .write_failed,
+        .unregistered => return .unregistered,
         .unsupported => {
             const said = try runOn(gpa, opts, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096) orelse return .spawn_failed;
             auth_text = said.text;
@@ -268,7 +341,9 @@ pub fn syncHost(
                 .unreachable_host => return .unreachable_host,
                 .failed => return .authorize_failed,
             }
-            fleet.removeCert(real_data, h.name) catch |err| switch (err) {
+            removeCertOf(gpa, real_data, h) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unregistered => return .unregistered,
                 error.BadHost, error.WriteFailed, error.NameTooLong => return .write_failed,
             };
         },
@@ -281,8 +356,9 @@ pub fn syncHost(
         .unreachable_host => return .unreachable_host,
         .failed => return .entries_failed,
     }
-    const kept = fleet.keep(gpa, real_data, h.name, entries.text) catch |err| return switch (err) {
+    const kept = keepOf(gpa, real_data, h, entries.text) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.Unregistered => .unregistered,
         error.UnknownForm => .unknown_form,
         error.Damaged, error.TooMany => .damaged_listing,
         error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => .write_failed,
@@ -296,10 +372,6 @@ pub fn syncHost(
     return .{ .done = .{ .kept = kept, .authorize_text = authorize_text, .cert_signed = signing == .signed } };
 }
 
-/// Held while the entries are made and written, so that of two runs the last to write has read
-/// what both kept.
-const entries_lock_name = ".remote.conf.lock";
-
 /// Writes `{real_data}/ssh/remote.conf` for every registered host (optionally excluding
 /// `skip_host`) and ensures `{real_data}/ssh/ravine.conf` is in place. The hosts are those of
 /// `hosts.json` as it is now: `registry` was read before a session that took a while, and a host
@@ -312,14 +384,11 @@ pub fn writeRemoteConf(
     ravine_path: []const u8,
     user_config: ?[:0]const u8,
 ) fleet.ConfError!fleet.Written {
-    var path_buf: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(try sys.pathZ(&path_buf, "{s}/ssh", .{real_data}));
-    var lock = sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/ssh/{s}", .{ real_data, entries_lock_name }), true) catch |err| switch (err) {
-        error.NameTooLong => return error.NameTooLong,
-        error.AlreadyLocked, error.LockFailed => return error.WriteFailed,
-    };
+    // Of two runs, the last to write has read what both kept.
+    var lock = try fleet.lockEntries(real_data);
     defer lock.release();
 
+    var path_buf: sys.PathBuf = undefined;
     var current: ?hosts.Registry = if (sys.stat(try sys.pathZ(&path_buf, "{s}/{s}", .{ real_data, hosts.file_name }))) |_|
         hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -347,6 +416,14 @@ const testdir = @import("io").testdir;
 
 const writeFixtureFile = testdir.writeFile;
 const runCasesParallel = testdir.runCasesParallel;
+
+/// Makes `h` the one server registered in `data`.
+fn register(gpa: std.mem.Allocator, data: []const u8, h: *const hosts.Host) !void {
+    var reg: hosts.Registry = .init(gpa);
+    defer reg.deinit();
+    try reg.add(h.*);
+    try reg.save(gpa, data);
+}
 
 test "commandOn uses configured remote_ravine_path and remote_data_dir when set" {
     var words: [6][]const u8 = undefined;
@@ -432,6 +509,7 @@ test "syncHost signs second Mac key via server sign-key, verifies and saves cert
         .remote_data_dir = "/srv/ravine",
         .added_at_ns = 1,
     };
+    try register(gpa, mac_b_data, &h);
     const res = try syncHost(gpa, .{ .ssh_path = fake_ssh }, mac_b_data, &h, key_line);
     switch (res) {
         .done => |done| {
@@ -547,6 +625,7 @@ test "syncHost refuses tampered or wrong-subject certificate from a hostile serv
             var script_name_buf: [32]u8 = undefined;
             const fake_ssh = try remote.writeFakeSsh(ctx.td_path, try std.fmt.bufPrint(&script_name_buf, "ssh-evil-{d}", .{idx}), body, &ssh_buf);
 
+            try register(w_gpa, case_mac_data, ctx.host);
             const res = try syncHost(w_gpa, .{ .ssh_path = fake_ssh }, case_mac_data, ctx.host, ctx.key_line);
             switch (res) {
                 .authorize_failed => {},
@@ -606,6 +685,7 @@ test "syncHost falls back to host authorize-key on older servers without server 
     const fake_ssh = try remote.writeFakeSsh(td.path(), "ssh-old", body, &ssh_buf);
 
     const h: hosts.Host = .{ .name = "legacy", .ssh_target = "me@legacy", .added_at_ns = 1 };
+    try register(gpa, mac_data, &h);
     const res = try syncHost(gpa, .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
     switch (res) {
         .done => |done| {
@@ -624,9 +704,15 @@ test "syncHost falls back to host authorize-key on older servers without server 
     const again = try syncHost(counted.allocator(), .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
     gpa.free(again.done.authorize_text);
     const all = counted.alloc_index;
-    for (all -| 12..all) |fail_index| {
+    for (all -| 24..all) |fail_index| {
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
-        try testing.expectError(error.OutOfMemory, syncHost(failing.allocator(), .{ .ssh_path = fake_ssh }, mac_data, &h, key_line));
+        const got = syncHost(failing.allocator(), .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
+        if (failing.has_induced_failure) {
+            try testing.expectError(error.OutOfMemory, got);
+        } else {
+            // Memory that grew where it was asked for fewer times than the run counted.
+            gpa.free((try got).done.authorize_text);
+        }
     }
 }
 
@@ -678,6 +764,7 @@ test "syncHost surfaces real CA errors (exit 2) without silently downgrading to 
             var script_name_buf: [32]u8 = undefined;
             const fake_ssh = try remote.writeFakeSsh(ctx.td_path, try std.fmt.bufPrint(&script_name_buf, "ssh-ca-err-{d}", .{idx}), body, &ssh_buf);
 
+            try register(w_gpa, case_mac_data, ctx.host);
             const res = try syncHost(w_gpa, .{ .ssh_path = fake_ssh }, case_mac_data, ctx.host, ctx.key_line);
             switch (res) {
                 .authorize_failed => {},
@@ -742,6 +829,7 @@ test "syncHost removes stale id_ed25519-cert.pub when falling back to host autho
     const fake_ssh = try remote.writeFakeSsh(td.path(), "ssh-legacy-stale", body, &ssh_buf);
 
     const h: hosts.Host = .{ .name = "legacy", .ssh_target = "me@legacy", .added_at_ns = 1 };
+    try register(gpa, mac_data, &h);
     const res = try syncHost(gpa, .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
     switch (res) {
         .done => |done| {
@@ -812,4 +900,60 @@ test "the entries written after a session hold a host added while it ran, and no
     try testing.expect(std.mem.indexOf(u8, text, "\nHost web.first\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\nHost web.second\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\nHost web.gone\n") == null);
+}
+
+test "a sync keeps nothing of a server whose name became another's while it ran" {
+    const gpa = testing.allocator;
+    // The name changes hands while the key is signed, or while the computers are listed.
+    for ([_][]const u8{ "sign-key", "ssh-entries" }) |during| {
+        var td = try testdir.make();
+        defer td.remove();
+        const data = td.path();
+        var key_buf: [clients.line_len + 1]u8 = undefined;
+        const key_line = try ensureIdentityLine(gpa, data, &key_buf);
+        const h: hosts.Host = .{ .name = "devbox", .ssh_target = "me@old", .added_at_ns = 1 };
+        // The same address registered again is another registration too.
+        const next: hosts.Host = .{ .name = "devbox", .ssh_target = "me@old", .added_at_ns = 2 };
+        for ([_]*const hosts.Host{ &next, &h }) |entry| {
+            var reg: hosts.Registry = .init(gpa);
+            defer reg.deinit();
+            try reg.add(entry.*);
+            try reg.save(gpa, data);
+            if (entry == &next) {
+                var from_buf: sys.PathBuf = undefined;
+                var to_buf: sys.PathBuf = undefined;
+                try sys.rename(try sys.pathZ(&from_buf, "{s}/hosts.json", .{data}), try sys.pathZ(&to_buf, "{s}/next.json", .{data}));
+            }
+        }
+        var srv_buf: sys.PathBuf = undefined;
+        const srv = try sys.pathZ(&srv_buf, "{s}/server", .{data});
+        try sys.mkdirPrivate(srv);
+        const signed = try cert.signUserKey(gpa, srv, key_line);
+        defer gpa.free(signed);
+        try writeFixtureFile(srv, "cert.out", signed);
+        try writeFixtureFile(srv, "listing.out", fleet.form_line ++ "\n3 api ravine -\n");
+        var body_buf: [1024]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf,
+            \\case "$*" in *{0s}*) mv "{1s}/next.json" "{1s}/hosts.json" ;; esac
+            \\case "$*" in
+            \\  *sign-key*) cat > /dev/null; cat "{1s}/server/cert.out" ;;
+            \\  *) cat "{1s}/server/listing.out" ;;
+            \\esac
+        , .{ during, data });
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake_ssh = try remote.writeFakeSsh(data, "ssh-moves", body, &ssh_buf);
+        switch (try syncHost(gpa, .{ .ssh_path = fake_ssh }, data, &h, key_line)) {
+            .unregistered => {},
+            .done => |done| {
+                gpa.free(done.authorize_text);
+                return error.TestUnexpectedResult;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        var path_buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&path_buf, "{s}/ssh/remote/devbox/entries", .{data})));
+        // What the first kept while the name was its own is the next one's to replace.
+        const kept_cert = try fleet.certPathIfPresent(&path_buf, data, "devbox") != null;
+        try testing.expectEqual(!std.mem.eql(u8, during, "sign-key"), kept_cert);
+    }
 }

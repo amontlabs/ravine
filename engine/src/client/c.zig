@@ -2391,6 +2391,7 @@ pub export fn ravine_host_sync_ssh(data_dir: RavineStr, host_name: RavineStr, ra
         .unknown_form => .{ "unknown_form", "ravine on the server listed computers in a form this version does not read." },
         .damaged_listing => .{ "damaged_listing", "What the server printed is not a valid list of computers." },
         .write_failed => .{ "write_failed", "Could not keep what the server listed under ssh/remote/." },
+        .unregistered => .{ "unknown_host", "The server was removed or replaced while it was synced: nothing of it was kept." },
     };
     // The entries of every server are written also when this one failed: what is kept of it stands.
     const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.ravine_p, user_cfg) catch |err| switch (err) {
