@@ -123,34 +123,40 @@ enum RavineFonts {
     private struct Key: Hashable {
         let mono: Bool
         let weight: CGFloat
+        let size: CGFloat
     }
 
-    /// The PostScript name found for each family and weight, or `""` for the system font.
-    private static let cache = Mutex<[Key: String]>([:])
+    /// A font as every thread may hold it: an `NSFont` never changes once it is made.
+    private struct Found: @unchecked Sendable {
+        let font: NSFont
+    }
+
+    /// The font found for each family, weight and size: every text of every view asks for one each
+    /// time it is drawn.
+    private static let cache = Mutex<[Key: Found]>([:])
 
     private static func font(families: [String], size: CGFloat, weight: NSFont.Weight, mono: Bool) -> NSFont {
+        let key = Key(mono: mono, weight: weight.rawValue, size: size)
+        if let known = cache.withLock({ $0[key] }) { return known.font }
         registerIfNeeded()
-        let key = Key(mono: mono, weight: weight.rawValue)
-        let name = cache.withLock { $0[key] } ?? {
-            let found = resolve(families: families, weight: weight)
-            cache.withLock { $0[key] = found }
-            return found
-        }()
-        if !name.isEmpty, let font = NSFont(name: name, size: size) { return font }
-        return mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+        let found = Found(
+            font: resolve(families: families, size: size, weight: weight)
+                ?? (mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)))
+        cache.withLock { $0[key] = found }
+        return found.font
     }
 
-    private static func resolve(families: [String], weight: NSFont.Weight) -> String {
+    /// The nearest face of the first family that is there, or nil for the system font.
+    private static func resolve(families: [String], size: CGFloat, weight: NSFont.Weight) -> NSFont? {
         let ordered = faces.sorted { abs($0.weight.rawValue - weight.rawValue) < abs($1.weight.rawValue - weight.rawValue) }
         for family in families {
-            if family == "system" { return "" }
+            if family == "system" { return nil }
             let prefix = family.replacingOccurrences(of: " ", with: "")
             for face in ordered {
-                let name = "\(prefix)-\(face.name)"
-                if NSFont(name: name, size: 12) != nil { return name }
+                if let font = NSFont(name: "\(prefix)-\(face.name)", size: size) { return font }
             }
         }
-        return ""
+        return nil
     }
 }
 
