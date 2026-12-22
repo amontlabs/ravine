@@ -506,6 +506,28 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('leaves the browser its own key combinations on the tabs, the timeline and the chapter menu', () => {
+    const { controller } = setup();
+    controller.play();
+    controller.seek(40);
+    const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
+    const tab = document.querySelector<HTMLElement>('#tab-overview')!;
+    document.querySelector<HTMLElement>('[data-stage-chapter-btn]')!.click();
+    const item = document.querySelector<HTMLElement>('.stage-chapter-item')!;
+    for (const target of [scrub, tab, item]) {
+      for (const modifier of ['metaKey', 'ctrlKey', 'altKey']) {
+        for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']) {
+          const event = new KeyboardEvent('keydown', { key, [modifier]: true, bubbles: true, cancelable: true });
+          target.dispatchEvent(event);
+          expect(event.defaultPrevented, `${modifier}+${key} on ${target.className}`).toBe(false);
+        }
+      }
+    }
+    expect(controller.active()).toBe('overview');
+    expect(scrub.getAttribute('aria-valuenow')).toBe('40');
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

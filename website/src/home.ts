@@ -32,6 +32,11 @@ export function videoFromQuery(search: string): FilmId {
   return param === 'architecture' ? 'architecture' : 'overview';
 }
 
+/** A key held with Cmd, Ctrl or Alt is the browser's or the system's: Cmd+Left goes back a page. */
+function hasModifier(event: KeyboardEvent): boolean {
+  return event.metaKey || event.ctrlKey || event.altKey;
+}
+
 export function formatClock(seconds: number): string {
   const clamped = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
   const mins = Math.floor(clamped / 60);
@@ -1368,6 +1373,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   chapterMenu?.addEventListener('keydown', (event) => {
+    if (hasModifier(event)) return;
     const idx = chapterButtons.indexOf(document.activeElement as HTMLButtonElement);
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -1534,6 +1540,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     scrubEl.addEventListener('pointerup', finishScrub);
     scrubEl.addEventListener('pointercancel', finishScrub);
     scrubEl.addEventListener('keydown', (event) => {
+      if (hasModifier(event)) return;
       const step = event.shiftKey ? 15 : 5;
       let target: number | null = null;
       if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
@@ -1564,7 +1571,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const handleShortcut = (event: KeyboardEvent, target: HTMLElement | null) => {
     if (target?.closest('[role="tablist"], [role="menu"]')) return;
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (hasModifier(event)) return;
     const key = event.key.toLowerCase();
     if ((key === ' ' && target?.tagName !== 'BUTTON' && target?.tagName !== 'A') || key === 'k') {
       event.preventDefault();
@@ -1609,6 +1616,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (id in FILMS && id !== current) select(id, { autoplay: false });
     });
     tab.addEventListener('keydown', (event) => {
+      if (hasModifier(event)) return;
       const index = tabs.indexOf(tab);
       let target: number | null = null;
       if (event.key === 'ArrowRight') target = (index + 1) % tabs.length;
