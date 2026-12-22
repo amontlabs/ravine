@@ -238,31 +238,24 @@ pub const Fingerprint = struct {
     buf: [1024]u8 = undefined,
     len: usize = 0,
 
-    pub fn writeAll(self: *Fingerprint, bytes: []const u8) api.EncodeError!void {
-        if (self.len + bytes.len <= self.buf.len) {
-            const dst = self.buf[self.len..];
-            if (bytes.len <= 16) {
-                for (bytes, 0..) |b, i| dst[i] = b;
-            } else {
-                @memcpy(dst[0..bytes.len], bytes);
-            }
-            self.len += bytes.len;
-            return;
-        }
+    /// Inline, so that the many writes of one integer, whose length the compiler then knows, are
+    /// one store each.
+    pub inline fn writeAll(self: *Fingerprint, bytes: []const u8) api.EncodeError!void {
+        if (bytes.len > self.buf.len - self.len) return self.writePast(bytes);
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    noinline fn writePast(self: *Fingerprint, bytes: []const u8) void {
         self.flush();
-        if (bytes.len >= self.buf.len) {
-            self.hasher.update(bytes);
-        } else {
-            @memcpy(self.buf[0..bytes.len], bytes);
-            self.len = bytes.len;
-        }
+        if (bytes.len > self.buf.len) return self.hasher.update(bytes);
+        @memcpy(self.buf[0..bytes.len], bytes);
+        self.len = bytes.len;
     }
 
     pub fn flush(self: *Fingerprint) void {
-        if (self.len > 0) {
-            self.hasher.update(self.buf[0..self.len]);
-            self.len = 0;
-        }
+        self.hasher.update(self.buf[0..self.len]);
+        self.len = 0;
     }
 };
 
