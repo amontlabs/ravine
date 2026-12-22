@@ -2939,9 +2939,9 @@ pub const HelperDriver = struct {
         self.wakeMonitor();
     }
 
-    /// Asks the helper of `w` its `status`, with why it paused the computer, when it is to be asked and can be: once it answered all
-    /// it was asked before, so that a refusal is known for the answer to this. The caller holds
-    /// `watch_mutex`.
+    /// Asks the helper of `w` its `status`, with why it paused the computer, when it is to be asked
+    /// and can be: once it answered all it was asked before, so that a refusal is known for the
+    /// answer to this. The caller holds `watch_mutex`.
     fn askStatus(self: *HelperDriver, w: *Watched) void {
         if (!w.look or w.asked or w.resume_out or w.silent or w.unanswered > 0) return;
         const fd = w.fd orelse return;

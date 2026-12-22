@@ -160,7 +160,7 @@ pub fn read(
         if (!held.ends_input) return .resync;
     }
     if (ids.raw(after) == ring.last) return .events;
-    if (ids.raw(after) < ring.clients_from) return .resync;
+    if (check_held and ids.raw(after) < ring.clients_from) return .resync;
     var last_end: u16 = 0;
     var seq = ids.raw(after) + 1;
     while (seq <= ring.last and out.len < limits.read_events_max) : (seq += 1) {

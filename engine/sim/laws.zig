@@ -123,7 +123,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .operation_ends_as_its_work_says = .{ .kind = .safety, .says = "The end of an operation changes exactly what its work does for what its driver answered, done or failed, and its events say exactly that." },
     .client_follows_every_event = .{ .kind = .safety, .says = "A client that applies every event shows the engine's state after each input, and the state before it until the input's last event." },
     .app_shows_only_real_states = .{ .kind = .safety, .says = "A client that follows late, is left behind or is cut inside an input shows only a state the engine had." },
-    .saved_state_round_trips = .{ .kind = .safety, .says = "A saved state reads back as the same state and is written again as the same bytes." },
+    .saved_state_round_trips = .{ .kind = .safety, .says = "A saved state reads back as the same state and is written again as the same bytes. Of an event no client is given any more, why its computer was paused may be left out." },
     .restart_rebuilds_the_same_state = .{ .kind = .safety, .says = "The saved state and the log rebuild the state the engine was in, and each logged input puts out the same when applied again." },
     .refused_input_never_reaches_the_core = .{ .kind = .safety, .says = "An input validation refuses changes neither the state nor the log, and a valid input is never refused." },
     .read_agrees_with_state = .{ .kind = .safety, .says = "A read answered from what a client holds is the read answered from the engine's state." },
