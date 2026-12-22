@@ -2616,6 +2616,33 @@ test "a disk gap makes the disk's later facts unattributed and leaves the bounda
     try testing.expect(silenced);
 }
 
+/// What `files` files, each with `each` writes whose data did not land, come to once one commit shows a
+/// new size and new blocks of each: every fact is the writer's.
+fn manyFilesLand(files: u32, each: u32) !void {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    const tid: types.Tid = 20;
+    for (0..each) |_| for (0..files) |i| {
+        try w.m.report(.{ .count = c, .n = w.n, .pser = 100, .body = write(.{ .dev = root_dev, .ino = 400_000 + i, .gen = 1 }, tid) });
+        w.n += 1;
+    };
+    for (0..files) |i| {
+        const key: FileKey = .{ .dev = root_dev, .ino = 400_000 + i, .gen = 1 };
+        try w.m.fact(c, tid, 1 + 2 * i, &inodeChange(key, .{ .size = true }, 9000));
+        try w.m.fact(c, tid, 2 + 2 * i, &blocksFact(key, 9000, 1_000_000 + 8 * i, 3));
+    }
+    try w.m.drained(c, w.n);
+    _ = try w.commit(tid, &.{});
+    for (0..2 * files) |i| try w.expect(i, .{ .matched = run_a });
+}
+
+test "however many files wait with writes when their data lands at once, each is its writer's" {
+    const most = types.limits.reports - 8;
+    try manyFilesLand(most / 9, 9);
+    try manyFilesLand(most / 65, 65);
+}
+
 test "a raw write whose range runs past 64 bits never traps the matcher" {
     var w = try W.init();
     defer w.deinit();

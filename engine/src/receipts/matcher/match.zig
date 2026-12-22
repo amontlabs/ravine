@@ -2172,19 +2172,17 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (q.from >= q.to) return;
             // A few, and those the first question of a file is about, are taken one by one; many commits
             // that ask for the same take them together.
-            if (q.to - q.from <= few) return self.askEach(&q, q.from, q.to);
+            if (q.to - q.from <= Lists.few) return self.askEach(&q, q.from, q.to);
             if (!l.asked) {
                 l.asked = true;
                 return self.askEach(&q, q.from, q.to);
             }
             self.joinSyncs(l, self.facts[q.i].mark);
-            const runs = self.lists.runsOf(l);
+            const runs = self.lists.runsOf(l) orelse return self.askEach(&q, q.from, q.to);
             if (!runs.made) _ = self.makeRuns(q.ids, runs.all, 0, Lists.leavesOf(l));
             self.askRuns(&q, runs.all, 0, Lists.leavesOf(l));
         }
 
-        /// Writes it takes no longer to look at one by one.
-        const few = if (size.reports < 4096) 2 else 8;
         const Question = struct { sum: *Summary, i: u32, l: *List, ids: []const u32, from: u32, to: u32, c_time: ?u64, covers: Parts };
 
         /// What the writes in `ids` that lie in the runs of the lowest level from `lo` to `hi` have in

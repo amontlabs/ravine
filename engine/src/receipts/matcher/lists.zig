@@ -159,6 +159,11 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
 
         /// How many writes a run of the lowest level holds.
         pub const run_len = if (reports < 4096) 2 else 64;
+        /// Writes it takes no longer to look at one by one: a file with no more has no runs.
+        pub const few = if (reports < 4096) 2 else 8;
+        /// The runs of every file at once, whatever the files: none has more of them than one for each
+        /// `few + 1` of its writes, or one for each write where a run holds two.
+        pub const run_room = if (reports < 4096) reports else reports / (few + 1) + 1;
 
         hasher: files_mod.Hasher,
         round: u64,
@@ -185,7 +190,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         fold_len: u32,
         answers: [list_count]Kept,
         answer_len: u32,
-        runs: [4 * reports / run_len]Run,
+        runs: [run_room]Run,
         run_count: u32,
 
         const slot_count = 16384;
@@ -289,11 +294,13 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         }
 
         /// The runs of a file's writes, a tree: a run is followed by those of its first half, then by
-        /// those of its second. `made`: they were made before this.
-        pub fn runsOf(self: *Self, l: *List) struct { all: []Run, made: bool } {
+        /// those of its second. `made`: they were made before this. Null when there is no place left for
+        /// them.
+        pub fn runsOf(self: *Self, l: *List) ?struct { all: []Run, made: bool } {
             const made = l.runs != nil;
-            const len = 2 * leavesOf(l) - 1;
+            const len = placesFor(l.writes_by_tid.len);
             if (!made) {
+                if (len > self.runs.len - self.run_count) return null;
                 l.runs = self.run_count;
                 self.run_count += len;
             }
@@ -302,7 +309,16 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
 
         /// How many runs of the lowest level the file's writes make.
         pub fn leavesOf(l: *const List) u32 {
-            return @max(1, (l.writes_by_tid.len + run_len - 1) / run_len);
+            return leavesFor(l.writes_by_tid.len);
+        }
+
+        fn leavesFor(writes: u32) u32 {
+            return @max(1, (writes + run_len - 1) / run_len);
+        }
+
+        /// How many places the runs of a file with so many writes take.
+        fn placesFor(writes: u32) u32 {
+            return 2 * leavesFor(writes) - 1;
         }
 
         /// Room for three names for each name report of the file.
@@ -418,6 +434,18 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
 }
 
 const testing = std.testing;
+
+test "the table of runs holds those of every file, whatever files the reports are of" {
+    inline for (.{ types.limits.reports, 16 }) |reports| {
+        const L = Lists(reports, 8, void, void);
+        // All the reports being writes of files with so many each, for every number.
+        var most_places: u64 = 0;
+        for (L.few + 1..reports + 1) |writes| {
+            most_places = @max(most_places, L.placesFor(@intCast(writes)) * @as(u64, reports) / writes);
+        }
+        try testing.expect(most_places <= L.run_room);
+    }
+}
 
 test "the least transaction of the syncs past a number is the one a walk of them finds" {
     const L = Lists(64, 8, void, void);
