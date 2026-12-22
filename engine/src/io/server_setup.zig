@@ -945,7 +945,12 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  # files go in place, and a staging directory until then. None passes this one while it runs.
     \\  UNDER_WAY="An install is still finishing on this server, so nothing was removed. Try again in a few minutes."
     \\  NO_FLOCK="flock, of the package util-linux, is missing on this server or does not work, and only it tells whether an engine still uses the data. Nothing was removed. Install it, then run this again."
+    \\  # Without that directory nothing is installed, and there is nowhere for the lock: an install that
+    \\  # comes meanwhile makes it, and is looked for before the engine is stopped and before each thing is removed.
+    \\  alone() { if [ "$LOCKED" -eq 0 ] && [ -d "$HOME_CLEAN/.local/lib" ]; then stop "$UNDER_WAY"; fi; }
+    \\  LOCKED=0
     \\  if [ -d "$HOME_CLEAN/.local/lib" ]; then
+    \\    LOCKED=1
     \\    HELD=0
     \\    take_lock -n 2>/dev/null || HELD=$?
     \\    case "$HELD" in 0) ;; 1) stop "$UNDER_WAY" ;; *) stop "$NO_FLOCK" ;; esac
@@ -1001,6 +1006,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  ask_data
     \\  # The files go only once the engine is known to be stopped.
     \\  if command -v systemctl >/dev/null 2>&1; then
+    \\    alone
     \\    # A service whose unit has no file any more cannot be disabled, and can be stopped.
     \\    service disable --now ravine-engine.service >/dev/null 2>&1 ||
     \\      service stop ravine-engine.service >/dev/null 2>&1 || true
@@ -1019,6 +1025,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  ask_data
     \\  if [ "$HELD" -ne 0 ]; then stop "an engine is still running with the data in $DATA_DIR, so nothing was removed"; fi
     \\  if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! passes "$UNIT_REAL"; then
+    \\    alone
     \\    rm -f "$UNIT" || stop "$UNIT could not be removed"
     \\    REMOVED_SERVICE=1
     \\  fi
@@ -1026,10 +1033,12 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    service daemon-reload >/dev/null 2>&1 || true
     \\  fi
     \\  if [ -L "$BIN" ] && leads_in "$BIN" && ! passes "$BIN_REAL"; then
+    \\    alone
     \\    rm -f "$BIN" || stop "$BIN could not be removed"
     \\    REMOVED_BIN=1
     \\  fi
-    \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ]; then
+    \\  alone
+    \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ] && [ "$LOCKED" -eq 1 ]; then
     \\    clear_left .staging-
     \\    clear_left .old-
     \\    for entry in "$LIB"/*; do
@@ -1713,6 +1722,7 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         else => return err,
     };
     if (systemctl) |run| {
+        try expectAlone(&lock, home_clean);
         if (try stopService(arena.allocator(), run, lib_real)) |found| {
             const detail = try switch (found) {
                 .engine => |pid| std.fmt.allocPrint(gpa, "the engine is still running as process {d}, and systemctl --user did not answer to stop it, so nothing was removed. Run kill {d}, then run this again.", .{ pid, pid }),
@@ -1726,6 +1736,7 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
 
     var res: UninstallResult = .{ .outcome = .ok };
     if (!keeps_unit and try kindAt(unit_z) != null) {
+        try expectAlone(&lock, home_clean);
         try sys.unlink(unit_z);
         res.removed_service = true;
     }
@@ -1739,11 +1750,13 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         var target_buf: [sys.path_max]u8 = undefined;
         const n = std.math.cast(usize, c.readlink(bin_z.ptr, &target_buf, target_buf.len)) orelse 0;
         if (n < target_buf.len and pointsInto(target_buf[0..n], lib_z)) {
+            try expectAlone(&lock, home_clean);
             try sys.unlink(bin_z);
             res.removed_bin = true;
         }
     }
-    if (try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
+    try expectAlone(&lock, home_clean);
+    if (lock.fd >= 0 and try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
     res.kept_data_dir = kept_data;
     return res;
 }
@@ -1753,7 +1766,7 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
 fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) UninstallError!sys.FileLock {
     var path_buf: sys.PathBuf = undefined;
     const parent = try sys.pathZ(&path_buf, "{s}/.local/lib", .{home});
-    // Nothing was ever installed: there is nowhere to put a lock, and nothing to keep from.
+    // Nothing is installed, and there is nowhere for the lock: see `expectAlone`.
     if (try kindAt(parent) == null) return .{};
     var lock = sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/.local/lib/.ravine-install.lock", .{home}), false) catch |err| return switch (err) {
         error.AlreadyLocked => error.InstallRunning,
@@ -1774,6 +1787,14 @@ fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) Uni
         if (!isGone(pid) and runsInstall(pid, name[".staging-".len..std.mem.lastIndexOfScalar(u8, name, '-').?])) return error.InstallRunning;
     }
     return lock;
+}
+
+/// Fails when an install came since `lockInstalls` found no place for a lock: one makes that place.
+/// Asked before the engine is stopped and before each thing is removed.
+fn expectAlone(lock: *const sys.FileLock, home: []const u8) UninstallError!void {
+    if (lock.fd >= 0) return;
+    var path_buf: sys.PathBuf = undefined;
+    if (try kindAt(try sys.pathZ(&path_buf, "{s}/.local/lib", .{home})) != null) return error.InstallRunning;
 }
 
 /// Whether the live process `pid` may be an install of `version`, by the words one is run with: it
@@ -3541,6 +3562,65 @@ test "an install that comes during an uninstall waits for its end, and is whole"
     try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "FAKE_PAYLOAD_OF_vmlinux_0123456789");
     var buf: sys.PathBuf = undefined;
     for ([_][]const u8{ bin_path, unit_path }) |path| _ = try sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }));
+}
+
+test "an uninstall that began where nothing was installed leaves an install that came meanwhile" {
+    const Comes = struct {
+        var rig: *const Rig = undefined;
+        var at: []const u8 = "";
+
+        /// A systemd that a whole install comes by when it is asked for `at`.
+        fn run(words: []const [:0]const u8, _: []u8) ?[]const u8 {
+            if (std.mem.eql(u8, words[2], at)) {
+                var res = rig.install(testing.allocator) catch return null;
+                res.deinit(testing.allocator);
+            }
+            return FakeSystemd.inactive;
+        }
+    };
+    // Before the engine is stopped, none is: the install's own runs by then.
+    {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(data_path, "record", "kept");
+        try rig.program("flock", "mkdir -p \"$HOME/{s}/0.2.0\"\n", .{lib_path});
+        var res = try rig.uninstall(testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+        try testing.expectError(error.NotFound, rig.log("systemctl.log"));
+    }
+    for ([_][:0]const u8{ "show", "daemon-reload" }) |at| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        if (over_ssh) {
+            // What an install puts there, as one that goes through at once.
+            try rig.program("systemctl",
+                \\case "$*" in
+                \\  *" {0s} "*|*" {0s}")
+                \\    mkdir -p "$HOME/{1s}/0.2.0" "$HOME/.local/bin" "$HOME/.config/systemd/user"
+                \\    for f in ravine ravine-engine vmlinux; do echo new > "$HOME/{1s}/0.2.0/$f"; done
+                \\    ln -sfn "$HOME/{1s}/0.2.0/ravine" "$HOME/{2s}"
+                \\    echo unit > "$HOME/{3s}" ;;
+                \\esac
+                \\case "$*" in *" show "*) echo ActiveState=inactive ;; esac
+                \\
+            , .{ at, lib_path, bin_path, unit_path });
+            var res = try rig.uninstall(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+            try testing.expect(std.mem.startsWith(u8, res.detail.?, "An install is still finishing on this server"));
+        } else {
+            Comes.rig = &rig;
+            Comes.at = at;
+            try testing.expectError(error.InstallRunning, uninstallLocalWith(testing.allocator, rig.home, null, Comes.run));
+        }
+        var buf: sys.PathBuf = undefined;
+        for ([_][]const u8{ lib_path ++ "/0.2.0/ravine", lib_path ++ "/0.2.0/ravine-engine", lib_path ++ "/0.2.0/vmlinux", bin_path, unit_path }) |path| {
+            _ = try sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }));
+        }
+    };
 }
 
 /// What `vmlinux` holds in each copy of 0.2.0 an install kept, one line each.
