@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automated planted-fault checks for app/Scripts/stage-linux-server.sh and the Linux server bundle
-# guards in app/Scripts/bundle-app.sh. Needs only bash and python3 (no Zig or network).
+# guards in app/Scripts/bundle-app.sh. Needs only bash, python3 and git (no Zig or network).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -206,6 +206,32 @@ bundle="$tree/app/Scripts/bundle-app.sh"
 cp "$fake_vm/libkrun.dylib" "$fake_vm/gvproxy" "$fake_vm/Image" "$tree/app/.vm-out/"
 refused_for 'does not match vm tree hash' 'took a VM runtime that was not staged from this tree' \
   RAVINE_LINUX_BUNDLE_DIR="$valid" release
+
+# A Linux server payload that was not staged from this engine is not released either. The runtime
+# is named here, so that only the payload is at fault.
+refused_for 'was not staged from this source tree' 'took a Linux server payload of another source' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$valid" release
+# One staged from it passes that guard, and one staged before a change to the engine does not.
+stamped="$tmp/stamped"
+cp -R "$valid" "$stamped"
+"$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
+if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
+  "$bundle" release >"$tmp/bundle.log" 2>&1 || grep -q 'was not staged' "$tmp/bundle.log" ||
+  ! grep -q 'run Scripts/build-engine-lib.sh' "$tmp/bundle.log"; then
+  echo "test-linux-bundle.sh: bundle-app.sh release refused a payload staged from this source" >&2
+  tail -n 5 "$tmp/bundle.log" >&2
+  exit 1
+fi
+printf 'engine two\n' >"$tree/engine/source.zig"
+refused_for 'was not staged from this source tree' 'took a payload staged before the engine changed' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$stamped" release
 
 # 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
 # download, the hash and the unpacking are faked, so it needs no network and compiles nothing.

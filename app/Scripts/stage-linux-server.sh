@@ -16,6 +16,8 @@
 #   --optimize safe|debug  Zig optimize mode (default: safe; fast/small refused)
 #   --bins-only            Build and verify only ravine, ravine-engine and ravine-helper into --out
 #   --check                Verify --out holds all six valid Linux x86_64 ELF files
+#   --source-hash          Print the hash of what a staging is built from, which --out keeps in
+#                          .source for bundle-app.sh to compare
 #   -h, --help             Show usage
 #
 # Environment overrides:
@@ -70,6 +72,7 @@ usage:
   app/Scripts/stage-linux-server.sh [--out DIR] [--runtime-dir DIR] [--optimize safe|debug]
   app/Scripts/stage-linux-server.sh --bins-only [--out DIR] [--optimize safe|debug]
   app/Scripts/stage-linux-server.sh --check [--out DIR]
+  app/Scripts/stage-linux-server.sh --source-hash
 EOF
   exit 64
 }
@@ -98,6 +101,24 @@ ncpu() {
   else
     echo 4
   fi
+}
+
+# The hash of everything a staged payload is built from: the engine and its extensions, the
+# guest's setup script, this script and the VM runtime's own tree hash. A payload that does not
+# carry it was built from another source.
+source_hash() {
+  local sum=(sha256sum)
+  command -v sha256sum >/dev/null 2>&1 || sum=(shasum -a 256)
+  (
+    cd "$repo"
+    {
+      git ls-files -co --exclude-standard -- engine extensions vm/image/guest-setup.sh \
+        app/Scripts/stage-linux-server.sh | LC_ALL=C sort |
+        while IFS= read -r f; do [[ ! -f "$f" ]] || printf '%s\0' "$f"; done |
+        xargs -0 "${sum[@]}"
+      vm/stage.sh --print-hash
+    } | sha256_stdin
+  )
 }
 
 atomic_replace_dir() {
@@ -435,6 +456,10 @@ while [[ $# -gt 0 ]]; do
       mode="check"
       shift
       ;;
+    --source-hash)
+      mode="source-hash"
+      shift
+      ;;
     -h | --help)
       usage
       ;;
@@ -451,6 +476,11 @@ case "$optimize" in
     exit 2
     ;;
 esac
+
+if [[ "$mode" == "source-hash" ]]; then
+  source_hash
+  exit 0
+fi
 
 if [[ "$mode" == "check" ]]; then
   verify_elf_files "$out_dir" "$bins_only"
@@ -470,7 +500,7 @@ zig_bin="$(command -v "$zig")"
 if [[ -e "$out_dir" ]]; then
   foreign="$(find "$out_dir/" -mindepth 1 -maxdepth 1 ! \( -type f \( \
     -name ravine -o -name ravine-engine -o -name ravine-helper -o -name libkrun.so -o \
-    -name gvproxy -o -name vmlinux -o -name .DS_Store \) \) | sed -n 1p)"
+    -name gvproxy -o -name vmlinux -o -name .source -o -name .DS_Store \) \) | sed -n 1p)"
   if [[ -n "$foreign" ]]; then
     echo "stage-linux-server.sh: $out_dir holds ${foreign##*/}, which staging did not put there: give a new or empty --out" >&2
     exit 1
@@ -492,6 +522,10 @@ if [[ "$bins_only" == "0" ]]; then
     "$repo/vm/stage.sh" --target linux-x86_64 --check --out "$runtime_dir"
   fi
 fi
+
+# What the payload is built from, read before building: a change made during the build leaves a
+# payload that is staged again.
+built_from="$(source_hash)"
 
 # 2. Build (or reuse cached) static Linux x86_64 network-boundary C libraries.
 deps_prefix="$(ensure_linux_boundary_deps "$zig_bin")"
@@ -535,5 +569,6 @@ if [[ "$bins_only" == "0" ]]; then
 fi
 
 verify_elf_files "$stage_tmp" "$bins_only"
+printf '%s\n' "$built_from" >"$stage_tmp/.source"
 atomic_replace_dir "$stage_tmp" "$out_dir"
 echo "stage-linux-server.sh: staged $out_dir ($linux_target, $optimize)"

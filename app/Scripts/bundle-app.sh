@@ -107,6 +107,12 @@ if [[ -d "$linux_x86_64_out" ]]; then
     exit 1
   fi
   "$here/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
+  # A payload staged before a change to the engine or the runtime is the server's old program.
+  linux_source="$("$here/stage-linux-server.sh" --source-hash)"
+  if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
+    echo "bundle-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
+    [[ "$require_linux" != "1" ]] || exit 1
+  fi
   bundle_linux=1
 elif [[ "$require_linux" == "1" ]]; then
   echo "bundle-app.sh: missing Linux x86_64 server bundle directory: $linux_x86_64_out" >&2
