@@ -442,7 +442,9 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
     if (std.c.mkdir(dir.path.ptr, 0o700) != 0) return error.MkdirFailed;
     var t = try Table.init(gpa, rules.hooks(), 1, dir.path);
     defer t.deinit();
-    t.faults = planted.table;
+    var faults = planted.table;
+    faults.unflushed = true;
+    t.faults = faults;
     var version: u64 = 1;
     var issued: u64 = 1;
     var waiters: [6]Waiter = undefined;
@@ -560,7 +562,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                 const v = t.version;
                 t.deinit();
                 t = try Table.init(gpa, rules.hooks(), v, dir.path);
-                t.faults = planted.table;
+                t.faults = faults;
             },
         }
         collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);

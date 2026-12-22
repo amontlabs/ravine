@@ -519,6 +519,9 @@ pub const Faults = struct {
     hold_released: bool = false,
     /// A newer rule version is never taken.
     stale_version: bool = false,
+    /// What is written is not made durable: for a history whose crashes end the helper, never
+    /// the Mac, so that the log holds every write either way.
+    unflushed: bool = false,
 };
 
 pub const Table = struct {
@@ -702,7 +705,7 @@ pub const Table = struct {
             if (size >= 0) _ = c.ftruncate(t.log_fd, size);
             return error.LogFailed;
         }
-        if (!flush(t.log_fd)) return error.LogFailed;
+        if (!t.makeDurable(t.log_fd)) return error.LogFailed;
         t.log_bytes += line.len;
     }
 
@@ -736,7 +739,7 @@ pub const Table = struct {
         const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ dir, log_name }, 0) catch return error.LogFailed;
         const fd = c.open(tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
         if (fd < 0) return error.LogFailed;
-        if (!writeAll(fd, text.items) or !flush(fd) or c.rename(tmp.ptr, path.ptr) != 0) {
+        if (!writeAll(fd, text.items) or !t.makeDurable(fd) or c.rename(tmp.ptr, path.ptr) != 0) {
             _ = c.close(fd);
             _ = c.unlink(tmp.ptr);
             return error.LogFailed;
@@ -747,7 +750,12 @@ pub const Table = struct {
         const dfd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
         if (dfd < 0) return error.LogFailed;
         defer _ = c.close(dfd);
-        if (!flush(dfd)) return error.LogFailed;
+        if (!t.makeDurable(dfd)) return error.LogFailed;
+    }
+
+    fn makeDurable(t: *const Table, fd: c.fd_t) bool {
+        if (builtin.is_test and t.faults.unflushed) return true;
+        return flush(fd);
     }
 
     // --- the sets
