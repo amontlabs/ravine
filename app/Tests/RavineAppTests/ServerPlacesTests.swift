@@ -37,17 +37,18 @@ import Testing
         let said = [
             DesignCopy.Hosts.serviceTitle, DesignCopy.Hosts.serviceNone, DesignCopy.Hosts.serviceConfirm,
             DesignCopy.Hosts.serviceRevokeWhy, DesignCopy.Extensions.servicePreset, DesignCopy.Extensions.serviceGrantStep,
-            NetworkMode.limited.summary(services: 1), NetworkMode.closed.summary(services: 2),
+            NetworkMode.open.summary(services: 0), NetworkMode.limited.summary(services: 1), NetworkMode.closed.summary(services: 2),
         ]
         for text in said {
             #expect(ServiceCopy.on(.local, text) == text)
             let onServer = ServiceCopy.on(devbox, text)
-            #expect(!onServer.replacingOccurrences(of: "LAN or Mac", with: "").contains("Mac"), "\(onServer)")
+            #expect(!onServer.contains("Mac"), "\(onServer)")
             #expect(onServer.contains("devbox"), "\(onServer)")
         }
         #expect(ServiceCopy.on(devbox, DesignCopy.Hosts.serviceConfirm) == "Let {computer} reach port {port} on devbox")
         #expect(ServiceCopy.on(devbox, DesignCopy.Hosts.serviceTitle) == "Services on devbox")
         #expect(ServiceCopy.on(devbox, NetworkMode.closed.summary(services: 2)) == "No internet; 2 devbox services granted")
+        #expect(ServiceCopy.on(devbox, NetworkMode.open.summary) == "Public internet; no LAN or devbox")
     }
 
     /// Why an action was not done, beside its control and in the form that sent it.

@@ -186,8 +186,9 @@ enum ServiceCopy {
     /// filled, so that no name in them is changed.
     static func on(_ host: HostID, _ text: String) -> String {
         guard host.isRemote else { return text }
-        return ["this Mac", "your Mac"].reduce(text) { $0.replacingOccurrences(of: $1, with: host.displayName) }
+        return host.placed(text)
             .replacingOccurrences(of: "Mac service", with: "\(host.displayName) service")
+            .replacingOccurrences(of: "LAN or Mac", with: "LAN or \(host.displayName)")
     }
 
     /// `1 rule`, `3 rules`.
