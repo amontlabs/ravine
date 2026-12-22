@@ -355,24 +355,28 @@ fn runPrep(p: PrepArgs) u8 {
     };
 }
 
-/// Computers whose helpers answer on a socket in `{data}/h` now, and this one, `computer`: each gets
-/// its share of the Mac's budget for gvproxy. A helper that ended leaves its socket there until the
-/// computer is dropped, and nothing answers on it.
+/// Computers whose helpers live now, and this one, `computer`: each gets its share of the Mac's
+/// budget for gvproxy. A helper holds its computer's lock for as long as it lives, and asking for a
+/// lock never waits, whatever state the other helper is in; its socket stays when it ends, and one
+/// that takes no connection would hold this start up.
+///
+/// The share is fixed here, at the start: a computer that starts or stops later changes no other's,
+/// so the shares of computers started one after the other may add up to more than the budget.
 fn computersRunning(data: []const u8, computer: u64) u32 {
     var buf: sys.PathBuf = undefined;
-    const h = sys.pathZ(&buf, "{s}/h", .{data}) catch return 1;
-    const names = sys.listDir(std.heap.c_allocator, h) catch return 1;
+    const computers = sys.pathZ(&buf, "{s}/computers", .{data}) catch return 1;
+    const names = sys.listDir(std.heap.c_allocator, computers) catch return 1;
     defer sys.freeNames(std.heap.c_allocator, names);
     var n: u32 = 1;
     for (names) |name| {
-        const hex = std.mem.cutSuffix(u8, name, ".sock") orelse continue;
-        const id = computerId(hex) orelse continue;
+        const id = computerId(std.mem.cutPrefix(u8, name, "c-") orelse continue) orelse continue;
         if (id == computer) continue;
         var path_buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ h, name }) catch continue;
-        const fd = io.socket.connect(path) catch continue;
-        sys.close(fd);
-        n += 1;
+        const path = sys.pathZ(&path_buf, "{s}/{s}/{s}", .{ computers, name, daemon.lock.file_name }) catch continue;
+        // No helper ever ran in a folder without a lock, and none is made there.
+        _ = sys.stat(path) catch continue;
+        const free = daemon.lock.probeFree(path) catch continue;
+        n += @intFromBool(!free);
     }
     return n;
 }
@@ -551,21 +555,32 @@ test "a helper started with launchd's few open files may hold every connection i
 
 test "a computer's share of the Mac's budget counts the computers that run, not the sockets left" {
     const dir = try daemon.lock.TestDir.make();
-    var h_buf: sys.PathBuf = undefined;
-    const h = try sys.pathZ(&h_buf, "{s}/h", .{dir.path()});
-    try sys.mkdirPrivate(h);
     defer sys.removeTree(testing.allocator, dir.path(), 4) catch |err| std.debug.print("left behind: {t}\n", .{err});
-    // libkrun ends a helper's process when its guest powers off: its socket stays. This computer
-    // has one from its last run, another computer is stopped, and a third runs.
-    var live: daemon.control.Listener = undefined;
-    for ([_]u64{ 1, 2, 3 }) |id| {
+    for ([_][]const u8{ "h", "computers" }) |name| {
+        var b: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&b, "{s}/{s}", .{ dir.path(), name }));
+    }
+    // This computer ran before, another is stopped, a third runs, and a fourth never started.
+    // libkrun ends a helper's process when its guest powers off: its socket stays. The third's
+    // answers nobody, as when its queue is full: its lock says that it lives.
+    var live: ?daemon.lock.Lock = null;
+    defer if (live) |*l| l.release();
+    for ([_]u64{ 1, 2, 3, 4 }) |id| {
+        var folder: [18]u8 = undefined;
+        var b: sys.PathBuf = undefined;
+        const own = try sys.pathZ(&b, "{s}/computers/{s}", .{ dir.path(), daemon.lease.folderName(&folder, id) });
+        try sys.mkdirPrivate(own);
+        if (id == 4) continue;
         var buf: [io.socket.path_len_max + 1]u8 = undefined;
         const l = try daemon.control.Listener.open(try daemon.control.socketPath(&buf, dir.path(), id));
-        if (id == 3) live = l else sys.close(l.fd);
+        sys.close(l.fd);
+        var lb: sys.PathBuf = undefined;
+        var lock = try daemon.lock.tryTake(try sys.pathZ(&lb, "{s}/{s}", .{ own, daemon.lock.file_name })) orelse return error.TestUnexpectedResult;
+        if (id == 3) live = lock else lock.release();
     }
-    defer live.close();
     try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 1));
     try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 9));
+    try testing.expectEqual(@as(u32, 1), computersRunning(dir.path(), 3));
 }
 
 test "the helper's process can write no core file" {
