@@ -1139,7 +1139,6 @@ pub const Observer = struct {
             }
             return;
         }
-        if (self.names.holds(b)) self.stray(b);
         const owner: ?types.FileKey = if (self.owners.lookup(b)) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
         const op: types.FileOp = if (owner != null) .write else .unowned;
         if (pending.*) |*p| {
@@ -1206,7 +1205,7 @@ pub const Observer = struct {
 
     fn isMetadata(self: *Observer, b: u64) bool {
         if (self.isStatic(b)) return true;
-        return self.dirs.lookup(b) != null;
+        return self.dirs.lookup(b) != null or self.names.holds(b);
     }
 
     fn dropShadow(self: *Observer, b: u64) void {
@@ -3068,6 +3067,23 @@ test "after a transaction missed, no block is told as a file's until its inode i
     r.feed(&obs, &.{});
     obs.written(30, &data);
     try testing.expectEqual(@as(u64, 12), r.rec.find(.write).?.file.?.ino);
+}
+
+test "a block of a directory the disk came with, written outside the journal, is a gap" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 12, 40, image.root_ino, image.root_block, "d");
+    try image.makeFile(r.disk, 11, 41, 40, "a", "one");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // /d/a is renamed on the disk by who writes it past the journal.
+    const at = std.mem.indexOfScalar(u8, r.disk[40 * block_size ..][0..block_size], 'a').?;
+    r.disk[40 * block_size + at] = 'z';
+    obs.written(40, r.disk[40 * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
 }
 
 test "a write in place says the size and the mode of the file it is of" {
