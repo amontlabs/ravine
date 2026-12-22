@@ -9,8 +9,8 @@
 //!   (`signin.listener`), served on a thread of its own until `close_port`. Its one forward goes to
 //!   the same port in the computer through the Mac's vsock port `callback_port`, which libkrun
 //!   connects to the guest's port of the same number: the helper writes `SILC`, the port in two
-//!   bytes, most significant first, then the browser's request, ends its side, and hands the reply
-//!   back as it comes. When the forward is done, `port_finished` goes to the monitors, and again
+//!   bytes, most significant first, then the browser's request, ends its side, and reads the reply
+//!   to its end. No byte of it reaches the browser, which `signin.listener` answers. When the forward is done, `port_finished` goes to the monitors, and again
 //!   when the port closes before one came.
 
 const std = @import("std");

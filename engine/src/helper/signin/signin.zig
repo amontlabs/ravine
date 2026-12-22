@@ -4,6 +4,7 @@
 //! - `url`: reads the link a computer asks to open, and its `redirect_uri` and `state`, strictly.
 //! - `listener`: the one-shot callback port on the Mac, bound on every address `localhost`
 //!   names, forwarding the one request that is the callback and nothing else.
+//! - `answer`: what the browser is answered then, a page of Ravine's and never the computer's.
 //! - `opener`: opens the link in the browser, only once the port is bound.
 //! - `browser`: the computer's `BROWSER` command, which sends the link to the helper.
 //!
@@ -13,6 +14,7 @@
 const std = @import("std");
 pub const url = @import("url.zig");
 pub const listener = @import("listener.zig");
+pub const answer = @import("answer.zig");
 pub const opener = @import("opener.zig");
 pub const browser = @import("browser.zig");
 

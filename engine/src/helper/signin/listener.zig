@@ -15,6 +15,9 @@
 //! - **`AtomicTake`:** the check that the one forward is still free and the mark that it is
 //!   taken are one step, in the one thread that serves the port: two requests that arrive
 //!   together are served one after the other, and the second finds it taken.
+//! - **The browser's answer is Ravine's.** Of the computer's reply only its status is read, and where
+//!   a redirect leads: the browser gets a page of Ravine's, or a redirect to a public `https` address,
+//!   and no byte of the reply besides (`answer`).
 //! - **`Linger`:** after the forward the sockets stay bound and answer every request with a
 //!   static 410, forwarding nothing, until `close`. A browser's retry with the same code reaches
 //!   no other program, and no other program binds the port before the sign-in's time is up.
@@ -31,6 +34,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const url = @import("url.zig");
+const answer = @import("answer.zig");
 const c = std.c;
 
 pub const Fd = c.fd_t;
@@ -39,6 +43,8 @@ pub const Fd = c.fd_t;
 pub const conn_max = 8;
 /// The longest request taken whole, head and body.
 pub const request_max = 8192;
+/// Bytes of a reply that are taken in all, the most the computer's side passes on.
+pub const reply_max = 1024 * 1024;
 /// The time a connection has to send its request, from the moment it was accepted.
 pub const read_timeout_ms_default = 2000;
 /// The time the writes of one answer to the browser may take.
@@ -63,7 +69,7 @@ pub const PortFinished = struct {
 
 pub const ExchangeError = error{UpstreamFailed};
 
-/// Where the guest's reply goes: the browser's connection.
+/// Where the guest's reply goes: it is read for what the browser is answered.
 pub const Reply = struct {
     ctx: *anyopaque,
     write_fn: *const fn (ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void,
@@ -78,7 +84,9 @@ pub const Hooks = struct {
     ctx: *anyopaque,
     /// Sends one request, bytes as the browser sent them, to the same port in the computer, and
     /// writes the reply to `reply` as it comes. It returns when the reply is complete, in a
-    /// time of its own: the listener serves nothing else meanwhile.
+    /// time of its own: the listener serves nothing else meanwhile. The browser is answered as
+    /// soon as the reply's status is known. The rest is still taken, up to `reply_max`: a program
+    /// may keep the code only once it wrote its page, and is not cut before.
     exchange: *const fn (ctx: *anyopaque, request: []const u8, reply: Reply) ExchangeError!void,
     /// Called once, after the forward ended, with the port's id and nothing else.
     finished: *const fn (ctx: *anyopaque, event: PortFinished) void,
@@ -464,12 +472,13 @@ pub const Listener = struct {
         self.taken = true;
         self.stats.forwarded += 1;
         var sink: Sink = .{ .fd = conn.fd, .timeout_ms = self.write_timeout_ms };
+        defer sink.reader.wipe();
         const reply: Reply = .{ .ctx = &sink, .write_fn = Sink.write };
-        if (self.hooks.exchange(self.hooks.ctx, conn.buf[0..total], reply)) |_| {} else |err| switch (err) {
-            error.UpstreamFailed => if (sink.written == 0) {
-                sendStatic(conn.fd, response_502, self.write_timeout_ms);
-            },
-        }
+        // An exchange that fails is answered by what came of the reply before.
+        self.hooks.exchange(self.hooks.ctx, conn.buf[0..total], reply) catch |err| switch (err) {
+            error.UpstreamFailed => {},
+        };
+        if (!sink.answered) sink.send(sink.reader.end());
         self.dropConn(slot);
         self.hooks.finished(self.hooks.ctx, .{ .port_id = self.port_id });
     }
@@ -534,18 +543,33 @@ pub const Listener = struct {
     }
 };
 
-/// The browser's connection, as the guest's reply is written to it.
+/// The browser's connection, answered from what the guest's reply says.
 const Sink = struct {
     fd: Fd,
     timeout_ms: u32,
-    /// Bytes that reached the socket, a write that failed part way counted as far as it went.
-    written: usize = 0,
+    reader: answer.ReplyReader = .{},
+    answered: bool = false,
+    taken: usize = 0,
 
     fn write(ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
-        sendAllTimed(self.fd, bytes, self.timeout_ms, &self.written) catch |err| switch (err) {
-            error.SendFailed => return error.WriteFailed,
-        };
+        if (!self.answered) {
+            if (self.reader.take(bytes)) |what| self.send(what);
+        }
+        self.taken += bytes.len;
+        if (self.taken > reply_max) return error.WriteFailed;
+    }
+
+    fn send(self: *Sink, what: answer.Answer) void {
+        std.debug.assert(!self.answered);
+        self.answered = true;
+        var buf: [answer.redirect_max]u8 = undefined;
+        sendStatic(self.fd, switch (what) {
+            .received => answer.received_page,
+            .refused => answer.refused_page,
+            .unclear => answer.unclear_page,
+            .onward => |to| answer.redirect(&buf, to),
+        }, self.timeout_ms);
     }
 };
 
@@ -749,9 +773,9 @@ const response_400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnectio
 const response_404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const response_413 = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const response_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const response_410 = "HTTP/1.1 410 Gone\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nThis sign-in already ended\n";
 
 test {
+    _ = answer;
     _ = @import("listener_test.zig");
 }
