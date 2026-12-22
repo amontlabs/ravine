@@ -1435,8 +1435,9 @@ pub const Observer = struct {
         const olds = ob[0..on];
         const news = nb[0..nn];
         const head, const tail = sharedEnds(olds, news);
-        self.namesAdded(seq, b, dir, olds, news, news[head .. nn - tail]);
+        // A file saved over another takes its name: what goes is said before what comes.
         self.namesRemoved(seq, b, dir, olds, news, olds[head .. on - tail]);
+        self.namesAdded(seq, b, dir, olds, news, news[head .. nn - tail]);
     }
 
     /// Says each entry of `changed`, a part of `news`, that `olds` does not hold.
@@ -2569,6 +2570,47 @@ test "a path past 4096 bytes starts again at the inode it cannot name, and a loo
     try testing.expectEqualStrings("/x/y", obs.path(301, &buf));
     names_test.dir(&obs.names, root_ino, 1000, top[0..1]);
     try testing.expectEqualStrings("<orphan 300>/y", obs.path(301, &buf));
+}
+
+/// What the facts say happened to names, in order: `op path` a line, and `old > new` of a rename.
+fn told(r: *const Rig, obs: *const Observer, out: *std.ArrayList(u8)) ![]const u8 {
+    const gpa = testing.allocator;
+    out.clearRetainingCapacity();
+    var buf: [path_max]u8 = undefined;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| {
+            const entry = f.fact.entry orelse continue;
+            try out.print(gpa, "{t} ", .{f.fact.op});
+            if (f.fact.old) |o| try out.print(gpa, "{s} > ", .{o.name.slice()});
+            const dir = obs.path(@intCast(entry.parent), &buf);
+            try out.print(gpa, "{s}{s}{s} gen {d}\n", .{ dir, if (std.mem.endsWith(u8, dir, "/")) "" else "/", entry.name.slice(), if (f.fact.file) |k| k.gen else 0 });
+        },
+        .gap, .commit => {},
+    };
+    return out.items;
+}
+
+test "a file saved over another is told after the one it replaced is gone" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "notes", "one");
+    try image.makeFile(r.disk, 12, 41, image.root_block, "notes.tmp", "two");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // rename(2) gives the entry of the file replaced to the other's inode.
+    const root = r.logical[image.root_block * block_size ..][0..block_size];
+    std.mem.writeInt(u32, root[24..28], 12, .little);
+    image.removeEntry(r.logical, image.root_block, "notes.tmp");
+    const at = r.logical[image.inodeBlock(11) * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    std.mem.writeInt(u16, at[26..28], 0, .little);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("unlink /notes gen 1\nrename notes.tmp > /notes gen 1\n", try told(r, &obs, &out));
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
