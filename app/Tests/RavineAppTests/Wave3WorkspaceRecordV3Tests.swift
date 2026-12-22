@@ -355,6 +355,15 @@ import Testing
         #expect(WorkbenchFormat.foldKey(for: reportLine) == nil)
     }
 
+    /// A count no whole number of 64 bits holds is no count, and a fraction counts its whole part.
+    @Test func aCountTooLargeToHoldIsNoCount() {
+        let huge = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "host_reached",
+            fields: ["host": "api.example.com:443", "bytes_out": 1e30, "bytes_in": 900.5])
+        #expect(huge.fields["bytes_out"] == .double(1e30))
+        #expect(WorkbenchFormat.recordMetric(for: huge) == "↓ 900 B")
+    }
+
     @Test func computerAddedWithNullParentCheckpointFormatsAsSetUpNotForkedNull() {
         let added = Wire.recordLine(
             seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "computer_added",

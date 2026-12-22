@@ -278,11 +278,12 @@ enum WorkbenchFormat {
 }
 
 private extension JSONValue {
+    /// The whole part of a count, or nil for one that is negative or past what a `UInt64` holds.
     var uint64Value: UInt64? {
         switch self {
         case .uint(let u): u
         case .int(let i) where i >= 0: UInt64(i)
-        case .double(let d) where d >= 0: UInt64(d)
+        case .double(let d) where d >= 0: UInt64(exactly: d.rounded(.down))
         default: nil
         }
     }
