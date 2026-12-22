@@ -250,7 +250,9 @@ struct DiffPaneView: View {
             let own = Set((store.checkpointsByComputer[computerId]?.value ?? []).map(\.id))
             facts.gaps = DiffGapItem.of(
                 lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin,
-                acrossAFork: !span.window.ancestors.isEmpty || pair.map { !own.contains($0.from) } ?? false,
+                acrossAFork: DiffGapItem.crossesAFork(
+                    window: span.window, from: pair?.from, computer: computerId, own: own,
+                    forkedAt: store.projection?.computer(computerId)?.parentCheckpoint),
                 // Cut by line, the span holds the lines of the receipt and no other.
                 receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq)
             return facts
@@ -518,6 +520,14 @@ struct DiffGapItem: Identifiable, Equatable {
             }
         }
         return Array(recorded) + named.reversed()
+    }
+
+    /// Whether the receipt that begins at `from` holds lines of a computer `computer` was forked from.
+    /// `own` are its own checkpoints. One that begins at the checkpoint it was forked at holds none.
+    static func crossesAFork(window: WorkspaceWindow, from: UInt64?, computer: UInt64, own: Set<UInt64>, forkedAt: UInt64?) -> Bool {
+        guard let from, from != forkedAt else { return false }
+        // Cut by line, the span names the computer of each piece: a restore makes several of one.
+        return window.bySeq ? window.ancestors.contains { $0.computer != computer } : !own.contains(from)
     }
 
     /// The fields of the line a fact was written from, when they name that line alone: the engine

@@ -91,6 +91,26 @@ import Testing
         #expect(count(1, acrossAFork: false, whole: false) == 1)
     }
 
+    /// A restore cuts one computer's record in pieces, and the first receipt of a fork begins at a
+    /// checkpoint of another computer though every line is the fork's: each is of one record.
+    @Test func onlyAPieceOfAnotherComputerCrossesAFork() {
+        func window(_ computers: [UInt64]) -> WorkspaceWindow {
+            let segments = computers.enumerated().map { ReceiptCut.Segment(computer: $1, afterSeq: UInt64($0 * 10 + 1), throughSeq: UInt64($0 * 10 + 5)) }
+            return WorkspaceWindow.cut(ReceiptCut(segments: segments))!
+        }
+        func crosses(_ window: WorkspaceWindow, from: UInt64?, forkedAt: UInt64? = nil) -> Bool {
+            DiffGapItem.crossesAFork(window: window, from: from, computer: 2, own: [4, 5, 6], forkedAt: forkedAt)
+        }
+        #expect(!crosses(window([2, 2]), from: 4), "a restore")
+        #expect(!crosses(window([2]), from: 3, forkedAt: 3), "the first receipt of a fork")
+        #expect(!crosses(.time(from: 1, to: 9), from: 3, forkedAt: 3))
+        #expect(crosses(window([1, 2]), from: 2, forkedAt: 3))
+        #expect(crosses(window([1, 2, 2]), from: 2, forkedAt: 3))
+        // Cut by time, the span does not say whose lines it lacks.
+        #expect(crosses(.time(from: 1, to: 9), from: 2, forkedAt: 3) && !crosses(.time(from: 1, to: 9), from: 4, forkedAt: 3))
+        #expect(!crosses(window([2]), from: nil))
+    }
+
     // MARK: Files whose names turn text around
 
     /// A file's name shows what it holds, and never turns the row around it.
