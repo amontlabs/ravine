@@ -542,3 +542,33 @@ test "an update keeps a pinned package on its commit when the newest one no long
         try testing.expectEqualStrings("lychee", report.package());
     }
 }
+test "a lock of as many nixpkgs commits as one holds is updated, though the newest commit is on none of them" {
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    try src.writer.writeAll(fixtures.bare ++ "[packages]\n");
+    var commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    var pkgs: [nix.nixpkgs_max]nix.ResolvedPackage = undefined;
+    var names: [nix.nixpkgs_max][2]u8 = undefined;
+    var json: std.Io.Writer.Allocating = .init(gpa);
+    defer json.deinit();
+    try json.writer.writeAll("{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_b ++ "\",\"nar_hash\":\"" ++ fixtures.nar_b ++ "\"},\"packages\":[");
+    for (&commits, &pkgs, &names, 0..) |*commit, *pkg, *name, i| {
+        name.* = .{ 'p', 'a' + @as(u8, @intCast(i)) };
+        var rev = fixtures.rev_a.*;
+        rev[0] = '0' + @as(u8, @intCast(i));
+        commit.* = nix.NixpkgsCommit.init(&rev, fixtures.nar_a).?;
+        pkg.* = .{ .name = name, .version = "1.0", .kind = .{ .nixpkgs = .{ .nixpkgs_index = @intCast(i), .arm64 = .{} } } };
+        try src.writer.print("{s} = \"1.0\"\n", .{name});
+        if (i != 0) try json.writer.writeAll(",");
+        try json.writer.print("{{\"name\":\"{s}\",\"status\":\"ok\",\"version\":\"2.0\",\"arm64\":{{\"prebuilt\":true}}}}", .{name});
+    }
+    try json.writer.writeAll("]}");
+    const recipe = try read(src.written());
+    defer gpa.destroy(recipe);
+    const previous: nix.Resolved = .{ .nixpkgs = &commits, .packages = &pkgs };
+    try testing.expect(nix.validateResolved(recipe, &previous));
+    var report: resolve.Report = .{};
+    var updated = try resolve.parseAndMerge(gpa, recipe, &previous, .update, .all, json.written(), &report);
+    defer updated.deinit();
+    try testing.expectEqual(@as(usize, nix.nixpkgs_max), updated.value.nixpkgs.len);
+}

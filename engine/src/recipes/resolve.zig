@@ -384,8 +384,8 @@ pub fn parseAndMerge(
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // Commit pool (up to nix.nixpkgs_max): index 0 is the primary/head commit (or kept primary).
-    var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    // Index 0 is the primary/head commit (or kept primary), whether a package ends on it or not.
+    var commits_buf: CommitPool = undefined;
     var commits_len: usize = 0;
 
     // On `update <recipe> <pkg>`, keep the previous primary commit first if other packages stay on it.
@@ -442,7 +442,7 @@ pub fn parseAndMerge(
                         return report.refuse(rp.name, "explicit nixpkgs commit was not resolved", error.ResolveFailed)
                 else
                     head_commit;
-                const cidx = try internCommit(&commits_buf, &commits_len, chosen_commit);
+                const cidx = internCommit(&commits_buf, &commits_len, chosen_commit);
                 if (raw.unfree_names.len > nix.pkg_unfree_names_max) {
                     return report.refuseFmt(rp.name, "this package is made of {d} unfree packages, and a lock names at most {d} for one package", .{ raw.unfree_names.len, nix.pkg_unfree_names_max }, error.ResolveFailed);
                 }
@@ -487,7 +487,14 @@ pub fn parseAndMerge(
         }
     }
 
-    const resolved = try settle(a, recipe, nix.default_nix_version, pkgs, commits_buf[0..commits_len]) orelse {
+    const resolved = settle(a, recipe, nix.default_nix_version, pkgs, commits_buf[0..commits_len]) catch |err| {
+        switch (err) {
+            error.TooManyCommits => report.setDetailFmt("this recipe's packages are on more than {d} nixpkgs commits, the most a lock holds: unpin one, or remove a nixpkgs = \"...\"", .{nix.nixpkgs_max}),
+            error.TooManyBuildHosts => report.setDetail(too_many_hosts),
+            else => {},
+        }
+        return err;
+    } orelse {
         report.setDetail("resolved facts failed lock verification against recipe");
         return error.ResolveFailed;
     };
@@ -499,7 +506,7 @@ pub fn parseAndMerge(
 fn settle(a: std.mem.Allocator, recipe: *const Recipe, nix_version: []const u8, pkgs: []nix.ResolvedPackage, commits: []const nix.NixpkgsCommit) Error!?nix.Resolved {
     const resolved: nix.Resolved = .{
         .nix_version = try a.dupe(u8, nix_version),
-        .nixpkgs = try compactCommits(a, pkgs, commits),
+        .nixpkgs = try compactCommits(a, pkgs, commits) orelse return error.TooManyCommits,
         .packages = pkgs,
     };
     for (std.enums.values(Arch)) |arch| {
@@ -508,12 +515,20 @@ fn settle(a: std.mem.Allocator, recipe: *const Recipe, nix_version: []const u8, 
     return if (nix.validateResolved(recipe, &resolved)) resolved else null;
 }
 
+/// The commits a resolve meets, more than a lock holds: the newest one, or each one a line names,
+/// may be left by the end.
+const CommitPool = [1 + toml.limits.packages_max]nix.NixpkgsCommit;
+
+const too_many_hosts = std.fmt.comptimePrint("this recipe downloads from more than {d} hosts, the most a build computer may reach", .{nix.build_hosts_max});
+
+/// `commits` without those no package is on, `pkgs` pointed at what is left; null when that is
+/// still more than a lock holds.
 fn compactCommits(
     a: std.mem.Allocator,
     pkgs: []nix.ResolvedPackage,
     commits: []const nix.NixpkgsCommit,
-) error{OutOfMemory}![]const nix.NixpkgsCommit {
-    var used: [nix.nixpkgs_max]bool = @splat(false);
+) error{OutOfMemory}!?[]const nix.NixpkgsCommit {
+    var used: [@typeInfo(CommitPool).array.len]bool = @splat(false);
     var any_nixpkgs = false;
     for (pkgs) |*p| switch (p.kind) {
         .nixpkgs => |n| {
@@ -524,11 +539,12 @@ fn compactCommits(
     };
     if (!any_nixpkgs) used[0] = true;
 
-    var remap: [nix.nixpkgs_max]u8 = @splat(0);
+    var remap: [used.len]u8 = @splat(0);
     var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
     var final_len: usize = 0;
     for (commits, 0..) |c, i| {
         if (!used[i]) continue;
+        if (final_len == final_commits.len) return null;
         remap[i] = @intCast(final_len);
         final_commits[final_len] = c;
         final_len += 1;
@@ -537,7 +553,7 @@ fn compactCommits(
         .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
         .direct => {},
     };
-    return a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
+    return try a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
 }
 
 fn findPkgRaw(list: []const PkgRaw, name: []const u8) ?PkgRaw {
@@ -554,11 +570,11 @@ fn findExplicitCommit(list: []const ExplicitCommitRaw, rev: []const u8) ?nix.Nix
     return null;
 }
 
-fn internCommit(buf: *[nix.nixpkgs_max]nix.NixpkgsCommit, len: *usize, commit: nix.NixpkgsCommit) Error!u8 {
+fn internCommit(buf: *CommitPool, len: *usize, commit: nix.NixpkgsCommit) u8 {
     for (buf[0..len.*], 0..) |*had, idx| {
         if (std.mem.eql(u8, &had.rev, &commit.rev)) return @intCast(idx);
     }
-    if (len.* == nix.nixpkgs_max) return error.TooManyCommits;
+    // One for each package at most, after the first.
     const idx = len.*;
     buf[idx] = commit;
     len.* += 1;
@@ -569,14 +585,14 @@ fn copyPreviousPackage(
     a: std.mem.Allocator,
     prev_pkg: *const nix.ResolvedPackage,
     prev: *const nix.Resolved,
-    commits_buf: *[nix.nixpkgs_max]nix.NixpkgsCommit,
+    commits_buf: *CommitPool,
     commits_len: *usize,
 ) Error!nix.ResolvedPackage {
     const name = try a.dupe(u8, prev_pkg.name);
     const version = try a.dupe(u8, prev_pkg.version);
     const kind: nix.ResolvedPackage.Kind = switch (prev_pkg.kind) {
         .nixpkgs => |n| blk: {
-            const cidx = try internCommit(commits_buf, commits_len, prev.nixpkgs[n.nixpkgs_index]);
+            const cidx = internCommit(commits_buf, commits_len, prev.nixpkgs[n.nixpkgs_index]);
             break :blk .{ .nixpkgs = .{
                 .nixpkgs_index = cidx,
                 .unfree = n.unfree,
@@ -810,7 +826,7 @@ fn tryInstantResolve(
     defer if (!kept) arena_state.deinit();
     const a = arena_state.allocator();
 
-    var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    var commits_buf: CommitPool = undefined;
     commits_buf[0] = prev.nixpkgs[0];
     var commits_len: usize = 1;
 
@@ -839,7 +855,10 @@ pub fn resolveInVm(
     report.* = .{};
     if (try tryInstantResolve(gpa, recipe, previous, mode, scope)) |instant| return instant;
     const s = cfg.s;
-    const hosts = nix.resolveHosts(recipe) catch return error.TooManyBuildHosts;
+    const hosts = nix.resolveHosts(recipe) catch {
+        report.setDetail(too_many_hosts);
+        return error.TooManyBuildHosts;
+    };
 
     var base_buf: sys.PathBuf = undefined;
     const base = sys.pathZ(&base_buf, "{s}", .{cfg.base_disk_path}) catch return error.IoFailed;
