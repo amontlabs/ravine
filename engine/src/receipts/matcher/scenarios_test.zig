@@ -1950,6 +1950,57 @@ test "a raw write whose fact there was no room for does not account for the next
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(hidden).?);
 }
 
+test "a write let go for room can still be what a sync brings after its minute" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 24, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    // With every file forgotten in between, or other data of the file landing late that is older than the
+    // write, or neither.
+    const Between = enum { nothing, forgotten, older };
+    for (std.enums.values(Between)) |between| {
+        try m.init(root_dev, vda_offset, 7);
+        var n: types.Number = 0;
+        // Its writer is one process and the next of the file another's; other files' writes fill the table.
+        for (0..13) |i| {
+            try m.report(.{ .count = 0, .n = n, .pser = 100, .body = write(if (i == 0) notes else .{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, 11) });
+            n += 1;
+        }
+        try m.commitTimed(0, 11, 1 * second, n, 1, &.{inodeChange(.{ .dev = root_dev, .ino = 99, .gen = 1 }, .{ .mode = true }, 10)});
+        try m.drained(0, n);
+        try m.delivered(0, 11);
+        for (0..2) |_| {
+            _ = try m.decide();
+            var at = m.untaken();
+            while (m.next(&at)) |_| {}
+            m.took(at);
+            try m.letGo();
+        }
+        try testing.expect(m.ofReport(0) == null);
+        switch (between) {
+            .nothing => {},
+            .forgotten => m.files.forgetAll(0, 12),
+            .older => {
+                try m.commitTimed(0, 5, 1 * second, n, 3, &.{wfact(notes, 4000)});
+                _ = try m.decide();
+                var at = m.untaken();
+                while (m.next(&at)) |_| {}
+                m.took(at);
+                try m.letGo();
+            },
+        }
+        try m.report(.{ .count = 0, .n = n, .pser = 200, .body = write(notes, 25) });
+        try m.report(.{ .count = 0, .n = n + 1, .pser = 200, .body = .{ .sync = .{ .file = notes, .next_tid = 25, .head = n + 1 } } });
+        n += 2;
+        const lands = m.nextFact();
+        try m.commitTimed(0, 25, 100 * second, n, 2, &.{wfact(notes, 5000)});
+        try m.drained(0, n);
+        try m.delivered(0, 25);
+        _ = try m.decide();
+        errdefer std.debug.print("{t}\n", .{between});
+        try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(lands).?);
+    }
+}
+
 test "a report whose fellow the ring lost before it is not called a lie" {
     for ([_]bool{ false, true }) |before_a_checkpoint| {
         var w = try W.init();

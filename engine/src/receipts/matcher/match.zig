@@ -1232,7 +1232,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 },
                 .write => if (self.files.find(k.count, k.body.write.file)) |f| {
                     if (f.ended_at >= tid) k.closed_at = f.ended_at;
-                } else if (tid <= self.files.forgotten_to) {
+                } else if (tid <= self.files.forgotten[k.count].to) {
                     k.author.of = .{ .none = .gap };
                 },
                 .plain, .sync, .raw, .connection => {},
@@ -1379,8 +1379,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const hi = if (was) |h| @max(h.hi, tid) else tid;
             self.forgotten[c].left_out = .{ .lo = lo, .hi = hi };
             self.forgotten[c].room = true;
-            self.files.clear();
-            self.files.forgotten_to = hi;
+            self.files.forgetAll(c, hi);
         }
 
         /// How many facts wait for the commit that applies them.
@@ -2354,8 +2353,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// blocks the disk source forgot.
         fn couldWait(self: *Self, l: *List, f: *const KeptFact, key: FileKey) bool {
             if (self.isBlind(f.count, key.ino, f.commit)) return true;
-            const some = if (self.files.find(f.count, key)) |x| x.waiting else self.files.forgotten_waiting;
-            if (!some) return false;
+            const from = if (self.files.find(f.count, key)) |x| x.waiting else self.files.forgotten[f.count].waiting;
+            if (from == 0 or from > f.commit) return false;
             self.joinSyncs(l, f.mark);
             return l.joined > 0 and l.latest >= f.commit;
         }
@@ -2415,7 +2414,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const w = &self.kept[j];
             if (self.isBlind(w.count, w.body.write.file.ino, self.tids[j])) return true;
             // A sync that bounded it may be gone.
-            if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten_sync) return true;
+            if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten[w.count].unsynced_below > w.n) return true;
             const h = self.forgotten[w.count].left_out orelse return false;
             return self.tids[j] <= h.hi;
         }
@@ -2924,10 +2923,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn notAllSeen(self: *const Self, c: Count, key: FileKey, from: Tid) ?types.Silence {
             if (self.isBlind(c, key.ino, from)) return .disk_gap;
             // What the disk showed of it before is not remembered.
-            const forgotten = self.files.forgotten_to;
+            const forgotten = self.files.forgotten[c].to;
             if (forgotten > 0 and from <= forgotten +| 1 and self.files.find(c, key) == null) return .nothing_to_compare;
             if (self.forgotten[c].left_out) |h| if (from <= h.hi +| 1) return .disk_gap;
-            if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten_short) return .kernel_gap;
+            if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten[c].short) return .kernel_gap;
             if (self.forgotten[c].file) |f| if (from <= f.tid +| 1) return .kernel_gap;
             return null;
         }
@@ -3163,7 +3162,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (f.ends) {
                 x.ended_at = @max(x.ended_at, c);
-                x.waiting = false;
+                if (c >= x.waiting) x.waiting = 0;
             }
             if (content) x.content_at = @max(x.content_at, c);
         }
@@ -3213,7 +3212,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (!over and !(all and self.isBlind(r.count, r.body.write.file.ino, tid) and self.isExpired(j, s, latest))) continue;
                             if (self.hasOpenSync(j)) continue;
                             // Its data may still come, once the disk source knows the file again.
-                            if (!over) self.files.get(r.count, r.body.write.file).waiting = true;
+                            if (!over) self.waitFor(j);
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
                                 x.accounted_below = @max(x.accounted_below, r.n +| 1);
@@ -3313,6 +3312,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return now -| (written orelse return false) > write_window_ns;
         }
 
+        /// Write `j` goes while a sync can still bring its data, however late: its file waits for it.
+        fn waitFor(self: *Self, j: u32) void {
+            const x = self.files.get(self.kept[j].count, self.kept[j].body.write.file);
+            x.waiting = @max(x.waiting, self.tids[j], 1);
+        }
+
         /// Lets reports go until at most five eighths of the table is open, those that lose least
         /// first: the opinion of each is that it has none.
         fn makeRoom(self: *Self) Error!void {
@@ -3335,7 +3340,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .write or !flags.taken or !self.isExpired(j, s, latest)) continue;
-                self.files.get(self.kept[j].count, self.kept[j].body.write.file).waiting = true;
+                self.waitFor(j);
                 self.forgotten[self.kept[j].count].room = true;
                 self.leave(j);
             }
@@ -3349,9 +3354,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const left = self.leftUpTo(self.listOf(r.count, r.body.write.file), s);
                 const over = self.isOver(j) or left.isNone() or self.isExpired(j, s, latest);
                 if (!over) continue;
-                const x = self.files.get(r.count, r.body.write.file);
-                x.waiting = true;
-                x.short = true;
+                self.waitFor(j);
+                self.files.get(r.count, r.body.write.file).short = true;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
                 self.forgotten[r.count].room = true;
@@ -3373,7 +3377,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .name, .attribute, .write => {
                         const time = (if (self.classes[j] == .write) r.body.write.time else null) orelse self.timeOf(r.count, tid);
                         self.forgotten[r.count].noteFile(tid, time);
-                        if (self.classes[j] == .write) self.files.get(r.count, r.body.write.file).short = true;
+                        if (self.classes[j] == .write) {
+                            self.waitFor(j);
+                            self.files.get(r.count, r.body.write.file).short = true;
+                        }
                     },
                     .raw => try self.counts.lost(r.count, .act, r.n, 1),
                     // It is noted once it is gone: its line can still come before that.

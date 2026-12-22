@@ -163,8 +163,9 @@ pub const File = struct {
     /// none was.
     accounted_below: Number = 0,
     synced_below: Number = 0,
-    /// A write of it was let go before its data was seen to land: a sync could still bring it.
-    waiting: bool = false,
+    /// The transaction of the last write of it let go before its data was seen to land: a sync could
+    /// still bring it. 0 for none.
+    waiting: Tid = 0,
     /// A write of it with no opinion was let go for room: a sync is held against the oldest, and may
     /// have settled that one.
     short: bool = false,
@@ -184,12 +185,21 @@ pub const Files = struct {
     filled: [rows]u8 = @splat(0),
     clock: u32 = 0,
     hasher: Hasher = .of(0),
-    /// The last commit a file that gave its place was changed by.
-    forgotten_to: Tid = 0,
-    /// One of them was waiting for the data of a write let go, had one let go open, or a sync.
-    forgotten_waiting: bool = false,
-    forgotten_short: bool = false,
-    forgotten_sync: bool = false,
+    /// By count, what the files that gave their place leave: any of the count can be one of them.
+    forgotten: [limits.counts]Forgotten = @splat(.{}),
+    /// The same as it was when every file was last forgotten at once: each file since then can be one of
+    /// those. One that gave its place alone is not looked for among the files that came after it.
+    cleared: [limits.counts]Forgotten = @splat(.{}),
+
+    pub const Forgotten = struct {
+        /// The last commit one was changed by.
+        to: Tid = 0,
+        /// The last write one was waiting for the data of, and whether one had a write let go open.
+        waiting: Tid = 0,
+        short: bool = false,
+        /// Past the last sync of one let go for room.
+        unsynced_below: Number = 0,
+    };
 
     pub fn init(self: *Files, hasher: Hasher) void {
         self.hasher = hasher;
@@ -200,10 +210,29 @@ pub const Files = struct {
     pub fn clear(self: *Files) void {
         @memset(&self.filled, 0);
         self.clock = 0;
-        self.forgotten_to = 0;
-        self.forgotten_waiting = false;
-        self.forgotten_short = false;
-        self.forgotten_sync = false;
+        self.forgotten = @splat(.{});
+        self.cleared = @splat(.{});
+    }
+
+    fn noteForgotten(self: *Files, f: *const File) void {
+        const x = &self.forgotten[f.count];
+        x.to = @max(x.to, f.state_at, f.ended_at, f.content_at);
+        x.waiting = @max(x.waiting, f.waiting);
+        x.short = x.short or f.short;
+        x.unsynced_below = @max(x.unsynced_below, f.unsynced_below);
+    }
+
+    /// Forgets every file, for what commit `to` of count `count` did not say of any.
+    pub fn forgetAll(self: *Files, count: Count, to: Tid) void {
+        // None was looked at since the last time.
+        if (self.clock > 0) {
+            for (&self.table, self.filled) |*row, n| for (row[0..n]) |*f| self.noteForgotten(f);
+            @memset(&self.filled, 0);
+            self.clock = 0;
+        }
+        const x = &self.forgotten[count];
+        x.to = @max(x.to, to);
+        self.cleared = self.forgotten;
     }
 
     fn rowOf(self: *const Files, count: Count, key: FileKey) usize {
@@ -235,16 +264,11 @@ pub const Files = struct {
             self.filled[r] += 1;
             break :blk self.filled[r] - 1;
         } else blk: {
-            const f = &row[oldest];
-            if (f.count == count) {
-                self.forgotten_to = @max(self.forgotten_to, f.state_at, f.ended_at, f.content_at);
-                if (f.waiting) self.forgotten_waiting = true;
-                if (f.short) self.forgotten_short = true;
-                if (f.unsynced_below > 0) self.forgotten_sync = true;
-            }
+            self.noteForgotten(&row[oldest]);
             break :blk oldest;
         };
-        row[at] = .{ .key = key, .count = count, .used = self.clock };
+        const gone = &self.cleared[count];
+        row[at] = .{ .key = key, .count = count, .used = self.clock, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
         return &row[at];
     }
 };
@@ -450,6 +474,29 @@ test "keys chosen to share a place for one secret do not for another" {
     };
 }
 
+test "with every file forgotten, what one still waited for is not" {
+    const f = try testing.allocator.create(Files);
+    defer testing.allocator.destroy(f);
+    const key: FileKey = .{ .dev = 7, .ino = 5, .gen = 1 };
+    const Waits = enum { data, short, sync };
+    for (std.enums.values(Waits)) |waits| {
+        f.init(.of(7));
+        switch (waits) {
+            .data => f.get(0, key).waiting = 8,
+            .short => f.get(0, key).short = true,
+            .sync => f.get(0, key).unsynced_below = 9,
+        }
+        f.forgetAll(0, 12);
+        f.forgetAll(0, 13);
+        try testing.expect(f.find(0, key) == null);
+        try testing.expectEqual(Files.Forgotten{ .to = 13, .waiting = if (waits == .data) 8 else 0, .short = waits == .short, .unsynced_below = if (waits == .sync) 9 else 0 }, f.forgotten[0]);
+        const again = f.get(0, key);
+        try testing.expect((again.waiting == 8) == (waits == .data) and again.short == (waits == .short) and (again.unsynced_below == 9) == (waits == .sync));
+        // Of another count, a restored computer's, nothing was forgotten.
+        try testing.expectEqual(Files.Forgotten{}, f.forgotten[1]);
+    }
+}
+
 test "the file used longest ago gives its place, and the last commit it knew is kept" {
     const f = try testing.allocator.create(Files);
     defer testing.allocator.destroy(f);
@@ -460,6 +507,6 @@ test "the file used longest ago gives its place, and the last commit it knew is 
         try testing.expectEqual(@as(Tid, @intCast(i + 1)), f.find(0, key).?.state_at);
         try testing.expect(f.find(1, key) == null);
     }
-    try testing.expect(f.forgotten_to > 0);
+    try testing.expect(f.forgotten[0].to > 0);
     try testing.expect(f.find(0, .{ .dev = 7, .ino = 0, .gen = 1 }) == null);
 }
