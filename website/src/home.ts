@@ -927,7 +927,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
     const attempt = audio.play?.();
     if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch(() => {
+      attempt.catch((error: unknown) => {
+        // A pause, or another source, cut this play short: the sound has not failed.
+        if ((error as { name?: unknown } | null)?.name === 'AbortError') return;
         if (!destroyed && state === 'playing' && !filmPending) {
           enterFallbackClock(false);
           drawAt(visualTime);

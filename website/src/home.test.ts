@@ -456,6 +456,32 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('keeps the sound when the timeline is dragged before it has loaded', async () => {
+    const { controller, audio, playSpy, pauseSpy } = setup();
+    // As browsers do, pause() rejects the play() still waiting for data.
+    let interrupt: ((reason: unknown) => void) | null = null;
+    playSpy.mockImplementation(() => new Promise<void>((_resolve, reject) => { interrupt = reject; }));
+    pauseSpy.mockImplementation(() => {
+      interrupt?.(new DOMException('interrupted by a call to pause()', 'AbortError'));
+      interrupt = null;
+    });
+    const cc = document.querySelector<HTMLButtonElement>('[data-stage-cc]')!;
+    const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
+    cc.click();
+    document.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
+    scrub.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    await Promise.resolve();
+    scrub.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    // A film that had given up on its sound would have forced the captions on.
+    expect(cc.getAttribute('aria-pressed')).toBe('false');
+    const sought: number[] = [];
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => 4 });
+    Object.defineProperty(audio, 'currentTime', { configurable: true, get: () => sought.at(-1) ?? 0, set: (v: number) => sought.push(v) });
+    controller.seek(100);
+    expect(sought).toEqual([100]);
+    controller.destroy();
+  });
+
   it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
     const { controller, audio } = setup();
     const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;
