@@ -95,8 +95,25 @@ fn walkFailure(err: walk.Error) Failure {
     };
 }
 
-/// Runs one import to its end.
+/// Runs one import to its end. One that stopped over one file of the Mac leaves why beside its
+/// journal (`journal.writeWhy`).
 pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
+    var why: walk.Why = .{};
+    const result = runSaying(gpa, ctx, &why);
+    switch (result) {
+        .done => {},
+        .failed => |f| switch (f.why) {
+            .source_unreadable => if (why.text().len > 0) journal.writeWhy(ctx.journal_dir, ctx.key.op, why.text()) catch |err| switch (err) {
+                // The import failed all the same: only the words for it are missing.
+                error.WriteFailed, error.ReadFailed, error.NameTooLong, error.OutOfMemory => {},
+            },
+            .destination_exists, .too_large, .source_changed, .guest_disk_full, .nothing_to_import, .failed, .unknown, .stopping => {},
+        },
+    }
+    return result;
+}
+
+fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result {
     // No read of the walk's thread fetches a file that is not on this Mac.
     const policy = walk.NoMaterialize.set();
     defer policy.restore();
@@ -122,6 +139,7 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
         .limits = ctx.limits,
         .stopping = ctx.stopping,
         .hooks = ctx.hooks,
+        .why = why,
     };
     switch (ctx.excludes_home) {
         .process => {
@@ -542,10 +560,21 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             ctx = try m.context("missing", "missing", box.guest);
             ctx.key.effect = 0x63;
             _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
+            // One stopped over a file of the source says which, by its operation, until the next.
+            try m.dir("bad");
+            try m.file("bad/.gitignore", fixture.rep("a*", 65));
+            ctx = try m.context("bad", "bad", box.guest);
+            ctx.key.effect = 0x67;
+            ctx.key.op = 0x2a;
+            _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
+            const why = try m.tmp.readFile(testing.allocator, "computer/imports", "000000000000002a.why");
+            defer testing.allocator.free(why);
+            try testing.expect(std.mem.indexOf(u8, why, "/mac/bad/.gitignore says what Git ignores here, and it holds a rule with too many stars") != null);
             ctx = try m.context("app", "big", box.guest);
             ctx.key.effect = 0x64;
             ctx.limits.bytes = 2;
             _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
+            try testing.expect(!fixture.lexists(try m.tmp.path("computer/imports/000000000000002a.why")));
             // A single file lands as the destination itself.
             ctx = try m.context("app/f", "one.txt", box.guest);
             ctx.key.effect = 0x65;

@@ -2241,7 +2241,10 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
                         if (!s.json) try text.writeImported(world.out, line);
                         return null;
                     },
-                    .failed => return .{ .import_failed = line.* },
+                    .failed => {
+                        try sayWhyStopped(s, line);
+                        return .{ .import_failed = line.* };
+                    },
                 }
             },
             // What happened meanwhile was not told: a copy no longer under way ended unseen.
@@ -2252,6 +2255,27 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
             },
         }
     }
+}
+
+/// Says which file of this machine stopped the import `line` tells of, and why, when the driver
+/// left it in the computer's folder (`drivers/import/journal.zig`): the record holds only that the
+/// import failed. An engine that leaves nothing, as an older one, has nothing said for it.
+fn sayWhyStopped(s: *Session, line: *const api.FilesImported) RunError!void {
+    switch (line.outcome) {
+        .failed => |code| if (!std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) return,
+        .done => return,
+    }
+    const world = s.world;
+    var buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&buf, "{s}/computers/c-{x:0>16}/imports/{x:0>16}.why", .{ s.data, @backingInt(line.computer), @backingInt(line.op) }) catch return;
+    const why = sys.readFileAlloc(world.gpa, path, 8 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed, error.TooLarge => return,
+    };
+    defer world.gpa.free(why);
+    if (s.json) return jsonl.noticeLine(world.err, "import_stopped", why);
+    try io.printable.writeEscaped(world.err, why);
+    try world.err.writeByte('\n');
 }
 
 /// Whether `line` tells the end of the copy waited for: of `computer`, and of operation `op`

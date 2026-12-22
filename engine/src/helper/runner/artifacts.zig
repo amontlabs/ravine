@@ -356,6 +356,13 @@ pub const registry = [_]Artifact{
         .purpose = "An import whose stage the computer said is whole: its digest, its nonce and the summary of what was sent",
     },
     .{
+        .pattern = "computers/<id>/imports/<hex>.why",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (writeWhy), when the walk of the Mac stopped over one file",
+        .consumer = "src/command/calls.zig (importAndWait), which prints it beside the failure the record holds",
+        .purpose = "Which file of the Mac stopped an import, by its operation, and why, in words",
+    },
+    .{
         .pattern = "computers/<id>/answers.log",
         .kind = .internal_state,
         .writer = "src/helper/boundary/hold.zig (via src/helper/runner/managed_net.zig)",
@@ -774,7 +781,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", c ++ "imports/000000000000002a.why", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));

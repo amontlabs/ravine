@@ -729,3 +729,110 @@ test "files imported: a name with an accent that Git ignores stays, however Git 
     // Git ignores most of them: a test that held nothing would pass.
     try testing.expect(ignored >= 13);
 }
+
+/// The walk of `root` stops, and what it says of why holds each of `words`.
+fn expectStopped(root: []const u8, home: []const u8, words: []const []const u8) !void {
+    var why: walk.Why = .{};
+    if (walkTo(root, &.{ .home = home, .why = &why })) |sent| {
+        var walked = sent;
+        walked.deinit();
+        std.debug.print("{s}: imported\n", .{root});
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.SourceUnreadable, err);
+    for (words) |word| if (std.mem.indexOf(u8, why.text(), word) == null) {
+        std.debug.print("\"{s}\" is not in: {s}\n", .{ word, why.text() });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "files imported: a config that names /dev/null names an empty file, and a file that cannot be read is named" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = /dev/null\n[include]\n\tpath = /dev/null\n");
+    try fixture.symlink("/dev/null", try tmp.path("nothing"));
+    for ([_][]const u8{ "/dev/null", try tmp.path("nothing") }, 0..) |none, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", none });
+        try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", none });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), "secret.txt\n");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{rel}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/keep.txt", .{rel}), "KEPT-FILE");
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
+    }
+
+    // One that is there and may not be read, that holds too much, or that is no file: said by name.
+    const repo = try tmp.path("r0");
+    const rules = try tmp.writeFile("r0/rules", "x\n");
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "include.path" });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", rules });
+    const config = try tmp.path("r0/.git/config");
+    if (c.geteuid() != 0) {
+        _ = c.chmod(rules.ptr, 0);
+        try expectStopped(repo, home, &.{ rules, config, "Line ", "cannot be read" });
+        _ = c.chmod(rules.ptr, 0o644);
+    }
+    _ = try tmp.writeFile("r0/rules", fixture.rep("a*", 65));
+    try expectStopped(repo, home, &.{ rules, config, "too many stars" });
+    _ = try tmp.writeFile("r0/rules", "");
+    _ = try tmp.writeFile("r0/.gitignore", fixture.rep("a*", 65));
+    try expectStopped(repo, home, &.{ try tmp.path("r0/.gitignore"), "too many stars" });
+    _ = try tmp.writeFile("r0/.gitignore", "");
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", try tmp.mkdir("r0/folder") });
+    try expectStopped(repo, home, &.{ try tmp.path("r0/folder"), config, "is not a file" });
+}
+
+test "files imported: a .git counts only when its HEAD is one Git takes" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const id = "5845f98838c97f955775009bea141c8e442b692c";
+    // What stands in `HEAD`, or where it leads, and whether Git takes the folder for a repository.
+    const heads = [_]struct { text: ?[]const u8 = null, link: ?[]const u8 = null, counts: bool }{
+        .{ .text = "", .counts = false },
+        .{ .text = "garbage\n", .counts = false },
+        .{ .text = &@as([40]u8, @splat(0)), .counts = false },
+        .{ .text = "ref: foo\n", .counts = false },
+        .{ .text = "ref:", .counts = false },
+        .{ .text = id[0..39] ++ "\n", .counts = false },
+        .{ .link = "ORIG_HEAD", .counts = false },
+        .{ .link = "../../elsewhere", .counts = false },
+        .{ .text = "ref: refs/heads/main\n", .counts = true },
+        .{ .text = "ref:   \trefs/heads/main", .counts = true },
+        .{ .text = id ++ "\n", .counts = true },
+        .{ .text = "5845F98838C97F955775009BEA141C8E442B692C", .counts = true },
+        .{ .text = id ++ " and more", .counts = true },
+        .{ .text = &@as([64]u8, @splat('0')), .counts = true },
+        .{ .link = "refs/heads/main", .counts = true },
+    };
+    for (heads, 0..) |head, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), "secret.txt\n");
+        const sub = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/sub", .{rel}));
+        try makeGitDir(&tmp, try std.fmt.allocPrint(a, "{s}/sub/.git", .{rel}));
+        const at = try std.fmt.allocPrint(a, "{s}/sub/.git/HEAD", .{rel});
+        try fixture.expectRun(&.{ "/bin/rm", try tmp.path(at) });
+        if (head.text) |text| _ = try tmp.writeFile(at, text) else try fixture.symlink(head.link.?, try tmp.path(at));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/secret.txt", .{rel}), "SECRET-FILE");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/keep.txt", .{rel}), "KEPT-FILE");
+        // A repository of its own in `sub` is under none of the patterns above it.
+        const top = try fixture.run(a, &.{ "git", "-C", sub, "rev-parse", "--show-toplevel" }, "", home);
+        errdefer std.debug.print("HEAD {d}: Git says {d} {s}\n", .{ i, top.code, top.out });
+        const own = top.code == 0 and std.mem.endsWith(u8, std.mem.trimEnd(u8, top.out, "\n"), "/sub");
+        try testing.expectEqual(head.counts, own);
+        for ([_][]const u8{ repo, sub }) |root| {
+            var walked = try walkTo(root, &.{ .home = home });
+            defer walked.deinit();
+            try testing.expectEqual(own, walked.holds("SECRET-FILE"));
+            try testing.expect(walked.holds("KEPT-FILE"));
+        }
+    }
+}

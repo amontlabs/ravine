@@ -101,6 +101,54 @@ pub const Error = error{
     WriteFailed,
 };
 
+/// Why a walk ended `SourceUnreadable` over one file, in words for the person who asked for the
+/// import; empty when it was over what was chosen itself.
+pub const Why = struct {
+    buf: [3 * sys.path_max]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(w: *const Why) []const u8 {
+        return w.buf[0..w.len];
+    }
+};
+
+/// Ends the walk, saying why.
+fn stop(opts: *const Options, comptime fmt: []const u8, args: anytype) error{SourceUnreadable} {
+    if (opts.why) |why| {
+        var w: Writer = .fixed(&why.buf);
+        w.print(fmt, args) catch |err| switch (err) {
+            // What fits is what is said.
+            error.WriteFailed => {},
+        };
+        why.len = w.end;
+    }
+    return error.SourceUnreadable;
+}
+
+/// The line of a config that names a file.
+const Asked = struct { config: []const u8, line: usize };
+
+/// Ends the walk over the file at `path`, of which `what` is said: it holds what Git ignores, and
+/// the walk never goes on without it. `asked` is what names it, when a config does.
+fn stopOver(opts: *const Options, path: []const u8, asked: ?Asked, what: []const u8) error{SourceUnreadable} {
+    if (asked) |by| return stop(opts, "Line {d} of {s} names {s}, which {s}.", .{ by.line, by.config, path, what });
+    return stop(opts, "{s} says what Git ignores here, and it {s}.", .{ path, what });
+}
+
+/// `stopOver` for `name` under the folder open on `dir`.
+fn stopAt(opts: *const Options, dir: Fd, name: [*:0]const u8, what: []const u8) error{SourceUnreadable} {
+    var dir_buf: [sys.path_max]u8 = undefined;
+    var buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&buf, "{s}/{s}", .{ realPathOf(dir, &dir_buf) orelse "", name }) catch return error.SourceUnreadable;
+    return stopOver(opts, path, null, what);
+}
+
+const unreadable = "cannot be read";
+const too_large = "is too large for one";
+const too_complex = "holds a rule with too many stars or letters for Ravine to read";
+const in_icloud = "is only in iCloud: open it once, so that it comes to this Mac";
+const no_file = "is not a file";
+
 /// Points where a test acts on the tree while the walk runs.
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
@@ -125,6 +173,8 @@ pub const Options = struct {
     /// `git/`, in place of `~/.config/git/`.
     xdg_config_home: ?[]const u8 = null,
     hooks: Hooks = .{},
+    /// Where a walk that ends over one file says which, and why.
+    why: ?*Why = null,
 };
 
 const Kind = enum { file, directory, symlink, other };
@@ -449,7 +499,7 @@ pub const Root = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             // Inside a `.git` folder no pattern applies: none is read from above.
-            if (!root.place.dot_git and !try isRepositoryTop(gpa, fd, opts.limits.ignore_file)) try root.findRepository(opts);
+            if (!root.place.dot_git and !try isRepositoryTop(gpa, fd, opts)) try root.findRepository(opts);
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -526,7 +576,7 @@ pub const Root = struct {
                 gpa.free(name);
                 return err;
             };
-            if (try isRepositoryTop(gpa, parent, opts.limits.ignore_file)) {
+            if (try isRepositoryTop(gpa, parent, opts)) {
                 found = true;
                 break;
             }
@@ -554,7 +604,7 @@ pub const Root = struct {
             files.deinit(gpa);
         }
         const top = levels.items[n - 1].fd;
-        if (try Repository.open(gpa, top, opts.limits.ignore_file)) |repository| {
+        if (try Repository.open(gpa, top, opts)) |repository| {
             defer repository.close();
             var excludes = try repository.excludes(gpa, top, opts);
             defer for (excludes) |left| if (left) |bytes| gpa.free(bytes);
@@ -570,7 +620,7 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
-            if (try readPatternFile(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
+            if (try readPatterns(gpa, dir_fd, ".gitignore", opts, .not_followed)) |bytes| {
                 try addPatterns(gpa, &files, prefix.upTo(base), bytes);
             }
             // The next folder down is named by this level's child.
@@ -629,25 +679,35 @@ fn composeError(err: compose.Error) Error {
 /// is no plain file, or when it is a link and `links` are not followed: Git follows none for a
 /// `.gitignore`, and follows them for what it keeps in its own directory. One that cannot be read
 /// whole fails: the walk never goes on without its patterns.
-fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u32, links: Links) Error!?[]u8 {
+fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, opts: *const Options, links: Links) Error!?[]u8 {
+    const max = opts.limits.ignore_file;
     const m = statWith(dir, name, links) catch |err| switch (err) {
         error.NotFound => return null,
-        error.AccessDenied, error.Failed => return error.SourceUnreadable,
+        error.AccessDenied, error.Failed => return stopAt(opts, dir, name, unreadable),
     };
     switch (m.kind) {
         .file => {},
         .symlink, .directory, .other => return null,
     }
-    if (m.dataless or m.size > max) return error.SourceUnreadable;
-    const fd = openWith(dir, name, .file, links) catch return error.SourceUnreadable;
+    if (m.dataless) return stopAt(opts, dir, name, in_icloud);
+    if (m.size > max) return stopAt(opts, dir, name, too_large);
+    const fd = openWith(dir, name, .file, links) catch return stopAt(opts, dir, name, unreadable);
     defer sys.close(fd);
-    const now = statAt(fd, null) catch return error.SourceUnreadable;
+    const now = statAt(fd, null) catch return stopAt(opts, dir, name, unreadable);
     if (!now.sameFile(m)) return error.SourceChanged;
     return readWhole(gpa, fd, now, max) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.SourceChanged => error.SourceChanged,
-        error.Unreadable => error.SourceUnreadable,
+        error.Unreadable => stopAt(opts, dir, name, unreadable),
     };
+}
+
+/// `readPatternFile` for one that holds patterns, each of which the matcher takes.
+fn readPatterns(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, opts: *const Options, links: Links) Error!?[]u8 {
+    const bytes = (try readPatternFile(gpa, dir, name, opts, links)) orelse return null;
+    if (ignore.readsWhole(bytes)) return bytes;
+    gpa.free(bytes);
+    return stopAt(opts, dir, name, too_complex);
 }
 
 /// The repository a folder is the top of, as Git tells one (`is_git_directory`): its Git
@@ -659,12 +719,12 @@ const Repository = struct {
     /// Where `info` and the objects are when it is not there: a linked worktree's `commondir`.
     common: ?Fd,
 
-    fn open(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Repository {
-        var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, max)) orelse return null, .common = null };
+    fn open(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Repository {
+        var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, opts)) orelse return null, .common = null };
         var kept = false;
         defer if (!kept) found.close();
         if (hasKind(found.gitdir, "commondir", .file, .followed)) {
-            found.common = (try openCommonDir(gpa, found.gitdir, max)) orelse return null;
+            found.common = (try openCommonDir(gpa, found.gitdir, opts)) orelse return null;
         }
         if (!hasHead(found.gitdir) or !hasObjects(found.shared())) return null;
         kept = true;
@@ -685,73 +745,70 @@ const Repository = struct {
     fn excludes(r: Repository, gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error![2]?[]u8 {
         const named = try r.namedExcludes(gpa, top, opts);
         errdefer if (named) |bytes| gpa.free(bytes);
-        return .{ named, try r.infoExclude(gpa, opts.limits.ignore_file) };
+        return .{ named, try r.infoExclude(gpa, opts) };
     }
 
     /// The patterns of the file its config, or its worktree's own, names as `core.excludesFile`:
     /// a path from `top` when relative.
     fn namedExcludes(r: Repository, gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?[]u8 {
-        const max = opts.limits.ignore_file;
         var top_buf: [sys.path_max]u8 = undefined;
-        var config: Config = .{ .gpa = gpa, .home = opts.home, .max = max, .top = realPathOf(top, &top_buf) orelse return error.SourceUnreadable };
+        var config: Config = .{ .gpa = gpa, .opts = opts, .top = realPathOf(top, &top_buf) orelse return error.SourceUnreadable };
         defer config.deinit();
         for ([_]struct { Fd, []const u8 }{ .{ r.shared(), "config" }, .{ r.gitdir, "config.worktree" } }) |at| {
             var dir_buf: [sys.path_max]u8 = undefined;
             var buf: sys.PathBuf = undefined;
-            try config.read(sys.pathZ(&buf, "{s}/{s}", .{ realPathOf(at[0], &dir_buf) orelse return error.SourceUnreadable, at[1] }) catch return error.SourceUnreadable);
+            try config.read(sys.pathZ(&buf, "{s}/{s}", .{ realPathOf(at[0], &dir_buf) orelse return error.SourceUnreadable, at[1] }) catch return error.SourceUnreadable, null);
         }
-        var buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&buf, "{s}", .{config.excludes orelse return null}) catch return error.SourceUnreadable;
-        const file = (try readUserFile(gpa, path, max)) orelse return null;
-        return file.bytes;
+        const named = &(config.excludes orelse return null);
+        return readExcludesFile(gpa, named.path, opts, named.asked());
     }
 
     /// The patterns of its `info/exclude`, each link on the way followed.
-    fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
-        const info = (try openDirFollowing(r.shared(), "info")) orelse return null;
+    fn infoExclude(r: Repository, gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 {
+        const info = (try openDirFollowing(r.shared(), "info", opts)) orelse return null;
         defer sys.close(info);
-        return readPatternFile(gpa, info, "exclude", max, .followed);
+        return readPatterns(gpa, info, "exclude", opts, .followed);
     }
 };
 
 /// Whether the folder open on `fd` is the top of a repository.
-fn isRepositoryTop(gpa: std.mem.Allocator, fd: Fd, max: u32) Error!bool {
-    const repository = (try Repository.open(gpa, fd, max)) orelse return false;
+fn isRepositoryTop(gpa: std.mem.Allocator, fd: Fd, opts: *const Options) Error!bool {
+    const repository = (try Repository.open(gpa, fd, opts)) orelse return false;
     repository.close();
     return true;
 }
 
 /// What the `.git` of the folder `top` leads to: the folder itself, or the one its file names
 /// (`gitdir: <path>`, read from `top` when relative); null when that is no folder.
-fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
+fn openGitDir(gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?Fd {
     const m = statWith(top, ".git", .followed) catch |err| switch (err) {
         error.NotFound => return null,
-        error.AccessDenied, error.Failed => return error.SourceUnreadable,
+        error.AccessDenied, error.Failed => return stopAt(opts, top, ".git", unreadable),
     };
     switch (m.kind) {
-        .directory => return openDirFollowing(top, ".git"),
+        .directory => return openDirFollowing(top, ".git", opts),
         .file => {},
         .symlink, .other => return null,
     }
-    const bytes = (try readPatternFile(gpa, top, ".git", max, .followed)) orelse return null;
+    const bytes = (try readPatternFile(gpa, top, ".git", opts, .followed)) orelse return null;
     defer gpa.free(bytes);
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
-    return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], "\r\n"));
+    return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], "\r\n"), opts);
 }
 
 /// The common directory that the `commondir` of the Git directory `gitdir` names (a linked
 /// worktree's: where `info` and the objects are), read from `gitdir` when relative; null when it
 /// has none.
-fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, max: u32) Error!?Fd {
-    const bytes = (try readPatternFile(gpa, gitdir, "commondir", max, .followed)) orelse return null;
+fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, opts: *const Options) Error!?Fd {
+    const bytes = (try readPatternFile(gpa, gitdir, "commondir", opts, .followed)) orelse return null;
     defer gpa.free(bytes);
-    return openDirFollowing(gitdir, std.mem.trimEnd(u8, bytes, "\r\n"));
+    return openDirFollowing(gitdir, std.mem.trimEnd(u8, bytes, "\r\n"), opts);
 }
 
 /// The folder `path` names from `dir`, its links followed as Git follows them; null when it is
 /// not there.
-fn openDirFollowing(dir: Fd, path: []const u8) Error!?Fd {
+fn openDirFollowing(dir: Fd, path: []const u8, opts: *const Options) Error!?Fd {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return null;
     var buf: sys.PathBuf = undefined;
     const z = sys.pathZ(&buf, "{s}", .{path}) catch return error.SourceUnreadable;
@@ -761,7 +818,7 @@ fn openDirFollowing(dir: Fd, path: []const u8) Error!?Fd {
         switch (c.errno(fd)) {
             .INTR => continue,
             .NOENT, .NOTDIR, .LOOP => return null,
-            else => return error.SourceUnreadable,
+            else => return if (path[0] == '/') stopOver(opts, path, null, unreadable) else stopAt(opts, dir, z.ptr, unreadable),
         }
     }
 }
@@ -794,7 +851,6 @@ fn readWhole(gpa: std.mem.Allocator, fd: Fd, m: Meta, max: u32) error{ OutOfMemo
 /// or `~/.config/git/ignore`. Only patterns are read from it; a file there that cannot be read
 /// whole fails the walk.
 fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 {
-    const max = opts.limits.ignore_file;
     // Git's folder of the XDG layout: `$XDG_CONFIG_HOME/git` when it is set, else `~/.config/git`.
     var xdg_buf: sys.PathBuf = undefined;
     const xdg_git: ?[]const u8 = blk: {
@@ -804,19 +860,22 @@ fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 
         const home = opts.home orelse break :blk null;
         break :blk sys.pathZ(&xdg_buf, "{s}/.config/git", .{home}) catch return error.SourceUnreadable;
     };
-    var global: Config = .{ .gpa = gpa, .home = opts.home, .max = max };
+    var global: Config = .{ .gpa = gpa, .opts = opts };
     defer global.deinit();
     var path_buf: sys.PathBuf = undefined;
-    if (xdg_git) |d| try global.read(sys.pathZ(&path_buf, "{s}/config", .{d}) catch return error.SourceUnreadable);
-    if (opts.home) |home| try global.read(sys.pathZ(&path_buf, "{s}/.gitconfig", .{home}) catch return error.SourceUnreadable);
-    const path = if (global.excludes) |e|
-        sys.pathZ(&path_buf, "{s}", .{e}) catch return error.SourceUnreadable
-    else if (xdg_git) |d|
-        sys.pathZ(&path_buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable
-    else
-        return null;
-    const file = (try readUserFile(gpa, path, max)) orelse return null;
-    return file.bytes;
+    if (xdg_git) |d| try global.read(sys.pathZ(&path_buf, "{s}/config", .{d}) catch return error.SourceUnreadable, null);
+    if (opts.home) |home| try global.read(sys.pathZ(&path_buf, "{s}/.gitconfig", .{home}) catch return error.SourceUnreadable, null);
+    if (global.excludes) |*named| return readExcludesFile(gpa, named.path, opts, named.asked());
+    const path = sys.pathZ(&path_buf, "{s}/ignore", .{xdg_git orelse return null}) catch return error.SourceUnreadable;
+    return readExcludesFile(gpa, path, opts, null);
+}
+
+/// The patterns of the excludes file at `path`, which `asked` names; null when it is not there.
+fn readExcludesFile(gpa: std.mem.Allocator, path: []const u8, opts: *const Options, asked: ?Asked) Error!?[]u8 {
+    const file = (try readUserFile(gpa, path, opts, asked)) orelse return null;
+    if (ignore.readsWhole(file.bytes)) return file.bytes;
+    gpa.free(file.bytes);
+    return stopOver(opts, path, asked, too_complex);
 }
 
 /// Git's bound on nested includes (`MAX_INCLUDE_DEPTH`): Git refuses a deeper chain.
@@ -832,8 +891,7 @@ const config_files_max = 64;
 /// walk, as Git refuses it; an include that is not there is passed over, as Git does.
 const Config = struct {
     gpa: std.mem.Allocator,
-    home: ?[]const u8,
-    max: u32,
+    opts: *const Options,
     /// The top of the repository whose config it is, where a relative `core.excludesFile` is read
     /// from; null for the user's.
     top: ?[]const u8 = null,
@@ -843,24 +901,37 @@ const Config = struct {
     depth: usize = 0,
     /// The last `core.excludesFile` set, as a path; null when none is, or when the last one is no
     /// path this walk resolves (relative, or `~user/`).
-    excludes: ?[]u8 = null,
+    excludes: ?Named = null,
+
+    /// A file a config names, and the line that does.
+    const Named = struct {
+        path: []u8,
+        config: []u8,
+        line: usize,
+
+        fn asked(n: *const Named) Asked {
+            return .{ .config = n.config, .line = n.line };
+        }
+
+        fn free(n: Named, gpa: std.mem.Allocator) void {
+            gpa.free(n.path);
+            gpa.free(n.config);
+        }
+    };
 
     fn deinit(g: *Config) void {
-        if (g.excludes) |e| g.gpa.free(e);
+        if (g.excludes) |e| e.free(g.gpa);
         g.excludes = null;
     }
 
-    fn read(g: *Config, path: []const u8) Error!void {
-        var buf: sys.PathBuf = undefined;
-        const z = sys.pathZ(&buf, "{s}", .{path}) catch return error.SourceUnreadable;
-        const file = (try readUserFile(g.gpa, z, g.max)) orelse return;
+    fn read(g: *Config, path: []const u8, asked: ?Asked) Error!void {
+        const file = (try readUserFile(g.gpa, path, g.opts, asked)) orelse return;
         defer g.gpa.free(file.bytes);
         for (g.open[0..g.depth]) |id| {
-            if (id[0] == file.meta.dev and id[1] == file.meta.ino) return error.SourceUnreadable;
+            if (id[0] == file.meta.dev and id[1] == file.meta.ino) return stopOver(g.opts, path, asked, "includes itself");
         }
-        if (g.depth > include_depth_max) return error.SourceUnreadable;
         g.files += 1;
-        if (g.files > config_files_max) return error.SourceUnreadable;
+        if (g.depth > include_depth_max or g.files > config_files_max) return stopOver(g.opts, path, asked, "is one Git config too many: each includes another");
         g.open[g.depth] = .{ file.meta.dev, file.meta.ino };
         g.depth += 1;
         defer g.depth -= 1;
@@ -873,17 +944,25 @@ const Config = struct {
                 // Entries of a subsection, `includeIf.<condition>.path` among them, are other keys.
                 if (e.header.sub != null) continue;
                 const v = e.value orelse continue;
+                const by: Asked = .{ .config = path, .line = 1 + std.mem.count(u8, file.bytes[0..e.key_start], "\n") };
                 if (std.ascii.eqlIgnoreCase(e.header.name, "core") and std.ascii.eqlIgnoreCase(e.key, "excludesfile")) {
-                    const resolved = try g.resolve(v, g.top);
-                    if (g.excludes) |old| g.gpa.free(old);
-                    g.excludes = resolved;
+                    const named = try g.name(v, by);
+                    if (g.excludes) |old| old.free(g.gpa);
+                    g.excludes = named;
                 } else if (std.ascii.eqlIgnoreCase(e.header.name, "include") and std.ascii.eqlIgnoreCase(e.key, "path")) {
                     const included = (try g.resolve(v, dir)) orelse continue;
                     defer g.gpa.free(included);
-                    try g.read(included);
+                    try g.read(included, by);
                 }
             },
         };
+    }
+
+    /// The file `value` names at `by`, a path from the top when relative.
+    fn name(g: *const Config, value: []const u8, by: Asked) error{OutOfMemory}!?Named {
+        const path = (try g.resolve(value, g.top)) orelse return null;
+        errdefer g.gpa.free(path);
+        return .{ .path = path, .config = try g.gpa.dupe(u8, by.config), .line = by.line };
     }
 
     /// `value` as a path: absolute, from the home after `~/`, or from `dir` when relative and a
@@ -892,7 +971,7 @@ const Config = struct {
         if (value.len == 0) return null;
         if (value[0] == '/') return try g.gpa.dupe(u8, value);
         if (value[0] == '~') {
-            const home = g.home orelse return null;
+            const home = g.opts.home orelse return null;
             if (value.len == 1) return try g.gpa.dupe(u8, home);
             if (value[1] != '/') return null;
             return try std.fmt.allocPrint(g.gpa, "{s}{s}", .{ home, value[1..] });
@@ -905,38 +984,45 @@ const Config = struct {
 /// A file of settings or patterns outside the root, read whole, and what it is.
 const UserFile = struct { bytes: []u8, meta: Meta };
 
-/// A file of the user's own settings, or one a repository's config names, its links followed: null
+/// A file of the user's own settings, or one a config names at `asked`, its links followed: null
 /// when it is not there. What is no plain file is not opened: a config may name a device.
-fn readUserFile(gpa: std.mem.Allocator, path: [:0]const u8, max: u32) Error!?UserFile {
-    const there = statWith(c.AT.FDCWD, path.ptr, .followed) catch |err| switch (err) {
+fn readUserFile(gpa: std.mem.Allocator, path: []const u8, opts: *const Options, asked: ?Asked) Error!?UserFile {
+    var buf: sys.PathBuf = undefined;
+    const z = sys.pathZ(&buf, "{s}", .{path}) catch return stopOver(opts, path, asked, unreadable);
+    const there = statWith(c.AT.FDCWD, z.ptr, .followed) catch |err| switch (err) {
         error.NotFound => return null,
-        error.AccessDenied, error.Failed => return error.SourceUnreadable,
+        error.AccessDenied, error.Failed => return stopOver(opts, path, asked, unreadable),
     };
     switch (there.kind) {
         .file => {},
-        .directory, .symlink, .other => return error.SourceUnreadable,
+        .other => return if (isNull(there)) .{ .bytes = try gpa.alloc(u8, 0), .meta = there } else stopOver(opts, path, asked, no_file),
+        .directory, .symlink => return stopOver(opts, path, asked, no_file),
     }
+    if (there.dataless) return stopOver(opts, path, asked, in_icloud);
+    if (there.size > opts.limits.ignore_file) return stopOver(opts, path, asked, too_large);
     const fd = while (true) {
-        const rc = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+        const rc = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
         if (rc >= 0) break rc;
         switch (c.errno(rc)) {
             .INTR => continue,
             .NOENT, .NOTDIR => return null,
-            else => return error.SourceUnreadable,
+            else => return stopOver(opts, path, asked, unreadable),
         }
     };
     defer sys.close(fd);
-    const m = statAt(fd, null) catch return error.SourceUnreadable;
-    switch (m.kind) {
-        .file => {},
-        .directory, .symlink, .other => return error.SourceUnreadable,
-    }
-    if (m.dataless) return error.SourceUnreadable;
-    const bytes = readWhole(gpa, fd, m, max) catch |err| switch (err) {
+    const m = statAt(fd, null) catch return stopOver(opts, path, asked, unreadable);
+    if (!m.sameFile(there)) return error.SourceChanged;
+    const bytes = readWhole(gpa, fd, m, opts.limits.ignore_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.SourceChanged, error.Unreadable => return error.SourceUnreadable,
+        error.SourceChanged, error.Unreadable => return stopOver(opts, path, asked, unreadable),
     };
     return .{ .bytes = bytes, .meta = m };
+}
+
+/// Whether `m` is `/dev/null`, which a config names for no file at all. It is not opened.
+fn isNull(m: Meta) bool {
+    const none = statWith(c.AT.FDCWD, "/dev/null", .not_followed) catch return false;
+    return m.sameFile(none);
 }
 
 /// The path the system holds for what `fd` is open on, its links resolved; null when it will not
@@ -1392,7 +1478,7 @@ const Walker = struct {
         }
         if (!dir_place.dot_git) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
-            if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts.limits.ignore_file)) |repository| {
+            if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {
                 defer repository.close();
                 w.scope_top = w.full.length();
                 w.scope_first = w.set.patterns.items.len;
@@ -1401,7 +1487,7 @@ const Walker = struct {
                 for (excludes) |bytes| try w.push(.top, bytes orelse continue);
             };
             if (listed.has.gitignore) {
-                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
+                if (try readPatterns(w.gpa, fd, ".gitignore", w.opts, .not_followed)) |bytes| {
                     defer w.gpa.free(bytes);
                     try w.push(w.full.below(w.scope_top), bytes);
                 }

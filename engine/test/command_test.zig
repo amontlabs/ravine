@@ -1422,6 +1422,33 @@ test "computers import and setup --import wait for the copy, and print what your
         try expectHolds(ran.err, "\"error\":\"destination_exists\"");
     }
     try support.waitIdle(d);
+    // Stopped over one file of this machine: the driver left which one and why beside the import's
+    // journal, for whichever operation this turns out to be, and it is said with what failed.
+    mock.import_answer = .{ .failed = .source_unreadable };
+    {
+        var imports_buf: sys.PathBuf = undefined;
+        const imports = try sys.pathZ(&imports_buf, "{s}/computers/c-{x:0>16}/imports", .{ d, try std.fmt.parseInt(u64, m, 10) });
+        for ([_][]const u8{ "/computers", std.fs.path.dirname(imports).?[d.len..], imports[d.len..] }) |sub| {
+            var sub_buf: sys.PathBuf = undefined;
+            try sys.mkdirPrivate(try sys.pathZ(&sub_buf, "{s}{s}", .{ d, sub }));
+        }
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Line 3 of /src/.git/config names /etc/\x1b[2J, which cannot be read.");
+        }
+        const ran = try runIn(d, &.{ "computers", "import", m, d, "--to", "why" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.err, "Line 3 of /src/.git/config names /etc/\\x1b[2J, which cannot be read.\n");
+        try expectHolds(ran.err, "cannot be read on your Mac: nothing was copied.");
+        try support.waitIdle(d);
+        const json = try runIn(d, &.{ "computers", "import", m, d, "--to", "why", "--json" }, .{});
+        defer json.deinit();
+        try json.expectCode(1);
+        try expectHolds(json.err, "\"warning\":\"import_stopped\",\"message\":\"Line 3 of ");
+        try expectHolds(json.err, "\"error\":\"source_unreadable\"");
+        try support.waitIdle(d);
+    }
     // Not known to be in place: said so, and how to look.
     mock.import_answer = .gave_up;
     {

@@ -178,31 +178,64 @@ fn classifyPattern(text: []const u8, is_basename: bool) MatchKind {
 
 /// Reads the patterns of `bytes` into `out`, each with `base`. The patterns point into `bytes`.
 pub fn parse(gpa: std.mem.Allocator, out: *std.ArrayList(Pattern), base: Spelled, bytes: []const u8) ParseError!void {
-    var text = bytes;
-    // A byte-order mark at the start, which Git skips.
-    if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text = text[3..];
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        var line = raw;
-        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (line.len == 0 or line[0] == '#') continue;
-        line = trimTrailingSpaces(std.mem.sliceTo(line, 0));
-        var p: Pattern = .{ .text = line, .negate = false, .dir_only = false, .basename = false, .base = base };
-        if (p.text.len > 0 and p.text[0] == '!') {
-            p.negate = true;
-            p.text = p.text[1..];
-        }
-        if (p.text.len > 0 and p.text[p.text.len - 1] == '/') {
-            p.dir_only = true;
-            p.text = p.text[0 .. p.text.len - 1];
-        }
-        // An empty pattern matches nothing.
-        if (p.text.len == 0) continue;
-        if (p.text.len > pattern_max or starRuns(p.text) > stars_max) return error.TooComplex;
-        p.basename = std.mem.indexOfScalar(u8, p.text, '/') == null;
-        p.kind = classifyPattern(p.text, p.basename);
+    var lines: Lines = .init(bytes);
+    while (lines.next()) |line| {
+        var p = readLine(line) orelse continue;
+        if (tooComplex(p.text)) return error.TooComplex;
+        p.base = base;
         try out.append(gpa, p);
     }
+}
+
+/// Whether every pattern of `bytes` is one `parse` takes.
+pub fn readsWhole(bytes: []const u8) bool {
+    var lines: Lines = .init(bytes);
+    while (lines.next()) |line| {
+        const p = readLine(line) orelse continue;
+        if (tooComplex(p.text)) return false;
+    }
+    return true;
+}
+
+fn tooComplex(text: []const u8) bool {
+    return text.len > pattern_max or starRuns(text) > stars_max;
+}
+
+/// The lines of a file of patterns.
+const Lines = struct {
+    left: std.mem.SplitIterator(u8, .scalar),
+
+    fn init(bytes: []const u8) Lines {
+        // A byte-order mark at the start, which Git skips.
+        const mark = "\xef\xbb\xbf";
+        return .{ .left = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, bytes, mark)) bytes[mark.len..] else bytes, '\n') };
+    }
+
+    fn next(l: *Lines) ?[]const u8 {
+        return l.left.next();
+    }
+};
+
+/// The pattern of `raw`, a line without its newline, of a file at the top; null when it holds none.
+fn readLine(raw: []const u8) ?Pattern {
+    var line = raw;
+    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+    if (line.len == 0 or line[0] == '#') return null;
+    line = trimTrailingSpaces(std.mem.sliceTo(line, 0));
+    var p: Pattern = .{ .text = line, .negate = false, .dir_only = false, .basename = false, .base = .top };
+    if (p.text.len > 0 and p.text[0] == '!') {
+        p.negate = true;
+        p.text = p.text[1..];
+    }
+    if (p.text.len > 0 and p.text[p.text.len - 1] == '/') {
+        p.dir_only = true;
+        p.text = p.text[0 .. p.text.len - 1];
+    }
+    // An empty pattern matches nothing.
+    if (p.text.len == 0) return null;
+    p.basename = std.mem.indexOfScalar(u8, p.text, '/') == null;
+    p.kind = classifyPattern(p.text, p.basename);
+    return p;
 }
 
 fn starRuns(text: []const u8) usize {
