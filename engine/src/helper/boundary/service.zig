@@ -784,8 +784,10 @@ const Channel = struct {
 
     /// Sends the call, `head` then its body, and passes on the service's reply, each as it comes
     /// and neither waiting on the other: a service may answer before the body ended, and read on
-    /// or not. The body stops only once the service takes no more of it: it closed, or its reply
-    /// ended the connection.
+    /// or not. The body stops only once the service takes no more of it: its side refuses bytes,
+    /// or, after a whole reply that says it closes, it left what waits of the body for
+    /// `not_taken_ms`. Such a reply alone says only that no further call is taken: a service asked
+    /// to close says so at once and may still read this body to its end.
     fn passCall(self: *Channel, head: []const u8, is_head: bool) OneError!Passed {
         const timeouts = self.shared.timeouts;
         var sending = head;
@@ -798,7 +800,12 @@ const Channel = struct {
         // How long the reply's head may take, from the moment the body ended.
         var head_deadline: ?i64 = null;
         var idle_deadline = net.deadlineIn(timeouts.idle_ms);
+        // Whether the service ended its writing: it closed, or only that.
+        var ended = false;
+        // Since when the service has taken nothing of what it was given to take.
+        var untaken_since = net.monotonicMs();
         while (true) {
+            const nothing_waits = sending.len == 0;
             while (sending.len == 0 and !all_sent and !stopped) switch (next) {
                 .kept => {
                     sending = self.wire.items;
@@ -814,17 +821,26 @@ const Channel = struct {
                     all_sent = true;
                 } else break,
             };
-            if (reply.done and reply.closes) stopped = !all_sent;
+            if (nothing_waits and !ended) untaken_since = net.monotonicMs();
             if (reply.done and (all_sent or stopped)) return .{ .keep = !reply.closes, .whole = all_sent };
 
             const reads_body = sending.len == 0 and !all_sent and !stopped;
             const writes_body = sending.len > 0 and !stopped;
-            const deadline = if ((all_sent or stopped) and reply.status == null and reply.out.len == 0) d: {
+            const closing = reply.done and reply.closes and (writes_body or ended);
+            const deadline = if (closing)
+                @min(idle_deadline, untaken_since + timeouts.not_taken_ms)
+            else if ((all_sent or stopped) and reply.status == null and reply.out.len == 0) d: {
                 const by = head_deadline orelse net.deadlineIn(timeouts.response_header_ms);
                 head_deadline = by;
                 break :d by;
             } else idle_deadline;
-            const ready = try self.waitBoth(.{ .read = reads_body, .write = reply.out.len > 0 }, .{ .read = reply.out.len == 0, .write = writes_body }, deadline);
+            const ready = self.waitBoth(.{ .read = reads_body, .write = reply.out.len > 0 }, .{ .read = reply.out.len == 0 and !ended, .write = writes_body }, deadline) catch |err| switch (err) {
+                error.TimedOut => if (closing) {
+                    stopped = true;
+                    continue;
+                } else return error.TimedOut,
+                error.Closed => return error.Closed,
+            };
 
             // The reply first: what the service said is read even when it reads no more.
             if (ready.service.read) {
@@ -853,6 +869,8 @@ const Channel = struct {
                             self.endReply(&reply);
                         }
                         reply.closes = true;
+                        ended = true;
+                        untaken_since = net.monotonicMs();
                     },
                 }
             }
@@ -860,6 +878,7 @@ const Channel = struct {
                 idle_deadline = net.deadlineIn(timeouts.idle_ms);
                 if (send(&self.upstream, sending)) |n| {
                     sending = sending[n..];
+                    if (n > 0) untaken_since = net.monotonicMs();
                 } else {
                     // It takes no more. What it said before it closed is still there to read.
                     stopped = true;
@@ -871,6 +890,7 @@ const Channel = struct {
                 const n = send(&self.client, reply.out) orelse return error.Closed;
                 reply.out = reply.out[n..];
                 if (reply.out.len == 0) {
+                    untaken_since = net.monotonicMs();
                     std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - reply.used], self.ubuf[reply.used..self.ulen]);
                     self.ulen -= reply.used;
                     reply.used = 0;
@@ -1150,6 +1170,8 @@ const FakeService = struct {
     early: Early = .no,
     connects: std.atomic.Value(u32) = .init(0),
     calls: std.atomic.Value(u32) = .init(0),
+    /// How much of its last call's body it read, when it answers first.
+    taken: std.atomic.Value(usize) = .init(0),
     mutex: c.pthread_mutex_t = .{},
     got: [64 * 1024]u8 = undefined,
     got_len: usize = 0,
@@ -1170,6 +1192,13 @@ const FakeService = struct {
         refuses_and_closes,
         /// At once: `200`, then each piece of the body as it comes, its end once the body ended.
         echoes,
+        /// At once: a whole `200` of two bytes that closes, as Node's own server writes it to a
+        /// program that asked for `Connection: close`. It then reads the whole body, and closes.
+        answers_first,
+        /// The same, with a reply of no bytes.
+        answers_first_empty,
+        /// The same, with a reply that ends as it ends its writing.
+        ends_its_writing,
         /// It reads a part of the body and closes, with no reply.
         hangs_up,
     };
@@ -1183,7 +1212,7 @@ const FakeService = struct {
         const size: c_int = 32 * 1024;
         switch (f.early) {
             .refuses_and_closes => if (c.setsockopt(f.fd, c.SOL.SOCKET, c.SO.RCVBUF, &size, @sizeOf(c_int)) != 0) return error.NoBuffer,
-            .no, .refuses, .echoes, .hangs_up => {},
+            .no, .refuses, .echoes, .answers_first, .answers_first_empty, .ends_its_writing, .hangs_up => {},
         }
         f.port = net.boundPort(f.fd);
         f.thread = try std.Thread.spawn(.{}, loop, .{f});
@@ -1312,6 +1341,26 @@ const FakeService = struct {
                     have = 0;
                     _ = f.calls.fetchAdd(1, .acq_rel);
                     continue;
+                },
+                .answers_first, .answers_first_empty, .ends_its_writing => {
+                    s.writeAll(switch (f.early) {
+                        .answers_first => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        .answers_first_empty => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        .ends_its_writing => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok",
+                        .no, .refuses, .refuses_and_closes, .echoes, .hangs_up => return,
+                    }, 3000) catch return;
+                    switch (f.early) {
+                        .ends_its_writing => _ = c.shutdown(s.fd, c.SHUT.WR),
+                        .no, .refuses, .refuses_and_closes, .echoes, .answers_first, .answers_first_empty, .hangs_up => {},
+                    }
+                    var taken = have - head_end;
+                    f.taken.store(taken, .release);
+                    while (taken < len) {
+                        taken += f.read(s, buf[0..@min(buf.len, len - taken)]) orelse return;
+                        f.taken.store(taken, .release);
+                    }
+                    _ = f.calls.fetchAdd(1, .acq_rel);
+                    return;
                 },
                 .hangs_up => {
                     _ = f.calls.fetchAdd(1, .acq_rel);
@@ -2335,6 +2384,45 @@ test "a service that refuses a body it does not read is heard though its buffer 
     var buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig", try readTo(p, &buf, "big"));
     try testing.expect(try p.ended());
+}
+
+test "a service that answers first, closing, and reads on gets the whole body, however slowly the program sends it" {
+    const body = try testing.allocator.alloc(u8, 3_000_000);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    for ([_]FakeService.Early{ .answers_first, .answers_first_empty, .ends_its_writing }) |early| for ([_]usize{ 1_000, body.len }) |size| {
+        var service: FakeService = .{ .early = early };
+        try service.start();
+        defer service.stop();
+        var b: Bench = .{ .h = undefined };
+        try b.openFor(&service, "limited", all_rule);
+        defer b.close();
+        const p = try b.connect(service.port);
+        defer net.close(p.fd);
+        var head: [160]u8 = undefined;
+        try p.write(try std.fmt.bufPrint(&head, "POST /api/blobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{size}));
+        try p.write(body[0 .. size / 2]);
+        var buf: [4096]u8 = undefined;
+        const end: []const u8 = switch (early) {
+            .answers_first_empty => "\r\n\r\n",
+            .answers_first, .ends_its_writing, .no, .refuses, .refuses_and_closes, .echoes, .hangs_up => "\r\n\r\nok",
+        };
+        try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try readTo(p, &buf, end)));
+        // The whole reply is there. The rest is sent longer after it than a service that takes
+        // nothing is waited for; one that ended its writing may have closed, and is not.
+        switch (early) {
+            .answers_first, .answers_first_empty => {
+                b.h.shared.timeouts.not_taken_ms = 30;
+                var pause: c.timespec = .{ .sec = 0, .nsec = 90 * std.time.ns_per_ms };
+                _ = c.nanosleep(&pause, null);
+            },
+            .ends_its_writing, .no, .refuses, .refuses_and_closes, .echoes, .hangs_up => {},
+        }
+        try p.write(body[size / 2 .. size]);
+        try waitFor(&service.calls, 1);
+        try testing.expectEqual(size, service.taken.load(.acquire));
+        try testing.expect(try p.ended());
+    };
 }
 
 test "a service that closes in the middle of a call's body, with no reply, is told as such" {
