@@ -482,6 +482,8 @@ test "a line of an edited recipe that asks for other facts is resolved again, an
     const cases = [_]Case{
         // Another file of the same release.
         .{ .was = "tool = { from = \"github:openai/codex\", asset = \"*musl*\" }", .is = "tool = { from = \"github:openai/codex\", asset = \"*gnu*\" }", .was_facts = musl, .is_facts = gnu, .version = "0.177.4", .moves = true },
+        // The file no longer named: which one is then asked of the release again.
+        .{ .was = "tool = { from = \"github:openai/codex\", asset = \"*musl*\" }", .is = "tool = { from = \"github:openai/codex\" }", .was_facts = musl, .is_facts = gnu, .version = "0.177.4", .moves = true },
         // A pin taken off.
         .{ .was = "tool = \"1.0\"", .is = "tool = \"latest\"", .was_facts = "\"status\":\"ok\",\"version\":\"1.0\",\"arm64\":{\"prebuilt\":true}", .is_facts = "\"status\":\"ok\",\"version\":\"2.0\",\"arm64\":{\"prebuilt\":true}", .version = "2.0", .moves = true },
         // A pin put on the version the lock holds: nothing to look for, wherever nixpkgs is now.

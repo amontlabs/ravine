@@ -270,6 +270,12 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
             .github, .url => false,
         };
         if (asked.rev and !rev) return false;
+        // And a file no longer named asks the release which one it is.
+        const asset = switch (rp.origin) {
+            .github => |g| g.asset != null,
+            .nixpkgs, .url => false,
+        };
+        if (asked.asset and !asset) return false;
     }
     return switch (rp.origin) {
         .nixpkgs => |n| switch (prev_pkg.kind) {

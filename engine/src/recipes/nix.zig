@@ -152,6 +152,8 @@ pub const ResolvedPackage = struct {
         exact: bool,
         /// The line named the nixpkgs commit itself.
         rev: bool,
+        /// The line named the release file it takes.
+        asset: bool,
     };
 
     pub const Kind = union(enum) {
@@ -1016,6 +1018,10 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
             .rev = switch (rp.origin) {
                 .nixpkgs => |n| n.rev != null,
                 .github, .url => false,
+            },
+            .asset = switch (rp.origin) {
+                .github => |g| g.asset != null,
+                .nixpkgs, .url => false,
             },
         };
 
