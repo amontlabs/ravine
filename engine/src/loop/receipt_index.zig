@@ -161,7 +161,8 @@ const Reader = struct {
         }
         if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
-            if (receipts.strField(l.object, "host")) |host| {
+            var name_buf: std.ArrayList(u8) = .empty;
+            if (try receipts.nameField(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
                 const list = if (deniedLine(l)) &index.denied else &index.seen;
                 try list.note(r.gpa, host);
             }

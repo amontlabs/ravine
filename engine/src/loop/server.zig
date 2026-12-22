@@ -2144,10 +2144,22 @@ pub const Engine = struct {
     }
 
     /// Whether `text`, lines of the record as they are stored, holds no form of any secret's
-    /// value, whatever a line of it says: with no escape in it, each string is there as it reads.
+    /// value, whatever a line of it says: with no escape in it, each string is there as it reads,
+    /// and with no list of numbers no text is there as its bytes (`receipts.nameField`).
     fn clearOfSecrets(self: *const Engine, text: []const u8) bool {
         const vault = &self.rt.vault;
-        return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !vault.appearsIn(text));
+        return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !hasNumberList(text) and !vault.appearsIn(text));
+    }
+
+    /// Whether a list whose first item is a number may be in `text`, lines of JSON as the
+    /// recorder writes them, with no space.
+    fn hasNumberList(text: []const u8) bool {
+        var rest = text;
+        while (std.mem.indexOfScalar(u8, rest, '[')) |at| {
+            rest = rest[at + 1 ..];
+            if (rest.len > 0 and std.ascii.isDigit(rest[0])) return true;
+        }
+        return false;
     }
 
     /// Whether the line `raw` reads as `receipts.parseLines` reads one, and holds no secret's
@@ -2254,7 +2266,7 @@ pub const Engine = struct {
         if (!said.whole()) return .damaged;
         if (!clear) {
             if (!said.fromEngine() and vault.appearsIn(said.kind.?)) return .leaked;
-            if (out_of_order) {
+            if (out_of_order or hasNumberList(raw)) {
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,
@@ -2262,7 +2274,18 @@ pub const Engine = struct {
                 if (self.linesLeak(lines)) return .leaked;
             }
         }
-        if (host_acc) |acc| if (said.host) |h| try acc.add(host_arena, h, said.bytes_out, said.bytes_in);
+        if (host_acc) |acc| {
+            if (said.host) |h| {
+                try acc.add(host_arena, h, said.bytes_out, said.bytes_in);
+            } else {
+                // A name that is not text in its line, or none.
+                const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return .damaged,
+                };
+                for (lines) |*l| try acc.addLine(host_arena, l);
+            }
+        }
         return .clean;
     }
 
@@ -2939,7 +2962,7 @@ pub const Engine = struct {
             }
             const row = rows[at];
             out.rows.append(.{
-                .path = api.Path.init(row.path) catch continue,
+                .path = shownPath(row.path),
                 .kind = row.kind,
                 .size_before = row.size_before,
                 .size_after = row.size_after,
@@ -2950,6 +2973,23 @@ pub const Engine = struct {
         // The last page was handed out: nothing asks for the rows again.
         if (out.next == null) self.dropKeptDiff();
         return .reply;
+    }
+
+    /// A row's path: as it is, or, longer than a row holds, its start and `…`.
+    fn shownPath(path: []const u8) api.Path {
+        const more = "\u{2026}";
+        return api.Path.init(path) catch |err| switch (err) {
+            error.TooLong => {
+                var buf: [api.Path.capacity]u8 = undefined;
+                const kept = io.printable.cut(path, buf.len - more.len);
+                @memcpy(buf[0..kept.len], kept);
+                @memcpy(buf[kept.len..][0..more.len], more);
+                return api.Path.init(buf[0 .. kept.len + more.len]) catch |cut_err| switch (cut_err) {
+                    // `cut` leaves room for the mark.
+                    error.TooLong => unreachable,
+                };
+            },
+        };
     }
 
     /// Every row of the diff `d` asks for, sorted by path, made in `out` with their paths. Null
@@ -3915,11 +3955,40 @@ const DiffFolder = struct {
     sizes_gpa: std.mem.Allocator,
     sizes: std.StringHashMapUnmanaged(u64) = .empty,
     folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+    /// The names of the fact read last, when they are not text in its line.
+    path_buf: std.ArrayList(u8) = .empty,
+    old_buf: std.ArrayList(u8) = .empty,
+    inode_buf: [32]u8 = undefined,
 
     fn deinit(f: *DiffFolder) void {
         var it = f.sizes.keyIterator();
         while (it.next()) |k| f.sizes_gpa.free(k.*);
         f.sizes.deinit(f.sizes_gpa);
+        f.path_buf.deinit(f.sizes_gpa);
+        f.old_buf.deinit(f.sizes_gpa);
+    }
+
+    /// What one fact says of a file. Its names are valid until the next fact is read.
+    const Change = struct { op: []const u8, path: []const u8, old: ?[]const u8, size: ?u64, named: bool };
+
+    /// Reads a fact: null for a block no file owns, which is no change of a file. A name that
+    /// does not read is said, never left out: the change is then one of `<inode N>`, or of
+    /// `<no name>`, and only that something changed is known of it.
+    fn changeOf(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!?Change {
+        const op = receipts.strField(l.object, "op") orelse "change";
+        if (std.mem.eql(u8, op, "unowned")) return null;
+        const size = receipts.intField(l.object, "size");
+        const path = try receipts.nameField(f.sizes_gpa, &f.path_buf, l.object, "path") orelse {
+            const name = if (receipts.intField(l.object, "ino")) |ino|
+                std.fmt.bufPrint(&f.inode_buf, "<inode {d}>", .{ino}) catch |err| switch (err) {
+                    error.NoSpaceLeft => unreachable, // the digits of a u64 fit
+                }
+            else
+                "<no name>";
+            return .{ .op = "change", .path = name, .old = null, .size = null, .named = false };
+        };
+        const old = if (std.mem.eql(u8, op, "rename")) try receipts.nameField(f.sizes_gpa, &f.old_buf, l.object, "old_path") else null;
+        return .{ .op = op, .path = path, .old = old, .size = size, .named = true };
     }
 
     fn forgetSize(f: *DiffFolder, path: []const u8) void {
@@ -3928,14 +3997,15 @@ const DiffFolder = struct {
 
     /// A fact up to the span's first checkpoint.
     fn before(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const path = receipts.strField(l.object, "path") orelse return;
-        const op = receipts.strField(l.object, "op") orelse return;
-        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| f.forgetSize(old);
-        if (std.mem.eql(u8, op, "unlink")) {
+        const change = try f.changeOf(l) orelse return;
+        if (!change.named) return;
+        const path = change.path;
+        if (change.old) |old| f.forgetSize(old);
+        if (std.mem.eql(u8, change.op, "unlink")) {
             f.forgetSize(path);
             return;
         }
-        const size = receipts.intField(l.object, "size") orelse return;
+        const size = change.size orelse return;
         const g = try f.sizes.getOrPut(f.sizes_gpa, path);
         if (!g.found_existing) {
             g.key_ptr.* = f.sizes_gpa.dupe(u8, path) catch |err| {
@@ -3948,14 +4018,14 @@ const DiffFolder = struct {
 
     /// A fact of the span.
     fn inSpan(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const path = receipts.strField(l.object, "path") orelse return;
-        const op = receipts.strField(l.object, "op") orelse return;
-        if (std.mem.eql(u8, op, "unowned")) return;
-        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
+        const change = try f.changeOf(l) orelse return;
+        const path = change.path;
+        const op = change.op;
+        if (change.old) |old| {
             const g = try f.entry(old, false);
             g.gone = true;
             g.size = null;
-        };
+        }
         const made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "link") or std.mem.eql(u8, op, "rename");
         const g = try f.entry(path, made);
         if (std.mem.eql(u8, op, "unlink")) {
@@ -3965,7 +4035,7 @@ const DiffFolder = struct {
         }
         // Made again after it was gone: it was there before the span unless the span made it.
         g.gone = false;
-        if (receipts.intField(l.object, "size")) |size| g.size = size;
+        if (change.size) |size| g.size = size;
     }
 
     fn entry(f: *DiffFolder, path: []const u8, made: bool) error{OutOfMemory}!*PathFold {
@@ -6658,6 +6728,85 @@ test "a diff's rows say a file was there before when a change of it says so, tho
     }
 }
 
+test "a file whose name is not text is in the diff by its bytes, one of no name as a change with none, and a name longer than a row holds is cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"file_change\",";
+    const cases = [_]struct { base: []const u8 = "", span: []const u8, want: []const u8 }{
+        // `/w/\xff\p`, as a writer of JSON puts bytes that are not UTF-8.
+        .{ .span = "\"op\":\"create\",\"path\":[47,119,47,255,92,112],\"size\":4", .want = "+/w/\\xff\\\\p null 4;" },
+        .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"unlink\",\"path\":[47,254],\"size\":0", .want = "-/\\xfe 1 null;" },
+        .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"rename\",\"path\":\"/b\",\"old_path\":[47,254],\"size\":1", .want = "-/\\xfe 1 null;+/b null 1;" },
+        // A control character of such a name, and an invisible one, U+202E.
+        .{ .span = "\"op\":\"create\",\"path\":[47,10,226,128,174,255],\"size\":4", .want = "+/\\u000a\\u202e\\xff null 4;" },
+        // Not the bytes of a name: none, a number past a byte, a mix, nothing.
+        .{ .span = "\"op\":\"create\",\"path\":[47,256],\"ino\":12,\"size\":4", .want = "~<inode 12> null null;" },
+        .{ .span = "\"op\":\"unlink\",\"path\":[47,\"a\"]", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"create\",\"path\":7", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"create\",\"path\":[]", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"write\"", .want = "~<no name> null null;" },
+        .{ .span = "\"path\":\"/a\",\"size\":3", .want = "~/a null 3;" },
+        // A block no file owns is no change of a file.
+        .{ .span = "\"op\":\"unowned\",\"size\":0", .want = "" },
+    };
+    for (cases) |c| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        defer fold.deinit();
+        if (c.base.len > 0) {
+            const lines = try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, c.base, "}" }));
+            try fold.before(&lines[0]);
+        }
+        const lines = try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, c.span, "}" }));
+        try fold.inSpan(&lines[0]);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, in the span: {s}\n", .{ c.base, c.span });
+            return err;
+        };
+    }
+
+    // Through the engine: a path longer than a row's text, and a value in the bytes of a name.
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    var h = try openForReads(e, std.testing.allocator, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        std.testing.allocator.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    var long_list: std.ArrayList(u8) = .empty;
+    try long_list.append(arena, '/');
+    for (0..800) |_| try long_list.appendSlice(arena, "d\u{e9}");
+    const long = long_list.items;
+    const scope = try e.rt.recording.scopeFor(1);
+    const tap: recorder.Source = .{ .outside_fact = .disk_tap };
+    try scope.append(1_800_000_000_000_000_000, "file_change", tap, RawFields{ .text = try std.fmt.allocPrint(arena, "op=\"create\";path=\"{s}\";size=1", .{long}) });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const first: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } };
+    try expectReply(try e.answerFor(&first, api.version));
+    const rows = e.reply.read.checkpoints_diff.rows.constSlice();
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const shown = rows[0].path.slice();
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\u{2026}"));
+    try std.testing.expect(std.mem.startsWith(u8, long, shown[0 .. shown.len - "\u{2026}".len]));
+    try std.testing.expect(shown.len > api.Path.capacity - 4 and std.unicode.utf8ValidateSlice(shown));
+
+    // `/s3cret-value\xff`.
+    try e.rt.vault.putSearched(@fromBackingInt(91), "s3cret-value");
+    try scope.append(1_800_000_000_000_000_000, "file_change", tap, RawFields{ .text = "op=\"create\";path=[47,115,51,99,114,101,116,45,118,97,108,117,101,255];size=1" });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(3), .after = null } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+}
+
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -7329,10 +7478,13 @@ test "the check of a stored line finds what reading it whole finds, on lines of 
     };
     const keys = [_][]const u8{ "tool", "host", "state", "checkpoint", "bytes_out", "count", "seq", "text", word, "a\\nb" };
     const values = [_][]const u8{
-        "1",                          "0",                  "-7",                   "1.5e3",                  "null",
-        "true",                       "\"idle\"",           "\"\"",                 number,                   "\"" ++ word ++ "\"",
-        "\"x s3cret\\u002dvalue y\"", "{\"id\":1,\"n\":2}", "[]",                   "[1,\"" ++ word ++ "\"]", "{\"state\":\"" ++ word ++ "\"}",
+        "1",                          "0",                  "-7",                   "1.5e3",                                                "null",
+        "true",                       "\"idle\"",           "\"\"",                 number,                                                 "\"" ++ word ++ "\"",
+        "\"x s3cret\\u002dvalue y\"", "{\"id\":1,\"n\":2}", "[]",                   "[1,\"" ++ word ++ "\"]",                               "{\"state\":\"" ++ word ++ "\"}",
         "{\"name\":[{\"a\":\"b\"}]}", "{\"a\":1,\"a\":2}",  "\"" ++ number ++ "\"",
+            // The bytes of a text: one that holds the value, and one that does not.
+        "[47,115,51,99,114,101,116,45,118,97,108,117,101,255]", "[47,255]",
+        "[1,300]",
     };
     var prng: std.Random.DefaultPrng = .init(5);
     const r = prng.random();

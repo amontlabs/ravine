@@ -90,6 +90,50 @@ pub fn strField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     };
 }
 
+/// The text of field `name`, a name the computer chose. A name that is not UTF-8 may be in the
+/// record as the list of its bytes, which a writer of JSON puts for bytes no string holds: it is
+/// then written into `buf` as text, each byte that is no character as `\xNN`, each character not
+/// shown as `\uXXXX` or `\u{X}`, and a backslash as two (`helper/decoders/shown.zig` writes a
+/// program's text the same way). Null for a field that is not there, or that holds neither.
+pub fn nameField(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), obj: std.json.ObjectMap, name: []const u8) error{OutOfMemory}!?[]const u8 {
+    const v = obj.get(name) orelse return null;
+    const items = switch (v) {
+        .string => |s| return s,
+        .array => |a| a.items,
+        .null, .bool, .integer, .float, .number_string, .object => return null,
+    };
+    if (!isByteList(items)) return null;
+    const bytes = try gpa.alloc(u8, items.len);
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    }
+    for (items, bytes) |*item, *b| b.* = @intCast(item.integer);
+    buf.clearRetainingCapacity();
+    var it: printable.Iterator = .{ .bytes = bytes };
+    while (it.next()) |item| switch (item) {
+        .byte => |b| try buf.print(gpa, "\\x{x:0>2}", .{b}),
+        .char => |ch| if (ch.cp == '\\') {
+            try buf.appendSlice(gpa, "\\\\");
+        } else if (printable.isShown(ch.cp)) {
+            try buf.appendSlice(gpa, ch.bytes);
+        } else if (ch.cp <= 0xffff) {
+            try buf.print(gpa, "\\u{x:0>4}", .{ch.cp});
+        } else try buf.print(gpa, "\\u{{{x}}}", .{ch.cp}),
+    };
+    return buf.items;
+}
+
+/// Whether `items` are the bytes of a text: numbers from 0 to 255, at least one.
+fn isByteList(items: []const Value) bool {
+    if (items.len == 0) return false;
+    for (items) |*item| switch (item.*) {
+        .integer => |n| if (n < 0 or n > 255) return false,
+        .null, .bool, .float, .number_string, .string, .array, .object => return false,
+    };
+    return true;
+}
+
 pub fn intField(obj: std.json.ObjectMap, name: []const u8) ?u64 {
     const v = obj.get(name) orelse return null;
     return switch (v) {
@@ -445,7 +489,10 @@ pub const HostAcc = struct {
     }
 
     pub fn addLine(self: *HostAcc, arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
-        const host = strField(l.object, "host") orelse return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(arena);
+        // Bytes sent to a host whose name does not read are counted under no name.
+        const host = try nameField(arena, &buf, l.object, "host") orelse "";
         const bo = intField(l.object, "bytes_out") orelse 0;
         const bi = intField(l.object, "bytes_in") orelse 0;
         try self.add(arena, host, bo, bi);
@@ -1169,12 +1216,31 @@ fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime
     if (depth > 32) return true;
     return switch (v) {
         .string, .number_string => |s| outside and holds(ctx, s),
-        .array => |a| for (a.items) |item| {
-            if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break true;
-        } else false,
+        .array => |a| blk: {
+            // The bytes of a name that is not UTF-8 are a text too (`nameField`).
+            if (outside and isByteList(a.items) and byteListHolds(a.items, ctx, holds)) break :blk true;
+            for (a.items) |item| {
+                if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
         .object => |o| objectHolds(o, outside, every_field, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
+}
+
+/// Whether the text whose bytes `items` are holds text `holds` finds, looked for in parts that
+/// overlap by half, which is longer than any form of a secret's value.
+fn byteListHolds(items: []const Value, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    var buf: [64 << 10]u8 = undefined;
+    defer std.crypto.secureZero(u8, buf[0..@min(items.len, buf.len)]);
+    var at: usize = 0;
+    while (true) : (at += buf.len / 2) {
+        const part = items[at..@min(items.len, at + buf.len)];
+        for (part, buf[0..part.len]) |*item, *b| b.* = @intCast(item.integer);
+        if (holds(ctx, buf[0..part.len])) return true;
+        if (at + part.len == items.len) return false;
+    }
 }
 
 /// Renders a receipt as `format` into memory from `arena`. A bundle is rendered by `bundle`.
@@ -2066,4 +2132,46 @@ test "B5: parseLines rejects engine computer_checkpoint with checkpoint 0" {
         \\
     ;
     try std.testing.expectError(error.Damaged, parseLines(arena_state.allocator(), zero_cp));
+}
+
+test "the bytes a host was sent are counted whatever its name: by its bytes when they are not text, and under no name when it has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":"a.example","bytes_out":1,"bytes_in":2}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","host":[97,255],"bytes_out":3,"bytes_in":4}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"host_reached","bytes_out":5,"bytes_in":6}
+        \\
+    ;
+    var acc: HostAcc = .{};
+    for (try parseLines(arena, text)) |*l| try acc.addLine(arena, l);
+    const got = try acc.toSlice(arena);
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    for ([_]HostTotal{
+        .{ .host = "a.example", .bytes_out = 1, .bytes_in = 2 },
+        .{ .host = "a\\xff", .bytes_out = 3, .bytes_in = 4 },
+        .{ .host = "", .bytes_out = 5, .bytes_in = 6 },
+    }, got) |want, have| try std.testing.expectEqualDeep(want, have);
+
+    // The bytes of a name are searched for a secret's value as its text is, however long the
+    // list, and numbers that are no text are not.
+    const Holds = struct {
+        fn find(want: []const u8, in: []const u8) bool {
+            return std.mem.indexOf(u8, in, want) != null;
+        }
+    };
+    const secret = "s3cret";
+    for ([_]usize{ 0, 3, (32 << 10) - 3, (64 << 10) - 3, 100_000 }) |before| {
+        var line: std.ArrayList(u8) = .empty;
+        try line.appendSlice(arena, "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"file_change\",\"path\":[");
+        for (0..before) |_| try line.appendSlice(arena, "47,");
+        for (secret) |b| try line.print(arena, "{d},", .{b});
+        const at = line.items.len;
+        try line.appendSlice(arena, "255]}");
+        try std.testing.expect(anyString(try parseLines(arena, line.items), @as([]const u8, secret), Holds.find));
+        line.shrinkRetainingCapacity(at);
+        try line.appendSlice(arena, "256]}");
+        try std.testing.expect(!anyString(try parseLines(arena, line.items), @as([]const u8, secret), Holds.find));
+    }
 }
