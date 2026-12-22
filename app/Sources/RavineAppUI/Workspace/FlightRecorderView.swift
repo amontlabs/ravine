@@ -336,10 +336,12 @@ enum WorkbenchRecordFormatter {
                 return "Detached secret #\(s)"
             case .portOpening:
                 let p = f["guest_port"].map(WorkspaceRecordText.scalar) ?? ""
-                let k = line.portKind.map { $0 == .forward ? DesignCopy.PortKindLabel.forward : DesignCopy.PortKindLabel.oneshot_callback }
+                if line.portKind == .preview { return "Opened the preview" }
+                let k = line.portKind.map { portKindWord($0.rawValue) }
                 return "Opened port \(p)\(k.map { " · \($0)" } ?? "")"
             case .portClosed:
-                return "Closed port \(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
+                // The line names the port by its row, whose number the line that opened it holds as `id`.
+                return "Closed the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
             case .computerState:
                 switch f["state"]?.stringValue {
                 case "running": return "Started"
@@ -675,7 +677,11 @@ enum WorkbenchRecordFormatter {
     }
 
     private static func portKindWord(_ raw: String) -> String {
-        raw == "oneshot_callback" ? DesignCopy.PortKindLabel.oneshot_callback : DesignCopy.PortKindLabel.forward
+        switch raw {
+        case "oneshot_callback": DesignCopy.PortKindLabel.oneshot_callback
+        case "preview": DesignCopy.PortKindLabel.preview
+        default: DesignCopy.PortKindLabel.forward
+        }
     }
 
     private static func sourceWord(_ source: RecordSource) -> String {

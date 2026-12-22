@@ -128,6 +128,18 @@ import Testing
         #expect(Self.words("link_resolved", ["link": 4, "outcome": "cancelled", "computer_id": 1]) == "Link withdrawn, not answered")
     }
 
+    // MARK: Ports
+
+    /// A closed port's line holds the number of its row, not a port of the computer; a preview is
+    /// not a callback.
+    @Test func aPortIsNotCalledByItsRow() {
+        #expect(Self.words("port_closed", ["port": 4, "computer_id": 1]) == "Closed the port opened as #4")
+        let opening: [String: Any] = [
+            "id": 4, "computer_id": 1, "guest_port": 0, "host_port": 0, "port_kind": "preview", "state": "opening",
+        ]
+        #expect(Self.words("port_opening", opening) == "Opened the preview")
+    }
+
     // MARK: Model calls
 
     @MainActor
