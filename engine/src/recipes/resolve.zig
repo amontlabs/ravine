@@ -985,7 +985,8 @@ fn takeLock(cfg: *const builder.Config, path: [:0]const u8) Error!store.FileLock
 }
 
 /// Removes the disks, scripts and logs of resolves whose process ended without removing them. The
-/// caller has the turn. What cannot be removed stays for the next.
+/// caller has the turn. What cannot be removed stays for the next, and so do the files of a
+/// resolve with no lock while one of them changed lately (`store.changedLately`).
 fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) void {
     const names = s.listDir(gpa, resolve_dir) catch return;
     defer sys.freeNames(gpa, names);
@@ -995,12 +996,26 @@ fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) v
             if (!std.mem.startsWith(u8, name, "run-") or std.mem.endsWith(u8, name, run_lock_suffix) != locks) continue;
             const run = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
             var buf: sys.PathBuf = undefined;
-            if (!store.unheld(s, sys.pathZ(&buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run }) catch continue)) continue;
+            switch (store.ownerOf(s, sys.pathZ(&buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run }) catch continue)) {
+                .held => continue,
+                .gone => {},
+                .unmarked => if (runChangedLately(s, resolve_dir, names, run)) continue,
+            }
             s.unlink(sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }) catch continue) catch |err| switch (err) {
                 error.WriteFailed => {},
             };
         }
     }
+}
+
+/// Whether a file of resolve `run`, among `names`, changed lately.
+fn runChangedLately(s: *const Sys, resolve_dir: [:0]const u8, names: []const []const u8, run: []const u8) bool {
+    for (names) |name| {
+        if (!std.mem.startsWith(u8, name, run) or name.len == run.len or name[run.len] != '.') continue;
+        var buf: sys.PathBuf = undefined;
+        if (store.changedLately(s, sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }) catch return true)) return true;
+    }
+    return false;
 }
 
 fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const u8, host_log_path: [:0]const u8, report: *Report) void {

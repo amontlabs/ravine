@@ -102,20 +102,42 @@ pub const FileLock = struct {
     }
 };
 
-/// Whether the file at `path`, which what one process makes and removes is marked by, is held by
-/// none: that process ended, or an earlier version made no such file. One that cannot be looked at
-/// counts as held.
-pub fn unheld(s: *const Sys, path: [:0]const u8) bool {
+/// Whose something in a data directory is, as the lock on the file that marks it says.
+pub const Owner = enum {
+    /// A process that runs, or one that cannot be told of.
+    held,
+    /// A process that ended.
+    gone,
+    /// It has no mark: an earlier version of Ravine made it, which may still be at work on it.
+    unmarked,
+};
+
+/// Whose the thing is that the file at `path` marks.
+pub fn ownerOf(s: *const Sys, path: [:0]const u8) Owner {
     const fd = s.open(path, .write_existing) catch |err| return switch (err) {
-        error.NotFound => true,
-        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => false,
+        error.NotFound => .unmarked,
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => .held,
     };
     // Found free, the lock is let go at once: closing the descriptor does it.
     defer s.close(fd);
     s.lockExclusive(fd) catch |err| return switch (err) {
-        error.AlreadyLocked, error.LockFailed => false,
+        error.AlreadyLocked, error.LockFailed => .held,
     };
-    return true;
+    return .gone;
+}
+
+/// How long what has no mark is left alone after it last changed: longer than any build runs.
+const unmarked_rest_ns: i128 = std.time.ns_per_day;
+
+/// Whether the file or folder at `path` changed so lately that, unmarked, it may be at work. One
+/// that cannot be looked at, or that changed after now by the clock, may be.
+pub fn changedLately(s: *const Sys, path: [:0]const u8) bool {
+    const info = s.stat(path) catch |err| return switch (err) {
+        error.NotFound => false,
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => true,
+    };
+    const now = s.wallNs() catch return true;
+    return @as(i128, now) - info.mtime_ns < unmarked_rest_ns;
 }
 
 // ---------------------------------------------------------------------------------------------

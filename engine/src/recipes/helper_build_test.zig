@@ -857,14 +857,25 @@ test "the folder and disk of a build whose process was killed are removed by the
     const other_launch = setup.launch(&build_hosts);
     const under_way = try other.runner().spawn(&other_launch);
     defer under_way.killAndWait();
-    // What a killed one left, and one whose helper runs on without it.
-    var bufs: [4]sys.PathBuf = undefined;
+    // What a killed one left, one whose helper runs on without it, and two an earlier version
+    // left with nothing to say whose they are: one two days ago, and one it may still work in,
+    // whose disk is written now.
+    var bufs: [5]sys.PathBuf = undefined;
     const left = try sys.pathZ(&bufs[0], "{s}/computers/c-00000000000000aa", .{setup.dataDir()});
     const runs_on = try sys.pathZ(&bufs[1], "{s}/computers/c-00000000000000bb", .{setup.dataDir()});
-    for ([_][:0]const u8{ left, runs_on }) |dir| {
+    const old = try sys.pathZ(&bufs[3], "{s}/computers/c-00000000000000cc", .{setup.dataDir()});
+    const recent = try sys.pathZ(&bufs[4], "{s}/computers/c-00000000000000dd", .{setup.dataDir()});
+    for ([_][:0]const u8{ left, runs_on, old, recent }) |dir| {
         try sys.mkdirPrivate(dir);
         var buf: sys.PathBuf = undefined;
-        try fixtures.writeFile(try sys.pathZ(&buf, "{s}/disk.raw", .{dir}), "gigabytes");
+        const disk = try sys.pathZ(&buf, "{s}/disk.raw", .{dir});
+        try fixtures.writeFile(disk, "gigabytes");
+        if (dir.ptr == left.ptr or dir.ptr == runs_on.ptr) {
+            var owner_buf: sys.PathBuf = undefined;
+            try fixtures.writeFile(try sys.pathZ(&owner_buf, "{s}/owner", .{dir}), "");
+        }
+        if (dir.ptr == old.ptr) try fixtures.changedAgo(disk, 2 * std.time.s_per_day);
+        if (dir.ptr == old.ptr or dir.ptr == recent.ptr) try fixtures.changedAgo(dir, 2 * std.time.s_per_day);
     }
     var held = (try helper_daemon.lock.tryTake(try sys.pathZ(&bufs[2], "{s}/{s}", .{ runs_on, helper_daemon.lock.file_name }))).?;
     defer held.release();
@@ -875,8 +886,10 @@ test "the folder and disk of a build whose process was killed are removed by the
     const child = try mine.runner().spawn(&launch);
     try testing.expect(!fixtures.exists(left));
     try testing.expect(fixtures.exists(runs_on));
-    try testing.expectEqual(@as(usize, 3), try setup.folders());
+    try testing.expect(!fixtures.exists(old));
+    try testing.expect(fixtures.exists(recent));
+    try testing.expectEqual(@as(usize, 4), try setup.folders());
     try testing.expectEqual(builder.ChildStatus.running, under_way.poll());
     child.killAndWait();
-    try testing.expectEqual(@as(usize, 2), try setup.folders());
+    try testing.expectEqual(@as(usize, 3), try setup.folders());
 }

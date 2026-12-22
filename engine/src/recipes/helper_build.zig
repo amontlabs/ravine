@@ -528,7 +528,8 @@ fn removeFolder(dir: [:0]const u8) void {
 
 /// Removes the folders of build computers whose process ended without removing them, disk
 /// included, but for one whose helper runs on: it ends with its script, and a later build removes
-/// its folder.
+/// its folder. One that names no owner is left while anything in it changed lately
+/// (`store.changedLately`).
 fn sweepLeft(computers: [:0]const u8) void {
     const gpa = std.heap.page_allocator;
     const names = sys.listDir(gpa, computers) catch return;
@@ -536,8 +537,24 @@ fn sweepLeft(computers: [:0]const u8) void {
     for (names) |name| {
         if (!std.mem.startsWith(u8, name, "c-")) continue;
         var buf: sys.PathBuf = undefined;
-        if (!store.unheld(&sys.real, sys.pathZ(&buf, "{s}/{s}/{s}", .{ computers, name, owner_file }) catch continue)) continue;
-        if (!store.unheld(&sys.real, sys.pathZ(&buf, "{s}/{s}/{s}", .{ computers, name, helper_daemon.lock.file_name }) catch continue)) continue;
-        removeFolder(sys.pathZ(&buf, "{s}/{s}", .{ computers, name }) catch continue);
+        const dir = sys.pathZ(&buf, "{s}/{s}", .{ computers, name }) catch continue;
+        var mark_buf: sys.PathBuf = undefined;
+        const owner = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, owner_file }) catch continue);
+        const helper = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper_daemon.lock.file_name }) catch continue);
+        if (owner == .held or helper == .held) continue;
+        if (owner == .unmarked and folderChangedLately(gpa, dir)) continue;
+        removeFolder(dir);
     }
+}
+
+/// Whether `dir`, or anything it holds, changed lately.
+fn folderChangedLately(gpa: std.mem.Allocator, dir: [:0]const u8) bool {
+    if (store.changedLately(&sys.real, dir)) return true;
+    const names = sys.listDir(gpa, dir) catch return true;
+    defer sys.freeNames(gpa, names);
+    for (names) |name| {
+        var buf: sys.PathBuf = undefined;
+        if (store.changedLately(&sys.real, sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch return true)) return true;
+    }
+    return false;
 }
