@@ -603,7 +603,8 @@ const Forward = struct {
     const ForwardAction = union(enum) {
         done,
         pump: Fd,
-        exchange: struct { guest: Fd, body_left: usize },
+        /// The request's head reached the guest, and `up` holds the first bytes of its body.
+        exchange,
     };
 
     /// Serves a connection to a forward. The guest is dialled first, and nothing of the
@@ -615,16 +616,17 @@ const Forward = struct {
     /// so too, and the connection ends, so every request a browser sends on a connection to a
     /// forward is held to the guard. What the guest says before that is held as `Held` says.
     fn serveForward(f: *Forward, b: *Bridge) void {
-        switch (f.prepareForward(b)) {
+        var up: Lane = undefined;
+        switch (f.prepareForward(b, &up)) {
             .done => {},
             .pump => |guest| pump(b.mac, guest),
-            .exchange => |ex| finishExchange(b.mac, ex.guest, ex.body_left, f.ports.head_timeout_ms),
+            .exchange => finishExchange(&up, f.ports.head_timeout_ms),
         }
     }
 
     /// The connection up to the end of its head. A function of its own, never inlined: its buffers
     /// leave the stack before the connection, which may last for days, goes on.
-    noinline fn prepareForward(f: *Forward, b: *Bridge) ForwardAction {
+    noinline fn prepareForward(f: *Forward, b: *Bridge, up: *Lane) ForwardAction {
         // Both bounds count from the connection: a client that never speaks holds a bridge
         // `head_timeout_ms` at most.
         const accepted = nowMs();
@@ -655,7 +657,8 @@ const Forward = struct {
             _ = io.socket.pollMany(&fds, @intCast(until - now)) catch return .done;
             if (fds[1].revents != 0) held.read(guest);
             if (fds[0].revents == 0) continue;
-            const rc = c.recv(b.mac, head_buf[got..].ptr, head_buf.len - got, 0);
+            // What comes after the head in one read is no more than a `Lane` holds.
+            const rc = c.recv(b.mac, head_buf[got..].ptr, @min(head_buf.len - got, chunk), 0);
             if (rc < 0) switch (c.errno(rc)) {
                 .INTR => continue,
                 else => {},
@@ -688,13 +691,13 @@ const Forward = struct {
                     respond(b.mac, 0, "431 Request Header Fields Too Large");
                     return .done;
                 },
-                .head => |len| return f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke),
+                .head => |len| return f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke, up),
             }
         }
     }
 
     /// Holds one request head to the guard, sends it on, and tells `serveForward` how to finish.
-    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool) ForwardAction {
+    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool, up: *Lane) ForwardAction {
         var pairs: [forwards_max]PortPair = undefined;
         const guard: Guard = .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port };
         if (refusal(head, guard, f.ports.forwardPairs(&pairs))) |status| {
@@ -714,9 +717,8 @@ const Forward = struct {
         }
         const length = bodyLengthOrRespond(b.mac, head) orelse return .done;
         sendClosingHead(guest, head) catch return .done;
-        const first_body = early[0..@min(early.len, length)];
-        sendAll(guest, first_body) catch return .done;
-        return .{ .exchange = .{ .guest = guest, .body_left = length - first_body.len } };
+        up.setBody(b.mac, guest, early, length);
+        return .exchange;
     }
 
     /// Passes one plain request to guest port `port` and its one reply back. `early` holds the
@@ -728,70 +730,44 @@ const Forward = struct {
             return;
         };
         sendAll(guest, head) catch return;
-        const first_body = early[0..@min(early.len, length)];
-        sendAll(guest, first_body) catch return;
-        finishExchange(b.mac, guest, length - first_body.len, f.ports.head_timeout_ms);
+        var up: Lane = undefined;
+        up.setBody(b.mac, guest, early, length);
+        finishExchange(&up, f.ports.head_timeout_ms);
     }
 
-    /// Relays the remaining `body_left` bytes from `mac` to `guest` and the guest's one reply back,
+    /// Relays the body `up` carries from the client to the guest and the guest's one reply back,
     /// both as they come: a program may answer, or refuse, before it read the whole body. The reply
     /// is made to say `Connection: close`, and the connection ends with it: one the guest kept open
     /// as a raw pipe would carry the browser's next request to the guest unread. An interim answer
     /// (`100 Continue`, `103 Early Hints`) passes as it is, and the reply is the one after it.
-    fn finishExchange(mac: Fd, guest: Fd, body_left: usize, head_ms: u32) void {
+    ///
+    /// Who ends which way decides what becomes of the other:
+    /// - the client ends in its body, or takes no more of the reply: both ends close at once, which
+    ///   is how the program is told;
+    /// - the program takes no more of the body: its reply goes on;
+    /// - the program's reply is whole: the body goes on, for as long as the program takes it, unless
+    ///   the reply said that the connection closes.
+    fn finishExchange(up: *Lane, head_ms: u32) void {
+        const mac = up.from;
+        const guest = up.to;
         for ([_]Fd{ mac, guest }) |fd| io.socket.setNonBlocking(fd) catch return;
-        var up: Lane = .{ .from = mac, .to = guest, .left = body_left, .half_close = false };
-        up.open = body_left > 0;
-        var down: Lane = .{ .from = guest, .to = mac, .half_close = false };
-        const reply = down.buf[0..head_max];
-        var got: usize = 0;
-        const head_end = while (true) {
-            if (std.mem.indexOf(u8, reply[0..got], "\r\n\r\n")) |at| {
-                const len = at + 4;
-                if (!isInterim(reply[0..len])) break len;
-                sendAll(mac, reply[0..len]) catch return;
-                std.mem.copyForwards(u8, reply[0 .. got - len], reply[len..got]);
-                got -= len;
-                continue;
+        var head: ReplyHead = .{};
+        var down: Lane = .{ .from = guest, .to = mac, .head = &head };
+        up.write();
+        while (true) {
+            if (down.refused() or up.fromEnded()) return;
+            if (!down.live()) {
+                // The program ended before its reply's head did.
+                if (down.head != null) return;
+                if (head.closes or up.refused() or !up.live()) break;
             }
-            if (got == reply.len) return;
-            var fds = [_]io.socket.PollFd{
-                up.fromFd(),
-                .{ .fd = guest, .events = io.socket.poll_in | up.toEvents(), .revents = 0 },
-            };
+            const body_owed = up.over == null and (down.head != null or !down.live());
             // The client is owed no more time to go on with its body than it had for its head.
-            const wait: i32 = if (up.pending() > 0) send_timeout_ms else if (up.open) @intCast(head_ms) else reply_head_ms;
-            const ready = io.socket.pollMany(&fds, wait) catch return;
-            if (ready == 0) return;
-            if (fds[0].revents != 0) {
-                up.read();
-                // The client left with its body unsaid.
-                if (!up.open and up.left != 0) return;
-            }
-            up.write();
-            if (fds[1].revents & ~@as(i16, io.socket.poll_out) == 0) continue;
-            const n = io.socket.recvSome(guest, reply[got..]) catch return;
-            const read = n orelse continue;
-            if (read == 0) return;
-            got += read;
-        };
-        var rewritten: [head_max + 32]u8 = undefined;
-        const reply_head = closingReply(&rewritten, reply[0..head_end]) orelse return;
-        // A reply that says its length ends there, whatever the guest sends after; one that does
-        // not ends when the guest ends it, or after `half_open_ms` with nothing from it.
-        down.left = switch (lengthOf(reply[0..head_end])) {
-            .bytes => |n| n,
-            .none, .chunked, .bad => null,
-        };
-        sendAll(mac, reply_head) catch return;
-        down.at = head_end;
-        down.end = if (down.left) |n| head_end + @min(n, got - head_end) else got;
-        if (down.left) |*n| {
-            n.* -= down.end - down.at;
-            if (n.* == 0) down.open = false;
+            const wait: i32 = if (body_owed) @intCast(head_ms) else if (down.head != null) reply_head_ms else half_open_ms;
+            if (turn(up, &down, wait)) continue;
+            if (down.head != null) return;
+            break;
         }
-        down.write();
-        while (down.live()) if (!turn(&up, &down, half_open_ms)) break;
         _ = c.shutdown(mac, c.SHUT.WR);
         // The rest of a body the program answered without reading.
         if ((up.left orelse 0) > 0) drain(mac);
@@ -1534,7 +1510,7 @@ pub fn pump(a: Fd, b: Fd) void {
     var there: Lane = .{ .from = a, .to = b };
     var back: Lane = .{ .from = b, .to = a };
     while (there.live() or back.live()) {
-        const wait: i32 = if (there.open and back.open) -1 else half_open_ms;
+        const wait: i32 = if (there.over == null and back.over == null) -1 else half_open_ms;
         if (!turn(&there, &back, wait)) return;
     }
 }
@@ -1547,63 +1523,112 @@ const Lane = struct {
     buf: [chunk]u8 = undefined,
     at: usize = 0,
     end: usize = 0,
-    /// More may come from `from`.
-    open: bool = true,
+    /// Why nothing more of `from` goes to `to`; null while more may.
+    over: ?Over = null,
     /// How much more is taken from it; null: all it sends.
     left: ?usize = null,
-    /// Whether the end of `from` is told to `to`.
-    half_close: bool = true,
-    /// When `to` last took something, while bytes wait for it.
+    /// A request's body: the end of it is told by its length, not by a half-close.
+    body: bool = false,
+    /// Where the guest's reply is read until its head is whole; null once it is, or for bytes that
+    /// are no reply.
+    head: ?*ReplyHead = null,
+    /// When the bytes that wait came, or `to` last took some: a write has its whole time from there.
     since: u64 = 0,
+
+    const Over = enum {
+        /// The `left` bytes all came.
+        whole,
+        /// `from` ended its writing, or broke.
+        from_ended,
+        /// `to` closed, or took nothing for `send_timeout_ms`.
+        to_refused,
+    };
+
+    /// Makes this the way of a request's body, `length` bytes long, from `mac` to `guest`. `early`
+    /// holds its first bytes, at most `chunk`, and maybe more after them, which are dropped.
+    fn setBody(l: *Lane, mac: Fd, guest: Fd, early: []const u8, length: usize) void {
+        const first = early[0..@min(early.len, length)];
+        l.* = .{ .from = mac, .to = guest, .left = length - first.len, .body = true };
+        l.put(first);
+        if (l.left == 0) l.over = .whole;
+    }
+
+    /// Adds `bytes` to those that wait for `to`.
+    fn put(l: *Lane, bytes: []const u8) void {
+        @memcpy(l.buf[l.end..][0..bytes.len], bytes);
+        l.end += bytes.len;
+        l.since = nowMs();
+    }
+
+    /// Whether this way ended because `from` did.
+    fn fromEnded(l: *const Lane) bool {
+        return switch (l.over orelse return false) {
+            .from_ended => true,
+            .whole, .to_refused => false,
+        };
+    }
+
+    /// Whether this way ended because `to` takes no more.
+    fn refused(l: *const Lane) bool {
+        return switch (l.over orelse return false) {
+            .to_refused => true,
+            .whole, .from_ended => false,
+        };
+    }
 
     fn pending(l: *const Lane) usize {
         return l.end - l.at;
     }
 
     fn live(l: *const Lane) bool {
-        return l.open or l.pending() > 0;
+        return l.over == null or l.pending() > 0;
     }
 
     /// What to poll `from` for this way: nothing while bytes wait, so that it is read no faster than
     /// `to` takes them.
     fn fromFd(l: *const Lane) io.socket.PollFd {
-        const reads = l.open and l.pending() == 0;
+        const reads = l.pending() == 0 and (l.over == null or l.drops());
         return .{ .fd = if (reads) l.from else -1, .events = io.socket.poll_in, .revents = 0 };
     }
 
-    fn toEvents(l: *const Lane) i16 {
-        return if (l.pending() > 0) io.socket.poll_out else 0;
+    /// Whether the rest of a body its program takes no more of is read and dropped: a client that
+    /// sends all of it before it reads would otherwise never come to the reply.
+    fn drops(l: *const Lane) bool {
+        return l.refused() and (l.left orelse 0) > 0;
     }
 
+    /// Takes what `from` has, once nothing waits.
     fn read(l: *Lane) void {
+        l.at = 0;
+        l.end = 0;
+        if (l.head) |h| return h.read(l);
         const want = @min(l.buf.len, l.left orelse l.buf.len);
-        const rc = c.recv(l.from, &l.buf, want, 0);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR, .AGAIN => return,
-            else => {},
-        };
-        if (rc <= 0) {
-            l.open = false;
-            if (l.half_close) _ = c.shutdown(l.to, c.SHUT.WR);
+        const got = io.socket.recvSome(l.from, l.buf[0..want]) catch 0;
+        const n = got orelse return;
+        if (l.over != null) {
+            l.left = if (n == 0) 0 else (l.left orelse n) - n;
             return;
         }
-        l.at = 0;
-        l.end = @intCast(rc);
+        if (n == 0) {
+            l.over = .from_ended;
+            if (!l.body) _ = c.shutdown(l.to, c.SHUT.WR);
+            return;
+        }
+        l.end = n;
         l.since = nowMs();
-        if (l.left) |*n| {
-            n.* -= l.end;
-            if (n.* == 0) l.open = false;
+        if (l.left) |*left| {
+            left.* -= n;
+            if (left.* == 0) l.over = .whole;
         }
     }
 
     /// Hands on what waits, as much as `to` takes now. A `to` that takes no more, or took nothing
-    /// for `send_timeout_ms`, ends this way: `from` is told, unless it is a request's body, whose
-    /// answer may still be on its way.
+    /// for `send_timeout_ms`, ends this way.
     fn write(l: *Lane) void {
         while (l.pending() > 0) {
-            const n = io.socket.sendSome(l.to, l.buf[l.at..l.end]) catch return l.fail();
+            const n = io.socket.sendSome(l.to, l.buf[l.at..l.end]) catch return l.refuse();
             if (n == 0) {
-                if (nowMs() -| l.since >= send_timeout_ms) l.fail();
+                if (nowMs() -| l.since >= send_timeout_ms) l.refuse();
                 return;
             }
             l.at += n;
@@ -1611,11 +1636,58 @@ const Lane = struct {
         }
     }
 
-    fn fail(l: *Lane) void {
+    /// Ends this way at `to`. A program that is only slow is told that no more of the body comes, and
+    /// may still answer; any other `from` is told that it is not heard any more.
+    fn refuse(l: *Lane) void {
         l.at = 0;
         l.end = 0;
-        l.open = false;
-        if (l.left == null) _ = c.shutdown(l.from, c.SHUT.RDWR);
+        l.over = .to_refused;
+        _ = if (l.body) c.shutdown(l.to, c.SHUT.WR) else c.shutdown(l.from, c.SHUT.RDWR);
+    }
+};
+
+/// The head of a program's one reply, read whole before any of it goes on.
+const ReplyHead = struct {
+    buf: [head_max]u8 = undefined,
+    len: usize = 0,
+    /// The reply said that the program's connection takes nothing after it.
+    closes: bool = false,
+
+    /// Reads more of the head from `l`'s guest. Every whole interim answer is put on `l`, and so is
+    /// the reply's head once it is whole, made to say `Connection: close`, with what of its body came
+    /// with it: `l` reads the rest by itself from then on. A reply whose head never ends, is longer
+    /// than `head_max` or is no HTTP ends `l`.
+    fn read(h: *ReplyHead, l: *Lane) void {
+        const got = io.socket.recvSome(l.from, h.buf[h.len..]) catch 0;
+        const n = got orelse return;
+        h.len += n;
+        while (std.mem.indexOf(u8, h.buf[0..h.len], "\r\n\r\n")) |at| {
+            const head = h.buf[0 .. at + 4];
+            if (isInterim(head)) {
+                l.put(head);
+                std.mem.copyForwards(u8, h.buf[0 .. h.len - head.len], h.buf[head.len..h.len]);
+                h.len -= head.len;
+                continue;
+            }
+            const made = closingReply(l.buf[l.end..], head) orelse break;
+            l.end += made.len;
+            h.closes = saysClose(head);
+            var rest = h.buf[head.len..h.len];
+            // A reply that says its length ends there, whatever the guest sends after; one that does
+            // not ends when the guest ends it, or after `half_open_ms` with nothing from it.
+            switch (lengthOf(head)) {
+                .bytes => |length| {
+                    rest = rest[0..@min(length, rest.len)];
+                    l.left = length - rest.len;
+                    if (l.left == 0) l.over = .whole;
+                },
+                .none, .chunked, .bad => {},
+            }
+            l.put(rest);
+            l.head = null;
+            return;
+        } else if (n > 0 and h.len < h.buf.len) return;
+        l.over = .from_ended;
     }
 };
 
@@ -1644,6 +1716,19 @@ fn isInterim(head: []const u8) bool {
     const space = std.mem.indexOfScalar(u8, head, ' ') orelse return false;
     const code = head[space + 1 ..];
     return code.len >= 3 and code[0] == '1' and !std.mem.eql(u8, code[0..3], "101");
+}
+
+/// Whether a `Connection` header of `head` says that the connection closes.
+fn saysClose(head: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |h| {
+        const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, h[0..colon], " \t"), "connection")) continue;
+        var options = std.mem.splitScalar(u8, h[colon + 1 ..], ',');
+        while (options.next()) |o| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, o, " \t"), "close")) return true;
+    }
+    return false;
 }
 
 fn sendAll(fd: Fd, bytes: []const u8) error{SendFailed}!void {
@@ -2858,7 +2943,14 @@ const Ends = struct {
     }
 
     fn exchange(e: *const Ends, body_len: usize, head_ms: u32) void {
-        Forward.finishExchange(e.mac, e.guest, body_len, head_ms);
+        e.exchangeFrom("", body_len, head_ms);
+    }
+
+    /// As `exchange`, the body's first bytes, `early`, read with the request's head.
+    fn exchangeFrom(e: *const Ends, early: []const u8, body_len: usize, head_ms: u32) void {
+        var up: Lane = undefined;
+        up.setBody(e.mac, e.guest, early, body_len);
+        Forward.finishExchange(&up, head_ms);
         sys.close(e.mac);
         sys.close(e.guest);
     }
@@ -2925,12 +3017,19 @@ test "a program that refuses an upload before it read it all has its answer pass
 }
 
 test "a program that answers an upload while it reads it is relayed both ways at once" {
+    try echoedWhole("HTTP/1.1 200 OK\r\nContent-Length: 4194304");
+    // `req.pipe(res)` says no length: its reply ends with the connection.
+    try echoedWhole("HTTP/1.1 200 OK\r\nX-Of: pipe");
+}
+
+/// Sends 4 MiB to a program that answers `head` and then what it reads, as it reads it.
+fn echoedWhole(comptime head: []const u8) !void {
     const e = try Ends.make();
     defer sys.close(e.client);
     const body_len = 4 << 20;
     const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 5000 });
     defer relay.join();
-    const server = try std.Thread.spawn(.{}, Ends.echo, .{ e.server, "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n", @as(usize, body_len) });
+    const server = try std.Thread.spawn(.{}, Ends.echo, .{ e.server, head ++ "\r\n\r\n", @as(usize, body_len) });
     defer server.join();
     const body = try testing.allocator.alloc(u8, body_len);
     defer testing.allocator.free(body);
@@ -2938,7 +3037,7 @@ test "a program that answers an upload while it reads it is relayed both ways at
     const upload = try std.Thread.spawn(.{}, Ends.write, .{ e.client, body });
     defer upload.join();
     io.socket.setTimeouts(e.client, 10_000);
-    const want = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n";
+    const want = head ++ "\r\nConnection: close\r\n\r\n";
     const got = try testing.allocator.alloc(u8, want.len + body_len + 1);
     defer testing.allocator.free(got);
     const n = try io.socket.recvFull(e.client, got);
@@ -2974,6 +3073,145 @@ test "an interim answer reaches a client that waits for it before its body, and 
     try sendAll(e.client, "hello");
     const n = try io.socket.recvFull(e.client, &got);
     try testing.expectEqualStrings("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", got[0..n]);
+}
+
+test "an upload goes on to a program that answered it before it read it" {
+    const e = try Ends.make();
+    defer sys.close(e.client);
+    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 5, 5000 });
+    defer relay.join();
+    defer sys.close(e.server);
+    try sendAll(e.server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
+    var got: [256]u8 = undefined;
+    try testing.expectEqual(reply.len, try io.socket.recvFull(e.client, got[0..reply.len]));
+    try testing.expectEqualStrings(reply, got[0..reply.len]);
+    // The whole reply is with the client, and none of the body was sent yet.
+    Ends.write(e.client, "hel");
+    try testing.expectEqual(@as(usize, 3), try io.socket.recvFull(e.server, got[0..3]));
+    Ends.write(e.client, "lo");
+    try testing.expectEqual(@as(usize, 2), try io.socket.recvFull(e.server, got[3..5]));
+    try testing.expectEqualStrings("hello", got[0..5]);
+}
+
+test "a client slow to read gets the whole of a reply whose head came with its first bytes" {
+    const e = try Ends.make();
+    defer sys.close(e.client);
+    // The client's side is full of what it did not read yet.
+    try io.socket.setNonBlocking(e.mac);
+    var filler: usize = 0;
+    const block: [512]u8 = @splat('f');
+    while (true) {
+        const n = try io.socket.sendSome(e.mac, &block);
+        if (n == 0) break;
+        filler += n;
+    }
+    // A head long enough that the room it needs is the room a socket waits for before it takes any.
+    const pad: [6000]u8 = @splat('p');
+    const head = "HTTP/1.1 200 OK\r\nX-Pad: " ++ pad ++ "\r\nContent-Length: 4096";
+    const want = head ++ "\r\nConnection: close\r\n\r\n" ++ @as([4096]u8, @splat('b'));
+    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 0, 5000 });
+    defer relay.join();
+    defer sys.close(e.server);
+    const server = try std.Thread.spawn(.{}, Ends.write, .{ e.server, head ++ "\r\n\r\n" ++ @as([4096]u8, @splat('b')) });
+    defer server.join();
+    io.socket.setTimeouts(e.client, 5000);
+    const got = try testing.allocator.alloc(u8, filler + want.len + 1);
+    defer testing.allocator.free(got);
+    // Room for the head, and none for the body, for a moment.
+    var have = try io.socket.recvFull(e.client, got[0 .. want.len - 4096]);
+    sys.sleepMs(50);
+    have += try io.socket.recvFull(e.client, got[have..]);
+    try testing.expectEqual(filler + want.len, have);
+    try testing.expect(std.mem.eql(u8, want, got[filler..have]));
+}
+
+test "a program is told at once when its client leaves in the middle of an upload it began to answer" {
+    const e = try Ends.make();
+    var client: ?Fd = e.client;
+    defer if (client) |fd| sys.close(fd);
+    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 1000, 60_000 });
+    defer relay.join();
+    defer sys.close(e.server);
+    for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
+    try sendAll(e.client, "ten bytes.");
+    var got: [256]u8 = undefined;
+    try testing.expectEqual(@as(usize, 10), try io.socket.recvFull(e.server, got[0..10]));
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+    try sendAll(e.server, head ++ "\r\n\r\n");
+    const reply = head ++ "\r\nConnection: close\r\n\r\n";
+    try testing.expectEqual(reply.len, try io.socket.recvFull(e.client, got[0..reply.len]));
+    sys.close(e.client);
+    client = null;
+    try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(e.server, &got));
+}
+
+test "a program that ends in the middle of an upload has its whole reply passed on, to a client that sends all before it reads" {
+    const body_len = 4 << 20;
+    const reply_len = 12 * 1024;
+    const Server = struct {
+        fn run(fd: Fd) void {
+            defer sys.close(fd);
+            var some: [1024]u8 = undefined;
+            _ = io.socket.recvFull(fd, &some) catch 0;
+            Ends.write(fd, "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\n\r\n");
+            const part: [reply_len]u8 = @splat('r');
+            Ends.write(fd, &part);
+        }
+    };
+    const e = try Ends.make();
+    defer sys.close(e.client);
+    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 5000 });
+    defer relay.join();
+    const server = try std.Thread.spawn(.{}, Server.run, .{e.server});
+    defer server.join();
+    const body = try testing.allocator.alloc(u8, body_len);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    io.socket.setTimeouts(e.client, 5000);
+    // More of the reply than the client's side holds waits while the client still sends.
+    try sendAll(e.client, body);
+    const want = "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\nConnection: close\r\n\r\n";
+    var got: [want.len + reply_len + 1]u8 = undefined;
+    try testing.expectEqual(want.len + reply_len, try io.socket.recvFull(e.client, &got));
+    try testing.expectEqualStrings(want, got[0..want.len]);
+}
+
+test "a program that refuses an upload and says it closes is done, though it neither reads nor closes" {
+    const body_len = 4 << 20;
+    const e = try Ends.make();
+    defer sys.close(e.client);
+    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 5000 });
+    defer relay.join();
+    defer sys.close(e.server);
+    const body = try testing.allocator.alloc(u8, body_len);
+    defer testing.allocator.free(body);
+    @memset(body, 'b');
+    const upload = try std.Thread.spawn(.{}, Ends.write, .{ e.client, body });
+    defer upload.join();
+    // What the relay may hand on fills up.
+    while (io.socket.bytesWaiting(e.server) < 4096) sys.sleepMs(1);
+    try sendAll(e.server, "HTTP/1.1 413 Content Too Large\r\nConnection: Keep-Alive, Close\r\nContent-Length: 7\r\n\r\ntoo big");
+    io.socket.setTimeouts(e.client, 5000);
+    var got: [256]u8 = undefined;
+    const n = try io.socket.recvFull(e.client, &got);
+    try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big", got[0..n]);
+}
+
+test "a program that refuses an upload from its head is heard, though the body's first bytes came with the head" {
+    const e = try Ends.make();
+    defer sys.close(e.client);
+    // Refused and closed before the forward sends it any of the body.
+    try sendAll(e.server, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\ntoo big");
+    sys.close(e.server);
+    const early: [32 * 1024]u8 = @splat('b');
+    const relay = try std.Thread.spawn(.{}, Ends.exchangeFrom, .{ &e, &early, early.len + 10, 5000 });
+    defer relay.join();
+    io.socket.setTimeouts(e.client, 5000);
+    var got: [256]u8 = undefined;
+    const n = try io.socket.recvFull(e.client, &got);
+    try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big", got[0..n]);
 }
 
 test "a connection that is not HTTP carries much both ways at once" {
