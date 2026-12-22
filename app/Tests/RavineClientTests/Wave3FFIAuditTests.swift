@@ -457,7 +457,7 @@ extension FFI {
         /// the engine refused it: anything else is a bug of the library or its wrapper.
         static func expected(_ e: RavineError) -> Bool {
             switch e {
-            case .decodingFailed, .unsupportedVersion: return false
+            case .decodingFailed, .unsupportedVersion, .stillStarting: return false
             case .failed(let code, _): return !libraryBugCodes.contains(code) && code != .protocolViolation
             }
         }

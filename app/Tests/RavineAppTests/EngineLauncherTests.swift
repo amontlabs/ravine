@@ -273,6 +273,31 @@ struct EngineLauncherTests {
         #expect(attempts.withLock { $0 } == 3)
     }
 
+    /// The first start after an update can take longer than the app waits: the engine runs then, and
+    /// "not running, start it" would be false.
+    @Test func anEngineThatRunsAndDoesNotAnswerYetIsStartingAndNotStartedTwice() {
+        let cfg = EngineLaunchConfig(
+            dataDirectory: "/tmp/d",
+            executableDirectory: "/app/MacOS",
+            environment: [:],
+            startupTimeout: .milliseconds(30),
+            pollInterval: .milliseconds(5),
+            restartCooldown: .zero
+        )
+        let launcher = EngineLauncher(
+            config: cfg,
+            openClient: { _ throws(RavineError) in throw .failed(.engineUnreachable, message: "not up yet") },
+            spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
+            fileExists: { _ in true },
+            isExecutable: { _ in true }
+        )
+        for _ in 0..<2 {
+            #expect(throws: RavineError.stillStarting) { _ = try launcher.open() }
+            #expect(launcher.launchCount == 1)
+        }
+        #expect(RavineError.stillStarting.code == .engineUnreachable)
+    }
+
     @Test func stopsWaitingOnEarlyExitAndEnforcesCooldown() {
         let cfg = EngineLaunchConfig(
             dataDirectory: "/tmp/d",
