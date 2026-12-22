@@ -170,8 +170,6 @@ pub const Txn = struct {
     revoke_blocks: usize = 0,
     /// The filesystem blocks they name, all together.
     revoke_count: usize = 0,
-    commit_sec: u64 = 0,
-    commit_nsec: u32 = 0,
     /// Every block it read: descriptor, data, revoke and commit, in order.
     blocks_read: u32 = 0,
 
@@ -284,8 +282,6 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag,
             },
             block_commit => {
                 if (!j.commitOk(b)) return .{ .bad = .commit_checksum };
-                t.commit_sec = std.mem.readInt(u64, b[0x30..0x38], .big);
-                t.commit_nsec = be32(b, 0x38);
                 t.end = j.next(pos);
                 return .done;
             },

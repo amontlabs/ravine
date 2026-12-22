@@ -634,9 +634,7 @@ pub fn transformFstabBytes(data: []u8) Error!void {
         var i: usize = 0;
         while (i < line.len and isAsciiSpace(line[i])) : (i += 1) {}
         if (i < line.len and line[i] != '#') {
-            const f0_start = i;
             while (i < line.len and !isAsciiSpace(line[i])) : (i += 1) {}
-            _ = f0_start;
             while (i < line.len and isAsciiSpace(line[i])) : (i += 1) {}
             const f1_start = i;
             while (i < line.len and !isAsciiSpace(line[i])) : (i += 1) {}

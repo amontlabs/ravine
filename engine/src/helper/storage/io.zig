@@ -310,7 +310,8 @@ fn reflinkAt(dir: c.fd_t, from: [*:0]const u8, to: [*:0]const u8) ShareError!voi
     return error.Failed;
 }
 
-fn openAgain(dir: c.fd_t, name: [*:0]const u8, flags: c.O) ShareError!c.fd_t {
+/// Opens `name` under `dir`, again while a signal cuts it short.
+fn openAgain(dir: c.fd_t, name: [*:0]const u8, flags: c.O) error{ NoSpace, NotFound, AlreadyExists, Failed }!c.fd_t {
     for (0..intr_max) |_| {
         const fd = c.openat(dir, name, flags, @as(c.mode_t, 0o600));
         if (fd >= 0) return fd;
@@ -361,16 +362,7 @@ pub fn probeReflink(dir_path: []const u8) ProbeError!void {
         // One whole block: a file system that keeps a few bytes inside the inode has no block
         // of them to share.
         const block: [4096]u8 = @splat(0x5A);
-        var done: usize = 0;
-        while (done < block.len) {
-            const rc = c.write(src, block[done..].ptr, block.len - done);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                else => return error.Failed,
-            };
-            if (rc == 0) return error.Failed;
-            done += @intCast(rc);
-        }
+        pwriteFd(src, &block, 0) catch return error.Failed;
     }
     shareAt(dir, probe_names[0], probe_names[1]) catch |err| switch (err) {
         error.Unsupported => return error.Unsupported,
@@ -391,7 +383,7 @@ pub const PosixStorageIo = struct {
         self.dir_len = path.len;
         const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true };
         const fd = c.open(&self.dir, flags, @as(c.mode_t, 0));
-        if (fd < 0) return errorOf(c.errno(fd));
+        if (fd < 0) return errorOfErrno(c.errno(fd));
         self.dir_fd = fd;
         return self;
     }
@@ -446,14 +438,7 @@ pub const PosixStorageIo = struct {
         var buf: [name_max + 1]u8 = undefined;
         const z = try nameZ(&buf, name);
         const flags: c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true, .NOFOLLOW = true };
-        while (true) {
-            const fd = c.openat(self.dir_fd, z, flags, @as(c.mode_t, 0o600));
-            if (fd >= 0) return .{ .id = @intCast(fd) };
-            switch (c.errno(fd)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            }
-        }
+        return .{ .id = @intCast(try openAgain(self.dir_fd, z, flags)) };
     }
 
     fn open(p: *anyopaque, name: []const u8) Error!Handle {
@@ -461,14 +446,7 @@ pub const PosixStorageIo = struct {
         var buf: [name_max + 1]u8 = undefined;
         const z = try nameZ(&buf, name);
         const flags: c.O = .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true };
-        while (true) {
-            const fd = c.openat(self.dir_fd, z, flags, @as(c.mode_t, 0));
-            if (fd >= 0) return .{ .id = @intCast(fd) };
-            switch (c.errno(fd)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            }
-        }
+        return .{ .id = @intCast(try openAgain(self.dir_fd, z, flags)) };
     }
 
     fn close(_: *anyopaque, h: Handle) void {
@@ -504,7 +482,7 @@ pub const PosixStorageIo = struct {
         return switch (c.errno(rc)) {
             .NXIO => null,
             .INVAL, .OPNOTSUPP, .NOSYS, .SPIPE => off,
-            else => |e| errorOf(e),
+            else => |e| errorOfErrno(e),
         };
     }
 
@@ -520,8 +498,7 @@ pub const PosixStorageIo = struct {
             var st: Fstore = .{ .flags = 4, .posmode = 3, .offset = 0, .length = n, .bytesalloc = 0 };
             return again(c.fcntl, .{ fdOf(h), c.F.PREALLOCATE, &st });
         }
-        const end = c.lseek(fdOf(h), 0, c.SEEK.END);
-        if (end < 0) return error.Failed;
+        const end = std.math.cast(c.off_t, try fileSizeFd(fdOf(h))) orelse return error.Failed;
         return again(fallocate, .{ fdOf(h), linux_keep_size, end, n });
     }
 
@@ -544,7 +521,7 @@ pub const PosixStorageIo = struct {
             if (rc >= 0) return;
             switch (c.errno(rc)) {
                 .INTR => continue,
-                else => |e| return errorOf(e),
+                else => |e| return errorOfErrno(e),
             }
         }
         return error.Failed;
@@ -555,15 +532,7 @@ pub const PosixStorageIo = struct {
     extern "c" fn fallocate(fd: c.fd_t, mode: c_int, offset: c.off_t, len: c.off_t) c_int;
 
     fn syncDir(p: *anyopaque) Error!void {
-        const self = of(p);
-        while (true) {
-            const rc = if (is_darwin) c.fcntl(self.dir_fd, c.F.FULLFSYNC) else c.fsync(self.dir_fd);
-            if (rc != -1) return;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            }
-        }
+        return flushFd(of(p).dir_fd);
     }
 
     fn rename(p: *anyopaque, from: []const u8, to: []const u8) Error!void {
@@ -583,13 +552,7 @@ pub const PosixStorageIo = struct {
         const self = of(p);
         var a: [name_max + 1]u8 = undefined;
         var b: [name_max + 1]u8 = undefined;
-        const za = try nameZ(&a, from);
-        const zb = try nameZ(&b, to);
-        if (is_darwin) {
-            // CLONE_NOFOLLOW.
-            return again(clonefileat, .{ self.dir_fd, za, self.dir_fd, zb, @as(u32, 1) });
-        }
-        shareAt(self.dir_fd, za, zb) catch |err| switch (err) {
+        shareAt(self.dir_fd, try nameZ(&a, from), try nameZ(&b, to)) catch |err| switch (err) {
             error.NoSpace => return error.NoSpace,
             error.NotFound => return error.NotFound,
             error.AlreadyExists => return error.AlreadyExists,
@@ -626,7 +589,7 @@ pub const PosixStorageIo = struct {
         if (rc == 0) return true;
         return switch (c.errno(rc)) {
             .NOENT => false,
-            else => |e| errorOf(e),
+            else => |e| errorOfErrno(e),
         };
     }
 
@@ -650,10 +613,6 @@ pub const PosixStorageIo = struct {
             try out.add(name);
         }
         return error.Failed;
-    }
-
-    fn errorOf(e: c.E) Error {
-        return errorOfErrno(e);
     }
 };
 

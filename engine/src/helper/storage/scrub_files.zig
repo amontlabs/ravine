@@ -7,9 +7,8 @@
 //!   file another hard link still names. The fork makes its own host keys and signs in on its
 //!   own (`fork-identity`, `RavineLoginIsolation`'s `RemoveFile`);
 //! - the files on the orphan list or in the orphan file, open after their last name went, have
-//!   their blocks punched;
-//!   a file being truncated has those past its end punched. The list stays: the fork's kernel
-//!   finishes the deletions at mount and frees the blocks;
+//!   their blocks punched; a file being truncated has those past its end punched. The list stays:
+//!   the fork's kernel finishes the deletions at mount and frees the blocks;
 //! - every regular file is read in the order of its own blocks, so a token or a private key split
 //!   across blocks that are not next to each other on the disk is overwritten on every side.
 //!
@@ -322,9 +321,18 @@ pub const Fs = struct {
         }
     }
 
+    /// Punches every block of an orphan with no name left, and of one being truncated those past
+    /// its end.
+    fn punchOrphan(self: *Fs, inode: *const ext4.Inode) Error!void {
+        const from = if (inode.links == 0) 0 else inode.size / block_size + @intFromBool(inode.size % block_size != 0);
+        switch (inode.kind()) {
+            .file, .dir => try self.punchFrom(inode, from),
+            .link, .other => {},
+        }
+    }
+
     /// Punches the blocks of the files on the orphan list, then checks the orphan file and
-    /// punches those it names: all of a file with no name left, those past the end of a file
-    /// being truncated.
+    /// punches those it names.
     pub fn emptyOrphans(self: *Fs) Error!void {
         const seen = &self.orphans;
         var ino = self.lastOrphan();
@@ -338,11 +346,7 @@ pub const Fs = struct {
             if (!try self.allocated(ino)) return error.Orphans;
             const f = try self.load(ino, &raw);
             if (f.inode.mode == 0) return error.Orphans;
-            const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
-            switch (f.inode.kind()) {
-                .file, .dir => try self.punchFrom(&f.inode, from),
-                .link, .other => {},
-            }
+            try self.punchOrphan(&f.inode);
             // An orphan's next is kept in its deletion time.
             ino = f.inode.dtime;
         }
@@ -353,10 +357,11 @@ pub const Fs = struct {
     /// blocks of the files they name, as `emptyOrphans` does for the list. The orphan file is a
     /// regular file in use with a link, as mke2fs makes it, whose size is a whole number of
     /// blocks, at most `orphan_blocks_max`, each mapped from its first with no hole, each with the
-    /// magic and, on a checksummed filesystem, its own checksum. Only once all of that holds is it the orphan file that
-    /// `fileOrderPass` leaves alone. The orphan file is left as it is: the fork's kernel finishes
-    /// those deletions at mount. Its entries are written outside the journal, so one can still
-    /// name an inode whose deletion the journal replayed: a free inode is passed over.
+    /// magic and, on a checksummed filesystem, its own checksum. Only once all of that holds is it
+    /// the orphan file that `fileOrderPass` leaves alone. The orphan file is left as it is: the
+    /// fork's kernel finishes those deletions at mount. Its entries are written outside the
+    /// journal, so one can still name an inode whose deletion the journal replayed: a free inode
+    /// is passed over.
     fn checkOrphanFile(self: *Fs) Error!void {
         const ino = self.geo.orphan_ino;
         var raw: Block = undefined;
@@ -410,11 +415,7 @@ pub const Fs = struct {
             const f = try self.load(ino, &raw);
             if (f.inode.mode == 0) continue;
             try self.orphans.put(self.gpa, ino, {});
-            const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
-            switch (f.inode.kind()) {
-                .file, .dir => try self.punchFrom(&f.inode, from),
-                .link, .other => {},
-            }
+            try self.punchOrphan(&f.inode);
         }
     }
 
@@ -538,7 +539,8 @@ pub const Fs = struct {
         for (0..keep) |b| {
             stream.block(b).* = stream.block(done + b).*;
             stream.pblk[b] = stream.pblk[done + b];
-            // A block kept and already changed is written when it leaves.
+            // A block kept and changed is written now: the next window finds nothing in it to
+            // change again, and would not mark it.
             if (dirty[done + b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
         }
         stream.n = keep;

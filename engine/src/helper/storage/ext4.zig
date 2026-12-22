@@ -41,9 +41,6 @@ pub fn le32(b: []const u8, o: usize) u32 {
 pub fn le64(b: []const u8, o: usize) u64 {
     return std.mem.readInt(u64, b[o..][0..8], .little);
 }
-pub fn be16(b: []const u8, o: usize) u16 {
-    return std.mem.readInt(u16, b[o..][0..2], .big);
-}
 pub fn be32(b: []const u8, o: usize) u32 {
     return std.mem.readInt(u32, b[o..][0..4], .big);
 }
@@ -260,45 +257,12 @@ pub const Geo = struct {
         return .{ .block = self.groups[g].itable + off / block_size, .off = @intCast(off % block_size) };
     }
 
-    /// The first inode held in block `b`, when `b` is a block of an inode table. The tables lie
-    /// one after another (flex_bg) or each at the start of its group: both are found by a
-    /// division and checked, and any other layout by a walk of the groups.
-    pub fn itableInode(self: *const Geo, b: u64) ?u32 {
-        const per: u64 = block_size / self.inode_size;
-        var guess: [2]?u64 = .{ null, null };
-        if (self.groups.len > 0 and b >= self.groups[0].itable) guess[0] = (b - self.groups[0].itable) / self.itable_blocks;
-        if (b >= self.first_data) guess[1] = (b - self.first_data) / self.bpg;
-        for (0..guess.len + self.groups.len) |k| {
-            const gi: u64 = if (k < guess.len) guess[k] orelse continue else k - guess.len;
-            if (gi >= self.groups.len) continue;
-            const g = self.groups[@intCast(gi)];
-            if (b >= g.itable and b - g.itable < self.itable_blocks) return @intCast(gi * self.ipg + (b - g.itable) * per + 1);
-        }
-        return null;
-    }
-
     fn hasSuper(self: *const Geo, g: u32) bool {
         if (!self.sparse_super or g <= 1) return true;
         for ([_]u32{ 3, 5, 7 }) |base| {
             var p: u64 = base;
             while (p < g) p *= base;
             if (p == g) return true;
-        }
-        return false;
-    }
-
-    /// Whether `b` is the filesystem's own: a superblock or a copy, descriptors and the blocks
-    /// kept for them, a bitmap, an inode table.
-    pub fn isStaticMeta(self: *const Geo, b: u64) bool {
-        if (b < self.first_data) return true;
-        for (self.groups, 0..) |g, gi| {
-            const gn: u32 = @intCast(gi);
-            if (self.hasSuper(gn)) {
-                const start = self.first_data + @as(u64, gn) * self.bpg;
-                if (b >= start and b < start + 1 + self.gdt_blocks + self.reserved_gdt) return true;
-            }
-            if (b == g.bbitmap or b == g.ibitmap) return true;
-            if (b >= g.itable and b < g.itable + self.itable_blocks) return true;
         }
         return false;
     }
@@ -445,8 +409,9 @@ pub const Dirents = struct {
 /// A run of blocks.
 pub const Range = struct { start: u64, len: u64 };
 
-/// The blocks `Geo.isStaticMeta` names, as ranges in `out`, which holds `4 * ngroups + 1`:
-/// returns how many it wrote. They are in group order, neither sorted nor merged.
+/// The filesystem's own blocks (a superblock or a copy, descriptors and the blocks kept for them,
+/// the bitmaps, the inode tables), as ranges in `out`, which holds `4 * ngroups + 1`: returns how
+/// many it wrote. They are in group order, neither sorted nor merged.
 pub fn staticRanges(geo: *const Geo, out: []Range) usize {
     var n: usize = 0;
     if (out.len == 0) return 0;
