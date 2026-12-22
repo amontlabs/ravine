@@ -30,13 +30,15 @@ struct ServedEngine: Equatable, Sendable {
                 -*)
                   case "$starter$1" in
                     # On another machine, or under another root, the path is not this one's.
-                    sudo-R|sudo--chroot*|sudo-h|sudo--host*) return ;;
-                    systemd-run-H|systemd-run--host*|systemd-run-M|systemd-run--machine*) return ;;
+                    sudo-R*|sudo--chroot*|sudo-h*|sudo--host*) return ;;
+                    systemd-run-H*|systemd-run--host*|systemd-run-M*|systemd-run--machine*) return ;;
+                    systemd-run-pRoot[DI]*=*|systemd-run--property=Root[DI]*=*) return ;;
+                    systemd-run-p|systemd-run--property) case "$2" in Root[DI]*=*) return ;; esac; shift ;;
                     # Options whose value is the next word.
                     nice-n|nice--adjustment|env-u|env--unset|env-C|env--chdir) shift ;;
                     sudo-[ugpCDTrtU]|sudo--user|sudo--group|sudo--prompt|sudo--close-from|sudo--chdir) shift ;;
                     sudo--command-timeout|sudo--role|sudo--type|sudo--other-user) shift ;;
-                    systemd-run-[puE]|systemd-run--property|systemd-run--unit|systemd-run--setenv) shift ;;
+                    systemd-run-[uE]|systemd-run--unit|systemd-run--setenv) shift ;;
                     systemd-run--slice|systemd-run--description|systemd-run--uid|systemd-run--gid) shift ;;
                     systemd-run--nice|systemd-run--working-directory|systemd-run--service-type) shift ;;
                   esac

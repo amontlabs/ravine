@@ -384,6 +384,12 @@ import Testing
             ["\(usr)/sh -c exec \(old)/ravine-engine ; exec \(opt)/run"],
             ["\(usr)/nice -5 start \(old)/ravine-engine"], ["\(usr)/env start \(old)/ravine-engine"],
             ["\(usr)/systemd-run -M box \(old)/ravine-engine"], ["\(usr)/sudo -R /srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --user -Mbox \(old)/ravine-engine"], ["\(usr)/systemd-run -Hbox \(old)/ravine-engine"],
+            ["\(usr)/sudo -hbox \(old)/ravine-engine"], ["\(usr)/sudo -R/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -p RootDirectory=/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -pRootImage=/srv.raw \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --property=RootDirectory=/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --property RootImage=/srv.raw \(old)/ravine-engine"],
             ["\(usr)/start-ravine"], ["\(usr)/nice -n 5 ravine-engine"], ["\(usr)/sh -c \(opt)/run"], [],
             ["\(usr)/sh -c \(opt)/ravine-engine || \(old)/ravine-engine"], ["\(opt)/ravine-engine", "\(old)/ravine-engine"],
         ] {
