@@ -12,15 +12,14 @@
 //!    program's token (its prefix and the token characters after it, `scrub_tokens.zig`) and
 //!    every PEM private key
 //!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
-//!    also when it runs from one block into another that is not next to it on the disk;
-//!    A token in the name of a file, in a link's target held in its inode, or in an extended
-//!    attribute is overwritten with letters instead, and the checksum over it written again: zeros
-//!    are no name, and a wrong checksum makes the fork's kernel refuse the folder and turn the
-//!    disk read-only;
+//!    also when it runs from one block into another that is not next to it on the disk.
+//!    The names in folders, the targets of links and extended attributes are scrubbed by their own
+//!    form (`scrub_names.zig`): no name is rewritten, and every checksum that held is written
+//!    again;
 //! 5. every block a group's bitmap marks free is punched: an earlier version of a login file,
 //!    written new and renamed over, stays in freed blocks;
-//! 6. the whole disk is read in its own order for the same tokens and keys: metadata, and blocks
-//!    no file names.
+//! 6. the whole disk is read in its own order for the same tokens and keys, but for the blocks of
+//!    names scrubbed in 4: other metadata, and blocks no file names.
 //!
 //! A group whose blocks were never initialized (`BLOCK_UNINIT`) never held a file's block on a
 //! main the guest did not forge; a guest that sets the flag over blocks holding data keeps them
@@ -106,7 +105,7 @@ pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, token
     where.enter(.free_blocks);
     try punchFree(s, h, &geo, &clean);
     where.enter(.whole_disk);
-    try overwriteTokens(gpa, s, h, size, tokens, &clean);
+    try overwriteTokens(gpa, s, h, size, tokens, &clean, &fs.kept);
 }
 
 /// The journal's blocks, read when the replay first asks for each and kept in non-moving contiguous
@@ -356,7 +355,8 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, clean: *std.D
 
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names. Skips sparse holes (`nextData`)
-/// and interior file/punched blocks already proven clean (`clean`).
+/// and interior file/punched blocks already proven clean (`clean`). A block of `kept` holds names and
+/// is scrubbed already: the pass reads nothing of it, and what comes before it ends there.
 fn overwriteTokens(
     gpa: std.mem.Allocator,
     s: StorageIo,
@@ -364,6 +364,7 @@ fn overwriteTokens(
     size: u64,
     tokens: []const []const u8,
     clean: ?*const std.DynamicBitSetUnmanaged,
+    kept: *const std.DynamicBitSetUnmanaged,
 ) Error!void {
     const chunk_blocks = 256;
     const chunk = chunk_blocks * block_size;
@@ -373,6 +374,15 @@ fn overwriteTokens(
     var carry: files.Carry = .{};
     var at: u64 = 0;
     while (at < size) {
+        // Where the next block of names is, as far as this turn reads.
+        const near: usize = @intCast(@min(@as(u64, kept.bit_length), at / block_size + buf.len / block_size + 1));
+        var stop_block: usize = @intCast(at / block_size);
+        while (stop_block < near and !kept.isSet(stop_block)) stop_block += 1;
+        const stop = if (stop_block < near) @min(size, @as(u64, stop_block) * block_size) else size;
+        if (stop == at) {
+            at += block_size;
+            continue;
+        }
         if (!carry.active) {
             if (clean) |c| {
                 var b: usize = @intCast(at / block_size);
@@ -390,7 +400,7 @@ fn overwriteTokens(
                 continue;
             }
         }
-        var span: u64 = @min(chunk, size - at);
+        var span: u64 = @min(chunk, stop - at);
         if (!carry.active) if (clean) |c| {
             const start_b: usize = @intCast(at / block_size);
             const max_b: usize = @intCast(@min(@as(u64, c.bit_length), (at + span) / block_size));
@@ -408,13 +418,13 @@ fn overwriteTokens(
                 }
             }
         };
-        const want_len: usize = @intCast(@min(@as(u64, buf.len), @min(size - at, span + pem_max)));
+        const want_len: usize = @intCast(@min(@as(u64, buf.len), @min(stop - at, span + pem_max)));
         const got = try s.pread(h, buf[0..want_len], at);
         if (got == 0) break;
         const starts: usize = @intCast(@min(@as(u64, got), span));
         const dirty_blocks = (got + block_size - 1) / block_size;
         @memset(dirty[0..dirty_blocks], false);
-        const final = at + got >= size;
+        const final = at + got >= stop;
         // A token or key is found where it starts: in this chunk, read whole with what follows.
         if (try files.scrubWindow(buf[0..got], starts, tokens, dirty[0..dirty_blocks], &carry, final)) {
             try writeDirty(s, h, buf[0..got], at, dirty[0..dirty_blocks]);
@@ -462,6 +472,7 @@ const testing = std.testing;
 test {
     _ = @import("scrub_fuzz_test.zig");
     _ = @import("scrub_links_test.zig");
+    _ = @import("scrub_names_test.zig");
 }
 const image = @import("image.zig");
 
@@ -1300,7 +1311,7 @@ test "the pass over the disk writes back only the blocks it changed" {
     @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
     try s.pwrite(h, bytes, 0);
     try s.fullsync(h);
-    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null);
+    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null, &.{});
     var written: usize = 0;
     for (sim.pending.items) |ch| switch (ch) {
         .write => |w| {
@@ -1457,49 +1468,6 @@ test "bytes that only start like a token are left as they are, and a token goes 
     try testing.expectEqualSlices(u8, chance, out[30 * block_size ..][0..chance.len]);
     try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
     try testing.expectEqualStrings("\x00after", out[30 * block_size + chance.len + 41 ..][0..6]);
-}
-
-test "a file, a link and an attribute named like a token leave every checksum whole" {
-    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
-    defer sim.deinit();
-    const d = try testImage();
-    defer testing.allocator.free(d);
-    try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "app");
-    try image.makeFile(d, 14, 41, 40, "keep.txt", "kept");
-    try image.makeFile(d, 15, 42, 40, "task-admin-list.tsx", "a page");
-    try image.makeLink(d, 16, 40, "page", "task-admin-list.tsx", 0);
-    try image.makeFile(d, 17, 43, 40, "last.txt", "last");
-    // An attribute of file 14, in its inode and in a block of its own.
-    @memcpy(inodeBytes(d, 14)[200..][0..20], "sk-admin-0123456789a");
-    std.mem.writeInt(u32, inodeBytes(d, 17)[104..108], 44, .little);
-    image.setBlockUsed(d, 44, true);
-    const attributes = d[44 * block_size ..][0..block_size];
-    @memset(attributes, 0);
-    std.mem.writeInt(u32, attributes[0..4], 0xEA02_0000, .little);
-    @memcpy(attributes[4000..][0..20], "sk-admin-0123456789a");
-    image.sealChecksums(d);
-    const seed = meta_csum.seed(d[1024..2048]);
-    addDirTail(d, 40);
-    const dir_seed = meta_csum.inodeSeed(seed, 13, 1);
-    meta_csum.sealDirBlock(dir_seed, d[40 * block_size ..][0..block_size]);
-    meta_csum.sealAttributes(seed, 44, attributes);
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(d[1024..2048]);
-    const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &login_token_prefixes));
-    defer testing.allocator.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "sk-admin-") == null);
-    const block = out[40 * block_size ..][0..block_size];
-    try testing.expect(meta_csum.dirBlockOk(dir_seed, block));
-    try testing.expect(meta_csum.attributesOk(seed, 44, out[44 * block_size ..][0..block_size]));
-    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
-    // Every name is there, each a name a program can read, and each leads to its file.
-    var it: ext4.Dirents = .{ .block = block };
-    for ([_]u32{ 14, 15, 16, 17 }) |ino| {
-        const e = (try it.next()) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(ino, e.ino);
-        for (e.name) |ch| try testing.expect(std.ascii.isPrint(ch));
-    }
-    try testing.expect(std.mem.indexOfScalar(u8, inodeBytes(out, 16)[40..][0.."task-admin-list.tsx".len], 0) == null);
 }
 
 test "a folder elsewhere on the disk whose blocks cannot be read does not refuse the fork" {

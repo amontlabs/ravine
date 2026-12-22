@@ -21,6 +21,7 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
+const names = @import("scrub_names.zig");
 const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
 
 const StorageIo = io_mod.StorageIo;
@@ -61,12 +62,12 @@ const name_max = 255;
 /// The flag of an inode that counts its blocks in blocks of the filesystem, not of 512 bytes.
 const huge_file_flag = 0x40000;
 pub const root_ino = 2;
-/// The first four bytes of a block of extended attributes.
-const attributes_magic = 0xEA020000;
+/// The flag of a directory with an index.
+const index_flag = 0x1000;
 /// The lowest number ext4 gives the first inode of a file: those before are its own.
 const first_ino_min = 11;
 
-pub const Error = io_mod.Error || ext4.Error || error{
+pub const Error = io_mod.Error || ext4.Error || names.Error || error{
     OutOfMemory,
     TooMany,
     /// The orphan list loops, names no inode, or is longer than any filesystem's; or the orphan
@@ -75,8 +76,6 @@ pub const Error = io_mod.Error || ext4.Error || error{
     /// The links on the paths of logins and host keys make the scrub read more than
     /// `linked_blocks_max` blocks.
     Links,
-    /// A private key with no end runs past `pem_cap`.
-    Pem,
     /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
     /// wrong one: the scrub does not seal what it cannot trust.
     Checksum,
@@ -167,6 +166,8 @@ pub const Fs = struct {
     orphan_file: u32 = 0,
     /// The blocks the files read so far say they hold (`count`).
     held: u64 = 0,
+    /// The blocks of names, targets and attributes: scrubbed by their own form, and by nothing else.
+    kept: std.DynamicBitSetUnmanaged,
     /// What the scrub is at.
     where: *Where,
     /// The directory blocks read, and those of them read past a link.
@@ -176,6 +177,8 @@ pub const Fs = struct {
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8, where: *Where) Error!Fs {
         const exts = try gpa.alloc(ext4.Extent, file_extents_max);
         errdefer gpa.free(exts);
+        const tree = try gpa.alloc(u64, file_tree_max);
+        errdefer gpa.free(tree);
         return .{
             .gpa = gpa,
             .s = s,
@@ -185,8 +188,9 @@ pub const Fs = struct {
             .sums = meta_csum.metadataCsum(sb),
             .seed = meta_csum.seed(sb),
             .exts = exts,
-            .tree = try gpa.alloc(u64, file_tree_max),
+            .tree = tree,
             .sb = sb[0..1024].*,
+            .kept = try .initEmpty(gpa, @intCast(geo.blocks_count)),
             .where = where,
         };
     }
@@ -194,6 +198,7 @@ pub const Fs = struct {
     pub fn deinit(self: *Fs) void {
         self.gpa.free(self.exts);
         self.gpa.free(self.tree);
+        self.kept.deinit(self.gpa);
         self.orphans.deinit(self.gpa);
     }
 
@@ -401,27 +406,36 @@ pub const Fs = struct {
         };
     }
 
-    /// The target of link `inode`, whose bytes are `bytes`: in the inode when the link holds no
-    /// block but that of its extended attributes, else at the start of its first block, read into
-    /// `held`.
-    fn linkTarget(self: *Fs, inode: *const ext4.Inode, bytes: []const u8, held: *Block) Error![]const u8 {
+    /// Whether the target of link `inode`, whose bytes are `bytes`, lies in the inode: the link holds
+    /// no block but that of its extended attributes.
+    fn targetInInode(inode: *const ext4.Inode, bytes: []const u8) bool {
         const sectors = ext4.le32(bytes, 28) | @as(u64, ext4.le16(bytes, 116)) << 32;
         const attributes = ext4.le32(bytes, 104) | @as(u64, ext4.le16(bytes, 118)) << 32;
         const own = sectors * @as(u64, if (inode.flags & huge_file_flag != 0) block_size / 512 else 1);
-        const in_inode = own == @as(u64, if (attributes != 0) block_size / 512 else 0);
+        return own == @as(u64, if (attributes != 0) block_size / 512 else 0);
+    }
+
+    /// The first block of link `inode`, which holds its target.
+    fn targetBlock(self: *Fs, inode: *const ext4.Inode) Error!u64 {
+        const b: u64 = if (inode.flags & ext4.extents_flag != 0) mapped: {
+            const exts = try self.extentsOf(inode);
+            if (exts.len == 0 or exts[0].lblk != 0) return error.Dirent;
+            break :mapped exts[0].pblk;
+        } else ext4.le32(&inode.iblock, 0);
+        if (b == 0) return error.Dirent;
+        if (!self.geo.within(b, 1)) return error.Extent;
+        return b;
+    }
+
+    /// The target of link `inode`, whose bytes are `bytes`; one held in a block is read into `held`.
+    fn linkTarget(self: *Fs, inode: *const ext4.Inode, bytes: []const u8, held: *Block) Error![]const u8 {
+        const in_inode = targetInInode(inode, bytes);
         if (inode.size == 0 or inode.size > @as(u64, if (in_inode) target_in_inode_max else target_in_block_max)) return error.Dirent;
         if (inode.flags & ext4.inline_flag != 0) return error.Dirent;
         const size: usize = @intCast(inode.size);
-        const target = if (in_inode) inode.iblock[0..size] else held: {
-            const b: u64 = if (inode.flags & ext4.extents_flag != 0) mapped: {
-                const exts = try self.extentsOf(inode);
-                if (exts.len == 0 or exts[0].lblk != 0) return error.Dirent;
-                break :mapped exts[0].pblk;
-            } else ext4.le32(&inode.iblock, 0);
-            if (b == 0) return error.Dirent;
-            if (!self.geo.within(b, 1)) return error.Extent;
-            try self.reader.get(b, held);
-            break :held held[0..size];
+        const target = if (in_inode) inode.iblock[0..size] else in_block: {
+            try self.reader.get(try self.targetBlock(inode), held);
+            break :in_block held[0..size];
         };
         if (std.mem.indexOfScalar(u8, target, 0) != null) return error.Dirent;
         return target;
@@ -678,115 +692,189 @@ pub const Fs = struct {
     /// key in it, also those that run from one block into another wherever on the disk the two
     /// lie. It runs before the pass over the disk in its own order, which would cut a token at the
     /// end of a block and leave its rest in the file's next block. Interior blocks of contiguous
-    /// extents (`len > look_blocks`) are marked in `clean` so the physical pass can skip them.
+    /// extents (`len > look_blocks`) are marked in `clean` so the physical pass can skip them. The
+    /// blocks that hold names, targets and attributes are scrubbed as `scrub_names.zig` says, and
+    /// marked in `kept`: the physical pass, which cannot tell a name from other bytes, stops there.
     pub fn fileOrderPass(self: *Fs, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
         var bitmap: Block = undefined;
         var raw: Block = undefined;
-        var cached_blk: ?u64 = null;
         const stream = try self.gpa.create(Stream);
         defer self.gpa.destroy(stream);
+        const per = block_size / self.geo.inode_size;
         for (self.geo.groups, 0..) |g, gi| {
             if (g.flags & ext4.bg_inode_uninit != 0) continue;
             try self.reader.get(g.ibitmap, &bitmap);
-            for (0..self.geo.ipg) |i| {
-                if (bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) == 0) continue;
-                const ino: u32 = @intCast(gi * self.geo.ipg + i + 1);
-                // The orphan file, once checked whole, holds inode numbers under a checksum and no
-                // token: its blocks are not rewritten.
-                if (ino == self.orphan_file) continue;
-                const loc = try self.geo.inodeLoc(ino);
-                if (cached_blk != loc.block) {
-                    try self.reader.get(loc.block, &raw);
-                    cached_blk = loc.block;
+            for (0..self.geo.ipg / per) |k| {
+                var live: std.StaticBitSet(block_size / 128) = .empty;
+                for (0..per) |i| {
+                    const bit = k * per + i;
+                    if (bitmap[bit / 8] & (@as(u8, 1) << @intCast(bit % 8)) != 0) live.set(i);
                 }
-                const bytes = raw[loc.off..][0..self.geo.inode_size];
-                const inode = try ext4.Inode.parse(bytes);
-                if (!inode.inUse()) continue;
-                self.where.ino = ino;
-                if (try self.maskInode(ino, &inode, bytes, tokens)) try self.s.pwrite(self.h, &raw, loc.block * block_size);
-                switch (inode.kind()) {
-                    .file => {},
-                    .dir => {
-                        try self.maskNames(ino, &inode, tokens);
-                        continue;
-                    },
-                    .link, .other => continue,
+                if (live.count() == 0) continue;
+                try self.reader.get(g.itable + k, &raw);
+                for (0..per) |i| {
+                    if (live.isSet(i) and !(try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size])).inUse()) live.unset(i);
                 }
-                stream.n = 0;
-                stream.carry = .{};
-                stream.next = 0;
-                if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
-                    try self.blockMapPass(stream, tokens, &inode.iblock);
-                    try self.flush(stream, tokens, true);
-                } else {
-                    const exts = try self.extentsOf(&inode);
-                    for (exts) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
-                    try self.flush(stream, tokens, true);
-                    if (clean) |c| {
-                        for (exts) |e| {
-                            if (e.len <= look_blocks) continue;
-                            if (e.pblk >= c.bit_length) continue;
-                            const end = @min(c.bit_length, @as(usize, @intCast(e.pblk + (e.len - look_blocks))));
-                            c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
-                        }
+                // Blocks with no inode in use hold no name.
+                if (live.count() == 0) continue;
+                const first: u32 = @intCast(gi * self.geo.ipg + k * per + 1);
+                try self.scrubInodes(g.itable + k, &raw, first, &live, tokens);
+                for (0..per) |i| {
+                    if (!live.isSet(i)) continue;
+                    const ino = first + @as(u32, @intCast(i));
+                    // The orphan file, once checked whole, holds inode numbers under a checksum and
+                    // no token: its blocks are not rewritten.
+                    if (ino == self.orphan_file) continue;
+                    self.where.ino = ino;
+                    const inode = try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size]);
+                    switch (inode.kind()) {
+                        .file => try self.scrubFile(stream, &inode, tokens, clean),
+                        .dir => try self.scrubFolder(ino, &inode, tokens),
+                        .link, .other => {},
                     }
                 }
             }
         }
     }
 
-    /// Masks the tokens in what inode `ino`, whose bytes are `bytes`, holds besides its data: a
-    /// link's target and extended attributes in the inode, and those in a block of their own, which
-    /// is written. Returns whether `bytes` changed. Like every mask, it writes a checksum again only
-    /// where the one before it held: the kernel refuses the others already.
-    fn maskInode(self: *Fs, ino: u32, inode: *const ext4.Inode, bytes: []u8, tokens: []const []const u8) Error!bool {
-        const attributes = ext4.le32(bytes, 104) | if (self.geo.feature_incompat & ext4.incompat_64bit != 0) @as(u64, ext4.le16(bytes, 118)) << 32 else 0;
-        if (attributes != 0 and self.geo.within(attributes, 1)) {
-            var block: Block = undefined;
-            try self.reader.get(attributes, &block);
-            const whole = !self.sums or meta_csum.attributesOk(self.seed, attributes, &block);
-            if (ext4.le32(&block, 0) == attributes_magic and maskTokens(block[32..], tokens, null)) {
-                if (self.sums and whole) meta_csum.sealAttributes(self.seed, attributes, &block);
-                try self.s.pwrite(self.h, &block, attributes * block_size);
+    /// Overwrites the tokens and keys in the data of regular file `inode`.
+    fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
+        stream.n = 0;
+        stream.carry = .{};
+        stream.next = 0;
+        if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
+            try self.blockMapPass(.{ .file = stream }, tokens, &inode.iblock);
+            return self.flush(stream, tokens, true);
+        }
+        const exts = try self.extentsOf(inode);
+        for (exts) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
+        try self.flush(stream, tokens, true);
+        if (clean) |c| {
+            for (exts) |e| {
+                if (e.len <= look_blocks) continue;
+                if (e.pblk >= c.bit_length) continue;
+                const end = @min(c.bit_length, @as(usize, @intCast(e.pblk + (e.len - look_blocks))));
+                c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
             }
         }
-        const whole = self.sums and meta_csum.inodeOk(self.seed, ino, bytes);
+    }
+
+    /// Scrubs block `b` of the inode table, whose bytes are `raw` and whose first inode is `first`:
+    /// the target and the attributes of each inode in use (`live`), with those kept in blocks of
+    /// their own, and the whole of the others. Every checksum that held is written again.
+    fn scrubInodes(self: *Fs, b: u64, raw: *Block, first: u32, live: *const std.StaticBitSet(block_size / 128), tokens: []const []const u8) Error!void {
+        const size = self.geo.inode_size;
+        const per = block_size / size;
+        const before = raw.*;
+        var changed = false;
+        var i: usize = 0;
+        // Each turn goes past an inode in use, or past a run of the others.
+        while (i < per) {
+            var end = i + 1;
+            if (live.isSet(i)) {
+                self.where.ino = first + @as(u32, @intCast(i));
+                if (try self.scrubInode(raw[i * size ..][0..size], tokens)) changed = true;
+            } else {
+                while (end < per and !live.isSet(end)) end += 1;
+                if (try names.erase(raw[i * size .. end * size], tokens)) changed = true;
+            }
+            i = end;
+        }
+        self.kept.set(@intCast(b));
+        if (!changed) return;
+        if (self.sums) for (0..per) |k| {
+            const ino = first + @as(u32, @intCast(k));
+            const was = before[k * size ..][0..size];
+            const is = raw[k * size ..][0..size];
+            if (!std.mem.eql(u8, was, is) and meta_csum.inodeOk(self.seed, ino, was)) meta_csum.sealInode(self.seed, ino, is);
+        };
+        try self.s.pwrite(self.h, raw, b * block_size);
+    }
+
+    /// Scrubs what the inode of bytes `bytes`, in use, holds besides its data; returns whether they
+    /// changed.
+    fn scrubInode(self: *Fs, bytes: []u8, tokens: []const []const u8) Error!bool {
+        const inode = try ext4.Inode.parse(bytes);
+        const attributes = self.attributesBlock(bytes);
+        if (attributes != 0 and self.geo.within(attributes, 1)) try self.scrubAttributes(attributes, tokens);
         var changed = false;
         switch (inode.kind()) {
-            .link => if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0 and inode.size <= target_in_inode_max) {
-                changed = maskTokens(bytes[40..][0..@intCast(inode.size)], tokens, null);
+            .link => if (inode.flags & ext4.inline_flag == 0) {
+                if (targetInInode(&inode, bytes)) {
+                    const size: usize = if (inode.size <= target_in_inode_max) @intCast(inode.size) else 0;
+                    changed = try names.scrubTarget(bytes[40..100], size, tokens);
+                } else try self.scrubTarget(&inode, tokens);
             },
             .file, .dir, .other => {},
         }
         if (bytes.len > 128) {
             const from = 128 + @as(usize, ext4.le16(bytes, 128));
-            if (from < bytes.len and maskTokens(bytes[from..], tokens, null)) changed = true;
+            if (from < bytes.len and try names.scrubAttributes(bytes[from..], .in_inode, tokens)) changed = true;
         }
-        if (changed and whole) meta_csum.sealInode(self.seed, ino, bytes);
         return changed;
     }
 
-    /// Masks the tokens in the names of directory `ino`, and those names removed left between its
-    /// entries. A directory whose blocks cannot be found is left to the pass over the disk.
-    fn maskNames(self: *Fs, ino: u32, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
-        if (inode.flags & ext4.extents_flag == 0) return;
-        const dir_seed = meta_csum.inodeSeed(self.seed, ino, inode.generation);
+    /// The block of the attributes of the inode of bytes `bytes`, 0 for none.
+    fn attributesBlock(self: *const Fs, bytes: []const u8) u64 {
+        const high = if (self.geo.feature_incompat & ext4.incompat_64bit != 0) @as(u64, ext4.le16(bytes, 118)) << 32 else 0;
+        return ext4.le32(bytes, 104) | high;
+    }
+
+    /// Scrubs block `b` of attributes, which many files may share: once.
+    fn scrubAttributes(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
+        if (self.kept.isSet(@intCast(b))) return;
         var block: Block = undefined;
-        const exts = self.extentsOf(inode) catch |err| switch (err) {
+        try self.reader.get(b, &block);
+        const whole = self.sums and meta_csum.attributesOk(self.seed, b, &block);
+        const changed = try names.scrubAttributes(&block, .in_block, tokens);
+        self.kept.set(@intCast(b));
+        if (!changed) return;
+        if (whole) meta_csum.sealAttributes(self.seed, b, &block);
+        try self.s.pwrite(self.h, &block, b * block_size);
+    }
+
+    /// Scrubs the block that holds the target of link `inode`. One that cannot be found is left to
+    /// the pass over the disk: the kernel reads no target there.
+    fn scrubTarget(self: *Fs, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
+        if (inode.size == 0 or inode.size > target_in_block_max) return;
+        const b = self.targetBlock(inode) catch |err| switch (err) {
+            error.Extent, error.Dirent => return,
+            else => |e| return e,
+        };
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        const changed = try names.scrubTarget(&block, @intCast(inode.size), tokens);
+        self.kept.set(@intCast(b));
+        if (changed) try self.s.pwrite(self.h, &block, b * block_size);
+    }
+
+    /// Scrubs the blocks of directory `ino`. Those that cannot be found are left to the pass over
+    /// the disk: the kernel reads no name there.
+    fn scrubFolder(self: *Fs, ino: u32, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
+        if (inode.flags & ext4.inline_flag != 0) return;
+        const folder: Folder = .{ .seed = meta_csum.inodeSeed(self.seed, ino, inode.generation), .indexed = inode.flags & index_flag != 0 };
+        self.eachFolderBlock(folder, inode, tokens) catch |err| switch (err) {
             error.Extent => return,
             else => |e| return e,
         };
-        for (exts) |e| {
-            for (0..e.len) |k| {
-                const b = e.pblk + k;
-                try self.reader.get(b, &block);
-                if (scanFirst(&block, block_size, block_size, tokens).tok == null) continue;
-                const whole = self.sums and meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(dir_seed, &block);
-                if (!maskEntries(&block, tokens)) continue;
-                if (whole) meta_csum.sealDirBlock(dir_seed, &block);
-                try self.s.pwrite(self.h, &block, b * block_size);
-            }
+    }
+
+    fn eachFolderBlock(self: *Fs, folder: Folder, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
+        if (inode.flags & ext4.extents_flag == 0) return self.blockMapPass(.{ .folder = folder }, tokens, &inode.iblock);
+        for (try self.extentsOf(inode)) |e| {
+            for (0..e.len) |k| try self.scrubFolderBlock(folder, e.pblk + k, tokens);
         }
+    }
+
+    fn scrubFolderBlock(self: *Fs, folder: Folder, b: u64, tokens: []const []const u8) Error!void {
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        const whole = self.sums and meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(folder.seed, &block);
+        const changed = try names.scrubFolder(&block, folder.indexed, tokens, &self.where.ino);
+        self.kept.set(@intCast(b));
+        if (!changed) return;
+        if (whole) meta_csum.sealDirBlock(folder.seed, &block);
+        try self.s.pwrite(self.h, &block, b * block_size);
     }
 
     /// Puts block `pblk`, the file's logical block `lblk`, in `stream`, after the blocks before it
@@ -825,8 +913,8 @@ pub const Fs = struct {
     /// blocks are fed, and one that is an index block of the file fails, so no index block is
     /// ever scanned or rewritten as data. A pointer past the filesystem fails, and so does a walk
     /// that reads more than `block_map_max` blocks in all, so a tree forged huge ends.
-    fn blockMapPass(self: *Fs, stream: *Stream, tokens: []const []const u8, iblock: *const [60]u8) Error!void {
-        var map: BlockMap = .{ .fs = self, .stream = stream, .tokens = tokens };
+    fn blockMapPass(self: *Fs, sink: Sink, tokens: []const []const u8, iblock: *const [60]u8) Error!void {
+        var map: BlockMap = .{ .fs = self, .sink = sink, .tokens = tokens };
         defer map.indexes.deinit(self.gpa);
         for (1..4) |depth| try map.collect(ext4.le32(iblock, 44 + 4 * depth), @intCast(depth));
         for (0..12) |i| try map.data(i, ext4.le32(iblock, 4 * i));
@@ -889,10 +977,20 @@ const block_map_max = 65536;
 /// The pointers in one index block.
 const pointers = block_size / 4;
 
+/// A directory as its blocks are scrubbed.
+const Folder = struct {
+    /// Of the checksum of each block.
+    seed: u32,
+    indexed: bool,
+};
+
+/// Where the data blocks of a block map go.
+const Sink = union(enum) { file: *Stream, folder: Folder };
+
 /// One walk of a block map, and its count of blocks read.
 const BlockMap = struct {
     fs: *Fs,
-    stream: *Stream,
+    sink: Sink,
     tokens: []const []const u8,
     read: u32 = 0,
     /// The file's index blocks, single, double and triple.
@@ -921,7 +1019,10 @@ const BlockMap = struct {
         if (blk == 0) return;
         if (w.indexes.contains(blk)) return error.Extent;
         try w.take(blk);
-        try w.fs.feed(w.stream, w.tokens, lblk, blk);
+        switch (w.sink) {
+            .file => |stream| try w.fs.feed(stream, w.tokens, lblk, blk),
+            .folder => |folder| try w.fs.scrubFolderBlock(folder, blk, w.tokens),
+        }
     }
 
     /// The tree of index block `blk`, `depth` levels above the data, from logical block `lblk`.
@@ -1019,7 +1120,7 @@ const pem_body_look = 128;
 /// Programs and Python's compiled files hold the markers with no key after them: a NUL or a quote
 /// after the header, or binary bytes where the body would be. A key once started is wiped through
 /// its end line whatever its later lines hold.
-fn pemStart(window: []const u8, i: usize) bool {
+pub fn pemStart(window: []const u8, i: usize) bool {
     const tail = "PRIVATE KEY-----";
     const label = i + "-----BEGIN ".len;
     const t = std.mem.indexOfPos(u8, window[0..@min(window.len, i + pem_line)], label, tail) orelse return false;
@@ -1202,54 +1303,6 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
     }
     if (first.pem) |pem_at| {
         if (try wipePemsFrom(window, starts, pem_at, dirty, carry, final)) any = true;
-    }
-    return any;
-}
-
-/// Writes letters over each token in `bytes`, which stay the text of a name or a value; returns
-/// whether there was one. With `ino`, the token's last characters are that number, so that two files
-/// of one folder whose names held a token keep two names.
-fn maskTokens(bytes: []u8, tokens: []const []const u8, ino: ?u32) bool {
-    var any = false;
-    for (tokens) |t| {
-        var at: usize = 0;
-        // Each turn looks at one place the prefix is at, past the last.
-        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| {
-            const end = tokenEnd(bytes, i, t) orelse {
-                at = i + 1;
-                continue;
-            };
-            @memset(bytes[i..end], 'x');
-            if (ino) |n| {
-                var left = n;
-                var d = end;
-                while (left != 0 and d > i) : (left /= 10) {
-                    d -= 1;
-                    bytes[d] = '0' + @as(u8, @intCast(left % 10));
-                }
-            }
-            any = true;
-            at = end;
-        }
-    }
-    return any;
-}
-
-/// Masks the tokens in the names of directory block `block`, and in what lies between its entries; returns whether there was one. It stops where an entry cannot be read.
-fn maskEntries(block: *Block, tokens: []const []const u8) bool {
-    var any = false;
-    var at: usize = 0;
-    // Each entry is at least 8 bytes.
-    for (0..block_size / 8) |_| {
-        if (at + 8 > block_size) break;
-        const ino = ext4.le32(block, at);
-        const rec = ext4.le16(block, at + 4);
-        const len: usize = if (ino == 0) 0 else block[at + 6];
-        if (rec < 8 or at + rec > block_size or 8 + len > rec) break;
-        if (maskTokens(block[at + 8 ..][0..len], tokens, ino)) any = true;
-        const rest = block[at + 8 + len .. at + rec];
-        if (maskTokens(rest, tokens, null)) any = true;
-        at += rec;
     }
     return any;
 }

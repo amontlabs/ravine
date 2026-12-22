@@ -180,6 +180,7 @@ fn scrubReason(err: Error) []const u8 {
         error.Inode => "a name that leads to no file",
         error.Unreadable => "a block cannot be read",
         error.Checksum => "a wrong checksum",
+        error.KeyInName => "a file, a link or an attribute whose name holds a whole key: rename it",
         error.Pem => "a private key that starts and never ends",
         error.Orphans => "a broken list of deleted files",
         error.Journal => "a journal that cannot be replayed",
@@ -220,16 +221,16 @@ fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
 pub const log_line_max = 2048;
 
 /// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. When it is not made, a
-/// line in `log` says why, with nothing in it of the disk's text.
-pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, log: *std.Io.Writer) Error!void {
+/// line in `why` says at which step and for what reason, with nothing in it of the disk's text.
+pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, why: *std.Io.Writer) Error!void {
     var job = Job.start(store, source, id, tokens) catch |err| {
-        log.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
+        why.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
             // The line is cut where the writer's room ends.
             error.WriteFailed => {},
         };
         return err;
     };
-    job.log = log;
+    job.log = why;
     for (0..std.enums.values(Step).len) |_| {
         if (job.isMade()) return;
         try job.advance(store);

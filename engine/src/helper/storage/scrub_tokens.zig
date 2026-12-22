@@ -127,6 +127,69 @@ fn lineEnd(b: []const u8) ?usize {
     return if (std.mem.startsWith(u8, b, "\n")) 1 else null;
 }
 
+/// Whether `text` holds a whole key of a known program, by the length and the characters of the
+/// keys it gives. A name of words that only starts like one holds none.
+pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
+    for (tokens) |t| {
+        var at: usize = 0;
+        // Each turn looks at one place the prefix is at, past the last.
+        while (std.mem.indexOfPos(u8, text, at, t)) |i| : (at = i + 1) {
+            if (isKey(text, i, t)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether what follows prefix `t` at `i` makes a whole key. Of a prefix that is none of the known
+/// programs', any token is one.
+fn isKey(text: []const u8, i: usize, t: []const u8) bool {
+    const rest = text[i + t.len ..];
+    // The characters of base64 as an address writes it: no dot.
+    const dense = rest[0 .. std.mem.indexOfNone(u8, rest, letters ++ capitals ++ digits ++ "-_") orelse rest.len];
+    const is = struct {
+        fn any(prefix: []const u8, of: []const []const u8) bool {
+            for (of) |o| if (std.mem.eql(u8, prefix, o)) return true;
+            return false;
+        }
+    }.any;
+    if (is(t, &.{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" })) {
+        if (plain(dense) >= 36) return true;
+        // An app's token of its number and a signed text, since 2026.
+        const number = std.mem.indexOfNone(u8, dense, digits) orelse return false;
+        return number > 0 and std.mem.startsWith(u8, dense[number..], "_eyJ");
+    }
+    if (is(t, &.{"github_pat_"})) return plain(dense) == 22 and dense.len > 23 and dense[22] == '_' and plain(dense[23..]) >= 59;
+    if (is(t, &.{"glpat-"})) return dense.len >= 20 and std.mem.indexOfAny(u8, dense, capitals ++ digits) != null;
+    if (is(t, &.{"sk-ant-"})) {
+        // The kind of key and its version: `api03-`, `oat01-`.
+        const kind = std.mem.indexOfScalar(u8, dense, '-') orelse return false;
+        return kind >= 3 and std.ascii.isDigit(dense[kind - 1]) and std.ascii.isDigit(dense[kind - 2]) and dense.len - kind > 80;
+    }
+    if (is(t, &.{ "sk-proj-", "sk-svcacct-", "sk-admin-" })) {
+        // "OpenAI" in base64, in the middle of each of its keys.
+        const mark = std.mem.indexOf(u8, dense, "T3BlbkFJ") orelse return false;
+        return mark >= 20 and dense.len - mark >= 28;
+    }
+    if (is(t, &.{ "xoxb-", "xoxp-" })) {
+        const workspace = std.mem.indexOfNone(u8, dense, digits) orelse return false;
+        return workspace >= 8 and dense[workspace] == '-' and dense.len - workspace > 18;
+    }
+    if (is(t, &.{"ya29."})) {
+        const all = text[i + t.len .. runEnd(text, i + t.len, token_span_max)];
+        return all.len >= 40 and std.mem.indexOfAny(u8, all, capitals) != null and std.mem.indexOfAny(u8, all, digits) != null;
+    }
+    return tokenEnd(text, i, t) != null;
+}
+
+const letters = "abcdefghijklmnopqrstuvwxyz";
+const capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const digits = "0123456789";
+
+/// How many letters and digits `bytes` starts with.
+fn plain(bytes: []const u8) usize {
+    return std.mem.indexOfNone(u8, bytes, letters ++ capitals ++ digits) orelse bytes.len;
+}
+
 const testing = std.testing;
 
 /// The shortest token each known program gives: its prefix, and how many characters follow it.
@@ -149,5 +212,42 @@ test "the shortest token of every known program is a token, whatever follows it"
             buf[len] = after;
             try testing.expectEqual(len, tokenEnd(buf[0 .. len + 1], 0, prefix));
         }
+    }
+}
+
+test "a name of words that starts like a key holds none, and a key in a name is one" {
+    const known = @import("scrub.zig").login_token_prefixes;
+    const words = [_][]const u8{
+        "task-admin-list.tsx",
+        "risk-admin-2026-Q1-report-for-the-finance-department-final-version.pdf",
+        "task-ant-colony-optimization-with-a-very-long-name-that-goes-on-and-on-and-on-and-on-and-on.py",
+        "ghp_helper_module_for_the_pages_of_every_repository_2.rb",
+        "glpat-rotation-helper-script.sh",
+        "disk-project-x",
+        "maya29.scene-of-the-castle-at-night-with-more-light-in-it.mb",
+        "xoxb-tokens-and-how-they-are-made-in-2026.md",
+    };
+    for (words) |w| {
+        errdefer std.debug.print("taken for a key: {s}\n", .{w});
+        try testing.expect(!holdsKey(w, &known));
+    }
+    const a36 = "0123456789abcdefghijABCDEFGHIJ012345";
+    const a59 = a36 ++ "0123456789abcdefghijABC";
+    const keys = [_][]const u8{
+        "token-ghp_" ++ a36 ++ ".txt",               "gho_" ++ a36,                                                  "ghu_" ++ a36,
+        "ghs_" ++ a36,                               "ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NTY3In0.sig", "ghr_" ++ a36 ++ a36,
+        "github_pat_11ABCDEFG0123456789abc_" ++ a59, "glpat-abcDEF0123456789-_xy",                                   "sk-ant-api03-" ++ a36 ++ "-_" ++ a59,
+        "sk-ant-oat01-" ++ a36 ++ "-_" ++ a59,       "sk-proj-0123456789abcdefghijT3BlbkFJ0123456789abcdefghij",     "sk-svcacct-" ++ a59 ++ "T3BlbkFJ" ++ a59,
+        "sk-admin-" ++ a59 ++ "T3BlbkFJ" ++ a59,     "xoxb-012345678901-0123456789012-abcdefghijABCDEFGHIJ0123",     "xoxp-0123456789-abcdefghijABCDEFGHIJ",
+        "ya29.a0" ++ a59,
+    };
+    for (keys) |k| {
+        errdefer std.debug.print("not taken for a key: {s}\n", .{k});
+        try testing.expect(holdsKey(k, &known));
+    }
+    for (known) |prefix| {
+        for (keys) |k| {
+            if (std.mem.indexOf(u8, k, prefix) != null) break;
+        } else return error.TestUnexpectedResult;
     }
 }
