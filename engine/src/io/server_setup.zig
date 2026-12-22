@@ -33,8 +33,6 @@ pub const version_max = 64;
 const output_max = 64 * 1024;
 /// Maximum bytes allowed for a single bundled payload file (512 MiB, well under ustar's 8 GiB limit).
 const payload_file_max: u64 = 512 * 1024 * 1024;
-/// POSIX ustar block size.
-const tar_block = tar.block;
 
 /// Whether `v` is a valid Ravine version word: 1 to 64 bytes of `[0-9A-Za-z._-]`, no `..`, no `/`,
 /// and not starting with `-` or `.` so no remote tool reads it as a flag or hidden path.
@@ -151,18 +149,7 @@ pub fn parseVersionLine(raw: []const u8) ?ParsedVersion {
         if (std.mem.startsWith(u8, tail, "protocol ")) {
             const p_str = std.mem.trim(u8, tail["protocol ".len..], " \t");
             const p_tok = if (std.mem.indexOfAny(u8, p_str, " \t,")) |sp| p_str[0..sp] else p_str;
-            if (p_tok.len > 0) {
-                var all_digits = true;
-                for (p_tok) |ch| {
-                    if (!std.ascii.isDigit(ch)) {
-                        all_digits = false;
-                        break;
-                    }
-                }
-                if (all_digits) {
-                    proto = std.fmt.parseInt(u16, p_tok, 10) catch null;
-                }
-            }
+            if (parseUnsignedDecimal(p_tok)) |n| proto = std.math.cast(u16, n);
         }
     } else if (std.mem.indexOfAny(u8, rest, " \t")) |sp| {
         ver_part = rest[0..sp];
@@ -241,26 +228,27 @@ pub const CheckError = error{
     OutOfMemory,
 };
 
+/// What a check found. A server that was not reached has its outcome and `install_paths` alone.
 pub const CheckResult = struct {
-    outcome: Outcome,
-    platform: Platform,
-    os_name: []u8,
-    arch: []u8,
-    distro: []u8,
-    home_dir: []u8,
-    data_dir: []u8,
-    kvm_ok: bool,
-    kvm_detail: []u8,
-    cow_ok: bool,
-    cow_detail: []u8,
-    linger_ok: bool,
-    linger_detail: []u8,
-    installed_version: ?[]u8,
-    installed_protocol: ?u16,
-    installed_ravine_path: ?[]u8,
-    service_active: bool,
-    lib_dir_exists: bool,
-    root_command: ?[]u8,
+    outcome: Outcome = .unreachable_host,
+    platform: Platform = .other,
+    os_name: []u8 = &.{},
+    arch: []u8 = &.{},
+    distro: []u8 = &.{},
+    home_dir: []u8 = &.{},
+    data_dir: []u8 = &.{},
+    kvm_ok: bool = false,
+    kvm_detail: []u8 = &.{},
+    cow_ok: bool = false,
+    cow_detail: []u8 = &.{},
+    linger_ok: bool = false,
+    linger_detail: []u8 = &.{},
+    installed_version: ?[]u8 = null,
+    installed_protocol: ?u16 = null,
+    installed_ravine_path: ?[]u8 = null,
+    service_active: bool = false,
+    lib_dir_exists: bool = false,
+    root_command: ?[]u8 = null,
     install_paths: InstallPaths,
 
     pub fn deinit(self: *CheckResult, gpa: std.mem.Allocator) void {
@@ -762,281 +750,138 @@ pub fn checkServer(gpa: std.mem.Allocator, opts: CheckOptions) CheckError!CheckR
 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
-
-    const cmd_with_data = [_][]const u8{ "sh", "-s", "--", opts.remote_data_dir orelse "" };
-    const cmd_plain = [_][]const u8{ "sh", "-s" };
-    const command: []const []const u8 = if (opts.remote_data_dir != null) &cmd_with_data else &cmd_plain;
-
-    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, command, .{
+    var words: [5][]const u8 = undefined;
+    const ran = try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir), .{
         .connect_timeout_s = opts.connect_timeout_s,
         .input = check_script,
         .stdout_max = output_max,
-    })) orelse return makeUnreachableCheck(gpa, opts.local_version);
-    defer ran.deinit(gpa);
+    });
+    defer if (ran) |r| r.deinit(gpa);
+    const said: ?CheckSaid = if (ran) |r| switch (r.ended) {
+        .exited => |code| if (code == 0) CheckSaid.read(r.stdout) else null,
+        .signalled, .gone => null,
+    } else null;
 
-    switch (ran.ended) {
-        .exited => |code| if (code != 0) return makeUnreachableCheck(gpa, opts.local_version),
-        .signalled, .gone => return makeUnreachableCheck(gpa, opts.local_version),
-    }
-
-    return parseCheckOutput(gpa, ran.stdout, opts);
+    var res: CheckResult = .{ .install_paths = try formatInstallPaths(gpa, opts.local_version) };
+    errdefer res.deinit(gpa);
+    if (said) |s| try fillCheck(gpa, &res, s, opts);
+    return res;
 }
 
-fn makeUnreachableCheck(gpa: std.mem.Allocator, local_version: []const u8) error{OutOfMemory}!CheckResult {
-    var paths = try formatInstallPaths(gpa, local_version);
-    errdefer paths.deinit(gpa);
-    const os_name = try gpa.dupe(u8, "");
-    errdefer gpa.free(os_name);
-    const arch = try gpa.dupe(u8, "");
-    errdefer gpa.free(arch);
-    const distro = try gpa.dupe(u8, "");
-    errdefer gpa.free(distro);
-    const home_dir = try gpa.dupe(u8, "");
-    errdefer gpa.free(home_dir);
-    const data_dir = try gpa.dupe(u8, "");
-    errdefer gpa.free(data_dir);
-    const kvm_detail = try gpa.dupe(u8, "");
-    errdefer gpa.free(kvm_detail);
-    const cow_detail = try gpa.dupe(u8, "");
-    errdefer gpa.free(cow_detail);
-    const linger_detail = try gpa.dupe(u8, "");
-    return .{
-        .outcome = .unreachable_host,
-        .platform = .other,
-        .os_name = os_name,
-        .arch = arch,
-        .distro = distro,
-        .home_dir = home_dir,
-        .data_dir = data_dir,
-        .kvm_ok = false,
-        .kvm_detail = kvm_detail,
-        .cow_ok = false,
-        .cow_detail = cow_detail,
-        .linger_ok = false,
-        .linger_detail = linger_detail,
-        .installed_version = null,
-        .installed_protocol = null,
-        .installed_ravine_path = null,
-        .service_active = false,
-        .lib_dir_exists = false,
-        .root_command = null,
-        .install_paths = paths,
+/// The command that runs a script given on its standard input with the arguments given.
+fn scriptCommand(buf: *[5][]const u8, version: ?[]const u8, data_dir: ?[]const u8) []const []const u8 {
+    buf[0..3].* = .{ "sh", "-s", "--" };
+    var n: usize = 3;
+    for ([_]?[]const u8{ version, data_dir }) |given| {
+        buf[n] = given orelse continue;
+        n += 1;
+    }
+    return if (n == 3) buf[0..2] else buf[0..n];
+}
+
+/// What `check_script` printed: a line `<name>=<value>` for each field, between its two markers.
+const CheckSaid = struct {
+    os: []const u8 = "",
+    arch: []const u8 = "",
+    distro: []const u8 = "",
+    home: []const u8 = "",
+    data_dir: []const u8 = "",
+    kvm_state: []const u8 = "",
+    cow_state: []const u8 = "",
+    cow_detail: []const u8 = "",
+    linger_state: []const u8 = "",
+    ravine_path: []const u8 = "",
+    ravine_version: []const u8 = "",
+    service_active: []const u8 = "",
+    lib_exists: []const u8 = "",
+
+    /// Null when the output holds no whole block. What a login shell printed around it is not
+    /// read, nor is a line of another name.
+    fn read(stdout: []const u8) ?CheckSaid {
+        var said: ?CheckSaid = null;
+        var lines = std.mem.splitScalar(u8, stdout, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (std.mem.eql(u8, line, "RAVINE_CHECK_END")) return said;
+            if (std.mem.eql(u8, line, "RAVINE_CHECK_BEGIN") and said == null) said = .{};
+            const s = if (said) |*s| s else continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            inline for (@typeInfo(CheckSaid).@"struct".field_names) |name| {
+                if (std.mem.eql(u8, line[0..eq], name)) @field(s, name) = line[eq + 1 ..];
+            }
+        }
+        return null;
+    }
+};
+
+/// Fills `res` from what the server said. What it holds already is `res.deinit`'s to free, also
+/// when this fails.
+fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: CheckOptions) error{OutOfMemory}!void {
+    const is = std.mem.eql;
+    res.platform = if (is(u8, said.os, "Linux")) .linux else if (is(u8, said.os, "Darwin")) .mac else .other;
+    res.service_active = is(u8, said.service_active, "yes");
+    res.lib_dir_exists = is(u8, said.lib_exists, "yes");
+    res.os_name = try gpa.dupe(u8, said.os);
+    res.arch = try gpa.dupe(u8, said.arch);
+    res.distro = try gpa.dupe(u8, if (said.distro.len > 0) said.distro else said.os);
+    res.home_dir = try gpa.dupe(u8, said.home);
+    res.data_dir = try gpa.dupe(u8, said.data_dir);
+    if (said.ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, said.ravine_path);
+    const installed = parseVersionLine(said.ravine_version);
+    if (installed) |v| {
+        res.installed_version = try gpa.dupe(u8, v.version);
+        res.installed_protocol = v.protocol;
+    }
+
+    const kvm, const cow, const linger = switch (res.platform) {
+        .linux => linux: {
+            res.kvm_ok = is(u8, said.kvm_state, "ok");
+            res.cow_ok = is(u8, said.cow_state, "ok");
+            res.linger_ok = is(u8, said.linger_state, "on");
+            break :linux .{
+                if (res.kvm_ok) "kvm group" else if (is(u8, said.kvm_state, "missing")) "/dev/kvm not found" else "/dev/kvm permission denied",
+                if (said.cow_detail.len > 0) said.cow_detail else if (res.cow_ok) "CoW supported" else "unsupported filesystem",
+                if (res.linger_ok) "on" else "User linger off",
+            };
+        },
+        .mac => mac: {
+            res.kvm_ok = true;
+            res.cow_ok = true;
+            res.linger_ok = true;
+            break :mac .{ "Virtualization.framework", "APFS", "launchd" };
+        },
+        .other => .{ "unsupported", "unsupported", "unsupported" },
     };
+    const store_hint = if (res.platform == .linux and !res.cow_ok) "; mount an XFS/Btrfs store or run linux-setup-xfs-store.sh init" else "";
+    res.kvm_detail = try gpa.dupe(u8, kvm);
+    res.cow_detail = try std.mem.concat(gpa, u8, &.{ cow, store_hint });
+    res.linger_detail = try gpa.dupe(u8, linger);
+
+    const relation = classifyInstalledVersion(res.installed_version, res.installed_protocol, opts.local_version, opts.local_protocol, opts.min_protocol);
+    res.outcome = checkOutcome(res, relation);
+    if (res.outcome == .root_needed) {
+        res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
+    }
 }
 
-fn parseCheckOutput(gpa: std.mem.Allocator, stdout: []const u8, opts: CheckOptions) error{OutOfMemory}!CheckResult {
-    var in_block = false;
-    var saw_end = false;
-
-    var os_raw: []const u8 = "";
-    var arch_raw: []const u8 = "";
-    var distro_raw: []const u8 = "";
-    var home_raw: []const u8 = "";
-    var data_raw: []const u8 = "";
-    var kvm_state: []const u8 = "";
-    var cow_state: []const u8 = "";
-    var cow_detail_raw: []const u8 = "";
-    var linger_state: []const u8 = "";
-    var ravine_path_raw: []const u8 = "";
-    var ravine_ver_raw: []const u8 = "";
-    var service_active = false;
-    var lib_exists = false;
-
-    var lines = std.mem.splitScalar(u8, stdout, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.eql(u8, line, "RAVINE_CHECK_BEGIN")) {
-            in_block = true;
-            continue;
-        }
-        if (std.mem.eql(u8, line, "RAVINE_CHECK_END")) {
-            if (in_block) saw_end = true;
-            break;
-        }
-        if (!in_block) continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = line[0..eq];
-        const val = line[eq + 1 ..];
-        if (std.mem.eql(u8, key, "os")) {
-            os_raw = val;
-        } else if (std.mem.eql(u8, key, "arch")) {
-            arch_raw = val;
-        } else if (std.mem.eql(u8, key, "distro")) {
-            distro_raw = val;
-        } else if (std.mem.eql(u8, key, "home")) {
-            home_raw = val;
-        } else if (std.mem.eql(u8, key, "data_dir")) {
-            data_raw = val;
-        } else if (std.mem.eql(u8, key, "kvm_state")) {
-            kvm_state = val;
-        } else if (std.mem.eql(u8, key, "cow_state")) {
-            cow_state = val;
-        } else if (std.mem.eql(u8, key, "cow_detail")) {
-            cow_detail_raw = val;
-        } else if (std.mem.eql(u8, key, "linger_state")) {
-            linger_state = val;
-        } else if (std.mem.eql(u8, key, "ravine_path")) {
-            ravine_path_raw = val;
-        } else if (std.mem.eql(u8, key, "ravine_version")) {
-            ravine_ver_raw = val;
-        } else if (std.mem.eql(u8, key, "service_active")) {
-            service_active = std.mem.eql(u8, val, "yes");
-        } else if (std.mem.eql(u8, key, "lib_exists")) {
-            lib_exists = std.mem.eql(u8, val, "yes");
-        }
-    }
-
-    if (!saw_end) return makeUnreachableCheck(gpa, opts.local_version);
-
-    const platform: Platform = if (std.mem.eql(u8, os_raw, "Linux"))
-        .linux
-    else if (std.mem.eql(u8, os_raw, "Darwin"))
-        .mac
-    else
-        .other;
-
-    const parsed_ver = parseVersionLine(ravine_ver_raw);
-    const installed_ver_slice: ?[]const u8 = if (parsed_ver) |pv| pv.version else null;
-    const installed_proto: ?u16 = if (parsed_ver) |pv| pv.protocol else null;
-
-    var kvm_ok = false;
-    var cow_ok = false;
-    var linger_ok = false;
-    var kvm_detail_buf: []u8 = undefined;
-    var cow_detail_buf: []u8 = undefined;
-    var linger_detail_buf: []u8 = undefined;
-
-    switch (platform) {
+fn checkOutcome(res: *const CheckResult, relation: ?VersionRelation) Outcome {
+    const prepared = res.kvm_ok and res.cow_ok and res.linger_ok;
+    switch (res.platform) {
         .linux => {
-            if (std.mem.eql(u8, kvm_state, "ok")) {
-                kvm_ok = true;
-                kvm_detail_buf = try gpa.dupe(u8, "kvm group");
-            } else if (std.mem.eql(u8, kvm_state, "missing")) {
-                kvm_ok = false;
-                kvm_detail_buf = try gpa.dupe(u8, "/dev/kvm not found");
-            } else {
-                kvm_ok = false;
-                kvm_detail_buf = try gpa.dupe(u8, "/dev/kvm permission denied");
-            }
-            errdefer gpa.free(kvm_detail_buf);
-
-            if (std.mem.eql(u8, cow_state, "ok")) {
-                cow_ok = true;
-                cow_detail_buf = try gpa.dupe(u8, if (cow_detail_raw.len > 0) cow_detail_raw else "CoW supported");
-            } else {
-                cow_ok = false;
-                const fs_label = if (cow_detail_raw.len > 0) cow_detail_raw else "unsupported filesystem";
-                cow_detail_buf = try std.fmt.allocPrint(gpa, "{s}; mount an XFS/Btrfs store or run linux-setup-xfs-store.sh init", .{fs_label});
-            }
-            errdefer gpa.free(cow_detail_buf);
-
-            if (std.mem.eql(u8, linger_state, "on")) {
-                linger_ok = true;
-                linger_detail_buf = try gpa.dupe(u8, "on");
-            } else {
-                linger_ok = false;
-                linger_detail_buf = try gpa.dupe(u8, "User linger off");
-            }
+            if (!std.mem.eql(u8, res.arch, "x86_64") and !std.mem.eql(u8, res.arch, "amd64")) return .unsupported_platform;
+            return switch (relation orelse return if (prepared) .ready else .root_needed) {
+                .newer => .newer_installed,
+                .same => if (prepared or res.service_active) .installed else .root_needed,
+                .older => if (prepared) .older_installed else .root_needed,
+            };
         },
-        .mac => {
-            kvm_ok = true;
-            cow_ok = true;
-            linger_ok = true;
-            kvm_detail_buf = try gpa.dupe(u8, "Virtualization.framework");
-            errdefer gpa.free(kvm_detail_buf);
-            cow_detail_buf = try gpa.dupe(u8, "APFS");
-            errdefer gpa.free(cow_detail_buf);
-            linger_detail_buf = try gpa.dupe(u8, "launchd");
+        .mac => return switch (relation orelse return .unsupported_platform) {
+            .same => .installed,
+            .older => .older_installed,
+            .newer => .newer_installed,
         },
-        .other => {
-            kvm_ok = false;
-            cow_ok = false;
-            linger_ok = false;
-            kvm_detail_buf = try gpa.dupe(u8, "unsupported");
-            errdefer gpa.free(kvm_detail_buf);
-            cow_detail_buf = try gpa.dupe(u8, "unsupported");
-            errdefer gpa.free(cow_detail_buf);
-            linger_detail_buf = try gpa.dupe(u8, "unsupported");
-        },
+        .other => return .unsupported_platform,
     }
-    errdefer {
-        gpa.free(kvm_detail_buf);
-        gpa.free(cow_detail_buf);
-        gpa.free(linger_detail_buf);
-    }
-
-    const version_rel = classifyInstalledVersion(installed_ver_slice, installed_proto, opts.local_version, opts.local_protocol, opts.min_protocol);
-    const outcome: Outcome = switch (platform) {
-        .linux => blk: {
-            const supported_arch = std.mem.eql(u8, arch_raw, "x86_64") or std.mem.eql(u8, arch_raw, "amd64");
-            if (!supported_arch) break :blk .unsupported_platform;
-            if (version_rel) |rel| {
-                break :blk switch (rel) {
-                    .newer => .newer_installed,
-                    .same => if (kvm_ok and cow_ok and linger_ok) .installed else if (service_active) .installed else .root_needed,
-                    .older => if (kvm_ok and cow_ok and linger_ok) .older_installed else .root_needed,
-                };
-            }
-            break :blk if (kvm_ok and cow_ok and linger_ok) .ready else .root_needed;
-        },
-        .mac => blk: {
-            if (version_rel) |rel| {
-                break :blk switch (rel) {
-                    .same => .installed,
-                    .older => .older_installed,
-                    .newer => .newer_installed,
-                };
-            }
-            break :blk .unsupported_platform;
-        },
-        .other => .unsupported_platform,
-    };
-
-    const root_command: ?[]u8 = if (outcome == .root_needed)
-        try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !kvm_ok, !linger_ok, !cow_ok)
-    else
-        null;
-    errdefer if (root_command) |rc| gpa.free(rc);
-
-    const os_name = try gpa.dupe(u8, os_raw);
-    errdefer gpa.free(os_name);
-    const arch = try gpa.dupe(u8, arch_raw);
-    errdefer gpa.free(arch);
-    const distro = try gpa.dupe(u8, if (distro_raw.len > 0) distro_raw else os_raw);
-    errdefer gpa.free(distro);
-    const home_dir = try gpa.dupe(u8, home_raw);
-    errdefer gpa.free(home_dir);
-    const data_dir = try gpa.dupe(u8, data_raw);
-    errdefer gpa.free(data_dir);
-    const installed_version = if (installed_ver_slice) |v| try gpa.dupe(u8, v) else null;
-    errdefer if (installed_version) |v| gpa.free(v);
-    const installed_ravine_path = if (ravine_path_raw.len > 0) try gpa.dupe(u8, ravine_path_raw) else null;
-    errdefer if (installed_ravine_path) |p| gpa.free(p);
-    var paths = try formatInstallPaths(gpa, opts.local_version);
-    errdefer paths.deinit(gpa);
-
-    return .{
-        .outcome = outcome,
-        .platform = platform,
-        .os_name = os_name,
-        .arch = arch,
-        .distro = distro,
-        .home_dir = home_dir,
-        .data_dir = data_dir,
-        .kvm_ok = kvm_ok,
-        .kvm_detail = kvm_detail_buf,
-        .cow_ok = cow_ok,
-        .cow_detail = cow_detail_buf,
-        .linger_ok = linger_ok,
-        .linger_detail = linger_detail_buf,
-        .installed_version = installed_version,
-        .installed_protocol = installed_proto,
-        .installed_ravine_path = installed_ravine_path,
-        .service_active = service_active,
-        .lib_dir_exists = lib_exists,
-        .root_command = root_command,
-        .install_paths = paths,
-    };
 }
 
 const VersionRelation = enum { same, older, newer };
@@ -1113,17 +958,31 @@ fn buildRootCommand(
 // 2. Verified push install & in-place update
 // ---------------------------------------------------------------------------------------------
 
-const StagedMeta = struct {
-    fd: sys.Fd,
-    size: u64,
-    sha256_hex: [64]u8,
-};
+/// The six payload files of a bundle, each open and hashed before anything is sent, and read from
+/// the same descriptor when it is: what is sent is what was hashed.
+const Bundle = struct {
+    files: [payload_files.len]File = undefined,
+    opened: usize = 0,
+    /// The bytes of each phase's files.
+    totals: std.EnumArray(InstallPhase, u64) = .initFill(0),
 
-fn replaceDupe(gpa: std.mem.Allocator, slot: *?[]u8, text: []const u8) error{OutOfMemory}!void {
-    const copy = try gpa.dupe(u8, text);
-    if (slot.*) |old| gpa.free(old);
-    slot.* = copy;
-}
+    const File = struct { fd: sys.Fd, size: u64, sha256_hex: [64]u8 };
+
+    /// Fills `self`, which the caller closes, also after a failure.
+    fn open(self: *Bundle, dir: []const u8) InstallError!void {
+        for (payload_files) |payload| {
+            var path_buf: sys.PathBuf = undefined;
+            const file = try openAndHashLocalFile(try sys.pathZ(&path_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), payload.name }));
+            self.files[self.opened] = file;
+            self.opened += 1;
+            self.totals.getPtr(payload.phase).* += file.size;
+        }
+    }
+
+    fn close(self: *Bundle) void {
+        for (self.files[0..self.opened]) |file| sys.close(file.fd);
+    }
+};
 
 /// Pushes all six bundled payload files from `opts.bundle_dir` over a single SSH invocation,
 /// verifies every SHA-256 on the server before any `chmod +x`, atomically installs into the
@@ -1136,258 +995,192 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
     if (!validVersion(opts.version)) return error.InvalidVersion;
     if (opts.bundle_dir.len == 0) return error.InvalidBundle;
 
-    // Step 1: Open, inspect, and SHA-256 hash all six local payload files before spawning SSH,
-    // keeping their file descriptors open through streaming to avoid re-reading and TOCTOU.
-    var metas: [payload_files.len]StagedMeta = undefined;
-    var opened_count: usize = 0;
-    defer for (0..opened_count) |idx| sys.close(metas[idx].fd);
-
-    var programs_total: u64 = 0;
-    var runtime_total: u64 = 0;
-    const bundle_clean = std.mem.trimEnd(u8, opts.bundle_dir, "/");
-
-    for (payload_files, 0..) |pf, i| {
-        var path_buf: sys.PathBuf = undefined;
-        const full_path = try sys.pathZ(&path_buf, "{s}/{s}", .{ bundle_clean, pf.name });
-        metas[i] = try openAndHashLocalFile(full_path);
-        opened_count = i + 1;
-        switch (pf.phase) {
-            .programs => programs_total += metas[i].size,
-            .runtime => runtime_total += metas[i].size,
-            .service => {},
-        }
-    }
+    var bundle: Bundle = .{};
+    defer bundle.close();
+    try bundle.open(opts.bundle_dir);
 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
-
-    const cmd_with_data = [_][]const u8{ "sh", "-s", "--", opts.version, opts.remote_data_dir orelse "" };
-    const cmd_plain = [_][]const u8{ "sh", "-s", "--", opts.version };
-    const command: []const []const u8 = if (opts.remote_data_dir != null) &cmd_with_data else &cmd_plain;
-
-    const session = remote.spawn(ssh_z, opts.ssh_target, command, opts.connect_timeout_s) catch |err| switch (err) {
+    var words: [5][]const u8 = undefined;
+    const session = remote.spawn(ssh_z, opts.ssh_target, scriptCommand(&words, opts.version, opts.remote_data_dir), opts.connect_timeout_s) catch |err| switch (err) {
         error.BadWord => return error.InvalidTarget,
         error.SpawnFailed => return .{ .outcome = .unreachable_host },
     };
-    var fd_open = true;
-    var reaped = false;
-    errdefer {
-        if (fd_open) sys.close(session.fd);
-        if (!reaped) remote.reap(session.pid);
+    var push: Push = .{ .gpa = gpa, .opts = &opts, .bundle = &bundle, .fd = session.fd };
+    defer push.deinit();
+    {
+        errdefer remote.reap(session.pid);
+        defer sys.close(session.fd);
+        try push.run();
     }
-
-    var reader: LineReader = .{};
-    var send_failed = false;
-    var err_detail: ?[]u8 = null;
-    errdefer if (err_detail) |s| gpa.free(s);
-
-    // Step 2: Send compile-time constant POSIX script and wait for RAVINE_READY.
-    socket.sendAll(session.fd, install_script) catch |err| switch (err) {
-        error.SendFailed => send_failed = true,
-    };
-
-    var got_ready = false;
-    if (!send_failed) {
-        while (reader.nextLine(session.fd)) |line| {
-            if (std.mem.eql(u8, line, "RAVINE_READY")) {
-                got_ready = true;
-                break;
-            } else if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) {
-                try replaceDupe(gpa, &err_detail, line["RAVINE_ERR ".len..]);
-                break;
-            }
-        }
-    }
-
-    // Step 3: Send expected SHA-256 manifest and wait for RAVINE_STREAM.
-    var got_stream = false;
-    if (got_ready) {
-        var manifest_line: [128]u8 = undefined;
-        for (payload_files, 0..) |pf, i| {
-            const line = std.fmt.bufPrint(&manifest_line, "{s} {s}\n", .{ pf.name, metas[i].sha256_hex }) catch |err| switch (err) {
-                error.NoSpaceLeft => return error.InvalidBundle,
-            };
-            socket.sendAll(session.fd, line) catch |err| switch (err) {
-                error.SendFailed => {
-                    send_failed = true;
-                    break;
-                },
-            };
-        }
-        if (!send_failed) {
-            socket.sendAll(session.fd, "END\n") catch |err| switch (err) {
-                error.SendFailed => send_failed = true,
-            };
-        }
-        if (!send_failed) {
-            while (reader.nextLine(session.fd)) |line| {
-                if (std.mem.eql(u8, line, "RAVINE_STREAM")) {
-                    got_stream = true;
-                    break;
-                } else if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) {
-                    if (err_detail) |old| gpa.free(old);
-                    err_detail = try gpa.dupe(u8, line["RAVINE_ERR ".len..]);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Step 4: Stream POSIX ustar archive (all files mode 0600, non-executable) and report progress.
-    if (got_stream) {
-        var programs_sent: u64 = 0;
-        var runtime_sent: u64 = 0;
-        reportProgress(opts.progress_fn, opts.progress_ctx, .programs, 0, programs_total);
-
-        var started_runtime = false;
-        for (payload_files, 0..) |pf, i| {
-            if (pf.phase == .runtime and !started_runtime) {
-                started_runtime = true;
-                reportProgress(opts.progress_fn, opts.progress_ctx, .runtime, 0, runtime_total);
-            }
-
-            const header = tar.buildFileHeader(pf.name, 0o600, metas[i].size, 0);
-            socket.sendAll(session.fd, &header) catch |err| switch (err) {
-                error.SendFailed => {
-                    send_failed = true;
-                    break;
-                },
-            };
-
-            const sent_counter: *u64 = switch (pf.phase) {
-                .programs => &programs_sent,
-                .runtime => &runtime_sent,
-                .service => &runtime_sent,
-            };
-            const phase_total: u64 = switch (pf.phase) {
-                .programs => programs_total,
-                .runtime => runtime_total,
-                .service => 1,
-            };
-
-            const stream_ok = try streamFdToSocket(
-                metas[i].fd,
-                metas[i].size,
-                session.fd,
-                pf.phase,
-                sent_counter,
-                phase_total,
-                opts.progress_fn,
-                opts.progress_ctx,
-            );
-            if (!stream_ok) {
-                send_failed = true;
-                break;
-            }
-
-            const pad_len = tar.padLen(metas[i].size);
-            if (pad_len != 0) {
-                socket.sendAll(session.fd, tar.pad_zeros[0..pad_len]) catch |err| switch (err) {
-                    error.SendFailed => {
-                        send_failed = true;
-                        break;
-                    },
-                };
-            }
-        }
-
-        if (!send_failed) {
-            const eof_blocks: [tar_block * 2]u8 = @splat(0);
-            socket.sendAll(session.fd, &eof_blocks) catch |err| switch (err) {
-                error.SendFailed => send_failed = true,
-            };
-        }
-        _ = c.shutdown(session.fd, c.SHUT.WR);
-    } else {
-        _ = c.shutdown(session.fd, c.SHUT.WR);
-    }
-
-    // Step 5: Drain final status lines from remote stdout.
-    var saw_ok = false;
-    var saw_service_failed = false;
-    var mismatch_file: ?[]u8 = null;
-    errdefer if (mismatch_file) |s| gpa.free(s);
-    var home_val: ?[]u8 = null;
-    errdefer if (home_val) |s| gpa.free(s);
-    var data_val: ?[]u8 = null;
-    errdefer if (data_val) |s| gpa.free(s);
-
-    while (reader.nextLine(session.fd)) |line| {
-        if (std.mem.eql(u8, line, "RAVINE_PHASE service")) {
-            reportProgress(opts.progress_fn, opts.progress_ctx, .service, 0, 1);
-        } else if (std.mem.startsWith(u8, line, "RAVINE_HASH_MISMATCH ")) {
-            try replaceDupe(gpa, &mismatch_file, std.mem.trim(u8, line["RAVINE_HASH_MISMATCH ".len..], " \t"));
-        } else if (std.mem.eql(u8, line, "RAVINE_SERVICE_FAILED")) {
-            saw_service_failed = true;
-        } else if (std.mem.eql(u8, line, "RAVINE_OK")) {
-            saw_ok = true;
-        } else if (std.mem.startsWith(u8, line, "HOME=")) {
-            try replaceDupe(gpa, &home_val, line["HOME=".len..]);
-        } else if (std.mem.startsWith(u8, line, "DATA=")) {
-            try replaceDupe(gpa, &data_val, line["DATA=".len..]);
-        } else if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) {
-            try replaceDupe(gpa, &err_detail, line["RAVINE_ERR ".len..]);
-        }
-    }
-
-    sys.close(session.fd);
-    fd_open = false;
-    const ended = remote.wait(session.pid);
-    reaped = true;
-
-    if (mismatch_file) |failed_file| {
-        if (home_val) |s| gpa.free(s);
-        if (data_val) |s| gpa.free(s);
-        if (err_detail) |s| gpa.free(s);
-        return .{
-            .outcome = .hash_mismatch,
-            .failed_file = failed_file,
-        };
-    }
-
-    if (saw_service_failed) {
-        const ravine_path = if (home_val) |h| try std.fmt.allocPrint(gpa, "{s}/.local/bin/ravine", .{std.mem.trimEnd(u8, h, "/")}) else null;
-        errdefer if (ravine_path) |s| gpa.free(s);
-        const journal = try std.fmt.allocPrint(gpa, "ssh {s} journalctl --user -u ravine-engine -n 40", .{opts.ssh_target});
-        if (home_val) |s| gpa.free(s);
-        return .{
-            .outcome = .service_start_failed,
-            .remote_ravine_path = ravine_path,
-            .remote_data_dir = data_val,
-            .journal_command = journal,
-            .detail = err_detail,
-        };
-    }
-
-    const exited_ok = switch (ended) {
-        .exited => |code| code == 0,
-        .signalled, .gone => false,
-    };
-    if (saw_ok and exited_ok and !send_failed) {
-        reportProgress(opts.progress_fn, opts.progress_ctx, .service, 1, 1);
-        const ravine_path = if (home_val) |h| try std.fmt.allocPrint(gpa, "{s}/.local/bin/ravine", .{std.mem.trimEnd(u8, h, "/")}) else null;
-        if (home_val) |s| gpa.free(s);
-        return .{
-            .outcome = .ok,
-            .remote_ravine_path = ravine_path,
-            .remote_data_dir = data_val,
-            .detail = err_detail,
-        };
-    }
-
-    if (home_val) |s| gpa.free(s);
-    if (data_val) |s| gpa.free(s);
-    const is_unreachable = switch (ended) {
-        .exited => |code| code == 255,
-        .signalled, .gone => false,
-    };
-    return .{
-        .outcome = if (is_unreachable) .unreachable_host else .failed,
-        .detail = err_detail,
-    };
+    return push.result(remote.wait(session.pid));
 }
 
-fn openAndHashLocalFile(path: [:0]const u8) InstallError!StagedMeta {
+/// An install under way: what `install_script` is sent, and what it said.
+const Push = struct {
+    gpa: std.mem.Allocator,
+    opts: *const InstallOptions,
+    bundle: *const Bundle,
+    fd: sys.Fd,
+    reader: LineReader = .{},
+    /// The session took no more: nothing else is sent, and what it says is still read.
+    send_failed: bool = false,
+    said_ok: bool = false,
+    said_service_failed: bool = false,
+    mismatch: ?[]u8 = null,
+    home: ?[]u8 = null,
+    data: ?[]u8 = null,
+    detail: ?[]u8 = null,
+
+    fn deinit(self: *Push) void {
+        for ([_]?[]u8{ self.mismatch, self.home, self.data, self.detail }) |text| {
+            if (text) |s| self.gpa.free(s);
+        }
+    }
+
+    /// The script, then the hashes once it is ready for them, then the files once it has them all,
+    /// then what it says to its end.
+    fn run(self: *Push) InstallError!void {
+        self.send(install_script);
+        if (try self.reaches("RAVINE_READY")) {
+            try self.sendManifest();
+            if (try self.reaches("RAVINE_STREAM")) try self.sendArchive();
+        }
+        _ = c.shutdown(self.fd, c.SHUT.WR);
+        while (self.reader.nextLine(self.fd)) |line| try self.take(line);
+    }
+
+    fn send(self: *Push, bytes: []const u8) void {
+        if (self.send_failed) return;
+        socket.sendAll(self.fd, bytes) catch |err| switch (err) {
+            error.SendFailed => self.send_failed = true,
+        };
+    }
+
+    fn report(self: *const Push, phase: InstallPhase, sent: u64, total: u64) void {
+        if (self.opts.progress_fn) |progress| progress(self.opts.progress_ctx, phase, sent, total);
+    }
+
+    /// Reads up to the line `marker`: false when the script says an error, or ends, before it.
+    fn reaches(self: *Push, marker: []const u8) InstallError!bool {
+        if (self.send_failed) return false;
+        while (self.reader.nextLine(self.fd)) |line| {
+            if (std.mem.eql(u8, line, marker)) return true;
+            if (std.mem.startsWith(u8, line, error_prefix)) {
+                try self.take(line);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    const error_prefix = "RAVINE_ERR ";
+
+    /// Keeps what a line of the script says.
+    fn take(self: *Push, line: []const u8) error{OutOfMemory}!void {
+        if (std.mem.eql(u8, line, "RAVINE_PHASE service")) return self.report(.service, 0, 1);
+        if (std.mem.eql(u8, line, "RAVINE_SERVICE_FAILED")) self.said_service_failed = true;
+        if (std.mem.eql(u8, line, "RAVINE_OK")) self.said_ok = true;
+        const mismatch_prefix = "RAVINE_HASH_MISMATCH ";
+        for ([_]struct { []const u8, *?[]u8 }{
+            .{ mismatch_prefix, &self.mismatch },
+            .{ "HOME=", &self.home },
+            .{ "DATA=", &self.data },
+            .{ error_prefix, &self.detail },
+        }) |named| {
+            const prefix, const slot = named;
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            const text = line[prefix.len..];
+            try replaceDupe(self.gpa, slot, if (slot == &self.mismatch) std.mem.trim(u8, text, " \t") else text);
+        }
+    }
+
+    /// The name and the SHA-256 of each file, one a line, then `END`.
+    fn sendManifest(self: *Push) InstallError!void {
+        var buf: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        for (payload_files, self.bundle.files) |payload, file| {
+            w.print("{s} {s}\n", .{ payload.name, file.sha256_hex }) catch return error.InvalidBundle;
+        }
+        w.writeAll("END\n") catch return error.InvalidBundle;
+        self.send(w.buffered());
+    }
+
+    /// The files as a POSIX ustar archive, each 0600: none can run before the script checked it.
+    fn sendArchive(self: *Push) InstallError!void {
+        var sent: std.EnumArray(InstallPhase, u64) = .initFill(0);
+        var phase: ?InstallPhase = null;
+        for (payload_files, self.bundle.files) |payload, file| {
+            const total = self.bundle.totals.get(payload.phase);
+            if (phase != payload.phase) self.report(payload.phase, 0, total);
+            phase = payload.phase;
+            self.send(&tar.buildFileHeader(payload.name, 0o600, file.size, 0));
+            var buf: [64 * 1024]u8 = undefined;
+            var offset: u64 = 0;
+            while (offset < file.size) {
+                const want: usize = @intCast(@min(file.size - offset, buf.len));
+                const n = sys.preadFull(file.fd, buf[0..want], offset) catch return error.BundleReadFailed;
+                if (n == 0) return error.BundleReadFailed;
+                self.send(buf[0..n]);
+                if (self.send_failed) return;
+                offset += n;
+                sent.getPtr(payload.phase).* += n;
+                self.report(payload.phase, sent.get(payload.phase), total);
+            }
+            self.send(tar.pad_zeros[0..tar.padLen(file.size)]);
+        }
+        // Two empty blocks end an archive.
+        for (0..2) |_| self.send(&tar.pad_zeros);
+    }
+
+    /// What the install came to, once the session ended as `ended` says.
+    fn result(self: *Push, ended: remote.Ended) error{OutOfMemory}!InstallResult {
+        const code: ?u8 = switch (ended) {
+            .exited => |code| code,
+            .signalled, .gone => null,
+        };
+        var res: InstallResult = .{ .outcome = if (self.mismatch != null)
+            .hash_mismatch
+        else if (self.said_service_failed)
+            .service_start_failed
+        else if (self.said_ok and code == 0 and !self.send_failed)
+            .ok
+        else if (code == 255)
+            .unreachable_host
+        else
+            .failed };
+        errdefer res.deinit(self.gpa);
+        switch (res.outcome) {
+            .hash_mismatch => {
+                res.failed_file = handOver(&self.mismatch);
+                return res;
+            },
+            .service_start_failed => res.journal_command = try std.fmt.allocPrint(self.gpa, "ssh {s} journalctl --user -u ravine-engine -n 40", .{self.opts.ssh_target}),
+            .ok => self.report(.service, 1, 1),
+            .unreachable_host, .failed => {
+                res.detail = handOver(&self.detail);
+                return res;
+            },
+        }
+        if (self.home) |home| res.remote_ravine_path = try std.fmt.allocPrint(self.gpa, "{s}/.local/bin/ravine", .{std.mem.trimEnd(u8, home, "/")});
+        res.remote_data_dir = handOver(&self.data);
+        res.detail = handOver(&self.detail);
+        return res;
+    }
+};
+
+fn handOver(slot: *?[]u8) ?[]u8 {
+    defer slot.* = null;
+    return slot.*;
+}
+
+fn replaceDupe(gpa: std.mem.Allocator, slot: *?[]u8, text: []const u8) error{OutOfMemory}!void {
+    const copy = try gpa.dupe(u8, text);
+    if (slot.*) |old| gpa.free(old);
+    slot.* = copy;
+}
+
+fn openAndHashLocalFile(path: [:0]const u8) InstallError!Bundle.File {
     const fd = sys.open(path, .read) catch |err| switch (err) {
         error.NotFound => return error.MissingBundleFile,
         error.NameTooLong => return error.NameTooLong,
@@ -1421,38 +1214,6 @@ fn openAndHashLocalFile(path: [:0]const u8) InstallError!StagedMeta {
     };
 }
 
-fn streamFdToSocket(
-    fd: sys.Fd,
-    expected_size: u64,
-    sock_fd: sys.Fd,
-    phase: InstallPhase,
-    sent_counter: *u64,
-    phase_total: u64,
-    progress_fn: ?ProgressFn,
-    progress_ctx: ?*anyopaque,
-) InstallError!bool {
-    var buf: [64 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (offset < expected_size) {
-        const want: usize = @intCast(@min(expected_size - offset, buf.len));
-        const n = sys.preadFull(fd, buf[0..want], offset) catch |err| switch (err) {
-            error.ReadFailed => return error.BundleReadFailed,
-        };
-        if (n == 0) return error.BundleReadFailed;
-        socket.sendAll(sock_fd, buf[0..n]) catch |err| switch (err) {
-            error.SendFailed => return false,
-        };
-        offset += n;
-        sent_counter.* += n;
-        reportProgress(progress_fn, progress_ctx, phase, sent_counter.*, phase_total);
-    }
-    return true;
-}
-
-fn reportProgress(progress_fn: ?ProgressFn, progress_ctx: ?*anyopaque, phase: InstallPhase, bytes_sent: u64, bytes_total: u64) void {
-    if (progress_fn) |cb| cb(progress_ctx, phase, bytes_sent, bytes_total);
-}
-
 // ---------------------------------------------------------------------------------------------
 // 3. One-click non-root uninstall (remote over SSH and local)
 // ---------------------------------------------------------------------------------------------
@@ -1468,59 +1229,33 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z = try sys.pathZ(&ssh_buf, "{s}", .{opts.ssh_path});
 
-    const cmd_with_data = [_][]const u8{ "sh", "-s", "--", opts.remote_data_dir orelse "" };
-    const cmd_plain = [_][]const u8{ "sh", "-s" };
-    const command: []const []const u8 = if (opts.remote_data_dir != null) &cmd_with_data else &cmd_plain;
-
-    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, command, .{
+    var words: [5][]const u8 = undefined;
+    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir), .{
         .connect_timeout_s = opts.connect_timeout_s,
         .input = uninstall_script,
         .stdout_max = output_max,
     })) orelse return .{ .outcome = .unreachable_host };
     defer ran.deinit(gpa);
+    switch (ran.ended) {
+        .exited => |code| if (code != 0) return .{ .outcome = if (code == 255) .unreachable_host else .failed },
+        .signalled, .gone => return .{ .outcome = .failed },
+    }
 
-    var saw_done = false;
-    var data_dir: ?[]u8 = null;
-    errdefer if (data_dir) |s| gpa.free(s);
-    var removed_service = false;
-    var removed_bin = false;
-    var removed_lib = false;
-
+    var res: UninstallResult = .{ .outcome = .failed };
+    errdefer res.deinit(gpa);
     var lines = std.mem.splitScalar(u8, ran.stdout, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (std.mem.eql(u8, line, "RAVINE_UNINSTALLED")) {
-            saw_done = true;
-        } else if (std.mem.startsWith(u8, line, "DATA=")) {
-            try replaceDupe(gpa, &data_dir, line["DATA=".len..]);
-        } else if (std.mem.startsWith(u8, line, "REMOVED_SERVICE=")) {
-            removed_service = std.mem.eql(u8, line["REMOVED_SERVICE=".len..], "1");
-        } else if (std.mem.startsWith(u8, line, "REMOVED_BIN=")) {
-            removed_bin = std.mem.eql(u8, line["REMOVED_BIN=".len..], "1");
-        } else if (std.mem.startsWith(u8, line, "REMOVED_LIB=")) {
-            removed_lib = std.mem.eql(u8, line["REMOVED_LIB=".len..], "1");
-        }
+        if (std.mem.eql(u8, line, "RAVINE_UNINSTALLED")) res.outcome = .ok;
+        if (std.mem.startsWith(u8, line, "DATA=")) try replaceDupe(gpa, &res.kept_data_dir, line["DATA=".len..]);
+        if (std.mem.eql(u8, line, "REMOVED_SERVICE=1")) res.removed_service = true;
+        if (std.mem.eql(u8, line, "REMOVED_BIN=1")) res.removed_bin = true;
+        if (std.mem.eql(u8, line, "REMOVED_LIB=1")) res.removed_lib = true;
     }
-
-    switch (ran.ended) {
-        .exited => |code| {
-            if (code == 0 and saw_done) {
-                return .{
-                    .outcome = .ok,
-                    .kept_data_dir = data_dir,
-                    .removed_service = removed_service,
-                    .removed_bin = removed_bin,
-                    .removed_lib = removed_lib,
-                };
-            }
-            if (data_dir) |s| gpa.free(s);
-            return .{ .outcome = if (code == 255) .unreachable_host else .failed };
-        },
-        .signalled, .gone => {
-            if (data_dir) |s| gpa.free(s);
-            return .{ .outcome = .failed };
-        },
-    }
+    if (res.outcome == .ok) return res;
+    // An output without the script's own last word is no report of what was removed.
+    res.deinit(gpa);
+    return .{ .outcome = .failed };
 }
 
 /// Removes the three fixed user-owned Ravine install paths locally under `home_dir` without sudo,
@@ -1543,167 +1278,102 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         runUserSystemctlQuiet(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" });
     }
 
-    var removed_service = false;
+    var res: UninstallResult = .{ .outcome = .ok };
     var unit_buf: sys.PathBuf = undefined;
     const unit_z = try sys.pathZ(&unit_buf, "{s}/.config/systemd/user/ravine-engine.service", .{home_clean});
-    const unit_exists = blk: {
-        _ = sys.stat(unit_z) catch |err| switch (err) {
-            error.NotFound => break :blk false,
-            error.NameTooLong => return error.NameTooLong,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-        };
-        break :blk true;
-    };
-    if (unit_exists) {
+    if (try kindAt(unit_z) != null) {
         try sys.unlink(unit_z);
-        removed_service = true;
+        res.removed_service = true;
     }
 
     if (builtin.os.tag == .linux) {
         runUserSystemctlQuiet(&.{ "systemctl", "--user", "daemon-reload" });
     }
 
-    var removed_bin = false;
-    var bin_buf: sys.PathBuf = undefined;
-    const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
-    const bin_info: ?sys.Info = sys.stat(bin_z) catch |err| switch (err) {
-        error.NotFound => null,
-        error.NameTooLong => return error.NameTooLong,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-    };
-    if (bin_info) |info| {
-        if (info.kind == .symlink) {
-            var target_buf: [sys.path_max]u8 = undefined;
-            const n = c.readlink(bin_z.ptr, &target_buf, target_buf.len);
-            if (n > 0 and @as(usize, @intCast(n)) < target_buf.len) {
-                const target = target_buf[0..@intCast(n)];
-                var lib_prefix_buf: sys.PathBuf = undefined;
-                const lib_prefix = try sys.pathZ(&lib_prefix_buf, "{s}/.local/lib/ravine/", .{home_clean});
-                if (std.mem.startsWith(u8, target, lib_prefix) and !containsDotDot(target)) {
-                    try sys.unlink(bin_z);
-                    removed_bin = true;
-                }
-            }
-        }
-    }
-
-    var removed_lib = false;
     var lib_buf: sys.PathBuf = undefined;
     const lib_z = try sys.pathZ(&lib_buf, "{s}/.local/lib/ravine", .{home_clean});
-    const lib_info: ?sys.Info = sys.stat(lib_z) catch |err| switch (err) {
-        error.NotFound => null,
-        error.NameTooLong => return error.NameTooLong,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-    };
-    if (lib_info) |info| {
-        if (info.kind == .directory) {
-            try sys.removeTree(gpa, lib_z, 32);
-            removed_lib = true;
+    var bin_buf: sys.PathBuf = undefined;
+    const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
+    if (try kindAt(bin_z) == .symlink) {
+        var target_buf: [sys.path_max]u8 = undefined;
+        const n = std.math.cast(usize, c.readlink(bin_z.ptr, &target_buf, target_buf.len)) orelse 0;
+        if (n < target_buf.len and pointsInto(target_buf[0..n], lib_z)) {
+            try sys.unlink(bin_z);
+            res.removed_bin = true;
         }
     }
+    if (try kindAt(lib_z) == .directory) {
+        try sys.removeTree(gpa, lib_z, 32);
+        res.removed_lib = true;
+    }
+    res.kept_data_dir = kept_data;
+    return res;
+}
 
-    return .{
-        .outcome = .ok,
-        .kept_data_dir = kept_data,
-        .removed_service = removed_service,
-        .removed_bin = removed_bin,
-        .removed_lib = removed_lib,
+/// What is at `path`, a link read as itself; null when nothing is.
+fn kindAt(path: [:0]const u8) error{ NameTooLong, WriteFailed }!?sys.Info.Kind {
+    const info = sys.stat(path) catch |err| return switch (err) {
+        error.NotFound => null,
+        error.NameTooLong => error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.WriteFailed,
     };
+    return info.kind;
+}
+
+/// Whether the link target `target` is under the directory `dir`, with no `..` that leaves it.
+fn pointsInto(target: []const u8, dir: []const u8) bool {
+    if (!std.mem.startsWith(u8, target, dir) or target.len <= dir.len or target[dir.len] != '/') return false;
+    var parts = std.mem.splitScalar(u8, target, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Stateful buffered line reader over a socket descriptor so handshake markers and trailing lines
-/// arriving in the same packet are never lost. Overlong lines (> 4 KiB) drain until `\n` before
-/// returning so trailing bytes can never spoof a marker on the next call.
+/// Reads a session's lines through one buffer, so that a marker and the lines that came with it are
+/// each handed out. A line longer than the buffer is cut to it, and the rest of it is passed over
+/// before the next is read: its end is never taken for a line of its own.
 const LineReader = struct {
     buf: [4096]u8 = undefined,
     pos: usize = 0,
     len: usize = 0,
-    carry: [512]u8 = undefined,
-    carry_pos: usize = 0,
-    carry_len: usize = 0,
+    passing_over: bool = false,
     eof: bool = false,
 
+    /// The next line, without its end, until the next call; null at the end of the stream.
     fn nextLine(self: *LineReader, fd: sys.Fd) ?[]const u8 {
-        if (self.pos == self.len and self.carry_pos < self.carry_len) {
-            const n = self.carry_len - self.carry_pos;
-            @memcpy(self.buf[0..n], self.carry[self.carry_pos..self.carry_len]);
-            self.pos = 0;
-            self.len = n;
-            self.carry_pos = 0;
-            self.carry_len = 0;
-        }
         while (true) {
-            if (std.mem.indexOfScalar(u8, self.buf[self.pos..self.len], '\n')) |rel| {
-                const start = self.pos;
-                const end = self.pos + rel;
-                self.pos = end + 1;
-                return std.mem.trimEnd(u8, self.buf[start..end], "\r");
+            const held = self.buf[self.pos..self.len];
+            const end = std.mem.indexOfScalar(u8, held, '\n');
+            const full = end == null and held.len == self.buf.len;
+            if (end != null or full or (self.eof and held.len > 0)) {
+                const line = held[0 .. end orelse held.len];
+                self.pos += line.len + @intFromBool(end != null);
+                const rest_of_line = self.passing_over;
+                self.passing_over = full;
+                if (rest_of_line) continue;
+                return std.mem.trimEnd(u8, line, "\r");
             }
-            if (self.eof) {
-                if (self.pos < self.len) {
-                    const start = self.pos;
-                    const end = self.len;
-                    self.pos = self.len;
-                    return std.mem.trimEnd(u8, self.buf[start..end], "\r");
-                }
-                return null;
-            }
-            if (self.pos > 0) {
-                const keep = self.len - self.pos;
-                if (keep > 0) std.mem.copyForwards(u8, self.buf[0..keep], self.buf[self.pos..self.len]);
-                self.len = keep;
-                self.pos = 0;
-            }
-            if (self.len == self.buf.len) {
-                // Single line exceeded buffer: drain remainder until `\n` before returning so
-                // trailing bytes cannot be misinterpreted as a fresh marker line.
-                while (true) {
-                    const got = sys.readSome(fd, &self.carry) catch |err| switch (err) {
-                        error.ReadFailed => {
-                            self.eof = true;
-                            break;
-                        },
-                    };
-                    if (got == 0) {
-                        self.eof = true;
-                        break;
-                    }
-                    if (std.mem.indexOfScalar(u8, self.carry[0..got], '\n')) |nl| {
-                        self.carry_pos = nl + 1;
-                        self.carry_len = got;
-                        break;
-                    }
-                }
-                self.pos = 0;
-                self.len = 0;
-                return std.mem.trimEnd(u8, self.buf[0..self.buf.len], "\r");
-            }
+            if (self.eof) return null;
+            std.mem.copyForwards(u8, &self.buf, held);
+            self.len = held.len;
+            self.pos = 0;
             const got = sys.readSome(fd, self.buf[self.len..]) catch |err| switch (err) {
+                // A stream that cannot be read says no more.
                 error.ReadFailed => {
                     self.eof = true;
                     continue;
                 },
             };
-            if (got == 0) {
-                self.eof = true;
-                continue;
-            }
+            self.eof = got == 0;
             self.len += got;
         }
     }
 };
-
-fn containsDotDot(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return true;
-    }
-    return false;
-}
 
 fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
     const paths = [_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" };
