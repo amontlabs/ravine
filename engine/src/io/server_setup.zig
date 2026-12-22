@@ -1085,8 +1085,13 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    see_data "$DATA_DIR" 9>&-
     \\    # One that says nothing any more told nothing of the service: no release may be judged by that.
     \\    if [ -z "$(show_service -p ActiveState 9>&-)" ]; then refuse no_systemd; fi
+    \\    # All that is told is of one engine, the one the service names: another can run in its place, where
+    \\    # an install was cut before its restart.
     \\    ANSWERS=no
-    \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ] && answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
+    \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ]; then
+    \\      whose "${SERVED_PATH%/ravine}/ravine-engine"
+    \\      if [ "$ITS" != no ] && answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
+    \\    fi
     \\    say "RAVINE_AT $SERVED_AT"
     \\    SETTLED=yes
     \\    if [ -d "$KEPT" ]; then SETTLED=no; fi
@@ -4751,6 +4756,24 @@ test "an install that cannot write the service leaves what ran, and none of its 
         try rig.expectNone(lib_path ++ "/0.2.0");
         try rig.expectNone(kept_path);
     };
+}
+
+test "an engine that is not the one its service names is not told as the release that is there" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.serveRelease("0.1.4", false);
+    // An install that was cut before its restart, and left no mark: systemd has read the new unit, and
+    // the engine from before runs on and answers.
+    try rig.serveRelease("0.2.0", true);
+    try rig.shell("systemctl --user daemon-reload", .{});
+    var runs_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("0.1.4", try runsThere(&rig, &runs_buf));
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+    try testing.expect(std.mem.startsWith(u8, try runsThere(&rig, &runs_buf), "0.2.0"));
 }
 
 test "a service systemd did not read again is not told as started" {
