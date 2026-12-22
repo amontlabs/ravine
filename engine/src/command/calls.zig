@@ -2239,10 +2239,11 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
                 switch (line.outcome) {
                     .done => {
                         if (!s.json) try text.writeImported(world.out, line);
+                        try sayWhy(s, line, world.out, "folder_not_opened");
                         return null;
                     },
-                    .failed => {
-                        try sayWhyStopped(s, line);
+                    .failed => |code| {
+                        if (std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) try sayWhy(s, line, world.err, "import_stopped");
                         return .{ .import_failed = line.* };
                     },
                 }
@@ -2257,14 +2258,12 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     }
 }
 
-/// Says which file of this machine stopped the import `line` tells of, and why, when the driver
-/// left it in the computer's folder (`drivers/import/journal.zig`): the record holds only that the
-/// import failed. An engine that leaves nothing, as an older one, has nothing said for it.
-fn sayWhyStopped(s: *Session, line: *const api.FilesImported) RunError!void {
-    switch (line.outcome) {
-        .failed => |code| if (!std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) return,
-        .done => return,
-    }
+/// Says on `out` which file of this machine stopped the import `line` tells of, or which folder it
+/// went on without, and why, when the driver left it in the computer's folder
+/// (`drivers/import/journal.zig`): the record holds only how the import ended. An engine that
+/// leaves nothing, as an older one, has nothing said for it. With `--json` it is a notice of the
+/// name `notice`, on standard error.
+fn sayWhy(s: *Session, line: *const api.FilesImported, out: *std.Io.Writer, notice: []const u8) RunError!void {
     const world = s.world;
     var buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&buf, "{s}/computers/c-{x:0>16}/imports/{x:0>16}.why", .{ s.data, @backingInt(line.computer), @backingInt(line.op) }) catch return;
@@ -2273,9 +2272,9 @@ fn sayWhyStopped(s: *Session, line: *const api.FilesImported) RunError!void {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed, error.TooLarge => return,
     };
     defer world.gpa.free(why);
-    if (s.json) return jsonl.noticeLine(world.err, "import_stopped", why);
-    try io.printable.writeEscaped(world.err, why);
-    try world.err.writeByte('\n');
+    if (s.json) return jsonl.noticeLine(world.err, notice, why);
+    try io.printable.writeEscaped(out, why);
+    try out.writeByte('\n');
 }
 
 /// Whether `line` tells the end of the copy waited for: of `computer`, and of operation `op`

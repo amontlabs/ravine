@@ -108,7 +108,8 @@ pub const Error = error{
 };
 
 /// Why a walk ended `SourceUnreadable` over one file, in words for the person who asked for the
-/// import; empty when it was over what was chosen itself.
+/// import; empty when it was over what was chosen itself. After a walk that went on, what it could
+/// not look at above the root.
 pub const Why = struct {
     buf: [3 * sys.path_max]u8 = undefined,
     len: usize = 0,
@@ -120,6 +121,11 @@ pub const Why = struct {
 
 /// Ends the walk, saying why.
 fn stop(opts: *const Options, comptime fmt: []const u8, args: anytype) error{SourceUnreadable} {
+    say(opts, fmt, args);
+    return error.SourceUnreadable;
+}
+
+fn say(opts: *const Options, comptime fmt: []const u8, args: anytype) void {
     if (opts.why) |why| {
         var w: Writer = .fixed(&why.buf);
         w.print(fmt, args) catch |err| switch (err) {
@@ -128,7 +134,6 @@ fn stop(opts: *const Options, comptime fmt: []const u8, args: anytype) error{Sou
         };
         why.len = w.end;
     }
-    return error.SourceUnreadable;
 }
 
 /// The line of a config that names a file.
@@ -331,13 +336,23 @@ fn openWith(dir: Fd, name: [*:0]const u8, what: Opening, links: Links) OpenError
 /// Opens the folder above `dir` to look for what it holds by name, never to list it: a folder one
 /// may only pass through is opened too, as Git passes through it.
 fn openAbove(dir: Fd) OpenError!Fd {
+    return openPassing(dir, "..");
+}
+
+/// `openAbove` for the folder at `path`.
+fn openThrough(path: []const u8) OpenError!Fd {
+    var buf: sys.PathBuf = undefined;
+    return openPassing(c.AT.FDCWD, sys.pathZ(&buf, "{s}", .{path}) catch return error.Failed);
+}
+
+fn openPassing(dir: Fd, name: [*:0]const u8) OpenError!Fd {
     const flags: c.O = if (is_darwin)
         // `O_SEARCH`, which is `O_EXEC` for a folder.
         @bitCast(@as(u32, @bitCast(c.O{ .DIRECTORY = true, .CLOEXEC = true })) | 0x4000_0000)
     else
         .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true };
     while (true) {
-        const fd = c.openat(dir, "..", flags);
+        const fd = c.openat(dir, name, flags);
         if (fd >= 0) return fd;
         switch (c.errno(fd)) {
             .INTR => continue,
@@ -512,7 +527,8 @@ pub const Root = struct {
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
             // repository reads its own when it is walked.
-            if (!root.place.dot_git and try topOf(gpa, fd, opts) != .plain) try root.findRepository(opts);
+            const plain = !root.place.dot_git and (try topOf(gpa, fd, opts) orelse false);
+            if (!root.place.dot_git and !plain) try root.findRepository(opts);
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -549,12 +565,14 @@ pub const Root = struct {
     /// repository that holds it; reads its settings, its `info/exclude` and each `.gitignore`
     /// from there down to the root's folder. With no repository, only the user's settings hold.
     /// What keeps it from telling whether there is one, or from reading what it says, ends the
-    /// walk: it never goes on without the patterns above.
+    /// walk: it never goes on without the patterns above. Of a folder that cannot be opened nothing
+    /// is known: the walk ends when what is found around it may be a repository's, and else goes on
+    /// and says which folder that was.
     fn findRepository(r: *Root, opts: *const Options) Error!void {
         const gpa = r.gpa;
         // `below` is how long the prefix is with the name of the level's child.
         // `name` is null when that child is not found by its name: only a repository above needs it.
-        const Level = struct { fd: Fd, name: ?[]u8, top: Top = .none, below: compose.Path.Length = .{} };
+        const Level = struct { fd: Fd, name: ?[]u8, top: ?bool = null, below: compose.Path.Length = .{} };
         var levels: std.ArrayList(Level) = .empty;
         defer {
             for (levels.items) |l| {
@@ -563,36 +581,52 @@ pub const Root = struct {
             }
             levels.deinit(gpa);
         }
-        var cur_fd = r.fd;
-        var cur = r.meta;
+        // The folder whose parent is looked at; null for one that could not be opened.
+        var cur: ?struct { fd: Fd, meta: Meta } = .{ .fd = r.fd, .meta = r.meta };
         var path_buf: [sys.path_max]u8 = undefined;
-        // The path of the folder whose parent is looked at.
-        var path: []const u8 = realPathOf(r.fd, &path_buf) orelse "";
+        const root_path = realPathOf(r.fd, &path_buf) orelse "";
+        // The path of `cur`.
+        var path: []const u8 = root_path;
         if (opts.hooks.above) |h| h(opts.hooks.ctx);
         // How many levels up the outermost repository found is.
         var n: usize = 0;
+        // The first folder that could not be opened.
+        var closed: ?[]const u8 = null;
+        const shut = "Ravine cannot open {s}, a folder above {s}, so it cannot tell what Git ignores there. Let Ravine read that folder, then import again.";
         while (true) {
             const cannot = "Ravine cannot look through the folders above {s} for what Git ignores in it.";
             if (levels.items.len == above_max) return stop(opts, cannot, .{path});
-            const parent = openAbove(cur_fd) catch |err| switch (err) {
+            const up = std.fs.path.dirnamePosix(path) orelse if (cur == null) break else "";
+            const parent = (if (cur) |here| openAbove(here.fd) else openThrough(up)) catch |err| switch (err) {
                 error.Changed => return error.SourceChanged,
-                error.AccessDenied, error.Failed => return stop(opts, cannot, .{path}),
+                error.AccessDenied, error.Failed => {
+                    if (up.len == 0) return stop(opts, cannot, .{path});
+                    closed = closed orelse up;
+                    // It may be the top of a repository that the patterns below it are of.
+                    for (levels.items) |l| {
+                        if (hasKind(l.fd, ".gitignore", .file, .not_followed)) return stop(opts, shut, .{ closed.?, root_path });
+                    }
+                    path = up;
+                    cur = null;
+                    continue;
+                },
             };
             const pm = statAt(parent, null) catch {
                 sys.close(parent);
                 return stop(opts, cannot, .{path});
             };
-            if ((pm.dev == cur.dev and pm.ino == cur.ino) or pm.dev != r.meta.dev) {
+            if ((if (cur) |here| pm.sameFile(here.meta) else false) or pm.dev != r.meta.dev) {
                 sys.close(parent);
                 break;
             }
-            const name: ?[]u8 = nameOf(gpa, parent, cur, std.fs.path.basenamePosix(path)) catch |err| switch (err) {
+            // Past one that could not be opened no name is needed: no repository there is gone into.
+            const name: ?[]u8 = if (cur) |here| nameOf(gpa, parent, here.meta, std.fs.path.basenamePosix(path)) catch |err| switch (err) {
                 error.OutOfMemory => {
                     sys.close(parent);
                     return error.OutOfMemory;
                 },
                 error.NotThere => null,
-            };
+            } else null;
             levels.append(gpa, .{ .fd = parent, .name = name }) catch |err| {
                 sys.close(parent);
                 if (name) |text| gpa.free(text);
@@ -600,12 +634,15 @@ pub const Root = struct {
             };
             const top = try topOf(gpa, parent, opts);
             levels.items[levels.items.len - 1].top = top;
-            if (top != .none) n = levels.items.len;
-            if (top == .plain) break;
-            cur_fd = parent;
-            cur = pm;
-            path = std.fs.path.dirnamePosix(path) orelse "";
+            if (top) |plain| {
+                if (closed) |folder| return stop(opts, shut, .{ folder, root_path });
+                n = levels.items.len;
+                if (plain) break;
+            }
+            cur = .{ .fd = parent, .meta = pm };
+            path = up;
         }
+        if (closed) |folder| say(opts, "Ravine could not open {s}, a folder above what was copied. If a Git repository starts there, what it ignores was copied too.", .{folder});
         var holders: std.ArrayList(Holder) = .empty;
         errdefer {
             for (holders.items) |*holder| holder.settings.deinit(gpa);
@@ -645,7 +682,7 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
-            if (levels.items[i].top != .none) {
+            if (levels.items[i].top != null) {
                 const repository = (try Repository.open(gpa, dir_fd, opts)) orelse return error.SourceChanged;
                 defer repository.close();
                 holders.appendAssumeCapacity(.{ .top = base, .first = files.items.len, .settings = try Settings.read(gpa, opts, &repository, dir_fd) });
@@ -815,13 +852,11 @@ const Repository = struct {
     }
 };
 
-/// Whether a folder is the top of a repository, and one made as Git makes them.
-const Top = enum { none, odd, plain };
-
-fn topOf(gpa: std.mem.Allocator, fd: Fd, opts: *const Options) Error!Top {
-    const repository = (try Repository.open(gpa, fd, opts)) orelse return .none;
+/// `Repository.plain` of the one the folder open on `fd` is the top of; null when it is of none.
+fn topOf(gpa: std.mem.Allocator, fd: Fd, opts: *const Options) Error!?bool {
+    const repository = (try Repository.open(gpa, fd, opts)) orelse return null;
     defer repository.close();
-    return if (repository.plain) .plain else .odd;
+    return repository.plain;
 }
 
 /// What the `.git` of the folder `top` leads to: the folder itself, or the one its file names

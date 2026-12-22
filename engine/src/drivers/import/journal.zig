@@ -5,9 +5,11 @@
 //!   computer: the import's digest, the stage's nonce and how many streams were started.
 //! - `<effect>.staged`, written and flushed once the computer said the stage is whole, before the
 //!   commit is asked: the digest, the nonce and the summary of what was sent.
-//! - `<operation>.why`, written when the walk stopped over one file: which one and why, in words
-//!   for the person. The record holds that the import failed; `ravine`, on this Mac too, reads
-//!   the words here. No retry reads it, and the next import of the computer removes it.
+//! - `<operation>.why`, written when the walk stopped over one file, which one and why, and when it
+//!   went on without a folder above the source that it could not open: in words for the person.
+//!   The record holds only how the import ended; `ravine`, on this Mac too, reads the words here.
+//!   No retry reads it, one that goes on from the stage keeps it, and the next import of the
+//!   computer removes it.
 //!
 //! A file whose digest is not the import's (another key, another spec) is not this import's: it
 //! is read as absent. Each file is written whole by `sys.writeFileAtomic`, which flushes the file
@@ -164,14 +166,15 @@ fn writeStagedText(w: *std.Io.Writer, d: Digest, s: Staged) std.Io.Writer.Error!
 /// The most bytes the words of `writeWhy` take.
 pub const why_max = 8 * 1024;
 
-/// Leaves `text`, why the walk of operation `op` stopped, for whoever waits for the import.
+/// Leaves `text`, what the walk of operation `op` has to say, for whoever waits for the import.
 pub fn writeWhy(dir: [:0]const u8, op: u64, text: []const u8) Error!void {
     var nb: [64]u8 = undefined;
     try sys.writeFileAtomic(dir, try name(&nb, op, "why"), text[0..@min(text.len, why_max)]);
 }
 
-/// Removes the journal files of every effect but `effect`: imports that ended, and why they did.
-pub fn removeOthers(gpa: std.mem.Allocator, dir: [:0]const u8, effect: u64) Error!void {
+/// Removes the journal files of every effect but `effect`, and what every walk had to say but that
+/// of operation `said`, when there is one to keep.
+pub fn removeOthers(gpa: std.mem.Allocator, dir: [:0]const u8, effect: u64, said: ?u64) Error!void {
     const names = sys.listDir(gpa, dir) catch |err| switch (err) {
         error.NotFound => return,
         error.OutOfMemory => return error.OutOfMemory,
@@ -181,11 +184,13 @@ pub fn removeOthers(gpa: std.mem.Allocator, dir: [:0]const u8, effect: u64) Erro
     defer sys.freeNames(gpa, names);
     var own: [16]u8 = undefined;
     const own_hex = std.fmt.bufPrint(&own, "{x:0>16}", .{effect}) catch return error.NameTooLong;
+    var said_buf: [64]u8 = undefined;
+    const said_name: []const u8 = if (said) |op| try name(&said_buf, op, "why") else "";
     var removed = false;
     for (names) |n| {
         const journal_file = std.mem.endsWith(u8, n, ".sending") or std.mem.endsWith(u8, n, ".staged");
         const own_file = journal_file and std.mem.startsWith(u8, n, own_hex);
-        if (own_file or !(journal_file or std.mem.endsWith(u8, n, ".why"))) continue;
+        if (own_file or std.mem.eql(u8, n, said_name) or !(journal_file or std.mem.endsWith(u8, n, ".why"))) continue;
         var pb: sys.PathBuf = undefined;
         try sys.unlink(try sys.pathZ(&pb, "{s}/{s}", .{ dir, n }));
         removed = true;
@@ -224,7 +229,12 @@ test "a journal reads back what was written, and only for its own key and spec" 
     try testing.expect(try readStaged(testing.allocator, dir, key.effect, d) == null);
     // Other effects' files go; this one's stay.
     try writeSending(dir, 0xcd, d, .{ .nonce = 1, .attempts = 1 });
-    try removeOthers(testing.allocator, dir, key.effect);
+    try writeWhy(dir, key.op, "said");
+    try writeWhy(dir, key.op + 1, "said");
+    try removeOthers(testing.allocator, dir, key.effect, key.op);
+    try testing.expect(fixture.lexists(try tmp.path("imports/0000000000000003.why")) and !fixture.lexists(try tmp.path("imports/0000000000000004.why")));
+    try removeOthers(testing.allocator, dir, key.effect, null);
+    try testing.expect(!fixture.lexists(try tmp.path("imports/0000000000000003.why")));
     try testing.expect(try readSending(testing.allocator, dir, 0xcd, d) == null);
     try testing.expect(try readSending(testing.allocator, dir, key.effect, d) != null);
 }

@@ -1448,6 +1448,29 @@ test "computers import and setup --import wait for the copy, and print what your
         try expectHolds(json.err, "\"warning\":\"import_stopped\",\"message\":\"Line 3 of ");
         try expectHolds(json.err, "\"error\":\"source_unreadable\"");
         try support.waitIdle(d);
+        // Done without a folder it could not open: the summary says so last.
+        mock.import_answer = null;
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Ravine could not open /src/\x1b[2J, a folder above what was copied.");
+        }
+        const done = try runIn(d, &.{ "computers", "import", m, d, "--to", "done" }, .{});
+        defer done.deinit();
+        try done.expectCode(0);
+        try expectHolds(done.out, "Your Mac sent ");
+        try testing.expect(std.mem.endsWith(u8, done.out, "Ravine could not open /src/\\x1b[2J, a folder above what was copied.\n"));
+        try support.waitIdle(d);
+        const done_json = try runIn(d, &.{ "computers", "import", m, d, "--to", "done", "--json" }, .{});
+        defer done_json.deinit();
+        try done_json.expectCode(0);
+        try expectHolds(done_json.err, "\"warning\":\"folder_not_opened\",\"message\":\"Ravine could not open ");
+        try manifest.expectLinesHold("computers", "import", done_json.out);
+        try support.waitIdle(d);
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            var why_buf: sys.PathBuf = undefined;
+            try sys.unlink(try sys.pathZ(&why_buf, "{s}/{s}", .{ imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}) }));
+        }
     }
     // Not known to be in place: said so, and how to look.
     mock.import_answer = .gave_up;

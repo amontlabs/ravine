@@ -1502,6 +1502,79 @@ test "files imported: a folder renamed as it is looked for is still found, and o
     }
 }
 
+/// Closes folders as the walk starts to look above the root: only then can one there not be opened,
+/// since the path to the root leads through them all.
+const Closer = struct {
+    folders: []const [:0]const u8,
+
+    fn act(ctx: ?*anyopaque) void {
+        const closer: *Closer = @ptrCast(@alignCast(ctx.?));
+        // The innermost first: each is reached through those above it.
+        var i = closer.folders.len;
+        while (i > 0) {
+            i -= 1;
+            _ = c.chmod(closer.folders[i].ptr, 0);
+        }
+    }
+};
+
+test "files imported: a folder above that cannot be opened ends the import only when what Git ignores may stand there" {
+    if (c.geteuid() == 0) return;
+    // The way down is `a/b/c/d/root`. What stands in it: folders that cannot be opened, tops of
+    // repositories, and files of patterns, each by its letter.
+    const cases = [_]struct { closed: []const u8, tops: []const u8 = "", patterns: []const u8 = "", ends: bool = false, says: bool = false }{
+        .{ .closed = "d", .says = true },
+        .{ .closed = "bd", .says = true },
+        // A repository further up holds the root, and what the closed folder says of it is not known.
+        .{ .closed = "d", .tops = "c", .ends = true },
+        .{ .closed = "d", .tops = "a", .ends = true },
+        // The closed folder may be the top these patterns are below.
+        .{ .closed = "c", .patterns = "d", .ends = true },
+        // One between two closed ones cannot be reached: nothing is known of what it holds.
+        .{ .closed = "bd", .patterns = "c", .says = true },
+        // Patterns above every folder that may be a top are no repository's.
+        .{ .closed = "d", .patterns = "ab", .says = true },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var tmp = try fixture.Tmp.make();
+        defer tmp.remove();
+        var folders: [4][:0]const u8 = undefined;
+        for ([_][]const u8{ "a", "a/b", "a/b/c", "a/b/c/d" }, &folders) |rel, *folder| folder.* = try tmp.mkdir(rel);
+        const root = try tmp.mkdir("a/b/c/d/root");
+        _ = try tmp.writeFile("a/b/c/d/root/secret.txt", "SECRET-FILE");
+        _ = try tmp.writeFile("a/b/c/d/root/keep.txt", "KEPT-FILE");
+        for (case.tops) |letter| try fixture.expectRun(&.{ "git", "init", "-q", folders[letter - 'a'] });
+        for (case.patterns) |letter| {
+            const at = try std.fmt.allocPrintSentinel(tmp.arena.allocator(), "{s}/.gitignore", .{folders[letter - 'a']}, 0);
+            try sys.writeFileAtomic(folders[letter - 'a'], ".gitignore", "secret.txt\n");
+            try testing.expect(fixture.lexists(at));
+        }
+        var closed: [4][:0]const u8 = undefined;
+        for (case.closed, 0..) |letter, n| closed[n] = folders[letter - 'a'];
+        var closer: Closer = .{ .folders = closed[0..case.closed.len] };
+        var why: walk.Why = .{};
+        const opts: walk.Options = .{ .why = &why, .hooks = .{ .ctx = &closer, .above = Closer.act } };
+        if (walk.Root.open(testing.allocator, root, &opts)) |opened| {
+            var found = opened;
+            defer found.close();
+            try testing.expect(!case.ends);
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            _ = try walk.stream(testing.allocator, &found, &opts, &out.writer);
+            try testing.expect(std.mem.indexOf(u8, out.written(), "KEPT-FILE") != null);
+            try testing.expectEqual(case.tops.len == 0, std.mem.indexOf(u8, out.written(), "SECRET-FILE") != null);
+        } else |err| {
+            try testing.expectEqual(error.SourceUnreadable, err);
+            try testing.expect(case.ends);
+        }
+        // Said of the folder nearest to the root, whether the import ends or goes on.
+        const nearest = closed[case.closed.len - 1];
+        try testing.expectEqual(case.ends or case.says, std.mem.indexOf(u8, why.text(), nearest) != null);
+        try testing.expectEqual(case.ends or case.says, why.text().len > 0);
+    }
+}
+
 test "files imported: a file that is only in iCloud stops the import only when it would be sent" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();

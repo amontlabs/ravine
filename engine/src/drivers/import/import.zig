@@ -103,14 +103,19 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
     switch (result) {
         .done => {},
         .failed => |f| switch (f.why) {
-            .source_unreadable => if (why.text().len > 0) journal.writeWhy(ctx.journal_dir, ctx.key.op, why.text()) catch |err| switch (err) {
-                // The import failed all the same: only the words for it are missing.
-                error.WriteFailed, error.ReadFailed, error.NameTooLong, error.OutOfMemory => {},
-            },
+            .source_unreadable => leaveWhy(ctx, &why),
             .destination_exists, .too_large, .source_changed, .guest_disk_full, .nothing_to_import, .failed, .unknown, .stopping => {},
         },
     }
     return result;
+}
+
+/// Leaves what the walk has to say, when it has something.
+fn leaveWhy(ctx: *const Context, why: *const walk.Why) void {
+    if (why.text().len > 0) journal.writeWhy(ctx.journal_dir, ctx.key.op, why.text()) catch |err| switch (err) {
+        // The import ends as it does all the same: only the words for it are missing.
+        error.WriteFailed, error.ReadFailed, error.NameTooLong, error.OutOfMemory => {},
+    };
 }
 
 fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result {
@@ -125,8 +130,8 @@ fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result
     journal.ensureDir(ctx.journal_dir) catch return failed(.unknown, null);
 
     // 1. A stage this import made whole goes straight to the commit.
-    journal.removeOthers(gpa, ctx.journal_dir, effect) catch return failed(.unknown, null);
     const staged = journal.readStaged(gpa, ctx.journal_dir, effect, d) catch return failed(.unknown, null);
+    journal.removeOthers(gpa, ctx.journal_dir, effect, if (staged != null) ctx.key.op else null) catch return failed(.unknown, null);
     if (staged) |s| return commit(gpa, ctx, s.nonce, s.summary);
     // The journal read and holds no whole stage of this import: no commit of it was ever asked,
     // since the journal says so, flushed, before one is. What fails from here placed nothing.
@@ -152,6 +157,8 @@ fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result
     var root = walk.Root.open(gpa, spec.source, &opts) catch |err| return failed(walkFailure(err), null);
     defer root.close();
     const planned = walk.plan(gpa, &root, &opts) catch |err| return failed(walkFailure(err), null);
+    // What the walk goes on without is said beside what the import comes to.
+    leaveWhy(ctx, why);
 
     // 3. The stage, under a fresh nonce journaled before the first byte.
     const before = journal.readSending(gpa, ctx.journal_dir, effect, d) catch return failed(.failed, null);
@@ -575,6 +582,27 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             ctx.limits.bytes = 2;
             _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
             try testing.expect(!fixture.lexists(try m.tmp.path("computer/imports/000000000000002a.why")));
+            // One that went on without a folder above it says which, in the same place.
+            try m.dir("shut");
+            try m.dir("shut/inner");
+            try m.file("shut/inner/f", "one\n");
+            const Shut = struct {
+                fn act(at: ?*anyopaque) void {
+                    _ = std.c.chmod(@ptrCast(at.?), 0);
+                }
+            };
+            const shut = try m.tmp.path("mac/shut");
+            if (std.c.geteuid() != 0) {
+                ctx = try m.context("shut/inner", "inner", box.guest);
+                ctx.key.effect = 0x68;
+                ctx.key.op = 0x2b;
+                ctx.hooks = .{ .ctx = @constCast(shut.ptr), .above = Shut.act };
+                _ = try expectDone(run(testing.allocator, &ctx));
+                const said = try m.tmp.readFile(testing.allocator, "computer/imports", "000000000000002b.why");
+                defer testing.allocator.free(said);
+                try testing.expect(std.mem.indexOf(u8, said, "could not open") != null and std.mem.indexOf(u8, said, "/mac/shut,") != null);
+                _ = std.c.chmod(shut.ptr, 0o755);
+            }
             // A single file lands as the destination itself.
             ctx = try m.context("app/f", "one.txt", box.guest);
             ctx.key.effect = 0x65;
