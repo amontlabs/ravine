@@ -631,3 +631,24 @@ test "an archive a recipe's build does not unpack is refused when it is resolved
         try testing.expect(nix.validateResolved(recipe, &.{ .nixpkgs = &.{fixtures.commit_a}, .packages = &.{.{ .name = "tool", .version = "direct", .kind = .{ .direct = .{ .arm64 = arch, .x86_64 = arch } } }} }));
     }
 }
+test "a resolve computer that could not be handed its script says why" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = try sys.pathZ(&base_buf, "{s}/base.raw", .{tmp.path()});
+    try fixtures.writeFile(base_path, "base");
+    const Unanswered = struct {
+        fn spawn(_: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+            fixtures.writeFile(launch.log_path, builder.failed_at ++ "deliver (the build computer did not answer on SSH within 90 s)\n") catch {};
+            return error.RunnerFailed;
+        }
+    };
+    var unused: u8 = 0;
+    const cfg: builder.Config = .{ .data_dir = tmp.path(), .base_disk_path = base_path, .runner = .{ .ctx = &unused, .spawn_fn = Unanswered.spawn } };
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+    try testing.expectError(error.ResolveFailed, resolve.resolveInVm(gpa, &cfg, recipe, null, .add, .all, &report));
+    try testing.expect(report.detail().len != 0);
+    try testing.expect(std.mem.indexOf(u8, report.logTail(), "did not answer on SSH") != null);
+}

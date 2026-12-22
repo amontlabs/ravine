@@ -924,10 +924,9 @@ pub fn resolveInVm(
     var run: builder.Report = .{};
     builder.runBuild(cfg, &launch, &run) catch |err| switch (err) {
         error.BuildFailed => {
-            // A computer that did not start printed nothing.
-            if (run.failure == .runner) return error.ResolveFailed;
+            // What started the computer says in its log why it did not.
             report.setLogTail(run.logTail());
-            report.setDetail("resolve computer exited with a failure");
+            report.setDetail(if (run.failure == .runner) "resolve computer could not be started" else "resolve computer exited with a failure");
             return error.ResolveFailed;
         },
         error.BuildTimedOut => {
