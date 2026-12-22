@@ -45,6 +45,8 @@ const Dir = struct {
     /// The first of its blocks, in their order in the directory.
     first: u32,
     state: State,
+    /// Its blocks could not be read, or are more than are kept.
+    refused: bool = false,
     next: u32,
 
     fn key(d: *const Dir) u32 {
@@ -59,6 +61,10 @@ const Blk = struct {
     /// Where its entries lie in `pool`, past their head, or `none`.
     at: u32,
     len: u32,
+    /// Each entry of the block is kept.
+    whole: bool,
+    /// Some entry kept is not found by its inode.
+    unfound: bool = false,
     /// The next of its directory's blocks.
     after: u32,
     state: State,
@@ -332,6 +338,7 @@ pub const Names = struct {
         // Another directory took the inode: nothing of the one before is its own.
         if (d.gen != gen) self.dropFrom(i, none);
         d.gen = gen;
+        d.refused = true;
         var last: u32 = none;
         var left: u32 = dir_blocks_max;
         for (exts) |e| {
@@ -352,12 +359,14 @@ pub const Names = struct {
             if (left == 0) break;
         }
         self.dropFrom(i, last);
+        d.refused = left == 0;
     }
 
     /// Directory `ino` cannot be read: it is known, and none of its entries.
     fn refuse(self: *Names, ino: u32) void {
         const i = self.dirs.find(ino) orelse self.addDir(ino) orelse return;
         self.dirRead(i);
+        self.dirs.items[i].refused = true;
         self.dropFrom(i, none);
     }
 
@@ -381,7 +390,7 @@ pub const Names = struct {
     fn addBlk(self: *Names, i: u32, last: u32, b: u32) ?u32 {
         // Another directory had it: a block is of the directory that took it last.
         if (self.blks.find(b)) |old| self.unlink(old);
-        const at = self.blks.add(.{ .block = b, .dir = i, .at = none, .len = 0, .after = none, .state = .unread, .next = none }) orelse return null;
+        const at = self.blks.add(.{ .block = b, .dir = i, .at = none, .len = 0, .whole = false, .after = none, .state = .unread, .next = none }) orelse return null;
         if (last == none) self.dirs.items[i].first = at else self.blks.items[last].after = at;
         self.unread_blks += 1;
         self.blk_from = @min(self.blk_from, at);
@@ -450,7 +459,11 @@ pub const Names = struct {
         // Plain files are left out once their room is used; past the rest, everything is.
         const share: usize = if (reserve) 3 else 4;
         const list = for ([_]bool{ false, true }) |dirs_only| {
-            const l = pack(data, dirs_only, &buf) catch return self.replace(at, "");
+            blk.whole = !dirs_only;
+            const l = pack(data, dirs_only, &buf) catch {
+                blk.whole = false;
+                return self.replace(at, "");
+            };
             const parts: usize = if (dirs_only) @min(share * 2 + 1, 8) else share * 2;
             const more = l.count -| self.countOf(blk);
             if (self.pairs.used + more > self.pairs.items.len / 8 * parts) continue;
@@ -458,7 +471,10 @@ pub const Names = struct {
             const kept = if (blk.at == none) 0 else head_len + self.roomOf(blk.at);
             if (self.live - kept + head_len + slack(l.bytes.len) > self.pool.len / 64 * 7 * parts) continue;
             break l.bytes;
-        } else "";
+        } else none: {
+            blk.whole = false;
+            break :none "";
+        };
         self.replace(at, list);
         var it: ext4.Dirents = .{ .block = data };
         for (0..block_size / 8 + 1) |_| {
@@ -474,6 +490,7 @@ pub const Names = struct {
         const blk = &self.blks.items[at];
         if (isUnread(blk.state)) self.unread_blks -= 1;
         blk.state = .read;
+        blk.whole = false;
         self.replace(at, "");
     }
 
@@ -518,6 +535,7 @@ pub const Names = struct {
         const same = sharedStart(self.listOf(b), list);
         if (same == b.len and same == list.len) return;
         self.forget(at, same);
+        if (same == 0) b.unfound = false;
         if (list.len == 0) {
             if (b.at != none) self.live -= head_len + self.roomOf(b.at);
             b.at = none;
@@ -541,7 +559,9 @@ pub const Names = struct {
         @memcpy(self.pool[b.at..][0..list.len], list);
         b.len = @intCast(list.len);
         var it: Kept = .{ .bytes = list, .at = same };
-        while (it.next()) |e| self.addPair(e.ino, at);
+        while (it.next()) |e| {
+            if (!self.addPair(e.ino, at)) b.unfound = true;
+        }
     }
 
     /// The bytes of the entries the two lists share at their start.
@@ -580,18 +600,18 @@ pub const Names = struct {
 
     // --- Entries by inode.
 
-    /// An inode of more entries than `links_max`, or one past the table's room, is not found by
-    /// this one.
-    fn addPair(self: *Names, ino: u32, blk: u32) void {
+    /// False when the inode is not found by this entry: it has `links_max` others, or the table
+    /// is full.
+    fn addPair(self: *Names, ino: u32, blk: u32) bool {
         var p = self.pairs.head(ino).*;
         var links: u32 = 0;
         for (0..self.pairs.items.len) |_| {
             if (p == none) break;
             if (self.pairs.items[p].ino == ino) links += 1;
-            if (links == links_max) return;
+            if (links == links_max) return false;
             p = self.pairs.items[p].next;
         }
-        _ = self.pairs.add(.{ .ino = ino, .blk = blk, .next = none });
+        return self.pairs.add(.{ .ino = ino, .blk = blk, .next = none }) != null;
     }
 
     /// Forgets the entries of block slot `blk` from byte `from` of its list.
@@ -614,6 +634,39 @@ pub const Names = struct {
     pub fn holder(self: *const Names, b: u64) ?u32 {
         const at = self.blks.find(std.math.cast(u32, b) orelse return null) orelse return null;
         return self.dirs.items[self.blks.items[at].dir].ino;
+    }
+
+    /// Whether each entry of directory `ino` is known, and found by `has`.
+    pub fn whole(self: *const Names, ino: u32) bool {
+        const d = &self.dirs.items[self.dirs.find(ino) orelse return false];
+        if (isUnread(d.state) or d.refused) return false;
+        var at = d.first;
+        for (0..dir_blocks_max) |_| {
+            if (at == none) return true;
+            const b = &self.blks.items[at];
+            if (!b.whole or b.unfound) return false;
+            at = b.after;
+        }
+        return at == none;
+    }
+
+    /// Whether an entry `name` of directory `parent` names inode `ino`.
+    pub fn has(self: *const Names, parent: u32, ino: u32, name: []const u8) bool {
+        const d = self.dirs.find(parent) orelse return false;
+        var at = self.pairs.head(ino).*;
+        for (0..self.pairs.items.len) |_| {
+            if (at == none) return false;
+            const p = &self.pairs.items[at];
+            at = p.next;
+            if (p.ino != ino) continue;
+            const b = &self.blks.items[p.blk];
+            if (b.dir != d) continue;
+            var it: Kept = .{ .bytes = self.listOf(b) };
+            while (it.next()) |e| {
+                if (e.ino == ino and std.mem.eql(u8, e.name, name)) return true;
+            }
+        }
+        return false;
     }
 
     /// The entry that names inode `ino`, or null when none known does. Of several, the newest.

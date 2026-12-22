@@ -402,8 +402,9 @@ const Marks = struct {
     made: u32 = 0,
     replaced: u32 = 0,
     named: u32 = 0,
-    /// Is a directory, or was one.
+    /// Is a directory or was one, and of those: one whose names were all known before.
     dirs: u32 = 0,
+    whole: u32 = 0,
 };
 /// Some of the entries of a directory's block, by their order in it.
 const EntrySet = std.StaticBitSet(block_size / 8);
@@ -545,8 +546,13 @@ pub const Observer = struct {
     txn_at: Table(u64, u32),
     /// The marks of each tag of an inode table's block.
     txn_inodes: []Marks = &.{},
+    /// For each tag of a directory's block, the entries the directory had before the transaction,
+    /// when it grew in it.
+    txn_had: []EntrySet = &.{},
     /// Some inode of the transaction is of another file than before.
     any_replaced: bool = false,
+    /// What `growth` found of the last directory asked for.
+    grown: Growth = .{},
     exts: []ext4.Extent,
     tree: []u64,
 
@@ -625,6 +631,7 @@ pub const Observer = struct {
         self.txn_revokes = try gpa.alloc(u32, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.txn_inodes = try gpa.alloc(Marks, limits.journal_blocks);
+        self.txn_had = try gpa.alloc(EntrySet, limits.journal_blocks);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
     }
@@ -670,6 +677,7 @@ pub const Observer = struct {
         gpa.free(self.txn_revokes);
         self.txn_at.deinit(gpa);
         gpa.free(self.txn_inodes);
+        gpa.free(self.txn_had);
         gpa.free(self.exts);
         gpa.free(self.tree);
     }
@@ -1228,6 +1236,7 @@ pub const Observer = struct {
         defer self.txn_at.clear();
         for (tags, 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
         self.any_replaced = false;
+        self.grown = .{};
         for (tags, marks) |tag, *m| {
             m.* = .{};
             if (self.firstInodeOf(tag.fs_block)) |first| self.markInodes(tag.fs_block, first, m);
@@ -1246,10 +1255,10 @@ pub const Observer = struct {
         }
         // Each name that goes before any that comes: a file saved over another has its name last.
         for ([_]Way{ .goes, .comes }) |way| {
-            for (tags) |tag| {
+            for (tags, 0..) |tag, i| {
                 if (!self.geo.within(tag.fs_block, 1) or self.firstInodeOf(tag.fs_block) != null) continue;
                 if (self.directoryOf(tag.fs_block)) |dir| {
-                    self.dirBlock(seq, tag.fs_block, dir, way);
+                    self.dirBlock(seq, tag.fs_block, dir, way, &self.txn_had[i]);
                 } else switch (way) {
                     .goes => {},
                     .comes => self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true })),
@@ -1348,7 +1357,10 @@ pub const Observer = struct {
             }
             const was_named = c.o.mode != 0 and c.o.links != 0;
             if (was_named and c.n.links == 0 and !other) m.removed |= bit;
-            if (isDirectory(&c.o) or isDirectory(&c.n)) m.dirs |= bit;
+            if (isDirectory(&c.o) or isDirectory(&c.n)) {
+                m.dirs |= bit;
+                if (self.names.whole(first + c.index)) m.whole |= bit;
+            }
         }
     }
 
@@ -1495,13 +1507,46 @@ pub const Observer = struct {
 
     const Way = enum { goes, comes };
 
+    /// What the transaction did to the blocks of directory `dir`.
+    const Growth = struct {
+        dir: u32 = 0,
+        how: enum {
+            /// It has the blocks it had.
+            same,
+            /// It took some. The kernel moves entries among the
+            /// blocks of a directory only as it grows.
+            grown,
+            /// It was made: it had none.
+            made,
+            unknown,
+        } = .same,
+    };
+
+    fn growth(self: *Observer, dir: u32) Growth {
+        if (self.grown.dir != dir) self.grown = self.growthOf(dir);
+        return self.grown;
+    }
+
+    fn growthOf(self: *Observer, dir: u32) Growth {
+        if (!self.isMarked(dir, "changed")) return .{ .dir = dir };
+        const unknown: Growth = .{ .dir = dir, .how = .unknown };
+        const before: ext4.Reader = .{ .ctx = self, .read = readPrevious };
+        const o = ext4.readInode(&self.geo, before, dir) catch return unknown;
+        if (self.isMarked(dir, "made") or !isDirectory(&o)) return .{ .dir = dir, .how = .made };
+        const n = self.inode(dir) catch return unknown;
+        if (o.size == n.size and std.mem.eql(u8, &o.iblock, &n.iblock)) return .{ .dir = dir };
+        return .{ .dir = dir, .how = .grown };
+    }
+
     fn readPrevious(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
         const self: *Observer = @ptrCast(@alignCast(ctx));
         if (!self.previous(b, out)) return error.Unreadable;
     }
 
-    /// Says the names that go from block `b` of directory `dir`, or those that come to it.
-    fn dirBlock(self: *Observer, seq: u32, b: u64, dir: u32, way: Way) void {
+    /// Says the names that go from block `b` of directory `dir`, or those that come to it. `had`
+    /// is which of its entries the directory had already, when it grew.
+    fn dirBlock(self: *Observer, seq: u32, b: u64, dir: u32, way: Way, had: *const EntrySet) void {
+        const g = self.growth(dir);
         var old: Block = undefined;
         var new: Block = undefined;
         var ob: [block_size / 8]Name = undefined;
@@ -1513,15 +1558,28 @@ pub const Observer = struct {
         const olds = ob[0 .. on orelse return self.refused(seq, b, way)];
         const news = nb[0 .. nn catch return self.refused(seq, b, way)];
         const head, const tail = sharedEnds(olds, news);
+        // Which names truly went, and which truly came: one that only moved to another block of
+        // the directory did neither.
         var went: EntrySet = .empty;
         var came: EntrySet = .empty;
+        var unsure = false;
         for (olds, 0..) |o, i| {
             if (self.staysAt(o, i, olds.len, head, tail) or (!self.isReplaced(o.ino) and has(news, o))) continue;
-            went.set(i);
+            switch (self.moved(g, o, self.names.has(dir, o.ino, o.name), self.names.whole(dir))) {
+                .no => went.set(i),
+                .yes => {},
+                .unknown => unsure = true,
+            }
         }
+        // `had` was noted only of a block the names hold.
+        const noted = self.names.holder(b) == dir;
         for (news, 0..) |e, i| {
             if (self.staysAt(e, i, news.len, head, tail) or (!self.isReplaced(e.ino) and has(olds, e))) continue;
-            came.set(i);
+            switch (self.moved(g, e, had.isSet(i), noted and self.isMarked(dir, "whole"))) {
+                .no => came.set(i),
+                .yes => {},
+                .unknown => unsure = true,
+            }
         }
         switch (way) {
             .goes => {
@@ -1529,6 +1587,7 @@ pub const Observer = struct {
                 while (it.next()) |i| {
                     if (self.pairOf(olds, &went, i, news, &came) == null) self.nameGoes(seq, b, dir, olds[i]);
                 }
+                if (unsure) self.gap(.{ .reason = .table_full, .block = b, .commit = seq, .ino = dir });
             },
             .comes => {
                 var it = came.iterator(.{});
@@ -1575,6 +1634,23 @@ pub const Observer = struct {
             n -= 1;
         }
         return null;
+    }
+
+    /// Whether an entry that went from a block, or came to one, only moved to another block of its
+    /// directory. `there` says that the names know it in the directory on the other side of the
+    /// transaction, and `all` that they know every name there.
+    fn moved(self: *Observer, g: Growth, e: Name, there: bool, all: bool) enum { yes, no, unknown } {
+        switch (g.how) {
+            .same, .made => return .no,
+            .grown, .unknown => {},
+        }
+        const m = self.markOf(e.ino) orelse return .yes;
+        if (m.of.made & m.bit != 0) return .no;
+        // A name given or taken changes its inode: one that did not change was not touched.
+        if (m.of.changed & m.bit == 0) return .yes;
+        if (there) return .yes;
+        if (m.of.removed & m.bit != 0 or all) return .no;
+        return .unknown;
     }
 
     /// Says that name `o` of directory `dir` went. The file is the one it named: its inode may be
@@ -1777,6 +1853,22 @@ pub const Observer = struct {
                 const ino = first + @as(u32, @intCast(i));
                 if (m.replaced & bit != 0) self.names.take(ino, .no_directory);
                 self.names.take(ino, readDir(&self.geo, r, ino, self.exts, self.tree));
+            }
+        }
+        // What a directory that grew had already, before any block of it is taken anew.
+        for (tags, self.txn_had[0..tags.len]) |tag, *had| {
+            had.* = .empty;
+            const dir = self.names.holder(tag.fs_block) orelse continue;
+            switch (self.growth(dir).how) {
+                .grown, .unknown => {},
+                .same, .made => continue,
+            }
+            var data: Block = undefined;
+            r.get(tag.fs_block, &data) catch continue;
+            var list: [block_size / 8]Name = undefined;
+            const n = entries(&data, &list) catch continue;
+            for (list[0..n], 0..) |e, i| {
+                if (self.names.has(dir, e.ino, e.name)) had.set(i);
             }
         }
         var data: Block = undefined;
@@ -2784,6 +2876,30 @@ test "a file saved over another is told after the one it replaced is gone" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expectEqualStrings("unlink /notes gen 1\nrename notes.tmp > /notes gen 1\n", try told(r, &obs, &out));
+}
+
+test "a directory that outgrows its block tells only the file that was made" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d" }, 11..) |name, ino| try image.makeFile(r.disk, @intCast(ino), 40 + ino, image.root_block, name, "x");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // "e" is made: the root takes block 45, and "c" and "d" move there with it.
+    for ([_][]const u8{ "c", "d" }) |name| image.removeEntry(r.logical, image.root_block, name);
+    r.logical[45 * block_size ..][0..block_size].* = names_test.block(&.{ .{ .ino = 13, .name = "c", .file_type = 1 }, .{ .ino = 14, .name = "d", .file_type = 1 }, .{ .ino = 15, .name = "e", .file_type = 1 } });
+    image.writeInode(r.logical, 15, 0x8180, 1, 1, 56, 1, 1);
+    image.writeInodeExtents(r.logical, image.root_ino, 0x41ED, 2 * block_size, 2, &.{ .{ image.root_block, 1 }, .{ 45, 1 } }, 1);
+    // One of those moved is written in the same commit.
+    r.logical[image.inodeBlock(13) * block_size + 12 * image.inode_size + 16] ^= 0x40;
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ 45, image.root_block, image.inodeBlock(2), image.inodeBlock(13) }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("create /e gen 1\n", try told(r, &obs, &out));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
