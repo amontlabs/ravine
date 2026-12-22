@@ -1019,10 +1019,11 @@ const Settings = struct {
             const shared = realPathOf(r.shared(), &dir_buf) orelse return stop(opts, "The path of the .git of {s} cannot be read.", .{where.top.?});
             try own.read(sys.pathZ(&buf, "{s}/config", .{shared}) catch return error.SourceUnreadable, null);
             const each_its_own = own.worktree_config;
+            const placed = own.versioned and (r.common == null or each_its_own);
             if (each_its_own) try own.read(sys.pathZ(&buf, "{s}/config.worktree", .{where.gitdir.?}) catch return error.SourceUnreadable, null);
             // The config a linked worktree shares says where the repository's own files are, and
             // Git goes by it in the linked one only where each may have a config of its own.
-            if (r.common == null or each_its_own) try own.checkWorktree(r.common != null or isSubmodules(where.gitdir.?));
+            if (placed) try own.checkWorktree(r.common != null or isSubmodules(where.gitdir.?));
         }
 
         for ([_]*const Config{ &user, &own }) |config| {
@@ -1225,6 +1226,10 @@ const Config = struct {
     folded: bool = false,
     /// `extensions.worktreeConfig`, set in the file itself: Git follows no include for it.
     worktree_config: bool = false,
+    /// `core.repositoryformatversion` is set in the file itself, to no number below zero: without it
+    /// Git passes over what else the file says of the repository, `core.worktree` with it. One that
+    /// Git does not read, or does not know, counts as set: Git then works in no such repository.
+    versioned: bool = false,
     /// `core.worktree`, the last one set in the files themselves: Git follows no include for it
     /// either. Its `path` is as it is written.
     worktree: ?Named = null,
@@ -1338,6 +1343,9 @@ const Config = struct {
                 if (g.doubted or says != false) g.folded = true;
             } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
                 g.worktree_config = boolean(e.value) orelse true;
+            } else if (is(section, "core") and is(e.key, "repositoryformatversion") and g.depth == 1) {
+                const number = std.mem.trimEnd(u8, e.value orelse "", "kKmMgG");
+                g.versioned = if (std.fmt.parseInt(i64, number, 0)) |n| n >= 0 else |_| true;
             } else if (is(section, "core") and is(e.key, "worktree") and g.depth == 1) {
                 const named: Named = try .at(g.gpa, try g.gpa.dupe(u8, e.value orelse continue), by);
                 if (g.worktree) |before| before.free(g.gpa);

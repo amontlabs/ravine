@@ -1158,6 +1158,46 @@ test "files imported: a repository's files are where Git takes its configs to sa
     try expectStopped(linked, home, &.{ "main/.git/config says", "start at " });
 }
 
+test "files imported: a place for the files counts only in a config that says which format it has" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const lower = "[core]\n\tworktree = ../lower\n";
+    const own = "[extensions]\n\tworktreeConfig = true\n";
+    const zero = "[core]\n\trepositoryformatversion = 0\n";
+    const below = "[core]\n\trepositoryformatversion = -0x1k\n";
+    const cases = [_]struct { config: []const u8, worktree: []const u8 = "", counts: bool }{
+        .{ .config = zero ++ lower, .counts = true },
+        .{ .config = below ++ zero ++ lower, .counts = true },
+        .{ .config = zero ++ own, .worktree = lower, .counts = true },
+        .{ .config = lower, .counts = false },
+        .{ .config = zero ++ below ++ lower, .counts = false },
+        .{ .config = "[include]\n\tpath = zero.cfg\n" ++ lower, .counts = false },
+        .{ .config = own, .worktree = zero ++ lower, .counts = false },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/lower", .{rel}));
+        for ([_][2][]const u8{
+            .{ ".git/config", case.config },           .{ ".git/config.worktree", case.worktree }, .{ ".git/zero.cfg", zero },
+            .{ ".git/info/exclude", "/hidden.txt\n" }, .{ "hidden.txt", "ID-1." },                 .{ "keep.txt", "ID-2." },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        // Where it counts, `hidden.txt` is outside the files of the repository.
+        try testing.expectEqual(!case.counts, gitIgnoresFor(home, repo, try std.fmt.allocPrint(a, "{s}/hidden.txt", .{repo})) catch false);
+        if (case.counts) {
+            try expectStopped(repo, home, &.{"start at "});
+            continue;
+        }
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
+    }
+}
+
 test "files imported: a chosen folder that Git ignores is sent, and the plan says so" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
