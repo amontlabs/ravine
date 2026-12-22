@@ -74,51 +74,31 @@ extension ApertureParticleItem {
 
 extension ApertureModel {
     /// Live aperture for a computer from its `ComputerRow`, `StratumProfile`, and waiting asks.
-    ///
-    /// `StratumProfile.liveParticles` is stored newest-first; `ApertureRenderer` fades particles
-    /// oldest-first so the newest sits at full contrast, hence the reversal here.
-    init(
-        computer: ComputerRow,
-        profile: StratumProfile,
-        waitingLinkCount: Int,
-        isObserved: Bool = true
-    ) {
+    init(computer: ComputerRow, profile: StratumProfile, waitingLinkCount: Int, isObserved: Bool = true) {
         self.init(
-            computerId: computer.id,
-            computerName: computer.name,
-            lifecycle: isObserved ? ApertureLifecycle(computer.state) : .notObserved,
-            boundaryMode: ApertureBoundaryMode(computer.networkMode),
-            stateWord: isObserved ? computer.state.workbenchWord : DesignCopy.StateWord.notObserved,
-            modelCount: profile.modelCount,
-            toolCount: profile.toolCount,
-            fileCount: profile.fileCount,
-            hostCount: profile.hostCount + profile.refusedCount,
-            refusedCount: profile.refusedCount,
-            reportCount: profile.reportCount,
-            gapCount: profile.gapCount,
-            unreadableCount: profile.unreadableCount,
-            isIdle: profile.isIdle,
-            isWaiting: waitingLinkCount > 0,
-            hasRecentGap: profile.hasRecentGap,
-            isReceipt: false,
-            receiptSpanText: nil,
-            particles: Self.orderedOldestFirst(profile.liveParticles),
-            overflowCount: profile.overflowCount
-        )
+            live: computer.id, name: computer.name, state: computer.state, mode: computer.networkMode,
+            isWaiting: waitingLinkCount > 0, profile: profile, isObserved: isObserved)
     }
 
     /// Live aperture from a `FleetComputerSummary` + `StratumProfile` (e.g. Titlebar / Switcher).
-    init(
-        summary: FleetComputerSummary,
-        profile: StratumProfile,
-        isObserved: Bool = true
+    init(summary: FleetComputerSummary, profile: StratumProfile, isObserved: Bool = true) {
+        self.init(
+            live: summary.id, name: summary.name, state: summary.state, mode: summary.networkMode,
+            isWaiting: summary.waitingLinkCount > 0, profile: profile, isObserved: isObserved)
+    }
+
+    /// `StratumProfile.liveParticles` is stored newest-first; `ApertureRenderer` fades particles
+    /// oldest-first so the newest sits at full contrast, hence the reversal here.
+    private init(
+        live id: UInt64, name: String, state: ComputerState, mode: NetworkMode, isWaiting: Bool,
+        profile: StratumProfile, isObserved: Bool
     ) {
         self.init(
-            computerId: summary.id,
-            computerName: summary.name,
-            lifecycle: isObserved ? ApertureLifecycle(summary.state) : .notObserved,
-            boundaryMode: ApertureBoundaryMode(summary.networkMode),
-            stateWord: isObserved ? summary.state.workbenchWord : DesignCopy.StateWord.notObserved,
+            computerId: id,
+            computerName: name,
+            lifecycle: isObserved ? ApertureLifecycle(state) : .notObserved,
+            boundaryMode: ApertureBoundaryMode(mode),
+            stateWord: isObserved ? state.workbenchWord : DesignCopy.StateWord.notObserved,
             modelCount: profile.modelCount,
             toolCount: profile.toolCount,
             fileCount: profile.fileCount,
@@ -128,10 +108,8 @@ extension ApertureModel {
             gapCount: profile.gapCount,
             unreadableCount: profile.unreadableCount,
             isIdle: profile.isIdle,
-            isWaiting: summary.waitingLinkCount > 0,
+            isWaiting: isWaiting,
             hasRecentGap: profile.hasRecentGap,
-            isReceipt: false,
-            receiptSpanText: nil,
             particles: Self.orderedOldestFirst(profile.liveParticles),
             overflowCount: profile.overflowCount
         )
