@@ -162,6 +162,8 @@ pub const Hooks = struct {
     mid_read: ?*const fn (ctx: ?*anyopaque, dir: Fd, name: []const u8) void = null,
     /// Before each entry of the stream.
     between: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Once the root is open, before the folders above it are looked at.
+    above: ?*const fn (ctx: ?*anyopaque) void = null,
 };
 
 pub const Options = struct {
@@ -427,6 +429,9 @@ fn sameName(a: []const u8, b: []const u8, fold: bool) bool {
 
 const apple_double_magic = [4]u8{ 0x00, 0x05, 0x16, 0x07 };
 
+/// The most folders looked at above the root: more than a path the system takes can name.
+const above_max = sys.path_max / 2;
+
 /// A file of patterns, with the folder it applies from.
 const PatternFile = struct { base: compose.Spelled, bytes: []u8 };
 
@@ -534,15 +539,18 @@ pub const Root = struct {
     /// Looks up through the physical parents of the root, device and inode, for the top of a
     /// repository that holds it; reads its settings, its `info/exclude` and each `.gitignore`
     /// from there down to the root's folder. With no repository, only the user's settings hold.
+    /// What keeps it from telling whether there is one, or from reading what it says, ends the
+    /// walk: it never goes on without the patterns above.
     fn findRepository(r: *Root, opts: *const Options) Error!void {
         const gpa = r.gpa;
         // `below` is how long the prefix is with the name of the level's child.
-        const Level = struct { fd: Fd, name: []u8, below: compose.Path.Length = .{} };
+        // `name` is null when that child is not found by its name: only a repository above needs it.
+        const Level = struct { fd: Fd, name: ?[]u8, below: compose.Path.Length = .{} };
         var levels: std.ArrayList(Level) = .empty;
         defer {
             for (levels.items) |l| {
                 sys.close(l.fd);
-                gpa.free(l.name);
+                if (l.name) |name| gpa.free(name);
             }
             levels.deinit(gpa);
         }
@@ -551,27 +559,33 @@ pub const Root = struct {
         var path_buf: [sys.path_max]u8 = undefined;
         // The path of the folder whose parent is looked at.
         var path: []const u8 = realPathOf(r.fd, &path_buf) orelse "";
+        if (opts.hooks.above) |h| h(opts.hooks.ctx);
         var found = false;
-        while (levels.items.len < opts.limits.depth) {
-            const parent = openAbove(cur_fd) catch break;
+        while (true) {
+            const cannot = "Ravine cannot look through the folders above {s} for what Git ignores in it.";
+            if (levels.items.len == above_max) return stop(opts, cannot, .{path});
+            const parent = openAbove(cur_fd) catch |err| switch (err) {
+                error.Changed => return error.SourceChanged,
+                error.AccessDenied, error.Failed => return stop(opts, cannot, .{path}),
+            };
             const pm = statAt(parent, null) catch {
                 sys.close(parent);
-                break;
+                return stop(opts, cannot, .{path});
             };
             if ((pm.dev == cur.dev and pm.ino == cur.ino) or pm.dev != r.meta.dev) {
                 sys.close(parent);
                 break;
             }
-            const name = nameOf(gpa, parent, cur, std.fs.path.basenamePosix(path), opts.limits.entries) catch |err| {
-                sys.close(parent);
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.NotThere => break,
-                }
+            const name: ?[]u8 = nameOf(gpa, parent, cur, std.fs.path.basenamePosix(path)) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    sys.close(parent);
+                    return error.OutOfMemory;
+                },
+                error.NotThere => null,
             };
             levels.append(gpa, .{ .fd = parent, .name = name }) catch |err| {
                 sys.close(parent);
-                gpa.free(name);
+                if (name) |text| gpa.free(text);
                 return err;
             };
             if (try isRepositoryTop(gpa, parent, opts)) {
@@ -593,7 +607,11 @@ pub const Root = struct {
         var i = n;
         while (i > 0) {
             i -= 1;
-            prefix.push(gpa, levels.items[i].name) catch |err| return composeError(err);
+            const name = levels.items[i].name orelse {
+                var above_buf: [sys.path_max]u8 = undefined;
+                return stop(opts, "The folder you import is in the Git repository above it, {s}, and Ravine cannot find the way between the two: a folder was moved meanwhile. Import again.", .{realPathOf(levels.items[n - 1].fd, &above_buf) orelse ""});
+            };
+            prefix.push(gpa, name) catch |err| return composeError(err);
             levels.items[i].below = prefix.length();
         }
         var files: std.ArrayList(PatternFile) = .empty;
@@ -646,11 +664,14 @@ fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base:
 
 /// The name under which `parent` holds the file `child` is: `likely`, the one its path gives, when
 /// it is there by that name, else the one found by device and inode among all it holds.
-fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, likely: []const u8, max: u32) error{ OutOfMemory, NotThere }![]u8 {
+fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, likely: []const u8) error{ OutOfMemory, NotThere }![]u8 {
     if (hasFile(parent, likely, child)) return gpa.dupe(u8, likely);
+    // It was opened to pass through it, and is opened again to be listed.
+    const folder = openAt(parent, ".", .directory) catch return error.NotThere;
+    defer sys.close(folder);
     var slab: NameSlab = .{};
     defer slab.deinit(gpa);
-    const listed = listInto(&slab, gpa, parent, max, false) catch |err| switch (err) {
+    const listed = listInto(&slab, gpa, folder, std.math.maxInt(u32), false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SourceUnreadable, error.TooLarge, error.SourceChanged, error.NothingToImport, error.Stopping, error.WriteFailed => return error.NotThere,
     };

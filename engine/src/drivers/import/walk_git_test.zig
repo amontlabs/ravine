@@ -1070,3 +1070,52 @@ test "files imported: a project's Git files make the walk read no file outside t
     _ = try tmp.writeFile("fake/keep.txt", "ID-3.");
     try expectStopped(try tmp.path("fake"), home, &.{ "main/rules", "fake/git/config.worktree", "a part of your own Git setup" });
 }
+
+/// Gives the folder `mid` another name as the walk passes through it, so that the path the root was
+/// opened by no longer names it.
+const Renamer = struct {
+    mid: []const u8,
+    to: []const u8,
+    /// Whether it can still be listed.
+    listed: bool,
+
+    fn act(ctx: ?*anyopaque) void {
+        const r: *Renamer = @ptrCast(@alignCast(ctx.?));
+        fixture.rename(r.mid, r.to) catch return;
+        var buf: [1024]u8 = undefined;
+        const above = std.fs.path.dirname(r.to).?;
+        if (!r.listed) _ = c.chmod((std.fmt.bufPrintSentinel(&buf, "{s}", .{above}, 0) catch return).ptr, 0o311);
+    }
+};
+
+test "files imported: a folder renamed as it is looked for is still found, and one that is not ends the import" {
+    for ([_]bool{ true, false }) |listed| {
+        if (!listed and c.geteuid() == 0) continue;
+        var tmp = try fixture.Tmp.make();
+        defer tmp.remove();
+        const repo = try tmp.mkdir("repo");
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try tmp.writeFile("repo/.gitignore", "secret.txt\n");
+        _ = try tmp.mkdir("repo/mid");
+        const root = try tmp.mkdir("repo/mid/root");
+        _ = try tmp.writeFile("repo/mid/root/secret.txt", "LEFT-SECRET");
+        _ = try tmp.writeFile("repo/mid/root/keep.txt", "KEPT-FILE");
+        var renamer: Renamer = .{ .mid = try tmp.path("repo/mid"), .to = try tmp.path("repo/moved"), .listed = listed };
+        var why: walk.Why = .{};
+        const opts: walk.Options = .{ .why = &why, .hooks = .{ .ctx = &renamer, .above = Renamer.act } };
+        if (walk.Root.open(testing.allocator, root, &opts)) |opened| {
+            var found = opened;
+            defer found.close();
+            try testing.expect(listed);
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            _ = try walk.stream(testing.allocator, &found, &opts, &out.writer);
+            try testing.expect(std.mem.indexOf(u8, out.written(), "LEFT-SECRET") == null);
+            try testing.expect(std.mem.indexOf(u8, out.written(), "KEPT-FILE") != null);
+        } else |err| {
+            try testing.expectEqual(error.SourceUnreadable, err);
+            try testing.expect(!listed);
+            try testing.expect(std.mem.indexOf(u8, why.text(), "above") != null);
+        }
+    }
+}
