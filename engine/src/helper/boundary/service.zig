@@ -924,9 +924,13 @@ const Channel = struct {
         }
     }
 
-    /// Takes what a program that ended its side left in its socket, which is the last of the call's
-    /// body. Ends the call when that is not the whole of it: it never can be.
+    /// Takes the last of the call's body, once its program ended its side: what came with the head
+    /// and was not looked at yet, then what is left in the socket. Ends the call when that is not
+    /// the whole of it: it never can be.
     fn takeLast(self: *Channel, last: *std.ArrayList(u8)) OneError!void {
+        const unfed = self.unfed;
+        self.unfed = &.{};
+        last.appendSlice(self.gpa(), try self.bodyOf(unfed)) catch return error.Closed;
         // Not `bbuf`, whose bytes are still on their way to the service.
         var buf: [16 * 1024]u8 = undefined;
         while (true) switch (receive(&self.client, &buf)) {
@@ -2817,4 +2821,61 @@ test "a call whose body has not begun to come takes no room, so none is refused 
     try testing.expect(b.ch.reserve(0));
     try testing.expect(!b.ch.reserve(1));
     try testing.expectEqual(over, h.shared.service_bodies.load(.acquire));
+}
+
+test "a call whose body came with its head reaches a service slow to take it, though its program left meanwhile" {
+    const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
+    defer h.destroy();
+    const head = "POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
+    const body = "0123456789";
+    // How much of the body came with the head: the rest is in the program's socket as it leaves.
+    for ([_]usize{ body.len, 4 }) |with_head| {
+        var b = try BodyBench.open(h.shared);
+        defer b.close();
+        var pair: [2]net.Fd = undefined;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return error.NoSocket;
+        try net.setNonBlocking(pair[0]);
+        b.ch.upstream = .{ .fd = pair[0] };
+        var service: net.Stream = .{ .fd = pair[1] };
+        defer net.close(service.fd);
+        // The service still has bytes of the call before to take: its socket is full.
+        const filler: [4096]u8 = @splat('-');
+        var before: usize = 0;
+        while (Channel.send(&b.ch.upstream, &filler)) |n| {
+            if (n == 0) break;
+            before += n;
+        }
+        b.ch.cbuf = try testing.allocator.alloc(u8, read_max);
+        b.ch.ubuf = try testing.allocator.alloc(u8, read_max);
+        @memcpy(b.ch.cbuf[0..with_head], body[0..with_head]);
+        b.ch.clen = with_head;
+        const p: relay.Peer = .{ .fd = b.program };
+        try p.write(body[with_head..]);
+        b.endProgram();
+        var request: http1.Request = undefined;
+        try request.parseAnyHost(head);
+        try testing.expect(!try b.ch.readBody(&request, 0, 0));
+        const Call = struct {
+            fn run(ch: *Channel, passed: *?Channel.Passed) void {
+                passed.* = ch.passCall(head, false) catch null;
+                _ = c.shutdown(ch.upstream.fd, c.SHUT.WR);
+            }
+        };
+        var passed: ?Channel.Passed = null;
+        const th = try std.Thread.spawn(.{}, Call.run, .{ &b.ch, &passed });
+        defer th.join();
+        // Longer than the program goes unlooked at.
+        var ts: c.timespec = .{ .sec = 0, .nsec = 4 * Channel.look_ms * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+        var buf: [4096]u8 = undefined;
+        while (before > 0) before -= try service.read(buf[0..@min(buf.len, before)], 3000);
+        var got: usize = 0;
+        while (got < head.len + body.len) {
+            const n = try service.read(buf[got..], 3000);
+            if (n == 0) break;
+            got += n;
+        }
+        try testing.expectEqualStrings(head ++ body, buf[0..got]);
+        try service.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 3000);
+    }
 }
