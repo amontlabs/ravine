@@ -685,6 +685,7 @@ public final class FleetStore {
         removals[entry.name] = nil
         let transport = transportFactory(entry)
         let store = storeFactory(entry, transport)
+        store.host = entry.id
         transports[entry.name] = transport
         remoteStores[entry.name] = store
         remoteHosts.append(entry)

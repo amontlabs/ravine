@@ -16,6 +16,14 @@ public enum HostID: Hashable, Sendable, Comparable {
         }
     }
 
+    /// `sentence`, which speaks of this Mac, for something of this host: a server's computer reaches
+    /// the server's ports and files, so the sentence names the server. Given before any name is put
+    /// in it, so that none is changed.
+    public func placed(_ sentence: String) -> String {
+        guard isRemote else { return sentence }
+        return ["this Mac", "your Mac"].reduce(sentence) { $0.replacingOccurrences(of: $1, with: displayName) }
+    }
+
     public var isRemote: Bool {
         if case .remote = self { return true }
         return false

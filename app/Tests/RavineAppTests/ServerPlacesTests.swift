@@ -49,4 +49,27 @@ import Testing
         #expect(ServiceCopy.on(devbox, DesignCopy.Hosts.serviceTitle) == "Services on devbox")
         #expect(ServiceCopy.on(devbox, NetworkMode.closed.summary(services: 2)) == "No internet; 2 devbox services granted")
     }
+
+    /// Why an action was not done, beside its control and in the form that sent it.
+    @Test func whyAnActionOnAServerWasNotDoneNamesTheServer() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        for (host, engine, place) in [(HostID.local, h.localEngine, "your Mac"), (devbox, remote, "devbox")] {
+            try await h.settle(host, engine, "\(host) live")
+            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host, engine)
+            let id = try #require(engine.currentState.computers.first?.id)
+            let store = h.store(host)
+            let sent = store.submit(.revokeService(computer: id, port: 11434))
+            try await h.eventually("refused") { store.lastProblem(.service(computer: id, port: 11434)) != nil }
+            let why = "This computer is not granted that port on \(place)."
+            #expect(store.lastProblem(.service(computer: id, port: 11434)) == why)
+            #expect(store.sent(sent)?.text == why)
+
+            let steps = store.submitInOrder([.revokeService(computer: id, port: 11434)])
+            try await h.eventually("the steps stopped") { store.text(of: store.sequences[steps]) != nil }
+            #expect(store.text(of: store.sequences[steps]) == why)
+        }
+        await h.cleanUp()
+    }
 }

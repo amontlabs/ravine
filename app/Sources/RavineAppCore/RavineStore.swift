@@ -289,6 +289,8 @@ public final class RavineStore {
     @ObservationIgnored private let peerTabOrderKey: String
     /// Engine data directory when known (for reading `<data>/base/status.json` diagnostics).
     @ObservationIgnored private let dataDirectory: String?
+    /// The host whose engine this follows, which History and the notices name.
+    @ObservationIgnored public internal(set) var host: HostID = .local
     @ObservationIgnored private let baseImagePollInterval: Duration
     @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
     /// Latest `BaseImageStatus` read off-MainActor (including `.offline`/`.failed` for diagnostics).
