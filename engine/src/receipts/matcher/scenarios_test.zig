@@ -660,6 +660,28 @@ test "a truncate ends a write's open account: B's later hidden write is not A's"
     try w.expect(c13, .{ .unattributed = .no_report });
 }
 
+test "a write after a cut in one transaction keeps its account: its data lands a commit later" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const none: FileFact = .{ .op = .change, .file = notes, .what = .{ .blocks = true }, .mode = 0o644 };
+    var lands: FileFact = .{ .op = .change, .file = notes, .what = .{ .blocks = true }, .mode = 0o644, .size = 3 };
+    lands.ranges[0] = .{ .start = 5000, .len = 1 };
+    lands.range_count = 1;
+    for ([_]bool{ false, true }, 0..) |let_go, i| {
+        const tid: types.Tid = @intCast(20 + 10 * i);
+        // Run B's write came before run A's `echo hi > notes`: the cut ended it.
+        try w.rep(200, write(notes, tid));
+        try w.rep(100, .{ .setattr = .{ .file = notes, .tid = tid, .size = 0 } });
+        try w.rep(100, write(notes, tid));
+        const cut = try w.commit(tid, &.{ inodeChange(notes, .{ .size = true, .mtime = true }, 0), none });
+        for (0..2) |k| try w.expect(cut + k, .{ .matched = run_a });
+        if (let_go) try w.take(&tally);
+        const f = try w.commit(tid + 1, &.{ inodeChange(notes, .{ .size = true }, 3), lands });
+        for (0..2) |k| try w.expect(f + k, .{ .matched = run_a });
+    }
+}
+
 test "a raw write is spent on the first commit after it: A's later writeback of the block is A's" {
     var w = try W.init();
     defer w.deinit();

@@ -369,6 +369,9 @@ pub const KeptFact = struct {
     /// known once it is decided.
     raw_only: bool = false,
     ends: bool = false,
+    /// It ended that of the reports of its own transaction numbered below this alone: the cut that
+    /// it shows came before the others.
+    ends_below: Number = std.math.maxInt(Number),
     body: union(enum) {
         file: HeldFile,
         connection: types.Connection,
@@ -499,6 +502,17 @@ const SyncList = struct {
     open: bool = false,
     heads: [32]Number = undefined,
     nexts: [32]Tid = undefined,
+};
+
+/// The last commit that ended the account of a file's reports, those of its own transaction only
+/// when numbered below `below`.
+const Ended = struct {
+    at: Tid,
+    below: Number,
+
+    fn ends(self: Ended, tid: Tid, n: Number) bool {
+        return tid < self.at or (tid == self.at and n < self.below);
+    }
 };
 
 /// What accounted for the last fact decided: another of the same file and commit that says the
@@ -1422,6 +1436,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .file => |*h| {
                     f.raw_only = self.rawOnly(f, h);
                     f.ends = self.endsAccount(i);
+                    f.ends_below = self.endsBelow(i);
                     try self.accountsFile(i, &sum);
                     if (self.counts.diskGapUpTo(f.count, f.commit) or self.leftOutOf(f) or self.couldBeForgotten(f)) sum.gap = true;
                 },
@@ -1635,7 +1650,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// The change of an inode that nothing above accounts for, as an effect of another act of
         /// its commit.
-        fn accountsEffect(self: *Self, i: u32, sum: *Summary, c_time: ?u64, ended: ?Tid) Error!void {
+        fn accountsEffect(self: *Self, i: u32, sum: *Summary, c_time: ?u64, ended: ?Ended) Error!void {
             const f = &self.facts[i];
             const h = &f.body.file;
             const key = h.file.?;
@@ -1768,24 +1783,49 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// to nothing or unlinked its last name, of the facts kept: null when none did. Every commit
         /// before a fact's is delivered when it is decided, though one the comparer gave back may
         /// come after it in the record.
-        fn endedBefore(self: *Self, cnt: Count, key: FileKey, c: Tid) ?Tid {
-            var last: ?Tid = null;
+        fn endedBefore(self: *Self, cnt: Count, key: FileKey, c: Tid) ?Ended {
+            var last: ?Ended = null;
             var it = self.factsOf(cnt, key);
             while (it.next()) |g| {
                 const at = self.facts[g].commit;
-                if (at >= c or (last != null and at <= last.?)) continue;
-                if (self.endsAccount(g)) last = at;
+                if (at >= c or (last != null and at < last.?.at) or !self.endsAccount(g)) continue;
+                const below = self.endsBelow(g);
+                last = .{ .at = at, .below = if (last != null and last.?.at == at) @max(last.?.below, below) else below };
             }
             return last;
         }
 
+        /// The number the reports of the fact's own transaction are below that it ended the account
+        /// of: a program that cuts a file and writes it (`> file`) can have both in one, and the
+        /// data then lands in the next. A cut no report says ended them all.
+        fn endsBelow(self: *Self, i: u32) Number {
+            const f = &self.facts[i];
+            const most = std.math.maxInt(Number);
+            if (f.opinion != null) return f.ends_below;
+            const h = &f.body.file;
+            const key = h.file orelse return most;
+            if (!h.is.truncate or h.is.freed) return most;
+            var last: ?Number = null;
+            var it = self.reportsOf(f.count, key);
+            while (it.next()) |j| {
+                if (self.tids[j] != f.commit or !inWindow(&self.kept[j], f) or !self.isOf(j, f.count, key)) continue;
+                switch (self.kept[j].body) {
+                    .setattr => |*sa| if (sa.size == 0) {
+                        last = @max(last orelse 0, self.kept[j].n);
+                    },
+                    .name, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                }
+            }
+            return last orelse most;
+        }
+
         /// Whether the account of report `j`, a write or a creation, still reaches commit `c`: none
         /// ended it from its transaction on, before `c`. `ended` is the last that ended one.
-        fn reaches(self: *const Self, j: u32, c: Tid, ended: ?Tid) bool {
+        fn reaches(self: *const Self, j: u32, c: Tid, ended: ?Ended) bool {
             const tid = self.tids[j];
             if (tid > c and tid - c > 1) return false;
             if (self.kept[j].closed_at < c) return false;
-            return if (ended) |e| e < tid else true;
+            return if (ended) |e| !e.ends(tid, self.kept[j].n) else true;
         }
 
         fn endsAccount(self: *Self, i: u32) bool {
@@ -2270,7 +2310,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const spare = connections -| size.facts / 16;
             var dropped: u32 = 0;
             var to: u32 = 0;
-            var noted: ?struct { key: FileKey, commit: Tid, ends: bool, content: bool } = null;
+            var noted: ?struct { key: FileKey, commit: Tid, ends: bool, below: Number, content: bool } = null;
             for (0..self.fact_len) |i| {
                 const f = &self.facts[i];
                 const stays = i >= self.taken_facts or (f.count == self.current and switch (f.body) {
@@ -2287,9 +2327,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (f.count == self.current and f.body == .file) if (f.body.file.file) |key| {
                         const content = f.body.file.is.content and !f.raw_only;
                         // The facts of a file in one commit say the same to its reports.
-                        const again = if (noted) |x| x.commit == f.commit and x.key.eql(key) and (x.ends or !f.ends) and (x.content or !content) else false;
+                        const again = if (noted) |x| x.commit == f.commit and x.key.eql(key) and (!f.ends or (x.ends and x.below >= f.ends_below)) and (x.content or !content) else false;
                         self.noteFact(f, key, content, !again);
-                        if (!again) noted = .{ .key = key, .commit = f.commit, .ends = f.ends, .content = content };
+                        if (!again) noted = .{ .key = key, .commit = f.commit, .ends = f.ends, .below = f.ends_below, .content = content };
                     };
                     continue;
                 }
@@ -2321,7 +2361,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const tid = self.tids[j];
                 switch (self.classes[j]) {
                     .name, .write => {
-                        if (f.ends and tid <= c) {
+                        if (f.ends and (Ended{ .at = c, .below = f.ends_below }).ends(tid, r.n)) {
                             r.closed_at = @min(r.closed_at, c);
                             self.flags[j].ended = true;
                         }
