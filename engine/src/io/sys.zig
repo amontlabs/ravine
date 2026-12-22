@@ -543,6 +543,22 @@ pub const FileLock = struct {
 };
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+extern "c" fn chflags(path: [*:0]const u8, flags: c_uint) c_int;
+
+/// `UF_IMMUTABLE`, what "Locked" of a file's Finder window sets: it can be neither changed nor
+/// removed, its owner included.
+const uf_immutable: c_uint = 0x2;
+/// `UF_APPEND`: it can only be added to, and not removed.
+const uf_append: c_uint = 0x4;
+
+/// Takes the owner's locks off the file at `path`, which a clone has from the file it was made
+/// of: without this it could be neither given a mode, written nor removed.
+fn unlock(path: [:0]const u8) WriteError!void {
+    var st: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path.ptr, &st, c.AT.SYMLINK_NOFOLLOW) != 0) return error.WriteFailed;
+    if (st.flags & (uf_immutable | uf_append) == 0) return;
+    if (chflags(path.ptr, st.flags & ~(uf_immutable | uf_append)) != 0) return error.WriteFailed;
+}
 
 pub const ShareError = error{
     Unsupported,
@@ -605,11 +621,15 @@ pub const CloneError = error{ NoSpace, AlreadyExists, OutOfMemory, IoFailed };
 
 /// Copies `from` to `to` (which must not exist): tries a block-sharing clone (`clonefile` on
 /// Darwin, `FICLONE` on Linux) when `s == &real`, else falls back to a 1 MiB buffered copy
-/// through `s` (flushed, unlinking `to` on error). When `mode` is non-null and `s == &real`,
-/// applies `chmod(to, mode.?)`.
+/// through `s`, flushed. When `mode` is non-null and `s == &real`, applies `chmod(to, mode.?)`. A
+/// copy of a locked file is not locked, and whatever fails, `to` is removed again.
 pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c.mode_t) CloneError!void {
     if (s == &real) {
         if (sharePath(from, to)) |_| {
+            errdefer unlink(to) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            if (comptime is_darwin) unlock(to) catch return error.IoFailed;
             if (mode) |m| chmod(to, m) catch return error.IoFailed;
             return;
         } else |err| switch (err) {
@@ -1774,4 +1794,27 @@ test "a file written only when none is there never replaces one, and leaves no n
     const names = try listDir(std.testing.allocator, dir);
     defer freeNames(std.testing.allocator, names);
     try std.testing.expectEqual(@as(usize, 1), names.len);
+}
+
+test "a locked file is copied to one that is not locked, with the mode asked for, and a copy that fails leaves nothing" {
+    if (comptime !is_darwin) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    try @import("testdir.zig").writeFile(td.path(), "from", "the bytes");
+    var from_buf: PathBuf = undefined;
+    const from = try pathZ(&from_buf, "{s}/from", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), chflags(from.ptr, uf_immutable));
+    defer _ = chflags(from.ptr, 0);
+    for ([_]?c.mode_t{ 0o600, null }, 0..) |mode, i| {
+        var to_buf: PathBuf = undefined;
+        const to = try pathZ(&to_buf, "{s}/to-{d}", .{ td.path(), i });
+        // Whatever comes of the copy, the test's directory can be removed.
+        defer _ = chflags(to.ptr, 0);
+        cloneOrCopy(&real, from, to, mode) catch |err| {
+            try std.testing.expectError(error.NotFound, stat(to));
+            return err;
+        };
+        if (mode) |m| try std.testing.expectEqual(@as(u32, m), (try stat(to)).mode);
+        try unlink(to);
+    }
 }
