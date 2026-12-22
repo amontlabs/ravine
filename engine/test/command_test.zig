@@ -6156,8 +6156,8 @@ test "ravine server update never sets a server back, and says why it installs no
     defer add.deinit();
     try add.expectCode(0);
     for ([_]struct { seen: []const u8, code: u8, says: []const u8 }{
-        .{ .seen = "yes|yes|ravine 99.0.0, protocol 9|", .code = 1, .says = "ravine host: the server runs a newer Ravine (99.0.0) than this machine (" },
-        .{ .seen = "yes|no||", .code = 1, .says = "ravine host: ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
+        .{ .seen = "yes|yes|yes|ravine 99.0.0, protocol 9|", .code = 1, .says = "ravine host: the server runs a newer Ravine (99.0.0) than this machine (" },
+        .{ .seen = "yes|yes|no||", .code = 1, .says = "ravine host: ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
     }) |row| {
         var body_buf: [512]u8 = undefined;
         var ssh_buf: sys.PathBuf = undefined;

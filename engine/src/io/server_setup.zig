@@ -274,6 +274,9 @@ pub const CheckResult = struct {
     /// How the server's release stands to this machine's; null when it has none, or an engine runs
     /// there that does not tell its own.
     relation: ?VersionRelation = null,
+    /// An install was cut there, and the next one ends it or puts back what ran before: until then an
+    /// `installed` or `newer_installed` server is said to be `older_installed`, so that one comes.
+    cut_install: bool = false,
     lib_dir_exists: bool = false,
     /// What root runs before an install, for `root_needed`; null when no command would do.
     root_command: ?[]u8 = null,
@@ -388,6 +391,12 @@ pub const Reason = enum {
     /// The files are not those of the release they are installed as, or do not run there: nothing was
     /// installed.
     wrong_files,
+    /// The engine did not start, and the release from before runs again.
+    went_back,
+    /// The engine did not start, and no other runs.
+    none_runs,
+    /// The engine of an install, this one or one that was cut before it, runs and does not answer yet.
+    still_starting,
     /// See `InstallOutcome.unfinished`.
     unfinished,
 };
@@ -712,6 +721,17 @@ pub const check_script: []const u8 =
     \\      service_active="yes"
     \\    fi
     \\  fi
+    \\  # An install under way has the lock: without it, its mark is that of one that was cut.
+    \\  cut="no"
+    \\  if [ -d "$HOME/.local/lib/.ravine-before" ]; then
+    \\    cut="yes"
+    \\    lock="$HOME/.local/lib/.ravine-install.lock"
+    \\    if [ -f "$lock" ] && [ -r "$lock" ] && command -v flock >/dev/null 2>&1; then
+    \\      HELD=0
+    \\      flock -n -s 8 8<"$lock" 2>/dev/null || HELD=$?
+    \\      if [ "$HELD" -eq 1 ]; then cut="no"; fi
+    \\    fi
+    \\  fi
     \\  lib_exists="no"
     \\  if [ -d "$HOME/.local/lib/ravine" ]; then
     \\    lib_exists="yes"
@@ -732,6 +752,7 @@ pub const check_script: []const u8 =
     \\  printf 'served_version=%s\n' "$SERVED"
     \\  printf 'service_active=%s\n' "$service_active"
     \\  printf 'lib_exists=%s\n' "$lib_exists"
+    \\  printf 'cut=%s\n' "$cut"
     \\  printf 'RAVINE_CHECK_END\n'
     \\  exit 0
     \\}
@@ -775,6 +796,26 @@ const script_head: []const u8 =
     \\    if ! true 2>/dev/null >>"$LOCK"; then stop "$LOCK could not be opened"; fi
     \\    exec 9>>"$LOCK"
     \\    flock "$@" 9
+    \\  }
+    \\  # Has what it is given on the disk, or everything, where a file cannot be named.
+    \\  flush() { sync "$@" 2>/dev/null || sync; }
+    \\  # The mark of an install that is under way, or was cut: a directory with the unit it puts in place
+    \\  # and its link, `tried` and `tried-link`; those they replace, `unit` and `link`, when there are
+    \\  # some; and `started`, once the new one was. It goes once an engine answers.
+    \\  KEPT="$HOME_CLEAN/.local/lib/.ravine-before"
+    \\  # Removes what is left of such a mark under another name.
+    \\  clear_kept() {
+    \\    for left in "$KEPT".*; do
+    \\      if [ ! -d "$left" ] || [ -L "$left" ]; then continue; fi
+    \\      for file in tried tried-link unit link started; do rm -f "$left/$file" "$left/$file.new"; done
+    \\      rmdir "$left" 2>/dev/null || true
+    \\    done
+    \\  }
+    \\  # It is whole until it is gone.
+    \\  drop_kept() {
+    \\    clear_kept
+    \\    if [ -d "$KEPT" ] && mv "$KEPT" "$KEPT.$$"; then flush "$HOME_CLEAN/.local/lib"; fi
+    \\    clear_kept
     \\  }
     \\  # What it starts does not keep the lock.
     \\  service() { systemctl --user "$@" 9>&-; }
@@ -935,7 +976,149 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\      if answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
     \\    fi
     \\    say "RAVINE_AT ${FOUND_PATH:-$SERVED_PATH}"
-    \\    say "RAVINE_SEEN $ACTIVE|$ANSWERS|$SERVED|$FOUND"
+    \\    SETTLED=yes
+    \\    if [ -d "$KEPT" ]; then SETTLED=no; fi
+    \\    say "RAVINE_SEEN $ACTIVE|$SETTLED|$ANSWERS|$SERVED|$FOUND"
+    \\  }
+    \\  # The directory of the programs' one that the unit $1 starts its engine from, in NAMED, and its
+    \\  # version, in RELEASE; nothing for a unit that is no install's.
+    \\  named_by() {
+    \\    NAMED=$(sed -n 's|^ExecStart=%h/\.local/lib/ravine/\([^/ ]*\)/ravine-engine .*|\1|p' "$1" 2>/dev/null | head -n 1)
+    \\    RELEASE=${NAMED%%"~"*}
+    \\  }
+    \\  # Leaves the state of the service in SUB, and its process in MAIN.
+    \\  see_main() {
+    \\    SUB=""
+    \\    MAIN=""
+    \\    SHOWN=$(service show -p SubState -p MainPID ravine-engine.service 2>/dev/null)
+    \\    for shown in $SHOWN; do
+    \\      case "$shown" in SubState=*) SUB=${shown#*=} ;; MainPID=*) MAIN=${shown#*=} ;; esac
+    \\    done
+    \\  }
+    \\  # Starts what the unit in place names, and waits for its engine. With $1 `look`, one that runs
+    \\  # already is only waited for. Leaves in STATE what came of it: `answers`; `ended`, when it was not
+    \\  # started, or ended since; `slow`, when it did neither for two minutes. It is that unit's engine
+    \\  # that answers, and not another in its place: systemd starts the one from before when it could not
+    \\  # read the unit again.
+    \\  start_engine() {
+    \\    STATE=ended
+    \\    step
+    \\    service daemon-reload >/dev/null 2>&1 || return 0
+    \\    step
+    \\    service enable ravine-engine.service >/dev/null 2>&1 || return 0
+    \\    step
+    \\    see_main
+    \\    if [ "$1" != look ] || [ "$SUB" != running ]; then
+    \\      # Many starts within a few seconds are else refused, whatever unit they were of.
+    \\      service reset-failed ravine-engine.service >/dev/null 2>&1 || true
+    \\      service restart ravine-engine.service >/dev/null 2>&1 || return 0
+    \\      see_main
+    \\    fi
+    \\    if cmp -s "$UNIT" "$KEPT/tried"; then : 2>/dev/null >"$KEPT/started" || true; fi
+    \\    step
+    \\    FIRST="$MAIN"
+    \\    named_by "$UNIT"
+    \\    see_served 9>&-
+    \\    see_data
+    \\    ASKED="$SERVED_PATH"
+    \\    if [ -n "$NAMED" ]; then ASKED="$LIB/$NAMED/ravine"; fi
+    \\    TURN=0
+    \\    while [ "$TURN" -lt 120 ]; do
+    \\      case "$SUB" in failed*|dead*|auto-restart*|stop*|final*|exited|condition) return 0 ;; esac
+    \\      if [ -n "$SUB" ] && { [ "$MAIN" = 0 ] || [ "$MAIN" != "$FIRST" ]; }; then return 0; fi
+    \\      ITS="$SUB"
+    \\      if [ -n "$NAMED" ] && [ -r /proc/self/cmdline ]; then
+    \\        RUNS=$(tr '\0' '\n' 2>/dev/null <"/proc/$MAIN/cmdline" | head -n 1)
+    \\        case "$RUNS" in
+    \\          */ravine-engine) if [ "$(readlink -f "$RUNS")" != "$(readlink -f "$LIB/$NAMED/ravine-engine")" ]; then return 0; fi ;;
+    \\          *) ITS="" ;;
+    \\        esac
+    \\      fi
+    \\      if [ -z "$ITS" ]; then
+    \\        :
+    \\      elif [ -z "$ASKED" ]; then
+    \\        # An engine of the person's own, with no `ravine` beside it, answers by going on.
+    \\        if [ "$TURN" -ge 5 ]; then STATE=answers; return 0; fi
+    \\      else
+    \\        ASK=0
+    \\        answers "$ASKED" "$ITS_DATA" || ASK=$?
+    \\        if [ "$ASK" -eq 0 ]; then STATE=answers; return 0; fi
+    \\        # It was asked for as long as one is.
+    \\        if [ "$ASK" -eq 124 ]; then TURN=$((TURN + 10)); fi
+    \\      fi
+    \\      TURN=$((TURN + 1))
+    \\      sleep 1
+    \\      see_main
+    \\    done
+    \\    STATE=slow
+    \\  }
+    \\  copy() { if [ -L "$1" ]; then ln -s "$(readlink "$1")" "$2"; else cp -p "$1" "$2"; fi; }
+    \\  # Whether $1 and $2 are the same link, or files with the same in them.
+    \\  same() {
+    \\    if [ -L "$1" ] || [ -L "$2" ]; then [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]; else cmp -s "$1" "$2"; fi
+    \\  }
+    \\  # Puts $1 at $2, whole and on the disk, by way of $3.
+    \\  put() {
+    \\    if same "$1" "$2"; then return 0; fi
+    \\    rm -f "$3"
+    \\    if ! copy "$1" "$3"; then rm -f "$3"; return 1; fi
+    \\    if [ ! -L "$3" ]; then flush "$3"; fi
+    \\    mv -f "$3" "$2" || { rm -f "$3"; return 1; }
+    \\  }
+    \\  # Puts the unit $1 and the link $2 of the mark in place. Where there was no link, none stays.
+    \\  place() {
+    \\    put "$KEPT/$1" "$UNIT" "$UNIT_DIR/.ravine-engine.service.tmp.$$" || return 1
+    \\    flush "$UNIT_DIR"
+    \\    if [ -L "$KEPT/$2" ]; then
+    \\      put "$KEPT/$2" "$BIN" "$HOME_CLEAN/.local/bin/.ravine.tmp.$$" || return 1
+    \\    elif [ -L "$BIN" ] && leads_in "$BIN"; then
+    \\      rm -f "$BIN" || return 1
+    \\    fi
+    \\    flush "$HOME_CLEAN/.local/bin"
+    \\  }
+    \\  # Has what ran before the install of the mark run again, started as $1 says. Leaves in WENT `back`
+    \\  # when it does. When it does not, or there was none, nothing runs: `none`. The new unit is then in
+    \\  # place again, as it may start once what it lacks is there, and the one before may never, with data
+    \\  # the new one wrote. `cut`: a step could not be done, and the next install does it.
+    \\  go_back() {
+    \\    WENT=none
+    \\    if [ ! -e "$KEPT/unit" ] && [ ! -L "$KEPT/unit" ]; then return 0; fi
+    \\    WENT=cut
+    \\    place unit link || return 0
+    \\    start_engine "$1"
+    \\    if [ "$STATE" != ended ]; then
+    \\      WENT=back
+    \\    else
+    \\      place tried tried-link || return 0
+    \\      service daemon-reload >/dev/null 2>&1 || true
+    \\      service restart ravine-engine.service >/dev/null 2>&1 || true
+    \\      WENT=none
+    \\    fi
+    \\    drop_kept
+    \\  }
+    \\  still_starting() {
+    \\    refuse still_starting "Ravine $1 is on this server and its engine started, but it does not answer yet. Check again in a few minutes."
+    \\  }
+    \\  # Ends what an install that was cut began, with the lock: its engine answers, or what ran before
+    \\  # does. The mark of a first one whose engine does not start stays, as nothing can go back.
+    \\  settle() {
+    \\    if same "$UNIT" "$KEPT/tried"; then
+    \\      # Its unit may have been cut before it was on the disk.
+    \\      flush "$UNIT" "$UNIT_DIR"
+    \\      HOW=restart
+    \\      if [ -e "$KEPT/started" ]; then HOW=look; fi
+    \\      start_engine "$HOW"
+    \\      case "$STATE" in
+    \\        answers) drop_kept ;;
+    \\        slow) still_starting "$RELEASE" ;;
+    \\        *) go_back restart ;;
+    \\      esac
+    \\    elif same "$UNIT" "$KEPT/unit"; then
+    \\      go_back look
+    \\    else
+    \\      # An uninstall, or somebody, took its unit away.
+    \\      drop_kept
+    \\    fi
     \\  }
     \\  VER="$1"
     \\  DATA_ARG="${2:-}"
@@ -992,6 +1175,18 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  }
     \\  check_data
     \\  printf 'HOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
+    \\  # An install that was cut is settled first, and the server judged by what it has then. While
+    \\  # another one runs its mark is there too, and it has the lock.
+    \\  if [ -d "$KEPT" ]; then
+    \\    HELD=0
+    \\    take_lock -n 2>/dev/null || HELD=$?
+    \\    if [ "$HELD" -eq 0 ]; then
+    \\      trap '' HUP PIPE
+    \\      settle
+    \\      trap - HUP PIPE
+    \\    fi
+    \\    exec 9>&-
+    \\  fi
     \\  see
     \\  WAS="$SERVED|$FOUND"
     \\  WAS_ACTIVE="$ACTIVE"
@@ -1078,6 +1273,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    *) no_flock ;;
     \\  esac
     \\  step
+    \\  if [ -d "$KEPT" ]; then settle; fi
     \\  # The files took their time: what the Mac judged is there still, or nothing is installed. A
     \\  # service that tells no release and was stopped then may run now.
     \\  see
@@ -1092,7 +1288,6 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # Nothing in place is moved or written into: it may be what the service starts. The new files go
     \\  # beside it, under a name nothing has, and are used where they are when they are there already.
     \\  # What names a thing is written only once that thing is on the disk, whatever its power does.
-    \\  flush() { sync "$@" 2>/dev/null || sync; }
     \\  same_files() {
     \\    for file in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux; do
     \\      if [ ! -f "$1/$file" ] || [ -L "$1/$file" ] || ! cmp -s "$STAGE/$file" "$1/$file"; then return 1; fi
@@ -1138,8 +1333,6 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # Of a version that does not start, only the copy that ran last stays beside it. The one just
     \\  # replaced is that one when its engine answered, or when there is no other.
     \\  keep_last() {
-    \\    BEFORE=${SERVED_PATH%/ravine}
-    \\    BEFORE=${BEFORE##*/}
     \\    if [ "$ANSWERS" = no ]; then
     \\      OTHERS=""
     \\      for left in "$LIB/$VER" "$LIB/$VER~"*; do
@@ -1151,40 +1344,73 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    clear_copies "$NAME" "$BEFORE"
     \\  }
     \\  step
-    \\  mkdir -p "$HOME_CLEAN/.local/bin" || exit 1
-    \\  if [ -d "$BIN" ] && [ ! -L "$BIN" ]; then
-    \\    printf 'RAVINE_ERR file_in_way\n'
-    \\    exit 1
-    \\  fi
-    \\  ln -sfn "$DEST/ravine" "$HOME_CLEAN/.local/bin/.ravine.tmp.$$" || exit 1
-    \\  mv -f "$HOME_CLEAN/.local/bin/.ravine.tmp.$$" "$BIN" || {
-    \\    rm -f "$HOME_CLEAN/.local/bin/.ravine.tmp.$$"
-    \\    exit 1
-    \\  }
-    \\  flush "$HOME_CLEAN/.local/bin"
-    \\  mkdir -p "$UNIT_DIR" || exit 1
-    \\  UNIT_TMP="$UNIT_DIR/.ravine-engine.service.tmp.$$"
+    \\  # Another engine is looked at below.
+    \\  BEFORE=${SERVED_PATH%/ravine}
+    \\  BEFORE=${BEFORE##*/}
+    \\  CANNOT="the service or the link to it could not be written, so what the server ran before was left there"
+    \\  mkdir -p "$HOME_CLEAN/.local/bin" "$UNIT_DIR" || stop "$CANNOT"
+    \\  # The mark, whole before it has its name.
+    \\  clear_kept
+    \\  MARK="$KEPT.$$"
+    \\  mkdir -m 0700 "$MARK" || stop "$CANNOT"
     \\  if [ -n "$DATA_ARG" ]; then
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$NAME/ravine-engine --driver helper --systemd-scope --data $DATA_ARG --helper %h/.local/lib/ravine/$NAME/ravine-helper --libkrun %h/.local/lib/ravine/$NAME/libkrun.so --gvproxy %h/.local/lib/ravine/$NAME/gvproxy --kernel %h/.local/lib/ravine/$NAME/vmlinux --base-disk $DATA_ARG/base/disk.raw"
     \\  else
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$NAME/ravine-engine --driver helper --systemd-scope --helper %h/.local/lib/ravine/$NAME/ravine-helper --libkrun %h/.local/lib/ravine/$NAME/libkrun.so --gvproxy %h/.local/lib/ravine/$NAME/gvproxy --kernel %h/.local/lib/ravine/$NAME/vmlinux --base-disk %h/.local/share/ravine/base/disk.raw"
     \\  fi
-    \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
-    \\  chmod 0644 "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
-    \\  flush "$UNIT_TMP"
-    \\  mv -f "$UNIT_TMP" "$UNIT" || { rm -f "$UNIT_TMP"; exit 1; }
-    \\  flush "$UNIT_DIR"
-    \\  say 'RAVINE_PHASE service'
-    \\  if ! (service daemon-reload >/dev/null && step && service enable ravine-engine.service >/dev/null && step && service restart ravine-engine.service >/dev/null && step && service is-active --quiet ravine-engine.service); then
-    \\    keep_last
-    \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
-    \\    exit 1
+    \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$MARK/tried" && chmod 0644 "$MARK/tried" && ln -s "$DEST/ravine" "$MARK/tried-link" || { clear_kept; stop "$CANNOT"; }
+    \\  if [ -d "$KEPT" ]; then
+    \\    # Of a first install that never ran: this one takes its place, and still has nothing to go back to.
+    \\    rm -f "$KEPT/started"
+    \\    for file in tried-link tried; do
+    \\      if [ ! -L "$MARK/$file" ]; then flush "$MARK/$file"; fi
+    \\      mv -f "$MARK/$file" "$KEPT/$file" || stop "$CANNOT"
+    \\    done
+    \\    flush "$KEPT"
+    \\  else
+    \\    if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! copy "$UNIT" "$MARK/unit"; then clear_kept; stop "$CANNOT"; fi
+    \\    if [ -L "$BIN" ] && ! copy "$BIN" "$MARK/link"; then clear_kept; stop "$CANNOT"; fi
+    \\    for file in tried unit; do
+    \\      if [ -f "$MARK/$file" ]; then flush "$MARK/$file"; fi
+    \\    done
+    \\    flush "$MARK"
+    \\    mv "$MARK" "$KEPT" || { clear_kept; stop "$CANNOT"; }
     \\  fi
-    \\  # The new version runs: the copies it replaced go, and what older installs kept of one.
-    \\  clear_copies "$NAME"
-    \\  clear_left .old-
-    \\  printf 'HOME=%s\nDATA=%s\nRAVINE_OK\n' "$HOME_CLEAN" "$DATA_DIR"
-    \\  exit 0
+    \\  clear_kept
+    \\  flush "$HOME_CLEAN/.local/lib"
+    \\  say 'RAVINE_PHASE service'
+    \\  if ! place tried tried-link; then
+    \\    go_back look
+    \\    if [ "$WENT" = back ]; then stop "$CANNOT"; fi
+    \\  else
+    \\    start_engine restart
+    \\    case "$STATE" in
+    \\      answers)
+    \\        drop_kept
+    \\        # The new version runs: the copies it replaced go, and what older installs kept of one.
+    \\        clear_copies "$NAME"
+    \\        clear_left .old-
+    \\        printf 'HOME=%s\nDATA=%s\nRAVINE_OK\n' "$HOME_CLEAN" "$DATA_DIR"
+    \\        exit 0
+    \\        ;;
+    \\      slow) still_starting "$VER" ;;
+    \\    esac
+    \\    go_back restart
+    \\  fi
+    \\  printf 'RAVINE_SERVICE_FAILED\n'
+    \\  if [ "$WENT" = back ]; then
+    \\    named_by "$UNIT"
+    \\    clear_copies "$NAMED"
+    \\    see
+    \\    AGAIN=${SERVED#ravine }
+    \\    AGAIN=${AGAIN%%,*}
+    \\    refuse went_back "Ravine $VER did not start on this server, so ${AGAIN:-what ran before} runs there again."
+    \\  fi
+    \\  if [ "$WENT" = none ]; then
+    \\    drop_kept
+    \\    keep_last
+    \\  fi
+    \\  refuse none_runs "Ravine $VER did not start on this server, and no other release runs there now. The computers and their data are kept."
     \\}
     \\
 ;
@@ -1396,6 +1622,7 @@ const CheckSaid = struct {
     served_version: []const u8 = "",
     service_active: []const u8 = "",
     lib_exists: []const u8 = "",
+    cut: []const u8 = "",
 
     /// Null when the output holds no whole block. What a login shell printed around it is not
     /// read, nor is a line of another name.
@@ -1467,6 +1694,8 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.linger_detail = try gpa.dupe(u8, linger);
 
     res.outcome = checkOutcome(res, if (judged != .hidden) judged.relation() else if (seen.found) |v| v.relationTo(mine) else null);
+    res.cut_install = is(u8, said.cut, "yes");
+    if (res.cut_install and (res.outcome == .installed or res.outcome == .newer_installed)) res.outcome = .older_installed;
     // Turning virtualization on is done where the server is set up, by no command run on it.
     if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {
         res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
@@ -1676,6 +1905,7 @@ const Push = struct {
     /// The server has all the files.
     sent_all: bool = false,
     said_ok: bool = false,
+    steps_left: usize = steps_max,
     said_service_failed: bool = false,
     /// The server runs this release already, by an engine that answers: nothing was installed.
     there: bool = false,
@@ -1721,13 +1951,8 @@ const Push = struct {
         _ = c.shutdown(self.fd, c.SHUT.WR);
         if (self.reader.timed_out) return;
         self.within(limits.finish_ms);
-        var steps_left: usize = steps_max;
         while (self.reader.nextLine(self.fd, self.deadline)) |line| {
-            const step = std.mem.eql(u8, line, "RAVINE_STEP") or std.mem.startsWith(u8, line, "RAVINE_PHASE ");
-            if (step and steps_left > 0) {
-                steps_left -= 1;
-                self.within(limits.finish_ms);
-            }
+            self.renew(line);
             try self.take(line);
             // Its last word: only the session's own end is left, and nothing hangs on that.
             if (self.said_ok) return self.within(@min(limits.finish_ms, end_ms));
@@ -1742,7 +1967,7 @@ const Push = struct {
             .newer => self.reason = .newer_installed,
             .hidden => self.reason = .engine_unknown,
             .same => {
-                if (replace_same or !seen.answers) return false;
+                if (replace_same or !seen.settled or !seen.answers) return false;
                 self.there = true;
             },
             .none, .older => return false,
@@ -1754,15 +1979,17 @@ const Push = struct {
         return .{ .version = self.opts.version, .protocol = self.opts.local_protocol, .min_protocol = self.opts.min_protocol };
     }
 
-    /// The last line `RAVINE_SEEN <service runs>|<its engine answers>|<its release>|<the path's>`.
-    fn lastSeen(self: *const Push) ?struct { releases: Seen, answers: bool } {
+    /// The last line `RAVINE_SEEN <service runs>|<no install was cut>|<its engine answers>|<its release>|<the path's>`.
+    fn lastSeen(self: *const Push) ?struct { releases: Seen, settled: bool, answers: bool } {
         var parts = std.mem.splitScalar(u8, self.seen orelse return null, '|');
         const active = parts.first();
+        const settled = parts.next() orelse return null;
         const answers = parts.next() orelse return null;
         const served = parts.next() orelse return null;
         const found = parts.next() orelse return null;
         return .{
             .releases = .{ .active = std.mem.eql(u8, active, "yes"), .served = parseServed(served), .found = parseVersionLine(found) },
+            .settled = std.mem.eql(u8, settled, "yes"),
             .answers = std.mem.eql(u8, answers, "yes"),
         };
     }
@@ -1771,7 +1998,15 @@ const Push = struct {
     const end_ms = 2000;
 
     /// The most steps that renew the wait for the end: `install_script` says fewer.
-    const steps_max = 24;
+    const steps_max = 40;
+
+    /// A step the script says it took renews the wait for the next.
+    fn renew(self: *Push, line: []const u8) void {
+        const step = std.mem.eql(u8, line, "RAVINE_STEP") or std.mem.startsWith(u8, line, "RAVINE_PHASE ");
+        if (!step or self.steps_left == 0) return;
+        self.steps_left -= 1;
+        self.within(self.opts.limits.finish_ms);
+    }
 
     /// The step that starts now is waited for `ms`. A clock that cannot be read ends every wait.
     fn within(self: *Push, ms: u32) void {
@@ -1806,6 +2041,8 @@ const Push = struct {
         if (self.send_failed) return false;
         while (self.reader.nextLine(self.fd, self.deadline)) |line| {
             if (std.mem.eql(u8, line, marker)) return true;
+            // An install that was cut is settled before this one is ready.
+            self.renew(line);
             try self.take(line);
             if (std.mem.startsWith(u8, line, error_prefix)) return false;
         }
@@ -1822,7 +2059,7 @@ const Push = struct {
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
-                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files => self.reason = reason,
+                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .engine_unknown, .unfinished => {},
             };
@@ -1897,12 +2134,12 @@ const Push = struct {
         }
         var res: InstallResult = .{ .outcome = if (self.there)
             .ok
+        else if (self.said_service_failed)
+            .service_start_failed
         else if (self.reason != null)
             .failed
         else if (self.mismatch != null)
             .hash_mismatch
-        else if (self.said_service_failed)
-            .service_start_failed
         else if (self.said_ok)
             .ok
         else if (self.sent_all and self.detail == null and (code == null or code == 255))
@@ -1917,7 +2154,13 @@ const Push = struct {
                 res.failed_file = handOver(&self.mismatch);
                 return res;
             },
-            .service_start_failed => res.journal_command = try std.fmt.allocPrint(self.gpa, "ssh {s} journalctl --user -u ravine-engine -n 40", .{self.opts.ssh_target}),
+            .service_start_failed => {
+                res.reason = self.reason;
+                if (self.reason == .went_back) if (self.lastSeen()) |seen| if (seen.releases.served) |v| {
+                    res.found_version = try self.gpa.dupe(u8, v.version);
+                };
+                res.journal_command = try std.fmt.allocPrint(self.gpa, "ssh {s} journalctl --user -u ravine-engine -n 40", .{self.opts.ssh_target});
+            },
             .ok => {
                 self.report(.service, 1, 1);
                 if (self.there) {
@@ -1940,7 +2183,7 @@ const Push = struct {
                         res.detail = try std.fmt.allocPrint(self.gpa, engine_unknown_detail, .{self.opts.version});
                         return res;
                     },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .unfinished => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished => {},
                 };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
@@ -2642,13 +2885,15 @@ const fake_systemd =
 
 /// Writes into `bin`, which is ahead in a server's path, the programs of a server where a service can
 /// be started: `systemctl`, which keeps its state in `state`; `ask-engine`, for a `ravine` to run when
-/// it is asked anything but its release, and which the file `slow` of `state` leaves without an
-/// answer; and a `sleep` that is short where an install waits for an engine.
+/// it is asked anything but its release, and which with the file `slow` of `state` ends as one does
+/// that had no answer in time; a `sleep` that is short where an install waits for an engine; and a `sync` that flushes
+/// nothing, as a Mac's flushes every disk whole.
 pub fn writeFakeSystemd(bin: [:0]const u8, state: []const u8) !void {
     var body_buf: [8192]u8 = undefined;
     var path_buf: sys.PathBuf = undefined;
     _ = try remote.writeTestExecutable(bin, "systemctl", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\n" ++ fake_systemd, .{state}), 0o755, &path_buf);
-    _ = try remote.writeTestExecutable(bin, "ask-engine", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\n[ \"$(cat '{0s}/sub')\" = running ] && [ ! -e '{0s}/slow' ]\n", .{state}), 0o755, &path_buf);
+    _ = try remote.writeTestExecutable(bin, "ask-engine", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nif [ -e '{0s}/slow' ]; then exit 124; fi\n[ \"$(cat '{0s}/sub')\" = running ]\n", .{state}), 0o755, &path_buf);
+    _ = try remote.writeTestExecutable(bin, "sync", "#!/bin/sh\nexit 0\n", 0o755, &path_buf);
     _ = try remote.writeTestExecutable(bin, "sleep", "#!/bin/sh\nif [ \"$1\" = 1 ]; then set -- 0.01; fi\nexec /bin/sleep \"$@\"\n", 0o755, &path_buf);
 }
 
@@ -3536,7 +3781,8 @@ fn cutAt(rig: *const Rig, at: usize) !void {
         \\if [ "$(wc -l < '{1s}/calls')" -eq {2d} ]; then kill -9 "$(cat '{1s}/script')" $PPID; exit 1; fi
         \\
     ;
-    inline for (.{ "mv", "ln", "sync" }) |name| try rig.program(name, cut ++ "for dir in /bin /usr/bin; do if [ -x $dir/{0s} ]; then exec $dir/{0s} \"$@\"; fi; done\n", .{ name, rig.td.path(), at });
+    try rig.program("sync", cut, .{ "sync", rig.td.path(), at });
+    inline for (.{ "mv", "ln" }) |name| try rig.program(name, cut ++ "for dir in /bin /usr/bin; do if [ -x $dir/{0s} ]; then exec $dir/{0s} \"$@\"; fi; done\n", .{ name, rig.td.path(), at });
     var buf: [512]u8 = undefined;
     try rig.onSystemctl(try std.fmt.bufPrint(&buf, "case \"$2\" in daemon-reload|enable|restart)\n" ++ cut ++ ";; esac\n", .{ "systemctl", rig.td.path(), at }));
 }
@@ -3609,6 +3855,7 @@ test "an install cut at any step leaves an engine that starts, and the next one 
                 defer next.deinit(testing.allocator);
                 try testing.expectEqual(InstallOutcome.ok, next.outcome);
                 try rig.expectBundled(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{try unitNames(&rig, &named_buf)}));
+                try rig.expectNone(kept_path);
                 var kept_buf: [256]u8 = undefined;
                 if (start != .older) try testing.expectEqualStrings("", try keptCopies(&rig, &kept_buf));
                 return whole;
@@ -3649,8 +3896,10 @@ test "what an install names is on the disk before it is named, and its name befo
                 var from = words.next().?;
                 if (std.mem.eql(u8, from, "-f")) from = words.next().?;
                 const to = words.next().?;
-                // The files get their name `.ready-` for an uninstall to see, and are not started by it.
+                // The files get their name `.ready-` for an uninstall to see, and are not started by
+                // it. The mark of an install was on the disk before it is taken away.
                 if (std.mem.indexOf(u8, to, "/.ready-") != null) continue;
+                if (std.mem.endsWith(u8, from, "/.ravine-before")) flushed = from;
                 errdefer std.debug.print("{s}\nin:\n{s}", .{ line, calls });
                 try testing.expectEqual(null, owed);
                 if (std.mem.indexOf(u8, from, "/.local/bin/") == null) try testing.expect(std.mem.endsWith(u8, flushed, from));
@@ -3705,13 +3954,177 @@ test "installServer: failed service start returns service_start_failed with jour
     var rig: Rig = undefined;
     try rig.make();
     defer rig.remove();
-    // The service is started, and is not active.
-    try rig.onSystemctl("if [ \"$2\" = is-active ]; then exit 3; fi\n");
+    // systemd counts the service as started, and its engine ends a moment later.
+    try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
     var res = try rig.install(gpa);
     defer res.deinit(gpa);
     try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);
+    try testing.expectEqual(Reason.none_runs, res.reason.?);
+    try testing.expectEqualStrings("Ravine 0.2.0 did not start on this server, and no other release runs there now. The computers and their data are kept.", res.detail.?);
     try testing.expectEqualStrings("ssh me@gpu-box journalctl --user -u ravine-engine -n 40", res.journal_command.?);
     try rig.expectPath(bin_path, res.remote_ravine_path.?);
+    try rig.expectNone(kept_path);
+}
+
+/// The bytes at `path` of the home; the caller frees them.
+fn readHome(rig: *const Rig, path: []const u8) ![]u8 {
+    var buf: sys.PathBuf = undefined;
+    return sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }), 16 * 1024);
+}
+
+const kept_path = ".local/lib/.ravine-before";
+
+test "an engine that ends once started gives its place back" {
+    const gpa = testing.allocator;
+    // The one before was put there by an install, or is the person's own, with no link to it.
+    for ([_]enum { installed, own, own_silent }{ .installed, .own, .own_silent }) |before| {
+        errdefer std.debug.print("before: {t}\n", .{before});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        switch (before) {
+            .installed => {
+                try rig.serveRelease("0.1.4", false);
+                try rig.mkdirs(".local/bin");
+                try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/0.1.4/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
+            },
+            .own, .own_silent => {
+                try writeRelease(&rig, "own", "ravine 0.1.4, protocol 9");
+                try rig.write(".config/systemd/user", "ravine-engine.service", "# mine\n[Service]\nExecStart=%h/own/ravine-engine --data /d\n");
+                if (before == .own_silent) try rig.shell("rm \"$HOME/own/ravine\"", .{}) else try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service", .{});
+            },
+        }
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);
+        try testing.expectEqual(Reason.went_back, res.reason.?);
+        try testing.expectEqualStrings(if (before == .own_silent) "Ravine 0.2.0 did not start on this server, so what ran before runs there again." else "Ravine 0.2.0 did not start on this server, so 0.1.4 runs there again.", res.detail.?);
+        if (before == .own_silent) try testing.expectEqual(null, res.found_version) else try testing.expectEqualStrings("0.1.4", res.found_version.?);
+        try testing.expect(res.journal_command != null);
+        // The service is what it was, to the byte, and runs; nothing else is left.
+        try rig.expectFile(unit_path, unit);
+        try rig.shell("systemctl --user is-active", .{});
+        var link_buf: [sys.path_max]u8 = undefined;
+        if (before == .installed) try rig.expectPath(lib_path ++ "/0.1.4/ravine", try rig.linkAt(bin_path, &link_buf)) else try rig.expectNone(bin_path);
+        try rig.expectNone(lib_path ++ "/0.2.0");
+        try rig.expectNone(kept_path);
+        var after = try rig.check(gpa);
+        defer after.deinit(gpa);
+        try testing.expect(!after.cut_install);
+    }
+}
+
+test "an engine that ends once started keeps its place over data only it reads" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.serveRelease("0.1.4", false);
+    // The new one changes the form of the data before it ends: the one before does not start again.
+    try rig.onSystemctl("if [ \"$2\" = restart ]; then for dir in \"$HOME/" ++ lib_path ++ "\"/*; do printf '\\177ELFENDS' > \"$dir/ravine-engine\"; done; fi\n");
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);
+    try testing.expectEqual(Reason.none_runs, res.reason.?);
+    var named_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("0.2.0", try unitNames(&rig, &named_buf));
+    var link_buf: [sys.path_max]u8 = undefined;
+    try rig.expectPath(lib_path ++ "/0.2.0/ravine", try rig.linkAt(bin_path, &link_buf));
+    // The one before is still there, for whoever has its data; and nothing is left to settle.
+    try rig.expectFile(lib_path ++ "/0.1.4/ravine-engine", elf ++ "ENDS");
+    try rig.expectNone(kept_path);
+}
+
+test "an engine that is slow is settled by the next install, and not restarted" {
+    const gpa = testing.allocator;
+    for ([_]bool{ true, false }) |answers_later| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        try testdir.writeFile(rig.td.path(), "slow", "");
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(Reason.still_starting, res.reason.?);
+        try testing.expectEqualStrings("Ravine 0.2.0 is on this server and its engine started, but it does not answer yet. Check again in a few minutes.", res.detail.?);
+        // A check says that it is not settled, and an install is what does it.
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        var before = try rig.check(gpa);
+        defer before.deinit(gpa);
+        try testing.expect(before.cut_install);
+        try testing.expectEqual(VersionRelation.same, before.relation.?);
+        try rig.shell("rm -f '{s}/systemctl.log'", .{rig.td.path()});
+        if (answers_later) {
+            try rig.shell("rm '{s}/slow'", .{rig.td.path()});
+            var next = try rig.install(gpa);
+            defer next.deinit(gpa);
+            try testing.expectEqual(InstallOutcome.ok, next.outcome);
+            const systemctl = try rig.log("systemctl.log");
+            defer gpa.free(systemctl);
+            try testing.expect(std.mem.indexOf(u8, systemctl, "restart") == null);
+        } else {
+            // It ended since: the one before gets its place back, and then this one is tried again.
+            try rig.shell("rm '{0s}/slow'; systemctl --user stop ravine-engine.service; printf '\\177ELFENDS' > \"$HOME/" ++ lib_path ++ "/0.2.0/ravine-engine\"", .{rig.td.path()});
+            var next = try rig.install(gpa);
+            defer next.deinit(gpa);
+            try testing.expectEqual(InstallOutcome.ok, next.outcome);
+            var named_buf: [64]u8 = undefined;
+            try testing.expectEqualStrings("0.2.0~2", try unitNames(&rig, &named_buf));
+        }
+        try rig.expectNone(kept_path);
+        var after = try rig.check(gpa);
+        defer after.deinit(gpa);
+        try testing.expect(!after.cut_install);
+    }
+}
+
+test "a service systemd did not read again is not told as started" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.serveRelease("0.1.4", false);
+    // It keeps the unit from before, whose engine starts and answers.
+    try rig.onSystemctl("if [ \"$2\" = daemon-reload ] && [ ! -e \"$T/failed\" ]; then : > \"$T/failed\"; exit 1; fi\n");
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);
+    try testing.expectEqual(Reason.went_back, res.reason.?);
+    var named_buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("0.1.4", try unitNames(&rig, &named_buf));
+}
+
+test "a first install that never ran is replaced by the next" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    // Cut once its engine was started, which ended.
+    try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+    try rig.onSystemctl("if [ \"$2\" = restart ]; then kill -9 \"$(cat \"$T/script\")\" $PPID; exit 1; fi\n");
+    var cut = try rig.install(gpa);
+    defer cut.deinit(gpa);
+    try testing.expect(cut.outcome != .ok);
+    try rig.onSystemctl("");
+    try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "good");
+    // The next one is cut too, before its unit is there: the mark holds files alone.
+    try rig.program("mv", "case \"$*\" in *service.tmp*) kill -9 \"$(cat '{s}/script')\" $PPID; exit 1 ;; esac\nexec /bin/mv \"$@\"\n", .{rig.td.path()});
+    var again = try rig.install(gpa);
+    defer again.deinit(gpa);
+    try testing.expect(again.outcome != .ok);
+    try rig.shell("[ -f \"$HOME/{0s}/tried\" ] && ! [ -e \"$HOME/{0s}/unit\" ] && [ -z \"$(find \"$HOME/{0s}/\" -mindepth 1 -type d)\" ] && [ -z \"$(ls -d \"$HOME/{0s}\".*)\" ]", .{kept_path});
+    try rig.program("mv", "exec /bin/mv \"$@\"\n", .{});
+    var last = try rig.install(gpa);
+    defer last.deinit(gpa);
+    try testing.expectEqual(InstallOutcome.ok, last.outcome);
+    var named_buf: [64]u8 = undefined;
+    var dir_buf: [128]u8 = undefined;
+    try rig.expectBundled(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{try unitNames(&rig, &named_buf)}));
+    try rig.expectNone(kept_path);
 }
 
 test "uninstallServer and uninstallLocal remove only the 3 fixed paths without sudo and keep data dir intact" {
@@ -4832,7 +5245,7 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
 test "what a server says of releases that no script says is no reason and no crash" {
     for ([_][]const u8{
         "RAVINE_WHY newer_installed\\nRAVINE_ERR no",    "RAVINE_WHY changed_meanwhile\\nRAVINE_ERR no",
-        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
+        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
         "RAVINE_WHY \\nRAVINE_WHY gone\\nRAVINE_ERR no",
     }) |lines| {
         var rig: Rig = undefined;
@@ -5014,7 +5427,7 @@ test "an install whose script said it is done is done, however its connection en
     }
     // The script says it last.
     const said = std.mem.lastIndexOf(u8, install_script, "RAVINE_OK\\n'").?;
-    try testing.expectEqualStrings("RAVINE_OK\\n' \"$HOME_CLEAN\" \"$DATA_DIR\"\n  exit 0\n}\n", install_script[said..]);
+    try testing.expect(std.mem.startsWith(u8, install_script[said..], "RAVINE_OK\\n' \"$HOME_CLEAN\" \"$DATA_DIR\"\n        exit 0\n"));
 }
 
 /// An ssh whose command goes on when the ssh itself is ended, as on a server.

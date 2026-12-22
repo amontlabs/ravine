@@ -624,7 +624,9 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * ravine-engine.service starts, or of the first ravine in its path when that one is newer or the
  * service tells none; "tells_running_engine" is false in that last case, and what is installed is
  * then no ground to update the server. "relation" is "older", "same" or "newer" than this library,
- * or null when nothing is installed or the engine that runs tells no release.
+ * or null when nothing is installed or the engine that runs tells no release. "cut_install" is true
+ * when an install was cut there: the next one ends it, or puts back what ran before, and until then a
+ * server that is "installed" or "newer_installed" is said to be "older_installed".
  *
  * ravine_server_install installs nothing over a newer release, judged before the files are sent and
  * once more before they are put in place. "outcome" is "ok" also when the server runs this release
@@ -633,6 +635,9 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * no release), "changed_meanwhile" (the server has another release than before the files were sent),
  * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
  * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
+ * "went_back" (the engine did not start and "found_version" runs there again) and "none_runs" (it did
+ * not start and no other runs), both with "outcome" "service_start_failed", "still_starting" (its
+ * engine runs and does not answer yet),
  * "unfinished" (the install may still be going on there; "outcome" is "failed"). */
 typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
 RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);

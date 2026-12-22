@@ -452,6 +452,7 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
     if (res.root_command) |cmd| {
         try w.print("Root command required before setup:\n  {s}\n", .{cmd});
     }
+    if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before.\n");
     switch (res.outcome) {
         .newer_installed => try w.writeAll("The server runs a newer Ravine than this machine: update Ravine on this Mac (servers are never downgraded).\n"),
         .unsupported_platform => try w.writeAll("This server platform or architecture is not supported (requires Linux x86_64).\n"),
@@ -512,7 +513,8 @@ fn runInstall(
         .service_start_failed => {
             const journal = res.journal_command orelse "journalctl --user -u ravine-engine -n 40";
             say: {
-                world.err.print("ravine host: ravine-engine service failed to start. Check logs with:\n  {f}\n", .{safeText(journal)}) catch break :say;
+                const why = res.detail orelse "Ravine did not start on this server.";
+                world.err.print("ravine host: {f} Its log says why:\n  {f}\n", .{ safeText(why), safeText(journal) }) catch break :say;
                 world.err.flush() catch break :say;
             }
             res.deinit(world.gpa);
@@ -542,7 +544,7 @@ fn runInstall(
 fn exitOf(reason: ?server_setup.Reason) Exit {
     return switch (reason orelse return .failed) {
         .newer_installed, .engine_unknown => .refused,
-        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .unfinished => .failed,
+        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished => .failed,
     };
 }
 

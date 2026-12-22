@@ -4847,9 +4847,9 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
 
     // An install that does not do what it is asked names its reason.
     for ([_]struct { seen: []const u8, reason: ?[]const u8, found: ?[]const u8 = null }{
-        .{ .seen = "yes|yes|ravine 9.9.9, protocol 9|", .reason = "newer_installed", .found = "9.9.9" },
-        .{ .seen = "yes|no||ravine 0.1.0, protocol 9", .reason = "engine_unknown" },
-        .{ .seen = "yes|yes|ravine 0.2.0, protocol 9|", .reason = null },
+        .{ .seen = "yes|yes|yes|ravine 9.9.9, protocol 9|", .reason = "newer_installed", .found = "9.9.9" },
+        .{ .seen = "yes|yes|no||ravine 0.1.0, protocol 9", .reason = "engine_unknown" },
+        .{ .seen = "yes|yes|yes|ravine 0.2.0, protocol 9|", .reason = null },
     }) |row| {
         var body_buf: [512]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, "printf 'DATA=/d\\nRAVINE_AT /home/me/.local/bin/ravine\\nRAVINE_SEEN {s}\\nRAVINE_READY\\n'\ncat >/dev/null", .{row.seen});
