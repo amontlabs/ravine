@@ -18,7 +18,8 @@
 //! - Env files (`.env`, `.envrc`, `.env.*`) and Git-ignored entries are left behind unless asked
 //!   for; an ignored folder is not entered. A root is an env file by the name it was given or by
 //!   the name its links lead to. On a volume that does not tell case apart, those names are
-//!   matched without regard to case; a pattern is matched as the repository's config says.
+//!   matched without regard to case, and so is a pattern, which is matched exactly too unless the
+//!   configs say that Git does not.
 //! - Git's patterns are read where Git reads them: `.gitignore` files, `info/exclude` of the
 //!   repository's Git directory (found through a `.git` file and a `commondir` for a linked
 //!   worktree or a submodule), and the excludes file its configs name (`Settings`). Git reads one
@@ -877,7 +878,8 @@ const Settings = struct {
     /// repository's stands in place of the user's, each is read, and what any of them ignores
     /// stays behind.
     excludes: std.ArrayList(Excludes) = .empty,
-    /// Which ways to match case: one, but both when the configs do not say which.
+    /// The ways to match case: the disk's own, and any other a config may ask for. What is ignored
+    /// in either stays behind.
     exact: bool = true,
     folded: bool = false,
     /// The patterns of the repository's `info/exclude`.
@@ -941,18 +943,13 @@ const Settings = struct {
         if (user.excludes == null or own.to_default) if (xdg_git) |d| {
             try s.addExcludes(gpa, opts, sys.pathZ(&buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable, null, null);
         };
-        const says = own.ignore_case orelse user.ignore_case;
-        if (user.ignore_case_doubted or own.ignore_case_doubted) {
-            s.folded = true;
-        } else if (says) |folds| {
-            s.folded = folds;
-            s.exact = !folds;
-        } else {
-            // Git then tells case apart, and the disk may not: a repository made on Linux says
-            // nothing of it. Outside a repository there is only the disk to go by.
-            s.folded = caseInsensitive(top);
-            s.exact = repository != null or !s.folded;
-        }
+        // The disk's way stays whatever a config says: one that came with the folder could say to
+        // Ravine what it does not say to Git. Where none says anything Git tells case apart, as in
+        // a repository made on Linux; outside a repository there is only the disk to go by.
+        const disk_folds = caseInsensitive(top);
+        const said = user.exact or user.folded or own.exact or own.folded;
+        s.folded = disk_folds or user.folded or own.folded;
+        s.exact = !disk_folds or user.exact or own.exact or (repository != null and !said);
         return s;
     }
 
@@ -1106,9 +1103,10 @@ const Config = struct {
     doubtful: std.ArrayList(Named) = .empty,
     /// A `core.excludesFile` that is optional was not there: Git goes back to its default file.
     to_default: bool = false,
-    /// The last `core.ignoreCase` set, and whether one was where `doubted`, or is no boolean.
-    ignore_case: ?bool = null,
-    ignore_case_doubted: bool = false,
+    /// The ways to match case that `core.ignoreCase` asks for, each time it is set: both where
+    /// `doubted`, or when it is no boolean.
+    exact: bool = false,
+    folded: bool = false,
     /// `extensions.worktreeConfig`, set in the file itself: Git follows no include for it.
     worktree_config: bool = false,
 
@@ -1194,7 +1192,8 @@ const Config = struct {
                     try g.setExcludes(e.value orelse continue, by);
                 } else if (is(section, "core") and is(e.key, "ignorecase")) {
                     const says = boolean(e.value);
-                    if (g.doubted or says == null) g.ignore_case_doubted = true else g.ignore_case = says;
+                    if (g.doubted or says != true) g.exact = true;
+                    if (g.doubted or says != false) g.folded = true;
                 } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
                     g.worktree_config = boolean(e.value) orelse true;
                 }

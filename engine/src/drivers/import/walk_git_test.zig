@@ -735,6 +735,13 @@ test "files imported: a name with an accent that Git ignores stays, however Git 
     try testing.expect(ignored >= 13);
 }
 
+/// Whether the volume of the folder `path` does not tell case apart.
+fn foldsCase(path: [:0]const u8) bool {
+    const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true });
+    defer _ = c.close(fd);
+    return walk.caseInsensitive(fd);
+}
+
 /// The walk of `root` stops, and what it says of why holds each of `words`.
 fn expectStopped(root: []const u8, home: []const u8, words: []const []const u8) !void {
     var why: walk.Why = .{};
@@ -915,6 +922,7 @@ test "files imported: a pattern's case counts as the repository's config says, w
     defer tmp.remove();
     const a = tmp.arena.allocator();
     const home = try tmp.mkdir("home");
+    const disk_folds = foldsCase(home);
     const cases = [_]struct { patterns: []const u8, setting: ?[]const u8, ignored: bool }{
         // A repository made on Linux says nothing of case, and Git then tells it apart.
         .{ .patterns = "*.txt\n!KEY.txt\n", .setting = null, .ignored = true },
@@ -937,8 +945,34 @@ test "files imported: a pattern's case counts as the repository's config says, w
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
-        // What the config says outright is all that counts.
-        if (case.setting != null) try testing.expectEqual(!case.ignored, walked.holds("ID-1."));
+        // The disk's own way to match stays whatever the config says, which only adds the other.
+        const by_disk = disk_folds and std.mem.eql(u8, case.patterns, "KEY.txt\n");
+        if (case.setting != null) try testing.expectEqual(!case.ignored and !by_disk, walked.holds("ID-1."));
+    }
+}
+
+test "files imported: no config that came with a folder makes a pattern's case count for more than the disk does" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    // Each says to Git that case does not count, and may say otherwise to another reader.
+    const configs = [_][]const u8{
+        "[core]\n\tignorecase = false\n\rignorecase = true\n",
+        "[core]\n\tignorecase = false\n[x][core]\n\tignorecase = true\n",
+        "[core]\n\tignorecase = false\n[core]\n\tignorecase = true\n",
+    };
+    for (configs, 0..) |config, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("config {d}\n", .{i});
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.git/config", .{rel}), try std.mem.concat(a, u8, &.{ had, config }));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), "SECRET.TXT\n");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{rel}), "ID-1.");
+        try testing.expect(try gitIgnores(repo, "secret.txt"));
+        try expectNoneIgnoredSent(&tmp, rel, home);
     }
 }
 
@@ -1228,9 +1262,10 @@ const World = struct {
     a: std.mem.Allocator,
     r: std.Random,
     tpl: *const fixture.GitTemplate,
-    /// Names and patterns of ASCII alone, one excludes file and one way to match case: the walk
-    /// then says exactly what Git does.
+    /// Names and patterns of ASCII alone, one excludes file and the disk's way to match case: the
+    /// walk then says exactly what Git does.
     exact: bool,
+    disk_folds: bool,
     files: usize = 0,
     tops: std.ArrayList([]const u8) = .empty,
 
@@ -1301,7 +1336,7 @@ const World = struct {
         var config: std.ArrayList(u8) = .empty;
         try config.appendSlice(w.a, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n");
         if (!std.mem.eql(u8, precompose, "unset")) try config.print(w.a, "\tprecomposeunicode = {s}\n", .{precompose});
-        const case = w.r.uintLessThan(usize, if (w.exact) 2 else 3);
+        const case = if (w.exact) @intFromBool(!w.disk_folds) else w.r.uintLessThan(usize, 3);
         if (case < 2) try config.print(w.a, "\tignorecase = {s}\n", .{([_][]const u8{ "true", "false" })[case]});
         if (!w.exact) switch (w.r.uintLessThan(u8, 8)) {
             0 => try config.appendSlice(w.a, "\texcludesFile = .git/rules\n"),
@@ -1409,7 +1444,7 @@ test "files imported: no file the real Git ignores is sent, over hand-made and r
             errdefer std.debug.print("kept to look at: case {d}\n", .{case});
             var prng = std.Random.DefaultPrng.init(0x617_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const by_hand = case < hand_made.len * settings.len;
-            var w: World = .{ .tmp = &tmp, .a = tmp.arena.allocator(), .r = prng.random(), .tpl = tpl, .exact = !by_hand and case % 4 == 0 };
+            var w: World = .{ .tmp = &tmp, .a = tmp.arena.allocator(), .r = prng.random(), .tpl = tpl, .exact = !by_hand and case % 4 == 0, .disk_folds = foldsCase(tmp.root) };
             _ = try tmp.mkdir("repo");
             if (by_hand) {
                 const row = hand_made[case / settings.len];
