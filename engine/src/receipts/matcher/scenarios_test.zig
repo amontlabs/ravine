@@ -1979,6 +1979,37 @@ test "what was not decided at a restore does not hang on what there is no room f
     try testing.expectEqual(FactOpinion{ .unattributed = .no_run }, m.ofFact(1).?);
 }
 
+test "a write there was no room for before a checkpoint can land after it" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    // Sockets whose lines did not come fill the table, and one run's write of a file has no place.
+    var n: types.Number = 0;
+    while (n < 16) : (n += 1) try m.report(.{ .count = 0, .n = n, .pser = 100, .body = .{ .tcp_syn = .{ .flow = .{ .dst = 9, .dport = 443 }, .isn = @intCast(n) } } });
+    try testing.expectError(error.TooMany, m.report(.{ .count = 0, .n = n, .pser = 100, .body = write(notes, 23) }));
+    try m.lost(0, .act, n, 1);
+    n += 1;
+    try m.checkpoint(.{ .count = 0, .kernel = n, .kernel_at_line = n, .commit = 23, .boundary = 0 });
+    try m.drained(0, n);
+    for (0..2) |_| {
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |_| {}
+        m.took(at);
+        try m.letGo();
+    }
+    // Another run writes the file after the checkpoint, and the data of both lands.
+    try m.report(.{ .count = 0, .n = n, .pser = 200, .body = write(notes, 24) });
+    n += 1;
+    const lands = m.nextFact();
+    try m.commit(0, 24, n, 1, &.{wfact(notes, 5000)});
+    try m.drained(0, n);
+    try m.delivered(0, 24);
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(lands).?);
+}
+
 test "a raw write whose fact there was no room for does not account for the next write of its block" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
     const m = try testing.allocator.create(M);

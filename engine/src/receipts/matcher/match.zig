@@ -1179,6 +1179,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // One nothing is held against is no loss.
                 if (class == .plain) return;
                 self.forgotten[r.count].room = true;
+                // The number it leaves missing says when it was made; what it could account for is later.
+                switch (class) {
+                    .name, .attribute, .write => {
+                        self.forgotten[r.count].noteFile(tid, self.timeOf(r.count, tid));
+                        if (class == .write) self.waitFor(r.count, k.body.write.file, tid);
+                    },
+                    .plain, .sync, .raw, .connection => {},
+                }
                 return error.TooMany;
             }
             const j = self.report_len;
@@ -3218,7 +3226,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (!over and !(all and self.isBlind(r.count, r.body.write.file.ino, tid) and self.isExpired(j, s, latest))) continue;
                             if (self.hasOpenSync(j)) continue;
                             // Its data may still come, once the disk source knows the file again.
-                            if (!over) self.waitFor(j);
+                            if (!over) self.waitFor(r.count, r.body.write.file, tid);
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
                                 x.accounted_below = @max(x.accounted_below, r.n +| 1);
@@ -3318,10 +3326,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return now -| (written orelse return false) > write_window_ns;
         }
 
-        /// Write `j` goes while a sync can still bring its data, however late: its file waits for it.
-        fn waitFor(self: *Self, j: u32) void {
-            const x = self.files.get(self.kept[j].count, self.kept[j].body.write.file);
-            x.waiting = @max(x.waiting, self.tids[j], 1);
+        /// A write of file `key` in transaction `tid` goes while a sync can still bring its data, however
+        /// late: the file waits for it.
+        fn waitFor(self: *Self, c: Count, key: FileKey, tid: Tid) void {
+            const x = self.files.get(c, key);
+            x.waiting = @max(x.waiting, tid, 1);
         }
 
         /// Lets reports go until at most five eighths of the table is open, those that lose least
@@ -3346,7 +3355,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .write or !flags.taken or !self.isExpired(j, s, latest)) continue;
-                self.waitFor(j);
+                self.waitFor(self.kept[j].count, self.kept[j].body.write.file, self.tids[j]);
                 self.forgotten[self.kept[j].count].room = true;
                 self.leave(j);
             }
@@ -3360,7 +3369,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const left = self.leftUpTo(self.listOf(r.count, r.body.write.file), s);
                 const over = self.isOver(j) or left.isNone() or self.isExpired(j, s, latest);
                 if (!over) continue;
-                self.waitFor(j);
+                self.waitFor(r.count, r.body.write.file, self.tids[j]);
                 self.files.get(r.count, r.body.write.file).short = true;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
@@ -3384,7 +3393,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         const time = (if (self.classes[j] == .write) r.body.write.time else null) orelse self.timeOf(r.count, tid);
                         self.forgotten[r.count].noteFile(tid, time);
                         if (self.classes[j] == .write) {
-                            self.waitFor(j);
+                            self.waitFor(r.count, r.body.write.file, tid);
                             self.files.get(r.count, r.body.write.file).short = true;
                         }
                     },
