@@ -26,10 +26,9 @@ pub const Verdict = enum {
 
 pub const Cut = enum { none, value_found, not_decodable, too_large };
 
-/// The detectors run over any compressed payload (HTTP replies and WebSocket messages): plain
-/// decoded bytes, raw compressed bytes (for stored/metadata fields), the four decoded escape/hex
-/// views, and those of text with zero bytes in it as it stands. Reusable across messages via
-/// `reset`.
+/// The searches of a compressed reply, none of which changes it: of what it decodes to, of its bytes
+/// as they came (for what the decoder steps over), and of the readers' views of what it decodes to
+/// (`escaped.zig`), those of text in UTF-16 among them. Used again for another by `reset`.
 pub const SecretDetectors = struct {
     det: redact.Detector,
     raw: redact.Detector,

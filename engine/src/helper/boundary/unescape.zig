@@ -566,13 +566,9 @@ pub const Unescaper = struct {
         return b == '%' or b == '\\' or b == '&';
     }
 
-    /// Whether a second reader may read an escape of `text` that the first one does not
+    /// Whether a second reader may read the escape at `text[at]` as the first one does not
     /// (`readAgain`): one the first leaves, or that it decodes to the start of another. What is
     /// past the end of `text` could be anything.
-    pub fn mayNest(text: []const u8) bool {
-        return anyStart(text, nestsAt);
-    }
-
     fn nestsAt(text: []const u8, at: usize) bool {
         const next = if (at + 1 < text.len) text[at + 1] else return true;
         if (startsEscape(next)) return true;
