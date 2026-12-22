@@ -150,3 +150,19 @@ test "a log of preview.1 with a request told to a full ask replays to the state 
     if (!limits_as_shipped) return;
     try replays(case("full-ask", 18, 31, 6, 6, 1));
 }
+
+// A callback port's bind gives up and waits to be asked again; the port finishes; the clock asks
+// the bind again; and its answer ends it. In the last two a secret is added before the answer.
+test "logs of preview.1 with a bind asked again after its port finished replay to the state that build held" {
+    if (!limits_as_shipped) return;
+    try replays(case("bind-failed", 13, 20, 5, 6, 0));
+    try replays(case("bind-done", 14, 22, 5, 6, 0));
+    try replays(case("bind-gave-up", 14, 22, 5, 6, 0));
+}
+
+// The same of the close of a callback port whose time passed.
+test "logs of preview.1 with a close asked again after its port finished replay to the state that build held" {
+    if (!limits_as_shipped) return;
+    try replays(case("close-done", 17, 28, 7, 8, 0));
+    try replays(case("close-failed", 17, 28, 7, 8, 0));
+}

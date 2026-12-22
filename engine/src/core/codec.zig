@@ -550,7 +550,16 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
-        try core.apply(out, &in, &outputs);
+        switch (body) {
+            .clock => |c| {
+                var asked: AskedAgain = .{};
+                askedAgain(out, c.awake_ns, slots[i + 1 ..], &asked);
+                for (asked.constSlice()) |op| setPortFinished(out, op, false);
+                try core.apply(out, &in, &outputs);
+                for (asked.constSlice()) |op| setPortFinished(out, op, true);
+            },
+            .register, .request, .driver, .observation, .extension_part => try core.apply(out, &in, &outputs),
+        }
         // A slot holds only an input that changed the state. A report may have changed no more than
         // its own number for the build that wrote it, and nothing for this one; any other input
         // that changes nothing now is not the input that was written.
@@ -593,6 +602,62 @@ fn helperGivenOut(state: *const State, computer: ids.ComputerId, gen: u32) bool 
     if (ids.raw(computer) >= state.next.computer) return false;
     const at = state_mod.indexOf(&state.computer_marks, computer) orelse return true;
     return gen <= state.computer_marks.items[at].last_helper_gen;
+}
+
+const AskedAgain = api.List(ids.OperationId, limits.operations);
+
+/// The binds and closes of `state` whose wait passed at the awake time `now`, their port finished,
+/// and that the engine which wrote the log did ask again: `later`, the slots after the clock's,
+/// hold an answer to the effect that waits. Builds up to 0.1.0-preview.1 asked them again when the
+/// clock passed their wait; this one ends them there, so it never hands that effect out and none
+/// of its logs holds an answer to it. They replay as asked, so what follows is numbered as it was.
+///
+/// An engine that stopped before the answer left nothing in its log that tells the two apart: the
+/// bind or the close then ends at the clock.
+fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *AskedAgain) void {
+    for (state.operations.constSlice()) |*op| {
+        if (op.waitingUntil()) |wait| {
+            if (wait > now) continue;
+        } else {
+            // Its effect is out with its driver, or it is asked once.
+            continue;
+        }
+        const finished = switch (op.work) {
+            .bind_callback => |*w| w.port_finished,
+            .close_port => |*w| w.port_finished,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => false,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => false,
+        };
+        if (finished and answeredIn(later, op.id, op.effect)) asked.appendAssumeCapacity(op.id);
+    }
+}
+
+/// Whether a slot of `slots` holds a driver's answer to `effect` of `op`. A slot that does not
+/// read ends the log.
+fn answeredIn(slots: []const []const u8, op: ids.OperationId, effect: ids.EffectId) bool {
+    var body: input.Body = undefined;
+    for (slots) |bytes| {
+        _ = decodeSlot(bytes, &body) catch |err| switch (err) {
+            error.Torn, error.LogDamaged, error.VersionUnsupported => return false,
+        };
+        switch (body) {
+            .driver => |*r| if (r.op == op and r.effect == effect) return true,
+            .register, .request, .observation, .clock, .extension_part => {},
+        }
+    }
+    return false;
+}
+
+/// Sets whether the port of the bind or the close `op` finished, while it is under way.
+fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
+    if (state_mod.indexOf(&state.operations, op)) |at| switch (state.operations.items[at].work) {
+        .bind_callback => |*w| w.port_finished = finished,
+        .close_port => |*w| w.port_finished = finished,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => {},
+    } else {
+        // The clock ended it for another reason: its link gone, or its helper.
+    }
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
