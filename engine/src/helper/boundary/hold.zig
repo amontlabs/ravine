@@ -897,7 +897,10 @@ pub const Table = struct {
         var i: usize = 0;
         while (i < t.owed.items.len) {
             const sp = t.owed.items[i];
-            if (t.writeSpent(sp.key, sp.gen)) _ = t.owed.orderedRemove(i) else i += 1;
+            const written = t.writeSpent(sp.key, sp.gen);
+            // A log written again on the way holds every spend, and nothing is owed any more.
+            if (t.owed.items.len == 0) return;
+            if (written) _ = t.owed.orderedRemove(i) else i += 1;
         }
     }
 

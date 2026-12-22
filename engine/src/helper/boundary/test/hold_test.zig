@@ -1988,3 +1988,64 @@ test "no yes is spent on a log written again until its folder says so durably: t
     t.faults.folder_flush_fails = false;
     try testing.expect(try t.spend(y));
 }
+
+test "a yes denied while its taken line is unsure is spent once the disk mends, and what comes next is taken" {
+    var dir: TmpDir = .{};
+    try dir.make("owed-unsure");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const f = request("api.example.com", "x");
+    const other = request("other.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.faults.flush_fails = std.math.maxInt(usize);
+        t.faults.cut_fails = true;
+        try testing.expectEqual(Table.Applied.applied, try t.answer(once(&f, 1)));
+        try testing.expectEqual(Table.Applied.applied, try t.answer(.{ .key = f.key, .gen = 1, .answer = .deny, .version = 1 }));
+        try testing.expectEqual(@as(usize, 1), t.owed.items.len);
+        t.faults = .{};
+        // The log is written again whole before the spend is: it empties what is owed.
+        try testing.expectEqual(Table.Applied.applied, try t.answer(once(&other, 1)));
+        try testing.expectEqual(@as(usize, 0), t.owed.items.len);
+        try testing.expect(t.spentYes(f.key, 1));
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.spentYes(f.key, 1));
+    try testing.expect(t.findLate(other.key, 1) != null);
+}
+
+test "the log written again while the second of two owed spends is written leaves nothing owed" {
+    var dir: TmpDir = .{};
+    try dir.make("owed-two");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const f = request("api.example.com", "x");
+    const other = request("other.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        _ = try t.answer(once(&other, 1));
+        t.faults.flush_fails = std.math.maxInt(usize);
+        t.faults.cut_fails = true;
+        _ = try t.answer(once(&f, 1));
+        _ = try t.answer(.{ .key = f.key, .gen = 1, .answer = .deny, .version = 1 });
+        _ = try t.answer(.{ .key = other.key, .gen = 1, .answer = .deny, .version = 1 });
+        try testing.expectEqual(@as(usize, 2), t.owed.items.len);
+        // For the first spend the log cannot be written again, and its yes has no line left to write
+        // over; for the second it is.
+        t.faults.flush_fails = 1;
+        var w: Waiter = .{ .fp = request("third.example", "z") };
+        try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
+        try testing.expectEqual(@as(usize, 0), t.owed.items.len);
+        t.endAll();
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.spentYes(f.key, 1));
+    try testing.expect(t.spentYes(other.key, 1));
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+}
