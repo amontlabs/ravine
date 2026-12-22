@@ -12,6 +12,7 @@ const std = @import("std");
 const io = @import("io");
 
 const c = std.c;
+const socket = io.socket;
 const sys = io.sys;
 const proc = io.proc;
 
@@ -35,6 +36,10 @@ pub const Error = error{
 
 /// Runs `ssh_path -G args...` and returns what it printed, in `out`.
 pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []const []const u8) Error![]const u8 {
+    return runWithin(gpa, out, ssh_path, args, wait_ms);
+}
+
+fn runWithin(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []const []const u8, limit_ms: u32) Error![]const u8 {
     if (args.len > args_max) return error.TooManyArguments;
     var bytes: usize = 0;
     for (args) |a| bytes += a.len + 1;
@@ -71,7 +76,8 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
         error.SpawnFailed => error.SpawnFailed,
     };
 
-    const collected = proc.collectFixed(read_end, out, wait_ms) catch |err| {
+    const deadline: socket.Deadline = socket.Deadline.afterMs(limit_ms) catch .{ .end_ns = 0 };
+    const collected = proc.collectFixed(read_end, out, limit_ms) catch |err| {
         _ = c.kill(pid, c.SIG.KILL);
         _ = proc.wait(pid);
         return switch (err) {
@@ -80,7 +86,13 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
             error.ReadFailed => error.SpawnFailed,
         };
     };
-    return switch (proc.wait(pid)) {
+    // Its output ended, and it may still be there.
+    const ended = proc.waitUntil(pid, deadline) orelse {
+        _ = c.kill(pid, c.SIG.KILL);
+        _ = proc.wait(pid);
+        return error.TimedOut;
+    };
+    return switch (ended) {
         .exited => |code| if (code == 0) collected else error.Failed,
         .signalled, .gone => error.Failed,
     };
@@ -107,6 +119,15 @@ test "a program that fails, says too much, or cannot be run is refused" {
     var small: [64]u8 = undefined;
     try testing.expectError(error.OutputTooLarge, run(testing.allocator, &small, "/usr/bin/ssh", &.{ "-F", "/dev/null", "main" }));
     try testing.expectError(error.Failed, run(testing.allocator, &out, "/nonexistent/ssh", &.{"main"}));
+}
+
+test "a program that ends its output and stays is stopped once its time passed" {
+    var td = try io.testdir.make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const program = try io.remote.writeTestExecutable(td.path(), "ssh", "#!/bin/sh\nexec >/dev/null\nexec sleep 20\n", 0o755, &path_buf);
+    var out: [64]u8 = undefined;
+    try testing.expectError(error.TimedOut, runWithin(testing.allocator, &out, program, &.{"main"}, 300));
 }
 
 test "no shell reads an argument: a command in it is only text" {
