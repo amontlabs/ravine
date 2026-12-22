@@ -735,6 +735,13 @@ enum WorkbenchRecordFormatter {
         }
     }
 
+    /// The opinions that can be about `line`: those of its own computer, since each computer numbers its
+    /// lines from one.
+    static func opinions(of line: RecordLine, held: [UInt64: LoadState<[MatcherOpinion]>]) -> [MatcherOpinion] {
+        guard case .computer(let id) = line.computer else { return [] }
+        return held[id]?.value ?? []
+    }
+
     /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line (`reports-matched-to-facts`, `never-shown-as-a-fact`).
     static func opinionFields(for row: PresentedRecordLine, opinions: [MatcherOpinion]) -> [InspectorField] {
         guard !opinions.isEmpty else { return [] }
@@ -1983,8 +1990,8 @@ private struct RecordInspector: View {
             }
         }
 
-        let opinions = store.opinionsByComputer[computerId]?.value ?? []
-        let opinionFields = WorkbenchRecordFormatter.opinionFields(for: item.row, opinions: opinions)
+        let opinionFields = WorkbenchRecordFormatter.opinionFields(
+            for: item.row, opinions: WorkbenchRecordFormatter.opinions(of: line, held: store.opinionsByComputer))
         if !opinionFields.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionTitle(title: "Opinion · unverified")

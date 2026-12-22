@@ -20,6 +20,24 @@ import Testing
         #expect(!open(.local, .stopped) && !open(.local, live: false) && !open(.local, held: true))
     }
 
+    /// Each computer numbers its lines from one: in a receipt across a fork, an opinion on line 12 of
+    /// this computer says nothing of line 12 of the one it was forked from.
+    @Test func anOpinionIsShownOnTheLinesOfItsComputerAlone() {
+        func report(_ computer: UInt64) -> PresentedRecordLine {
+            PresentedRecordLine(Wire.recordLine(
+                seq: 21, history: Wire.historyHex(1), eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: "report",
+                fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"))
+        }
+        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}"#
+        let held: [UInt64: LoadState<[MatcherOpinion]>] = [2: LoadState(value: MatcherOpinion.decodeLines(Data(line.utf8)))]
+        func shown(_ computer: UInt64) -> [String] {
+            let row = report(computer)
+            return WorkbenchRecordFormatter.opinionFields(for: row, opinions: WorkbenchRecordFormatter.opinions(of: row.line, held: held)).map(\.value)
+        }
+        #expect(shown(2) == ["MISMATCH · disagrees with facts"])
+        #expect(shown(1).isEmpty)
+    }
+
     // MARK: Files
 
     /// A program inside can report a change of any file: the Diff lens lists only those Ravine saw.
