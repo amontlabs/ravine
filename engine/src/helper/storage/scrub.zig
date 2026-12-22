@@ -9,7 +9,8 @@
 //! 3. main's private SSH host keys and its agents' login files are removed, and the blocks of
 //!    files on the orphan list punched (`scrub_files.zig`);
 //! 4. every regular file is read in the order of its own blocks, and every copy of a known
-//!    program's token (its prefix and the token characters after it) and every PEM private key
+//!    program's token (its prefix and the token characters after it, `token_min` bytes at least)
+//!    and every PEM private key
 //!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
 //!    also when it runs from one block into another that is not next to it on the disk;
 //! 5. every block a group's bitmap marks free is punched: an earlier version of a login file,
@@ -33,6 +34,7 @@ const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
 pub const token_span_max = files.token_span_max;
+pub const token_min = files.token_min;
 pub const prefix_max = files.prefix_max;
 pub const pem_max = files.pem_max;
 /// The most journal extents followed.
@@ -443,7 +445,11 @@ fn writeDirty(s: StorageIo, h: io_mod.Handle, buf: []const u8, at: u64, dirty: [
 /// Whether any of `tokens` is anywhere in `bytes`: the simulator's and the tests' check.
 pub fn holdsToken(bytes: []const u8, tokens: []const []const u8) bool {
     for (tokens) |t| {
-        if (std.mem.indexOf(u8, bytes, t) != null) return true;
+        // Each turn looks at one place the prefix is at, past the last.
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
+            if (files.tokenEnd(bytes, i, t) != null) return true;
+        }
     }
     return false;
 }
@@ -1433,4 +1439,19 @@ test "files that all say they hold the same blocks refuse the fork before each i
         // Blocks read one at a time are at most a few times the disk's.
         try testing.expect(sim.op_calls[@backingInt(io_mod.Op.read)] - reads < 6 * blocks);
     }
+}
+
+test "bytes that only start like a token are left as they are, and a token goes whole" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // A compressed file's bytes, which hold the four of a prefix by chance, as each GiB does; and
+    // a token as a program writes it.
+    const chance = "\x91\x00ghp_\xE4\x07ghs_7f\x80\xFFya29.\x02";
+    try image.makeFile(d, 26, 30, image.root_block, "objects.pack", chance ++ "\x00ghp_0123456789abcdefghijABCDEFGHIJ012345\x00after");
+    const out = try scrubbed(&sim, d, &login_token_prefixes);
+    try testing.expectEqualSlices(u8, chance, out[30 * block_size ..][0..chance.len]);
+    try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
+    try testing.expectEqualStrings("\x00after", out[30 * block_size + chance.len + 41 ..][0..6]);
 }

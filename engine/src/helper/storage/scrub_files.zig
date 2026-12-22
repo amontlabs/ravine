@@ -791,6 +791,11 @@ pub const Fs = struct {
 
 /// The longest token overwritten past its prefix.
 pub const token_span_max = 512;
+/// The shortest token, its prefix and what follows. The tokens of every program known are of 26
+/// bytes or more. Four bytes that are a prefix come by chance once in each GiB of compressed or
+/// encrypted files, and zeros there would break the file: with these eight more, once in many
+/// disks.
+pub const token_min = 12;
 /// The longest prefix of a token.
 pub const prefix_max = 64;
 /// How far past a block a key that starts in it is read before the window moves on.
@@ -1079,6 +1084,14 @@ fn tokenAt(window: []const u8, i: usize, tokens: []const []const u8) bool {
     return false;
 }
 
+/// The end of the token of prefix `t` that starts at `i` in `bytes`, or null when too few token
+/// characters follow the prefix for one.
+pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
+    var end = i + t.len;
+    while (end < bytes.len and end - i < t.len + token_span_max and tokenChar(bytes[end])) end += 1;
+    return if (end - i < token_min) null else end;
+}
+
 fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []const u8, dirty: []bool) bool {
     var any = false;
     for (tokens) |t| {
@@ -1086,8 +1099,10 @@ fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []co
         while (at < starts) {
             const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
             if (i >= starts) break;
-            var end = i + t.len;
-            while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
+            const end = tokenEnd(window, i, t) orelse {
+                at = i + 1;
+                continue;
+            };
             wipe(window, i, end, dirty);
             any = true;
             at = end;
