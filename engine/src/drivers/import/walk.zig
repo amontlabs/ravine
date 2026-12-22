@@ -608,7 +608,7 @@ const Repository = struct {
         var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, max)) orelse return null, .common = null };
         var kept = false;
         defer if (!kept) found.close();
-        if (hasKind(found.gitdir, "commondir", .file, .not_followed)) {
+        if (hasKind(found.gitdir, "commondir", .file, .followed)) {
             found.common = (try openCommonDir(gpa, found.gitdir, max)) orelse return null;
         }
         if (!hasHead(found.gitdir) or !hasObjects(found.shared())) return null;
@@ -625,14 +625,11 @@ const Repository = struct {
         return r.common orelse r.gitdir;
     }
 
-    /// The patterns of its `info/exclude`.
+    /// The patterns of its `info/exclude`, each link on the way followed.
     fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
-        const info = openAt(r.shared(), "info", .directory) catch |err| switch (err) {
-            error.Changed => return null,
-            error.AccessDenied, error.Failed => return error.SourceUnreadable,
-        };
+        const info = (try openDirFollowing(r.shared(), "info")) orelse return null;
         defer sys.close(info);
-        return readPatternFile(gpa, info, "exclude", max, .not_followed);
+        return readPatternFile(gpa, info, "exclude", max, .followed);
     }
 };
 
@@ -646,7 +643,7 @@ fn isRepositoryTop(gpa: std.mem.Allocator, fd: Fd, max: u32) Error!bool {
 /// What the `.git` of the folder `top` leads to: the folder itself, or the one its file names
 /// (`gitdir: <path>`, read from `top` when relative); null when that is no folder.
 fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
-    const m = statWith(top, ".git", .not_followed) catch |err| switch (err) {
+    const m = statWith(top, ".git", .followed) catch |err| switch (err) {
         error.NotFound => return null,
         error.AccessDenied, error.Failed => return error.SourceUnreadable,
     };
@@ -655,7 +652,7 @@ fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
         .file => {},
         .symlink, .other => return null,
     }
-    const bytes = (try readPatternFile(gpa, top, ".git", max, .not_followed)) orelse return null;
+    const bytes = (try readPatternFile(gpa, top, ".git", max, .followed)) orelse return null;
     defer gpa.free(bytes);
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
@@ -666,7 +663,7 @@ fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
 /// worktree's: where `info` and the objects are), read from `gitdir` when relative; null when it
 /// has none.
 fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, max: u32) Error!?Fd {
-    const bytes = (try readPatternFile(gpa, gitdir, "commondir", max, .not_followed)) orelse return null;
+    const bytes = (try readPatternFile(gpa, gitdir, "commondir", max, .followed)) orelse return null;
     defer gpa.free(bytes);
     return openDirFollowing(gitdir, std.mem.trimEnd(u8, bytes, "\r\n"));
 }
@@ -882,9 +879,10 @@ fn hasHead(fd: Fd) bool {
     return hasKind(fd, "HEAD", .file, .not_followed) or hasKind(fd, "HEAD", .symlink, .not_followed);
 }
 
-/// Whether `objects` and `refs` are in `fd`.
+/// Whether `objects` and `refs` are in `fd`, or their links there: the projects of an Android
+/// tree share theirs through links.
 fn hasObjects(fd: Fd) bool {
-    return hasKind(fd, "objects", .directory, .not_followed) and hasKind(fd, "refs", .directory, .not_followed);
+    return hasKind(fd, "objects", .directory, .followed) and hasKind(fd, "refs", .directory, .followed);
 }
 
 /// Whether the folder open on `fd` is laid out as a Git directory, as Git's `is_git_directory`
@@ -893,7 +891,7 @@ fn hasObjects(fd: Fd) bool {
 /// are such folders, whatever their names.
 fn isGitDir(fd: Fd) bool {
     if (!hasHead(fd)) return false;
-    return hasKind(fd, "commondir", .file, .not_followed) or hasObjects(fd);
+    return hasKind(fd, "commondir", .file, .followed) or hasObjects(fd);
 }
 
 /// Where the folder open on `fd`, which `meta` describes, sits: in a Git directory when it or a

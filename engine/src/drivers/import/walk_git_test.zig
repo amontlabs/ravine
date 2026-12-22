@@ -134,10 +134,15 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
             // A bare repository in the tree.
             try makeGitDir(&tmp, "repo/app.git");
             _ = try tmp.writeFile("repo/app.git/config", "[remote \"o\"]\n\turl = https://u:BARE-TOK@h/x\n");
+            // One whose objects are a link, as each project of an Android tree has them.
+            try makeGitDir(&tmp, "repo/linked.git");
+            try fixture.rename(try tmp.path("repo/linked.git/objects"), try tmp.path("repo/shared-objects"));
+            try fixture.symlink("../shared-objects", try tmp.path("repo/linked.git/objects"));
+            _ = try tmp.writeFile("repo/linked.git/config", "[remote \"o\"]\n\turl = https://u:LINKED-TOK@h/x\n");
             // A file named `config` in no Git directory is the user's own.
             _ = try tmp.mkdir("repo/notes");
             _ = try tmp.writeFile("repo/notes/config", "url = https://u:KEEP-ME@h/x\n");
-            const secrets = [_][]const u8{ "AUTH-BOM", "AUTH-CW", "WT-TOK", "MOD-A", "BARE-TOK" };
+            const secrets = [_][]const u8{ "AUTH-BOM", "AUTH-CW", "WT-TOK", "MOD-A", "BARE-TOK", "LINKED-TOK" };
             {
                 var walked = try walkTo(try tmp.path("repo"), &.{});
                 defer walked.deinit();
@@ -146,7 +151,7 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
                     try testing.expect(!walked.holds(s));
                 }
                 try testing.expect(walked.holds("KEEP-ME"));
-                try testing.expectEqual(@as(u16, 5), walked.summary.credentials_removed);
+                try testing.expectEqual(@as(u16, 6), walked.summary.credentials_removed);
             }
             // A root chosen inside `.git`, or a Git directory of its own.
             const roots = [_]struct { rel: []const u8, removed: u16 }{
@@ -156,6 +161,7 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
                 .{ .rel = "repo/.git/worktrees", .removed = 1 },
                 .{ .rel = "repo/.git/worktrees/wt", .removed = 1 },
                 .{ .rel = "repo/app.git", .removed = 1 },
+                .{ .rel = "repo/linked.git", .removed = 1 },
                 // A config chosen alone.
                 .{ .rel = "repo/.git/config", .removed = 1 },
                 .{ .rel = "repo/.git/config.worktree", .removed = 1 },
@@ -386,6 +392,45 @@ fn expectFiltered(root: []const u8) !void {
         return error.TestUnexpectedResult;
     }
     try testing.expect(walked.holds("KEPT-FILE"));
+}
+
+test "files imported: patterns a repository keeps behind links are read, as Git reads them" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    _ = try tmp.writeFile("patterns", "secret.txt\n");
+    _ = try tmp.mkdir("info");
+    try fixture.symlink("../patterns", try tmp.path("info/exclude"));
+    for ([_][]const u8{ "exclude", "info", "git", "objects" }) |what| {
+        const repo = try tmp.mkdir(what[0..1]);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const info = try std.fmt.allocPrint(a, "{s}/.git/info", .{repo});
+        try fixture.expectRun(&.{ "/bin/rm", "-rf", info });
+        try fixture.symlink("../../info", info);
+        if (std.mem.eql(u8, what, "exclude")) {
+            try fixture.expectRun(&.{ "/bin/rm", info });
+            try fixture.expectRun(&.{ "/bin/mkdir", info });
+            try fixture.symlink("../../../patterns", try std.fmt.allocPrint(a, "{s}/exclude", .{info}));
+        } else if (std.mem.eql(u8, what, "git")) {
+            try fixture.rename(try std.fmt.allocPrint(a, "{s}/.git", .{repo}), try tmp.path("moved"));
+            try fixture.expectRun(&.{ "/bin/rm", try tmp.path("moved/info") });
+            try fixture.symlink("../info", try tmp.path("moved/info"));
+            try fixture.symlink("../moved", try std.fmt.allocPrint(a, "{s}/.git", .{repo}));
+        } else if (std.mem.eql(u8, what, "objects")) {
+            // As `repo` lays out each project of an Android tree.
+            try fixture.rename(try std.fmt.allocPrint(a, "{s}/.git/objects", .{repo}), try tmp.path("objects"));
+            try fixture.symlink("../../objects", try std.fmt.allocPrint(a, "{s}/.git/objects", .{repo}));
+        }
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{what[0..1]}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/keep.txt", .{what[0..1]}), "KEPT-FILE");
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/sub", .{what[0..1]}));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/secret.txt", .{what[0..1]}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/keep.txt", .{what[0..1]}), "KEPT-FILE");
+        try testing.expect(try gitIgnores(repo, "secret.txt"));
+        try testing.expect(!try gitIgnores(repo, "keep.txt"));
+        try expectFiltered(repo);
+        try expectFiltered(try std.fmt.allocPrint(a, "{s}/sub", .{repo}));
+    }
 }
 
 test "files imported: a .git that is no repository leaves the folder in the repository above" {
