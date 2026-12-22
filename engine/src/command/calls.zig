@@ -871,7 +871,7 @@ fn unsent(cl: *Client, c: *const api.MutationCall) ?Failure {
 }
 
 fn showAccepted(s: *Session, a: *const api.Accepted) RunError!void {
-    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
+    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a, .{ .server = s.host });
 }
 
 /// A mutating call whose answer is all there is to print.
@@ -1363,7 +1363,7 @@ fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
         try out.print("{s}\n", .{table.specOf(action).empty});
         return null;
     }
-    for (list.rows.constSlice()) |*row| try text.writePort(out, row);
+    for (list.rows.constSlice()) |*row| try text.writePort(out, row, .{ .server = s.host });
     for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
     for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
     return null;

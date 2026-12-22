@@ -4639,6 +4639,42 @@ test "fleet-multiplexes-local-and-remote-hosts-by-name-dot-host: a bare name is 
     try testing.expectEqual(std.c.E.CHILD, askForChild());
 }
 
+test "a port opened on a registered server is said to be there, by its name, and never at an address of this Mac" {
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api.devbox", "open" }, &.{ "computers", "start", "api.devbox" } }) |args| {
+        (try fleet.ran(args, 0)).deinit();
+        try support.waitIdle(fleet.remote.path());
+    }
+    // Each names the server, where the port is, and gives no address that names this Mac.
+    for ([_][]const []const u8{
+        &.{ "ports", "open", "api.devbox", "3000" },
+        &.{ "ports", "open", "api.devbox", "0", "preview" },
+        &.{ "ports", "grant", "api.devbox", "5000-5010" },
+        &.{ "ports", "list", "--server", "devbox" },
+        &.{ "ports", "list", "api.devbox" },
+    }) |args| {
+        const ran = try fleet.ran(args, 0);
+        defer ran.deinit();
+        try expectHolds(ran.out, "the server devbox");
+        try expectLacks(ran.out, "localhost");
+        try expectLacks(ran.out, "your Mac");
+        try support.waitIdle(fleet.remote.path());
+    }
+    // The same port of this machine keeps its address.
+    for ([_][]const []const u8{ &.{ "computers", "setup", "here", "open" }, &.{ "computers", "start", "here" }, &.{ "ports", "open", "here", "3000" } }) |args| {
+        (try fleet.ran(args, 0)).deinit();
+        try support.waitIdle(fleet.local.path());
+    }
+    const listed = try fleet.ran(&.{ "ports", "list", "--server", "local" }, 0);
+    defer listed.deinit();
+    try expectHolds(listed.out, "at http://3000.c1.localhost:");
+    stopped = true;
+    try fleet.stop();
+}
+
 test "a list of hosts that does not read fails a command that needs it before anything is printed, and one that names this machine is carried out" {
     var tmp = try support.TmpDir.make("hosts-bad");
     defer tmp.remove();

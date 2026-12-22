@@ -370,8 +370,19 @@ pub fn Table(comptime Row: type) type {
     };
 }
 
+/// The machine whose engine answered, which is where a port is opened and a link shown: this
+/// one, or a registered server, by its name.
+pub const Machine = struct {
+    server: ?[]const u8 = null,
+
+    pub fn format(self: Machine, w: *Writer) Error!void {
+        const name = self.server orelse return w.writeAll("your Mac");
+        try w.print("the server {s}", .{name});
+    }
+};
+
 /// What the engine accepted of a call, as a sentence.
-pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
+pub fn writeAccepted(w: *Writer, a: *const api.Accepted, on: Machine) Error!void {
     switch (a.*) {
         .unchanged => try w.writeAll("Nothing was started: it already is so.\n"),
         .extension_removed => |*x| {
@@ -394,15 +405,15 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
             try w.writeAll(".\n");
         },
         .checkpoint => |x| try w.print("Started operation {d}: checkpoint {d} is being taken.\n", .{ @backingInt(x.op), @backingInt(x.checkpoint) }),
-        .link => |x| try w.print("Started operation {d}: link {d} opens in your Mac's browser.\n", .{ @backingInt(x.op), @backingInt(x.link) }),
-        .link_callback => |x| try w.print("Started operation {d}: link {d} opens in your Mac's browser, and port {d}, at {d} on your Mac, takes its one response.\n", .{ @backingInt(x.op), @backingInt(x.link), @backingInt(x.port), x.host_port }),
+        .link => |x| try w.print("Started operation {d}: link {d} opens in the browser of {f}.\n", .{ @backingInt(x.op), @backingInt(x.link), on }),
+        .link_callback => |x| try w.print("Started operation {d}: link {d} opens in the browser of {f}, and port {d}, at {d} there, takes its one response.\n", .{ @backingInt(x.op), @backingInt(x.link), on, @backingInt(x.port), x.host_port }),
         .link_denied => |link| try w.print("Denied link {d}.\n", .{@backingInt(link)}),
-        .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on your Mac.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port }),
+        .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on {f}.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port, on }),
         .ask_dismissed => |x| try w.print("Set aside line {d} of computer {d}'s ask.\n", .{ x.line, @backingInt(x.computer) }),
         .ports_granted => |x| {
             try w.print("Pre-granted ", .{});
             try writeRange(w, x);
-            try w.print(" of computer {d}: each it listens on opens on your Mac.\n", .{@backingInt(x.computer)});
+            try w.print(" of computer {d}: each it listens on opens on {f}.\n", .{ @backingInt(x.computer), on });
         },
         .ports_revoked => |x| {
             try w.print("Revoked ", .{});
@@ -417,18 +428,22 @@ fn writeRange(w: *Writer, r: api.PortRange) Error!void {
     try w.print("ports {d}-{d}", .{ r.first, r.last });
 }
 
-/// A port opened on your Mac, as `ports list` shows it: what it reaches, its state, where it is
-/// reached and who granted it. Only a forward has an address of its own: the preview proxy is
+/// A port opened on the machine `on`, as `ports list` shows it: what it reaches, its state, where
+/// it is reached and who granted it. A server's port is on the server's own loopback, so it has
+/// no address here, where the same number is another program's. On this machine only a forward has an address of its own: the preview proxy is
 /// the port previews pass through, and a sign-in's callback takes its one response on the
 /// port its link named.
-pub fn writePort(w: *Writer, p: *const api.PortRow) Error!void {
+pub fn writePort(w: *Writer, p: *const api.PortRow, on: Machine) Error!void {
     const computer = @backingInt(p.computer);
     try w.print("Port {d}, computer {d}: ", .{ @backingInt(p.id), computer });
     const state = @tagName(p.state);
     switch (p.kind) {
-        .forward => try w.print("port {d}, {s}, at http://{d}.c{d}.localhost:{d}", .{ p.guest_port, state, p.guest_port, computer, p.host_port }),
-        .preview => try w.print("preview proxy, {s}, on port {d} of your Mac", .{ state, p.host_port }),
-        .oneshot_callback => try w.print("sign-in callback, {s}, on port {d} of your Mac", .{ state, p.host_port }),
+        .forward => if (on.server == null)
+            try w.print("port {d}, {s}, at http://{d}.c{d}.localhost:{d}", .{ p.guest_port, state, p.guest_port, computer, p.host_port })
+        else
+            try w.print("port {d}, {s}, on port {d} of {f}", .{ p.guest_port, state, p.host_port, on }),
+        .preview => try w.print("preview proxy, {s}, on port {d} of {f}", .{ state, p.host_port, on }),
+        .oneshot_callback => try w.print("sign-in callback, {s}, on port {d} of {f}", .{ state, p.host_port, on }),
     }
     try w.writeAll(switch (p.granted_by) {
         .link => ", for a link you approved.\n",
@@ -1444,7 +1459,7 @@ test "a port of `ports list` is written with what reaches it: an address only fo
     };
     var aw: Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
-    for (&rows) |*row| try writePort(&aw.writer, row);
+    for (&rows) |*row| try writePort(&aw.writer, row, .{});
     try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(1), .port = 3000, .loopback_only = true, .passed = false });
     try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(2), .port = 5173, .loopback_only = false, .passed = true });
     try writeGrant(&aw.writer, .{ .computer = @fromBackingInt(2), .first = 5000, .last = 5999 });

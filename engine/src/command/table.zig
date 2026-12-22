@@ -635,7 +635,7 @@ pub const specs = [_]Spec{
     .{
         .action = .links_approve,
         .kind = "granting",
-        .about = "Opens a link in your Mac's browser. When its URL carries a redirect_uri on the computer's loopback, it also opens a port on your Mac that takes that one response and then closes.",
+        .about = "Opens a link in your Mac's browser. When its URL carries a redirect_uri on the computer's loopback, it also opens a port on your Mac that takes that one response and then closes. With --server, both are on that server.",
         .params = &.{arg("link", .{ .id = .link }, "The link's id.")},
         .shape = .accepted,
         .refusals = &.{ .unknown_link, .port_busy, .expired },
@@ -645,7 +645,7 @@ pub const specs = [_]Spec{
     .{
         .action = .ports_list,
         .kind = "read",
-        .about = "Lists the ports opened on your Mac, each with its address, the ports each computer reports it listens on, and the ports you pre-granted, of every computer or of one. What a computer reports is unverified.",
+        .about = "Lists the ports opened on your Mac, each with its address, the ports each computer reports it listens on, and the ports you pre-granted, of every computer or of one. What a computer reports is unverified. With --server, the ports are opened on that server.",
         .params = &.{optionalArg("computer", .{ .id = .computer }, "Only this computer's.")},
         .shape = .rows,
         .refusals = &.{.unknown_computer},
@@ -654,7 +654,7 @@ pub const specs = [_]Spec{
     .{
         .action = .ports_open,
         .kind = "granting",
-        .about = "Opens a port of a computer on your Mac, at http://<port>.c<computer>.localhost:<port on your Mac>. A forward reaches the port inside the computer; the preview reaches the computer's preview, and takes port 0.",
+        .about = "Opens a port of a computer on your Mac, at http://<port>.c<computer>.localhost:<port on your Mac>. A forward reaches the port inside the computer; the preview reaches the computer's preview, and takes port 0. With --server, the port opens on that server, which alone reaches it, and not on your Mac.",
         .params = &.{
             computer,
             arg("guest_port", .{ .number = .{ .min = 0, .max = std.math.maxInt(u16) } }, "The port inside the computer: 0 for the preview."),
@@ -667,7 +667,7 @@ pub const specs = [_]Spec{
     .{
         .action = .ports_grant,
         .kind = "granting",
-        .about = "Pre-grants ports of a computer: each it listens on, now or later, opens on your Mac without a click. Kept across stops and starts.",
+        .about = "Pre-grants ports of a computer: each it listens on, now or later, opens on your Mac, or on the server --server names, without a click. Kept across stops and starts.",
         .params = &.{ computer, textArg("ports", 11, .any, "A port from 1024, or a range first-last, such as 5000-5999.") },
         .shape = .accepted,
         .refusals = &.{ .unknown_computer, .port_grant_overlaps },
