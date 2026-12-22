@@ -661,12 +661,19 @@ const script_head: []const u8 =
     \\      fi
     \\    done
     \\  }
-    \\  # Finds where the programs' directory is, in LIB_REAL, and every place on the way to the data
-    \\  # directory $1, in ROUTE.
+    \\  BIN="$HOME_CLEAN/.local/bin/ravine"
+    \\  UNIT_DIR="$HOME_CLEAN/.config/systemd/user"
+    \\  UNIT="$UNIT_DIR/ravine-engine.service"
+    \\  # Finds where the programs' directory, the link to them and the unit are, in LIB_REAL, BIN_REAL
+    \\  # and UNIT_REAL, and every place on the way to the data directory $1, in ROUTE.
     \\  look() {
     \\    ROUTE=""
     \\    follow "$LIB"
     \\    LIB_REAL="$AT"
+    \\    follow "$HOME_CLEAN/.local/bin"
+    \\    BIN_REAL="$AT/ravine"
+    \\    follow "$UNIT_DIR"
+    \\    UNIT_REAL="$AT/ravine-engine.service"
     \\    ROUTE=""
     \\    follow "$1"
     \\  }
@@ -711,11 +718,13 @@ const script_head: []const u8 =
     \\      if is_left "${left##*/}" "$1" && only_files "$left" && take_files "$left"; then REMOVED_LIB=1; fi
     \\    done
     \\  }
-    \\  # Whether the way to the data directory goes through $1 of the programs' directory, or ends there.
-    \\  on_route() {
-    \\    case "$NL$ROUTE" in *"$NL$LIB_REAL$1$NL"*|*"$NL$LIB_REAL$1/"*) return 0 ;; esac
+    \\  # Whether the way to the data directory goes through the place $1, or ends there.
+    \\  passes() {
+    \\    case "$NL$ROUTE" in *"$NL$1$NL"*|*"$NL$1/"*) return 0 ;; esac
     \\    return 1
     \\  }
+    \\  # The same of $1 of the programs' directory.
+    \\  on_route() { passes "$LIB_REAL$1"; }
     \\
 ;
 
@@ -744,19 +753,21 @@ pub const install_script: []const u8 = script_head ++
     \\      rmdir "$LIB" 2>/dev/null || true
     \\    fi
     \\  }
-    \\  BIN="$HOME_CLEAN/.local/bin/ravine"
     \\  check_bin_target() {
     \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then
     \\      if [ ! -L "$BIN" ] || ! leads_in "$BIN"; then stop file_in_way; fi
     \\    fi
     \\  }
     \\  check_bin_target
-    \\  # The directory of this version is replaced whole: no data may be in it, nor a link to it.
+    \\  # The directory of this version is replaced whole, as the link to it and the unit are: no data
+    \\  # may be in it, and none of them on the way to it.
     \\  check_data() {
     \\    look "$DATA_DIR"
     \\    if on_route "/$VER"; then
     \\      stop "the data directory is inside the directory of the programs, or reached through it, and an install replaces that"
     \\    fi
+    \\    if passes "$BIN_REAL"; then stop "the way to the data directory goes through $BIN, which an install replaces"; fi
+    \\    if passes "$UNIT_REAL"; then stop "the way to the data directory goes through $UNIT, which an install replaces"; fi
     \\  }
     \\  check_data
     \\  printf 'RAVINE_READY\n'
@@ -848,7 +859,6 @@ pub const install_script: []const u8 = script_head ++
     \\    rm -f "$HOME_CLEAN/.local/bin/.ravine.tmp.$$"
     \\    exit 1
     \\  }
-    \\  UNIT_DIR="$HOME_CLEAN/.config/systemd/user"
     \\  mkdir -p "$UNIT_DIR" || exit 1
     \\  UNIT_TMP="$UNIT_DIR/.ravine-engine.service.tmp.$$"
     \\  if [ -n "$DATA_ARG" ]; then
@@ -858,7 +868,7 @@ pub const install_script: []const u8 = script_head ++
     \\  fi
     \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  chmod 0644 "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
-    \\  mv -f "$UNIT_TMP" "$UNIT_DIR/ravine-engine.service" || { rm -f "$UNIT_TMP"; exit 1; }
+    \\  mv -f "$UNIT_TMP" "$UNIT" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  printf 'RAVINE_PHASE service\n'
     \\  if ! (systemctl --user daemon-reload >/dev/null && step && systemctl --user enable ravine-engine.service >/dev/null && step && systemctl --user restart ravine-engine.service >/dev/null && step && systemctl --user is-active --quiet ravine-engine.service); then
     \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
@@ -906,16 +916,14 @@ pub const uninstall_script: []const u8 = script_head ++
     \\      *) stop "whether an engine runs with the data in $DATA_DIR could not be told, as flock could not ask, so nothing was removed" ;;
     \\    esac
     \\  fi
-    \\  UNIT="$HOME_CLEAN/.config/systemd/user/ravine-engine.service"
-    \\  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
+    \\  if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! passes "$UNIT_REAL"; then
     \\    rm -f "$UNIT" || stop "$UNIT could not be removed"
     \\    REMOVED_SERVICE=1
     \\  fi
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    systemctl --user daemon-reload >/dev/null 2>&1 || true
     \\  fi
-    \\  BIN="$HOME_CLEAN/.local/bin/ravine"
-    \\  if [ -L "$BIN" ] && leads_in "$BIN"; then
+    \\  if [ -L "$BIN" ] && leads_in "$BIN" && ! passes "$BIN_REAL"; then
     \\    rm -f "$BIN" || stop "$BIN could not be removed"
     \\    REMOVED_BIN=1
     \\  fi
@@ -1586,6 +1594,12 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     const lib_z = try sys.pathZ(&lib_buf, "{s}/.local/lib/ravine", .{home_clean});
     const lib_real = (try Route.of(arena.allocator(), lib_z)).end;
     const route = try Route.of(arena.allocator(), kept_data);
+    var unit_buf: sys.PathBuf = undefined;
+    const unit_z = try sys.pathZ(&unit_buf, "{s}/.config/systemd/user/ravine-engine.service", .{home_clean});
+    const keeps_unit = try route.passesFile(arena.allocator(), unit_z);
+    var bin_buf: sys.PathBuf = undefined;
+    const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
+    const keeps_bin = try route.passesFile(arena.allocator(), bin_z);
 
     if (systemctl) |run| {
         try stopService(run);
@@ -1593,9 +1607,7 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     try expectNoEngine(kept_data);
 
     var res: UninstallResult = .{ .outcome = .ok };
-    var unit_buf: sys.PathBuf = undefined;
-    const unit_z = try sys.pathZ(&unit_buf, "{s}/.config/systemd/user/ravine-engine.service", .{home_clean});
-    if (try kindAt(unit_z) != null) {
+    if (!keeps_unit and try kindAt(unit_z) != null) {
         try sys.unlink(unit_z);
         res.removed_service = true;
     }
@@ -1605,9 +1617,7 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         _ = run(&.{ "systemctl", "--user", "daemon-reload" }, &out);
     }
 
-    var bin_buf: sys.PathBuf = undefined;
-    const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
-    if (try kindAt(bin_z) == .symlink) {
+    if (!keeps_bin and try kindAt(bin_z) == .symlink) {
         var target_buf: [sys.path_max]u8 = undefined;
         const n = std.math.cast(usize, c.readlink(bin_z.ptr, &target_buf, target_buf.len)) orelse 0;
         if (n < target_buf.len and pointsInto(target_buf[0..n], lib_z)) {
@@ -1706,6 +1716,12 @@ const Route = struct {
         return at[0 .. std.mem.lastIndexOfScalar(u8, at, '/') orelse 0];
     }
 
+    /// `passes` of the file or link at `path`, wherever the directory it is in really is.
+    fn passesFile(self: *const Route, arena: std.mem.Allocator, path: []const u8) error{ DataUnknown, OutOfMemory }!bool {
+        const dir = try Route.of(arena, parentOf(path));
+        return self.passes(try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir.end, std.fs.path.basenamePosix(path) }));
+    }
+
     /// Whether it goes through the place `dir`, or ends there.
     fn passes(self: *const Route, dir: []const u8) bool {
         for (self.places) |place| if (isIn(place, dir)) return true;
@@ -1716,6 +1732,15 @@ const Route = struct {
 /// Every file an install puts in a directory of its own, in the order they are removed: the bundle's,
 /// and while it is under way their list. The engine goes last: a version's directory is known by it.
 const install_files = [_][]const u8{ "ravine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux", ".manifest", "ravine-engine" };
+
+comptime {
+    std.debug.assert(install_files.len == payload_files.len + 1);
+    for (payload_files) |payload| {
+        for (install_files) |file| {
+            if (std.mem.eql(u8, file, payload.name)) break;
+        } else unreachable;
+    }
+}
 
 /// Removes from the programs' directory `lib`, whose real path is `lib_real`, the files installs put
 /// there, the directories they were in, and `lib` when nothing else is left. A directory on the way
@@ -2831,6 +2856,43 @@ test "an uninstall that was cut is finished by the next one, wherever it was cut
         try rig.expectNone(lib_path ++ "/0.2.0");
         var buf: sys.PathBuf = undefined;
         _ = try sys.stat(try sys.pathZ(&buf, "{s}/" ++ lib_path ++ "/notes", .{rig.home}));
+    };
+}
+
+test "a data directory reached through Ravine's own link or unit keeps them" {
+    for ([_][]const u8{ bin_path, unit_path }) |at| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // The directory the path is in is a link too.
+        try rig.mkdirs(".local/lib");
+        try rig.mkdirs("real");
+        try rig.mkdirs(".config/systemd");
+        try rig.link("../real", ".local/bin");
+        try rig.link("../../real", ".config/systemd/user");
+        try rig.write(lib_path ++ "/store", "record", "kept");
+        try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
+        var store_buf: sys.PathBuf = undefined;
+        try rig.link(try sys.pathZ(&store_buf, "{s}/" ++ lib_path ++ "/store", .{rig.home}), at);
+        var buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, at });
+
+        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+        defer ran.deinit(testing.allocator);
+        try testing.expectEqual(InstallOutcome.failed, ran.outcome);
+        try testing.expectEqualStrings("kept", blk: {
+            var file_buf: sys.PathBuf = undefined;
+            const got = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&file_buf, "{s}/record", .{data}), 16);
+            defer testing.allocator.free(got);
+            break :blk if (std.mem.eql(u8, got, "kept")) "kept" else "lost";
+        });
+
+        var res = (try uninstallOf(&rig, over_ssh, data)).?;
+        defer res.deinit(testing.allocator);
+        try testing.expect(!res.removed_bin and !res.removed_service and res.removed_lib);
+        var file_buf: sys.PathBuf = undefined;
+        _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/record", .{data}));
+        try rig.expectNone(lib_path ++ "/0.1.0");
     };
 }
 
