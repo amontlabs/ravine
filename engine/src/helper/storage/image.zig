@@ -216,99 +216,6 @@ pub fn removeEntry(img: []u8, dir: u64, name: []const u8) void {
     }
 }
 
-/// The journal as the guest writes it.
-pub const Journal = struct {
-    seq: u32 = 1,
-    head: u32 = 1,
-    /// The first transaction not yet written in place, or 0.
-    start: u32 = 0,
-
-    pub fn super(img: []const u8) ?jbd2.Super {
-        return jbd2.Super.parse(img[journal_block * block_size ..][0..block_size]);
-    }
-
-    fn posBlock(pos: u32) u64 {
-        return journal_block + pos;
-    }
-
-    /// Logs the blocks `fs_blocks` as `logical` holds them into `disk`'s journal: a descriptor,
-    /// the copies and a commit. Returns the disk blocks it wrote in `touched`.
-    pub fn commit(self: *Journal, logical: []const u8, disk: []u8, fs_blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
-        const j = super(disk) orelse return error.JournalFull;
-        // csum v3 tags are 16 bytes; without, 8: block, an unused checksum, the flags at byte 6.
-        const tag_bytes: usize = if (j.csum_v3) 16 else 8;
-        const per_desc = (block_size - 12 - 4) / tag_bytes;
-        if (fs_blocks.len == 0 or fs_blocks.len > per_desc) return error.JournalFull;
-        const need: u32 = @intCast(fs_blocks.len + 2);
-        // The log goes round: what is not yet written in place must not be overwritten.
-        const span = j.maxlen - j.first;
-        const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
-        if (used + need >= span) return error.JournalFull;
-        if (self.start == 0) {
-            self.start = self.head;
-            const js = block(disk, journal_block);
-            putBe32(js, 0x18, self.seq);
-            putBe32(js, 0x1C, self.start);
-            try touched.append(gpa, journal_block);
-        }
-        const desc_pos = self.head;
-        var pos = desc_pos;
-        var desc: [block_size]u8 = @splat(0);
-        putBe32(&desc, 0, jbd2.magic);
-        putBe32(&desc, 4, jbd2.block_descriptor);
-        putBe32(&desc, 8, self.seq);
-        for (fs_blocks, 0..) |fb, i| {
-            var data: [block_size]u8 = block(@constCast(logical), fb).*;
-            var flags: u32 = jbd2.flag_same_uuid;
-            if (std.mem.readInt(u32, data[0..4], .big) == jbd2.magic) {
-                flags |= jbd2.flag_escape;
-                @memset(data[0..4], 0);
-            }
-            if (i + 1 == fs_blocks.len) flags |= jbd2.flag_last;
-            const o = 12 + tag_bytes * i;
-            putBe32(&desc, o, @truncate(fb));
-            if (j.csum_v3) {
-                putBe32(&desc, o + 4, flags);
-                putBe32(&desc, o + 8, @truncate(fb >> 32));
-                putBe32(&desc, o + 12, j.dataCsum(self.seq, &data));
-            } else {
-                std.mem.writeInt(u16, desc[o + 6 ..][0..2], @truncate(flags), .big);
-            }
-            pos = j.next(pos);
-            block(disk, posBlock(pos)).* = data;
-            try touched.append(gpa, posBlock(pos));
-        }
-        j.seal(jbd2.block_descriptor, &desc);
-        block(disk, posBlock(desc_pos)).* = desc;
-        try touched.append(gpa, posBlock(desc_pos));
-        const commit_pos = j.next(pos);
-        var c: [block_size]u8 = @splat(0);
-        putBe32(&c, 0, jbd2.magic);
-        putBe32(&c, 4, jbd2.block_commit);
-        putBe32(&c, 8, self.seq);
-        std.mem.writeInt(u64, c[0x30..0x38], 1_700_000_000 + self.seq, .big);
-        j.seal(jbd2.block_commit, &c);
-        block(disk, posBlock(commit_pos)).* = c;
-        try touched.append(gpa, posBlock(commit_pos));
-        self.head = j.next(commit_pos);
-        self.seq += 1;
-    }
-
-    /// Writes every block of `logical` in `blocks` in place on `disk` and marks the journal
-    /// empty.
-    pub fn checkpoint(self: *Journal, logical: []const u8, disk: []u8, blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) error{OutOfMemory}!void {
-        for (blocks) |b| {
-            block(disk, b).* = block(@constCast(logical), b).*;
-            try touched.append(gpa, b);
-        }
-        const js = block(disk, journal_block);
-        putBe32(js, 0x18, self.seq);
-        putBe32(js, 0x1C, 0);
-        try touched.append(gpa, journal_block);
-        self.start = 0;
-    }
-};
-
 /// Writes inode `ino` with up to four extents, each `{ physical start, length }` in logical
 /// order from block 0.
 pub fn writeInodeExtents(img: []u8, ino: u32, mode: u16, size: u64, links: u16, exts: []const [2]u64, gen: u32) void {
@@ -413,27 +320,27 @@ pub fn placeJournal(img: []u8, csum: bool, start: u64, len: u16, maxlen: u32) Er
     putBe32(js, 0x28, if (csum) jbd2.incompat_csum_v3 | jbd2.incompat_revoke else jbd2.incompat_revoke);
 }
 
-/// A journal at any place and of any length, whose transactions take any number of blocks over
-/// as many descriptors as they need, as the kernel writes a large one.
-pub const Log = struct {
+/// The journal as the guest writes it, at any place and of any length: a transaction takes any
+/// number of blocks over as many descriptors as they need, as the kernel writes a large one.
+pub const Journal = struct {
     /// The filesystem block of journal position 0.
-    base: u64,
+    base: u64 = journal_block,
     seq: u32 = 1,
     head: u32 = 1,
     /// The first transaction not yet written in place, or 0.
     start: u32 = 0,
 
-    pub fn super(self: *const Log, img: []const u8) ?jbd2.Super {
+    pub fn super(self: *const Journal, img: []const u8) ?jbd2.Super {
         return jbd2.Super.parse(img[@intCast(self.base * block_size)..][0..block_size]);
     }
 
-    fn at(self: *const Log, disk: []u8, pos: u32) *[block_size]u8 {
+    fn at(self: *const Journal, disk: []u8, pos: u32) *[block_size]u8 {
         return block(disk, self.base + pos);
     }
 
     /// Logs `fs_blocks` as `logical` holds them; the disk blocks written go in `touched`, in the
     /// order the kernel writes them: descriptors and copies, then the commit.
-    pub fn commit(self: *Log, logical: []const u8, disk: []u8, fs_blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
+    pub fn commit(self: *Journal, logical: []const u8, disk: []u8, fs_blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
         const j = self.super(disk) orelse return error.JournalFull;
         const tag_bytes: usize = if (j.csum_v3) 16 else 8;
         const per_desc = (block_size - 12 - 4) / tag_bytes;
@@ -441,6 +348,7 @@ pub const Log = struct {
         const descs = (fs_blocks.len + per_desc - 1) / per_desc;
         const need: u64 = fs_blocks.len + descs + 1;
         const span = j.maxlen - j.first;
+        // The log goes round: what is not yet written in place must not be overwritten.
         const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
         if (used + need >= span) return error.JournalFull;
         if (self.start == 0) {
@@ -474,6 +382,7 @@ pub const Log = struct {
                     putBe32(&desc, o + 8, @truncate(fb >> 32));
                     putBe32(&desc, o + 12, j.dataCsum(self.seq, &data));
                 } else {
+                    // Without checksums a tag is 8 bytes: the block, two unused, and the flags.
                     std.mem.writeInt(u16, desc[o + 6 ..][0..2], @truncate(flags), .big);
                 }
                 pos = j.next(pos);
@@ -500,7 +409,7 @@ pub const Log = struct {
 
     /// Writes every block of `logical` in `blocks` in place on `disk` and marks the journal
     /// empty.
-    pub fn checkpoint(self: *Log, logical: []const u8, disk: []u8, blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) error{OutOfMemory}!void {
+    pub fn checkpoint(self: *Journal, logical: []const u8, disk: []u8, blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) error{OutOfMemory}!void {
         for (blocks) |b| {
             block(disk, b).* = block(@constCast(logical), b).*;
             try touched.append(gpa, b);
@@ -542,7 +451,7 @@ test "the image parses as ext4 with its journal" {
     const got = try ext4.extents(&geo, &ino, mr.reader(), &out, &tree);
     try testing.expectEqual(@as(usize, 1), got.extents);
     try testing.expectEqual(@as(u64, journal_block), out[0].pblk);
-    try testing.expect(Journal.super(img) != null);
+    try testing.expect((Journal{}).super(img) != null);
     try addEntry(img, root_block, first_ino, "login.json", 1);
     var it: ext4.Dirents = .{ .block = img[root_block * block_size ..][0..block_size] };
     const e = (try it.next()).?;
@@ -565,7 +474,7 @@ test "a committed transaction reads back from the journal" {
         defer touched.deinit(testing.allocator);
         var j: Journal = .{};
         try j.commit(logical, disk, &.{ bbitmap_block, 41 }, &touched, testing.allocator);
-        const s = Journal.super(disk).?;
+        const s = j.super(disk).?;
         const Src = struct {
             disk: []const u8,
             fn get(ctx: *anyopaque, pos: u32) ?*const jbd2.Block {

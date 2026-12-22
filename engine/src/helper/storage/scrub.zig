@@ -474,7 +474,7 @@ test "the scrub replays the journal, punches free blocks and overwrites tokens" 
     try testing.expect(image.blockUsed(out, 30));
     try testing.expect(!image.blockUsed(out, 31));
     try testing.expect(std.mem.allEqual(u8, out[31 * block_size ..][0..block_size], 0));
-    try testing.expect(image.Journal.super(out).?.start == 0);
+    try testing.expect(j.super(out).?.start == 0);
 }
 
 fn testImage() ![]u8 {

@@ -1694,7 +1694,7 @@ test "a rewritten journal superblock says where the log goes on" {
 }
 
 /// A disk whose journal is `len` blocks at block 64, and data blocks after it.
-fn bigJournal(r: *Rig, len: u16) !image.Log {
+fn bigJournal(r: *Rig, len: u16) !image.Journal {
     try image.placeJournal(r.disk, true, 64, len, len);
     r.sync();
     return .{ .base = 64 };

@@ -493,7 +493,7 @@ const World = struct {
         @memcpy(w.logical, disk);
         w.dirty.clearRetainingCapacity();
         w.committed.clearRetainingCapacity();
-        const s = image.Journal.super(w.want);
+        const s = (image.Journal{}).super(w.want);
         w.journal = .{ .seq = if (s) |j| j.sequence +% 7 else 1 };
         // Its ext4 recovers a journal left full; from here on its view takes the journal as
         // empty.

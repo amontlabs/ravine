@@ -233,7 +233,7 @@ fn fuzzLarge(_: void, smith: *Smith) anyerror!void {
     defer obs.deinit();
     var touched: std.ArrayList(u64) = .empty;
     defer touched.deinit(gpa);
-    var jl: image.Log = .{ .base = base };
+    var jl: image.Journal = .{ .base = base };
     var many: [300]u64 = undefined;
     for (&many, 0..) |*b, i| b.* = base + jlen + i;
     // Each byte of the input is a transaction: its size, large or small, then a file made.
