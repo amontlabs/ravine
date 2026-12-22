@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const matcher = @import("matcher");
+const sim_args = @import("args.zig");
 const sim_threads = @import("threads.zig");
 
 const T = matcher.types;
@@ -1459,7 +1460,7 @@ pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64
 
 pub fn main(init: std.process.Init) !void {
     sim_threads.configure(init.minimal.environ);
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const args = try sim_args.merged(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()), 3) orelse usage();
     const number = struct {
         fn of(a: []const [:0]const u8, i: usize, default: u64) u64 {
             if (a.len <= i) return default;

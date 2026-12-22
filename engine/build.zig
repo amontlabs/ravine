@@ -335,7 +335,7 @@ pub fn build(b: *std.Build) void {
     const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
     const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });
     const run_sim = b.addRunArtifact(sim_exe);
-    run_sim.addArgs(&sim_args);
+    passSimArgs(run_sim, &sim_args);
     b.step("sim", "Run the simulator over a range of seeds").dependOn(&run_sim.step);
     const engine_tiny = engineModule(b, target, optimize, .tiny, strip);
     const sim_tiny_mod = b.createModule(.{
@@ -346,7 +346,7 @@ pub fn build(b: *std.Build) void {
     });
     const sim_tiny_exe = b.addExecutable(.{ .name = "sim-tiny", .root_module = sim_tiny_mod });
     const run_sim_tiny = b.addRunArtifact(sim_tiny_exe);
-    run_sim_tiny.addArgs(&sim_args);
+    passSimArgs(run_sim_tiny, &sim_args);
     b.step("sim-tiny", "Run the simulator with the tiny limits, which fill every table").dependOn(&run_sim_tiny.step);
 
     // The loop's simulator: every call of the scripted history, then random histories and the
@@ -355,7 +355,7 @@ pub fn build(b: *std.Build) void {
     const run_loop_sim = b.addRunArtifact(loop_sim_exe);
     const loop_steps = b.option(u64, "loop_steps", "Steps of each random history of the loop's simulator (default 2000)") orelse 2000;
     const stride = b.option(u64, "stride", "The loop's simulator strikes every stride-th call of its scripted history (default 1)") orelse 1;
-    run_loop_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
+    passSimArgs(run_loop_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
     b.step("loop-sim", "Run the loop's simulator: every call of its history struck, random histories, the secret's two values").dependOn(&run_loop_sim.step);
 
     // The matcher's simulator: the kernel ring, the disk source, the boundary and the matcher,
@@ -363,7 +363,7 @@ pub fn build(b: *std.Build) void {
     const matcher_sim_exe = b.addExecutable(.{ .name = "matcher-sim", .root_module = moduleOf(made, "matcher_sim") });
     const run_matcher_sim = b.addRunArtifact(matcher_sim_exe);
     const matcher_steps = b.option(u64, "matcher_steps", "Steps of each history of the matcher's simulator (default 400)") orelse 400;
-    run_matcher_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 64)}), b.fmt("{d}", .{matcher_steps}) });
+    passSimArgs(run_matcher_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 64)}), b.fmt("{d}", .{matcher_steps}) });
     b.step("matcher-sim", "Run the matcher's simulator: MatcherRing's laws over a range of seeds, and every planted fault caught").dependOn(&run_matcher_sim.step);
 
     // The storage's simulator: the delta store, restores, forks and thinning on a simulated
@@ -373,7 +373,7 @@ pub fn build(b: *std.Build) void {
     const run_storage_sim = b.addRunArtifact(storage_sim_exe);
     const storage_seeds = b.option(u64, "storage_seeds", "Seeds of the storage simulator (default 64)") orelse 64;
     const storage_steps = b.option(u64, "storage_steps", "Steps of each random history of the storage's simulator (default 300)") orelse 300;
-    run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
+    passSimArgs(run_storage_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
     b.step("storage-sim", "Run the storage's simulator: every call struck by every crash and a full volume, random histories, and every planted fault caught").dependOn(&run_storage_sim.step);
 
     // The helper world's simulator: random histories with faults, each settled within its
@@ -382,7 +382,7 @@ pub fn build(b: *std.Build) void {
     const run_helper_sim = b.addRunArtifact(helper_sim_exe);
     const helper_seeds = b.option(u64, "helper_seeds", "Seeds of the helper world's simulator (default 300)") orelse 300;
     const helper_steps = b.option(u64, "helper_steps", "Steps of each history of the helper world's simulator (default 400)") orelse 400;
-    run_helper_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
+    passSimArgs(run_helper_sim, &.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
     b.step("helper-sim", "Run the helper world's simulator: random histories, settles, probes and planted faults").dependOn(&run_helper_sim.step);
 
     // Every simulator concurrently in one build graph (or the subset selected by `-Dsims`).
@@ -641,6 +641,14 @@ fn engineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     });
     mod.addOptions("build_options", options);
     return mod;
+}
+
+/// Runs a simulator with the values of its options, then `--` and what `zig build` was given after
+/// its own `--`, which this script cannot read: `sim/args.zig` lays the second over the first.
+fn passSimArgs(run: *std.Build.Step.Run, options: []const []const u8) void {
+    run.addArgs(options);
+    run.addArg("--");
+    run.addPassthruArgs();
 }
 
 fn moduleOf(made: [modules.len]*std.Build.Module, name: []const u8) *std.Build.Module {

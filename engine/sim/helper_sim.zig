@@ -36,6 +36,7 @@
 
 const std = @import("std");
 const hd = @import("helper_daemon");
+const sim_args = @import("args.zig");
 const sim_threads = @import("threads.zig");
 
 const Lease = hd.lease.Lease;
@@ -2522,7 +2523,7 @@ pub const planted_steps: usize = 400;
 
 pub fn main(init: std.process.Init) !void {
     sim_threads.configure(init.minimal.environ);
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const args = try sim_args.merged(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()), 3) orelse usage();
     if (args.len != 4) usage();
     const first = std.fmt.parseInt(u64, args[1], 10) catch usage();
     const count = std.fmt.parseInt(u64, args[2], 10) catch usage();
