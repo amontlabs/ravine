@@ -855,7 +855,9 @@ pub const Runner = struct {
                     return;
                 };
                 r.phase = .paused;
-                // Its held requests end as at any pause, saying so.
+                // Its held requests end as at any pause, saying so. An answer keeps no lock of the
+                // runner's: one that came before this let its request go, and one that comes after
+                // finds no request, as with any hold that ended (`hold-sentence`).
                 r.net.endHolds();
                 r.tellFault(faults);
             },

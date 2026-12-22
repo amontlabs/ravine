@@ -58,6 +58,8 @@ const FakeState = struct {
     /// A block the guest writes as soon as its vCPUs run again, before the resume returns, and
     /// how that write went.
     write_on_resume: ?u64 = null,
+    /// Called once the machine is paused, before the waited pause is answered.
+    on_pause: ?*const fn (slot: usize) void = null,
     /// What a waited resume answers, once it wrote what `write_on_resume` asks; null: it is done.
     resume_says: ?[:0]const u8 = null,
     resume_write: ?anyerror!void = null,
@@ -100,6 +102,7 @@ const FakeState = struct {
         s.shutdown_fails = false;
         s.pauses.store(0, .release);
         s.resumes.store(0, .release);
+        s.on_pause = null;
         s.write_on_resume = null;
         s.resume_says = null;
         s.resume_write = null;
@@ -374,6 +377,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         }
         fn pause_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             _ = st().pauses.fetchAdd(1, .acq_rel);
+            if (st().on_pause) |call| call(slot);
             return krun.result_success;
         }
         fn resume_wait(_: krun.KrunVmmHandle, _: u32, err: *krun.KrunError) callconv(.c) krun.KrunResult {
@@ -2655,6 +2659,57 @@ fn caseFaultPauseEndsHolds(slot: usize) !void {
     try run.stop();
 }
 
+/// Your yes for a held request, while a disk fault pauses the computer that sent it.
+const AnswerInPause = struct {
+    const hold = @import("boundary").hold;
+    var runner: [max_fake_slots]?*managed.Runner = @splat(null);
+    var reply: [max_fake_slots]?anyerror!void = @splat(null);
+
+    fn say(slot: usize) void {
+        reply[slot] = give(runner[slot] orelse return);
+    }
+
+    fn give(r: *managed.Runner) !void {
+        const key = hold.Fingerprint.ofConnection("api.example.com", 443).key;
+        var hex: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&hex, "{x}", .{key});
+        try expectOk(try ask(r, .{ .answer = .{ .fingerprint = text, .line = 1, .answer = .allow_once, .rule_version = 1 } }));
+    }
+};
+
+fn caseAnswerDuringFaultPause(slot: usize) !void {
+    const hold = AnswerInPause.hold;
+    var policy = try limited(1, &.{"example.com"});
+    policy.ask_unlisted = true;
+    var w = try World.make(1, policy);
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    var held: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    switch (try holds.admit(&held, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    // The vCPUs are paused, the runner's lock is held, and the held requests have not ended yet.
+    AnswerInPause.runner[slot] = run.r;
+    AnswerInPause.reply[slot] = null;
+    fakeOf(slot).on_pause = AnswerInPause.say;
+    copyFailed(run.r);
+    try (AnswerInPause.reply[slot] orelse return error.TestUnexpectedResult);
+    // The answer let the request go; the pause's end of the holds came after it and changed
+    // nothing, and no yes is kept for another request.
+    const yes = switch (held.outcome orelse return error.TestUnexpectedResult) {
+        .go => |y| y orelse return error.TestUnexpectedResult,
+        .refuse => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 0), holds.counts().late);
+    try testing.expect(try holds.spend(yes));
+    try testing.expect(!try holds.spend(yes));
+    try run.stop();
+}
+
 fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -2667,7 +2722,7 @@ fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     m.counts.moment_len = matcher.types.limits.moments;
     run.r.bridge_mutex.unlock();
     try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
-    // The checkpoint is on the disk, and forks as any other.
+    // Its delta is in the computer's folder.
     var fb: [storage.io.name_max]u8 = undefined;
     var pb: sys.PathBuf = undefined;
     _ = try sys.stat(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.data_name(&fb, 1) }));
@@ -2754,6 +2809,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseResumeLateAfterFault,
         caseFaultWhilePausedIsTold,
         caseFaultPauseEndsHolds,
+        caseAnswerDuringFaultPause,
         caseCheckpointPastMatcherMoments,
         caseConsoleLastLine,
         caseNewSecretValueRefused,
