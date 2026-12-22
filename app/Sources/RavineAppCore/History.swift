@@ -375,10 +375,10 @@ public enum HistoryBuilder {
                 // copies a burst adds and the steps between are not.
                 switch row.status {
                 case .held where row.copies == 1:
-                    return make(.boundary, row.computer, "Held a request to \(row.host) on \(name(row.computer)) for your answer")
+                    return make(.boundary, row.computer, "Held a request to \(row.destination) on \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for \(row.host) on \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(answer.title) for \(row.destination) on \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }

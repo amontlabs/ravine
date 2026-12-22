@@ -1230,7 +1230,7 @@ private struct HeldRequestRow: View {
         // A call to a service on this Mac names its port and the label you gave it, and no host.
         let heldHost: String = row.isServiceCall
             ? "127.0.0.1:\(row.service)" + (computer?.services.first { $0.port == row.service }.map { " (\($0.name))" } ?? "")
-            : row.host
+            : row.destination
 
         HStack(alignment: .center, spacing: 12) {
             WaitingRowName(name: name)
@@ -1243,7 +1243,7 @@ private struct HeldRequestRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Group {
-                        if row.port != 0 {
+                        if row.isConnection {
                             Text(verbatim: "\(DesignCopy.Asks.connection) :\(row.port)")
                                 .foregroundStyle(palette.ink3)
                         } else {
@@ -1342,7 +1342,7 @@ enum AskAnswers {
     /// The whole of what is held on `host`, to read before it is allowed: the row cuts what does not
     /// fit its width.
     static func whole(_ row: AskLineRow, from host: String) -> String {
-        row.port != 0 ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(row.path)"
+        row.isConnection ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(row.path)"
     }
 
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {

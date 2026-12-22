@@ -133,6 +133,36 @@ import Testing
         await h.stop()
     }
 
+    /// A request Ravine read can name its port: the method says that it was read, and not the port.
+    @Test func aHeldRequestToAnotherPortIsShownAsARequest() async throws {
+        let s = try await setup()
+        let h = s.h
+        func held(_ host: String, method: String, path: String, port: UInt16) async throws -> AskLineRow {
+            let line = try #require(h.engine.holdRequest(s.computer, host: host, method: method, path: path, port: port))
+            try await h.converge("held")
+            return try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
+        }
+        let other = try await held("api.example.com", method: "POST", path: "/v1/x", port: 8443)
+        #expect(!other.isConnection && other.destination == "api.example.com:8443")
+        #expect(AskAnswers.whole(other, from: other.destination) == "POST api.example.com:8443/v1/x")
+        for port: UInt16 in [0, 443] {
+            let usual = try await held("api\(port).example.com", method: "GET", path: "/\(port)", port: port)
+            #expect(!usual.isConnection && usual.destination == usual.host)
+            #expect(AskAnswers.whole(usual, from: usual.destination) == "GET \(usual.host)/\(port)")
+        }
+        let unread = try await held("db.example.com", method: "", path: "", port: 8443)
+        #expect(unread.isConnection && unread.destination == "db.example.com")
+        #expect(AskAnswers.whole(unread, from: unread.destination) == "db.example.com, connection :8443")
+        // History and the record name the same place.
+        try await h.eventually("in History") { h.store.historyEntries.contains { $0.title == "Held a request to api.example.com:8443 on \(try! row(s).name) for your answer" } }
+        let words = h.engine.recordLines(s.computer).filter { $0.kind == .event(.askLine) }.map { WorkbenchRecordFormatter.controlText($0) }
+        #expect(words.contains("Held a request to api.example.com:8443 for your answer"))
+        #expect(words.contains("Held a request to db.example.com for your answer"))
+        let line = RecordWordsTests.line("held", ["host": "api.example.com", "port": 8443, "method": "POST", "path": "/v1/x"], outside: "boundary")
+        #expect(WorkbenchRecordFormatter.controlText(line) == "Held a request to api.example.com:8443 for your answer: POST /v1/x")
+        await h.stop()
+    }
+
     /// A line whose request ended unanswered is set aside: it closes, and the action ends with
     /// nothing to say. One whose request still waits is not.
     @Test func aLineThatEndedUnansweredIsSetAside() async throws {

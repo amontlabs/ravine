@@ -621,8 +621,9 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     public let fingerprint: String
     public let line: UInt32
     public let host: String
-    /// The port of a connection held whole; 0 for a request Ravine read.
+    /// The port it goes to. For a request Ravine read, 0 is port 443, and all an older engine sends.
     public let port: UInt16
+    /// Empty for a connection held whole.
     public let method: String
     public let path: String
     /// The SHA-256 of a read request's body, 64 hex digits: a yes lets that body alone pass.
@@ -643,6 +644,14 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
 
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
+
+    /// Whether the line holds a whole connection, whose requests Ravine does not read. The method says
+    /// so, and not the port, which a request Ravine read can have too.
+    public var isConnection: Bool { method.isEmpty && !isServiceCall }
+
+    /// The host it goes to, with the port beside it for a request to one that is not 443. The port of a
+    /// connection is said on its own.
+    public var destination: String { isConnection || port == 0 || port == 443 ? host : "\(host):\(port)" }
 
     /// Whether you may answer it now: it waits for you, or ended unanswered and waits for the
     /// same request sent again.

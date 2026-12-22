@@ -205,7 +205,7 @@ enum RecordLineWords {
         case .portRevoked(let range): return "Removed the pre-grant of \(range.text)"
         case .askLine(let row):
             func what(_ article: String) -> RecordPhrase {
-                row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.host)"
+                row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.destination)"
             }
             switch row.status {
             case .held: return "Held \(what("a")) for your answer" + (row.copies > 1 ? " · \(UInt64(row.copies)) copies" : "")
@@ -322,7 +322,10 @@ enum RecordLineWords {
             let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
             if !what.isEmpty {
                 let service = f["service"]?.whole.flatMap { $0 == 0 ? nil : $0 }
-                let held = service.map { "a call to port \($0) on \(Self.place(of: place))" as RecordPhrase } ?? request
+                // A request read names a port only when it is not 443; an older engine wrote 0 for each.
+                let port = f["port"]?.whole.flatMap { $0 == 0 || $0 == 443 ? nil : ":\($0)" } ?? ""
+                let held: RecordPhrase = service.map { "a call to port \($0) on \(Self.place(of: place))" }
+                    ?? text("host").map { "a request to \(name: $0 + port)" } ?? request
                 return "Held \(held) for your answer\(asking)\(Self.cut(f, "path", "its path")): \(name: what)"
             }
             guard let name = text("host") else { return "Held a connection for your answer" }
