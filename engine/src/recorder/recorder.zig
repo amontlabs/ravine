@@ -1256,7 +1256,7 @@ const Pager = struct {
 /// after this one would find the directory, take it for durable, and nothing would ever flush its
 /// entry again. So the directory, still empty, is removed before the failure is returned, and the
 /// next run makes it anew.
-fn flushNewDir(ops: *const sys.Sys, parent: [:0]const u8, p: [:0]const u8, made: bool) error{WriteFailed}!void {
+pub fn flushNewDir(ops: *const sys.Sys, parent: [:0]const u8, p: [:0]const u8, made: bool) error{WriteFailed}!void {
     ops.flushDir(parent) catch |err| switch (err) {
         error.WriteFailed => {
             if (made) ops.rmdir(p) catch |rm_err| switch (rm_err) {

@@ -172,10 +172,7 @@ pub const Runtime = struct {
         inputs_flushed: u64 = 0,
         /// Calls refused before the core saw them.
         calls_refused: u64 = 0,
-        /// Driver's words a secret's value was taken out of.
-        redacted: u64 = 0,
-        /// Driver's words dropped because the secret's value could not be taken out of them:
-        /// no memory to do it, or a URL too long once it was.
+        /// Driver's words dropped, and wiped, because they held a secret's value.
         dropped: u64 = 0,
         saves: u64 = 0,
         /// Inputs whose record lines were written late, by a catch-up, for want of memory.
@@ -448,7 +445,7 @@ pub const Runtime = struct {
         };
         const raw: input.Raw = .{ .frame = frame };
         const in = input.validate(&raw) catch |err| return rt.refuse(input.refusal(err), sink);
-        if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, frame.sealed, secret_value)) {
+        if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, secret_value)) {
             return rt.refuse(.invalid_input, sink);
         }
         if (secret_value) |value| {
@@ -530,9 +527,8 @@ pub const Runtime = struct {
             rt.stats.gated += 1;
             return;
         }
-        switch (inputs.redactObservation(rt.gpa, &rt.vault, &raw)) {
+        switch (inputs.redactObservation(&rt.vault, &raw)) {
             .keep => {},
-            .redacted => rt.stats.redacted += 1,
             .drop => {
                 rt.stats.dropped += 1;
                 return;

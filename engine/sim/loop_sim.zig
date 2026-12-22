@@ -1140,7 +1140,7 @@ pub const World = struct {
 
     fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
         w.stats.saves += p.stats.saves;
-        w.stats.secrets_redacted += p.stats.redacted + p.stats.dropped;
+        w.stats.secrets_redacted += p.stats.dropped;
         switch (how) {
             .clean => p.close(.clean),
             .crash => p.close(.crash),

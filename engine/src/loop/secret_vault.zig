@@ -398,33 +398,27 @@ pub const Vault = struct {
 
     /// Wipes every value kept for `id`, live or a tombstone.
     pub fn remove(self: *Vault, id: api.SecretId) void {
-        var changed = false;
-        for (self.entries.items) |e| {
-            if (!e.used or e.id != id) continue;
-            switch (e.kind) {
-                .live, .tombstone => {
-                    wipe(e);
-                    changed = true;
-                },
-                .orphan => {},
-            }
-        }
-        if (changed) self.rebuildIndex();
+        self.forget(id, true);
     }
 
     /// Wipes the tombstone of `id`: you said its secret is revoked, so the value is no longer
     /// searched for. A live value is never erased this way.
     pub fn erase(self: *Vault, id: api.SecretId) void {
+        self.forget(id, false);
+    }
+
+    fn forget(self: *Vault, id: api.SecretId, live_too: bool) void {
         var changed = false;
         for (self.entries.items) |e| {
             if (!e.used or e.id != id) continue;
-            switch (e.kind) {
-                .tombstone => {
-                    wipe(e);
-                    changed = true;
-                },
-                .live, .orphan => {},
-            }
+            const goes = switch (e.kind) {
+                .tombstone => true,
+                .live => live_too,
+                .orphan => false,
+            };
+            if (!goes) continue;
+            wipe(e);
+            changed = true;
         }
         if (changed) self.rebuildIndex();
     }

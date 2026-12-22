@@ -96,8 +96,7 @@ pub fn validSecretValue(value: []const u8) bool {
 /// carries is already in text the state holds, which is already on disk. Such a call is refused,
 /// never changed. Only a call the core has not answered yet is held to it: a repeat gets its first
 /// reply, as every repeat.
-pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.Input, sealed_body: []const u8, secret_value: ?[]const u8) bool {
-    _ = sealed_body;
+pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.Input, secret_value: ?[]const u8) bool {
     if (!isFreshRequest(state, in)) return false;
     const call = switch (in.body) {
         .request => |*r| &r.call,
@@ -293,9 +292,8 @@ fn holdsText(comptime T: type) bool {
     };
 }
 
-/// What becomes of a driver's word before validation: kept as it came, kept with a secret's value
-/// taken out, or dropped.
-pub const Taken = enum { keep, redacted, drop };
+/// What becomes of a driver's word before validation: kept as it came, or dropped.
+pub const Taken = enum { keep, drop };
 
 /// Whether `raw` brings text a program inside a computer chose, which is dropped, its text wiped,
 /// while a secret of the state has no value in the vault to take out of it (`VaultGate`): a URL
@@ -321,8 +319,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
 
 /// Drops and wipes any link observation whose raw or percent-decoded URL holds a secret value,
 /// without letting it enter state or the record (`link-channel-rule`).
-pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *input.Raw) Taken {
-    _ = gpa;
+pub fn redactObservation(vault: *const Vault, raw: *input.Raw) Taken {
     switch (raw.*) {
         .observation => |*o| switch (o.*) {
             .link_requested => |*l| if (l.url.checkedSlice()) |text| {
@@ -519,15 +516,15 @@ test "AUDIT-L: any link URL holding a secret value is dropped and wiped, never k
     try w.writeAll("https://x.example/?");
     while (w.end + "hunter22&".len <= url.len) try w.writeAll("hunter22&");
     var raw = try linkRequested(w.buffered());
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &raw));
     try expectWiped(&raw);
 
     var short = try linkRequested("https://x.example/?code=hunter22");
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &short));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &short));
     try expectWiped(&short);
 
     var clean = try linkRequested("https://x.example/?code=clean_oauth_state");
-    try testing.expectEqual(Taken.keep, redactObservation(testing.allocator, &vault, &clean));
+    try testing.expectEqual(Taken.keep, redactObservation(&vault, &clean));
     try testing.expectEqualStrings("https://x.example/?code=clean_oauth_state", clean.observation.link_requested.url.slice());
 }
 
@@ -555,7 +552,7 @@ test "AUDIT-L: a URL holding a secret at the end of its buffer is dropped and wi
     var buf: [api.Url.capacity]u8 = undefined;
 
     var full = try linkRequested(paddedToSecret(&buf, api.Url.capacity));
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &full));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &full));
     try expectWiped(&full);
 }
 
@@ -563,9 +560,8 @@ test "AUDIT-L: dropping a secret-bearing URL needs no allocation and wipes every
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
     try vault.put(@fromBackingInt(1), "hunter22");
-    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     var raw = try linkRequested("https://x.example/?code=hunter22");
-    try testing.expectEqual(Taken.drop, redactObservation(failing.allocator(), &vault, &raw));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &raw));
     try expectWiped(&raw);
 }
 
@@ -575,7 +571,7 @@ test "AUDIT-L: a URL holding multiple secrets is dropped and wiped" {
     try vault.put(@fromBackingInt(1), "hunter22");
     try vault.put(@fromBackingInt(2), "s3cr3t99");
     var raw = try linkRequested("https://x.example/?a=hunter22&b=s3cr3t99&c=hunter22");
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &raw));
     try expectWiped(&raw);
 }
 
@@ -584,7 +580,7 @@ test "B14: secret-bearing link URL is dropped and wiped without entering state" 
     defer vault.deinit();
     try vault.put(@fromBackingInt(1), "hunter22");
     var raw = try linkRequested("https://x.example/?code=hunter22");
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+    try testing.expectEqual(Taken.drop, redactObservation(&vault, &raw));
     try expectWiped(&raw);
 }
 
@@ -655,7 +651,7 @@ test "a held request whose method, path or tool holds a secret's value is droppe
             .tool = try api.ToolKind.init(c.tool),
         } } };
         errdefer std.debug.print("case: {s} {s} {s}\n", .{ c.method, c.path, c.tool });
-        try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+        try testing.expectEqual(Taken.drop, redactObservation(&vault, &raw));
         const h = &raw.observation.held;
         try testing.expect(h.host.len == 0 and std.mem.allEqual(u8, &h.host.bytes, 0));
         try testing.expect(h.method.len == 0 and std.mem.allEqual(u8, &h.method.bytes, 0));
@@ -675,6 +671,6 @@ test "a held request whose method, path or tool holds a secret's value is droppe
         .rule_version = 1,
         .tool = try api.ToolKind.init("web_fetch_20250910"),
     } } };
-    try testing.expectEqual(Taken.keep, redactObservation(testing.allocator, &vault, &clean));
+    try testing.expectEqual(Taken.keep, redactObservation(&vault, &clean));
     try testing.expectEqualStrings("web_fetch_20250910", clean.observation.held.tool.slice());
 }

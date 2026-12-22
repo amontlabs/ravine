@@ -118,7 +118,7 @@ pub const Recording = struct {
         };
         if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
-        try datadir.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
+        try recorder.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
         self.scratch = try recorder.Scratch.init(gpa);
         errdefer self.scratch.deinit();
         var buf: sys.PathBuf = undefined;

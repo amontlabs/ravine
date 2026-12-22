@@ -739,7 +739,7 @@ pub const Engine = struct {
             const buf = c.in.?;
             const got = socket.recvSome(c.fd, buf[c.in_len..c.need]) catch |err| switch (err) {
                 error.RecvFailed => {
-                    self.wipeFrame(c);
+                    wipeFrame(c);
                     return self.closeConn(c);
                 },
             };
@@ -749,7 +749,7 @@ pub const Engine = struct {
                 // for complete requests. The peer follows no more.
                 const mid_frame = c.in_len > 0;
                 if (mid_frame) self.stats.add(.closed_bad_frames, 1);
-                self.wipeFrame(c);
+                wipeFrame(c);
                 if (c.pending() > 0) {
                     c.draining = true;
                     c.follow = null;
@@ -766,7 +766,7 @@ pub const Engine = struct {
             if (c.need == api.header_size) {
                 const header = api.decodeHeader(buf[0..api.header_size]) catch |err| {
                     self.stats.add(.closed_bad_frames, 1);
-                    self.wipeFrame(c);
+                    wipeFrame(c);
                     return switch (api.headerVerdict(err)) {
                         .close => self.closeConn(c),
                         .refuse => |code| self.closeWith(c, code),
@@ -780,8 +780,7 @@ pub const Engine = struct {
         }
     }
 
-    fn wipeFrame(self: *Engine, c: *Conn) void {
-        _ = self;
+    fn wipeFrame(c: *Conn) void {
         if (c.in) |b| std.crypto.secureZero(u8, b[0..c.in_len]);
         c.in_len = 0;
         c.need = api.header_size;
@@ -790,7 +789,7 @@ pub const Engine = struct {
 
     /// Acts on the whole frame in `c.in`, then wipes it: a frame can hold a secret's value.
     fn onFrame(self: *Engine, c: *Conn) RunError!void {
-        defer if (c.live()) self.wipeFrame(c);
+        defer if (c.live()) wipeFrame(c);
         const buf = c.in.?;
         const header = api.decodeHeader(buf[0..api.header_size]) catch |err| switch (api.headerVerdict(err)) {
             .close => return self.closeConn(c),

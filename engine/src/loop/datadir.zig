@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const io = @import("io");
+const recorder = @import("recorder");
 const sys = io.sys;
 
 pub const layout_text = "ravine-data 1\n";
@@ -135,32 +136,12 @@ fn ensurePrivateDir(ops: *const sys.Sys, p: [:0]const u8) StartError!void {
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    if (!found) ops.mkdirPrivate(p) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
+    if (!found) try ops.mkdirPrivate(p);
     // A relative path of one name is in the working directory.
     var parent_buf: sys.PathBuf = undefined;
     const parent = try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirnamePosix(p) orelse "."});
-    try flushNewDir(ops, parent, p, !found);
+    try recorder.flushNewDir(ops, parent, p, !found);
     if (!found) try checkPrivateDir(ops, p);
-}
-
-/// Flushes `parent`, into which the directory `p` was just made when `made`. A flush that fails
-/// may have dropped the entry while the system's cache still shows it (`fail_dropping`): a start
-/// after this one would find the directory, take it for durable, and nothing would ever flush
-/// its entry again. So the directory, still empty, is removed before the failure is returned,
-/// and the next start makes it anew.
-pub fn flushNewDir(ops: *const sys.Sys, parent: [:0]const u8, p: [:0]const u8, made: bool) error{WriteFailed}!void {
-    ops.flushDir(parent) catch |err| switch (err) {
-        error.WriteFailed => {
-            if (made) ops.rmdir(p) catch |rm_err| switch (rm_err) {
-                // The flush already failed and says so; a directory left is flushed by the next
-                // start that finds it, unless this flush dropped its entry too.
-                error.WriteFailed => {},
-            };
-            return error.WriteFailed;
-        },
-    };
 }
 
 /// Opens the data directory at `root`, making what is missing, and takes the engine's lock.
@@ -189,9 +170,7 @@ pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
         error.NameTooLong => return error.NameTooLong,
     };
     errdefer ops.close(dir.lock_fd);
-    dir.locked = ops.fstat(dir.lock_fd) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-    };
+    dir.locked = try ops.fstat(dir.lock_fd);
     try checkPrivateDirInfo(ops, dir.locked);
     ops.lockExclusive(dir.lock_fd) catch |err| switch (err) {
         error.AlreadyLocked => return error.EngineAlreadyRunning,
@@ -226,9 +205,7 @@ pub fn checkPrivateFile(fd: sys.Fd) StartError!void {
 }
 
 pub fn checkPrivateFileWithSys(ops: *const sys.Sys, fd: sys.Fd) StartError!void {
-    const info = ops.fstat(fd) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-    };
+    const info = try ops.fstat(fd);
     if (info.uid != ops.geteuid() or info.sharedWithOthers()) return error.InsecurePermissions;
 }
 
@@ -238,10 +215,7 @@ fn checkLayout(dir: *const DataDir) StartError!void {
     const p = try dir.sub(&buf, "LAYOUT");
     const fd = ops.open(p, .read) catch |err| switch (err) {
         error.NotFound => {
-            ops.writeFileAtomic(dir.rootZ(), "LAYOUT", layout_text) catch |werr| switch (werr) {
-                error.WriteFailed => return error.WriteFailed,
-                error.NameTooLong => return error.NameTooLong,
-            };
+            try ops.writeFileAtomic(dir.rootZ(), "LAYOUT", layout_text);
             return;
         },
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
@@ -250,9 +224,7 @@ fn checkLayout(dir: *const DataDir) StartError!void {
     defer ops.close(fd);
     try checkPrivateFileWithSys(ops, fd);
     var text: [64]u8 = undefined;
-    const n = ops.readFull(fd, &text) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-    };
+    const n = try ops.readFull(fd, &text);
     if (std.mem.eql(u8, text[0..n], layout_text)) return;
     if (std.mem.startsWith(u8, text[0..n], layout_prefix)) return error.VersionUnsupported;
     return error.StateDamaged;

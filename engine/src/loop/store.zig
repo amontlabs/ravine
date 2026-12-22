@@ -136,10 +136,7 @@ pub const Store = struct {
         const log_bytes = try readLog(gpa, ops, log_path, log_found);
         defer gpa.free(log_bytes);
         var engine_buf: sys.PathBuf = undefined;
-        ops.writeFileAtomic(try dir.sub(&engine_buf, "engine"), "log", log_bytes) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
+        try ops.writeFileAtomic(try dir.sub(&engine_buf, "engine"), "log", log_bytes);
         const log_fd = ops.open(log_path, .read_write_create) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
@@ -164,14 +161,12 @@ pub const Store = struct {
         switch (try store.load(log_bytes)) {
             // A new state was saved already.
             .fresh => {},
-            .loaded => store.saveNow() catch |err| switch (err) {
-                error.WriteFailed => return error.WriteFailed,
-            },
+            .loaded => try store.saveNow(),
         }
         return store;
     }
 
-    /// The log's bytes as they read, empty when there is none. It must be this user's alone.
+    /// The log's bytes as they read, empty when there is none.
     fn readLog(gpa: std.mem.Allocator, ops: *const sys.Sys, log_path: [:0]const u8, found: bool) OpenError![]u8 {
         if (!found) return gpa.alloc(u8, 0);
         const fd = ops.open(log_path, .read) catch |err| switch (err) {
@@ -179,16 +174,18 @@ pub const Store = struct {
             error.NameTooLong => return error.NameTooLong,
         };
         defer ops.close(fd);
+        return (try readPrivate(gpa, ops, fd, std.math.maxInt(usize))).?;
+    }
+
+    /// The bytes of an open file that must be this user's alone, or null when it holds more than
+    /// `most`. The file checked is the one read: its descriptor is, not its path again.
+    fn readPrivate(gpa: std.mem.Allocator, ops: *const sys.Sys, fd: sys.Fd, most: usize) OpenError!?[]u8 {
         try datadir.checkPrivateFileWithSys(ops, fd);
-        const info = ops.fstat(fd) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-        };
+        const info = try ops.fstat(fd);
+        if (info.size > most) return null;
         const bytes = try gpa.alloc(u8, @intCast(info.size));
         errdefer gpa.free(bytes);
-        const n = ops.preadFull(fd, bytes, 0) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-        };
-        if (n != bytes.len) return error.ReadFailed;
+        if (try ops.preadFull(fd, bytes, 0) != bytes.len) return error.ReadFailed;
         return bytes;
     }
 
@@ -207,8 +204,7 @@ pub const Store = struct {
         raw: []u8,
     };
 
-    /// Reads one saved state file from an open descriptor checked via `fstat` (`checkPrivateFileWithSys`)
-    /// to prevent TOCTOU between permission check and read.
+    /// The bytes of one saved state file.
     fn readSavedBytes(self: *Store, w: Which) OpenError!RawFound {
         var buf: sys.PathBuf = undefined;
         const p = try self.dir.sub(&buf, fileName(w));
@@ -218,17 +214,7 @@ pub const Store = struct {
             error.NameTooLong => return error.NameTooLong,
         };
         defer self.ops.close(fd);
-        try datadir.checkPrivateFileWithSys(self.ops, fd);
-        const info = self.ops.fstat(fd) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-        };
-        if (info.size > codec.state_size_max) return .damaged;
-        const bytes = try self.gpa.alloc(u8, @intCast(info.size));
-        errdefer self.gpa.free(bytes);
-        const n = self.ops.preadFull(fd, bytes, 0) catch |err| switch (err) {
-            error.ReadFailed => return error.ReadFailed,
-        };
-        if (n != bytes.len) return error.ReadFailed;
+        const bytes = try readPrivate(self.gpa, self.ops, fd, codec.state_size_max) orelse return .damaged;
         return .{ .raw = bytes };
     }
 
