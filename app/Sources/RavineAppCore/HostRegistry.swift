@@ -148,9 +148,20 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
 
 /// The remote hosts the app and `ravine` share, in `{data}/hosts.json`:
 /// `{"v":1,"hosts":[{"name":…,"ssh_target":…,"remote_data_dir":…,"added_at_ns":…,"last_seen_ns":…}]}`.
-/// Every write replaces the file whole (`rename`), mode 0600, so a reader never sees half of it.
+/// Every write replaces the file whole (`rename`), mode 0600, so a reader never sees half of it, and
+/// is on the disk before it is said to be done, so a power cut leaves the old list or the new one.
 public struct HostRegistry: Sendable {
     public let fileURL: URL
+
+    /// Puts what was written in an open file, or the entries of an open directory, on the disk; false
+    /// when it could not. A test puts one that fails in its place.
+    var flush: @Sendable (Int32) -> Bool = { fd in
+        // Plain `fsync` hands the bytes to the drive, which may keep them in its own cache.
+        while fcntl(fd, F_FULLFSYNC) == -1 {
+            if errno != EINTR { return false }
+        }
+        return true
+    }
 
     public init(dataDirectory: String) {
         fileURL = URL(fileURLWithPath: dataDirectory).appendingPathComponent("hosts.json")
@@ -268,15 +279,42 @@ public struct HostRegistry: Sendable {
             throw .writeFailed("encode")
         }
         let dir = fileURL.deletingLastPathComponent()
-        let temp = dir.appendingPathComponent(".hosts.json.\(UUID().uuidString)")
+        let temp = dir.appendingPathComponent(".hosts.json.\(UUID().uuidString)").path
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600])
-            else { throw CocoaError(.fileWriteUnknown) }
-            guard rename(temp.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         } catch {
-            try? FileManager.default.removeItem(at: temp)
             throw .writeFailed(error.localizedDescription)
+        }
+        func why() -> String { String(cString: strerror(errno)) }
+        let fd = Darwin.open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw .writeFailed(why()) }
+        var failure = Self.write(data, to: fd) && flush(fd) ? nil : why()
+        if Darwin.close(fd) != 0, failure == nil { failure = why() }
+        if failure == nil, rename(temp, fileURL.path) != 0 { failure = why() }
+        if let failure {
+            unlink(temp)
+            throw .writeFailed(failure)
+        }
+        // The file's new name is an entry of the directory. When it cannot be put on the disk the
+        // list may be the old one after a power cut: the next save writes it all again.
+        let folder = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard folder >= 0 else { throw .writeFailed(why()) }
+        defer { _ = Darwin.close(folder) }
+        guard flush(folder) else { throw .writeFailed(why()) }
+    }
+
+    private static func write(_ data: Data, to fd: Int32) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var rest = UnsafeRawBufferPointer(rebasing: bytes[...])
+            while !rest.isEmpty {
+                let n = Darwin.write(fd, rest.baseAddress, rest.count)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                rest = UnsafeRawBufferPointer(rebasing: rest.dropFirst(n))
+            }
+            return true
         }
     }
 

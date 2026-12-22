@@ -224,6 +224,57 @@ final class FleetHarness {
         #expect(throws: HostRegistryError.self) { try registry.load() }
     }
 
+    /// What each flush was of, and which of them fails.
+    private final class Flushes: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths: [String] = []
+        private let failing: Int?
+
+        init(failing: Int?) { self.failing = failing }
+
+        var seen: [String] { lock.withLock { paths } }
+
+        func flush(_ fd: Int32) -> Bool {
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return false }
+            return lock.withLock {
+                paths.append(URL(fileURLWithPath: String(cString: buffer)).lastPathComponent)
+                return paths.count != failing
+            }
+        }
+    }
+
+    /// The new list's bytes are on the disk before it takes the old one's place, and its name after:
+    /// a power cut leaves one of the two, never an empty file.
+    @Test func aSavedListOfServersIsOnTheDisk() throws {
+        try withRegistry { registry in
+            var registry = registry
+            try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 10)
+            let old = try Data(contentsOf: registry.fileURL)
+            let folder = registry.fileURL.deletingLastPathComponent()
+            let mini = HostEntry(name: "mini", sshTarget: "mini.tail")
+
+            let bytes = Flushes(failing: 1)
+            registry.flush = bytes.flush
+            #expect(throws: HostRegistryError.self) { try registry.add(mini, nowNs: 20) }
+            #expect(bytes.seen.count == 1 && bytes.seen[0].hasPrefix(".hosts.json."), "the new file, before it is renamed")
+            #expect(try Data(contentsOf: registry.fileURL) == old)
+            #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
+
+            // The name could not be flushed: the save says so, and the next one does it all again.
+            let name = Flushes(failing: 2)
+            registry.flush = name.flush
+            #expect(throws: HostRegistryError.self) { try registry.add(mini, nowNs: 20) }
+            #expect(name.seen.last == folder.lastPathComponent)
+            let again = Flushes(failing: nil)
+            registry.flush = again.flush
+            try registry.noteSeen(name: "devbox", nowNs: 30)
+            #expect(again.seen.count == 2)
+            #expect(try registry.load().map(\.name) == ["devbox", "mini"])
+            #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
+        }
+    }
+
     private func withRegistry(_ body: (HostRegistry) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
