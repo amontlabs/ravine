@@ -20,6 +20,8 @@ const io = @import("io");
 const api = @import("engine").api;
 
 pub const segment = @import("segment.zig");
+/// For the tests of the recorder and of the modules above it alone.
+pub const parallel_test = @import("parallel_test.zig");
 pub const counts = @import("counts.zig");
 
 const sys = io.sys;
@@ -1758,17 +1760,15 @@ fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) 
 /// Runs `total_tasks` across up to 16 worker threads, each with its own `DebugAllocator` and
 /// `PoolAllocator`, stopping on the earliest failing index.
 fn runFaultWorkers(
+    comptime Thread: type,
     comptime Worker: type,
     total_tasks: usize,
     ctx: anytype,
-    cpus: usize,
-    spawn_workers: @import("recorder_test.zig").ParallelSpawn,
 ) !struct { runs: u64, fail: ?Worker } {
-    const workers_max = 16;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    const n_workers = parallel_test.workersFor(Thread, total_tasks);
     const Ctx = @TypeOf(ctx);
     const State = struct {
-        states: [workers_max]Worker = @splat(.{}),
+        states: [parallel_test.workers_max]Worker = @splat(.{}),
         ctx: Ctx,
         task_count: usize,
         next: std.atomic.Value(usize) = .init(0),
@@ -1777,7 +1777,7 @@ fn runFaultWorkers(
         fn step(raw: *anyopaque, i: usize) void {
             const st: *@This() = @ptrCast(@alignCast(raw));
             const w = &st.states[i];
-            var pool = @import("recorder_test.zig").PoolAllocator.init(w.dbg.allocator());
+            var pool = parallel_test.PoolAllocator.init(w.dbg.allocator());
             defer pool.deinit();
             const alloc = pool.allocator();
             while (true) {
@@ -1794,7 +1794,7 @@ fn runFaultWorkers(
         }
     };
     var st: State = .{ .ctx = ctx, .task_count = total_tasks };
-    try spawn_workers(n_workers, &st, State.step);
+    try parallel_test.onThreads(Thread, n_workers, &st, State.step);
     var leaked = false;
     for (st.states[0..n_workers]) |*s| {
         switch (s.dbg.deinit()) {
@@ -1833,7 +1833,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         fail_on_check: bool = false,
         err: ?anyerror = null,
 
-        fn step(self: *@This(), alloc: std.mem.Allocator, _: *@import("recorder_test.zig").PoolAllocator, calls_n: u64, idx: usize) !void {
+        fn step(self: *@This(), alloc: std.mem.Allocator, _: *parallel_test.PoolAllocator, calls_n: u64, idx: usize) !void {
             const per_seed: usize = @intCast(calls_n * effects.len);
             const seed = seeds[idx / per_seed];
             const rem = idx % per_seed;
@@ -1868,21 +1868,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
             try sim.expectNoLeaks();
         }
     };
-    const res = try runFaultWorkers(Worker, total_tasks, total, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        step_fn(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    const res = try runFaultWorkers(std.Thread, Worker, total_tasks, total);
     if (res.fail) |s| {
         if (s.fail_on_check) {
             std.debug.print("call {d} {t}: committed {d}, the scope does not read: {t}\n", .{ s.fail_k, s.fail_effect, s.fail_committed, s.err.? });
@@ -2007,7 +1993,7 @@ test "a start after a failed call makes what it finds durable before it commits 
         fail_kind: enum { none, start, check } = .none,
         err: ?anyerror = null,
 
-        fn step(self: *@This(), alloc: std.mem.Allocator, _: *@import("recorder_test.zig").PoolAllocator, _: void, idx: usize) !void {
+        fn step(self: *@This(), alloc: std.mem.Allocator, _: *parallel_test.PoolAllocator, _: void, idx: usize) !void {
             const k: u64 = @intCast(idx / per_k + 1);
             var rem = idx % per_k;
             const stop = stops[rem % stops.len];
@@ -2050,21 +2036,7 @@ test "a start after a failed call makes what it finds durable before it commits 
             try sim.expectNoLeaks();
         }
     };
-    const res = try runFaultWorkers(Worker, total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        step_fn(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    const res = try runFaultWorkers(std.Thread, Worker, total_tasks, {});
     if (res.fail) |s| {
         switch (s.fail_kind) {
             .start => std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ s.fail_k, s.fail_effect, s.err.? }),
@@ -2249,36 +2221,21 @@ test "a scope's reads from its blocks are the reads of its whole record, as it w
     const ops = sim.ops();
     var prng: std.Random.DefaultPrng = .init(7);
     const r = prng.random();
-    const spawn = struct {
-        fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        step_fn(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.f;
     {
         var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
         defer scope.close();
         // Segments of 200 KiB, of several blocks each.
         scope.segment_size_max = 200 << 10;
         try writePadded(&scope, 1, 1500, r, null);
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
+        try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
         try writePadded(&scope, 1501, 3000, r, null);
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
+        try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
         try testing.expect(scope.segment > 2 and scope.blocks.items.len > scope.segment);
     }
     // Started again: the blocks are made from the files.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
-    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
+    try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
     // A line read where a walk found it is the same line.
     const Last = struct {
         at: ?Located = null,
@@ -2443,42 +2400,13 @@ test "lines longer than a block, up to the longest a line may be, read from the 
         try scope.commit();
         try testing.expect(scope.segment >= 4);
         try expectBlocksWhole(&scope);
-        const spawn_a = struct {
-            fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-                var threads: [16]std.Thread = undefined;
-                var spawned: usize = 0;
-                defer for (0..spawned) |i| threads[i].join();
-                for (0..n) |i| {
-                    threads[i] = try std.Thread.spawn(.{}, struct {
-                        fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                            step_fn(p, idx);
-                        }
-                    }.call, .{ s, c, i });
-                    spawned += 1;
-                }
-            }
-        }.f;
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn_a);
+        try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
     }
     // Started again: the blocks made from the files are the blocks written.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
     try expectBlocksWhole(&scope);
-    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-        fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        step_fn(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.f);
+    try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
     try sim.expectNoLeaks();
 }
 
@@ -2551,7 +2479,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         fail_phase: enum { none, start, after } = .none,
         err: ?anyerror = null,
 
-        fn step(self: *@This(), gpa: std.mem.Allocator, pool: *@import("recorder_test.zig").PoolAllocator, _: void, idx: usize) !void {
+        fn step(self: *@This(), gpa: std.mem.Allocator, pool: *parallel_test.PoolAllocator, _: void, idx: usize) !void {
             {
                 const k: u64 = @intCast(idx / effects.len + 1);
                 const effect = effects[idx % effects.len];
@@ -2596,21 +2524,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
             if (pool.live_allocs != 0) return error.MemoryLeak;
         }
     };
-    const res = try runFaultWorkers(Worker, total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        step_fn(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    const res = try runFaultWorkers(std.Thread, Worker, total_tasks, {});
     if (res.fail) |s| {
         switch (s.fail_phase) {
             .start => std.debug.print("call {d} {t}: the blocks of a start\n", .{ s.fail_k, s.fail_effect }),

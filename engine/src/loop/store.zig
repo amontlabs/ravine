@@ -621,15 +621,16 @@ fn durableStartOne(alloc: std.mem.Allocator, buffers: Store.Buffers, expect_stat
     try sim.expectNoLeaks();
 }
 
+/// Runs `step` on each of `total_tasks` tasks, on workers that each have buffers of a store of
+/// their own.
 fn runStoreWorkers(
+    comptime Thread: type,
     total_tasks: usize,
     ctx: anytype,
-    cpus: usize,
-    spawn_workers: @import("server_test.zig").ParallelSpawn,
     comptime step: fn (@TypeOf(ctx), std.mem.Allocator, Store.Buffers, *core.State, usize) anyerror!bool,
 ) !Sweep {
-    const workers_max: usize = 16;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    const parallel = @import("recorder").parallel_test;
+    const n_workers = parallel.workersFor(Thread, total_tasks);
     const Ctx = @TypeOf(ctx);
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
@@ -638,7 +639,7 @@ fn runStoreWorkers(
         err: ?anyerror = null,
 
         fn run(self: *@This(), c: Ctx, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            var pool = @import("server_test.zig").PoolAllocator.init(self.dbg.allocator());
+            var pool = parallel.PoolAllocator.init(self.dbg.allocator());
             defer pool.deinit();
             const alloc = pool.allocator();
             const st = alloc.create(core.State) catch |err| {
@@ -674,7 +675,7 @@ fn runStoreWorkers(
         }
     };
     const State = struct {
-        states: [workers_max]Worker = @splat(.{}),
+        states: [parallel.workers_max]Worker = @splat(.{}),
         ctx: Ctx,
         tot: usize,
         next: std.atomic.Value(usize) = .init(0),
@@ -686,7 +687,7 @@ fn runStoreWorkers(
         }
     };
     var st: State = .{ .ctx = ctx, .tot = total_tasks };
-    try spawn_workers(n_workers, &st, State.work);
+    try parallel.onThreads(Thread, n_workers, &st, State.work);
     // Deinit each worker's DebugAllocator serially after join so leak reporting cannot race on
     // Zig's test runner log counter.
     var leaked = false;
@@ -711,21 +712,7 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
     const calls_total: usize = @intCast((try cleanRun()).calls);
     const effects = std.enums.values(Effect);
     const total_tasks: usize = seeds.len * calls_total * effects.len;
-    const found = try runStoreWorkers(total_tasks, calls_total, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn, struct {
+    const found = try runStoreWorkers(std.Thread, total_tasks, calls_total, struct {
         fn step(calls_n: usize, alloc: std.mem.Allocator, buffers: Store.Buffers, exp: *core.State, idx: usize) !bool {
             const e_idx = idx % effects.len;
             const rem = idx / effects.len;
@@ -798,21 +785,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     const crashes = std.enums.values(io.sim_sys.Crash);
     const stops = [_]?u64{ 0, 1, null };
     const total_tasks: usize = @as(usize, @intCast(total)) * effs.len * crashes.len * stops.len;
-    const found = try runStoreWorkers(total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn, struct {
+    const found = try runStoreWorkers(std.Thread, total_tasks, {}, struct {
         fn step(_: void, alloc: std.mem.Allocator, buffers: Store.Buffers, exp: *core.State, idx: usize) !bool {
             const s_idx = idx % stops.len;
             const r1 = idx / stops.len;

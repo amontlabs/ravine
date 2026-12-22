@@ -4631,21 +4631,7 @@ test "the answers to every read and to an export, every allocation failed" {
             try runReadsLifeOn(self.e, gpa);
         }
     };
-    try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    try @import("server_test.zig").checkAllAllocationFailures(std.Thread, Fixture);
 }
 
 fn ReadOomFixture(
@@ -4774,21 +4760,8 @@ test "a read the engine has no memory to answer closes its connection, and the e
         fn closeFd(fd: sys.Fd) void {
             sys.close(fd);
         }
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
     };
-    try @import("server_test.zig").runIndexedOomSweepParallel(ReadOomFixture(7, H.build, H.pair, H.closeFd), std.Thread.getCpuCount() catch 4, H.spawn);
+    try @import("server_test.zig").sweepAllocations(std.Thread, ReadOomFixture(7, H.build, H.pair, H.closeFd));
 }
 
 test "an extension's list or inspection the engine has no memory to answer closes its connection, and the engine goes on" {
@@ -4806,21 +4779,8 @@ test "an extension's list or inspection the engine has no memory to answer close
         fn closeFd(fd: sys.Fd) void {
             sys.close(fd);
         }
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
     };
-    try @import("server_test.zig").runIndexedOomSweepParallel(ReadOomFixture(2, H.build, H.pair, H.closeFd), std.Thread.getCpuCount() catch 4, H.spawn);
+    try @import("server_test.zig").sweepAllocations(std.Thread, ReadOomFixture(2, H.build, H.pair, H.closeFd));
 }
 
 test "a follower that takes its events is active, and one that stopped reading is closed first to make room" {
@@ -5370,25 +5330,12 @@ test "lineages read across records the test wrote, every allocation failed" {
 
         pub fn step(self: *@This(), gpa: std.mem.Allocator) !void {
             self.e.gpa = gpa;
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             try checkLineageReadsOn(self.e, gpa);
         }
     };
-    try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    try @import("server_test.zig").checkAllAllocationFailures(std.Thread, Fixture);
 }
 
 /// Fails unless `dir` holds exactly `want`, by name in order.
@@ -5627,7 +5574,7 @@ fn expectIndexesAsMadeAnew(e: *Engine, computers: u64, checkpoints: u64) !void {
 }
 
 test "the index of each record, kept between reads as the record grows, answers as one made anew" {
-    var pool = @import("server_test.zig").PoolAllocator.init(std.testing.allocator);
+    var pool = recorder.parallel_test.PoolAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const gpa = pool.allocator();
     {
@@ -5787,21 +5734,7 @@ test "an index whose making ran out of memory part way is finished by the next r
             };
         }
     };
-    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
-                        f(p, idx);
-                    }
-                }.call, .{ s, c, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    try @import("server_test.zig").sweepAllocations(std.Thread, Fixture);
 }
 
 test "a checkpoint's label that holds a secret's value is refused by the lists, as the receipt that ends at it is" {
