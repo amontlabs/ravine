@@ -89,6 +89,16 @@ import Testing
         #expect(WorkbenchFormat.moment(ns: Self.ns(2026, 12, 21, 23, 59, in: calendar), nowNs: now, seconds: false) == "21 Dec 23:59")
     }
 
+    /// The tooltip of a checkpoint with a long name, near the right edge, stays whole in the lanes.
+    @Test func aWideTooltipStaysInsideTheLanes() {
+        let tooltip = OverviewTooltipState(
+            checkpointNumber: 7, headline: String(repeating: "long name ", count: 6), meta: "· web",
+            position: CGPoint(x: 780, y: 10), paneWidth: 800)
+        #expect(tooltip.x(width: 480) == 316)
+        #expect(tooltip.x(width: 10) == 780)
+        #expect(tooltip.x(width: 900) == 4, "wider than the lanes: its start shows")
+    }
+
     // MARK: Kinds of change
 
     static func entry(

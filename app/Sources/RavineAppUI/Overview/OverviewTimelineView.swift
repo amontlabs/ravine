@@ -311,10 +311,13 @@ private struct OverviewTooltipOverlay: View {
     let interaction: OverviewInteractionBox
     let railWidth: CGFloat
 
+    @State private var width: CGFloat = 0
+
     var body: some View {
         if let tooltip = interaction.tooltip {
             OverviewTimelineTooltipView(tooltip: tooltip)
-                .offset(x: railWidth + 1 + tooltip.position.x, y: tooltip.position.y)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                .offset(x: railWidth + 1 + tooltip.x(width: width), y: tooltip.position.y)
                 .allowsHitTesting(false)
         }
     }
@@ -457,7 +460,14 @@ struct OverviewTooltipState: Equatable {
     let checkpointNumber: UInt64?
     let headline: String
     let meta: String
+    /// The place in the lanes the tooltip asks for, and how wide the lanes are.
     let position: CGPoint
+    let paneWidth: CGFloat
+
+    /// Where a tooltip `width` wide starts: held whole inside the lanes while it fits them.
+    func x(width: CGFloat) -> CGFloat {
+        max(4, min(position.x, paneWidth - width - 4))
+    }
 }
 
 private struct OverviewTimelineTooltipView: View {
@@ -2152,16 +2162,16 @@ final class OverviewTimelineCanvasNSView: NSView {
                 pointingHandActive = true
                 NSCursor.pointingHand.set()
             }
-            let tipX = max(4, min(bounds.width - 210, p.x + 12))
+            let tipX = p.x + 12
             let tipY = p.y + 38 > bounds.height ? max(4, p.y - 32) : max(4, p.y + 14)
             if let cp = hit.checkpoint {
                 let desc = cp.label.flatMap { $0.isEmpty ? nil : $0 } ?? cp.trigger.title.lowercased()
                 let meta = "· \(hit.lane.name) · \(WorkbenchFormat.moment(ns: cp.createdAtNs))"
-                onHoverTooltip?(OverviewTooltipState(checkpointNumber: cp.id, headline: desc, meta: meta, position: CGPoint(x: tipX, y: tipY)))
+                onHoverTooltip?(OverviewTooltipState(checkpointNumber: cp.id, headline: desc, meta: meta, position: CGPoint(x: tipX, y: tipY), paneWidth: bounds.width))
             } else {
                 let tNs = model.range.timeNs(at: p.x, width: bounds.width)
                 let meta = "· \(WorkbenchFormat.moment(ns: tNs))"
-                onHoverTooltip?(OverviewTooltipState(checkpointNumber: nil, headline: hit.lane.name, meta: meta, position: CGPoint(x: tipX, y: tipY)))
+                onHoverTooltip?(OverviewTooltipState(checkpointNumber: nil, headline: hit.lane.name, meta: meta, position: CGPoint(x: tipX, y: tipY), paneWidth: bounds.width))
             }
         } else {
             resetCursor()
