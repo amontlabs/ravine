@@ -1,9 +1,9 @@
 //! The report rings as the helper reads them, in memory of its own. libkrun lays the rings in
 //! shared guest memory and unmaps it when its loop ends, while the helper's loops may still read
 //! them. On macOS (`mach_vm_remap`) and Linux (`mremap` with `old_size = 0` on `MAP_SHARED` pages)
-//! the helper maps the same pages a second time, shared, read-only and not inherited across fork:
-//! what the guest writes shows there at once, the mapping stays when libkrun's goes, and the
-//! helper unmaps it once nothing reads it.
+//! the helper maps the same pages a second time, shared and not inherited across fork: what the
+//! guest writes shows there at once, and the helper writes there how far it has read. The mapping
+//! stays when libkrun's goes, and the helper unmaps it once nothing reads it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -78,7 +78,6 @@ pub fn alias(ring: Region) ?Alias {
                 .SUCCESS => {},
                 else => return null,
             }
-            _ = linux.mprotect(@ptrFromInt(rc), len_usize, .{ .READ = true });
             _ = linux.madvise(@ptrFromInt(rc), len_usize, madv_dontfork);
             const ptr: [*]align(8) u8 = @ptrFromInt(rc + @as(usize, @intCast(start - base)));
             return .{ .base = rc, .len = len, .region = ptr[0..ring.len] };
