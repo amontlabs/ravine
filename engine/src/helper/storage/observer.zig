@@ -3970,6 +3970,14 @@ test "a copy in the log that starts as a block of the journal's own is read as t
     try testing.expectEqualStrings("/a", obs.path(11, &buf));
 }
 
+/// Root's transaction `seq` at position `at` of a log, giving block `b` as `r.logical` has it, written
+/// before the observer starts.
+fn plant(r: *Rig, seq: u32, at: u32, b: u64) !void {
+    var planted: image.Journal = .{ .seq = seq, .head = at, .start = 1 };
+    try planted.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+}
+
 test "a block of the log written as the names' reader reads it is not what the log holds" {
     const r = try Rig.init(64, true);
     defer r.deinit();
@@ -3979,19 +3987,16 @@ test "a block of the log written as the names' reader reads it is not what the l
             y.r.write(y.obs, image.journal_block + 8, &@as(Block, @splat(7)));
         }
     }.over;
+    // Transaction 3, which gives block 45, waits where it will follow the kernel's second.
+    r.logical[45 * block_size] = 1;
+    try plant(r, 3, 7, 45);
+    @memcpy(r.seen, r.disk);
     var x: Racing = .{ .r = r, .at = image.journal_block + 8, .then = over };
     var obs = try Observer.init(testing.allocator, .{ .ctx = &x, .read = Racing.read }, .{ .ctx = r, .emit = Rig.emit }, 7, .{});
     defer obs.deinit();
     x.obs = &obs;
     var j: image.Journal = .{};
-    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
-    r.feed(&obs, &.{});
-    // Root writes transaction 3, which gives block 45, where it will follow the kernel's second.
-    r.logical[45 * block_size] = 1;
-    var planted: image.Journal = .{ .seq = 3, .head = 7, .start = 1 };
-    try planted.commit(r.logical, r.disk, &.{45}, &r.touched, testing.allocator);
-    r.feed(&obs, &.{});
-    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    for (0..2) |_| try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try r.readNames(&obs);
     try testing.expect(x.done);
@@ -3999,6 +4004,90 @@ test "a block of the log written as the names' reader reads it is not what the l
     // The bytes written over it are not block 45's: in its place, they are a write of it.
     r.write(&obs, 45, &@as(Block, @splat(7)));
     try testing.expectEqual(@as(usize, 1), r.rec.events.items.len);
+}
+
+test "a transaction that waits where the log goes on is a gap once the one before it commits" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    // It gives block 45 the moment transaction 1 commits: the log is worth both from then on.
+    r.logical[45 * block_size] = 1;
+    try plant(r, 2, 4, 45);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+}
+
+test "a transaction completed while the log is looked up is a gap at the next superblock" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    // All of transaction 2 but its first block waits where the log goes on.
+    r.logical[45 * block_size] = 1;
+    try plant(r, 2, 4, 45);
+    const first = r.disk[(image.journal_block + 4) * block_size ..][0..block_size].*;
+    @memset(r.disk[(image.journal_block + 4) * block_size ..][0..block_size], 0);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // Root has the log looked up, by a block of no transaction due, and then writes that first one.
+    var odd = first;
+    std.mem.writeInt(u32, odd[8..12], 9, .big);
+    r.write(&obs, image.journal_block + 14, &odd);
+    r.write(&obs, image.journal_block + 4, &first);
+    try r.readNames(&obs);
+    // The kernel writes transaction 1 in place and moves the tail past it: what follows is not its own.
+    r.write(&obs, 46, r.logical[46 * block_size ..][0..block_size]);
+    r.rec.events.clearRetainingCapacity();
+    var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    std.mem.writeInt(u32, js[0x18..0x1C], 2, .big);
+    std.mem.writeInt(u32, js[0x1C..0x20], 4, .big);
+    r.write(&obs, image.journal_block, &js);
+    try testing.expect(r.rec.gaps() > 0);
+}
+
+test "a false commit block makes the log no shorter" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    for (0..2) |_| try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // Root writes one of its own at position 3, where the first transaction's is.
+    var low = r.disk[(image.journal_block + 3) * block_size ..][0..block_size].*;
+    std.mem.writeInt(u32, low[8..12], 0, .big);
+    r.write(&obs, image.journal_block + 3, &low);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+    // The copy the second one gives, at position 5, is still what the log keeps.
+    r.write(&obs, image.journal_block + 5, &@as(Block, @splat(7)));
+    try testing.expectEqual(@as(usize, 2), r.gapsOf(.replayed_transaction));
+}
+
+test "after a transaction of the log is broken, what the kernel commits next is told" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    for (0..3) |_| try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The second of three starts at position 4: the log on the disk ends there, and the kernel goes
+    // on after the third.
+    r.write(&obs, image.journal_block + 4, &@as(Block, @splat(7)));
+    try r.readNames(&obs);
+    r.rec.events.clearRetainingCapacity();
+    r.logical[image.inodeBlock(11) * block_size + 10 * image.inode_size] ^= 1;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.change));
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
