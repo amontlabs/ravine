@@ -407,7 +407,6 @@ final class OpticalSpineCanvasNSView: NSView {
     var palette: Palette? {
         didSet {
             if palette != oldValue {
-                invalidateStatic()
                 updateAllLayers()
             }
         }
@@ -463,34 +462,46 @@ final class OpticalSpineCanvasNSView: NSView {
         }
     }
 
+    // What each image is drawn from: one is drawn again only when its key changed.
+
     private struct BackdropKey: Equatable {
-        let computerId: UInt64
         let axis: SpineAxis
         let lineage: [OpticalSpineSegment]
         let scale: CGFloat
         let palette: Palette
     }
 
-    private struct StrataKey: Equatable {
-        let computerId: UInt64
-        let grainVersion: UInt64
+    private struct StratumKey: Equatable {
+        let own: [UInt64]
+        let ancestor: [UInt64]
         let axis: SpineAxis
-        let ownStartNs: Int64
-        let lineage: [OpticalSpineSegment]
-        let sources: [SourceKey]
         let scale: CGFloat
         let palette: Palette
     }
 
     private struct ChromeKey: Equatable {
-        let strata: StrataKey
+        let axis: SpineAxis
+        let lineage: [OpticalSpineSegment]
+        let ownStartNs: Int64
         let marks: [OpticalSpineMark]
         let span: ReceiptSpan?
         let gapTimesNs: [Int64]
         let verifyFailTimeNs: Int64?
-        let verifyFailSeq: UInt64?
         let recorderBehind: Bool
         let recorderBehindFromNs: Int64?
+        let denied: [Bool]
+        let unreadable: [Bool]
+        let control: [Bool]
+        let scale: CGFloat
+        let palette: Palette
+    }
+
+    /// What the grain's columns are counted from.
+    private struct ColumnsKey: Equatable {
+        let computerId: UInt64
+        let grainVersion: UInt64
+        let axis: SpineAxis
+        let sources: [SourceKey]
     }
 
     private enum DragMode { case a, b, slide, sweep }
@@ -521,16 +532,19 @@ final class OpticalSpineCanvasNSView: NSView {
         }
     }
 
-    private var cachedBackdropKey: BackdropKey?
-    private var cachedStrataKey: StrataKey?
-    private var cachedChromeKey: ChromeKey?
-    private var cachedColumns = GrainBenchColumns()
+    private var backdropKey: BackdropKey?
+    private var stratumKeys = [StratumKey?](repeating: nil, count: DesignGeometry.GrainBench.strataCount)
+    private var chromeKey: ChromeKey?
+    private var columnsKey: ColumnsKey?
+    private var columns = GrainBenchColumns()
     private var appliedLens: ComputerLens?
 
-    private static let liveTickIntervalNs: Int64 = 1_000_000_000
-    private static func quantizedNowNs() -> Int64 {
-        (GrainBenchClock.nowNs() / liveTickIntervalNs) * liveTickIntervalNs
-    }
+    /// The axis last drawn, with the live end where the clock put it.
+    private(set) var drawnAxis: SpineAxis?
+    /// How many images were drawn, for tests.
+    private(set) var drawnImageCount = 0
+    /// The clock of the live end, for tests.
+    var clock: () -> Int64 = GrainBenchClock.nowNs
 
     private static let strataTop = DesignGeometry.GrainBench.strataTop
     private static let stratumPitch = DesignGeometry.GrainBench.stratumPitch
@@ -614,15 +628,11 @@ final class OpticalSpineCanvasNSView: NSView {
         if let drag = activeDrag, drag.markSignature != next.marks.map(\.id) {
             cancelActiveDrag()
         }
-        if old?.computerId != next.computerId || old?.isLive != next.isLive {
-            liveNowNs = next.isLive ? Self.quantizedNowNs() : nil
-        } else if next.isLive {
-            let quantized = Self.quantizedNowNs()
-            if let cur = liveNowNs {
-                if quantized > cur { liveNowNs = quantized }
-            } else {
-                liveNowNs = quantized
-            }
+        if old?.computerId != next.computerId { drawnAxis = nil }
+        // The live end follows the clock when lines arrive and on the view's own refresh: a lens
+        // or a selection moves nothing.
+        if old?.computerId != next.computerId || old?.isLive != next.isLive || old?.grainVersion != next.grainVersion {
+            liveNowNs = nil
         }
         if appliedLens != next.activeLens {
             applyLensEmphasis(next.activeLens)
@@ -641,24 +651,24 @@ final class OpticalSpineCanvasNSView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func invalidateStatic() {
-        cachedBackdropKey = nil
-        cachedStrataKey = nil
-        cachedChromeKey = nil
-    }
-
     // MARK: Axis
 
     /// The bench's axis now: from the oldest moment shown to the newest, or to the clock's now
-    /// while the computer is live, and never less than a minute.
+    /// while the computer is live, and never less than a minute. The live end stays where it was
+    /// drawn until it has moved one whole point; a line past it counts in the last column.
     private func axis(for m: OpticalSpineModel) -> SpineAxis {
         var end = m.t1Ns
         if m.isLive {
-            let now = liveNowNs ?? Self.quantizedNowNs()
+            let now = liveNowNs ?? clock()
             liveNowNs = now
             end = max(end, now)
         }
-        return SpineAxis(t0: m.t0Ns, t1: max(end, m.t0Ns &+ SpineAxis.leastSpanNs), width: bounds.width)
+        let next = SpineAxis(t0: m.t0Ns, t1: max(end, m.t0Ns &+ SpineAxis.leastSpanNs), width: bounds.width)
+        if m.isLive, let drawn = drawnAxis, drawn.t0 == next.t0, drawn.width == next.width, drawn.t1 <= next.t1,
+           TimelineAxis.span(drawn.t1, next.t1) < drawn.nanosecondsPerPoint {
+            return drawn
+        }
+        return next
     }
 
     // MARK: Rendering
@@ -676,66 +686,56 @@ final class OpticalSpineCanvasNSView: NSView {
 
     private func updateAllLayers() {
         guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
-        let width = bounds.width
         let scale = backingScale
         let palette = effectivePalette
         let axis = axis(for: m)
         let span = previewSpan ?? m.activeSpan
+        drawnAxis = axis
 
-        let backdropKey = BackdropKey(
-            computerId: m.computerId, axis: axis, lineage: m.lineage, scale: scale, palette: palette)
-        let strataKey = StrataKey(
-            computerId: m.computerId, grainVersion: m.grainVersion, axis: axis,
-            ownStartNs: m.ownStartNs, lineage: m.lineage, sources: m.sources.map(SourceKey.init),
-            scale: scale, palette: palette)
-        let chromeKey = ChromeKey(
-            strata: strataKey, marks: m.marks, span: span, gapTimesNs: m.gapTimesNs,
-            verifyFailTimeNs: m.verifyFailTimeNs, verifyFailSeq: m.verifyFailSeq,
-            recorderBehind: m.recorderBehind, recorderBehindFromNs: m.recorderBehindFromNs)
-
-        let needsBackdrop = backdropKey != cachedBackdropKey
-        let needsStrata = strataKey != cachedStrataKey
-        let needsChrome = needsStrata || chromeKey != cachedChromeKey
+        let columnsKey = ColumnsKey(
+            computerId: m.computerId, grainVersion: m.grainVersion, axis: axis, sources: m.sources.map(SourceKey.init))
+        if columnsKey != self.columnsKey {
+            self.columnsKey = columnsKey
+            columns = GrainBenchColumns.project(sources: m.sources, axis: axis.grainAxis, columnPitch: 2)
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         root.frame = bounds
 
-        if needsBackdrop {
-            cachedBackdropKey = backdropKey
-            backdropLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
-            backdropLayer.contentsScale = scale
-            backdropLayer.contents = renderBackdrop(m: m, on: axis, scale: scale, palette: palette)
+        let backdropKey = BackdropKey(axis: axis, lineage: m.lineage, scale: scale, palette: palette)
+        if backdropKey != self.backdropKey {
+            self.backdropKey = backdropKey
+            show(renderBackdrop(m: m, on: axis, scale: scale, palette: palette), on: backdropLayer, y: 0, height: Self.benchHeight, scale: scale)
         }
-
-        if needsStrata {
-            cachedStrataKey = strataKey
-            let columns = GrainBenchColumns.project(sources: m.sources, axis: axis.grainAxis, columnPitch: 2)
-            cachedColumns = columns
-
-            for st in 0..<DesignGeometry.GrainBench.strataCount {
-                let layer = stratumLayers[st]
-                layer.frame = CGRect(
-                    x: 0, y: Self.strataTop + CGFloat(st) * Self.stratumPitch,
-                    width: width, height: Self.stratumPitch)
-                layer.contentsScale = scale
-                layer.contents = GrainBenchRaster.image(
-                    stratum: st, columns: columns, style: .opticalSpine,
-                    palette: palette, width: width, scale: scale)
-            }
-            applyLensEmphasis(m.activeLens)
+        for (stratum, layer) in stratumLayers.enumerated() {
+            let key = StratumKey(
+                own: columns.own[stratum], ancestor: columns.ancestor[stratum], axis: axis, scale: scale, palette: palette)
+            guard key != stratumKeys[stratum] else { continue }
+            stratumKeys[stratum] = key
+            let image = GrainBenchRaster.image(
+                stratum: stratum, columns: columns, style: .opticalSpine, palette: palette, width: axis.width, scale: scale)
+            show(image, on: layer, y: Self.strataTop + CGFloat(stratum) * Self.stratumPitch, height: Self.stratumPitch, scale: scale)
         }
-
-        if needsChrome {
-            cachedChromeKey = chromeKey
-            chromeLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
-            chromeLayer.contentsScale = scale
-            chromeLayer.contents = renderChrome(
-                m: m, columns: cachedColumns, span: span, on: axis, scale: scale, palette: palette)
+        let chromeKey = ChromeKey(
+            axis: axis, lineage: m.lineage, ownStartNs: m.ownStartNs, marks: m.marks, span: span,
+            gapTimesNs: m.gapTimesNs, verifyFailTimeNs: m.verifyFailTimeNs, recorderBehind: m.recorderBehind,
+            recorderBehindFromNs: m.recorderBehindFromNs, denied: columns.denied, unreadable: columns.unreadable,
+            control: columns.control, scale: scale, palette: palette)
+        if chromeKey != self.chromeKey {
+            self.chromeKey = chromeKey
+            show(renderChrome(m: m, columns: columns, span: span, on: axis, scale: scale, palette: palette), on: chromeLayer, y: 0, height: Self.benchHeight, scale: scale)
         }
 
         layoutDynamicOverlays(m: m, span: span, on: axis, scale: scale, palette: palette)
         CATransaction.commit()
+    }
+
+    private func show(_ image: CGImage?, on layer: CALayer, y: CGFloat, height: CGFloat, scale: CGFloat) {
+        drawnImageCount += 1
+        layer.frame = CGRect(x: 0, y: y, width: bounds.width, height: height)
+        layer.contentsScale = scale
+        layer.contents = image
     }
 
     private func makeBitmapContext(width: CGFloat, height: CGFloat, scale: CGFloat) -> CGContext? {
@@ -1249,7 +1249,7 @@ final class OpticalSpineCanvasNSView: NSView {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             self.refreshTask = nil
-            self.liveNowNs = Self.quantizedNowNs()
+            self.liveNowNs = self.clock()
             self.updateAllLayers()
             self.scheduleLiveRefresh()
         }
@@ -1264,7 +1264,6 @@ final class OpticalSpineCanvasNSView: NSView {
         let changed = newSize != frame.size
         super.setFrameSize(newSize)
         if changed {
-            invalidateStatic()
             updateAllLayers()
             scheduleLiveRefresh()
         }
@@ -1272,13 +1271,11 @@ final class OpticalSpineCanvasNSView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        invalidateStatic()
         updateAllLayers()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        invalidateStatic()
         updateAllLayers()
     }
 
@@ -1301,7 +1298,7 @@ final class OpticalSpineCanvasNSView: NSView {
 
     @objc private func windowOcclusionChanged(_ note: Notification) {
         if isVisibleOnScreen, model?.isLive == true {
-            liveNowNs = Self.quantizedNowNs()
+            liveNowNs = clock()
             updateAllLayers()
         }
         scheduleLiveRefresh()
