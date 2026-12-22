@@ -177,7 +177,7 @@ struct OverviewContainerView: View {
                 guard !WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window) else { return false }
                 let mods = event.modifierFlags.intersection([.command, .option, .control])
                 if event.keyCode == UInt16(kVK_Return), mods == .command, canConfirmRestore {
-                    confirmInlineRestore(in: allEntries)
+                    confirmInlineRestore(shown: historyCollapsed ? [] : shownEntries)
                     return true
                 }
                 guard !WindowKeyEventMonitor.isTypingInField(window), mods.isEmpty else { return false }
@@ -334,11 +334,9 @@ struct OverviewContainerView: View {
         }
     }
 
-    private func confirmInlineRestore(in allEntries: [HistoryEntry]) {
-        guard let id = confirmingEntryId,
-              let entry = allEntries.first(where: { $0.id == id }),
-              let revert = entry.revert,
-              case .restoreCheckpoint(let computerId, let checkpointId) = revert.call,
+    /// Restores the checkpoint whose confirmation is on screen.
+    private func confirmInlineRestore(shown: [HistoryEntry]) {
+        guard let (computerId, checkpointId, revert) = OverviewInlineRestore.asked(confirmingEntryId, shown: shown),
               store.connectionState.isLive,
               store.actions[revert.action.key] == nil,
               !store.computerIsHeld(computerId)
@@ -360,6 +358,20 @@ struct OverviewContainerView: View {
         } else {
             shellEscape()
         }
+    }
+}
+
+/// The restore a row of History asks to confirm.
+enum OverviewInlineRestore {
+    /// What ⌘↩ restores: the entry asked about, only while its row, which names the checkpoint and
+    /// the computer, is among those the list shows.
+    static func asked(
+        _ id: HistoryEntry.ID?, shown: [HistoryEntry]
+    ) -> (computer: UInt64, checkpoint: UInt64, revert: HistoryRevertAction)? {
+        guard let id, let revert = shown.first(where: { $0.id == id })?.revert,
+              case .restoreCheckpoint(let computer, let checkpoint) = revert.call
+        else { return nil }
+        return (computer, checkpoint, revert)
     }
 }
 

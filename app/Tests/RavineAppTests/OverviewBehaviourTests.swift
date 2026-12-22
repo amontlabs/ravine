@@ -136,6 +136,22 @@ import Testing
         #expect(OverviewCheckpointStep.next(from: stop(3), delta: 1, in: []) == nil)
     }
 
+    // MARK: Restoring
+
+    /// A restore asked about on a row the search has since hidden is not made: nothing on screen
+    /// says what it would restore.
+    @Test func aRestoreIsConfirmedOnlyWhileItsRowShows() {
+        let revert = HistoryRevertAction(history: "h1", call: .restoreCheckpoint(computer: 1, checkpoint: 5))
+        let asked = HistoryEntry(
+            id: "h1:7", eventSeq: 7, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #5 of web",
+            kind: .fact, source: .record(lineSeq: 7), revert: revert)
+        let other = Self.entry("Allowed example.com on web", id: "h1:8")
+        #expect(OverviewInlineRestore.asked("h1:7", shown: [other, asked])?.checkpoint == 5)
+        #expect(OverviewInlineRestore.asked("h1:7", shown: [other]) == nil)
+        #expect(OverviewInlineRestore.asked("h1:8", shown: [other, asked]) == nil)
+        #expect(OverviewInlineRestore.asked(nil, shown: [asked]) == nil)
+    }
+
     // MARK: The way
 
     /// The Mac's clock went back between #1 and #2: #1 is still on the way to #2.
