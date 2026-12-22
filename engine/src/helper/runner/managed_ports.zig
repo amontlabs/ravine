@@ -16,10 +16,12 @@
 //!   request of it: a forward answers only its own name, from pages of its own computer
 //!   (`Forward.serveForward`).
 //! - **Preview.** `open_preview` binds a loopback proxy for the computer's isolated preview
-//!   browser. A request for `<port>.c<computer>.localhost` is bridged to that guest port when one
-//!   of the computer's forwards is open on it; a `CONNECT` to any other host goes through the
-//!   computer's boundary (`Boundary.connect_fn`), decided, held and recorded as the computer's own
-//!   traffic; a plain request to any other host is refused and recorded.
+//!   browser. A `CONNECT` to `<port>.c<computer>.localhost`, which is how WebKit asks for every
+//!   page, is served as a connection to the forward open on that guest port, at that forward's
+//!   Mac port and held to its `Guard`; a request that names such an address by its whole URL is
+//!   held to the same guard. A `CONNECT` to any other host goes through the computer's boundary
+//!   (`Boundary.connect_fn`), decided, held and recorded as the computer's own traffic; a plain
+//!   request to any other host is refused and recorded.
 //! - **Pause.** While the computer is paused, every bridge is ended and every new connection is
 //!   closed as soon as it is taken; the bound ports stay, so the addresses stay the computer's.
 
@@ -571,7 +573,7 @@ const Forward = struct {
             f.wake.signal();
         }
         switch (f.kind) {
-            .forward => f.serveForward(b),
+            .forward => f.serveForward(b, .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port }),
             .preview => f.servePreview(b),
         }
     }
@@ -613,7 +615,8 @@ const Forward = struct {
         exchange,
     };
 
-    /// Serves a connection to a forward. The guest is dialled first, and nothing of the
+    /// Serves `b` as a connection to the forward `guard` names: one its client made to that
+    /// forward, or a preview's tunnel to it. The guest is dialled first, and nothing of the
     /// client's reaches the guest before its first bytes are decided (`classify`): bytes that
     /// are not HTTP pass as they are; an HTTP head is read whole, within `forward_head_max` and
     /// `head_timeout_ms` from the connection, and held to `refusal`. A head that passes asks for
@@ -621,9 +624,9 @@ const Forward = struct {
     /// one request: it reaches the guest saying `Connection: close`, its reply comes back saying
     /// so too, and the connection ends, so every request a browser sends on a connection to a
     /// forward is held to the guard. What the guest says before that is held as `Held` says.
-    fn serveForward(f: *Forward, b: *Bridge) void {
+    fn serveForward(f: *Forward, b: *Bridge, guard: Guard) void {
         var up: Lane = undefined;
-        switch (f.prepareForward(b, &up)) {
+        switch (f.prepareForward(b, guard, &up)) {
             .done => {},
             .pump => |guest| pump(b.mac, guest),
             .exchange => finishExchange(&up, f.ports.head_timeout_ms),
@@ -632,13 +635,13 @@ const Forward = struct {
 
     /// The connection up to the end of its head. A function of its own, never inlined: its buffers
     /// leave the stack before the connection, which may last for days, goes on.
-    noinline fn prepareForward(f: *Forward, b: *Bridge, up: *Lane) ForwardAction {
+    noinline fn prepareForward(f: *Forward, b: *Bridge, guard: Guard, up: *Lane) ForwardAction {
         // Both bounds count from the connection: a client that never speaks holds a bridge
         // `head_timeout_ms` at most.
         const accepted = nowMs();
         const deadline = accepted + f.ports.head_timeout_ms;
         const release_at = accepted + f.ports.greeting_grace_ms;
-        const guest = f.dialFor(b, f.guest_port) orelse return .done;
+        const guest = f.dialFor(b, guard.guest_port) orelse return .done;
         var head_buf: [forward_head_max]u8 = undefined;
         var got: usize = 0;
         var held: Held = .{};
@@ -697,15 +700,14 @@ const Forward = struct {
                     respond(b.mac, 0, "431 Request Header Fields Too Large");
                     return .done;
                 },
-                .head => |len| return f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke, up),
+                .head => |len| return f.forwardRequest(b, guard, guest, head_buf[0..len], head_buf[len..got], held.spoke, up),
             }
         }
     }
 
     /// Holds one request head to the guard, sends it on, and tells `serveForward` how to finish.
-    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool, up: *Lane) ForwardAction {
+    fn forwardRequest(f: *Forward, b: *Bridge, guard: Guard, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool, up: *Lane) ForwardAction {
         var pairs: [forwards_max]PortPair = undefined;
-        const guard: Guard = .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port };
         if (refusal(head, guard, f.ports.forwardPairs(&pairs))) |status| {
             respond(b.mac, 0, status);
             return .done;
@@ -792,11 +794,6 @@ const Forward = struct {
             return;
         };
         if (previewPort(req.host, f.ports.computer)) |port| {
-            // A tunnel to a preview port would carry requests past the guard (`B2`).
-            if (req.connect) {
-                respond(b.mac, read.unread, "403 Forbidden");
-                return;
-            }
             // Named first: a close of the port read from here on ends the bridge.
             if (!f.claim(b, port)) return;
             var pairs: [forwards_max]PortPair = undefined;
@@ -807,13 +804,24 @@ const Forward = struct {
                 respond(b.mac, read.unread, "404 Not Found");
                 return;
             };
-            if (read.unread > 0) discard(b.mac, read.unread) catch return;
+            const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
+            if (req.connect) {
+                // The tunnel is the forward's own address: that guest port at another port of the
+                // Mac is not it.
+                if (req.port != fwd_host_port) {
+                    respond(b.mac, read.unread, "404 Not Found");
+                    return;
+                }
+                discard(b.mac, read.unread) catch return;
+                sendAll(b.mac, "HTTP/1.1 200 Connection established\r\n\r\n") catch return;
+                f.serveForward(b, guard);
+                return;
+            }
             var out: [head_max + 32]u8 = undefined;
             const origin = originForm(&out, read.head, req) orelse {
                 respond(b.mac, 0, "400 Bad Request");
                 return;
             };
-            const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
             if (refusal(origin, guard, open_pairs)) |status| {
                 respond(b.mac, 0, status);
                 return;
@@ -912,6 +920,8 @@ pub const Head = struct {
     connect: bool,
     /// The host the request names, without its port.
     host: []const u8,
+    /// The port a `CONNECT` names; null for any other request.
+    port: ?u16,
     /// Where the request line's target starts and ends in the head.
     target_start: usize,
     target_end: usize,
@@ -935,8 +945,8 @@ pub fn parseHead(head: []const u8) ?Head {
         const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return null;
         const host = target[0..colon];
         if (!plainHost(host)) return null;
-        _ = http.parseHttpDecimal(u16, target[colon + 1 ..]) orelse return null;
-        return .{ .connect = true, .host = host, .target_start = sp1 + 1, .target_end = sp2, .path_start = sp2 };
+        const port = http.parseHttpDecimal(u16, target[colon + 1 ..]) orelse return null;
+        return .{ .connect = true, .host = host, .port = port, .target_start = sp1 + 1, .target_end = sp2, .path_start = sp2 };
     }
     const scheme = "http://";
     if (target.len <= scheme.len or !std.ascii.startsWithIgnoreCase(target, scheme)) return null;
@@ -951,6 +961,7 @@ pub fn parseHead(head: []const u8) ?Head {
     return .{
         .connect = false,
         .host = host,
+        .port = null,
         .target_start = sp1 + 1,
         .target_end = sp2,
         .path_start = sp1 + 1 + scheme.len + slash,
@@ -2516,11 +2527,6 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
     try testing.expect(std.mem.startsWith(u8, try exchange(proxy, "not a request\r\n\r\n", &out), "HTTP/1.1 400 "));
 
-    // B2: raw CONNECT to <port>.c<computer>.localhost is refused (never sends 200 or dials).
-    const conn_preview = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
-    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, conn_preview, &out), "HTTP/1.1 403 "));
-    try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
-
     // B2: cross-origin Origin, folded Origin, and Host mismatch on preview originForm are refused.
     const bad_origin = try std.fmt.bufPrint(&req_buf, "POST http://{d}.c7.localhost:{d}/api HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nOrigin: https://attacker.example\r\nContent-Length: 0\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
     try testing.expect(std.mem.startsWith(u8, try exchange(proxy, bad_origin, &out), "HTTP/1.1 403 "));
@@ -2625,11 +2631,23 @@ const Recorder = struct {
             got += @intCast(n);
             if (!answered and std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") != null) {
                 answered = true;
+                if (asksUpgrade(buf[0..got])) return echoSocket(conn);
                 sendAll(conn, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok") catch return;
             }
         }
     }
 };
+
+/// Switches protocols on `conn`, then says back all it hears until the other side ends.
+fn echoSocket(conn: Fd) void {
+    sendAll(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") catch return;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = c.recv(conn, &buf, buf.len, 0);
+        if (n <= 0) return;
+        sendAll(conn, buf[0..@intCast(n)]) catch return;
+    }
+}
 
 /// A forward of computer 7 to a `Recorder`, with its fake agent.
 const GuardRig = struct {
@@ -2780,6 +2798,97 @@ test "forward guard: a head that never ends within the bound is refused, and a l
     try testing.expect(std.mem.startsWith(u8, too_long, "HTTP/1.1 4"));
     try testing.expect(!rig.guest.saw("/ws-long-"));
     try testing.expect(!rig.guest.saw("/huge-"));
+}
+
+/// What the preview's proxy answers, request by request: the app's stand-in for it is held to the
+/// same cases (`app/Tests/RavineAppTests/PreviewWebKitTests.swift`).
+const preview_corpus = @embedFile("preview_corpus.json");
+
+const PreviewCorpus = struct {
+    about: []const u8,
+    cases: []const Case,
+
+    const Case = struct {
+        name: []const u8,
+        /// The heads a browser sends on one connection, each once the one before is answered.
+        /// `{guest}` and `{host}` stand for the ports of the computer's one open forward.
+        sent: []const []const u8,
+        /// The status of each answer.
+        want: []const u16,
+    };
+};
+
+/// `text` with the corpus's stand-ins for `rig`'s ports filled in.
+fn filled(a: std.mem.Allocator, text: []const u8, rig: *const GuardRig) ![]const u8 {
+    var port: [2][5]u8 = undefined;
+    const guest = try std.fmt.bufPrint(&port[0], "{d}", .{rig.guest_port});
+    const host = try std.fmt.bufPrint(&port[1], "{d}", .{rig.host_port});
+    return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, text, "{guest}", guest), "{host}", host);
+}
+
+/// The next reply's head on `fd`, up to its empty line and not past it.
+fn replyHead(fd: Fd, buf: []u8) ![]const u8 {
+    var got: usize = 0;
+    while (!std.mem.endsWith(u8, buf[0..got], "\r\n\r\n")) : (got += 1) {
+        if (got == buf.len) return error.TestUnexpectedResult;
+        if (try io.socket.recvFull(fd, buf[got..][0..1]) != 1) return error.EndedBeforeItsReply;
+    }
+    return buf[0..got];
+}
+
+fn statusOf(head: []const u8) !u16 {
+    if (head.len < 12 or !std.mem.startsWith(u8, head, "HTTP/1.1 ")) return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u16, head[9..12], 10);
+}
+
+test "a preview's tunnel to its computer's open port meets the forward's guard" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const forward_id = rig.next_id - 1;
+    const proxy = (try openFresh(&rig.ports, &rig.next_id, .preview, 0)).port;
+    const corpus = try std.json.parseFromSliceLeaky(PreviewCorpus, a, preview_corpus, .{});
+    var buf: [1024]u8 = undefined;
+    for (corpus.cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try testing.expectEqual(case.sent.len, case.want.len);
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        for (case.sent, case.want) |text, want| {
+            try sendAll(fd, try filled(a, text, &rig));
+            try testing.expectEqual(want, try statusOf(try replyHead(fd, &buf)));
+        }
+    }
+    // What was refused never reached the guest, and what was not came as the page sent it.
+    try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
+    try testing.expect(!rig.guest.saw("/refused"));
+
+    // A WebSocket passes both ways, and a close of the forward ends it.
+    const socket = connectLoopback(proxy) orelse return error.Refused;
+    defer sys.close(socket);
+    io.socket.setTimeouts(socket, 5000);
+    const connect = try filled(a, "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n", &rig);
+    try sendAll(socket, connect);
+    try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(socket, &buf)));
+    try sendAll(socket, try filled(a, "GET /socket HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: http://{guest}.c7.localhost:{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &rig));
+    try testing.expectEqual(@as(u16, 101), try statusOf(try replyHead(socket, &buf)));
+    for ([_][]const u8{ "ping", "again" }) |text| {
+        try sendAll(socket, text);
+        try testing.expectEqual(text.len, try io.socket.recvFull(socket, buf[0..text.len]));
+        try testing.expectEqualStrings(text, buf[0..text.len]);
+    }
+    rig.ports.close(forward_id);
+    try expectEnd(socket);
+    // The port is not open any more.
+    const late = connectLoopback(proxy) orelse return error.Refused;
+    defer sys.close(late);
+    io.socket.setTimeouts(late, 5000);
+    try sendAll(late, connect);
+    try testing.expectEqual(@as(u16, 404), try statusOf(try replyHead(late, &buf)));
 }
 
 test "forward guard: a page of the same computer reaches another of its ports, and nothing else does" {
