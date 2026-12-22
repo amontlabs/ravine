@@ -265,6 +265,25 @@ import Testing
         #expect(conversations.first?.requests.count == 1)
     }
 
+    /// A computer started again numbers its connections from one: the count its lines are in, which
+    /// each start opens anew, tells the two apart.
+    @MainActor
+    @Test func aRestartDoesNotJoinTwoCalls() throws {
+        func fact(_ text: String, seq: UInt64, count: Int, side: String = "reply") -> RecordLine {
+            Self.line("model_call", [
+                "id": 1, "request": 1, "side": side, "fact": text, "count": ["id": count, "n": 1],
+            ], seq: seq, outside: "boundary")
+        }
+        let conversations = Self.conversations([
+            fact("model_asked=gpt-6", seq: 1, count: 5, side: "request"), fact("tokens.output=20", seq: 2, count: 5),
+            fact("model_asked=claude-sonnet-5-6", seq: 3, count: 9, side: "request"),
+        ])
+        let requests = try #require(conversations.first).requests
+        #expect(requests.map(\.model) == ["claude-sonnet-5-6", "gpt-6"])
+        #expect(requests.map(\.tokensOut) == [nil, 20])
+        #expect(Set(requests.map(\.id)).count == 2)
+    }
+
     // MARK: Reports
 
     /// A program inside can report a model call of any model: it is not among what Ravine saw.

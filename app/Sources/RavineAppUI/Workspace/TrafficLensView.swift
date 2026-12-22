@@ -325,8 +325,23 @@ enum TrafficFactParser {
 /// The call a line is about, on its computer: the request a connection numbers, since each
 /// connection counts its own from one. Lines that name no connection name their conversation.
 struct TrafficCallKey: Hashable {
+    /// A connection of a computer. Its number begins again at one each time the computer starts,
+    /// and so does the count of lines it is written in, which has a number of its own.
+    struct Connection: Hashable {
+        let scope: RecordScope
+        let count: String?
+        let number: String
+
+        init?(_ line: RecordLine) {
+            guard let id = line.fields["id"] else { return nil }
+            scope = line.computer
+            number = WorkspaceRecordText.scalar(id)
+            count = if case .object(let count)? = line.fields["count"] { count["id"].map(WorkspaceRecordText.scalar) } else { nil }
+        }
+    }
+
     let scope: RecordScope
-    let connection: String?
+    let connection: Connection?
     let conversation: String?
     let request: String
 
@@ -334,12 +349,12 @@ struct TrafficCallKey: Hashable {
         guard let request = TrafficFactParser.requestIndex(in: line.fields) else { return nil }
         scope = line.computer
         self.request = request
-        connection = line.fields["id"].map(WorkspaceRecordText.scalar)
+        connection = Connection(line)
         conversation = connection == nil ? TrafficFactParser.conversation(in: line.fields) : nil
     }
 
     /// `2` in a conversation the lines name, `7·2` for the second request of connection 7.
-    var text: String { connection.map { "\($0)·\(request)" } ?? request }
+    var text: String { connection.map { "\($0.number)·\(request)" } ?? request }
 }
 
 /// One request within a conversation (`model_call` request/reply pair + its `tool_call` lines).
@@ -373,10 +388,6 @@ struct TrafficConversation: Identifiable {
     /// The model calls among `lines`, which come oldest first, each joined from its lines: those the
     /// boundary wrote of what it read, and of the connection and the reply that carried them.
     static func build(_ lines: [RecordLine]) -> [TrafficConversation] {
-        struct Connection: Hashable {
-            let scope: RecordScope
-            let id: String
-        }
         struct Group {
             let scope: RecordScope
             let conversation: String
@@ -388,7 +399,7 @@ struct TrafficConversation: Identifiable {
         let lines = lines.filter { $0.is == .fact }
         var conversations: [TrafficCallKey: String] = [:]
         var statuses: [TrafficCallKey: String] = [:]
-        var hosts: [Connection: String] = [:]
+        var hosts: [TrafficCallKey.Connection: String] = [:]
         for line in lines {
             switch line.kind {
             case .modelCall, .toolCall:
@@ -401,8 +412,8 @@ struct TrafficConversation: Identifiable {
                 }
                 fallthrough
             case .hostReached, .request:
-                if let id = line.fields["id"], let host = line.fields["host"]?.stringValue, !host.isEmpty {
-                    hosts[Connection(scope: line.computer, id: WorkspaceRecordText.scalar(id))] = host
+                if let connection = TrafficCallKey.Connection(line), let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                    hosts[connection] = host
                 }
             default: break
             }
@@ -420,10 +431,11 @@ struct TrafficConversation: Identifiable {
                 at = requests.count
                 let name = key.flatMap { conversations[$0] } ?? TrafficFactParser.conversation(in: f)
                 requests.append(TrafficRequestEntry(
-                    id: "\(line.computer)|\(name ?? "—")|\(key.map { "r:\($0.text)" } ?? "s:\(line.seq)")",
+                    // Its first line names it: no other call holds that one.
+                    id: "\(line.computer)|\(line.seq)",
                     computerScope: line.computer, conversation: name ?? "—", requestText: key?.text ?? "\(line.seq)",
                     reqLine: nil, repLine: nil, toolLines: [], toolRequestCount: 0, lines: [], newestOrder: order,
-                    provider: key.flatMap { key in key.connection.flatMap { hosts[Connection(scope: key.scope, id: $0)] } },
+                    provider: key?.connection.flatMap { hosts[$0] },
                     status: key.flatMap { statuses[$0] }))
                 if let key { indexByCall[key] = at }
             }
