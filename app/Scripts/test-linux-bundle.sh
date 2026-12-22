@@ -254,6 +254,16 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   }
   release --version 0.1.0 --build-number 7 ||
     { echo "test-linux-bundle.sh: release-dmg.sh refused the bundle's own version" >&2; cat "$tmp/release.log" >&2; exit 1; }
+  # A debug bundle may hold a base disk and the key that signs in to it: neither is released.
+  for extra in disk.raw id_ed25519; do
+    rm -f "$tmp/release.dmg"
+    printf 'x' >"$app_bundle/Contents/Resources/$extra"
+    if release || [[ -e "$tmp/release.dmg" ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh packaged a bundle that holds $extra" >&2
+      exit 1
+    fi
+    rm "$app_bundle/Contents/Resources/$extra"
+  done
   for asked in '--version 0.2.0' '--build-number 8'; do
     rm -f "$tmp/release.dmg"
     # shellcheck disable=SC2086

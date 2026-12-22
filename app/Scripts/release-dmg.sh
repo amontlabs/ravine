@@ -150,6 +150,15 @@ fi
 
 verify_hardened_bundle "$bundle" "release-dmg.sh"
 
+# A debug bundle may carry an offline base disk and the key that signs in to it
+# (RAVINE_BUNDLE_BASE_DISK): neither is ever released.
+for held in disk.raw id_ed25519; do
+  if [[ -e "$bundle/Contents/Resources/$held" ]]; then
+    echo "release-dmg.sh: $bundle holds Contents/Resources/$held, which a debug build bundled: build without --skip-build" >&2
+    exit 1
+  fi
+done
+
 # Release DMGs always ship the bundled Linux x86_64 server payload (`server-set-up-from-add-server`),
 # even when `--skip-build` reuses a pre-built app bundle.
 linux_res="$bundle/Contents/Resources/linux_x86_64"
