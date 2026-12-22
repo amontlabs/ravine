@@ -23,7 +23,7 @@ struct TrafficLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectionId: String?
-    @State private var cache = TrafficLensCache()
+    @State private var cache = LastValueCache<SpanLinesKey, TrafficCalls>()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
@@ -34,8 +34,9 @@ struct TrafficLensView: View {
     var body: some View {
         let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
         let whole = SpanWholeness(span)
-        let versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
-        let cached = cache.resolve(computerId: computerId, window: span.window, versions: versions, lines: span.receiptLines)
+        let cached = cache.value(for: SpanLinesKey(store: store, computerId: computerId, span: span)) {
+            TrafficCalls(span.receiptLines)
+        }
         let allConversations = cached.conversations
         let filteredConversations = TrafficConversation.filter(allConversations, query: effectiveFilter)
         let allRequestsCount = cached.requestCount
@@ -183,41 +184,19 @@ struct TrafficLensView: View {
     }
 }
 
-@MainActor
-private final class TrafficLensCache {
-    struct Key: Equatable {
-        let computerId: UInt64
-        let window: WorkspaceWindow
-        let versions: [UInt64]
-        let lineCount: Int
-    }
+/// The calls of a span, as the lens lists them.
+private struct TrafficCalls {
+    let conversations: [TrafficConversation]
+    let requestCount: Int
+    let hasCalls: Bool
 
-    struct Snapshot {
-        let hasCalls: Bool
-        let conversations: [TrafficConversation]
-        let requestCount: Int
-    }
-
-    private var cachedKey: Key?
-    private var cached = Snapshot(hasCalls: false, conversations: [], requestCount: 0)
-
-    func resolve(
-        computerId: UInt64,
-        window: WorkspaceWindow,
-        versions: [UInt64],
-        lines: [RecordLine]
-    ) -> Snapshot {
-        let key = Key(computerId: computerId, window: window, versions: versions, lineCount: lines.count)
-        if cachedKey == key { return cached }
+    init(_ lines: [RecordLine]) {
         let calls = lines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
-        let conversations = TrafficConversation.build(calls)
-        let count = conversations.reduce(0) { $0 + $1.requests.count }
-        let next = Snapshot(hasCalls: !calls.isEmpty, conversations: conversations, requestCount: count)
-        cachedKey = key
-        cached = next
-        return next
+        conversations = TrafficConversation.build(calls)
+        requestCount = conversations.reduce(0) { $0 + $1.requests.count }
+        hasCalls = !calls.isEmpty
     }
 }
 
@@ -517,7 +496,7 @@ private struct TrafficConversationList: View {
     }
 
     private func conversationHeader(_ conv: TrafficConversation) -> some View {
-        let compName = computerName(for: conv.computerScope)
+        let compName = store.recordName(conv.computerScope)
         let metaParts: [String] = {
             var parts = [compName]
             if let p = conv.provider, !p.isEmpty { parts.append(p) }
@@ -539,30 +518,13 @@ private struct TrafficConversationList: View {
                 .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            if let badge = SpanWholenessBadge.of(whole) {
-                if badge == .gap {
-                    WorkbenchInlineTag(text: "gap", style: .miniGap)
-                        .help(SpanWholenessBadge.help(for: whole) ?? "Totals miss lines in a gap")
-                } else {
-                    SpanWholenessChip(whole: whole)
-                }
-            }
+            SpanWholenessChip(whole: whole)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14)
         .frame(height: DesignTokens.Layout.rowHeight)
         .background(palette.e0)
         .accessibilityAddTraits(.isHeader)
-    }
-
-    private func computerName(for scope: RecordScope) -> String {
-        switch scope {
-        case .engine: return "engine"
-        case .computer(let id):
-            return store.observedComputerNames[id]
-                ?? store.projection?.computer(id)?.name
-                ?? "computer-\(id)"
-        }
     }
 }
 

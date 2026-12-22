@@ -289,6 +289,45 @@ private extension JSONValue {
     }
 }
 
+extension RavineStore {
+    /// The name a line's record goes by in the lenses.
+    func recordName(_ scope: RecordScope) -> String {
+        switch scope {
+        case .engine: "engine"
+        case .computer(let id): observedComputerNames[id] ?? projection?.computer(id)?.name ?? "computer-\(id)"
+        }
+    }
+}
+
+/// Keeps the last value built, until its key changes.
+@MainActor
+final class LastValueCache<Key: Equatable, Value> {
+    private var last: (key: Key, value: Value)?
+
+    func value(for key: Key, build: () -> Value) -> Value {
+        if let last, last.key == key { return last.value }
+        let value = build()
+        last = (key, value)
+        return value
+    }
+}
+
+/// What the lines of a span are read from: equal keys mean the same lines.
+struct SpanLinesKey: Equatable {
+    let computerId: UInt64
+    let window: WorkspaceWindow
+    let versions: [UInt64]
+    let lineCount: Int
+
+    @MainActor
+    init(store: RavineStore, computerId: UInt64, span: WorkspaceSpan) {
+        self.computerId = computerId
+        window = span.window
+        versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
+        lineCount = span.receiptLines.count
+    }
+}
+
 // MARK: - Shared Workbench Inspector Primitives
 
 /// Shared 340pt sliding Inspector shell (`e1` surface, 36pt header with bottom hairline and close

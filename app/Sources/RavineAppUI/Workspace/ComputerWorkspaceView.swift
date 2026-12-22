@@ -550,8 +550,7 @@ final class WorkspaceSpanCache {
         let receipt: ReceiptDetail?
     }
 
-    private var cachedKey: Key?
-    private var cachedSpan: WorkspaceSpan?
+    private let cache = LastValueCache<Key, WorkspaceSpan>()
 
     static func stamp<T>(_ state: LoadState<T>?) -> StateStamp {
         StateStamp(
@@ -587,12 +586,9 @@ final class WorkspaceSpanCache {
     }
 
     func resolve(store: RavineStore, computerId: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
-        let key = Self.makeKey(store: store, computerId: computerId, scope: scope)
-        if cachedKey == key, let cachedSpan { return cachedSpan }
-        let built = WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: receiptShown)
-        cachedKey = key
-        cachedSpan = built
-        return built
+        cache.value(for: Self.makeKey(store: store, computerId: computerId, scope: scope)) {
+            WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: receiptShown)
+        }
     }
 }
 
@@ -1419,7 +1415,7 @@ struct SpanWholenessChip: View {
             let help = SpanWholenessBadge.help(for: whole) ?? ""
             switch badge {
             case .gap:
-                AlertChip(tone: .amber, text: badge.text)
+                WorkbenchInlineTag(text: badge.text, style: .miniGap)
                     .help(help)
             case .partial:
                 StatusBadge(text: badge.text, tone: .neutral, mono: false)

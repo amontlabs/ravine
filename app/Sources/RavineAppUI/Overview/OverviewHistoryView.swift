@@ -109,7 +109,7 @@ struct OverviewHistoryView: View {
             categories: categories,
             computers: computers,
             query: searchQuery,
-            computerName: computerName(_:)
+            computerName: store.historyName(_:)
         )
         let isFiltered = !displayKinds.isEmpty || !categories.isEmpty || !computers.isEmpty
             || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.historyFilter != nil
@@ -151,7 +151,7 @@ struct OverviewHistoryView: View {
                         .padding(.bottom, 16)
                     }
                     .scrollBottomFade(listHasMore)
-                    .overviewHardTopEdge()
+                    .workspaceHardScrollTop()
                     .onScrollGeometryChange(for: Bool.self) { geo in
                         geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height > 2
                     } action: { _, hasMore in
@@ -168,13 +168,6 @@ struct OverviewHistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.e1, ignoresSafeAreaEdges: [])
-    }
-
-    private func computerName(_ id: UInt64) -> String {
-        store.projection?.computer(id)?.name
-            ?? store.observedComputerNames[id]
-            ?? store.historyComputerNames[id]
-            ?? "Computer #\(id)"
     }
 
     @ViewBuilder private func empty(filtered: Bool) -> some View {
@@ -223,17 +216,6 @@ enum HistoryEmptyState: Equatable {
         case .noMatch: "No entries match these filters."
         case .partial: "No entries read. History may be incomplete."
         case .none: "No history entries yet."
-        }
-    }
-}
-
-extension View {
-    @ViewBuilder
-    func overviewHardTopEdge() -> some View {
-        if #available(macOS 26, *) {
-            scrollEdgeEffectStyle(.hard, for: .top)
-        } else {
-            self
         }
     }
 }

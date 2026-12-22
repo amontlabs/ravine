@@ -460,7 +460,7 @@ import Testing
         let one = try #require(await RecorderModel.build(lines: first, key: Self.key(first), version: 1))
         let two = try #require(await RecorderModel.build(lines: second, key: Self.key(second, version: 2), version: 2, reusing: one))
         #expect(RecorderModel.sameBytes(two.rows[0].line.raw, second[0].raw), "the row shows the bytes read last")
-        #expect(!RecorderModel.isAppend(old: one.rows, new: two.rows), "a row with other bytes is not an append")
+        #expect(two.revision.generation != one.revision.generation, "a row with other bytes is not an append")
     }
 
     /// A build keeps the rows of lines that did not change and works out the rest again.
@@ -472,12 +472,12 @@ import Testing
         let more = first + [Self.recordLine(3, text: "c")]
         let two = try #require(await RecorderModel.build(lines: more, key: Self.key(more), version: 2, reusing: one))
         #expect(two.rows.map(\.summary) == more.map(WorkspaceRecordText.summary))
-        #expect(RecorderModel.isAppend(old: one.rows, new: two.rows))
+        #expect(two.revision.generation == one.revision.generation && two.revision.end == 3)
 
         let changed = [Self.recordLine(1), Self.recordLine(2, text: "z"), Self.recordLine(3, text: "c")]
         let three = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed), version: 3, reusing: two))
         #expect(three.rows[1].summary == WorkspaceRecordText.summary(changed[1]), "a changed line is worked out again")
-        #expect(!RecorderModel.isAppend(old: Array(two.rows.prefix(2)), new: three.rows), "a changed row is not an append")
+        #expect(three.revision.generation != two.revision.generation, "a changed row is not an append")
 
         // Lines a search hides keep their rows for the next build.
         let searched = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed, search: "z.example"), version: 4, reusing: three))
@@ -487,11 +487,19 @@ import Testing
 
     @Test func onlyRowsAddedAtTheEndAreAnAppend() async throws {
         let lines = (1...4).map { Self.recordLine($0, text: "h\($0)") }
-        let all = try #require(await RecorderModel.build(lines: lines, key: Self.key(lines), version: 1)).rows
-        #expect(RecorderModel.isAppend(old: Array(all.prefix(2)), new: all))
-        #expect(!RecorderModel.isAppend(old: [all[0], all[2]], new: all), "a row in the middle moved")
-        #expect(!RecorderModel.isAppend(old: [], new: all))
-        #expect(!RecorderModel.isAppend(old: all, new: all))
+        func revision(after held: [RecordLine]) async throws -> (before: LatestFirstRevision, after: LatestFirstRevision) {
+            let before = try #require(await RecorderModel.build(lines: held, key: Self.key(held), version: 1))
+            let after = try #require(await RecorderModel.build(lines: lines, key: Self.key(lines), version: 2, reusing: before))
+            return (before.revision, after.revision)
+        }
+        let appended = try await revision(after: Array(lines.prefix(2)))
+        #expect(appended.after.generation == appended.before.generation && appended.after.end == 4)
+        let moved = try await revision(after: [lines[0], lines[2]])
+        #expect(moved.after.generation != moved.before.generation, "a row in the middle moved")
+        let fromNothing = try await revision(after: [])
+        #expect(fromNothing.after.generation != fromNothing.before.generation)
+        let same = try await revision(after: lines)
+        #expect(same.after.generation == same.before.generation && same.after.end == same.before.end, "nothing was added")
     }
 
     /// Under Increase Contrast the edge of the receipt's region on the spine stands out from its

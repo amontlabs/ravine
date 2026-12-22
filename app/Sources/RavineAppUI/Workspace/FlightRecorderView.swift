@@ -940,9 +940,7 @@ struct FlightRecorderView: View {
         var segments: [RecorderSegmentMeta] = []
         let allSegments = window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)]
         for (idx, seg) in allSegments.enumerated() {
-            let name = store.observedComputerNames[seg.computer]
-                ?? store.projection?.computer(seg.computer)?.name
-                ?? "computer-\(seg.computer)"
+            let name = store.recordName(.computer(seg.computer))
             let log = store.recordsByComputer[seg.computer]?.value
             let startText: String = {
                 if let afterSeq = seg.afterSeq, let cp = checkpointId(atSeq: afterSeq, in: log) {
@@ -964,11 +962,7 @@ struct FlightRecorderView: View {
             }()
             var detail = "\(startText) → \(endText)"
             if idx + 1 < allSegments.count {
-                let nextId = allSegments[idx + 1].computer
-                let nextName = store.observedComputerNames[nextId]
-                    ?? store.projection?.computer(nextId)?.name
-                    ?? "computer-\(nextId)"
-                detail += " · forked to \(nextName)"
+                detail += " · forked to \(store.recordName(.computer(allSegments[idx + 1].computer)))"
             }
             segments.append(RecorderSegmentMeta(scope: .computer(seg.computer), computerName: name, spanDetail: detail))
         }
@@ -1406,16 +1400,6 @@ struct RecorderModel: Sendable {
         return nil
     }
 
-    func oldestLineID(inFoldKey foldKey: String) -> RecordLineID? {
-        var oldest: RecordLineID?
-        for entry in entries {
-            if case .line(let row, _, let fk, _) = entry, fk == foldKey {
-                oldest = row.id
-            }
-        }
-        return oldest
-    }
-
     func selectionSpan(for id: RecordLineID, fallbackComputer: UInt64) -> SelectedRecordTimeSpan? {
         guard let entry = entry(for: id) else { return nil }
         switch entry {
@@ -1433,12 +1417,6 @@ struct RecorderModel: Sendable {
     /// `14:02:11.204` in the Mac's time zone, cutting milliseconds directly from integer nanoseconds.
     nonisolated static func clock(ns: Int64) -> String {
         WorkbenchFormat.clockWithMillis(ns: ns)
-    }
-
-    /// Whether `new` is `old` with rows added at the end: every row of `old` in its place, with the same text.
-    nonisolated static func isAppend(old: [DisplayRow], new: [DisplayRow]) -> Bool {
-        guard !old.isEmpty, new.count > old.count else { return false }
-        return old.indices.allSatisfy { new[$0].id == old[$0].id && sameBytes(new[$0].line.raw, old[$0].line.raw) }
     }
 
     /// Whether two texts are the same bytes.
@@ -1854,7 +1832,7 @@ private struct RecordInspector: View {
             }
         }
 
-        let compName = computerName(for: line.computer)
+        let compName = store.recordName(line.computer)
         WorkbenchKeyValueGrid(items: [
             .init(key: "time", value: RecorderModel.clock(ns: line.timeNs), help: line.timeString),
             .init(key: "computer", value: compName),
@@ -2076,19 +2054,9 @@ private struct RecordInspector: View {
         .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
     }
 
-    private func computerName(for scope: RecordScope) -> String {
-        switch scope {
-        case .engine: return "engine"
-        case .computer(let id):
-            return store.observedComputerNames[id]
-                ?? store.projection?.computer(id)?.name
-                ?? "computer-\(id)"
-        }
-    }
-
     private func otherComputerName(_ line: RecordLine) -> String? {
         guard case .computer(let id) = line.computer, id != computerId else { return nil }
-        return computerName(for: line.computer)
+        return store.recordName(line.computer)
     }
 }
 

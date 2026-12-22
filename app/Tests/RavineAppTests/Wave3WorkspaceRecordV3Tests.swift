@@ -277,7 +277,7 @@ import Testing
         #expect(brackets[1] == (4, .mid, run.foldKey, 3))
         #expect(brackets[2] == (3, .bot, run.foldKey, 3))
         #expect(unfolded.newestLineID(inFoldKey: run.foldKey)?.seq == 5)
-        #expect(unfolded.oldestLineID(inFoldKey: run.foldKey)?.seq == 3)
+        #expect(unfolded.entries.filter { if case .line(_, _, run.foldKey, _) = $0 { true } else { false } }.last?.primaryLineID?.seq == 3)
     }
 
     @MainActor

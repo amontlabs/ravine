@@ -29,7 +29,7 @@ struct DiffPaneView: View {
     }
 
     @State private var selection: Selection?
-    @State private var factsCache = DiffFactsCache()
+    @State private var factsCache = LastValueCache<DiffFactsKey, RecordedFacts>()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
@@ -236,13 +236,13 @@ struct DiffPaneView: View {
         }
         let pin = store.feed(computerId).verifyFailure
         let spanKey = WorkspaceSpanCache.makeKey(store: store, computerId: computerId, scope: factScope)
-        let cacheKey = DiffFactsCache.Key(
+        let cacheKey = DiffFactsKey(
             spanKey: spanKey,
             outerScope: scope,
             from: pair?.from,
             to: pair?.to,
             verifyFailure: pin)
-        return factsCache.resolve(key: cacheKey) {
+        return factsCache.value(for: cacheKey) {
             var facts = RecordedFacts()
             var receiptGaps: [PresentedFact] = []
             if case .receipt(let receiptSpan) = scope {
@@ -422,26 +422,12 @@ struct DiffPaneView: View {
     }
 }
 
-@MainActor
-private final class DiffFactsCache {
-    struct Key: Equatable {
-        let spanKey: WorkspaceSpanCache.Key
-        let outerScope: ComputerScope
-        let from: UInt64?
-        let to: UInt64?
-        let verifyFailure: VerifyPin?
-    }
-
-    private var cachedKey: Key?
-    private var cachedFacts = DiffPaneView.RecordedFacts()
-
-    func resolve(key: Key, build: () -> DiffPaneView.RecordedFacts) -> DiffPaneView.RecordedFacts {
-        if cachedKey == key { return cachedFacts }
-        let built = build()
-        cachedKey = key
-        cachedFacts = built
-        return built
-    }
+private struct DiffFactsKey: Equatable {
+    let spanKey: WorkspaceSpanCache.Key
+    let outerScope: ComputerScope
+    let from: UInt64?
+    let to: UInt64?
+    let verifyFailure: VerifyPin?
 }
 
 // MARK: - Shared by the lenses

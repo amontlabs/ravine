@@ -85,7 +85,7 @@ struct OverviewContainerView: View {
             categories: categories.wrappedValue,
             computers: computers.wrappedValue,
             query: searchQuery,
-            computerName: computerName(_:)
+            computerName: store.historyName(_:)
         )
         let selected = selectedEntryId.flatMap { id in allEntries.first { $0.id == id } }
         let crossNs: Int64? = selected?.time.map(TimelineTime.ns) ?? crosshairOverride?.ns
@@ -134,7 +134,7 @@ struct OverviewContainerView: View {
                     searchSuggestionsOpen = false
                     searchFieldFocused = false
                 },
-                computerName: computerName(_:)
+                computerName: store.historyName(_:)
             )
 
             if !historyCollapsed {
@@ -220,13 +220,6 @@ struct OverviewContainerView: View {
     }
 
     // MARK: - Tag filter state
-
-    private func computerName(_ id: UInt64) -> String {
-        store.projection?.computer(id)?.name
-            ?? store.observedComputerNames[id]
-            ?? store.historyComputerNames[id]
-            ?? "Computer #\(id)"
-    }
 
     private func activeChips(categories: Set<HistoryCategory>, computers: Set<UInt64>) -> [HistoryFilterChip] {
         var result: [HistoryFilterChip] = []
@@ -510,7 +503,7 @@ private struct OverviewHistoryHeaderBar: View {
             "recent"
         }
         if let cid = last.computer {
-            return "· last \(timeStr) · \(computerName(cid)) · \(last.title)"
+            return "· last \(timeStr) · \(store.historyName(cid)) · \(last.title)"
         }
         return "· last \(timeStr) · \(last.title)"
     }
@@ -801,6 +794,11 @@ struct HistoryFilterComputer: Identifiable, Hashable {
 }
 
 extension RavineStore {
+    /// The name History gives a computer, one dropped too.
+    func historyName(_ id: UInt64) -> String {
+        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)"
+    }
+
     /// The computers History can be narrowed to: those there are, in the order of their tabs,
     /// then each dropped one History still names, those dropped before the app started too.
     var historyFilterComputers: [HistoryFilterComputer] {

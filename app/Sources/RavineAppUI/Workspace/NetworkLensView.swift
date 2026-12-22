@@ -23,7 +23,7 @@ struct NetworkLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
-    @State private var cache = NetworkLensCache()
+    @State private var cache = LastValueCache<SpanLinesKey, [NetworkHostTally.Entry]>()
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
@@ -33,8 +33,9 @@ struct NetworkLensView: View {
     var body: some View {
         let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
         let whole = SpanWholeness(span)
-        let versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
-        let all = cache.resolve(computerId: computerId, window: span.window, versions: versions, lines: span.receiptLines)
+        let all = cache.value(for: SpanLinesKey(store: store, computerId: computerId, span: span)) {
+            NetworkHostTally.of(span.receiptLines)
+        }
         let shown = NetworkHostTally.filter(all, query: effectiveQuery)
         let selected = shown.first { $0.host == selectedHost } ?? shown.first
         let selectionSpan = computeSelectionSpan(selected)
@@ -65,17 +66,9 @@ struct NetworkLensView: View {
                                 whole: whole,
                                 selection: selected?.host,
                                 hasFilter: !effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                                onSelect: { host in
-                                    selectedHost = host
-                                    if shell?.dock(for: .computer(computerId)) == .boundary {
-                                        shell?.highlightBoundaryHost(host, for: computerId)
-                                    }
-                                },
+                                onSelect: select,
                                 onDoubleClick: { host in
-                                    selectedHost = host
-                                    if shell?.dock(for: .computer(computerId)) == .boundary {
-                                        shell?.highlightBoundaryHost(host, for: computerId)
-                                    }
+                                    select(host)
                                     onOpenInspector?()
                                 },
                                 onClearFilter: {
@@ -119,27 +112,17 @@ struct NetworkLensView: View {
             onCountChange?(count)
         }
         .onChange(of: selectedHostRequest, initial: true) { _, requested in
-            if let requested {
-                selectedHost = requested
-                if shell?.dock(for: .computer(computerId)) == .boundary {
-                    shell?.highlightBoundaryHost(requested, for: computerId)
-                }
-            }
+            if let requested { select(requested) }
         }
         .onChange(of: stepEvent) { _, event in
             guard let event, !shown.isEmpty else { return }
-            let nextHost: String
             switch event.action {
             case .newest:
-                nextHost = shown[0].host
+                select(shown[0].host)
             case .step(let delta):
                 let cur = selected.flatMap { sel in shown.firstIndex { $0.host == sel.host } } ?? 0
                 let next = min(max(cur + delta, 0), shown.count - 1)
-                nextHost = shown[next].host
-            }
-            selectedHost = nextHost
-            if shell?.dock(for: .computer(computerId)) == .boundary {
-                shell?.highlightBoundaryHost(nextHost, for: computerId)
+                select(shown[next].host)
             }
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in
@@ -147,37 +130,18 @@ struct NetworkLensView: View {
         }
     }
 
+    /// Selects a host, in the open Boundary dock too.
+    private func select(_ host: String) {
+        selectedHost = host
+        if shell?.dock(for: .computer(computerId)) == .boundary {
+            shell?.highlightBoundaryHost(host, for: computerId)
+        }
+    }
+
     private func computeSelectionSpan(_ entry: NetworkHostTally.Entry?) -> SelectedRecordTimeSpan? {
         guard let line = entry?.lines.last else { return nil }
         let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
         return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
-    }
-}
-
-@MainActor
-private final class NetworkLensCache {
-    struct Key: Equatable {
-        let computerId: UInt64
-        let window: WorkspaceWindow
-        let versions: [UInt64]
-        let lineCount: Int
-    }
-
-    private var cachedKey: Key?
-    private var cachedEntries: [NetworkHostTally.Entry] = []
-
-    func resolve(
-        computerId: UInt64,
-        window: WorkspaceWindow,
-        versions: [UInt64],
-        lines: [RecordLine]
-    ) -> [NetworkHostTally.Entry] {
-        let key = Key(computerId: computerId, window: window, versions: versions, lineCount: lines.count)
-        if cachedKey == key { return cachedEntries }
-        let built = NetworkHostTally.of(lines)
-        cachedKey = key
-        cachedEntries = built
-        return built
     }
 }
 
@@ -330,14 +294,7 @@ private struct NetworkHostTable: View {
             Color.clear.frame(width: 12)
             HStack(spacing: 6) {
                 Text("Host")
-                if let badge = SpanWholenessBadge.of(whole) {
-                    if badge == .gap {
-                        WorkbenchInlineTag(text: "gap", style: .miniGap)
-                            .help(SpanWholenessBadge.help(for: whole) ?? "Totals miss lines in a gap")
-                    } else {
-                        SpanWholenessChip(whole: whole)
-                    }
-                }
+                SpanWholenessChip(whole: whole)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Text("reaches").frame(width: NetworkColumns.reachesWidth, alignment: .trailing)
@@ -456,14 +413,7 @@ private struct NetworkHostInspector: View {
                     statCell("↓ in", columns.bytesIn)
                 }
             }
-            if let badge = SpanWholenessBadge.of(whole) {
-                if badge == .gap {
-                    WorkbenchInlineTag(text: "gap", style: .miniGap)
-                        .help(SpanWholenessBadge.help(for: whole) ?? "Totals miss lines in a gap")
-                } else {
-                    SpanWholenessChip(whole: whole)
-                }
-            }
+            SpanWholenessChip(whole: whole)
         }
 
         ActionButton(title: "Boundary", symbol: "shield", role: .secondary, size: .compact) {

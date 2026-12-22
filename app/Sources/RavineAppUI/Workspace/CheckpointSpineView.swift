@@ -31,7 +31,7 @@ struct CheckpointSpineView: View {
     var exportReceiptTrigger: UUID? = nil
 
     @State private var readoutBox = SpineReadoutBox()
-    @State private var modelCache = SpineModelCache()
+    @State private var modelCache = LastValueCache<SpineModelKey, OpticalSpineModel>()
     @State private var isNarrow = false
     @State private var showsEndpoints = false
     @State private var showsCopyMenu = false
@@ -72,9 +72,15 @@ struct CheckpointSpineView: View {
         let history = store.projection?.history
         let lens = activeLens ?? store.lens(of: computer.id)
         let narrow = isNarrow
-        let spineModel = modelCache.resolve(
-            store: store, computer: computer, scope: scope,
-            activeLens: lens, selectedLineSpan: selectedLineSpan)
+        let spineModel = {
+            var model = modelCache.value(for: SpineModelKey(store: store, computer: computer, scope: scope)) {
+                SpineModelBuilder.build(
+                    store: store, computer: computer, scope: scope, activeLens: lens, selectedLineSpan: selectedLineSpan)
+            }
+            model.activeLens = lens
+            model.selectedLineSpan = selectedLineSpan
+            return model
+        }()
         let effectiveFrom = resolvedEffectiveFrom(in: spineModel)
 
         HStack(spacing: 0) {
@@ -716,61 +722,36 @@ struct CheckpointSpineView: View {
 
 // MARK: - Spine Model Cache & Builder
 
-@MainActor
-private final class SpineModelCache {
-    struct Key: Equatable {
-        let computerId: UInt64
-        let state: ComputerState
-        let parentComputer: UInt64?
-        let parentCheckpoint: UInt64?
-        let scope: ComputerScope
-        let chainIds: [UInt64]
-        let chainNames: [String]
-        let logVersions: [UInt64]
-        let grainVersions: [UInt64]
-        let checkpoints: [[CheckpointRow]]
-        let verifyFailure: VerifyPin?
-        let recorderBehind: Bool
-    }
+/// What the spine's model is built from, but for the lens and the lines selected, which change nothing else in it.
+private struct SpineModelKey: Equatable {
+    let computerId: UInt64
+    let state: ComputerState
+    let parentComputer: UInt64?
+    let parentCheckpoint: UInt64?
+    let scope: ComputerScope
+    let chainIds: [UInt64]
+    let chainNames: [String]
+    let logVersions: [UInt64]
+    let grainVersions: [UInt64]
+    let checkpoints: [[CheckpointRow]]
+    let verifyFailure: VerifyPin?
+    let recorderBehind: Bool
 
-    private var cachedKey: Key?
-    private var cachedModel: OpticalSpineModel?
-
-    func resolve(
-        store: RavineStore,
-        computer: ComputerRow,
-        scope: ComputerScope,
-        activeLens: ComputerLens,
-        selectedLineSpan: SelectedRecordTimeSpan?
-    ) -> OpticalSpineModel {
-        let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
-        let chain = Array(ancestors.reversed()) + [computer.id]
-        let ownFeed = store.feed(computer.id)
-        let key = Key(
-            computerId: computer.id,
-            state: computer.state,
-            parentComputer: computer.parentComputer,
-            parentCheckpoint: computer.parentCheckpoint,
-            scope: scope,
-            chainIds: chain,
-            chainNames: chain.map { store.computerName($0) ?? "" },
-            logVersions: chain.map { store.feed($0).logVersion },
-            grainVersions: chain.map { store.feed($0).grainVersion },
-            checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
-            verifyFailure: ownFeed.verifyFailure,
-            recorderBehind: store.fleetSummary.recorderState == .behind && store.connectionState.isLive
-        )
-        if cachedKey == key, var model = cachedModel {
-            model.activeLens = activeLens
-            model.selectedLineSpan = selectedLineSpan
-            return model
-        }
-        let built = SpineModelBuilder.build(
-            store: store, computer: computer, scope: scope,
-            activeLens: activeLens, selectedLineSpan: selectedLineSpan)
-        cachedKey = key
-        cachedModel = built
-        return built
+    @MainActor
+    init(store: RavineStore, computer: ComputerRow, scope: ComputerScope) {
+        let chain = Array(ReceiptCut.ancestors(of: computer.id, store: store).reversed()) + [computer.id]
+        computerId = computer.id
+        state = computer.state
+        parentComputer = computer.parentComputer
+        parentCheckpoint = computer.parentCheckpoint
+        self.scope = scope
+        chainIds = chain
+        chainNames = chain.map { store.computerName($0) ?? "" }
+        logVersions = chain.map { store.feed($0).logVersion }
+        grainVersions = chain.map { store.feed($0).grainVersion }
+        checkpoints = chain.map { store.checkpointsByComputer[$0]?.value ?? [] }
+        verifyFailure = store.feed(computer.id).verifyFailure
+        recorderBehind = store.fleetSummary.recorderState == .behind && store.connectionState.isLive
     }
 }
 
@@ -1705,7 +1686,7 @@ private struct SpineApertureCapView: View {
     let onJumpToLine: (@MainActor (UInt64) -> Void)?
     let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
 
-    @State private var receiptCache = ReceiptApertureCache()
+    @State private var receiptCache = LastValueCache<ReceiptApertureKey, ApertureModel>()
 
     private struct ReceiptApertureKey: Equatable {
         let computerId: UInt64
@@ -1715,27 +1696,8 @@ private struct SpineApertureCapView: View {
         let span: ReceiptSpan
         let epoch: UInt64
         let versions: [UInt64]
-        let checkpointCounts: [Int]
-        let receiptLoaded: Bool
-    }
-
-    @MainActor
-    private final class ReceiptApertureCache {
-        private var key: ReceiptApertureKey?
-        private var model: ApertureModel?
-
-        func model(for key: ReceiptApertureKey, build: () -> ApertureModel) -> ApertureModel {
-            if key == self.key, let model { return model }
-            let built = build()
-            self.key = key
-            self.model = built
-            return built
-        }
-
-        func clear() {
-            key = nil
-            model = nil
-        }
+        let checkpoints: [[CheckpointRow]]
+        let receipt: ReceiptDetail?
     }
 
     private struct ClockKey: Equatable {
@@ -1767,18 +1729,17 @@ private struct SpineApertureCapView: View {
         guard case .receipt(let span) = scope else { return nil }
         let chain = ReceiptCut.ancestors(of: computer.id, store: store) + [computer.id]
         let versions = chain.map { store.feed($0).logVersion }
-        let checkpointCounts = chain.map { store.checkpointsByComputer[$0]?.value?.count ?? -1 }
-        let receiptLoaded = store.receiptDetailCache[WorkspaceScoping.receiptKey(computer: computer.id, span: span)]?.value != nil
+        let checkpoints = chain.map { store.checkpointsByComputer[$0]?.value ?? [] }
+        let receipt = store.receiptDetailCache[WorkspaceScoping.receiptKey(computer: computer.id, span: span)]?.value
         return ReceiptApertureKey(
             computerId: computer.id, computerName: computer.name, state: computer.state,
             networkMode: computer.networkMode, span: span, epoch: store.epoch,
-            versions: versions, checkpointCounts: checkpointCounts, receiptLoaded: receiptLoaded)
+            versions: versions, checkpoints: checkpoints, receipt: receipt)
     }
 
     private func currentModel(feed: ComputerFeed, receiptKey: ReceiptApertureKey?) -> ApertureModel {
         switch scope {
         case .live:
-            receiptCache.clear()
             let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
                 ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
             return ApertureModel(
@@ -1788,7 +1749,7 @@ private struct SpineApertureCapView: View {
             guard let receiptKey else {
                 return SpineAperture.model(store: store, computer: computer, scope: scope)
             }
-            return receiptCache.model(for: receiptKey) {
+            return receiptCache.value(for: receiptKey) {
                 SpineAperture.model(store: store, computer: computer, scope: scope)
             }
         }
