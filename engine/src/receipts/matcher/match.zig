@@ -1234,10 +1234,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     opinion.* = .{ .none = .nothing_to_compare };
                     k.author.of = .{ .none = .gap };
                 },
-                .write => if (self.files.find(k.count, k.body.write.file)) |f| {
-                    if (f.ended_at >= tid) k.closed_at = f.ended_at;
-                } else if (tid <= self.files.forgotten[k.count].to) {
-                    k.author.of = .{ .none = .gap };
+                .write => {
+                    const ended_at = if (self.files.find(k.count, k.body.write.file)) |f| f.ended_at else 0;
+                    if (ended_at >= tid) {
+                        k.closed_at = ended_at;
+                    } else if (tid <= self.files.unknownTo(k.count, k.body.write.file)) k.author.of = .{ .none = .gap };
                 },
                 .plain, .sync, .raw, .connection => {},
             }
@@ -2938,8 +2939,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn notAllSeen(self: *const Self, c: Count, key: FileKey, from: Tid) ?types.Silence {
             if (self.isBlind(c, key.ino, from)) return .disk_gap;
             // What the disk showed of it before is not remembered.
-            const forgotten = self.files.forgotten[c].to;
-            if (forgotten > 0 and from <= forgotten +| 1 and self.files.find(c, key) == null) return .nothing_to_compare;
+            const unknown = self.files.unknownTo(c, key);
+            if (unknown > 0 and from <= unknown +| 1) return .nothing_to_compare;
             if (self.forgotten[c].left_out) |h| if (from <= h.hi +| 1) return .disk_gap;
             if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten[c].short) return .kernel_gap;
             if (self.forgotten[c].file) |f| if (from <= f.tid +| 1) return .kernel_gap;

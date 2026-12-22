@@ -148,6 +148,8 @@ pub const File = struct {
     count: Count,
     /// When it was last used.
     used: u32 = 0,
+    /// It can have had a place before: what the disk showed of it up to this commit is not known.
+    unknown_to: Tid = 0,
     names: Names = .{},
     /// The last commit that removed one of its names while one more could stand unseen, or be gone
     /// unseen; 0 when none did.
@@ -253,6 +255,11 @@ pub fn FilesSized(comptime size: types.Size) type {
             return null;
         }
 
+        /// Up to which commit what the disk showed of the file can be forgotten; 0 when nothing is.
+        pub fn unknownTo(self: *const Self, count: Count, key: FileKey) Tid {
+            return if (self.find(count, key)) |x| x.unknown_to else self.forgotten[count].to;
+        }
+
         /// The file's place, made when it has none.
         pub fn get(self: *Self, count: Count, key: FileKey) *File {
             const r = self.rowOf(count, key);
@@ -275,7 +282,7 @@ pub fn FilesSized(comptime size: types.Size) type {
                 break :blk oldest;
             };
             const gone = &self.cleared[count];
-            row[at] = .{ .key = key, .count = count, .used = self.clock, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
+            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
             return &row[at];
         }
     };

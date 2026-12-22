@@ -30,9 +30,13 @@ fn ip4(a: u8, b: u8, c: u8, d: u8) u128 {
 }
 
 fn World(comptime planted: match.Planted) type {
+    return WorldSized(planted, .{});
+}
+
+fn WorldSized(comptime planted: match.Planted, comptime size: match.Size) type {
     return struct {
         const Self = @This();
-        const M = match.MatcherOf(planted);
+        const M = match.MatcherSized(planted, size);
 
         m: *M,
         n: types.Number = 0,
@@ -1817,6 +1821,31 @@ test "of the facts left out, those whose line the record kept are said, and no o
     };
     try testing.expectEqual(line - @intFromBool(line % 3 == 0), want);
     try testing.expect(said > many / 3 * 2 - 2 and said <= many / 3 * 2 + 2);
+}
+
+test "a file that lost its place and has one again is not held to what it was before" {
+    var w = try WorldSized(.none, .{ .files = 4 }).init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    try w.rep(100, write(notes, 10));
+    _ = try w.commit(10, &.{wfact(notes, 5000)});
+    try w.take(&tally);
+    for (0..4) |i| {
+        const other: FileKey = .{ .dev = root_dev, .ino = 2000 + i, .gen = 1 };
+        try w.rep(100, write(other, 11));
+        _ = try w.commit(@intCast(11 + i), &.{wfact(other, 6000 + i)});
+        try w.take(&tally);
+    }
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 15, .mode = 0o600 } });
+    _ = try w.commit(15, &.{.{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600 }});
+    try w.take(&tally);
+    // The same bytes written again within a tick of the clock: the report names the transaction the time
+    // changed in, and the disk shows nothing new.
+    try w.rep(100, write(notes, 10));
+    try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 15, .head = w.n } });
+    _ = try w.commit(16, &.{});
+    try w.take(&tally);
+    try testing.expectEqual(@as(u32, 0), tally.mismatches);
 }
 
 test "facts left out past the last row are said in it" {
