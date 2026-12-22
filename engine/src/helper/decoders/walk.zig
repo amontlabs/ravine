@@ -13,6 +13,9 @@ const std = @import("std");
 const json = @import("json.zig");
 
 pub const key_max = 48;
+/// How many keys of a path keep their text: an envelope and the longest path a map writes
+/// (`rmap/program.zig`, `segments_per_pattern`).
+const kept_keys = 17;
 
 pub const Container = enum {
     object,
@@ -73,6 +76,9 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
         last_key_len: usize = 0,
         last_key_long: bool = false,
         cur_key: Key = unknown_key,
+        /// The texts of the first keys of the path, each kept when its container begins: the key
+        /// of what comes after a container inside it, and of its end.
+        path_keys: [kept_keys]struct { text: [key_max]u8, len: u8, long: bool } = undefined,
         in_string: bool = false,
         /// The bytes being fed, for `captureRaw`.
         bytes: []const u8 = &.{},
@@ -150,8 +156,9 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
             return w.keys[0..w.n_keys];
         }
 
-        /// The text of the last key read, as the document writes it with its escapes resolved.
-        /// Null when it was longer than `key_max`.
+        /// The text of the key the value being told sits under, its own or that of the list it is
+        /// in, as the document writes it with its escapes resolved. Null when it was longer than
+        /// `key_max`, and past `kept_keys` keys for what follows a container.
         pub fn keyText(w: *const Self) ?[]const u8 {
             if (w.last_key_long) return null;
             return w.last_key[0..w.last_key_len];
@@ -197,6 +204,12 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
 
         fn begin(w: *Self, c: Container) void {
             const pushed = w.valueStart();
+            if (pushed and w.n_keys <= kept_keys) {
+                const kept = &w.path_keys[w.n_keys - 1];
+                @memcpy(kept.text[0..w.last_key_len], w.last_key[0..w.last_key_len]);
+                kept.len = @intCast(w.last_key_len);
+                kept.long = w.last_key_long;
+            }
             w.frames[w.depth] = .{ .is_object = c.isObject(), .pushed = pushed, .base = @intCast(w.n_keys) };
             w.depth += 1;
             w.handler.value(w, .{ .begin = c });
@@ -207,9 +220,23 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
                 w.handler.raw(w.bytes[w.capture_from..w.tok.at]);
                 w.capture_depth = 0;
             }
+            w.keyOfContainer();
             w.handler.value(w, .{ .end = c });
             w.depth -= 1;
             if (w.frames[w.depth].pushed) w.n_keys -= 1;
+        }
+
+        /// The container on top ends: its key is the last one read again, for its end and for
+        /// what follows it in the same list.
+        fn keyOfContainer(w: *Self) void {
+            const base = w.frames[w.depth - 1].base;
+            w.last_key_len = 0;
+            w.last_key_long = base > kept_keys;
+            if (base == 0 or base > kept_keys) return;
+            const kept = &w.path_keys[base - 1];
+            @memcpy(w.last_key[0..kept.len], kept.text[0..kept.len]);
+            w.last_key_len = kept.len;
+            w.last_key_long = kept.long;
         }
 
         fn resolveKey(w: *Self, text: []const u8) Key {
@@ -421,4 +448,18 @@ test "capturing raw bytes hands on no empty slice across an empty feed or a fail
     try testing.expectError(error.Syntax, w.feed("!"));
     try testing.expectEqual(@as(usize, 1), h.calls);
     try testing.expectEqual(@as(usize, 0), h.empty);
+}
+
+test "a value's key is the one it sits under, after an object of its list and at a container's end" {
+    const doc = "{\"image_url\":[{\"detail\":\"x\"},\"y\",[{\"z\":1}],2],\"a\":{\"b\":{\"c\":1}}}";
+    for (1..doc.len + 1) |cut| {
+        var h: TestHandler = .{};
+        defer h.deinit();
+        var w = TestHandler.W.init(&h);
+        var at: usize = 0;
+        while (at < doc.len) : (at += cut) try w.feed(doc[at..@min(at + cut, doc.len)]);
+        try w.finish();
+        try testing.expectEqualStrings("image_url image_url detail image_url image_url image_url image_url z image_url image_url image_url image_url " ++
+            "a b c b a ", h.keys.items);
+    }
 }
