@@ -126,6 +126,19 @@ pub fn ownerOf(s: *const Sys, path: [:0]const u8) Owner {
     return .gone;
 }
 
+/// Whether `name` is `prefix` and the hex digits Ravine puts after it, from 1 to 16: what only
+/// looks like one of its names is not its to remove.
+pub fn isMadeName(name: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    const digits = name[prefix.len..];
+    if (digits.len == 0 or digits.len > 16) return false;
+    for (digits) |b| switch (b) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
 /// How long what has no mark is left alone after it last changed: longer than any build runs.
 const unmarked_rest_ns: i128 = std.time.ns_per_day;
 

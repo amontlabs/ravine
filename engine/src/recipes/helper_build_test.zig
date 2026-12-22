@@ -877,6 +877,16 @@ test "the folder and disk of a build whose process was killed are removed by the
         if (dir.ptr == old.ptr) try fixtures.changedAgo(disk, 2 * std.time.s_per_day);
         if (dir.ptr == old.ptr or dir.ptr == recent.ptr) try fixtures.changedAgo(dir, 2 * std.time.s_per_day);
     }
+    // A link of such a name, to a folder that is not a build's.
+    var link_buf: sys.PathBuf = undefined;
+    var target_buf: sys.PathBuf = undefined;
+    var file_buf: sys.PathBuf = undefined;
+    const target = try sys.pathZ(&target_buf, "{s}/elsewhere", .{setup.dataDir()});
+    try sys.mkdirPrivate(target);
+    for ([_][]const u8{ "owner", "precious" }) |name| try fixtures.writeFile(try sys.pathZ(&file_buf, "{s}/{s}", .{ target, name }), "");
+    const link = try sys.pathZ(&link_buf, "{s}/computers/c-00000000000000ee", .{setup.dataDir()});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, link.ptr));
+    defer _ = std.c.unlink(link.ptr);
     var held = (try helper_daemon.lock.tryTake(try sys.pathZ(&bufs[2], "{s}/{s}", .{ runs_on, helper_daemon.lock.file_name }))).?;
     defer held.release();
 
@@ -888,8 +898,9 @@ test "the folder and disk of a build whose process was killed are removed by the
     try testing.expect(fixtures.exists(runs_on));
     try testing.expect(!fixtures.exists(old));
     try testing.expect(fixtures.exists(recent));
-    try testing.expectEqual(@as(usize, 4), try setup.folders());
+    try testing.expect(fixtures.exists(try sys.pathZ(&file_buf, "{s}/precious", .{target})));
+    try testing.expectEqual(@as(usize, 5), try setup.folders());
     try testing.expectEqual(builder.ChildStatus.running, under_way.poll());
     child.killAndWait();
-    try testing.expectEqual(@as(usize, 3), try setup.folders());
+    try testing.expectEqual(@as(usize, 4), try setup.folders());
 }

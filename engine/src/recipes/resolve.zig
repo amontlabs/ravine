@@ -993,8 +993,8 @@ fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) v
     // A run's lock goes last: until then its other files are known for left.
     for ([_]bool{ false, true }) |locks| {
         for (names) |name| {
-            if (!std.mem.startsWith(u8, name, "run-") or std.mem.endsWith(u8, name, run_lock_suffix) != locks) continue;
             const run = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+            if (!store.isMadeName(run, "run-") or std.mem.endsWith(u8, name, run_lock_suffix) != locks) continue;
             var buf: sys.PathBuf = undefined;
             switch (store.ownerOf(s, sys.pathZ(&buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run }) catch continue)) {
                 .held => continue,

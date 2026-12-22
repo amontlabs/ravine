@@ -667,12 +667,12 @@ test "what a resolve that was killed left is removed by the next, and one under 
     const resolve_dir = try sys.pathZ(&resolve_buf, "{s}/recipes/resolve", .{tmp.path()});
     try sys.mkdirPrivate(resolve_dir);
     // As an earlier version leaves them, with no lock beside them: some two days ago, and some of
-    // a resolve it may still run, whose log alone is written now.
-    for ([_][]const u8{ "run-00000000deadbeef.raw", "run-00000000deadbeef.sh", "run-00000000deadbeef.log", "run-00000000feedf00d.raw", "run-00000000feedf00d.log" }, 0..) |name, i| {
+    // a resolve it may still run, whose log alone is written now. One name is no resolve's.
+    for ([_][]const u8{ "run-00000000deadbeef.raw", "run-00000000deadbeef.sh", "run-00000000deadbeef.log", "run-notes.raw", "run-00000000feedf00d.raw", "run-00000000feedf00d.log" }, 0..) |name, i| {
         var buf: sys.PathBuf = undefined;
         const path = try sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name });
         try fixtures.writeFile(path, "left");
-        if (i < 4) try fixtures.changedAgo(path, 2 * std.time.s_per_day);
+        if (i < 5) try fixtures.changedAgo(path, 2 * std.time.s_per_day);
     }
 
     const Nested = struct {
@@ -709,6 +709,6 @@ test "what a resolve that was killed left is removed by the next, and one under 
     try testing.expect(nested.kept);
     const left = try sys.listDir(gpa, resolve_dir);
     defer sys.freeNames(gpa, left);
-    try testing.expectEqual(@as(usize, 2), left.len);
-    for (left) |name| try testing.expect(std.mem.startsWith(u8, name, "run-00000000feedf00d."));
+    try testing.expectEqual(@as(usize, 3), left.len);
+    for (left) |name| try testing.expect(std.mem.startsWith(u8, name, "run-00000000feedf00d.") or std.mem.eql(u8, name, "run-notes.raw"));
 }

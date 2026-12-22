@@ -535,9 +535,12 @@ fn sweepLeft(computers: [:0]const u8) void {
     const names = sys.listDir(gpa, computers) catch return;
     defer sys.freeNames(gpa, names);
     for (names) |name| {
-        if (!std.mem.startsWith(u8, name, "c-")) continue;
+        if (!store.isMadeName(name, "c-")) continue;
         var buf: sys.PathBuf = undefined;
         const dir = sys.pathZ(&buf, "{s}/{s}", .{ computers, name }) catch continue;
+        // Looked at without following a link: what one names is not a build's.
+        const info = sys.stat(dir) catch continue;
+        if (info.kind != .directory or info.uid != sys.geteuid()) continue;
         var mark_buf: sys.PathBuf = undefined;
         const owner = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, owner_file }) catch continue);
         const helper = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper_daemon.lock.file_name }) catch continue);
