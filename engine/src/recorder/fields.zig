@@ -163,7 +163,7 @@ fn value(jw: *json.Stringify, v: Value, how: search.How, w: *Writing, depth: usi
 
 fn text(jw: *json.Stringify, s: []const u8, how: search.How, w: *Writing) Error!void {
     const g = w.guard;
-    const stays = w.stored and !how.escaped and (g.finds(s) catch return error.WriteFailed);
+    const stays = w.stored and !how.escaped and g.finds(s);
     const left = if (stays) null else g.clean(s, how) catch |err| switch (err) {
         error.OutOfMemory => return error.WriteFailed,
     };

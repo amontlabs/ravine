@@ -2841,7 +2841,7 @@ pub const Engine = struct {
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
-                if (host.as_text and !name.escaped) if (guarded) |g| if (try g.finds(name.text)) return self.refuse(.not_allowed);
+                if (host.as_text and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
@@ -7407,6 +7407,51 @@ test "a host whose shown name is longer than the list holds is in the list, cut"
         try std.testing.expect(std.mem.startsWith(u8, host.slice(), "\\xff\\xff") and std.mem.endsWith(u8, host.slice(), end));
     }
     try std.testing.expect(std.mem.endsWith(u8, seen[4].slice(), "a\u{2026}"));
+}
+
+test "an export of a record costs no more memory where a secret's value is a word of the engine's own than where it is nowhere" {
+    const gpa = std.testing.allocator;
+    var used: [2]struct { calls: usize, bytes: usize } = undefined;
+    var sizes: [2]usize = undefined;
+    for ([_][]const u8{ "nowhere-in-it", "computer" }, &used, &sizes) |last, *u, *size| {
+        var counting: std.testing.FailingAllocator = .init(gpa, .{});
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReadsWith(e, gpa, counting.allocator(), &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const scope = try e.rt.recording.scopeFor(1);
+        for (0..200) |i| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "tool_call", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.bufPrint(&buf, "tool=\"bash\";command=\"make -j{d}\";ok=true", .{i}) });
+        }
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        for (0..49) |i| {
+            var buf: [32]u8 = undefined;
+            try e.rt.vault.putSearched(@fromBackingInt(100 + i), try std.fmt.bufPrint(&buf, "a-secret-of-{d}-letters", .{i}));
+        }
+        try e.rt.vault.putSearched(@fromBackingInt(200), last);
+        sim.mkdirDurable("/out");
+        const calls = counting.allocations;
+        const bytes = counting.allocated_bytes;
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .jsonl, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out/r.jsonl") } } }, api.version));
+        try std.testing.expect(e.reply.read == .receipts_export);
+        u.* = .{ .calls = counting.allocations - calls, .bytes = counting.allocated_bytes - bytes };
+        const text = sim.contents("/out/r.jsonl").?;
+        size.* = text.len;
+        try std.testing.expect(std.mem.count(u8, text, "\"computer\"") >= 2 * 200);
+    }
+    try std.testing.expectEqual(sizes[0], sizes[1]);
+    try std.testing.expect(used[1].calls <= 3 * used[0].calls and used[1].bytes <= 3 * used[0].bytes);
 }
 
 /// The ways a program may spell a value it knows in the name of a file or a host, as bytes: some

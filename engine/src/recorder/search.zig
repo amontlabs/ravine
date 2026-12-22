@@ -27,6 +27,9 @@ const Writer = std.Io.Writer;
 /// The longest form of a value: its 4,096 bytes, six each in JSON.
 pub const form_max = 6 * @as(usize, api.SecretValue.capacity);
 
+/// A value found in a text, whole, and what stands in its place.
+pub const Found = struct { start: usize, end: usize, place: api.Placeholder };
+
 /// How a text was made.
 pub const How = struct {
     /// It is a name written escaped (`named`).
@@ -36,6 +39,11 @@ pub const How = struct {
 pub const Guard = struct {
     /// Takes the values out of a text searched as it is.
     filter: json.Filter,
+    /// Whether a text, searched as it is, holds a value. It makes no copy of it.
+    holds_fn: *const fn (ctx: *const anyopaque, text: []const u8) bool,
+    /// The value in a text that starts first, from a place on: the longest of those that start
+    /// there. It reads no further than it must, and makes no copy.
+    first_fn: *const fn (ctx: *const anyopaque, text: []const u8, from: usize) ?Found,
     /// Whether there is nothing to look for now.
     empty_fn: ?*const fn (ctx: *const anyopaque) bool = null,
     /// The key the digests of names are written with (`digestOf`). Without one none is written.
@@ -84,43 +92,14 @@ pub const Guard = struct {
     }
 
     /// Whether `text`, searched as it is and in no other form, holds a value.
-    pub fn finds(g: *const Guard, text: []const u8) error{OutOfMemory}!bool {
-        const left = try g.filter.filter_fn(g.filter.ctx, g.filter.gpa, text) orelse return false;
-        wipeFree(g.filter.gpa, left);
-        return true;
+    pub fn finds(g: *const Guard, text: []const u8) bool {
+        return g.holds_fn(g.filter.ctx, text);
     }
 
     const Span = struct { start: usize, end: usize };
 
-    /// The value in `text` from `from` on that ends first. The filter says only whether a text
-    /// holds one, so its end is where the shortest start that holds one ends, and its beginning
-    /// where the shortest ending of that begins.
-    fn next(g: *const Guard, text: []const u8, from: usize) error{OutOfMemory}!?Span {
-        var none = from;
-        var end = from;
-        var width: usize = 256;
-        while (true) : (width *= 2) {
-            end = @min(text.len, from + width);
-            if (try g.finds(text[from..end])) break;
-            if (end == text.len) return null;
-            none = end;
-        }
-        while (end - none > 1) {
-            const mid = none + (end - none) / 2;
-            if (try g.finds(text[from..mid])) end = mid else none = mid;
-        }
-        var start = from;
-        var past = end;
-        while (past - start > 1) {
-            const mid = start + (past - start) / 2;
-            if (try g.finds(text[mid..end])) start = mid else past = mid;
-        }
-        return .{ .start = start, .end = end };
-    }
-
-    /// What stands in the place of `found`, a value and no more.
-    fn placeholderOf(g: *const Guard, found: []const u8) error{OutOfMemory}![]u8 {
-        return try g.filter.filter_fn(g.filter.ctx, g.filter.gpa, found) orelse try g.filter.gpa.alloc(u8, 0);
+    fn first(g: *const Guard, text: []const u8, from: usize) ?Found {
+        return g.first_fn(g.filter.ctx, text, from);
     }
 
     /// `text` without the values in it, each taken out with the whole units it is in, and with
@@ -131,15 +110,12 @@ pub const Guard = struct {
         errdefer wipeList(gpa, &out);
         var kept: usize = 0;
         var at: usize = 0;
-        while (try g.next(text, at)) |found| {
+        while (g.first(text, at)) |found| {
             while (at + unit.len(text, at) <= found.start) at += unit.len(text, at);
             try out.appendSlice(gpa, text[kept..at]);
             while (at < found.end) at += unit.len(text, at);
             kept = at;
-            if (drop) continue;
-            const place = try g.placeholderOf(text[found.start..found.end]);
-            defer gpa.free(place);
-            try out.appendSlice(gpa, place);
+            if (!drop) try out.appendSlice(gpa, found.place.slice());
         }
         if (kept == 0) return null;
         try out.appendSlice(gpa, text[kept..]);
@@ -164,7 +140,7 @@ pub const Guard = struct {
         var kept: usize = 0;
         var at: usize = 0;
         var written_at: usize = 0;
-        while (try g.next(written, written_at)) |found| {
+        while (g.first(written, written_at)) |found| {
             while (true) {
                 const len = unit.len(text, at);
                 const written_len = jsonLen(text[at..][0..len]);
@@ -179,10 +155,7 @@ pub const Guard = struct {
                 at += len;
             }
             kept = at;
-            if (drop) continue;
-            const place = try g.placeholderOf(written[found.start..found.end]);
-            defer gpa.free(place);
-            try out.appendSlice(gpa, place);
+            if (!drop) try out.appendSlice(gpa, found.place.slice());
         }
         if (kept == 0) return null;
         try out.appendSlice(gpa, text[kept..]);
@@ -393,7 +366,7 @@ pub const LastSearch = struct {
         s.texts.shrinkRetainingCapacity(kept);
     }
 
-    const Cut = struct { start: usize, end: usize, place: []u8 };
+    const Cut = struct { start: usize, end: usize, place: api.Placeholder };
 
     /// Takes the values out of the texts in the first `left.*` bytes held; false when there is
     /// none.
@@ -402,16 +375,15 @@ pub const LastSearch = struct {
         const gpa = g.filter.gpa;
         const held = s.held.items;
         var cuts: std.ArrayList(Cut) = .empty;
-        defer {
-            for (cuts.items) |c| gpa.free(c.place);
-            cuts.deinit(gpa);
-        }
+        defer cuts.deinit(gpa);
         var from: usize = 0;
         // The text looked at, and the whole escape of it reached.
         var i: usize = 0;
         var at: usize = 0;
-        while (try g.next(held[0..left.*], from)) |found| {
-            from = found.end;
+        while (g.first(held[0..left.*], from)) |found| {
+            // One that is all in the words of the engine is passed over; another may start in it
+            // and reach a text.
+            from = found.start + 1;
             var placed = drop;
             while (i < s.texts.items.len and s.texts.items[i].start < found.end) {
                 const t = s.texts.items[i];
@@ -421,12 +393,10 @@ pub const LastSearch = struct {
                 const start = at;
                 while (at < t.end and at < found.end) at += Unit.json.len(text, at);
                 if (at > start) {
-                    try cuts.ensureUnusedCapacity(gpa, 1);
-                    const place = if (placed) try gpa.alloc(u8, 0) else try g.placeholderOf(held[found.start..found.end]);
-                    cuts.appendAssumeCapacity(.{ .start = start, .end = at, .place = place });
+                    try cuts.append(gpa, .{ .start = start, .end = at, .place = if (placed) .{} else found.place });
                     placed = true;
+                    from = @max(from, found.end, at);
                 }
-                from = @max(from, at);
                 if (at < t.end) break;
                 i += 1;
             }
@@ -437,7 +407,7 @@ pub const LastSearch = struct {
         var kept: usize = 0;
         for (cuts.items) |c| {
             try out.appendSlice(gpa, held[kept..c.start]);
-            try out.appendSlice(gpa, c.place);
+            try out.appendSlice(gpa, c.place.slice());
             kept = c.end;
         }
         try out.appendSlice(gpa, held[kept..]);
@@ -462,7 +432,7 @@ pub const LastSearch = struct {
         fn of(m: *Moved, place: usize) usize {
             while (m.cuts.len > 0 and m.cuts[0].end <= place) : (m.cuts = m.cuts[1..]) {
                 m.gone += m.cuts[0].end - m.cuts[0].start;
-                m.come += m.cuts[0].place.len;
+                m.come += m.cuts[0].place.slice().len;
             }
             return place - m.gone + m.come;
         }
@@ -518,3 +488,47 @@ pub fn outside(w: *Writer, from: usize, to: usize) Writer.Error!void {
         },
     };
 }
+
+/// A guard for the tests: the texts it takes out, each with what it puts in its place.
+pub const Words = struct {
+    words: []const struct { []const u8, []const u8 },
+
+    pub fn guard(w: *const Words, gpa: Allocator) Guard {
+        return .{ .filter = .{ .ctx = w, .filter_fn = without, .gpa = gpa }, .holds_fn = holds, .first_fn = first };
+    }
+
+    fn holds(ctx: *const anyopaque, text: []const u8) bool {
+        return first(ctx, text, 0) != null;
+    }
+
+    fn first(ctx: *const anyopaque, text: []const u8, from: usize) ?Found {
+        const w: *const Words = @ptrCast(@alignCast(ctx));
+        var best: ?Found = null;
+        for (w.words) |word| {
+            const at = std.mem.indexOfPos(u8, text, from, word[0]) orelse continue;
+            if (best) |b| if (b.start <= at) continue;
+            best = .{
+                .start = at,
+                .end = at + word[0].len,
+                .place = api.Placeholder.init(word[1]) catch |err| switch (err) {
+                    error.TooLong => unreachable, // the test's own
+                },
+            };
+        }
+        return best;
+    }
+
+    fn without(ctx: *const anyopaque, gpa: Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var at: usize = 0;
+        while (first(ctx, text, at)) |found| {
+            try out.appendSlice(gpa, text[at..found.start]);
+            try out.appendSlice(gpa, found.place.slice());
+            at = found.end;
+        }
+        if (at == 0) return null;
+        try out.appendSlice(gpa, text[at..]);
+        return try out.toOwnedSlice(gpa);
+    }
+};

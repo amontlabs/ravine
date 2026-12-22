@@ -2032,13 +2032,8 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     const ops = sim.ops();
     var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
     defer scope.close();
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
-        }
-    };
-    var log: ScopeLog = .{ .scope = &scope, .guard = .{ .filter = .{ .ctx = &scope, .filter_fn = Hide.filter, .gpa = testing.allocator } } };
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "ravine-secret-1" }} };
+    var log: ScopeLog = .{ .scope = &scope, .guard = words.guard(testing.allocator) };
     var fields: [4096]u8 = undefined;
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     const origin: Origin = .{ .outside_fact = .boundary };
@@ -2060,24 +2055,12 @@ test "counts on a scope: a source's text passes through the filter, and a name t
 }
 
 test "counts on a scope: a secret's value is taken out of a name held as its bytes, or escaped, and the line says the name is escaped" {
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            var changed: ?[]u8 = null;
-            // A value of letters, and one with a byte that is no character and a backslash.
-            for ([_][]const u8{ "hunter2", "k\xfe\\y" }) |value| {
-                const from = changed orelse text;
-                if (std.mem.indexOf(u8, from, value) == null) continue;
-                const to = try std.mem.replaceOwned(u8, gpa, from, value, "PLACE");
-                if (changed) |c| gpa.free(c);
-                changed = to;
-            }
-            return changed;
-        }
-    };
+    // A value of letters, and one with a byte that is no character and a backslash.
+    const words: search.Words = .{ .words = &.{ .{ "hunter2", "PLACE" }, .{ "k\xfe\\y", "PLACE" } } };
     var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator } });
+    try b.open(words.guard(testing.allocator));
     defer b.close();
     const origin: Origin = .{ .outside_fact = .disk_tap };
     try b.c.hello(origin, 1, 1, null, 0);
@@ -2116,12 +2099,7 @@ test "counts on a scope: a secret's value is taken out of a name held as its byt
 }
 
 test "counts on a scope: a digest of a name is written under the recorder's key alone, so names stay apart and no guess of a value can be tried" {
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "PLACE");
-        }
-    };
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "PLACE" }} };
     const plain = struct {
         fn of(name: []const u8) [16]u8 {
             var h: [32]u8 = undefined;
@@ -2143,7 +2121,9 @@ test "counts on a scope: a digest of a name is written under the recorder's key 
         var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
         defer b.sim.deinit();
         b.sim.mkdirDurable("/rec");
-        try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator }, .name_key = if (key.*) |*k| k else null });
+        var guard = words.guard(testing.allocator);
+        if (key.*) |*k| guard.name_key = k;
+        try b.open(guard);
         defer b.close();
         const origin: Origin = .{ .outside_fact = .disk_tap };
         try b.c.hello(origin, 1, 1, null, 0);
@@ -2262,13 +2242,8 @@ test "counts on a scope: a field whose name holds a secret's value is refused, a
     b.* = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
-        }
-    };
-    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator } });
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "ravine-secret-1" }} };
+    try b.open(words.guard(testing.allocator));
     defer b.close();
     const origin: Origin = .{ .outside_fact = .boundary };
     try b.c.hello(origin, 1, 1, null, 0);
@@ -2286,13 +2261,8 @@ test "counts on a scope: a number past 2^63 is a number, too many values are ref
     b.* = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    const Grow = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "ab") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "ab", "ravine-secret-9");
-        }
-    };
-    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator } });
+    const words: search.Words = .{ .words = &.{.{ "ab", "ravine-secret-9" }} };
+    try b.open(words.guard(testing.allocator));
     defer b.close();
     const origin: Origin = .{ .inside_report = .probe };
     try b.c.hello(origin, 1, 1, null, 0);

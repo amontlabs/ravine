@@ -302,6 +302,16 @@ pub const Recording = struct {
         return try vault.redact(gpa, text);
     }
 
+    fn holdsAny(ctx: *const anyopaque, text: []const u8) bool {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.appearsIn(text);
+    }
+
+    fn firstIn(ctx: *const anyopaque, text: []const u8, from: usize) ?recorder.search.Found {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.firstIn(text, from);
+    }
+
     fn holdsNone(ctx: *const anyopaque) bool {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
         return vault.isEmpty();
@@ -317,6 +327,8 @@ pub const Recording = struct {
     pub fn guardIn(self: *const Recording, gpa: std.mem.Allocator) recorder.search.Guard {
         return .{
             .filter = .{ .ctx = self.vault, .filter_fn = withoutValues, .gpa = gpa },
+            .holds_fn = holdsAny,
+            .first_fn = firstIn,
             .empty_fn = holdsNone,
             .name_key = if (self.name_key) |*key| key else null,
         };
