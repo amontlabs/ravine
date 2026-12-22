@@ -185,6 +185,9 @@ const Reader = struct {
             (!line.is_report and receipts.DiskTap.reads(line.kind_name)) or
             (index.added == null and !line.is_report and std.mem.eql(u8, line.kind_name, "computer_added"));
         if (!interesting) {
+            if (!line.is_report and (std.mem.eql(u8, line.kind_name, "file_change") or std.mem.eql(u8, line.kind_name, "disk_gap"))) {
+                if (receipts.DiskTap.sinceOf(line.bytes)) |since| try index.disk.fact(r.gpa, line.at.seq, since);
+            }
             if (index.first_time_ns == null) index.first_time_ns = line.time_ns;
             index.upto = line.at.seq;
             return true;

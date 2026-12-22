@@ -19,6 +19,10 @@ const recorder = @import("recorder");
 const named = recorder.named;
 const search = recorder.search;
 
+test {
+    _ = @import("disk_tap.zig");
+}
+
 const json = io.json;
 const printable = io.printable;
 const Value = std.json.Value;
@@ -137,14 +141,28 @@ pub const Receipt = struct {
     /// The lines after `from_checkpoint`, up to and with `to_checkpoint`; none when they are
     /// handed to a writer by a source of their own, a line at a time.
     lines: []const Line,
-    /// Lines of the disk tap from before `to_checkpoint` are still on their way to the record:
-    /// file changes may be missing, and no gap says so yet.
-    waiting: bool = false,
+    /// File changes may be missing, and no line of the record says so.
+    unsaid: DiskTap.Said = .{},
 };
 
-/// What a receipt says, among its gaps, while `Receipt.waiting`: a gap of unknown size, in the
-/// fields the record's own gaps have.
-pub const waiting_text = "{\"missing\":null,\"cause\":\"not_yet_recorded\"}";
+/// What a receipt says among its gaps for each of `DiskTap.Said`: a gap of unknown size, in the
+/// fields and the words the record's own gaps have.
+pub const waits_text = "{\"missing\":null,\"cause\":\"not_yet_recorded\"}";
+pub const lost_text = "{\"missing\":null,\"cause\":\"source_died\"}";
+
+/// Those texts for `said`, in `buf`.
+pub fn unsaidTexts(said: DiskTap.Said, buf: *[2][]const u8) []const []const u8 {
+    var n: usize = 0;
+    if (said.waits) {
+        buf[n] = waits_text;
+        n += 1;
+    }
+    if (said.lost) {
+        buf[n] = lost_text;
+        n += 1;
+    }
+    return buf[0..n];
+}
 
 pub const BoundsError = error{ UnknownCheckpoint, UnknownReceipt };
 
@@ -261,196 +279,11 @@ pub fn inStretch(l: *const Line, after_seq: u64, from_cuts: *const Cutoffs, end_
     return l.seq > after_seq;
 }
 
-/// What the lines of the disk tap say of a computer's checkpoints, read a line at a time in the
-/// order of its record.
-///
-/// A file change comes to the record by another road than the line of the checkpoint that holds
-/// it, so where its line is says nothing. A disk tap of version `tagged_version` names, in each
-/// line, the checkpoint its change came after (`since`), the newest the disk then held; the
-/// stretch of a checkpoint holds the changes from the checkpoint taken just before it, on the same
-/// computer, up to it. The mark of a moment, a `control` line, goes in before the first line after
-/// that moment: once a mark names a checkpoint or a newer one, every line from before it has come.
-///
-/// A gap names no checkpoint, for nobody read its lines. It may hold lines of any stretch from the
-/// mark before it to the mark after it: up to the moment of that mark when the mark is of the same
-/// count and was put in at once, and past it when the mark says it came `late`, or begins the
-/// count of a helper started later. It is told in each of those stretches: twice is said, never
-/// missing without a word.
-pub const DiskTap = struct {
-    /// The count of the disk tap open now.
-    open: ?struct { count: u64, tagged: bool } = null,
-    /// The process that opened the last count, and the line that opened its first.
-    process: u64 = 0,
-    process_from: u64 = 0,
-    /// The line that opened the first count whose lines name checkpoints; 0 before it.
-    tagged_from: u64 = 0,
-    marks: std.ArrayList(Moment) = .empty,
-    gaps: std.ArrayList(Gap) = .empty,
-    /// The first of `gaps` with no mark after it yet.
-    unsettled: usize = 0,
-
-    /// The version from which a disk tap's lines name checkpoints
-    /// (`helper/runner/managed_record.zig`, `disk_moments_version`).
-    pub const tagged_version = 2;
-    /// What a mark's `control` says.
-    pub const moment_control = "checkpoint_moment";
-
-    /// A mark's line, the checkpoint it names, and the newest named up to it: lines sent again in
-    /// a new count name older ones after newer.
-    const Moment = struct { seq: u64, since: u64, newest: u64 };
-    const Gap = struct {
-        seq: u64,
-        count: u64,
-        tagged: bool,
-        /// The checkpoints the marks before and after it name; no mark after it: null.
-        from: u64,
-        to: ?u64 = null,
-        /// It may hold lines from after the moment of the mark after it.
-        past: bool = false,
-    };
-
-    pub fn deinit(t: *DiskTap, gpa: std.mem.Allocator) void {
-        t.marks.deinit(gpa);
-        t.gaps.deinit(gpa);
-        t.* = .{};
-    }
-
-    /// Whether a line of this kind may say something here: the others need not be read for it.
-    pub fn reads(kind: []const u8) bool {
-        for ([_][]const u8{ "mark", "gap", "control" }) |k| if (std.mem.eql(u8, k, kind)) return true;
-        return false;
-    }
-
-    pub fn take(t: *DiskTap, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
-        if (fromOutside(l, "disk_tap")) {
-            if (!std.mem.eql(u8, l.kind, "control")) return;
-            if (!std.mem.eql(u8, strField(l.object, "control") orelse return, moment_control)) return;
-            const since = intField(l.object, "since") orelse return;
-            const count = (countedOf(l) orelse return).count;
-            const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
-            const newest = if (t.marks.getLastOrNull()) |m| @max(m.newest, since) else since;
-            try t.marks.append(gpa, .{ .seq = l.seq, .since = since, .newest = newest });
-            for (t.gaps.items[t.unsettled..]) |*g| {
-                g.to = since;
-                g.past = late or g.count != count;
-            }
-            t.unsettled = t.gaps.items.len;
-            return;
-        }
-        if (!fromOutside(l, "recorder")) return;
-        const count_o = switch (l.object.get("count") orelse return) {
-            .object => |o| o,
-            else => return,
-        };
-        const count = intField(count_o, "id") orelse return;
-        if (std.mem.eql(u8, l.kind, "gap")) {
-            const o = t.open orelse return;
-            if (o.count != count) return;
-            const from = if (t.marks.getLastOrNull()) |m| m.since else 0;
-            try t.gaps.append(gpa, .{ .seq = l.seq, .count = count, .tagged = o.tagged, .from = from });
-            // A gap of unknown size is its count's end.
-            if (l.object.get("missing")) |v| if (v == .null) {
-                t.open = null;
-            };
-        } else if (std.mem.eql(u8, l.kind, "mark")) {
-            const mark = strField(l.object, "mark") orelse return;
-            if (std.mem.eql(u8, mark, "count_end")) {
-                if (t.open) |o| if (o.count == count) {
-                    t.open = null;
-                };
-            } else if (std.mem.eql(u8, mark, "count_open")) {
-                const who = switch (count_o.get("source") orelse return) {
-                    .object => |o| strField(o, "outside") orelse return,
-                    else => return,
-                };
-                if (!std.mem.eql(u8, who, "disk_tap")) return;
-                const tagged = (intField(l.object, "source_version") orelse 0) >= tagged_version;
-                t.open = .{ .count = count, .tagged = tagged };
-                const process = processOf(l) orelse 0;
-                if (process == 0 or process != t.process) t.process_from = l.seq;
-                t.process = process;
-                if (tagged and t.tagged_from == 0) t.tagged_from = l.seq;
-            }
-        }
-    }
-
-    /// Whether the stretch of checkpoint `to`, whose line is `to_seq`, may hold lines that name
-    /// checkpoints. One whose line came before the first of them is cut as all others are.
-    pub fn cuts(t: *const DiskTap, to_seq: u64) bool {
-        return t.tagged_from != 0 and t.tagged_from < to_seq;
-    }
-
-    /// Whether `l` belongs to the stretch of checkpoint `to`, `before` being the checkpoint taken
-    /// just before it on the same computer, or 0, and `older_seq` the line of the one taken before
-    /// that, or 0; null for a line that is cut as all others are. A line up to that one was made
-    /// before `before` was asked for: it is of no stretch after it. One past the mark that says
-    /// every line has come is a line sent again, which the record holds already.
-    pub fn holds(t: *const DiskTap, l: *const Line, before: u64, older_seq: u64, to: u64) ?bool {
-        if (fromOutside(l, "disk_tap")) {
-            const since = intField(l.object, "since") orelse return null;
-            return since >= before and since < to and t.placed(l, older_seq, to);
-        }
-        const g = t.gapOf(l) orelse return null;
-        if (!g.tagged) return null;
-        if (g.from >= to or !t.placed(l, older_seq, to)) return false;
-        const next = g.to orelse return true;
-        return next > before or (g.past and next == before);
-    }
-
-    fn placed(t: *const DiskTap, l: *const Line, older_seq: u64, to: u64) bool {
-        const settled = t.settledAt(to) orelse return l.seq > older_seq;
-        return l.seq > older_seq and l.seq < settled;
-    }
-
-    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or
-    /// one it says itself.
-    pub fn saysMissing(t: *const DiskTap, l: *const Line) bool {
-        if (std.mem.eql(u8, l.kind, "disk_gap")) return fromOutside(l, "disk_tap");
-        return t.gapOf(l) != null;
-    }
-
-    fn gapOf(t: *const DiskTap, l: *const Line) ?*const Gap {
-        if (!std.mem.eql(u8, l.kind, "gap") or !fromOutside(l, "recorder")) return null;
-        const i = std.sort.binarySearch(Gap, t.gaps.items, l.seq, struct {
-            fn order(seq: u64, g: Gap) std.math.Order {
-                return std.math.order(seq, g.seq);
-            }
-        }.order) orelse return null;
-        return &t.gaps.items[i];
-    }
-
-    /// The first line by which every line of the disk tap from before checkpoint `to` has come;
-    /// null when no mark says so.
-    pub fn settledAt(t: *const DiskTap, to: u64) ?u64 {
-        const i = std.sort.partitionPoint(Moment, t.marks.items, to, struct {
-            fn older(cp: u64, m: Moment) bool {
-                return m.newest < cp;
-            }
-        }.older);
-        return if (i < t.marks.items.len) t.marks.items[i].seq else null;
-    }
-
-    /// Whether lines from before checkpoint `to`, whose line is `to_seq`, may still come with no
-    /// gap to say so: a count is open, of a process that had one before that line, and no mark says
-    /// they have. A helper started later owes nothing from before it.
-    pub fn waits(t: *const DiskTap, to: u64, to_seq: u64) bool {
-        const o = t.open orelse return false;
-        return o.tagged and t.process_from < to_seq and t.settledAt(to) == null;
-    }
-};
-
-/// The process a count's opening names: any number of 64 bits, which JSON's reader gives as text
-/// past what a signed one holds.
-fn processOf(l: *const Line) ?u64 {
-    return switch (l.object.get("process") orelse return null) {
-        .integer => |i| std.math.cast(u64, i),
-        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
-        else => null,
-    };
-}
+/// What a record says of where its file changes belong.
+pub const DiskTap = @import("disk_tap.zig").DiskTap;
 
 /// Whether `l` is a fact seen by `who` from outside the computer.
-fn fromOutside(l: *const Line, who: []const u8) bool {
+pub fn fromOutside(l: *const Line, who: []const u8) bool {
     if (!l.is_fact) return false;
     const source = switch (l.object.get("source") orelse return false) {
         .object => |o| o,
@@ -518,14 +351,20 @@ pub const AlongError = BoundsError || error{ OutOfMemory, Damaged };
 /// says the computer went back to it, up to and with the checkpoint's line. A `from` that is not
 /// on the way, as a sibling fork's, is `UnknownCheckpoint`.
 pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []const Line, all: []const Causal, from: ?u64, to: u64) AlongError!Receipt {
+    return receiptAlongOf(arena, computer, lines, all, from, to, false);
+}
+
+/// `receiptAlong`, `disk_tap` saying whether the computer's helpers have a disk tap
+/// (`DiskTap.expected`).
+pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []const Line, all: []const Causal, from: ?u64, to: u64, disk_tap: bool) AlongError!Receipt {
     const end = causalOf(all, to) orelse return if (from == null) error.UnknownReceipt else error.UnknownCheckpoint;
     const start: ?Causal = if (from) |f|
         causalOf(all, f) orelse return error.UnknownCheckpoint
     else if (end.parent) |p| causalOf(all, p) else null;
     const start_at: ?usize = if (start) |s| s.mark.index else null;
-    var tap: DiskTap = .{};
-    for (lines) |*l| if (DiskTap.reads(l.kind)) try tap.take(arena, l);
-    var waiting = false;
+    var tap: DiskTap = .{ .expected = disk_tap };
+    for (lines) |*l| try tap.take(arena, l);
+    var unsaid: DiskTap.Said = .{};
     var stretches: std.ArrayList([]const Line) = .empty;
     var count: usize = 0;
     var at = end;
@@ -538,30 +377,22 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         const first = @max(after_previous, at.restored_at orelse 0);
         const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
         const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
-        const own = &lines[at.mark.index];
-        if (tap.cuts(own.seq)) {
-            waiting = waiting or tap.waits(at.mark.checkpoint, own.seq);
+        const known = tap.stretchOf(at.mark.checkpoint);
+        if (known) |*s| unsaid.add(tap.said(s));
+        const stretch = known orelse DiskTap.Stretch{ .id = 0, .seq = 0, .before = 0, .restored = false };
+        if (known != null and tap.names()) {
             const older = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
             const by_number = @max(if (cutByNumbers(&from_cuts, &end_cuts)) older else first, at.restored_at orelse 0);
             const after_seq: u64 = if (first == 0) 0 else lines[first - 1].seq;
-            var before: u64 = 0;
-            var before_seq: u64 = 0;
-            var older_seq: u64 = 0;
-            for (all) |c| {
-                if (c.mark.checkpoint >= at.mark.checkpoint) break;
-                older_seq = before_seq;
-                before_seq = lines[c.mark.index].seq;
-                before = c.mark.checkpoint;
-            }
             var kept: std.ArrayList(Line) = .empty;
             for (lines, 0..) |*l, i| {
                 if (i == at.mark.index) continue;
-                const belongs = tap.holds(l, before, older_seq, at.mark.checkpoint) orelse
+                const belongs = tap.holds(l, &stretch) orelse
                     (i >= by_number and i < at.mark.index and inStretch(l, after_seq, &from_cuts, &end_cuts));
                 if (belongs) try kept.append(arena, l.*);
             }
             // Its own line ends it: what came later is from before its moment.
-            try kept.append(arena, own.*);
+            try kept.append(arena, lines[at.mark.index]);
             try stretches.append(arena, kept.items);
             count += kept.items.len;
         } else if (!cutByNumbers(&from_cuts, &end_cuts)) {
@@ -600,7 +431,7 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         .from_time_ns = if (start) |s| s.mark.time_ns else null,
         .to_time_ns = end.mark.time_ns,
         .lines = out,
-        .waiting = waiting,
+        .unsaid = unsaid,
     };
 }
 
@@ -969,11 +800,17 @@ pub fn writeReceiptJsonFrom(jw: *json.Stringify, r: *const Receipt, src: anytype
     try jw.objectField("reports");
     try writeSection(jw, src, .reports);
     // Only while it is so: the gaps above are lines of the record, and no line says this one.
-    if (r.waiting) {
-        try jw.objectField("waiting");
-        try jw.beginWriteRaw();
-        try jw.writer.writeAll(waiting_text);
-        jw.endWriteRaw();
+    var buf: [2][]const u8 = undefined;
+    const unsaid = unsaidTexts(r.unsaid, &buf);
+    if (unsaid.len > 0) {
+        try jw.objectField("unsaid_gaps");
+        try jw.beginArray();
+        for (unsaid) |text| {
+            try jw.beginWriteRaw();
+            try jw.writer.writeAll(text);
+            jw.endWriteRaw();
+        }
+        try jw.endArray();
     }
     try jw.endObject();
 }
@@ -1429,7 +1266,8 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         }
     }
     try writeMdSection(w, &scratch_buf, src, "Gaps in the record", .gaps);
-    if (r.waiting) try w.writeAll("\nLines about files from before this checkpoint are still on their way to the record: file changes may be missing.\n");
+    if (r.unsaid.waits) try w.writeAll("\nLines about files from before this checkpoint are still on their way to the record: file changes may be missing.\n");
+    if (r.unsaid.lost) try w.writeAll("\nThe computer stopped before every line about its files was in the record: file changes may be missing.\n");
     try writeMdSection(w, &scratch_buf, src, "Boundary", .boundary);
     try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
@@ -2219,15 +2057,19 @@ test "a receipt cuts a source's lines at the numbers its checkpoints name, not a
     try std.testing.expectEqual(@as(usize, 6), both.lines.len);
 }
 
-/// The lines a disk tap and the recorder write for it, by what they say: for a test of `DiskTap`.
+/// The lines the engine, the recorder and a disk tap write, by what they say: for a test of
+/// `DiskTap`.
 const TapRow = union(enum) {
+    /// The computer's state, and that a checkpoint was asked for, by itself or with a restore.
+    state: []const u8,
+    ask: []const u8,
     /// A count opened by a process, whose lines name checkpoints or not.
-    open: struct { count: u64, process: []const u8, version: u8 = 2 },
+    open: struct { count: u64, process: []const u8 = "7", version: u8 = 2 },
     end: u64,
     /// A file made, named by a letter, after a checkpoint; null: its line names none.
-    file: struct { count: u64, name: u8, since: ?u64 },
-    moment: struct { count: u64, since: u64, late: bool = false },
-    gap: struct { count: u64, missing: ?u64 },
+    file: struct { count: u64 = 1, name: u8, since: ?u64 },
+    moment: struct { count: u64 = 1, since: u64, late: bool = false },
+    gap: struct { count: u64 = 1, missing: ?u64 },
     taken: struct { id: u64, parent: ?u64 },
     back: u64,
 
@@ -2236,6 +2078,8 @@ const TapRow = union(enum) {
         const by_tap = "{\"outside\":\"disk_tap\"}";
         const by_engine = "{\"engine_event\":1}";
         const source: []const u8, const kind: []const u8, const fields: []const u8 = switch (row) {
+            .state => |s| .{ by_engine, "computer_state", try std.fmt.allocPrint(arena, "\"computer_id\":1,\"state\":\"{s}\"", .{s}) },
+            .ask => |k| .{ by_engine, "operation_started", try std.fmt.allocPrint(arena, "\"op\":1,\"computer_id\":1,\"operation_kind\":\"{s}\"", .{k}) },
             .open => |o| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{s},\"source_version\":{d}", .{ o.count, by_tap, o.process, o.version }) },
             .end => |count| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_end\",\"count\":{{\"id\":{d},\"n\":9}}", .{count}) },
             .file => |f| .{ by_tap, "file_change", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
@@ -2251,109 +2095,268 @@ const TapRow = union(enum) {
     }
 };
 
+const TapCase = struct {
+    what: []const u8,
+    rows: []const TapRow,
+    /// What the receipt of each checkpoint says: its files, `-` for a gap a line says, `!` for one
+    /// no line does, `?` while lines may still come.
+    want: []const []const u8,
+};
+
+const create = "create_checkpoint";
+const restore = "restore_checkpoint";
+
+const tap_cases = [_]TapCase{
+    .{ .what = "lines after the checkpoint's own, from before its moment and from after it", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } }, .{ .file = .{ .name = 'a', .since = 0 } },
+        .{ .moment = .{ .since = 1 } },          .{ .file = .{ .name = 'b', .since = 1 } },  .{ .ask = create },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a", "b?" } },
+    .{ .what = "an ordinary power-off and a start, with a checkpoint of the stopped computer in between: its gap is of that one alone", .rows = &.{
+        .{ .state = "running" },                      .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                           .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .file = .{ .name = 'a', .since = 1 } },    .{ .gap = .{ .missing = null } },           .{ .state = "stopped" },
+        .{ .ask = create },                           .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .state = "starting" },
+        .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 2 } }, .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+        .{ .ask = create },                           .{ .moment = .{ .count = 2, .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "", "a-", "b" } },
+    .{ .what = "a restore of a stopped computer: what its helper lost is of the save alone", .rows = &.{
+        .{ .state = "running" },                      .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                           .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .file = .{ .name = 'a', .since = 1 } },    .{ .gap = .{ .missing = null } },           .{ .state = "stopped" },
+        .{ .state = "restoring" },                    .{ .ask = restore },                        .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .state = "stopped" },                      .{ .back = 1 },                             .{ .state = "starting" },
+        .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 2 } }, .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+        .{ .ask = create },                           .{ .moment = .{ .count = 2, .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "", "a-", "b" } },
+    .{ .what = "a restore of a running computer: what it wrote after the save was put away, and the new helper writes before the engine says it went back", .rows = &.{
+        .{ .state = "running" },                               .{ .open = .{ .count = 1 } },                 .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                                    .{ .moment = .{ .since = 1 } },               .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .file = .{ .name = 'a', .since = 1 } },             .{ .state = "restoring" },                    .{ .ask = restore },
+        .{ .moment = .{ .since = 2 } },                        .{ .taken = .{ .id = 2, .parent = 1 } },      .{ .file = .{ .name = 'x', .since = 2 } },
+        .{ .gap = .{ .missing = null } },                      .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .file = .{ .count = 2, .name = 'b', .since = 2 } }, .{ .state = "running" },                      .{ .back = 1 },
+        .{ .ask = create },                                    .{ .moment = .{ .count = 2, .since = 3 } },   .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "", "a", "b" } },
+    .{ .what = "a count that ended with its helper alive: each later checkpoint says so until it is heard again", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },            .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                      .{ .moment = .{ .since = 1 } },          .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .gap = .{ .missing = null } },        .{ .ask = create },                      .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .ask = create },                      .{ .taken = .{ .id = 3, .parent = 2 } }, .{ .ask = create },
+        .{ .taken = .{ .id = 4, .parent = 3 } },
+    }, .want = &.{ "", "?-", "?-", "?-" } },
+    .{ .what = "the same, heard again: what was lost is of the first alone, and the file comes", .rows = &.{
+        .{ .state = "running" },                    .{ .open = .{ .count = 1 } },                          .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                         .{ .moment = .{ .since = 1 } },                        .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .gap = .{ .missing = null } },           .{ .ask = create },                                    .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .ask = create },                         .{ .taken = .{ .id = 3, .parent = 2 } },               .{ .ask = create },
+        .{ .taken = .{ .id = 4, .parent = 3 } },    .{ .open = .{ .count = 2 } },                          .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .moment = .{ .count = 2, .since = 3 } }, .{ .file = .{ .count = 2, .name = 'a', .since = 3 } }, .{ .moment = .{ .count = 2, .since = 4 } },
+    }, .want = &.{ "", "-", "", "a" } },
+    .{ .what = "the same, and then the computer stopped without it: a gap in each", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },          .{ .gap = .{ .missing = null } },
+        .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } }, .{ .ask = create },                      .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .state = "stopped" },                 .{ .ask = create },                         .{ .taken = .{ .id = 3, .parent = 2 } }, .{ .ask = create },
+        .{ .taken = .{ .id = 4, .parent = 3 } },
+    }, .want = &.{ "-", "-", "-", "" } },
+    .{ .what = "the Mac lost power: the computer is known stopped, its count is still open, and nothing is on its way", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },             .{ .file = .{ .name = 'a', .since = 0 } },
+        .{ .state = "stopped" },                 .{ .ask = create },           .{ .taken = .{ .id = 1, .parent = null } }, .{ .ask = create },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a!", "" } },
+    .{ .what = "the same once the next helper's hello ends that count: its line says it", .rows = &.{
+        .{ .state = "running" },                    .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },             .{ .file = .{ .name = 'a', .since = 0 } },
+        .{ .state = "stopped" },                    .{ .ask = create },           .{ .taken = .{ .id = 1, .parent = null } }, .{ .ask = create },
+        .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .state = "starting" },     .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2, .process = "8" } },
+        .{ .moment = .{ .count = 2, .since = 2 } },
+    }, .want = &.{ "a-", "" } },
+    .{ .what = "a checkpoint of a helper not heard yet", .rows = &.{
+        .{ .state = "running" }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
+    }, .want = &.{"?"} },
+    .{ .what = "the same, heard after: each file is under its own checkpoint", .rows = &.{
+        .{ .state = "running" },        .{ .ask = create },                        .{ .taken = .{ .id = 1, .parent = null } }, .{ .open = .{ .count = 1 } },
+        .{ .moment = .{ .since = 0 } }, .{ .file = .{ .name = 'a', .since = 0 } }, .{ .moment = .{ .since = 1 } },             .{ .file = .{ .name = 'b', .since = 1 } },
+        .{ .ask = create },             .{ .moment = .{ .since = 2 } },            .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a", "b" } },
+    .{ .what = "the same, gone unheard, and the next helper", .rows = &.{
+        .{ .state = "running" },        .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } }, .{ .state = "stopped" },
+        .{ .state = "starting" },       .{ .open = .{ .count = 1 } },            .{ .moment = .{ .since = 1 } },             .{ .file = .{ .name = 'b', .since = 1 } },
+        .{ .ask = create },             .{ .moment = .{ .since = 2 } },          .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .ask = create },
+        .{ .moment = .{ .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "!", "b!", "" } },
+    .{ .what = "a restore of a running computer whose new helper is not heard yet: only what comes after it may still come", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },     .{ .moment = .{ .since = 0 } },
+        .{ .ask = create },                      .{ .moment = .{ .since = 1 } },   .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },               .{ .ask = restore },              .{ .moment = .{ .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } }, .{ .gap = .{ .missing = null } }, .{ .state = "running" },
+        .{ .back = 1 },                          .{ .ask = create },               .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "", "", "?" } },
+    .{ .what = "the same, and the helper from before was never heard either: the new one's first mark says so", .rows = &.{
+        .{ .state = "running" },                      .{ .ask = create },                        .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },                    .{ .ask = restore },                       .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1, .process = "8" } }, .{ .state = "running" },                   .{ .back = 1 },
+        .{ .moment = .{ .since = 2 } },               .{ .file = .{ .name = 'b', .since = 2 } }, .{ .ask = create },
+        .{ .moment = .{ .since = 3 } },               .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "!", "!", "b" } },
+    .{ .what = "the helper from before heard only after the save, its lines read after the computer went back", .rows = &.{
+        .{ .state = "running" },                      .{ .ask = create },                         .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },                    .{ .ask = restore },                        .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } },                 .{ .state = "running" },                    .{ .back = 1 },
+        .{ .moment = .{ .since = 0 } },               .{ .file = .{ .name = 'a', .since = 0 } },  .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 2 } }, .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+        .{ .ask = create },                           .{ .moment = .{ .count = 2, .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "a-", "-", "b" } },
+    .{ .what = "the same, the computer known stopped before that was read, and the new helper never heard: it is a gap too", .rows = &.{
+        .{ .state = "running" },      .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },    .{ .ask = restore },                     .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } }, .{ .state = "stopped" },                 .{ .back = 1 },
+        .{ .ask = create },           .{ .taken = .{ .id = 3, .parent = 1 } }, .{ .moment = .{ .since = 0 } },
+    }, .want = &.{ "!", "!", "!" } },
+    .{ .what = "the helper from before heard only after the save, and the new one before anything the first had said is read: its lines may still come", .rows = &.{
+        .{ .state = "running" },                      .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },                    .{ .ask = restore },                     .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } },                 .{ .state = "running" },                 .{ .back = 1 },
+        .{ .ask = create },                           .{ .taken = .{ .id = 3, .parent = 1 } }, .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2, .process = "8" } },
+    }, .want = &.{ "-", "-", "?" } },
+    .{ .what = "the same, once they have", .rows = &.{
+        .{ .state = "running" },                      .{ .ask = create },                         .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },                    .{ .ask = restore },                        .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } },                 .{ .state = "running" },                    .{ .back = 1 },
+        .{ .ask = create },                           .{ .taken = .{ .id = 3, .parent = 1 } },    .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 2 } }, .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+        .{ .moment = .{ .count = 2, .since = 3 } },
+    }, .want = &.{ "-", "-", "b" } },
+    .{ .what = "both helpers heard before the engine says it went back, and gone with nothing read: each gap is of its own checkpoint", .rows = &.{
+        .{ .state = "running" },      .{ .ask = create },               .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },    .{ .ask = restore },              .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } }, .{ .gap = .{ .missing = null } }, .{ .open = .{ .count = 2, .process = "8" } },
+        .{ .state = "running" },      .{ .back = 1 },                   .{ .end = 2 },
+        .{ .state = "stopped" },      .{ .ask = create },               .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "-", "-", "" } },
+    .{ .what = "a gap after the mark of a checkpoint, both read before the engine's line that asks for it: it is of the next one", .rows = &.{
+        .{ .state = "running" },        .{ .open = .{ .count = 1 } },            .{ .moment = .{ .since = 0 } },             .{ .moment = .{ .since = 1 } },
+        .{ .gap = .{ .missing = 2 } },  .{ .ask = create },                      .{ .taken = .{ .id = 1, .parent = null } }, .{ .ask = create },
+        .{ .moment = .{ .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "", "-" } },
+    .{ .what = "the helper from before never heard, and the new one's first mark read before the engine says it went back: that one is heard", .rows = &.{
+        .{ .state = "running" },      .{ .ask = create },                        .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .state = "restoring" },    .{ .ask = restore },                       .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 2 } },            .{ .state = "running" },
+        .{ .back = 1 },               .{ .file = .{ .name = 'b', .since = 2 } }, .{ .end = 1 },
+        .{ .state = "stopped" },      .{ .ask = create },                        .{ .taken = .{ .id = 3, .parent = 1 } },
+    }, .want = &.{ "!", "!", "b" } },
+    .{ .what = "a gap up to a mark put in at the moment is of the span before it alone; one up to a mark that came late is of both", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } }, .{ .ask = create },                      .{ .gap = .{ .missing = 3 } },
+        .{ .moment = .{ .since = 1 } },          .{ .taken = .{ .id = 1, .parent = null } }, .{ .ask = create },             .{ .gap = .{ .missing = 3 } },           .{ .moment = .{ .since = 2, .late = true } },
+        .{ .taken = .{ .id = 2, .parent = 1 } }, .{ .ask = create },                         .{ .moment = .{ .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "-", "-", "-" } },
+    .{ .what = "a helper that died as a checkpoint was being taken may have made the moment first: both say so", .rows = &.{
+        .{ .state = "running" },                    .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },          .{ .ask = create },                           .{ .gap = .{ .missing = null } },
+        .{ .taken = .{ .id = 1, .parent = null } }, .{ .state = "stopped" },                    .{ .state = "starting" },                .{ .open = .{ .count = 2, .process = "8" } }, .{ .moment = .{ .count = 2, .since = 1 } },
+        .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } }, .{ .ask = create },                           .{ .moment = .{ .count = 2, .since = 3 } },
+        .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "-", "-", "" } },
+    .{ .what = "a helper from before its lines named checkpoints: by their places, as they always were", .rows = &.{
+        .{ .state = "running" },                      .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .file = .{ .name = 'a', .since = null } }, .{ .gap = .{ .missing = 2 } },              .{ .ask = create }, .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "", "a-" } },
+    .{ .what = "a helper updated between two checkpoints", .rows = &.{
+        .{ .state = "running" },                                         .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create },                                    .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .file = .{ .name = 'a', .since = null } },                    .{ .end = 1 },                              .{ .state = "stopped" },                               .{ .state = "starting" },
+        .{ .open = .{ .count = 2, .process = "18446744073709551615" } }, .{ .moment = .{ .count = 2, .since = 1 } }, .{ .file = .{ .count = 2, .name = 'b', .since = 1 } }, .{ .ask = create },
+        .{ .moment = .{ .count = 2, .since = 2 } },                      .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "", "ab" } },
+};
+
+/// What the receipt from `from`, or from its parent, to `id` says of `rows`, as `TapCase.want`.
+fn tapSays(arena: std.mem.Allocator, rows: []const TapRow, from: ?u64, id: u64) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (rows, 1..) |row, seq| try text.appendSlice(arena, try row.write(arena, seq));
+    const lines = try parseLines(arena, text.items);
+    const r = try receiptAlongOf(arena, "c1", lines, try causalMarks(arena, lines), from, id, true);
+    var said: std.ArrayList(u8) = .empty;
+    for (r.lines) |*l| if (strField(l.object, "path")) |path| try said.appendSlice(arena, path);
+    if (r.unsaid.lost) try said.append(arena, '!');
+    if (r.unsaid.waits) try said.append(arena, '?');
+    for (r.lines) |*l| if (std.mem.eql(u8, l.kind, "gap")) try said.append(arena, '-');
+    // Its own line is the last.
+    try std.testing.expectEqual(id, intField(r.lines[r.lines.len - 1].object, "checkpoint").?);
+    // The exports say what no line does, and only then.
+    const md = try render(arena, &r, .markdown, false, false);
+    try std.testing.expectEqual(r.unsaid.waits, std.mem.indexOf(u8, md, "still on their way to the record") != null);
+    try std.testing.expectEqual(r.unsaid.lost, std.mem.indexOf(u8, md, "stopped before every line about its files was in the record") != null);
+    const jsonl = try render(arena, &r, .jsonl, false, false);
+    try std.testing.expectEqual(r.unsaid.waits or r.unsaid.lost, std.mem.indexOf(u8, jsonl, ",\"unsaid_gaps\":[{\"missing\":null,\"cause\":\"") != null);
+    return said.items;
+}
+
 test "a checkpoint's receipt holds the files made in its span wherever their lines are, and says a gap wherever one may be" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // A process's id is any number of 64 bits.
-    const p1 = "18446744073709551615";
-    const p2 = "7";
-    // What each receipt says: its files, `-` for a gap, and `?` while lines may still come.
-    const cases = [_]struct { rows: []const TapRow, want: []const []const u8 }{
-        .{
-            .rows = &.{
-                // Lines after the checkpoint's own: before its moment, and after it.
-                .{ .open = .{ .count = 1, .process = p1 } }, .{ .moment = .{ .count = 1, .since = 0 } },
-                .{ .taken = .{ .id = 1, .parent = null } },  .{ .file = .{ .count = 1, .name = 'a', .since = 0 } },
-                .{ .moment = .{ .count = 1, .since = 1 } },  .{ .file = .{ .count = 1, .name = 'b', .since = 1 } },
-                .{ .taken = .{ .id = 2, .parent = 1 } },
-            },
-            .want = &.{ "a", "b?" },
-        },
-        // After a restore, what was made since the checkpoint it saved, though before the line
-        // that says the computer went back.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } },           .{ .moment = .{ .count = 1, .since = 0 } },
-            .{ .taken = .{ .id = 1, .parent = null } },            .{ .moment = .{ .count = 1, .since = 1 } },
-            .{ .file = .{ .count = 1, .name = 'a', .since = 1 } }, .{ .end = 1 },
-            .{ .taken = .{ .id = 2, .parent = 1 } },               .{ .open = .{ .count = 2, .process = p2 } },
-            .{ .moment = .{ .count = 2, .since = 2 } },            .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
-            .{ .back = 1 },                                        .{ .moment = .{ .count = 2, .since = 3 } },
-            .{ .taken = .{ .id = 3, .parent = 1 } },
-        }, .want = &.{ "", "a", "b" } },
-        // A gap up to a mark put in at the moment is of the span before it alone; one up to a
-        // mark that came late is of both.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } },              .{ .moment = .{ .count = 1, .since = 0 } },
-            .{ .gap = .{ .count = 1, .missing = 3 } },                .{ .moment = .{ .count = 1, .since = 1 } },
-            .{ .taken = .{ .id = 1, .parent = null } },               .{ .gap = .{ .count = 1, .missing = 3 } },
-            .{ .moment = .{ .count = 1, .since = 2, .late = true } }, .{ .taken = .{ .id = 2, .parent = 1 } },
-            .{ .moment = .{ .count = 1, .since = 3 } },               .{ .taken = .{ .id = 3, .parent = 2 } },
-        }, .want = &.{ "-", "-", "-" } },
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } }, .{ .moment = .{ .count = 1, .since = 0 } },
-            .{ .gap = .{ .count = 1, .missing = 3 } },   .{ .moment = .{ .count = 1, .since = 1 } },
-            .{ .taken = .{ .id = 1, .parent = null } },  .{ .moment = .{ .count = 1, .since = 2 } },
-            .{ .taken = .{ .id = 2, .parent = 1 } },
-        }, .want = &.{ "-", "" } },
-        // A helper that died may have made the moment first; the one after it says where the disk
-        // was, and no span begun later is said to miss anything.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } },  .{ .moment = .{ .count = 1, .since = 0 } },
-            .{ .gap = .{ .count = 1, .missing = null } }, .{ .taken = .{ .id = 1, .parent = null } },
-            .{ .open = .{ .count = 2, .process = p2 } },  .{ .moment = .{ .count = 2, .since = 1 } },
-            .{ .moment = .{ .count = 2, .since = 2 } },   .{ .taken = .{ .id = 2, .parent = 1 } },
-            .{ .moment = .{ .count = 2, .since = 3 } },   .{ .taken = .{ .id = 3, .parent = 2 } },
-        }, .want = &.{ "-", "-", "" } },
-        // Lines the recorder held and did not acknowledge come again in a new count.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } },           .{ .moment = .{ .count = 1, .since = 0 } },
-            .{ .file = .{ .count = 1, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 1, .since = 1 } },
-            .{ .taken = .{ .id = 1, .parent = null } },            .{ .taken = .{ .id = 2, .parent = 1 } },
-            .{ .gap = .{ .count = 1, .missing = null } },          .{ .open = .{ .count = 2, .process = p1 } },
-            .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } },
-        }, .want = &.{ "a", "-?" } },
-        // The same process still owes lines in its new count; another owes none.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } }, .{ .taken = .{ .id = 1, .parent = null } },
-            .{ .taken = .{ .id = 2, .parent = 1 } },     .{ .gap = .{ .count = 1, .missing = null } },
-            .{ .open = .{ .count = 2, .process = p1 } }, .{ .moment = .{ .count = 2, .since = 0 } },
-        }, .want = &.{ "-?", "?" } },
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1 } }, .{ .end = 1 },
-            .{ .taken = .{ .id = 1, .parent = null } },  .{ .taken = .{ .id = 2, .parent = 1 } },
-            .{ .open = .{ .count = 2, .process = p2 } },
-        }, .want = &.{ "", "" } },
-        // A helper from before its lines named checkpoints: by their places, as they always were.
-        .{ .rows = &.{
-            .{ .open = .{ .count = 1, .process = p1, .version = 1 } }, .{ .taken = .{ .id = 1, .parent = null } },
-            .{ .file = .{ .count = 1, .name = 'a', .since = null } },  .{ .gap = .{ .count = 1, .missing = 2 } },
-            .{ .taken = .{ .id = 2, .parent = 1 } },
-        }, .want = &.{ "", "a-" } },
+    var failed: usize = 0;
+    for (tap_cases) |case| for (case.want, 1..) |want, id| {
+        _ = arena_state.reset(.retain_capacity);
+        const got = try tapSays(arena_state.allocator(), case.rows, null, id);
+        if (std.mem.eql(u8, want, got)) continue;
+        std.debug.print("{s}\n  checkpoint {d} says \"{s}\", wanted \"{s}\"\n", .{ case.what, id, got, want });
+        failed += 1;
     };
-    for (cases, 0..) |case, n| {
-        var text: std.ArrayList(u8) = .empty;
-        for (case.rows, 1..) |row, seq| try text.appendSlice(arena, try row.write(arena, seq));
-        const lines = try parseLines(arena, text.items);
-        const all = try causalMarks(arena, lines);
-        for (case.want, 1..) |want, id| {
-            const r = try receiptAlong(arena, "c1", lines, all, null, id);
-            var said: std.ArrayList(u8) = .empty;
-            for (r.lines) |*l| {
-                if (strField(l.object, "path")) |path| try said.appendSlice(arena, path);
-                if (std.mem.eql(u8, l.kind, "gap")) try said.append(arena, '-');
-            }
-            if (r.waiting) try said.append(arena, '?');
-            errdefer std.debug.print("case {d}, checkpoint {d}\n", .{ n, id });
-            try std.testing.expectEqualStrings(want, said.items);
-            // Its own line is the last.
-            try std.testing.expectEqual(id, intField(r.lines[r.lines.len - 1].object, "checkpoint").?);
-            // While lines may still come, the exports say so, and only then.
-            const md = try render(arena, &r, .markdown, false, false);
-            try std.testing.expectEqual(r.waiting, std.mem.indexOf(u8, md, "still on their way to the record") != null);
-            const jsonl = try render(arena, &r, .jsonl, false, false);
-            try std.testing.expectEqual(r.waiting, std.mem.indexOf(u8, jsonl, ",\"waiting\":" ++ waiting_text ++ "}") != null);
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "a file named after a checkpoint is in the receipt of the next one and in no other, in whatever order the lines came" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(6);
+    const random = prng.random();
+    for (0..200) |round| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        // Checkpoints 1 to 4 in their order, one count, and its lines anywhere among them.
+        var rows: std.ArrayList(TapRow) = .empty;
+        try rows.appendSlice(arena, &.{ .{ .state = "running" }, .{ .open = .{ .count = 1 } } });
+        for (1..5) |id| try rows.appendSlice(arena, &.{ .{ .ask = create }, .{ .taken = .{ .id = id, .parent = if (id == 1) null else id - 1 } } });
+        for (0..4) |since| {
+            try rows.insert(arena, random.intRangeAtMost(usize, 2, rows.items.len), .{ .moment = .{ .since = since } });
+            try rows.insert(arena, random.intRangeAtMost(usize, 2, rows.items.len), .{ .file = .{ .name = @intCast('a' + since), .since = since } });
         }
+        for (1..5) |id| {
+            const said = try tapSays(arena, rows.items, null, id);
+            errdefer std.debug.print("round {d}, checkpoint {d}\n", .{ round, id });
+            try std.testing.expectEqual(@as(u8, @intCast('a' + id - 1)), if (said.len > 0) said[0] else 0);
+            for (said[1..]) |c| try std.testing.expect(!std.ascii.isLower(c));
+        }
+    }
+}
+
+test "a receipt of an ordinary span has the lines it had before the disk tap's lines named checkpoints, and no mark of a moment" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = [_]TapRow{
+        .{ .state = "running" },                      .{ .open = .{ .count = 1, .version = 1 } }, .{ .file = .{ .name = 'a', .since = null } },
+        .{ .ask = create },                           .{ .taken = .{ .id = 1, .parent = null } }, .{ .file = .{ .name = 'b', .since = null } },
+        .{ .file = .{ .name = 'c', .since = null } }, .{ .ask = create },                         .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .file = .{ .name = 'd', .since = null } },
+    };
+    const now = [_]TapRow{
+        .{ .state = "running" },                   .{ .open = .{ .count = 1 } },   .{ .moment = .{ .since = 0 } },             .{ .file = .{ .name = 'a', .since = 0 } },
+        .{ .ask = create },                        .{ .moment = .{ .since = 1 } }, .{ .taken = .{ .id = 1, .parent = null } }, .{ .file = .{ .name = 'b', .since = 1 } },
+        .{ .file = .{ .name = 'c', .since = 1 } }, .{ .ask = create },             .{ .moment = .{ .since = 2 } },             .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .file = .{ .name = 'd', .since = 2 } },
+    };
+    for (1..3) |id| {
+        var lists: [2]std.ArrayList(u8) = .{ .empty, .empty };
+        for ([_][]const TapRow{ &before, &now }, &lists) |rows, *list| {
+            var text: std.ArrayList(u8) = .empty;
+            for (rows, 1..) |row, seq| try text.appendSlice(arena, try row.write(arena, seq));
+            const lines = try parseLines(arena, text.items);
+            const r = try receiptAlongOf(arena, "c1", lines, try causalMarks(arena, lines), null, id, true);
+            for (r.lines) |*l| try list.print(arena, "{s} {s}\n", .{ l.kind, strField(l.object, "path") orelse "" });
+        }
+        try std.testing.expectEqualStrings(lists[0].items, lists[1].items);
     }
 }
 

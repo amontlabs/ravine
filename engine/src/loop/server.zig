@@ -2670,7 +2670,7 @@ pub const Engine = struct {
         const index = self.indexes.get(@backingInt(computer)) orelse made: {
             try self.indexes.ensureUnusedCapacity(self.gpa, 1);
             const made = try self.gpa.create(receipt_index.Index);
-            made.* = .{};
+            made.* = .{ .disk = .{ .expected = self.opts.driver.supports_diff } };
             self.indexes.putAssumeCapacityNoClobber(@backingInt(computer), made);
             break :made made;
         };
@@ -3109,7 +3109,7 @@ pub const Engine = struct {
     }
 
     /// What the record is missing of the files that changed on the ways of a diff
-    /// (`api.diff_gaps`): that lines are still to come, then each gap of the disk tap, oldest
+    /// (`api.diff_gaps`): what no line of the record says, then each gap of the disk tap, oldest
     /// first, as a receipt says it.
     fn diffGaps(self: *Engine, d: *const api.Diff) RecordError!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -3132,10 +3132,9 @@ pub const Engine = struct {
             .title = .{},
         }, .facts = .{} } } };
         const out = &self.reply.read.receipts_get;
-        for (ways) |pieces| if (anyWaits(pieces)) {
-            putFact(out, .gap, receipts.waiting_text);
-            break;
-        };
+        var unsaid: receipts.DiskTap.Said = .{};
+        for (ways) |pieces| unsaid.add(unsaidOf(pieces));
+        putUnsaid(out, unsaid);
         for (ways) |pieces| {
             var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.gaps) };
             defer src.deinit();
@@ -3429,22 +3428,21 @@ pub const Engine = struct {
     /// with `cut`, for a checkpoint that names cutoffs of its sources' counts, those read from
     /// `cut.look_after`, one stretch further back and never across a restore, that
     /// `receipts.inStretch` keeps, by the cutoffs the lines at `cut.end` and `cut.from` name.
-    /// With `disk`, for a checkpoint whose disk tap's lines name checkpoints, those lines are the
-    /// ones `receipts.DiskTap` keeps, read from `disk.after` to `disk.upto`: they come before or
-    /// after the checkpoint's own line, `disk.end`, which a piece after this one holds.
+    /// With `disk`, once lines of the computer's disk tap name checkpoints, those lines and the
+    /// tap's gaps are the ones `receipts.DiskTap` keeps for the stretch, read from `disk.after` to
+    /// `disk.upto`: they come before or after the checkpoint's own line, which a piece after this
+    /// one holds. `unsaid`: what the stretch says that no line does.
     const Piece = struct {
         p: Indexed,
         after: u64,
         upto: u64,
         cut: ?struct { look_after: u64, end: recorder.Located, from: ?recorder.Located } = null,
         disk: ?struct {
+            stretch: receipts.DiskTap.Stretch,
             after: u64,
             upto: u64,
-            end: u64,
-            /// The checkpoint the stretch ends at, and the one taken just before it, or 0.
-            checkpoint: u64,
-            before: u64,
         } = null,
+        unsaid: receipts.DiskTap.Said = .{},
 
         fn placedAfter(pc: *const Piece) u64 {
             return if (pc.cut) |c| c.look_after else pc.after;
@@ -3466,18 +3464,12 @@ pub const Engine = struct {
 
         /// Whether `l`, a line read for the piece, is of it; the cutoffs are those `cut` names.
         fn holds(pc: *const Piece, l: *const receipts.Line, from_cuts: *const receipts.Cutoffs, end_cuts: *const receipts.Cutoffs) bool {
-            if (pc.disk) |d| {
-                if (l.seq == d.end) return false;
-                if (pc.p.index.disk.holds(l, d.before, d.after, d.checkpoint)) |held| return held;
+            if (pc.disk) |*d| {
+                if (l.seq == d.stretch.seq) return false;
+                if (pc.p.index.disk.holds(l, &d.stretch)) |held| return held;
                 if (l.seq <= pc.placedAfter() or l.seq > pc.upto) return false;
             }
             return receipts.inStretch(l, pc.after, from_cuts, end_cuts);
-        }
-
-        /// Whether lines of the disk tap from before the piece's checkpoint may still come.
-        fn waits(pc: *const Piece) bool {
-            const d = pc.disk orelse return false;
-            return pc.p.index.disk.waits(d.checkpoint, d.end);
         }
     };
 
@@ -3498,42 +3490,30 @@ pub const Engine = struct {
             // Skip reading checkpoint lines from disk when neither boundary carries source cutoffs.
             const has_cut = end.has_cutoffs or (if (previous) |pv| pv.has_cutoffs else false);
             const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
-            const tagged = p.index.disk.cuts(end.at.seq);
-            if (has_cut or tagged) {
+            const tap = &p.index.disk;
+            const stretch = tap.stretchOf(end.checkpoint);
+            const unsaid: receipts.DiskTap.Said = if (stretch) |*s| tap.said(s) else .{};
+            if (has_cut or (stretch != null and tap.names())) {
                 const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
-                var piece: Piece = .{ .p = p.*, .after = after, .upto = end.at.seq };
+                var piece: Piece = .{ .p = p.*, .after = after, .upto = end.at.seq, .unsaid = unsaid };
                 if (has_cut) piece.cut = .{
                     .look_after = @max(before_previous, end.restored_at -| 1),
                     .end = end.at,
                     .from = if (previous) |pv| pv.at else null,
                 };
-                if (tagged) {
-                    // The checkpoints taken before this one, whatever its parent: a change after
-                    // a restore comes after the checkpoint the restore saved. A line from after
-                    // the newer of the two was written after the line of the older.
-                    var before: ?receipt_index.Taken = null;
-                    var older: ?receipt_index.Taken = null;
-                    for (p.taken()) |t| {
-                        if (t.checkpoint >= end.checkpoint) break;
-                        older = before;
-                        before = t;
-                    }
-                    piece.disk = .{
-                        .after = if (older) |o| o.at.seq else 0,
-                        .upto = p.index.disk.settledAt(end.checkpoint) orelse p.index.upto,
-                        .end = end.at.seq,
-                        .checkpoint = end.checkpoint,
-                        .before = if (before) |b| b.checkpoint else 0,
-                    };
+                if (stretch) |*s| if (tap.names()) {
+                    const w = tap.window(s) orelse .{ after, after };
+                    piece.disk = .{ .stretch = s.*, .after = w[0], .upto = w[1] };
                     // The stretch ends with the checkpoint's own line.
                     try pieces.append(arena, .{ .p = p.*, .after = end.at.seq - 1, .upto = end.at.seq });
-                }
+                };
                 try pieces.append(arena, piece);
             } else if (last != null and last.?.after == end.at.seq and !last.?.sifts()) {
                 // Adjacent stretches share one record read.
                 last.?.after = after;
+                last.?.unsaid.add(unsaid);
             } else {
-                try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq });
+                try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .unsaid = unsaid });
             }
             end = previous orelse break;
         }
@@ -3599,13 +3579,14 @@ pub const Engine = struct {
             .from_time_ns = if (from) |f| f.time_ns else null,
             .to_time_ns = to.time_ns,
             .lines = lines,
-            .waiting = anyWaits(pieces),
+            .unsaid = unsaidOf(pieces),
         } };
     }
 
-    fn anyWaits(pieces: []const Piece) bool {
-        for (pieces) |*pc| if (pc.waits()) return true;
-        return false;
+    fn unsaidOf(pieces: []const Piece) receipts.DiskTap.Said {
+        var out: receipts.DiskTap.Said = .{};
+        for (pieces) |*pc| out.add(pc.unsaid);
+        return out;
     }
 
     /// The receipt from `b.from` to `b.to`, a checkpoint taken of `b.computer`. `from` is taken
@@ -3787,12 +3768,17 @@ pub const Engine = struct {
         const guarded = if (held) |*g| g else null;
         const out = &self.reply.read.receipts_get;
         // First, so that no flood of facts leaves it out.
-        if (r.waiting) putFact(out, .gap, receipts.waiting_text);
+        putUnsaid(out, r.unsaid);
         for (r.lines) |*l| {
             const kind = factKind(l) orelse continue;
             if (out.facts.isFull()) out.omitted_facts +|= 1 else putFact(out, kind, try receipts.factText(arena, l, guarded));
         }
         return .reply;
+    }
+
+    fn putUnsaid(out: *api.Receipt, said: receipts.DiskTap.Said) void {
+        var buf: [2][]const u8 = undefined;
+        for (receipts.unsaidTexts(said, &buf)) |text| putFact(out, .gap, text);
     }
 
     /// One more fact of a receipt with room for it, its text cut to fit where a character ends.
