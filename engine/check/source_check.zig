@@ -3350,7 +3350,6 @@ const control_file = "src/helper/daemon/control.zig";
 /// fails once one is sent, or is gone, so the list only shrinks.
 const unsent_quarantine = [_]struct { name: []const u8, reason: []const u8 }{
     .{ .name = "register_launch", .reason = "the engine does not register a run's launch token with the helper's matcher yet (`B15`)" },
-    .{ .name = "open_keyed_preview", .reason = "the engine still opens a preview with `open_preview`, which has no key; it asks for this one once the app's preview window gives the key" },
 };
 
 /// What the check of what ships found: the problems, and the rows of a quarantine that no longer
