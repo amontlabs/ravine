@@ -7,8 +7,8 @@
 //!
 //! Each write is judged by the rule of the protocol's model (`JournalTrust`): what a disk is worth
 //! is what it holds once its log is written back. A write that changes what a block is worth, or
-//! puts in its place what the log does not, is said as it is told, as a fact of the block or as a gap,
-//! unless what was said last of the block is what it holds now. A name believed is one that the log, the
+//! puts in its place what the log does not, is said as it is told, as a fact of the block or a gap that
+//! names it, or as a gap of the log, unless what was said last of the block is what it holds now. A name believed is one that the log, the
 //! block's place or the kernel's memory has. And once root is done, every name is known again.
 
 const std = @import("std");
@@ -150,7 +150,15 @@ const World = struct {
     fn emit(ctx: *anyopaque, e: observer.Event) void {
         const w: *World = @ptrCast(@alignCast(ctx));
         switch (e) {
-            .gap => w.gap = true,
+            .gap => |g| switch (g.reason) {
+                // It names the block, and is of no other.
+                .metadata_outside_journal => if (g.block < blocks) {
+                    w.said[@intCast(g.block)] = true;
+                },
+                // Nothing is missing, so it stands for no change.
+                .written_back => {},
+                else => w.gap = true,
+            },
             .fact => |f| {
                 // An inode taken into use is made anew, and what is said of its blocks is said of all of them:
                 // the names of a directory made follow.
