@@ -120,13 +120,18 @@ fn regularFile(fd: Fd, append: bool) OpenError!Fd {
 }
 
 pub fn openDir(path: [:0]const u8) OpenError!Fd {
-    return openDirAs(path, false);
+    return openDirAs(c.AT.FDCWD, path, false);
 }
 
-fn openDirAs(path: [:0]const u8, follow: bool) OpenError!Fd {
+/// Opens the directory `name` of the directory `dir`, which is no link.
+fn openDirUnder(dir: Fd, name: [:0]const u8) OpenError!Fd {
+    return openDirAs(dir, name, false);
+}
+
+fn openDirAs(dir: Fd, path: [:0]const u8, follow: bool) OpenError!Fd {
     const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = !follow };
     while (true) {
-        const rc = c.open(path.ptr, flags, @as(c.mode_t, 0));
+        const rc = c.openat(dir, path.ptr, flags, @as(c.mode_t, 0));
         if (rc >= 0) return rc;
         switch (errnoOf(rc)) {
             .INTR => continue,
@@ -283,7 +288,7 @@ pub fn flush(fd: Fd) WriteError!void {
 /// Makes the entries of a directory durable, after a file in it was made, renamed or removed.
 pub fn flushDir(path: [:0]const u8) WriteError!void {
     // The names it flushes were written through the same path, a link at its end followed.
-    const fd = openDirAs(path, true) catch |err| switch (err) {
+    const fd = openDirAs(c.AT.FDCWD, path, true) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
     };
     defer close(fd);
@@ -347,21 +352,24 @@ const Stat = struct {
 
 /// The size of a file is never negative: a stat that says so is refused, never read as empty.
 fn infoOf(st: Stat) error{BadSize}!Info {
-    const kind: Info.Kind = switch (st.mode & c.S.IFMT) {
-        c.S.IFREG => .file,
-        c.S.IFDIR => .directory,
-        c.S.IFSOCK => .socket,
-        c.S.IFLNK => .symlink,
-        else => .other,
-    };
     return .{
         .dev = st.dev,
         .ino = st.ino,
         .uid = st.uid,
         .mode = st.mode & 0o7777,
         .size = std.math.cast(u64, st.size) orelse return error.BadSize,
-        .kind = kind,
+        .kind = kindOf(st.mode),
         .mtime_ns = st.mtime_ns,
+    };
+}
+
+fn kindOf(mode: u32) Info.Kind {
+    return switch (mode & c.S.IFMT) {
+        c.S.IFREG => .file,
+        c.S.IFDIR => .directory,
+        c.S.IFSOCK => .socket,
+        c.S.IFLNK => .symlink,
+        else => .other,
     };
 }
 
@@ -689,39 +697,72 @@ pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c
 pub const RemoveTreeError = error{ WriteFailed, NameTooLong, OutOfMemory };
 
 /// Removes directory `path` and everything under it up to `depth` nested subdirectories.
-/// Missing `path` is not an error; symlinks are unlinked without following, `path` itself too.
+/// Missing `path` is not an error; symlinks are unlinked without following, `path` itself too, with
+/// a slash at its end or without. Each directory is opened once, and what is in it is removed under
+/// that descriptor: one swapped for a link meanwhile is never gone through.
 pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) RemoveTreeError!void {
-    // Reading a directory follows a link at the end of its path.
-    const top = stat(path) catch |err| switch (err) {
+    var buf: PathBuf = undefined;
+    const top = try pathZ(&buf, "{s}", .{std.mem.trimEnd(u8, path, "/")});
+    if (top.len == 0) return error.WriteFailed;
+    switch (try kindUnder(c.AT.FDCWD, top) orelse return) {
+        .directory => try removeDirUnder(gpa, c.AT.FDCWD, top, depth),
+        .symlink => try unlinkUnder(c.AT.FDCWD, top, 0),
+        .file, .socket, .other => return error.WriteFailed,
+    }
+}
+
+/// `removeTree` of the directory `name` of the directory `dir`.
+fn removeDirUnder(gpa: std.mem.Allocator, dir: Fd, name: [:0]const u8, depth: u8) RemoveTreeError!void {
+    const fd = openDirUnder(dir, name) catch |err| switch (err) {
         error.NotFound => return,
         error.NameTooLong => return error.NameTooLong,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
     };
-    if (top.kind == .symlink) return unlink(path);
-    const names = listDir(gpa, path) catch |err| switch (err) {
-        error.NotFound => return,
-        error.NameTooLong => return error.NameTooLong,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    const stream = c.fdopendir(fd) orelse {
+        close(fd);
+        return error.WriteFailed;
     };
-    defer freeNames(gpa, names);
-    for (names) |name| {
-        var buf: PathBuf = undefined;
-        const child = try pathZ(&buf, "{s}/{s}", .{ path, name });
-        const info = stat(child) catch |err| switch (err) {
-            error.NotFound => continue,
-            error.NameTooLong => return error.NameTooLong,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    {
+        // `closedir` closes `fd` too.
+        defer _ = c.closedir(stream);
+        const names = namesOf(gpa, stream) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.OpenFailed => return error.WriteFailed,
         };
-        switch (info.kind) {
-            .directory => {
-                if (depth == 0) return error.WriteFailed;
-                try removeTree(gpa, child, depth - 1);
-            },
-            .file, .socket, .symlink, .other => try unlink(child),
+        defer freeNames(gpa, names);
+        for (names) |child| {
+            var buf: PathBuf = undefined;
+            const child_z = try pathZ(&buf, "{s}", .{child});
+            switch (try kindUnder(fd, child_z) orelse continue) {
+                .directory => {
+                    if (depth == 0) return error.WriteFailed;
+                    try removeDirUnder(gpa, fd, child_z, depth - 1);
+                },
+                .file, .socket, .symlink, .other => try unlinkUnder(fd, child_z, 0),
+            }
         }
     }
-    try rmdir(path);
+    try unlinkUnder(dir, name, c.AT.REMOVEDIR);
+}
+
+/// What `name` is under the directory `dir`, a link read as itself; null when nothing is there.
+fn kindUnder(dir: Fd, name: [:0]const u8) error{ WriteFailed, NameTooLong }!?Info.Kind {
+    const st = statAt(dir, name.ptr) catch |err| return switch (err) {
+        error.NotFound => null,
+        error.NameTooLong => error.NameTooLong,
+        error.AccessDenied, error.StatFailed => error.WriteFailed,
+    };
+    return kindOf(st.mode);
+}
+
+/// Removes `name` under the directory `dir`, with `flags` as `unlinkat` takes them; one that is
+/// not there is not a failure.
+fn unlinkUnder(dir: Fd, name: [:0]const u8, flags: c_uint) WriteError!void {
+    if (c.unlinkat(dir, name.ptr, flags) == 0) return;
+    switch (errnoOf(@as(c_int, -1))) {
+        .NOENT => return,
+        else => return error.WriteFailed,
+    }
 }
 
 /// Best-effort recursive removal for cleanup paths that cannot propagate errors.
@@ -927,6 +968,11 @@ pub fn listDir(gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
         else => error.OpenFailed,
     };
     defer _ = c.closedir(dir);
+    return namesOf(gpa, dir);
+}
+
+/// The names the open directory `dir` holds, as `listDir` gives them.
+fn namesOf(gpa: std.mem.Allocator, dir: *c.DIR) error{ OpenFailed, OutOfMemory }![][]u8 {
     var names: std.ArrayList([]u8) = .empty;
     errdefer {
         for (names.items) |n| gpa.free(n);
@@ -1848,6 +1894,67 @@ test "removing a tree that is a link removes the link, and nothing of what it le
     try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
     try removeTree(std.testing.allocator, link, 4);
     try std.testing.expectError(error.NotFound, stat(link));
+    var file_buf: PathBuf = undefined;
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+
+    // With a slash at its end the path is the same link.
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    var slash_buf: PathBuf = undefined;
+    try removeTree(std.testing.allocator, try pathZ(&slash_buf, "{s}//", .{link}), 4);
+    try std.testing.expectError(error.NotFound, stat(link));
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+    // A directory with one goes whole, a link in it as itself.
+    const deep = try pathZ(&link_buf, "{s}/deep", .{td.path()});
+    try mkdirPrivate(deep);
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, (try pathZ(&slash_buf, "{s}/link", .{deep})).ptr));
+    try removeTree(std.testing.allocator, try pathZ(&slash_buf, "{s}/", .{deep}), 0);
+    try std.testing.expectError(error.NotFound, stat(deep));
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+    try std.testing.expectError(error.WriteFailed, removeTree(std.testing.allocator, "//", 0));
+}
+
+test "a directory swapped for a link while its tree is removed is not gone through" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    try @import("testdir.zig").writeFile(kept, "file", "x");
+    var top_buf: PathBuf = undefined;
+    const top = try pathZ(&top_buf, "{s}/top", .{td.path()});
+    try mkdirPrivate(top);
+    try @import("testdir.zig").writeFile(top, "file", "y");
+    // The swap comes at the first memory the removal asks for, once it has looked at the path.
+    const Swap = struct {
+        top: [:0]const u8,
+        kept: [:0]const u8,
+        moved: [:0]const u8,
+        done: bool = false,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.done) {
+                self.done = true;
+                _ = c.rename(self.top.ptr, self.moved.ptr);
+                _ = c.symlink(self.kept.ptr, self.top.ptr);
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+            return std.testing.allocator.rawResize(m, a, n, ra);
+        }
+        fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            return std.testing.allocator.rawRemap(m, a, n, ra);
+        }
+        fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+            std.testing.allocator.rawFree(m, a, ra);
+        }
+    };
+    var moved_buf: PathBuf = undefined;
+    var swap: Swap = .{ .top = top, .kept = kept, .moved = try pathZ(&moved_buf, "{s}/moved", .{td.path()}) };
+    const gpa: std.mem.Allocator = .{ .ptr = &swap, .vtable = &.{ .alloc = Swap.alloc, .resize = Swap.resize, .remap = Swap.remap, .free = Swap.free } };
+    // The link itself is no directory to remove.
+    try std.testing.expectError(error.WriteFailed, removeTree(gpa, top, 4));
     var file_buf: PathBuf = undefined;
     _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
 }
