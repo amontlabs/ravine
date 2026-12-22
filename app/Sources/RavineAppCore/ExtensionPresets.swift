@@ -162,7 +162,7 @@ public struct ExtensionManifest: Equatable, Sendable, Decodable {
         public static let fieldBytes = 64
         public static let askBytes = 200
         public static let factBytes = 64
-        public static let matchBytes = 128
+        public static let matchBytes = 64
         public static let decoders = 16
         public static let panels = 16
         public static let fileBytes = 64
