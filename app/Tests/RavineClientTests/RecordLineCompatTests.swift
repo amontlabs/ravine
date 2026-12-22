@@ -273,4 +273,24 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             #expect(!"\(error)".contains(secretish))
         }
     }
+
+    /// A page is cut at its newlines and each line stands alone: a byte order mark opening one is
+    /// not part of its text, and one whose bytes are not UTF-8 is kept as stored, in its place.
+    @Test func eachLineOfAPageIsReadOnItsOwn() throws {
+        let good = Self.line(source: #"{"outside":"boundary"}"#, kind: "gap", fields: #","why":"café \u00e9""#)
+        let page = Data([0x0A]) + Data(good.utf8) + Data([0x0A, 0x0A, 0xEF, 0xBB, 0xBF]) + Data(good.utf8)
+            + Data([0x0A, 0x7B, 0xFF, 0x0A, 0x7B]) + Data(good.utf8)
+        let entries = RecordLine.decodeEntries(page.dropFirst(0), after: 7)
+        try #require(entries.count == 4)
+        let line = try RecordLine.decode(line: good)
+        #expect(line.fields["why"] == .string("café é"))
+        #expect(entries[0] == .line(line) && entries[1] == .line(line))
+        guard case .unreadable(let binary) = entries[2], case .unreadable(let broken) = entries[3] else {
+            Issue.record("read a broken line")
+            return
+        }
+        #expect(binary.after == 1 && binary.ordinal == 0 && binary.seq == nil && binary.reason == "the line is not UTF-8")
+        #expect(binary.shownText == "{\\xff" && binary.raw == "{\u{FFFD}" && binary.byteCount == 4)
+        #expect(broken.after == 1 && broken.ordinal == 1 && broken.raw == "{" + good)
+    }
 }

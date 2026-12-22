@@ -858,27 +858,31 @@ public struct RecordEntryDecoder: Sendable {
 
     /// The lines of one page, whole lines each ending in a newline; empty lines are skipped.
     public mutating func decode(_ data: Data) -> [RecordEntry] {
-        var entries: [RecordEntry] = []
-        for bytes in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            let lineData = Data(bytes)
-            let reason: String
-            if let text = String(data: lineData, encoding: .utf8) {
-                do {
-                    let line = try RecordLine.decode(line: text)
-                    entries.append(.line(line))
-                    last = line.seq
-                    ordinal = 0
-                    continue
-                } catch {
-                    reason = RecordLine.describe(error)
-                }
-            } else {
-                reason = "the line is not UTF-8"
+        data.withUnsafeBytes { page in
+            page.split(separator: 0x0A, omittingEmptySubsequences: true).map { read(UnsafeRawBufferPointer(rebasing: $0)) }
+        }
+    }
+
+    private mutating func read(_ bytes: UnsafeRawBufferPointer) -> RecordEntry {
+        // A byte order mark opens a text without being part of it.
+        let marked = bytes.starts(with: [0xEF, 0xBB, 0xBF])
+        let text = UnsafeRawBufferPointer(rebasing: bytes.dropFirst(marked ? 3 : 0))
+        let reason: String
+        if let text = String(validating: text, as: UTF8.self) {
+            do {
+                let line = try RecordLine.decode(line: text)
+                last = line.seq
+                ordinal = 0
+                return .line(line)
+            } catch {
+                reason = RecordLine.describe(error)
             }
-            let seq = RecordLine.seqOfUnreadable(lineData)
-            entries.append(.unreadable(UnreadableRecordLine(
-                seq: seq, after: last, ordinal: ordinal, raw: String(decoding: lineData, as: UTF8.self),
-                byteCount: lineData.count, reason: reason, bytes: lineData)))
+        } else {
+            reason = "the line is not UTF-8"
+        }
+        let stored = Data(bytes)
+        let seq = RecordLine.seqOfUnreadable(stored)
+        defer {
             if let seq {
                 last = seq
                 ordinal = 0
@@ -886,7 +890,9 @@ public struct RecordEntryDecoder: Sendable {
                 ordinal += 1
             }
         }
-        return entries
+        return .unreadable(UnreadableRecordLine(
+            seq: seq, after: last, ordinal: ordinal, raw: String(decoding: stored, as: UTF8.self),
+            byteCount: stored.count, reason: reason, bytes: stored))
     }
 }
 
