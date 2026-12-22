@@ -54,7 +54,7 @@ pub const Iterator = struct {
         byte: u8,
     };
 
-    pub fn next(self: *Iterator) ?Item {
+    pub inline fn next(self: *Iterator) ?Item {
         if (self.at >= self.bytes.len) return null;
         const b = self.bytes[self.at];
         const len = std.unicode.utf8ByteSequenceLength(b) catch {
@@ -73,35 +73,28 @@ pub const Iterator = struct {
         self.at += len;
         return .{ .char = .{ .cp = cp, .bytes = seq } };
     }
+
+    /// Takes the plain characters it is at, maybe none, many at a time.
+    pub inline fn plain(self: *Iterator, comptime opts: Plain) []const u8 {
+        const rest = self.bytes[self.at..];
+        // Text past ASCII is asked after each of its characters: most often the answer is none.
+        if (rest.len == 0 or rest[0] >= 0x7f) return rest[0..0];
+        const n = asciiSafeSpan(rest, opts);
+        self.at += n;
+        return rest[0..n];
+    }
 };
 
 /// Writes `cp` as JSON writes a character escaped: `\uXXXX`, or a pair of them past U+FFFF.
 pub fn writeJsonEscape(w: *std.Io.Writer, cp: u21) std.Io.Writer.Error!void {
-    const hex = "0123456789abcdef";
-    if (cp < 0x10000) {
-        const u: u16 = @intCast(cp);
-        const buf = [6]u8{
-            '\\',
-            'u',
-            hex[(u >> 12) & 0xf],
-            hex[(u >> 8) & 0xf],
-            hex[(u >> 4) & 0xf],
-            hex[u & 0xf],
-        };
-        return w.writeAll(&buf);
-    }
+    if (cp < 0x10000) return w.writeAll(&jsonUnit(@intCast(cp)));
     const v = cp - 0x10000;
-    const hi: u16 = @intCast(0xd800 + (v >> 10));
-    const lo: u16 = @intCast(0xdc00 + (v & 0x3ff));
-    const buf = [12]u8{
-        '\\',                  'u',
-        hex[(hi >> 12) & 0xf], hex[(hi >> 8) & 0xf],
-        hex[(hi >> 4) & 0xf],  hex[hi & 0xf],
-        '\\',                  'u',
-        hex[(lo >> 12) & 0xf], hex[(lo >> 8) & 0xf],
-        hex[(lo >> 4) & 0xf],  hex[lo & 0xf],
-    };
-    try w.writeAll(&buf);
+    try w.writeAll(&(jsonUnit(@intCast(0xd800 + (v >> 10))) ++ jsonUnit(@intCast(0xdc00 + (v & 0x3ff)))));
+}
+
+fn jsonUnit(unit: u16) [6]u8 {
+    const hex = "0123456789abcdef";
+    return .{ '\\', 'u', hex[unit >> 12], hex[(unit >> 8) & 0xf], hex[(unit >> 4) & 0xf], hex[unit & 0xf] };
 }
 
 const Vec = @Vector(16, u8);
@@ -110,13 +103,16 @@ inline fn maskOf(v: @Vector(16, bool)) u16 {
     return @bitCast(v);
 }
 
-/// Length of the leading contiguous span of printable ASCII (`0x20..0x7e`), excluding `"` and `\`
-/// when `json_literal` is true, and allowing `\n` / `\t` when requested.
-pub fn asciiSafeSpan(bytes: []const u8, comptime opts: struct {
-    allow_nl: bool = false,
-    allow_tab: bool = false,
+/// What else a run of plain characters holds, or does not, beside printable ASCII.
+pub const Plain = struct {
+    nl: bool = false,
+    tab: bool = false,
+    /// `"` and `\`, which a JSON string escapes, are not in it.
     escape_json_quotes: bool = false,
-}) usize {
+};
+
+/// How many bytes at the start of `bytes` are plain characters.
+pub fn asciiSafeSpan(bytes: []const u8, comptime opts: Plain) usize {
     var i: usize = 0;
     while (i + 16 <= bytes.len) {
         const chunk: Vec = bytes[i..][0..16].*;
@@ -124,10 +120,10 @@ pub fn asciiSafeSpan(bytes: []const u8, comptime opts: struct {
         if (comptime opts.escape_json_quotes) {
             stop |= maskOf(chunk == @as(Vec, @splat('"'))) | maskOf(chunk == @as(Vec, @splat('\\')));
         }
-        if (comptime opts.allow_nl) {
+        if (comptime opts.nl) {
             stop &= ~maskOf(chunk == @as(Vec, @splat('\n')));
         }
-        if (comptime opts.allow_tab) {
+        if (comptime opts.tab) {
             stop &= ~maskOf(chunk == @as(Vec, @splat('\t')));
         }
         if (stop != 0) return i + @ctz(stop);
@@ -135,17 +131,11 @@ pub fn asciiSafeSpan(bytes: []const u8, comptime opts: struct {
     }
     while (i < bytes.len) : (i += 1) {
         const b = bytes[i];
-        var ok = b >= 0x20 and b < 0x7f;
-        if (comptime opts.escape_json_quotes) {
-            if (b == '"' or b == '\\') ok = false;
-        }
-        if (comptime opts.allow_nl) {
-            if (b == '\n') ok = true;
-        }
-        if (comptime opts.allow_tab) {
-            if (b == '\t') ok = true;
-        }
-        if (!ok) return i;
+        var is_plain = b >= 0x20 and b < 0x7f;
+        if (opts.escape_json_quotes and (b == '"' or b == '\\')) is_plain = false;
+        if (opts.nl and b == '\n') is_plain = true;
+        if (opts.tab and b == '\t') is_plain = true;
+        if (!is_plain) return i;
     }
     return bytes.len;
 }
@@ -156,15 +146,10 @@ pub fn asciiSafeSpan(bytes: []const u8, comptime opts: struct {
 /// meant. A newline, which ends a JSON line, stays.
 pub fn writeSafeJson(w: *std.Io.Writer, json: []const u8) std.Io.Writer.Error!void {
     var it: Iterator = .{ .bytes = json };
-    while (it.at < json.len) {
-        const safe = asciiSafeSpan(json[it.at..], .{ .allow_nl = true, .allow_tab = true });
-        if (safe > 0) {
-            try w.writeAll(json[it.at .. it.at + safe]);
-            it.at += safe;
-            if (it.at >= json.len) break;
-        }
-        const item = it.next() orelse break;
-        switch (item) {
+    while (true) {
+        const run = it.plain(.{ .nl = true, .tab = true });
+        if (run.len > 0) try w.writeAll(run);
+        switch (it.next() orelse break) {
             .byte => try w.writeAll("\\ufffd"),
             .char => |c| {
                 if (isShown(c.cp) or c.cp == '\t' or c.cp == '\n') {
@@ -183,15 +168,10 @@ pub fn writeSafeJson(w: *std.Io.Writer, json: []const u8) std.Io.Writer.Error!vo
 /// character not shown as `\u{x}`, and a byte that is not UTF-8 as `\xNN`.
 pub fn writeEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var it: Iterator = .{ .bytes = text };
-    while (it.at < text.len) {
-        const safe = asciiSafeSpan(text[it.at..], .{});
-        if (safe > 0) {
-            try w.writeAll(text[it.at .. it.at + safe]);
-            it.at += safe;
-            if (it.at >= text.len) break;
-        }
-        const item = it.next() orelse break;
-        switch (item) {
+    while (true) {
+        const run = it.plain(.{});
+        if (run.len > 0) try w.writeAll(run);
+        switch (it.next() orelse break) {
             .byte => |b| try w.print("\\x{x:0>2}", .{b}),
             .char => |c| {
                 if (isShown(c.cp)) {
@@ -227,15 +207,10 @@ pub fn cut(text: []const u8, max: usize) []const u8 {
 /// `tab` the tab: text a writer of this file wrote shows a terminal nothing it must not.
 pub fn allShown(text: []const u8, tab: bool) bool {
     var it: Iterator = .{ .bytes = text };
-    while (it.at < text.len) {
-        const safe = if (tab)
-            asciiSafeSpan(text[it.at..], .{ .allow_nl = true, .allow_tab = true })
-        else
-            asciiSafeSpan(text[it.at..], .{ .allow_nl = true });
-        it.at += safe;
-        if (it.at >= text.len) break;
-        const item = it.next() orelse break;
-        switch (item) {
+    while (true) {
+        // The tab is looked at one by one: it is plain only when it is asked for.
+        _ = it.plain(.{ .nl = true });
+        switch (it.next() orelse break) {
             .byte => return false,
             .char => |c| if (!(isShown(c.cp) or c.cp == '\n' or (tab and c.cp == '\t'))) return false,
         }

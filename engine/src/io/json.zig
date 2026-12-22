@@ -35,20 +35,7 @@ pub fn writeHex(jw: *Stringify, bytes: []const u8) Error!void {
 }
 
 pub fn writeHistory(jw: *Stringify, h: api.HistoryId) Error!void {
-    const hex_chars = "0123456789abcdef";
-    var v = @backingInt(h);
-    var buf: [34]u8 = undefined;
-    buf[0] = '"';
-    var i: usize = 32;
-    while (i > 0) {
-        i -= 1;
-        buf[1 + i] = hex_chars[@intCast(v & 0xf)];
-        v >>= 4;
-    }
-    buf[33] = '"';
-    try jw.beginWriteRaw();
-    try jw.writer.writeAll(&buf);
-    jw.endWriteRaw();
+    return writeHex(jw, &std.mem.toBytes(std.mem.nativeToBig(u128, @backingInt(h))));
 }
 
 /// Rewrites the text of string values before they are written, to take out what must never be
@@ -92,15 +79,10 @@ fn writeSafe(jw: *Stringify, text: []const u8) Error!void {
 pub fn writeStringLiteral(w: *std.Io.Writer, text: []const u8) Error!void {
     try w.writeByte('"');
     var it: printable.Iterator = .{ .bytes = text };
-    while (it.at < text.len) {
-        const safe = printable.asciiSafeSpan(text[it.at..], .{ .escape_json_quotes = true });
-        if (safe > 0) {
-            try w.writeAll(text[it.at .. it.at + safe]);
-            it.at += safe;
-            if (it.at >= text.len) break;
-        }
-        const item = it.next() orelse break;
-        switch (item) {
+    while (true) {
+        const run = it.plain(.{ .escape_json_quotes = true });
+        if (run.len > 0) try w.writeAll(run);
+        switch (it.next() orelse break) {
             .byte => try w.writeAll("\\ufffd"),
             .char => |c| switch (c.cp) {
                 '"' => try w.writeAll("\\\""),
