@@ -2742,11 +2742,26 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return switch (try self.fold(r.count, r.body.file().?, tid, seen.mark)) {
                 .matched => .matched,
                 .matched_seen => if (self.isNameSeen(j)) .matched else .{ .none = .disk_gap },
-                .mismatch => if (self.isNameHidden(j)) .{ .none = .disk_gap } else .mismatch,
+                .mismatch => if (self.isNameHidden(j))
+                    .{ .none = .disk_gap }
+                else if (try self.lostFellow(j, seen.mark))
+                    .{ .none = .kernel_gap }
+                else
+                    .mismatch,
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
                 .nothing => .{ .none = .nothing_to_compare },
             };
+        }
+
+        /// Whether another report of the file and transaction of report `j` can have been lost: by the
+        /// ring, since the moment the transaction comes after and up to its commit's mark, or let go for
+        /// room. What those kept come to is then no lie.
+        fn lostFellow(self: *const Self, j: u32, below: Number) Error!bool {
+            const c = self.kept[j].count;
+            const tid = self.tids[j];
+            if (self.forgotten[c].file) |x| if (tid >= x.lo and tid <= x.tid) return true;
+            return self.counts.gapIn(c, try self.counts.windowStart(c, .{ .commit = tid }, false), below);
         }
 
         /// Whether a name the report made or removed is in a directory whose blocks the disk source

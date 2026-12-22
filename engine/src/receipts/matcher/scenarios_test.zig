@@ -1876,6 +1876,65 @@ fn sayAll(m: anytype, lines: anytype, past: *u64) !void {
     try m.letGo();
 }
 
+test "a report whose fellow the ring lost before it is not called a lie" {
+    for ([_]bool{ false, true }) |before_a_checkpoint| {
+        var w = try W.init();
+        defer w.deinit();
+        const key: FileKey = .{ .dev = root_dev, .ino = 40, .gen = 1 };
+        // The report that made the temporary file is lost, and the one that removed it is not.
+        try w.lostOne(.act);
+        if (before_a_checkpoint) try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 19, .boundary = 0 });
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 20, .entry = try entry(500, "tmp") } });
+        const report = w.m.nextReport() - 1;
+        const made = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o600 }});
+        // What was lost before the checkpoint is of no transaction after it: then it says what is not so.
+        try w.expect(made, .{ .unattributed = if (before_a_checkpoint) .no_report else .gap });
+        try testing.expectEqual(if (before_a_checkpoint) ReportOpinion.mismatch else ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(report).?);
+    }
+}
+
+test "a report whose fellow was let go for room is not called a lie" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 24, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    // Two writes, then a temporary file made and removed, all in transactions still to come.
+    const name = try entry(500, "tmp");
+    const key: FileKey = .{ .dev = root_dev, .ino = 40, .gen = 1 };
+    var n: types.Number = 0;
+    while (n < 2) : (n += 1) try m.report(.{ .count = 0, .n = n, .pser = 100, .body = write(.{ .dev = root_dev, .ino = 45 + n, .gen = 1 }, 19) });
+    for ([_]types.NameOp{ .create, .unlink }) |op| {
+        try m.report(.{ .count = 0, .n = n, .pser = 100, .body = .{ .name = .{ .op = op, .file = key, .tid = 20, .entry = name } } });
+        n += 1;
+    }
+    var at = m.untaken();
+    var lies: u32 = 0;
+    // Other files' reports fill the table, so the oldest three go: the writes and the one that made it.
+    for (0..9) |i| {
+        try m.report(.{ .count = 0, .n = n, .pser = 100, .body = write(.{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, 19) });
+        n += 1;
+    }
+    for (0..3) |round| {
+        if (round == 2) {
+            try m.commit(0, 20, n, 1, &.{.{ .op = .create, .file = key, .mode = 0o600 }});
+            try m.delivered(0, 20);
+        }
+        try m.drained(0, n);
+        _ = try m.decide();
+        at = m.untaken();
+        while (m.next(&at)) |s| switch (s) {
+            .report => |r| if (r.opinion == .mismatch) {
+                lies += 1;
+            },
+            .fact => |f| try testing.expectEqual(FactOpinion{ .unattributed = .gap }, f.opinion),
+        };
+        m.took(at);
+        try m.letGo();
+        if (round == 1) try testing.expect(m.ofReport(2) == null and m.report_live == 10);
+    }
+    try testing.expectEqual(@as(u32, 0), lies);
+}
+
 /// What a guest can make one file or one commit ask of the matcher.
 const Load = enum {
     /// Syncs of one file with nothing to bring, then a commit.
