@@ -58,83 +58,75 @@ pub const Record = struct {
     /// stands in its place, or the file did not take it whole. What must be in the record before
     /// it happens is refused on false.
     pub fn put(r: *Record, comptime fmt: []const u8, args: anytype) bool {
-        var buf: [8192]u8 = undefined;
-        var used: usize = 0;
-        defer std.crypto.secureZero(u8, buf[0..used]);
         var ts: c.timespec = undefined;
         _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
         const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-        const full_fmt = "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n";
-        const full_args = .{ ms, r.computer } ++ args;
-
+        var buf: [8192]u8 = undefined;
         var heap: ?[]u8 = null;
+        const line = r.format(&buf, &heap, "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n", .{ ms, r.computer } ++ args);
         defer if (heap) |h| {
             std.crypto.secureZero(u8, h);
             r.gpa.free(h);
         };
-        var gap_why: ?[]const u8 = null;
-        var need_bytes: usize = 0;
-        const formatted: ?[]u8 = if (std.fmt.bufPrint(&buf, full_fmt, full_args)) |written| blk: {
-            used = written.len;
-            break :blk written;
-        } else |err| switch (err) {
-            error.NoSpaceLeft => blk: {
-                used = buf.len;
-                need_bytes = std.fmt.count(full_fmt, full_args);
-                if (need_bytes <= max_line_bytes) {
-                    // Single exact-size allocation so no grown/shrunk block is ever freed unwiped.
-                    if (r.gpa.alloc(u8, need_bytes)) |allocated| {
-                        if (std.fmt.bufPrint(allocated, full_fmt, full_args)) |written| {
-                            heap = allocated;
-                            break :blk written;
-                        } else |_| {
-                            std.crypto.secureZero(u8, allocated);
-                            r.gpa.free(allocated);
-                            gap_why = "too-large";
-                            break :blk null;
-                        }
-                    } else |_| {
-                        gap_why = "oom";
-                        break :blk null;
-                    }
-                } else {
-                    gap_why = "too-large";
-                    break :blk null;
-                }
-            },
+        // A line that did not fit filled `buf` first.
+        const used = switch (line) {
+            .text => |text| if (heap == null) text.len else buf.len,
+            .gap => buf.len,
         };
+        defer std.crypto.secureZero(u8, buf[0..used]);
+        return r.emit(ms, line);
+    }
 
+    /// A line as it was formatted, or why it was not.
+    const Line = union(enum) { text: []u8, gap: Gap };
+    const Gap = struct { why: []const u8, bytes: usize };
+
+    /// Formats a line in `buf`, or, when it does not fit, in memory of its own, which `heap` then
+    /// holds.
+    fn format(r: *Record, buf: []u8, heap: *?[]u8, comptime fmt: []const u8, args: anytype) Line {
+        if (std.fmt.bufPrint(buf, fmt, args)) |text| return .{ .text = text } else |err| switch (err) {
+            error.NoSpaceLeft => {},
+        }
+        const bytes = std.fmt.count(fmt, args);
+        if (bytes > max_line_bytes) return .{ .gap = .{ .why = "too-large", .bytes = bytes } };
+        // One allocation of the line's size: no block it outgrew is freed unwiped.
+        const block = r.gpa.alloc(u8, bytes) catch return .{ .gap = .{ .why = "oom", .bytes = bytes } };
+        heap.* = block;
+        const text = std.fmt.bufPrint(block, fmt, args) catch return .{ .gap = .{ .why = "too-large", .bytes = bytes } };
+        return .{ .text = text };
+    }
+
+    /// Searches `line` and writes it, or a `gap` line in its place. Returns what `put` does.
+    fn emit(r: *Record, ms: i64, line: Line) bool {
         // Under the lock: the sets are changed, and the older one freed, only under it.
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
-        var out_text: []const u8 = &.{};
-        if (formatted) |text| {
-            need_bytes = text.len;
-            if (r.scrubAllLocked(text, .{})) |found| {
+        const gap: ?Gap = switch (line) {
+            .text => |text| if (r.scrubAllLocked(text, .{})) |found| none: {
                 if (found) r.scrubbed += 1;
-                out_text = text;
-            } else |_| {
-                gap_why = "oom";
-            }
-        }
+                break :none null;
+            } else |err| switch (err) {
+                error.OutOfMemory => .{ .why = "oom", .bytes = text.len },
+            },
+            .gap => |g| g,
+        };
         var gap_buf: [128]u8 = undefined;
-        if (gap_why) |why| {
-            // Static ASCII template with only timestamps and byte count: carries no payload or
-            // secret bytes, requires no allocation, and `managed_record.boundaryLine` maps
-            // `"kind":"gap"` to `skip(1)` (`kinds-of-lines`).
-            out_text = std.fmt.bufPrint(&gap_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"bytes\":{d}}}\n", .{ ms, why, need_bytes }) catch return false;
+        // A `gap` line holds nothing of the line it stands for, and takes no memory. The recorder
+        // counts it as one line missed (`managed_record.boundaryLine`).
+        const out: []const u8 = if (gap) |g| blk: {
             r.gaps += 1;
-        }
+            break :blk std.fmt.bufPrint(&gap_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"bytes\":{d}}}\n", .{ ms, g.why, g.bytes }) catch return false;
+        } else line.text;
         r.lines += 1;
-        if (r.on_line) |hook| hook.line_fn(hook.ctx, out_text);
-        if (r.fd < 0) return gap_why == null;
+        if (r.on_line) |hook| hook.line_fn(hook.ctx, out);
+        if (r.fd < 0) return gap == null;
         var done: usize = 0;
-        while (done < out_text.len) {
-            const rc = c.write(r.fd, out_text[done..].ptr, out_text.len - done);
+        while (done < out.len) {
+            const rc = c.write(r.fd, out[done..].ptr, out.len - done);
             if (rc <= 0) return false;
             done += @intCast(rc);
         }
-        return gap_why == null;
+        return gap == null;
     }
 
     /// Replaces in `text` every value of the live policy and any lingering older policies, under
