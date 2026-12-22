@@ -343,6 +343,9 @@ public final class FleetStore {
     /// is not known, and how many end in a failed update.
     @ObservationIgnored private var cutInstalls: [String: Int] = [:]
     private static let cutInstallsMax = 3
+    /// The servers whose update began and whose end is not known, each with the task that asks it again
+    /// once every `recheckAfter` until it is.
+    @ObservationIgnored private var updateFollowUps: [String: Task<Void, Never>] = [:]
     /// How many times each remote host was reached.
     @ObservationIgnored private var timesReached: [String: UInt64] = [:]
     /// Until when each remote host that cannot connect is not asked for its version again: one that
@@ -733,7 +736,7 @@ public final class FleetStore {
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
         timesReached.removeValue(forKey: name)
-        cutInstalls.removeValue(forKey: name)
+        updateEndKnown(name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         nextVersionChecks.removeValue(forKey: name)
         sshSyncErrors[host] = nil
@@ -1276,8 +1279,29 @@ public final class FleetStore {
         nextVersionChecks[hostName] = ContinuousClock.now + recheckAfter
     }
 
+    /// Asks a server again about its update once every `recheckAfter`, whether it is connected or not,
+    /// until `updateEndKnown`.
+    private func followUpdate(_ hostName: String) {
+        guard updateFollowUps[hostName] == nil else { return }
+        let wait = recheckAfter
+        updateFollowUps[hostName] = Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(for: wait)
+                guard !Task.isCancelled, let self else { return }
+                await self.updateServer(hostName)
+            }
+        }
+    }
+
+    /// Ends the following of an update, and the count of its installs.
+    private func updateEndKnown(_ hostName: String) {
+        cutInstalls[hostName] = nil
+        updateFollowUps.removeValue(forKey: hostName)?.cancel()
+    }
+
     /// Shows a server that is not updated, by what `check` said of it.
     private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
+        updateEndKnown(hostName)
         checkVersionLater(hostName)
         let host = HostID.remote(hostName)
         if remoteStores[hostName]?.connectionState.isLive == true {
@@ -1305,6 +1329,7 @@ public final class FleetStore {
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
         guard nextVersionChecks[hostName].map({ ContinuousClock.now >= $0 }) ?? true, versionProbeTasks[hostName] == nil,
+              updateFollowUps[hostName] == nil,
               hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
               let hostEntry = entry(for: host) else { return }
         // Asked no more often when it does not answer either.
@@ -1360,6 +1385,8 @@ public final class FleetStore {
             if let installed = check.installedVersion { self.remoteVersions[host] = installed }
             if Self.isUpdatable(check) {
                 await self.performInPlaceUpdate(hostName: hostName, entry: hostEntry, fromVersion: check.installedVersion)
+            } else {
+                self.updateEndKnown(hostName)
             }
         }
     }
@@ -1379,13 +1406,16 @@ public final class FleetStore {
         if !task.isCancelled { updateTasks.removeValue(forKey: name) }
     }
 
-    /// An update began and the server did not answer: nothing was learned, and it is asked again at its
-    /// next connection, or try at one. `before` is what was known of it.
-    private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?) {
+    /// An update began and nothing was learned of how it stands. A server that cannot connect is asked
+    /// again at its next try to; one that is connected, or that `mayBeDoneLater`, by `followUpdate`.
+    /// `before` is what was known of it.
+    private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?, mayBeDoneLater: Bool = false) {
         let host = HostID.remote(hostName)
+        let live = remoteStores[hostName]?.connectionState.isLive == true
         attemptedAutoUpdateVersions[hostName] = nil
         nextVersionChecks[hostName] = nil
-        if remoteStores[hostName]?.connectionState.isLive == true {
+        if live || mayBeDoneLater { followUpdate(hostName) }
+        if live {
             serverUpdateState[host] = .same
         } else if case .newer = before {
             serverUpdateState[host] = before
@@ -1399,8 +1429,8 @@ public final class FleetStore {
         let bundleURL = bundleDirectoryProvider()
         guard bundleURL != nil || hasCustomServerInstaller else { return }
         let host = HostID.remote(hostName), targetVersion = localVersion, before = serverUpdateState[host]
-        serverUpdateState[host] = .updating(from: fromVersion, to: targetVersion)
-        // Another Mac can have updated it since it was last asked.
+        // Another Mac can have updated it since it was last asked. It is shown as updating only once it
+        // is known to be: a connected server takes no action meanwhile.
         let checker = serverChecker
         let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
@@ -1420,6 +1450,7 @@ public final class FleetStore {
             }
             return
         }
+        serverUpdateState[host] = .updating(from: check.installedVersion, to: targetVersion)
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
         let sent = Mutex(false)
         let result = await Self.runBlockingIO {
@@ -1440,7 +1471,6 @@ public final class FleetStore {
         switch result?.reason {
         case .newerInstalled:
             // Another Mac updated it meanwhile, past this one's release: nothing was changed.
-            cutInstalls[hostName] = nil
             serverUpdateState[host] = .same
             showUnupdated(hostName, check.newer(result?.foundVersion))
             return
@@ -1448,13 +1478,12 @@ public final class FleetStore {
             // It may be done in a while, and the server is asked then. One that never is, is given up on.
             cutInstalls[hostName, default: 0] += 1
             if cutInstalls[hostName, default: 0] < Self.cutInstallsMax {
-                updateUnanswered(hostName, fromVersion: check.installedVersion, before: before)
-                checkVersionLater(hostName)
+                updateUnanswered(hostName, fromVersion: check.installedVersion, before: before, mayBeDoneLater: true)
                 return
             }
         case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil: break
         }
-        cutInstalls[hostName] = nil
+        updateEndKnown(hostName)
         if result?.outcome == .ok {
             if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
                 if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }), remoteHosts[idx].remoteRavinePath != newPath {
@@ -1667,6 +1696,8 @@ public final class FleetStore {
         syncDirty.removeAll()
         for (_, task) in updateTasks { task.cancel() }
         updateTasks.removeAll()
+        for (_, task) in updateFollowUps { task.cancel() }
+        updateFollowUps.removeAll()
         attemptedAutoUpdateVersions.removeAll()
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()

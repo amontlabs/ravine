@@ -2051,6 +2051,65 @@ final class FleetHarness {
             == "Ravine 0.2.0 did not start on devbox, so 0.1.4 runs there again.")
     }
 
+    /// An update whose end is not known is asked about again without a new connection and without a
+    /// refused one: once after each wait, and with three installs at most.
+    @Test func anUpdateWhoseEndIsNotKnownIsFollowedUpOnAServerThatStaysConnected() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 9)
+        typealias Case = (
+            what: String, checks: [ServerCheckResult?], ends: [ServerInstallOutcome], reason: ServerInstallReason?,
+            asked: Int, installed: Int, version: String?)
+        let reasons: [Case] = [ServerInstallReason.unfinished, .stillStarting, .busy, .changedMeanwhile].map {
+            ("\($0), then done", [older], [.failed, .failed, .ok], $0, 4, 3, "0.2.0")
+        }
+        let others: [Case] = [
+            ("never known", [older], [.failed], .busy, 4, 3, "0.1.4"),
+            ("another Mac updated it", [older, older, newer], [.failed], .busy, 3, 1, "0.3.0"),
+            ("silent for a while", [older, older, nil, ServerCheckResult(outcome: .unreachable), older], [.failed, .ok], .busy, 5, 2, "0.2.0"),
+            ("silent just before the first install", [older, nil, older], [.ok], nil, 3, 1, "0.2.0"),
+            ("not reached by the install", [older], [.unreachable, .ok], nil, 3, 2, "0.2.0"),
+        ]
+        for c in reasons + others {
+            let tries = Mutex(0)
+            try await updating(c.checks, ends: c.ends, reason: c.reason, onTry: { tries.withLock { $0 += 1 } }) { fleet, _, checks, installs in
+                try await waitUntil("it is followed up: \(c.what)") {
+                    checks() == c.asked && installs() == c.installed && fleet.remoteVersions[devbox] == c.version
+                        && fleet.reachability(of: devbox) == .live
+                }
+                try await Task.sleep(for: .milliseconds(60))
+                #expect(checks() == c.asked && installs() == c.installed, "not asked again: \(c.what)")
+                #expect(tries.withLock { $0 } == 1, "\(c.what)")
+            }
+        }
+        // Not before the wait is over.
+        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .seconds(3600)) { _, _, checks, installs in
+            try await waitUntil("the first install") { installs() == 1 }
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(checks() == 2 && installs() == 1)
+        }
+    }
+
+    /// The same of a server that went away meanwhile. Nothing is asked once it is removed, or the
+    /// servers are followed no more.
+    @Test func followingUpAnUpdateNeedsNoConnectionAndEndsWithTheServer() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(300)) { fleet, engine, _, installs in
+            try await waitUntil("the first install") { installs() == 1 }
+            engine.crash()
+            try await waitUntil("it is asked again while it is offline") { installs() == 2 }
+            #expect(!fleet.reachability(of: devbox).isLive)
+        }
+        for removes in [true, false] {
+            try await updating([older], ends: [.failed], reason: .busy, recheckAfter: .milliseconds(100)) { fleet, _, checks, installs in
+                try await waitUntil("the first install") { installs() == 1 }
+                if removes { try await fleet.removeHost("devbox") } else { await fleet.stopRemoteHosts() }
+                let asked = checks()
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(checks() == asked && installs() == 1, "removed: \(removes)")
+            }
+        }
+    }
+
     /// An older server that could not be updated says that, at every later try too: updating this
     /// Mac's app would not help it.
     @Test func anOlderServerThatCouldNotBeUpdatedSaysSo() async throws {
