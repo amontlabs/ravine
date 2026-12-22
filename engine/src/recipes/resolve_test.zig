@@ -572,3 +572,39 @@ test "a lock of as many nixpkgs commits as one holds is updated, though the newe
     defer updated.deinit();
     try testing.expectEqual(@as(usize, nix.nixpkgs_max), updated.value.nixpkgs.len);
 }
+test "a nixpkgs commit that could not be checked is not said to be off its branch" {
+    const recipe = try read(fixtures.bare ++ "[packages]\ntool = { version = \"1.0\", nixpkgs = \"" ++ fixtures.rev_b ++ "\" }\n");
+    defer gpa.destroy(recipe);
+    const json = "{" ++ head_a_json ++ ",\"explicit_commits\":[{\"rev\":\"" ++ fixtures.rev_b ++ "\",\"nar_hash\":\"\",\"on_branch\":false,\"detail\":\"GitHub answered 403\"}],\"packages\":[]}";
+    var report: resolve.Report = .{};
+    try testing.expectError(error.DownloadFailed, resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report));
+    try testing.expect(std.mem.indexOf(u8, report.detail(), "GitHub answered 403") != null);
+    try testing.expect(std.mem.indexOf(u8, report.detail(), "is not on branch") == null);
+}
+
+test "the resolver names the package that failed and why, and finds a release however old" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+    var program_buf: sys.PathBuf = undefined;
+    const program = try sys.pathZ(&program_buf, "{s}/resolve.py", .{tmp.path()});
+    try fixtures.writeFile(program, @embedFile("resolve.py"));
+    var said_buf: sys.PathBuf = undefined;
+    const said_path = try sys.pathZ(&said_buf, "{s}/said", .{tmp.path()});
+    const in = try sys.open(program, .read);
+    defer sys.close(in);
+    const out = try sys.open(said_path, .append_create);
+    defer sys.close(out);
+    const argv = [_:null]?[*:0]const u8{ "python3", "-I", "-c", @embedFile("resolve_cases.py") };
+    const pid = try io.proc.spawn(.{ .path = "/usr/bin/python3", .argv = &argv, .env = &io.proc.clean_env, .stdin = .{ .fd = in }, .stdout = .{ .fd = out }, .stderr = .{ .fd = out } });
+    const ended = io.proc.wait(pid);
+    const said = try fixtures.readFile(said_path);
+    defer gpa.free(said);
+    errdefer std.debug.print("detail: {s}\n", .{said});
+    switch (ended) {
+        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+        .signalled, .gone => return error.TestUnexpectedResult,
+    }
+    for ([_][]const u8{ "branch-check-says-what-failed", "old-releases-are-found", "one-bad-package-is-named", "a-failed-command-says-why" }) |group| {
+        try testing.expect(std.mem.indexOf(u8, said, group) != null);
+    }
+}

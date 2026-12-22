@@ -198,6 +198,8 @@ const ExplicitCommitRaw = struct {
     rev: []const u8,
     nar_hash: []const u8,
     on_branch: bool = false,
+    /// Why whether it is on the branch could not be told; empty when it was.
+    detail: []const u8 = "",
 };
 
 const ArchRaw = struct {
@@ -370,6 +372,10 @@ pub fn parseAndMerge(
 
     // Validate any explicit commits requested in recipe.toml.
     for (doc.explicit_commits) |ec| {
+        if (!ec.on_branch and ec.detail.len != 0) {
+            report.setDetailFmt("nixpkgs commit {s} could not be checked: {s}", .{ ec.rev, ec.detail });
+            return error.DownloadFailed;
+        }
         if (!ec.on_branch) {
             report.setDetailFmt("nixpkgs commit {s} is not on branch {s}", .{ ec.rev, nix.nixpkgs_branch });
             return error.BranchUnverified;
