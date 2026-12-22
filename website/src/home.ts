@@ -369,7 +369,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const setState = (next: 'idle' | 'playing' | 'paused' | 'ended') => {
-    const focusInsideStage = stage.contains(document.activeElement);
+    const focused = document.activeElement;
+    const focusInsideStage = stage.contains(focused);
+    // Play and the end card's buttons leave the screen with the start they ask for.
+    const focusLeaves = (next === 'playing' || next === 'paused') && (focused === playBtn || endedBox.contains(focused));
     state = next;
     stage.classList.toggle('is-idle', next === 'idle');
     stage.classList.toggle('is-playing', next === 'playing');
@@ -396,6 +399,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       hideSubtitle();
       closeChapterMenu();
     }
+    if (focusLeaves) toggleBtn?.focus();
     if (next === 'ended' && focusInsideStage) {
       const target = nextBtn && !nextBtn.hidden ? nextBtn : workshopLink;
       target?.focus();
@@ -1290,7 +1294,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   nextBtn?.addEventListener('click', () => {
     const next = FILMS[current].nextId;
-    if (next) select(next, { autoplay: true });
+    if (!next) return;
+    const focused = document.activeElement === nextBtn;
+    select(next, { autoplay: true });
+    // Between the two films the stage is idle for a moment, so the start itself does not see this button.
+    if (focused) toggleBtn?.focus();
   });
 
   ccBtn?.addEventListener('click', () => {

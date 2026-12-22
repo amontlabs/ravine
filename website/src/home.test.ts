@@ -456,6 +456,24 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('hands the keyboard to Pause when the button it was on leaves with the start', () => {
+    const { controller, audio } = setup();
+    const q = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    const toggle = q('[data-stage-toggle]');
+    for (const start of ['[data-video-play]', '[data-video-replay]', '[data-video-next]']) {
+      if (start !== '[data-video-play]') audio.dispatchEvent(new Event('ended'));
+      q(start).focus();
+      q(start).click();
+      expect(document.activeElement, start).toBe(toggle);
+    }
+    // Focus that is elsewhere stays where it is.
+    controller.select('overview');
+    q('#tab-overview').focus();
+    controller.play();
+    expect(document.activeElement).toBe(q('#tab-overview'));
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

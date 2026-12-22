@@ -211,12 +211,14 @@
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transition: opacity var(--slide), visibility var(--slide);
+  /* Visible at once, so that the keyboard can be handed to a control as the rail appears. */
+  transition: opacity var(--slide);
 }
 .has-js .stage.is-idle .stage-controls {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  transition: opacity var(--slide), visibility var(--slide);
 }
 .stage-scrub {
   position: relative;
