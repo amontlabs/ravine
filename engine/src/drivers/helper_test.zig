@@ -3842,6 +3842,26 @@ test "a helper that hangs holds up no other computer, whatever is asked of its o
     }
 }
 
+test "a computer whose lease is behind is dropped while the monitor looks at it again and again" {
+    for (0..60) |i| {
+        errdefer std.debug.print("drop {d}\n", .{i});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        // As an engine finds it that starts after the helper ended with the narrowing not leased.
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        b.world.state.computer_marks.items[0].last_narrowing = 5;
+        b.driver.driver().setView(b.world.view());
+        try testing.expect(b.driver.leaseStale(1));
+        try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+        var dir_buf: sys.PathBuf = undefined;
+        try testing.expect(!exists(try computerDir(&dir_buf, b.tmp.path(), 1)));
+    }
+}
+
 /// How many more connections the helper of computer 1 has room for, up to `want`: each is made, and
 /// closed once they are counted.
 fn roomLeft(b: *Bench, want: usize) !usize {

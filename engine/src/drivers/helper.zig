@@ -188,9 +188,9 @@ comptime {
 }
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
 const watch_max = 2 * core.limits.computers;
-/// Locks of one computer each, held at once: a worker holds two for a fork, and a stop of a stale
-/// computer one.
-const computer_locks_max = 2 * workers_max + core.limits.computers;
+/// Locks of one computer each, held at once: a worker holds two for a fork, a stop of a stale
+/// computer one, and the monitor one while it looks at a stale computer.
+const computer_locks_max = 2 * workers_max + core.limits.computers + 1;
 /// How long a lifeline whose claims time out is let be at most before it is asked for again.
 const claim_pause_max_ms = 60_000;
 const ping_line = "{\"ping\":{}}\n";
@@ -1479,14 +1479,36 @@ pub const HelperDriver = struct {
                     break :place l;
                 }
             }
-            // There is a place for each lock the threads can hold at once.
-            const l = free.?;
-            l.computer = computer;
-            l.users = 1;
-            break :place l;
+            break :place placeLock(free, computer);
         };
         lock.mutex.lock();
         return lock;
+    }
+
+    /// The lock of `computer` when nobody holds it or waits for it; null otherwise. `unlockComputer`
+    /// lets it go.
+    fn tryLockComputer(self: *HelperDriver, computer: u64) ?*ComputerLock {
+        self.computer_locks_mutex.lock();
+        defer self.computer_locks_mutex.unlock();
+        var free: ?*ComputerLock = null;
+        for (&self.computer_locks) |*l| {
+            if (l.users == 0) {
+                if (free == null) free = l;
+            } else if (l.computer == computer) return null;
+        }
+        const lock = placeLock(free, computer);
+        // Whoever let it go last did so before it gave its place back: nobody holds it.
+        lock.mutex.lock();
+        return lock;
+    }
+
+    /// Gives `computer` the place `free`, for its first user: there is one for each lock the
+    /// threads can hold at once. The caller holds `computer_locks_mutex`.
+    fn placeLock(free: ?*ComputerLock, computer: u64) *ComputerLock {
+        const l = free.?;
+        l.computer = computer;
+        l.users = 1;
+        return l;
     }
 
     fn unlockComputer(self: *HelperDriver, lock: *ComputerLock) void {
@@ -3310,7 +3332,14 @@ pub const HelperDriver = struct {
                 };
                 if (st.computer == id) continue :next;
             }
-            switch (self.life(id)) {
+            // What holds the computer's lock is starting, ending or removing it: looked at again
+            // at the next turn.
+            const lives = lives: {
+                const m = self.tryLockComputer(id) orelse continue;
+                defer self.unlockComputer(m);
+                break :lives self.life(id);
+            };
+            switch (lives) {
                 .gone => continue,
                 .alive, .unknown => {},
             }
