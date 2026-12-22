@@ -280,14 +280,16 @@ const Channel = struct {
         const by: []const u8 = if (f.by.len == 0) "" else std.fmt.bufPrint(&by_buf, ",\"by\":\"{s}\"", .{f.by}) catch "";
         var override_buf: [40]u8 = undefined;
         const override: []const u8 = if (!f.override.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{f.override.word()}) catch "";
+        const path = self.shared.record.shown(&path_buf, f.path, 300);
         const line = "\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}";
         const args = .{
-            self.id,                        self.calls,                                       self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
-            rec.esc(&method_buf, f.method), self.shared.record.shown(&path_buf, f.path, 300), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
-            f.rule,                         f.version,                                        field,      by,                                override,
+            self.id,                        self.calls,     self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
+            rec.esc(&method_buf, f.method), path orelse "", f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
+            f.rule,                         f.version,      field,      by,                                override,
         };
         switch (when) {
-            .before_the_call => return self.shared.record.put(line, args),
+            // Without its path the line does not say which call went on.
+            .before_the_call => return path != null and self.shared.record.put(line, args),
             .of_a_refusal => {
                 self.shared.record.write(line, args);
                 return true;
@@ -512,7 +514,7 @@ const Channel = struct {
     fn recordEdits(self: *Channel, sent: *const Rewritten) bool {
         if (sent.host_was) |was| {
             var was_buf: [400]u8 = undefined;
-            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, self.shared.record.shown(&was_buf, was, 200) })) return false;
+            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, self.shared.record.shown(&was_buf, was, 200) orelse return false })) return false;
         }
         if (sent.origins == 0) return true;
         return self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, sent.origins });
@@ -2112,6 +2114,23 @@ test "the computer's record says a call went nowhere when boundary.log did not t
     const last = lines[std.mem.findLast(u8, lines, "\"kind\":\"service-call\"").?..];
     try testing.expect(std.mem.find(u8, last, "\"path\":\"/api/tags\"") != null);
     try testing.expect(std.mem.find(u8, last, "\"verdict\":\"refused\",\"why\":\"not-recorded\"") != null);
+}
+
+test "a call whose long path there is no memory to search goes nowhere" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    const gpa = b.h.record.gpa;
+    b.h.record.gpa = testing.failing_allocator;
+    var buf: [4096]u8 = undefined;
+    const long: [400]u8 = comptime @splat('a');
+    const reply = b.call(service.port, "GET /" ++ long ++ " HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    b.h.record.gpa = gpa;
+    try testing.expectEqualStrings("HTTP/1.1 503", statusOf(try reply));
+    try testing.expectEqualStrings("", service.received());
 }
 
 test "the list of granted ports is the policy's in force, one per line" {

@@ -3140,7 +3140,7 @@ const Exchange = struct {
             // The path as the program wrote it. A value swapped into it is not in this copy.
             // Its length too: what is past the first 300 bytes is not in the record, and the
             // record says how much there was.
-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), shared.record.shown(&path_buf, path, path_buf.len), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
+            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), shared.record.shown(&path_buf, path, path_buf.len) orelse "", path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
         }
         // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
         // decoded in place (`ending-the-encrypted-connection-v2`, B19).
@@ -3167,7 +3167,7 @@ const Exchange = struct {
             if (shared.decoders) |d| self.request_body.reader = d.open(r, .request, .json, self.sink.sink());
             if (r.model) |m| {
                 var model_buf: [300]u8 = undefined;
-                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{shared.record.shown(&model_buf, m, model_buf.len)});
+                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{shared.record.shown(&model_buf, m, model_buf.len) orelse ""});
             }
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
@@ -3503,8 +3503,8 @@ const Exchange = struct {
         for (swapped.notes()) |s| {
             var name_buf: [80]u8 = undefined;
             self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
-                self.secrets[s.secret].name,                                                                  self.secrets[s.secret].computer, s.where,
-                if (s.header) |h| self.conn.shared.record.shown(&name_buf, h.of(head), name_buf.len) else "", s.why,
+                self.secrets[s.secret].name,                                                                            self.secrets[s.secret].computer, s.where,
+                if (s.header) |h| self.conn.shared.record.shown(&name_buf, h.of(head), name_buf.len) orelse "" else "", s.why,
             });
         }
     }
@@ -4214,7 +4214,7 @@ const Exchange = struct {
                 if (lower(name, "anthropic-ratelimit-") or lower(name, "x-ratelimit-") or lower(name, "x-codex-") or lower(name, "retry-after") or lower(name, "request-id") or lower(name, "x-request-id")) {
                     var n_buf: [80]u8 = undefined;
                     var v_buf: [200]u8 = undefined;
-                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ shared.record.shown(&n_buf, name, n_buf.len), shared.record.shown(&v_buf, h.value.of(head), v_buf.len) });
+                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ shared.record.shown(&n_buf, name, n_buf.len) orelse "", shared.record.shown(&v_buf, h.value.of(head), v_buf.len) orelse "" });
                 }
             }
         }
