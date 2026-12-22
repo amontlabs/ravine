@@ -25,25 +25,40 @@ pub const Taken = struct {
 /// The most hosts kept seen, and denied: those past them are not kept.
 pub const hosts_max = 64;
 
-/// Hosts, each once, in the order the record first names them.
+/// Hosts, each once, in the order the record first names them, each the key of its name
+/// (`recorder.named`).
 pub const Hosts = struct {
-    items: std.ArrayList([]u8) = .empty,
+    items: std.ArrayList(Host) = .empty,
+
+    pub const Host = struct {
+        key: []u8,
+        /// A line holds its name as text, and not only as the list of its bytes.
+        as_text: bool,
+    };
 
     pub fn deinit(self: *Hosts, gpa: std.mem.Allocator) void {
-        for (self.items.items) |h| gpa.free(h);
+        for (self.items.items) |h| gpa.free(h.key);
         self.items.deinit(gpa);
     }
 
     pub fn has(self: *const Hosts, host: []const u8) bool {
-        for (self.items.items) |h| if (std.mem.eql(u8, h, host)) return true;
-        return false;
+        return self.find(host) != null;
+    }
+
+    fn find(self: *const Hosts, host: []const u8) ?*Host {
+        for (self.items.items) |*h| if (std.mem.eql(u8, h.key, host)) return h;
+        return null;
     }
 
     /// Keeps `host` when it is new and there is room.
-    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!void {
-        if (self.items.items.len >= hosts_max or self.has(host)) return;
+    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, as_text: bool) error{OutOfMemory}!void {
+        if (self.find(host)) |h| {
+            h.as_text = h.as_text or as_text;
+            return;
+        }
+        if (self.items.items.len >= hosts_max) return;
         try self.items.ensureUnusedCapacity(gpa, 1);
-        self.items.appendAssumeCapacity(try gpa.dupe(u8, host));
+        self.items.appendAssumeCapacity(.{ .key = try gpa.dupe(u8, host), .as_text = as_text });
     }
 };
 
@@ -161,9 +176,10 @@ const Reader = struct {
         }
         if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
-            if (receipts.strField(l.object, "host")) |host| {
+            var name_buf: std.ArrayList(u8) = .empty;
+            if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
                 const list = if (deniedLine(l)) &index.denied else &index.seen;
-                try list.note(r.gpa, host);
+                try list.note(r.gpa, host, receipts.strField(l.object, "host") != null);
             }
         }
         if (index.first_time_ns == null) index.first_time_ns = l.time_ns;

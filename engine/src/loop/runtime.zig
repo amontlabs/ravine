@@ -103,6 +103,12 @@ pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfM
 /// not be read (`DataDir.checkInPlace`).
 pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, DataDirectoryGone, ReadFailed };
 
+/// Why a call is not answered: the input it became failed on its way to disk, which stops the
+/// engine, or it could not be checked, for want of memory (`CallNotTaken`) or of a record that
+/// reads (`RecordUnreadable`). Nothing of it was then taken, and the engine goes on: whoever hands
+/// calls in answers the caller.
+pub const CallError = InputError || error{ CallNotTaken, RecordUnreadable };
+
 /// The secret a reply says was added.
 fn addedBy(reply: api.Reply) ?api.SecretId {
     return switch (reply) {
@@ -214,7 +220,7 @@ pub const Runtime = struct {
         // Every value comes back before any text is written or handed out: the record's
         // catch-up below writes text from the state's events through the vault.
         try rt.loadVault();
-        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up });
+        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up, .name_key = datadir.nameKey(&rt.seal_key) });
         errdefer rt.recording.close();
         rt.refreshGate();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
@@ -414,14 +420,14 @@ pub const Runtime = struct {
 
     /// A register or a request, as it came on a socket of `origin`: a request's secret value is
     /// taken out, the call sealed, validated and guarded, then applied.
-    pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) InputError!void {
+    pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) CallError!void {
         return rt.callStaged(origin, header, body, 0, sink);
     }
 
     /// `call`, for an extension's install or enable whose `staged` parts the engine staged just
     /// before it (`stage`): the count is sealed into the call, so the core takes the change only
     /// with exactly those parts.
-    pub fn callStaged(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, staged: u16, sink: anytype) InputError!void {
+    pub fn callStaged(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, staged: u16, sink: anytype) CallError!void {
         var frame: input.Frame = .{ .origin = origin, .header = header, .sealed = "" };
         // A secret's value is taken out of `secrets.add` before the core sees the call. It
         // points into `body`, which its owner wipes after the call.
@@ -451,8 +457,8 @@ pub const Runtime = struct {
         if (secret_value) |value| {
             if (inputs.isFreshRequest(rt.store.state, &in)) {
                 const present = rt.recording.holdsValue(value) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ReadFailed => return error.ReadFailed,
+                    error.OutOfMemory => return error.CallNotTaken,
+                    error.ReadFailed => return error.RecordUnreadable,
                     error.Damaged, error.NameTooLong => return rt.refuse(.log_damaged, sink),
                     error.VersionUnsupported => return rt.refuse(.version_unsupported, sink),
                 };
@@ -460,7 +466,9 @@ pub const Runtime = struct {
             }
             // Room in the vault for the value, before the call can be durable; given back
             // once the call is done if the value did not take it.
-            try rt.vault.reserve();
+            rt.vault.reserve() catch |err| switch (err) {
+                error.OutOfMemory => return error.CallNotTaken,
+            };
         }
         // The item of the secret the call would add, before its slot is flushed (`KcFirst`):
         // the core numbers it with the state's next secret number.
@@ -1034,6 +1042,66 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
 
+test "lines written once memory came back are at the time of their input, and durable in every record it wrote" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    const main = try setupMain(&c);
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try c.drive();
+    const checkpoint = c.rt.state().computers.constSlice()[0].last_checkpoint.?;
+
+    // A fork's lines go to three records: the engine's, the source's, and the new computer's,
+    // which has none yet and takes memory to begin.
+    c.sim.advance(1_000_000_000);
+    const forked_at = c.sim.wall_ns;
+    failing.fail_index = failing.alloc_index;
+    _ = try c.accepted(.{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("second") } } });
+    try testing.expect(c.rt.record_behind);
+    failing.fail_index = std.math.maxInt(usize);
+    c.sim.advance(3_600_000_000_000);
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    try testing.expect(!c.rt.record_behind);
+
+    const second = c.rt.state().computers.constSlice()[1].id;
+    for ([_]*const recorder.Scope{ &c.rt.recording.engine_scope, c.rt.recording.existingScope(@backingInt(main)).?, c.rt.recording.existingScope(@backingInt(second)).? }) |scope| {
+        const head = (try recorder.readHeadFileWithSys(testing.allocator, &c.ops, scope.dirZ())).?;
+        try testing.expectEqual(scope.head().?.seq, head.seq);
+    }
+    var time_buf: [30]u8 = undefined;
+    var needle_buf: [64]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&needle_buf, "\"time\":\"{s}\"", .{io.json.rfc3339(&time_buf, forked_at)});
+    try testing.expect(try countLines(&c, second, needle) > 0);
+}
+
+test "a secret's value that cannot be looked for in the record refuses its call, and the engine goes on" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    _ = try setupMain(&c);
+    const add = try addSecret("tok", &.{"api.example.com"}, "looked-for-31");
+    // A record that cannot be read now.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.pread) + 1, .op = .pread, .effect = .fail };
+    try testing.expectError(error.RecordUnreadable, c.send(add));
+    try testing.expect(c.sim.struck);
+    // No memory to read it with, at each allocation the search makes.
+    var allocations: usize = 0;
+    while (true) : (allocations += 1) {
+        failing.fail_index = failing.alloc_index + allocations;
+        const answer = c.send(add) catch |err| {
+            try testing.expectEqual(error.CallNotTaken, err);
+            continue;
+        };
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(answer == .reply);
+        break;
+    }
+    try testing.expect(allocations > 0);
+    try testing.expectEqual(@as(usize, 1), c.rt.state().secrets.constSlice().len);
+}
+
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
@@ -1077,6 +1145,46 @@ test "a secret value present only in a stored record is refused" {
     try scope.commit();
     try c.expectRefused(try addSecret("archived", &.{"api.example.com"}, "example-record-value"));
     try testing.expectEqual(@as(usize, 0), c.rt.vault.count());
+}
+
+test "a secret whose value a record holds as the bytes of a name, or escaped in one, is refused, whether the record reads or not" {
+    // `/s3cret-v\xff`, and a value with a byte that is no character, as a newer helper writes it.
+    const cases = [_]struct { field: []const u8, value: []const u8 }{
+        .{ .field = "[47,115,51,99,114,101,116,45,118,255]", .value = "s3cret-v" },
+        .{ .field = "\"/s3cr\\\\xfet-v\"", .value = "s3cr\xfet-v" },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |reads| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        defer c.close();
+        const Fields = struct {
+            path: []const u8,
+
+            pub fn writeFields(f: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.beginWriteRaw();
+                try jw.writer.writeAll(f.path);
+                jw.endWriteRaw();
+            }
+        };
+        const scope = &c.rt.recording.engine_scope;
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Fields{ .path = case.field });
+        try scope.commit();
+        if (!reads) {
+            // Text in the record's first line is another: its files are searched as they are.
+            var buf: [sys.path_max]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "{s}/000001.ravinerec", .{scope.dirZ()});
+            const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+            defer testing.allocator.free(bytes);
+            bytes[std.mem.indexOf(u8, bytes, "\"time\"").? + 1] = 'T';
+            c.sim.writeDurable(path, bytes);
+        }
+        try c.expectRefused(try addSecret("late", &.{"api.example.com"}, case.value));
+        // Another value is taken.
+        try testing.expect(try c.send(try addSecret("other", &.{"api.example.com"}, "s3cret-w")) == .reply);
+        try testing.expectEqual(@as(usize, 1), c.rt.vault.count());
+    };
 }
 
 /// A program inside `computer` asks to open `url`.

@@ -334,7 +334,10 @@ RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
  * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
 RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
- * events, and applies them. events_json is {"v":9,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
+ * events, and applies them. events_json is {"v":9,"events":[...]}, with
+ * "ignored_folders_copied":[op,...] when imports among them, named by their operation, copied a
+ * folder that Git ignores, since it was what the person chose; an engine on another machine never
+ * says it. RAVINE_FOLLOW_RESYNC means the
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);

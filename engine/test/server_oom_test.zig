@@ -1049,6 +1049,8 @@ fn runStep(rig: *Rig, step: Step, at: usize, mode: Mode, out: *Outcome) !void {
             }
             if (rig.stopped()) return;
             const now = try rig.lastEvent();
+            // A call there was no memory to check was not taken: no event is due.
+            if (now == last) return;
             for (followers[0..opened]) |*q| {
                 var e = try collect(q, .{ .events_to = now });
                 defer e.deinit();

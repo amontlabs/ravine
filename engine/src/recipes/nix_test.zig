@@ -206,3 +206,35 @@ test "unfree_names emits actual derivation pnames and transitive inputs in allow
     try testing.expectEqualStrings("claude-code-bin", pkg.kind.nixpkgs.unfree_names[0]);
     try testing.expectEqualStrings("unfree-runtime-dep", pkg.kind.nixpkgs.unfree_names[1]);
 }
+
+test "as many packages as a recipe holds may download from the same few hosts" {
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    try src.writer.writeAll(fixtures.bare ++ "[packages]\n");
+    const downloads = [_][]const u8{ "https://a.example.com/x", "https://b.example.com/x", "https://c.example.com/x", "https://d.example.com/x" };
+    var names: [toml.limits.packages_max][4]u8 = undefined;
+    var pkgs: [toml.limits.packages_max]nix.ResolvedPackage = undefined;
+    for (&names, &pkgs, 0..) |*name, *pkg, i| {
+        _ = try std.fmt.bufPrint(name, "p{d:0>3}", .{i});
+        try src.writer.print("{s} = \"latest\"\n", .{name});
+        pkg.* = .{ .name = name, .version = "1.0", .kind = .{ .nixpkgs = .{ .unfree = true, .arm64 = .{ .prebuilt = false, .downloads = &downloads } } } };
+    }
+    const recipe = try gpa.create(toml.Recipe);
+    defer gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    try toml.parseInto(recipe, src.written(), &diag);
+    const resolved: nix.Resolved = .{ .nixpkgs = &.{fixtures.commit_a}, .packages = &pkgs };
+    const hosts = try nix.buildHosts(recipe, &resolved, .arm64);
+    try testing.expectEqual(nix.nix_hosts.len + downloads.len, hosts.slice().len);
+    try testing.expectEqual(nix.nix_hosts.len + downloads.len * pkgs.len, hosts.entries().len);
+}
+
+test "no build is made with a Nix that is not known to hold a commit to its checksum" {
+    const hash = fixtures.sha_a.*;
+    const own = try nix.buildScriptAlloc(gpa, "{ }", nix.default_nix_version, &hash);
+    gpa.free(own);
+    for ([_][]const u8{ "2.24.9", "2.18.1", "2.31.2", "2.32.0", "" }) |version| {
+        try testing.expect(!nix.holdsCommits(version));
+        try testing.expectError(error.UntrustedNix, nix.buildScriptAlloc(gpa, "{ }", version, &hash));
+    }
+}

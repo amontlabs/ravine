@@ -95,8 +95,30 @@ fn walkFailure(err: walk.Error) Failure {
     };
 }
 
-/// Runs one import to its end.
+/// Runs one import to its end. One that stopped over one file of the Mac leaves why beside its
+/// journal (`journal.writeNote`).
 pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
+    var why: walk.Why = .{};
+    const result = runSaying(gpa, ctx, &why);
+    switch (result) {
+        .done => {},
+        .failed => |f| switch (f.why) {
+            .source_unreadable => leaveNote(ctx, .why, why.text()),
+            .destination_exists, .too_large, .source_changed, .guest_disk_full, .nothing_to_import, .failed, .unknown, .stopping => {},
+        },
+    }
+    return result;
+}
+
+/// Leaves what the walk has to say, when it has something.
+fn leaveNote(ctx: *const Context, kind: io.import_notes.Kind, text: []const u8) void {
+    if (text.len > 0) journal.writeNote(ctx.journal_dir, ctx.key.op, kind, text) catch |err| switch (err) {
+        // The import ends as it does all the same: only the words for it are missing.
+        error.WriteFailed, error.ReadFailed, error.NameTooLong, error.OutOfMemory => {},
+    };
+}
+
+fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result {
     // No read of the walk's thread fetches a file that is not on this Mac.
     const policy = walk.NoMaterialize.set();
     defer policy.restore();
@@ -108,8 +130,8 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
     journal.ensureDir(ctx.journal_dir) catch return failed(.unknown, null);
 
     // 1. A stage this import made whole goes straight to the commit.
-    journal.removeOthers(gpa, ctx.journal_dir, effect) catch return failed(.unknown, null);
     const staged = journal.readStaged(gpa, ctx.journal_dir, effect, d) catch return failed(.unknown, null);
+    journal.removeOthers(gpa, ctx.journal_dir, effect, ctx.key.op, staged != null) catch return failed(.unknown, null);
     if (staged) |s| return commit(gpa, ctx, s.nonce, s.summary);
     // The journal read and holds no whole stage of this import: no commit of it was ever asked,
     // since the journal says so, flushed, before one is. What fails from here placed nothing.
@@ -122,6 +144,7 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
         .limits = ctx.limits,
         .stopping = ctx.stopping,
         .hooks = ctx.hooks,
+        .why = why,
     };
     switch (ctx.excludes_home) {
         .process => {
@@ -134,6 +157,10 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
     var root = walk.Root.open(gpa, spec.source, &opts) catch |err| return failed(walkFailure(err), null);
     defer root.close();
     const planned = walk.plan(gpa, &root, &opts) catch |err| return failed(walkFailure(err), null);
+    // What the walk goes on without, and that Git ignores what it sends, is said beside what the
+    // import comes to.
+    leaveNote(ctx, .why, why.text());
+    if (planned.ignored) leaveNote(ctx, .ignored, io.import_notes.folder_ignored ++ "\n");
 
     // 3. The stage, under a fresh nonce journaled before the first byte.
     const before = journal.readSending(gpa, ctx.journal_dir, effect, d) catch return failed(.failed, null);
@@ -542,10 +569,58 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             ctx = try m.context("missing", "missing", box.guest);
             ctx.key.effect = 0x63;
             _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
+            // One stopped over a file of the source says which, by its operation, until the next.
+            try m.dir("bad");
+            try m.file("bad/.gitignore", fixture.rep("a*", 65));
+            ctx = try m.context("bad", "bad", box.guest);
+            ctx.key.effect = 0x67;
+            ctx.key.op = 0x2a;
+            _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
+            const why = try m.tmp.readFile(testing.allocator, "computer/imports", "000000000000002a.why");
+            defer testing.allocator.free(why);
+            try testing.expect(std.mem.indexOf(u8, why, "/mac/bad/.gitignore says what Git ignores here, and it holds a rule with too many stars") != null);
             ctx = try m.context("app", "big", box.guest);
             ctx.key.effect = 0x64;
             ctx.limits.bytes = 2;
             _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
+            // The import after it leaves that there: who waited for the first may read it only now.
+            try testing.expect(fixture.lexists(try m.tmp.path("computer/imports/000000000000002a.why")));
+            // One that went on without a folder above it says which, in the same place.
+            try m.dir("shut");
+            try m.dir("shut/inner");
+            try m.file("shut/inner/f", "one\n");
+            const Shut = struct {
+                fn act(at: ?*anyopaque) void {
+                    _ = std.c.chmod(@ptrCast(at.?), 0);
+                }
+            };
+            const shut = try m.tmp.path("mac/shut");
+            if (std.c.geteuid() != 0) {
+                ctx = try m.context("shut/inner", "inner", box.guest);
+                ctx.key.effect = 0x68;
+                ctx.key.op = 0x2b;
+                ctx.hooks = .{ .ctx = @constCast(shut.ptr), .above = Shut.act };
+                _ = try expectDone(run(testing.allocator, &ctx));
+                const said = try m.tmp.readFile(testing.allocator, "computer/imports", "000000000000002b.why");
+                defer testing.allocator.free(said);
+                try testing.expect(std.mem.indexOf(u8, said, "could not open") != null and std.mem.indexOf(u8, said, "/mac/shut,") != null);
+                _ = std.c.chmod(shut.ptr, 0o755);
+            }
+            // A folder that Git ignores is sent when it is what was chosen, and that is said there too.
+            try m.dir("top");
+            try fixture.expectRun(&.{ "git", "init", "-q", try m.tmp.path("mac/top") });
+            try m.file("top/.gitignore", "secrets/\n");
+            try m.dir("top/secrets");
+            try m.file("top/secrets/f", "one\n");
+            ctx = try m.context("top/secrets", "secrets", box.guest);
+            ctx.key.effect = 0x69;
+            ctx.key.op = 0x2c;
+            try testing.expectEqual(@as(u32, 1), (try expectDone(run(testing.allocator, &ctx))).files);
+            // In a file of its own: an older command takes every word of the other for a warning.
+            try testing.expect(!fixture.lexists(try m.tmp.path("computer/imports/000000000000002c.why")));
+            const note = try m.tmp.readFile(testing.allocator, "computer/imports", "000000000000002c.ignored");
+            defer testing.allocator.free(note);
+            try testing.expectEqualStrings("Git ignores this folder. It was copied because you chose it.\n", note);
             // A single file lands as the destination itself.
             ctx = try m.context("app/f", "one.txt", box.guest);
             ctx.key.effect = 0x65;

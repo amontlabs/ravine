@@ -20,6 +20,7 @@ pub const tar = @import("tar.zig");
 pub const testdir = @import("testdir.zig");
 pub const remote = @import("remote.zig");
 pub const said = @import("said.zig");
+pub const import_notes = @import("import_notes.zig");
 pub const xfs_store = @import("xfs_store.zig");
 pub const server_setup = @import("server_setup.zig");
 pub const cli_link = @import("cli_link.zig");
@@ -41,6 +42,7 @@ test {
     _ = tar;
     _ = remote;
     _ = said;
+    _ = import_notes;
     _ = xfs_store;
     _ = server_setup;
     _ = cli_link;

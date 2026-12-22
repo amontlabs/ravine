@@ -23,6 +23,9 @@ pub const segment = @import("segment.zig");
 /// For the tests of the recorder and of the modules above it alone.
 pub const parallel_test = @import("parallel_test.zig");
 pub const counts = @import("counts.zig");
+pub const named = @import("named.zig");
+pub const search = @import("search.zig");
+pub const own_fields = @import("fields.zig");
 
 const sys = io.sys;
 const json = io.json;
@@ -115,7 +118,7 @@ fn sectionOf(k: api.StoredKind, is_report: bool, from_engine: bool) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
-            .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
             .service, .service_call, .header_set, .header_removed => .boundary,
         },
     };
@@ -385,6 +388,14 @@ pub const Scope = struct {
     /// written after it does not move it.
     last_engine_event: u64 = 0,
     dirty: bool = false,
+    /// The line the `head` file named when this writer last read or wrote it, null when there was
+    /// no file: what the file must still say.
+    head_file: ?Head = null,
+    /// A write of the `head` file failed since: the file names that line, or one written later.
+    head_file_unsure: bool = false,
+    /// A write past `size` failed, and the segment may hold a part of it: it is cut off before
+    /// another line, or another segment, follows.
+    cut_due: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
     /// The buffers a line is made in. With them a line's write allocates nothing: the engine
@@ -522,6 +533,7 @@ pub const Scope = struct {
             if (head_file != null) return error.Damaged;
             return;
         }
+        self.head_file = head_file;
         for (segments, 1..) |n, expected| {
             if (n != expected) return error.Damaged;
         }
@@ -682,7 +694,13 @@ pub const Scope = struct {
         const fd = ops.open(p, .create_exclusive) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
         };
-        errdefer ops.close(fd);
+        // A segment not begun whole is taken away: it is created again, never written over.
+        errdefer {
+            ops.close(fd);
+            ops.unlink(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
         var header: [segment.header_size]u8 = undefined;
         segment.encodeHeader(.{ .computer = self.computer, .segment = n, .first_seq = self.next_seq, .prev = self.prev }, &header);
         try ops.pwriteAll(fd, &header, 0);
@@ -744,6 +762,7 @@ pub const Scope = struct {
         const bytes = frame[segment.frame_header_size..];
         if (bytes.len > segment.line_size_max) return error.LineTooLong;
         segment.encodeFrameHeader(bytes, frame[0..segment.frame_header_size]);
+        if (self.cut_due) try self.cutTail();
         const room = self.blocks.capacity > self.blocks.items.len;
         const full = self.size > segment.header_size and self.size + frame.len > self.segment_size_max;
         if (self.segment == 0 or (full and room)) {
@@ -755,7 +774,16 @@ pub const Scope = struct {
                 error.WriteFailed, error.NameTooLong => return error.WriteFailed,
             };
         }
-        try self.ops.pwriteAll(self.fd, frame, self.size);
+        self.ops.pwriteAll(self.fd, frame, self.size) catch |err| switch (err) {
+            error.WriteFailed => {
+                self.cut_due = true;
+                self.cutTail() catch |cut_err| switch (cut_err) {
+                    // Cut before the next line instead.
+                    error.WriteFailed => {},
+                };
+                return error.WriteFailed;
+            },
+        };
         const is_report = isReport(source.is());
         const kind = api.StoredKind.of(kind_name);
         const line: Line = .{
@@ -776,6 +804,15 @@ pub const Scope = struct {
         self.next_seq += 1;
         self.dirty = true;
         self.reserveBlocks();
+    }
+
+    /// Cuts the last segment to its lines, after a write that left a part of one more.
+    fn cutTail(self: *Scope) error{WriteFailed}!void {
+        self.openSegment() catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        };
+        try self.ops.truncate(self.fd, self.size);
+        self.cut_due = false;
     }
 
     /// Makes room for the next blocks once the last one is used, growing smoothly up to
@@ -801,10 +838,20 @@ pub const Scope = struct {
         const text = std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":{d}}}\n", .{ h.seq, &hex, h.segment }) catch |err| switch (err) {
             error.NoSpaceLeft => return error.WriteFailed,
         };
+        self.head_file_unsure = true;
         self.ops.writeFileAtomic(self.dirZ(), "head", text) catch |err| switch (err) {
             error.WriteFailed, error.NameTooLong => return error.WriteFailed,
         };
+        self.head_file = h;
+        self.head_file_unsure = false;
         self.dirty = false;
+    }
+
+    /// Whether the `head` file, which names `found`, is as this writer left it.
+    fn knowsHeadFile(self: *const Scope, found: ?Head) bool {
+        const left = self.head_file orelse return found == null or self.head_file_unsure;
+        const f = found orelse return false;
+        return matchesHead(left, f) or (self.head_file_unsure and f.seq > left.seq);
     }
 
     /// The scope's last line, or null before its first.
@@ -1033,10 +1080,13 @@ pub const Scope = struct {
         return pager.page;
     }
 
-    /// `verify` of the scope's files, which must also end at the line this writer last wrote:
-    /// lines taken away whole, with the `head` file, still show against it.
+    /// `verify` of the scope's files, against what this writer knows of them: they must end at the
+    /// line it last wrote, and the `head` file must be there and name the line it last named, so
+    /// lines taken away whole, and a head taken away or put back to an earlier line, show. Lines
+    /// written since the last commit are past the one `head` names, and the scope is whole with
+    /// them.
     pub fn verify(self: *const Scope) ReadError!Report {
-        var report = try verifyWithSys(self.gpa, self.ops, self.dirZ(), self.computer);
+        var report = try verifyFiles(self.gpa, self.ops, self.dirZ(), self.computer, self);
         switch (report.outcome) {
             .intact => {},
             .damaged, .version_unsupported, .torn_tail => return report,
@@ -1383,6 +1433,12 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
 
 /// `verify`, on the machine `ops`.
 pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64) ReadError!Report {
+    return verifyFiles(gpa, ops, dir, computer, null);
+}
+
+/// `verifyWithSys`, or, for the scope's `writer`, with lines past the one the `head` file names:
+/// that line is then one of the chain, and the one the writer knows the file to name.
+fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, writer: ?*const Scope) ReadError!Report {
     var report: Report = .{ .outcome = .intact, .segments = 0, .lines = 0, .head = null, .bad_segment = null, .bad_offset = null };
     const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1415,6 +1471,8 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
             return r.*;
         }
     }.at;
+    // Whether the line the head names was read, as it names it.
+    var head_read = false;
     for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
@@ -1422,7 +1480,7 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
         defer ops.close(fd);
         var stream = try SegmentStream.begin(gpa, ops, fd, &stream_buf);
         const hbytes = stream.headerBytes();
-        if (stream.filled < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
+        if (stream.filled < segment.header_size) return fail(&report, tornOutcome(&report, n == segments.len, head_file), n, 0);
         chain.header(n, hbytes) catch |err| switch (err) {
             error.Damaged => return fail(&report, .damaged, n, 0),
             error.VersionUnsupported => return fail(&report, .version_unsupported, n, 0),
@@ -1439,24 +1497,34 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
                     };
                     report.lines += 1;
                     report.head = .{ .seq = line.at.seq, .hash = line.at.hash, .segment = n };
+                    if (head_file) |hf| if (matchesHead(report.head, hf)) {
+                        head_read = true;
+                    };
                 },
                 .end => break,
-                .torn => |at| {
-                    // A tail cut short is only after the line the head names, in the last
-                    // segment: one before it took lines that were committed.
-                    const before_head = if (head_file) |hf| report.lines < hf.seq else false;
-                    return fail(&report, if (n == segments.len and !before_head) .torn_tail else .damaged, n, at);
-                },
+                .torn => |at| return fail(&report, tornOutcome(&report, n == segments.len, head_file), n, at),
                 .damaged => |at| return fail(&report, .damaged, n, at),
             }
         }
     }
     // The last line is the one the head names, in the segment it names: lines cut from the
     // end, lines added past it, or another chain in their place all show against it.
-    if (head_file) |hf| {
-        if (!matchesHead(report.head, hf)) return fail(&report, .damaged, @intCast(segments.len), 0);
-    }
+    const whole = if (writer) |w|
+        w.knowsHeadFile(head_file) and (head_file == null or head_read)
+    else if (head_file) |hf|
+        matchesHead(report.head, hf)
+    else
+        true;
+    if (!whole) return fail(&report, .damaged, @intCast(segments.len), 0);
     return report;
+}
+
+/// What a segment that ends inside its header or a frame is, once `report.lines` lines were read:
+/// a tail cut short is only after the line the head names, in the last segment. One before it
+/// took lines that were committed.
+fn tornOutcome(report: *const Report, last_segment: bool, head_file: ?Head) Outcome {
+    const before_head = if (head_file) |hf| report.lines < hf.seq else false;
+    return if (last_segment and !before_head) .torn_tail else .damaged;
 }
 
 fn openSegmentForRead(ops: *const sys.Sys, dir: [:0]const u8, n: u32) error{ ReadFailed, NameTooLong }!sys.Fd {
@@ -1639,6 +1707,9 @@ const SimSys = io.sim_sys.SimSys;
 test {
     _ = segment;
     _ = counts;
+    _ = named;
+    _ = search;
+    _ = own_fields;
 }
 
 const t0: i64 = 1_764_288_000_000_000_000;
@@ -1935,6 +2006,219 @@ test "a scope taken away, whole or file by file, is damaged to every reader" {
     defer out.deinit(testing.allocator);
     try testing.expectError(error.Damaged, queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out));
     try testing.expectError(error.NotFound, listSegments(testing.allocator, &ops, "/rec/c1"));
+}
+
+/// A line's own field: text of any length.
+const Texted = struct {
+    text: []const u8,
+
+    pub fn writeFields(self: Texted, jw: *json.Stringify) json.Error!void {
+        try jw.objectField("text");
+        try jw.write(self.text);
+    }
+};
+
+test "lines written and not yet committed leave a scope whole to its writer, and a line taken from under them does not" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    // Before the first commit, and after one, with the lines past it in one segment or more.
+    scope.segment_size_max = 900;
+    var n: u64 = 0;
+    for ([_]u64{ 1, 1, 9 }) |count| {
+        for (0..count) |_| {
+            n += 1;
+            try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+        }
+        const report = try scope.verify();
+        try testing.expectEqual(Outcome.intact, report.outcome);
+        try testing.expectEqual(n, report.lines);
+        try scope.commit();
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    }
+    try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n + 1 });
+
+    // A head that names a line of another chain, one past the last, or none that reads.
+    const head_text = try testing.allocator.dupe(u8, sim.contents("/rec/c1/head").?);
+    defer testing.allocator.free(head_text);
+    const hash_at = std.mem.indexOf(u8, head_text, "\"hash\":\"").? + "\"hash\":\"".len;
+    const other = try testing.allocator.dupe(u8, head_text);
+    defer testing.allocator.free(other);
+    other[hash_at] = if (other[hash_at] == '0') '1' else '0';
+    sim.writeDurable("/rec/c1/head", other);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    const past = try std.mem.replaceOwned(u8, testing.allocator, head_text, "\"seq\":11", "\"seq\":19");
+    defer testing.allocator.free(past);
+    try testing.expect(!std.mem.eql(u8, past, head_text));
+    sim.writeDurable("/rec/c1/head", past);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    sim.writeDurable("/rec/c1/head", "{}");
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    sim.writeDurable("/rec/c1/head", head_text);
+    try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    // To a reader of the files alone, a line past the head is one the writer never said it wrote.
+    try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+}
+
+test "a head file put back to an earlier line, or taken away, shows to the scope's writer whether a line waits or not" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    const head_path = "/rec/c1/head";
+    var heads: [3][]u8 = undefined;
+    for (&heads, 1..) |*text, n| {
+        try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+        try scope.commit();
+        text.* = try testing.allocator.dupe(u8, sim.contents(head_path).?);
+    }
+    defer for (heads) |text| testing.allocator.free(text);
+
+    // As the writer wrote it, and as another writer finds it at its start.
+    var again = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer again.close();
+    for ([_]*Scope{ &again, &scope }) |writer| {
+        for ([_]bool{ false, true }) |waits| {
+            if (waits) try writer.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 4 });
+            try testing.expectEqual(Outcome.intact, (try writer.verify()).outcome);
+            for (heads[0..2]) |old| {
+                sim.writeDurable(head_path, old);
+                try testing.expectEqual(Outcome.damaged, (try writer.verify()).outcome);
+            }
+            sim.removeDurable(head_path);
+            try testing.expectEqual(Outcome.damaged, (try writer.verify()).outcome);
+            sim.writeDurable(head_path, heads[2]);
+            try testing.expectEqual(Outcome.intact, (try writer.verify()).outcome);
+        }
+        // The line of the first writer goes, for the second to write its own.
+        if (writer == &again) {
+            const fd = try again.openSegmentToWrite(1);
+            defer ops.close(fd);
+            try ops.truncate(fd, scope.size);
+        }
+    }
+
+    // A head whose write failed may be in place or not: the file is then the one before it or the
+    // new one, and nothing earlier.
+    for ([_]io.sim_sys.Op{ .rename, .flush_dir }) |op| {
+        sim.fault = .{ .at = sim.op_calls.get(op) + 1, .op = op, .effect = .fail };
+        try testing.expectError(error.WriteFailed, scope.commit());
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+        const now = try testing.allocator.dupe(u8, sim.contents(head_path).?);
+        defer testing.allocator.free(now);
+        sim.writeDurable(head_path, heads[1]);
+        try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+        sim.removeDurable(head_path);
+        try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+        sim.writeDurable(head_path, now);
+    }
+    try scope.commit();
+    try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    sim.writeDurable(head_path, heads[2]);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+}
+
+test "a last segment cut inside its header is damage when the head names a line of it, and a tail cut short when it does not" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    const segs = try listSegments(testing.allocator, &ops, "/rec/c1");
+    defer testing.allocator.free(segs);
+    var buf: sys.PathBuf = undefined;
+    var name_buf: [32]u8 = undefined;
+    const last = try sys.pathZ(&buf, "/rec/c1/{s}", .{segment.segmentName(&name_buf, segs[segs.len - 1])});
+    var header: [10]u8 = undefined;
+    @memcpy(&header, sim.contents(last).?[0..header.len]);
+    sim.writeDurable(last, &header);
+    try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+    try testing.expectError(error.Damaged, Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1));
+
+    var next_buf: sys.PathBuf = undefined;
+    var sim2: SimSys = .init(testing.allocator, .{});
+    defer sim2.deinit();
+    sim2.mkdirDurable("/rec");
+    const ops2 = sim2.ops();
+    var w2: Writer = .{};
+    try w2.run(&ops2);
+    sim2.writeDurable(try sys.pathZ(&next_buf, "/rec/c1/{s}", .{segment.segmentName(&name_buf, segs[segs.len - 1] + 1)}), &header);
+    try testing.expectEqual(Outcome.torn_tail, (try verifyWithSys(testing.allocator, &ops2, "/rec/c1", 1)).outcome);
+}
+
+test "a line whose write failed part way leaves nothing of it under the lines written after, in its segment or the next" {
+    // The line after the one that failed is shorter, or so long that it begins a segment.
+    for ([_]usize{ 1, 700 }) |next_len| for ([_]u64{ 3, segment.frame_header_size + 10, segment.frame_header_size + 350 }) |cut| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const text: [700]u8 = @splat('x');
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            scope.segment_size_max = 1100;
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = "first" });
+            try scope.commit();
+            // The disk fills while a line is written: its source is refused, and the next
+            // source's line comes once there is room.
+            sim.fault = .{ .at = sim.op_calls.get(.pwrite) + 1, .op = .pwrite, .effect = .fail_partial, .cut = cut };
+            try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = text[0..200] }));
+            try testing.expect(sim.struck);
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = text[0..next_len] });
+            try scope.commit();
+            const report = try scope.verify();
+            try testing.expectEqual(Outcome.intact, report.outcome);
+            try testing.expectEqual(@as(u64, 2), report.lines);
+        }
+        sim.crash();
+        sim.restart();
+        var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    };
+}
+
+test "a segment that could not be begun is begun once there is room" {
+    for ([_]struct { op: io.sim_sys.Op, effect: io.sim_sys.Effect }{
+        .{ .op = .pwrite, .effect = .fail }, .{ .op = .pwrite, .effect = .fail_partial },
+        .{ .op = .flush, .effect = .fail },  .{ .op = .flush_dir, .effect = .fail },
+    }) |fault| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const text: [700]u8 = @splat('x');
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            scope.segment_size_max = 1000;
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            // The flush of the segment before is the first of the two a new one makes.
+            const skip: u64 = if (fault.op == .flush) 2 else 1;
+            sim.fault = .{ .at = sim.op_calls.get(fault.op) + skip, .op = fault.op, .effect = fault.effect, .cut = 5 };
+            try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text }));
+            try testing.expect(sim.struck);
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+        }
+        sim.crash();
+        sim.restart();
+        var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
+    }
 }
 
 test "a directory that cannot be read, or a head that cannot, is a failure and not damage" {
@@ -2614,13 +2898,13 @@ test "a query's kind bits keep their numbers, and every other name is control" {
 /// `api.StoredKind` must agree with on every name.
 const KindModel = struct {
     const facts = [_][]const u8{
-        "model_call", "tool_call",       "file_change",           "host_reached",   "control",
-        "mark",       "keychain_store",  "first_seen_host",       "lookup",         "handshake_failed",
-        "caller",     "request_refused", "foreign_credential",    "secret_swapped", "placeholder_seen",
-        "request",    "reply_refused",   "request_body_not_read", "reply_cut",      "secret_removed",
-        "reply",      "reply_rewritten", "websocket",             "network",        "held",
-        "hold_ended", "yes_spent",       "host_reconnected",      "service",        "service_call",
-        "header_set", "header_removed",
+        "model_call", "tool_call",       "file_change",           "host_reached",     "control",
+        "mark",       "keychain_store",  "first_seen_host",       "lookup",           "handshake_failed",
+        "caller",     "request_refused", "foreign_credential",    "secret_swapped",   "placeholder_seen",
+        "request",    "reply_refused",   "request_body_not_read", "reply_cut",        "secret_removed",
+        "reply",      "reply_rewritten", "websocket",             "network",          "held",
+        "hold_ended", "yes_spent",       "host_reconnected",      "service",          "service_call",
+        "header_set", "header_removed",  "yes_not_kept",          "host_not_reached",
     };
     const gaps = [_][]const u8{ "gap", "disk_gap", "silence" };
 

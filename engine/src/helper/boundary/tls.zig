@@ -38,11 +38,12 @@ pub extern fn stls_ctx_set_server_creds(ctx: *Ctx, chain: [*]const u8, chain_len
 pub extern fn stls_ctx_free(ctx: ?*Ctx) void;
 pub extern fn stls_server_new(ctx: *Ctx, fd: c_int, leaf: [*]const u8, leaf_len: usize, alpn: ?[*:0]const u8) ?*Conn;
 pub extern fn stls_client_new(ctx: *Ctx, fd: c_int, host: [*:0]const u8, alpn_wire: [*]const u8, alpn_wire_len: usize) ?*Conn;
+pub extern fn stls_read_first(c: *Conn, bytes: [*]const u8, len: usize) c_int;
 pub extern fn stls_handshake(c: *Conn) c_int;
 pub extern fn stls_read(c: *Conn, buf: [*]u8, len: c_int) c_int;
 pub extern fn stls_write(c: *Conn, buf: [*]const u8, len: c_int) c_int;
 pub extern fn stls_pending(c: *Conn) c_int;
-pub extern fn stls_shutdown(c: *Conn) void;
+pub extern fn stls_shutdown(c: *Conn) c_int;
 pub extern fn stls_free(c: ?*Conn) void;
 pub extern fn stls_failure(c: *Conn, out: *Fail) void;
 pub extern fn stls_version(c: *Conn) [*:0]const u8;

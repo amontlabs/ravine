@@ -59,6 +59,22 @@ import Testing
         #expect(throws: (any Error).self) { try RavineJSON.decoder().decode(RavineEvent.self, from: json(missing)) }
     }
 
+    /// The library names, beside the events, the imports that copied a folder Git ignores; a list
+    /// that names none, or that an older library does not write, leaves the lines as they are.
+    @Test func anImportOfAFolderGitIgnoresSaysSo() throws {
+        func line(_ op: Int) -> String {
+            #"{"seq":\#(op),"ends_input":true,"event":{"kind":"files_imported","data":{"computer":3,"op":\#(op),"spec":{"source":"/a/build","dest":"build","include_ignored":false,"include_env":false,"https_remotes":false},"outcome":{"kind":"done"},"summary":null}}}"#
+        }
+        func ignored(_ more: String) throws -> [Bool] {
+            try FollowResult.decodeEvents(json(#"{"v":9,"events":[\#(line(4)),\#(line(5))]\#(more)}"#)).map {
+                guard case .filesImported(let e) = $0.event else { return false }
+                return e.ignoredFolder
+            }
+        }
+        #expect(try ignored("") == [false, false])
+        #expect(try ignored(#","ignored_folders_copied":[5]"#) == [false, true])
+    }
+
     @Test func theImportOperationKindDecodes() throws {
         let row = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":9,"id":4,"computer":2,"kind":"import_files"}"#))
         #expect(row.kind == .importFiles)

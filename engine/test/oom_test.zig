@@ -341,7 +341,12 @@ const Caller = struct {
     fn call(c: *Caller, m: api.MutationCall) !void {
         const request: api.Request = .{ .history = c.rt.state().history, .call = m };
         const body = try api.encodeToBuffer(api.Request, &request, c.body);
-        try c.rt.call(.host, header(.request, c.session, c.number, body), body, &c.sink);
+        c.rt.call(.host, header(.request, c.session, c.number, body), body, &c.sink) catch |err| switch (err) {
+            // A call there was no memory to check is not taken, and the engine goes on: the life
+            // it is part of ends here all the same.
+            error.CallNotTaken => return error.OutOfMemory,
+            else => |e| return e,
+        };
         switch (c.sink.answered.?) {
             .reply => c.number += 1,
             .refused, .registered => return error.TestUnexpectedResult,

@@ -31,6 +31,8 @@ const script_end = "RAVINE_RESOLVE_END";
 /// alone, which the base system always has.
 const resolver = @embedFile("resolve.py");
 const resolver_end = "RAVINE_PY_END";
+/// Where GitHub is asked whether a commit is on a branch.
+const github_api = "api.github.com";
 
 pub const Mode = enum {
     /// `recipe add`: keep unchanged lines from `previous` if present; resolve new/changed lines.
@@ -62,7 +64,8 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Human-readable details of a resolve refusal or failure.
+/// Human-readable details of a resolve refusal or failure. Much of it is what the resolve
+/// computer said, which is untrusted and kept as it came: whoever prints it escapes it.
 pub const Report = struct {
     package_buf: [catalog.package_name_max]u8 = undefined,
     package_len: u8 = 0,
@@ -101,6 +104,13 @@ pub const Report = struct {
         return err;
     }
 
+    /// `refuse` with a reason that names what was found.
+    fn refuseFmt(r: *Report, name: []const u8, comptime fmt: []const u8, args: anytype, err: Error) Error {
+        r.setPackage(name);
+        r.setDetailFmt(fmt, args);
+        return err;
+    }
+
     pub fn setDetail(r: *Report, msg: []const u8) void {
         const n = @min(msg.len, r.detail_buf.len);
         @memcpy(r.detail_buf[0..n], msg[0..n]);
@@ -108,8 +118,12 @@ pub const Report = struct {
     }
 
     pub fn setDetailFmt(r: *Report, comptime fmt: []const u8, args: anytype) void {
-        const slice = std.fmt.bufPrint(&r.detail_buf, fmt, args) catch r.detail_buf[0..];
-        r.detail_len = slice.len;
+        var w: Writer = .fixed(&r.detail_buf);
+        w.print(fmt, args) catch |err| switch (err) {
+            // What fits is what is said.
+            error.WriteFailed => {},
+        };
+        r.detail_len = w.end;
     }
 };
 
@@ -167,6 +181,8 @@ const ExplicitCommitRaw = struct {
     rev: []const u8,
     nar_hash: []const u8,
     on_branch: bool = false,
+    /// Why whether it is on the branch could not be told; empty when it was.
+    detail: []const u8 = "",
 };
 
 const ArchRaw = struct {
@@ -229,6 +245,21 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
     if (rp.asks.len != 0 and !rp.isLatest()) {
         if (!std.mem.eql(u8, prev_pkg.version, rp.asks)) return false;
     }
+    // A pin taken off the line asks for the newest again.
+    if (prev_pkg.asked) |asked| {
+        if (asked.exact and rp.isLatest()) return false;
+        const rev = switch (rp.origin) {
+            .nixpkgs => |n| n.rev != null,
+            .github, .url => false,
+        };
+        if (asked.rev and !rev) return false;
+        // And a file no longer named asks the release which one it is.
+        const asset = switch (rp.origin) {
+            .github => |g| g.asset != null,
+            .nixpkgs, .url => false,
+        };
+        if (asked.asset and !asset) return false;
+    }
     return switch (rp.origin) {
         .nixpkgs => |n| switch (prev_pkg.kind) {
             .nixpkgs => |pn| {
@@ -241,16 +272,19 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
             .direct => false,
         },
         .github => |gh| switch (prev_pkg.kind) {
-            .direct => |pd| {
+            .direct => {
                 var prefix_buf: [catalog.repo_max + 32]u8 = undefined;
                 const want_prefix = std.fmt.bufPrint(&prefix_buf, "/{s}/releases/download/", .{gh.repo}) catch return false;
                 var any = false;
-                for ([_]?nix.DirectArch{ pd.arm64, pd.x86_64 }) |maybe| {
-                    const da = maybe orelse continue;
+                for (std.enums.values(Arch)) |arch| {
+                    const da = prev_pkg.directArch(arch) orelse continue;
                     any = true;
                     const parsed = catalog.parseHttpsUrl(da.url) orelse return false;
                     if (!std.mem.eql(u8, parsed.host, "github.com")) return false;
                     if (!std.mem.startsWith(u8, parsed.path, want_prefix)) return false;
+                    if (gh.asset) |pat| {
+                        if (!catalog.assetMatch(pat, arch, catalog.binBasename(parsed.path))) return false;
+                    }
                 }
                 return any;
             },
@@ -274,6 +308,15 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
             .nixpkgs => false,
         },
     };
+}
+
+/// The entry an exact version of nixpkgs stays on through an update when the newest commit does
+/// not give it: `previous`'s own, when it already holds what the line asks.
+fn pinnedPrevious(rp: *const toml.Package, prev: ?*const nix.Resolved, mode: Mode) ?*const nix.ResolvedPackage {
+    if (mode != .update or rp.isDirect() or rp.asks.len == 0 or rp.isLatest()) return null;
+    const previous = prev orelse return null;
+    const prev_pkg = previous.findPackage(rp.name) orelse return null;
+    return if (previousMatchesRecipe(rp, prev_pkg, previous)) prev_pkg else null;
 }
 
 /// What the resolve computer may say of a package in place of "ok", and what stands for its reason
@@ -318,6 +361,10 @@ pub fn parseAndMerge(
 
     // Validate any explicit commits requested in recipe.toml.
     for (doc.explicit_commits) |ec| {
+        if (!ec.on_branch and ec.detail.len != 0) {
+            report.setDetailFmt("nixpkgs commit {s} could not be checked: {s}", .{ ec.rev, ec.detail });
+            return error.DownloadFailed;
+        }
         if (!ec.on_branch) {
             report.setDetailFmt("nixpkgs commit {s} is not on branch {s}", .{ ec.rev, nix.nixpkgs_branch });
             return error.BranchUnverified;
@@ -332,8 +379,8 @@ pub fn parseAndMerge(
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
 
-    // Commit pool (up to nix.nixpkgs_max): index 0 is the primary/head commit (or kept primary).
-    var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    // Index 0 is the primary/head commit (or kept primary), whether a package ends on it or not.
+    var commits_buf: CommitPool = undefined;
     var commits_len: usize = 0;
 
     // On `update <recipe> <pkg>`, keep the previous primary commit first if other packages stay on it.
@@ -353,6 +400,7 @@ pub fn parseAndMerge(
         if (shouldKeepPrevious(rp, previous, mode, scope) != null) continue;
         const raw = findPkgRaw(doc.packages, rp.name) orelse continue;
         if (std.mem.eql(u8, raw.status, "ok")) continue;
+        if (pinnedPrevious(rp, previous, mode) != null) continue;
         for (refusals) |refusal| {
             if (!std.mem.eql(u8, raw.status, refusal.status)) continue;
             return report.refuse(rp.name, if (raw.detail.len != 0) raw.detail else refusal.why, refusal.err);
@@ -374,31 +422,27 @@ pub fn parseAndMerge(
             .nixpkgs => |orig| {
                 // Exact version pin check!
                 const exact_pin = rp.asks.len != 0 and !rp.isLatest();
-                if (exact_pin and !std.mem.eql(u8, raw.version, rp.asks)) {
+                const refused = !std.mem.eql(u8, raw.status, "ok");
+                if (exact_pin and (refused or !std.mem.eql(u8, raw.version, rp.asks))) {
                     // On `update`, if `previous` already satisfied this pin, keep it on its earlier commit!
-                    if (mode == .update) {
-                        if (previous) |prev| {
-                            if (prev.findPackage(rp.name)) |prev_pkg| {
-                                if (previousMatchesRecipe(rp, prev_pkg, prev)) {
-                                    dst.* = try copyPreviousPackage(a, prev_pkg, prev, &commits_buf, &commits_len);
-                                    continue;
-                                }
-                            }
-                        }
+                    if (pinnedPrevious(rp, previous, mode)) |prev_pkg| {
+                        dst.* = try copyPreviousPackage(a, prev_pkg, previous.?, &commits_buf, &commits_len);
+                        continue;
                     }
-                    report.setPackage(rp.name);
-                    report.setDetailFmt("asked {s}, {s} holds {s}", .{ rp.asks, nix.nixpkgs_branch, raw.version });
-                    return error.PinUnsatisfied;
+                    return report.refuseFmt(rp.name, "asked {s}, {s} holds {s}", .{ rp.asks, nix.nixpkgs_branch, raw.version }, error.PinUnsatisfied);
                 }
+                try checkVersion(rp.name, raw.version, report);
                 const chosen_commit: nix.NixpkgsCommit = if (orig.rev) |want_rev|
                     findExplicitCommit(doc.explicit_commits, want_rev) orelse
                         return report.refuse(rp.name, "explicit nixpkgs commit was not resolved", error.ResolveFailed)
                 else
                     head_commit;
-                const cidx = try internCommit(&commits_buf, &commits_len, chosen_commit);
-                if (raw.unfree_names.len > nix.pkg_unfree_names_max) return error.ResolveFailed;
+                const cidx = internCommit(&commits_buf, &commits_len, chosen_commit);
+                if (raw.unfree_names.len > nix.pkg_unfree_names_max) {
+                    return report.refuseFmt(rp.name, "this package is made of {d} unfree packages, and a lock names at most {d} for one package", .{ raw.unfree_names.len, nix.pkg_unfree_names_max }, error.ResolveFailed);
+                }
                 for (raw.unfree_names) |un| {
-                    if (!nix.validUnfreeName(un)) return error.ResolveFailed;
+                    if (!nix.validUnfreeName(un)) return report.refuseFmt(rp.name, "a lock cannot hold the unfree package name \"{s}\"", .{un}, error.ResolveFailed);
                 }
                 dst.* = .{
                     .name = try a.dupe(u8, rp.name),
@@ -407,8 +451,8 @@ pub fn parseAndMerge(
                         .nixpkgs_index = cidx,
                         .unfree = raw.unfree,
                         .unfree_names = if (raw.unfree) try nix.OwnedResolved.cloneStringSlice(a, raw.unfree_names) else &.{},
-                        .arm64 = if (raw.arm64) |ar| try dupNixpkgsArch(a, ar) else null,
-                        .x86_64 = if (raw.x86_64) |ar| try dupNixpkgsArch(a, ar) else null,
+                        .arm64 = if (raw.arm64) |ar| try dupNixpkgsArch(a, ar, rp.name, report) else null,
+                        .x86_64 = if (raw.x86_64) |ar| try dupNixpkgsArch(a, ar, rp.name, report) else null,
                     } },
                 };
             },
@@ -420,10 +464,12 @@ pub fn parseAndMerge(
                 else
                     "direct";
                 if (rp.asks.len != 0 and !rp.isLatest() and !std.mem.eql(u8, ver_text, rp.asks)) {
-                    report.setPackage(rp.name);
-                    report.setDetailFmt("asked {s}, resolved {s}", .{ rp.asks, ver_text });
-                    return error.PinUnsatisfied;
+                    return report.refuseFmt(rp.name, "asked {s}, resolved {s}", .{ rp.asks, ver_text }, error.PinUnsatisfied);
                 }
+                if (raw.version.len != 0) switch (rp.origin) {
+                    .github => try checkVersion(rp.name, ver_text, report),
+                    .nixpkgs, .url => {},
+                };
                 dst.* = .{
                     .name = try a.dupe(u8, rp.name),
                     .version = try a.dupe(u8, ver_text),
@@ -436,7 +482,14 @@ pub fn parseAndMerge(
         }
     }
 
-    const resolved = try settle(a, recipe, nix.default_nix_version, pkgs, commits_buf[0..commits_len]) orelse {
+    const resolved = settle(a, recipe, nix.default_nix_version, pkgs, commits_buf[0..commits_len]) catch |err| {
+        switch (err) {
+            error.TooManyCommits => report.setDetailFmt("this recipe's packages are on more than {d} nixpkgs commits, the most a lock holds: unpin one, or remove a nixpkgs = \"...\"", .{nix.nixpkgs_max}),
+            error.TooManyBuildHosts => report.setDetail(too_many_hosts),
+            else => {},
+        }
+        return err;
+    } orelse {
         report.setDetail("resolved facts failed lock verification against recipe");
         return error.ResolveFailed;
     };
@@ -448,7 +501,7 @@ pub fn parseAndMerge(
 fn settle(a: std.mem.Allocator, recipe: *const Recipe, nix_version: []const u8, pkgs: []nix.ResolvedPackage, commits: []const nix.NixpkgsCommit) Error!?nix.Resolved {
     const resolved: nix.Resolved = .{
         .nix_version = try a.dupe(u8, nix_version),
-        .nixpkgs = try compactCommits(a, pkgs, commits),
+        .nixpkgs = try compactCommits(a, pkgs, commits) orelse return error.TooManyCommits,
         .packages = pkgs,
     };
     for (std.enums.values(Arch)) |arch| {
@@ -457,12 +510,20 @@ fn settle(a: std.mem.Allocator, recipe: *const Recipe, nix_version: []const u8, 
     return if (nix.validateResolved(recipe, &resolved)) resolved else null;
 }
 
+/// The commits a resolve meets, more than a lock holds: the newest one, or each one a line names,
+/// may be left by the end.
+const CommitPool = [1 + toml.limits.packages_max]nix.NixpkgsCommit;
+
+const too_many_hosts = std.fmt.comptimePrint("this recipe downloads from more than {d} hosts, the most a build computer may reach", .{nix.build_hosts_max});
+
+/// `commits` without those no package is on, `pkgs` pointed at what is left; null when that is
+/// still more than a lock holds.
 fn compactCommits(
     a: std.mem.Allocator,
     pkgs: []nix.ResolvedPackage,
     commits: []const nix.NixpkgsCommit,
-) error{OutOfMemory}![]const nix.NixpkgsCommit {
-    var used: [nix.nixpkgs_max]bool = @splat(false);
+) error{OutOfMemory}!?[]const nix.NixpkgsCommit {
+    var used: [@typeInfo(CommitPool).array.len]bool = @splat(false);
     var any_nixpkgs = false;
     for (pkgs) |*p| switch (p.kind) {
         .nixpkgs => |n| {
@@ -473,11 +534,12 @@ fn compactCommits(
     };
     if (!any_nixpkgs) used[0] = true;
 
-    var remap: [nix.nixpkgs_max]u8 = @splat(0);
+    var remap: [used.len]u8 = @splat(0);
     var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
     var final_len: usize = 0;
     for (commits, 0..) |c, i| {
         if (!used[i]) continue;
+        if (final_len == final_commits.len) return null;
         remap[i] = @intCast(final_len);
         final_commits[final_len] = c;
         final_len += 1;
@@ -486,7 +548,7 @@ fn compactCommits(
         .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
         .direct => {},
     };
-    return a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
+    return try a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
 }
 
 fn findPkgRaw(list: []const PkgRaw, name: []const u8) ?PkgRaw {
@@ -503,11 +565,11 @@ fn findExplicitCommit(list: []const ExplicitCommitRaw, rev: []const u8) ?nix.Nix
     return null;
 }
 
-fn internCommit(buf: *[nix.nixpkgs_max]nix.NixpkgsCommit, len: *usize, commit: nix.NixpkgsCommit) Error!u8 {
+fn internCommit(buf: *CommitPool, len: *usize, commit: nix.NixpkgsCommit) u8 {
     for (buf[0..len.*], 0..) |*had, idx| {
         if (std.mem.eql(u8, &had.rev, &commit.rev)) return @intCast(idx);
     }
-    if (len.* == nix.nixpkgs_max) return error.TooManyCommits;
+    // One for each package at most, after the first.
     const idx = len.*;
     buf[idx] = commit;
     len.* += 1;
@@ -518,14 +580,14 @@ fn copyPreviousPackage(
     a: std.mem.Allocator,
     prev_pkg: *const nix.ResolvedPackage,
     prev: *const nix.Resolved,
-    commits_buf: *[nix.nixpkgs_max]nix.NixpkgsCommit,
+    commits_buf: *CommitPool,
     commits_len: *usize,
 ) Error!nix.ResolvedPackage {
     const name = try a.dupe(u8, prev_pkg.name);
     const version = try a.dupe(u8, prev_pkg.version);
     const kind: nix.ResolvedPackage.Kind = switch (prev_pkg.kind) {
         .nixpkgs => |n| blk: {
-            const cidx = try internCommit(commits_buf, commits_len, prev.nixpkgs[n.nixpkgs_index]);
+            const cidx = internCommit(commits_buf, commits_len, prev.nixpkgs[n.nixpkgs_index]);
             break :blk .{ .nixpkgs = .{
                 .nixpkgs_index = cidx,
                 .unfree = n.unfree,
@@ -542,28 +604,42 @@ fn copyPreviousPackage(
     return .{ .name = name, .version = version, .kind = kind };
 }
 
-fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw) Error!nix.NixpkgsArch {
-    const prebuilt = ar.prebuilt orelse return error.ResolveFailed;
-    if (ar.downloads.len > nix.pkg_downloads_max) return error.ResolveFailed;
+/// Refuses a version a lock cannot hold, by the package's name.
+fn checkVersion(pkg_name: []const u8, version: []const u8, report: *Report) Error!void {
+    if (catalog.validVersion(version)) return;
+    if (version.len == 0) return report.refuse(pkg_name, "this package states no version, and a lock holds each package's exact one", error.ResolveFailed);
+    return report.refuseFmt(pkg_name, "a lock cannot hold the version \"{s}\": one starts with a digit and holds letters, digits, ., - and +", .{version}, error.ResolveFailed);
+}
+
+fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report: *Report) Error!nix.NixpkgsArch {
+    const prebuilt = ar.prebuilt orelse return report.refuse(pkg_name, "resolve computer did not say whether this package is prebuilt", error.ResolveFailed);
+    if (ar.downloads.len > nix.pkg_downloads_max) {
+        return report.refuseFmt(pkg_name, "this package is not prebuilt and needs {d} downloads, and a lock holds at most {d} for one package", .{ ar.downloads.len, nix.pkg_downloads_max }, error.ResolveFailed);
+    }
     for (ar.downloads) |u| {
-        const parsed = catalog.parseHttpsUrl(u) orelse return error.ResolveFailed;
-        if (catalog.classifyHost(parsed.host) != .public) return error.ResolveFailed;
+        const parsed = catalog.parseHttpsUrl(u) orelse
+            return report.refuseFmt(pkg_name, "this package downloads from {s}, which is not a plain https address a lock can hold", .{u}, error.ResolveFailed);
+        if (catalog.classifyHost(parsed.host) != .public) return report.refuseFmt(pkg_name, "this package downloads from non-public host {s}", .{parsed.host}, error.ResolveFailed);
     }
     return nix.OwnedResolved.cloneNixpkgsArch(a, .{ .prebuilt = prebuilt, .downloads = ar.downloads });
 }
 
 fn dupDirectArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report: *Report) Error!nix.DirectArch {
-    const url = ar.url orelse return error.ResolveFailed;
-    const sha = ar.sha256 orelse return error.ResolveFailed;
+    const url = ar.url orelse return report.refuse(pkg_name, "resolve computer returned no address for this package", error.ResolveFailed);
+    const sha = ar.sha256 orelse return report.refuse(pkg_name, "resolve computer returned no checksum for this package", error.ResolveFailed);
     if (!catalog.validSha256(sha)) return report.refuse(pkg_name, "resolve computer produced an invalid SHA-256", error.ResolveFailed);
     const parsed = catalog.parseHttpsUrl(url) orelse return report.refuse(pkg_name, "resolved URL is not a valid https address", error.DownloadFailed);
     if (catalog.classifyHost(parsed.host) != .public) return report.refuse(pkg_name, "resolved URL points to a non-public host", error.DownloadFailed);
-    if (ar.hosts.len == 0 or ar.hosts.len > nix.pkg_hosts_max) return error.ResolveFailed;
+    if (catalog.unknownArchive(url)) {
+        return report.refuseFmt(pkg_name, "{s} is an archive Ravine does not unpack: it takes .tar.gz, .tar.xz, .tar.zst, .zip, or the program itself", .{catalog.binBasename(url)}, error.ResolveFailed);
+    }
+    if (ar.hosts.len == 0) return report.refuse(pkg_name, "resolve computer returned no download host for this package", error.ResolveFailed);
+    if (ar.hosts.len > nix.pkg_hosts_max) {
+        return report.refuseFmt(pkg_name, "this download goes through {d} hosts, and a lock holds at most {d} for one package", .{ ar.hosts.len, nix.pkg_hosts_max }, error.ResolveFailed);
+    }
     for (ar.hosts) |h| {
         if (!catalog.validHost(h) or catalog.classifyHost(h) != .public) {
-            report.setPackage(pkg_name);
-            report.setDetailFmt("download redirected to non-public host {s}", .{h});
-            return error.DownloadFailed;
+            return report.refuseFmt(pkg_name, "download redirected to non-public host {s}", .{h}, error.DownloadFailed);
         }
     }
     return nix.OwnedResolved.cloneDirectArch(a, .{ .url = url, .sha256 = sha[0..nix.hash_hex_len].*, .hosts = ar.hosts });
@@ -584,43 +660,9 @@ pub fn writeResolveScript(
     scope: Scope,
     nix_version: []const u8,
 ) Writer.Error!void {
-    try w.print(
-        \\#!/bin/sh
-        \\# Made by Ravine to resolve a recipe inside an isolated, secret-free blank computer.
-        \\set -eu
-        \\umask 022
-        \\export HOME=/root USER=root LC_ALL=C
-        \\
-        \\dir={[dir]s}
-        \\stage='start'
-        \\log="$dir/resolve.log"
-        \\say() {{ printf 'ravine-resolve: %s\n' "$*"; }}
-        \\finish() {{
-        \\  status=$?
-        \\  trap - EXIT
-        \\  if [ "$status" -ne 0 ]; then
-        \\    say "failed at stage $stage (exit $status)"
-        \\  fi
-        \\  sync
-        \\  systemctl poweroff || poweroff || true
-        \\  exit "$status"
-        \\}}
-        \\trap finish EXIT
-        \\
-        \\[ "$(id -u)" -eq 0 ] || {{ say "this runs as root"; exit 1; }}
-        \\mkdir -p "$dir"
-        \\cd "$dir"
-        \\rm -f "$dir/resolved.json" "$log"
-        \\exec >>"$log" 2>&1
-        \\
-    , .{ .dir = nix.guest_dir });
+    try writeScriptStart(w);
     try nix.writeNixInstall(w, nix_version);
-    try w.print(
-        \\stage='request'
-        \\cat > "$dir/request.json" <<'{[end]s}'
-        \\
-    , .{ .end = script_end });
-
+    try writeRequestStart(w);
     // Emit the resolve request as canonical JSON so Python never interpolates shell strings.
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -671,6 +713,54 @@ pub fn writeResolveScript(
     }
     try jw.endArray();
     try jw.endObject();
+    try writeRun(w);
+}
+
+/// Writes what each script of a resolve computer begins with: where it writes, and how it ends.
+fn writeScriptStart(w: *Writer) Writer.Error!void {
+    try w.print(
+        \\#!/bin/sh
+        \\# Made by Ravine to resolve a recipe inside an isolated, secret-free blank computer.
+        \\set -eu
+        \\umask 022
+        \\export HOME=/root USER=root LC_ALL=C
+        \\
+        \\dir={[dir]s}
+        \\stage='start'
+        \\log="$dir/resolve.log"
+        \\say() {{ printf 'ravine-resolve: %s\n' "$*"; }}
+        \\finish() {{
+        \\  status=$?
+        \\  trap - EXIT
+        \\  if [ "$status" -ne 0 ]; then
+        \\    say "failed at stage $stage (exit $status)"
+        \\  fi
+        \\  sync
+        \\  systemctl poweroff || poweroff || true
+        \\  exit "$status"
+        \\}}
+        \\trap finish EXIT
+        \\
+        \\[ "$(id -u)" -eq 0 ] || {{ say "this runs as root"; exit 1; }}
+        \\mkdir -p "$dir"
+        \\cd "$dir"
+        \\rm -f "$dir/resolved.json" "$log"
+        \\exec >>"$log" 2>&1
+        \\
+    , .{ .dir = nix.guest_dir });
+}
+
+/// Writes the start of the request the resolver reads; its JSON follows, then `writeRun`.
+fn writeRequestStart(w: *Writer) Writer.Error!void {
+    try w.print(
+        \\stage='request'
+        \\cat > "$dir/request.json" <<'{[end]s}'
+        \\
+    , .{ .end = script_end });
+}
+
+/// Ends the request, and runs the resolver on it.
+fn writeRun(w: *Writer) Writer.Error!void {
     try w.print("\n{s}\n", .{script_end});
 
     try w.print(
@@ -681,6 +771,45 @@ pub fn writeResolveScript(
         \\{[resolver]s}{[end]s}
         \\
     , .{ .end = resolver_end, .resolver = resolver });
+}
+
+/// Writes the script that asks only whether `commits` are on `nix.nixpkgs_branch`. It needs no Nix,
+/// so none is installed.
+fn writeCheckScript(w: *Writer, commits: []const nix.NixpkgsCommit) Writer.Error!void {
+    try writeScriptStart(w);
+    try w.print(
+        \\
+        \\stage='network'
+        \\i=0
+        \\while [ "$i" -lt 60 ] && ! getent ahosts {[host]s} >/dev/null 2>&1; do
+        \\  i=$((i + 1))
+        \\  sleep 0.5
+        \\done
+        \\# A server that goes silent is given up, and the resolver says so.
+        \\printf 'connect-timeout = 20\nmax-time = 60\n' > "$HOME/.curlrc"
+        \\nix=''
+        \\
+    , .{ .host = github_api });
+    try writeRequestStart(w);
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("branch");
+    try jw.write(nix.nixpkgs_branch);
+    try jw.objectField("check");
+    try jw.beginArray();
+    for (commits) |*commit| try jw.write(@as([]const u8, &commit.rev));
+    try jw.endArray();
+    try jw.endObject();
+    try writeRun(w);
+}
+
+pub fn checkScriptAlloc(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit) error{OutOfMemory}![]u8 {
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    writeCheckScript(&aw.writer, commits) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return aw.toOwnedSlice();
 }
 
 pub fn resolveScriptAlloc(
@@ -736,6 +865,8 @@ fn tryInstantResolve(
 ) Error!?nix.OwnedResolved {
     const prev = previous orelse return null;
     if (prev.nixpkgs.len == 0) return null;
+    // A lock no build may use is made anew.
+    if (!nix.holdsCommits(prev.nix_version)) return null;
     // An update of the whole recipe moves the lock to the newest nixpkgs commit, whatever its
     // packages: only the resolve computer finds which one that is.
     switch (scope) {
@@ -748,7 +879,7 @@ fn tryInstantResolve(
     defer if (!kept) arena_state.deinit();
     const a = arena_state.allocator();
 
-    var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    var commits_buf: CommitPool = undefined;
     commits_buf[0] = prev.nixpkgs[0];
     var commits_len: usize = 1;
 
@@ -763,8 +894,8 @@ fn tryInstantResolve(
     return .{ .arena = arena_state, .value = resolved };
 }
 
-/// Runs the isolated resolve VM using `cfg`, reads `/var/lib/ravine/recipe/resolved.json` from
-/// its ext4 disk, validates & merges with `previous`, and removes the temporary resolve disk.
+/// Resolves `recipe` in a computer of its own, and validates and merges what it says with
+/// `previous`.
 pub fn resolveInVm(
     gpa: std.mem.Allocator,
     cfg: *const builder.Config,
@@ -776,8 +907,73 @@ pub fn resolveInVm(
 ) Error!nix.OwnedResolved {
     report.* = .{};
     if (try tryInstantResolve(gpa, recipe, previous, mode, scope)) |instant| return instant;
+    const hosts = nix.resolveHosts(recipe) catch {
+        report.setDetail(too_many_hosts);
+        return error.TooManyBuildHosts;
+    };
+    const script = try resolveScriptAlloc(gpa, recipe, previous, mode, scope, nix.default_nix_version);
+    defer gpa.free(script);
+    const raw_json = try runInVm(gpa, cfg, script, hosts.slice(), report);
+    defer gpa.free(raw_json);
+    return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
+}
+
+/// Asks, in a computer of its own that reaches GitHub alone, whether each of `commits` is on
+/// `nix.nixpkgs_branch`, as a resolve asks of a commit a recipe names. Returns when all are.
+/// `BranchUnverified` is GitHub's word that one is not; any other error leaves it unanswered, and
+/// none of the commits may be used then either.
+pub fn checkCommits(gpa: std.mem.Allocator, cfg: *const builder.Config, commits: []const nix.NixpkgsCommit, report: *Report) Error!void {
+    report.* = .{};
+    const script = try checkScriptAlloc(gpa, commits);
+    defer gpa.free(script);
+    const raw_json = try runInVm(gpa, cfg, script, &.{github_api}, report);
+    defer gpa.free(raw_json);
+    return readChecked(gpa, commits, raw_json, report);
+}
+
+/// What the resolve computer writes when it was asked about commits alone.
+const CheckOutput = struct {
+    checked_commits: []const struct {
+        rev: []const u8,
+        on_branch: bool = false,
+        /// Why whether it is on the branch could not be told; empty when it was.
+        detail: []const u8 = "",
+    },
+};
+
+/// Holds the untrusted `raw_json` to `commits`: each is there, and said to be on the branch.
+pub fn readChecked(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit, raw_json: []const u8, report: *Report) Error!void {
+    const parsed = std.json.parseFromSlice(CheckOutput, gpa, raw_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            report.setDetail("resolve computer wrote malformed JSON");
+            return error.ResolveFailed;
+        },
+    };
+    defer parsed.deinit();
+    for (commits) |*commit| {
+        const rev = &commit.rev;
+        const answer = for (parsed.value.checked_commits) |c| {
+            if (std.mem.eql(u8, c.rev, rev)) break c;
+        } else {
+            report.setDetailFmt("nixpkgs commit {s} was not checked", .{rev});
+            return error.DownloadFailed;
+        };
+        if (answer.on_branch) continue;
+        if (answer.detail.len == 0) {
+            report.setDetailFmt("nixpkgs commit {s} is not on branch {s}", .{ rev, nix.nixpkgs_branch });
+            return error.BranchUnverified;
+        }
+        report.setDetailFmt("nixpkgs commit {s} could not be checked: {s}", .{ rev, answer.detail });
+        return error.DownloadFailed;
+    }
+}
+
+/// Runs `script` in a computer of its own that reaches `hosts` alone, using `cfg`, and reads the
+/// `/var/lib/ravine/recipe/resolved.json` it leaves on its ext4 disk, in memory the caller frees.
+/// The disk is removed.
+fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u8, hosts: []const []const u8, report: *Report) Error![]u8 {
     const s = cfg.s;
-    const hosts = nix.resolveHosts(recipe) catch return error.TooManyBuildHosts;
 
     var base_buf: sys.PathBuf = undefined;
     const base = sys.pathZ(&base_buf, "{s}", .{cfg.base_disk_path}) catch return error.IoFailed;
@@ -800,8 +996,23 @@ pub fn resolveInVm(
     var log_buf: sys.PathBuf = undefined;
     const log_path = sys.pathZ(&log_buf, "{s}/{s}.log", .{ resolve_dir, run_name }) catch return error.IoFailed;
 
-    const script = try resolveScriptAlloc(gpa, recipe, previous, mode, scope, nix.default_nix_version);
-    defer gpa.free(script);
+    // Held for as long as this resolve runs: its files are its own, and are left once it is free.
+    var own_buf: sys.PathBuf = undefined;
+    const own_path = sys.pathZ(&own_buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run_name }) catch return error.IoFailed;
+    var own = own: {
+        // One at a time marks its files and removes those of others, so none is taken for left
+        // between its making and its lock.
+        var turn_buf: sys.PathBuf = undefined;
+        const turn_path = sys.pathZ(&turn_buf, "{s}/recipes/resolve.lock", .{cfg.data_dir}) catch return error.IoFailed;
+        var turn = try takeLock(cfg, turn_path);
+        defer turn.release();
+        sweepRuns(gpa, s, resolve_dir);
+        break :own try takeLock(cfg, own_path);
+    };
+    defer own.release();
+    defer s.unlink(own_path) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 
     var script_name_buf: [72]u8 = undefined;
     const script_leaf = std.fmt.bufPrint(&script_name_buf, "{s}.sh", .{run_name}) catch return error.IoFailed;
@@ -823,7 +1034,7 @@ pub fn resolveInVm(
         .disk_path = disk_path,
         .script = script,
         .script_path = script_path,
-        .allow_hosts = hosts.slice(),
+        .allow_hosts = hosts,
         .arch = Arch.native,
         .content_hash = &zero_hash,
         .cpus = cfg.build_cpus,
@@ -834,10 +1045,9 @@ pub fn resolveInVm(
     var run: builder.Report = .{};
     builder.runBuild(cfg, &launch, &run) catch |err| switch (err) {
         error.BuildFailed => {
-            // A computer that did not start printed nothing.
-            if (run.failure == .runner) return error.ResolveFailed;
+            // What started the computer says in its log why it did not.
             report.setLogTail(run.logTail());
-            report.setDetail("resolve computer exited with a failure");
+            report.setDetail(if (run.failure == .runner) "resolve computer could not be started" else "resolve computer exited with a failure");
             return error.ResolveFailed;
         },
         error.BuildTimedOut => {
@@ -849,7 +1059,7 @@ pub fn resolveInVm(
         else => return error.IoFailed,
     };
 
-    const raw_json = readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
+    return readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {
             readGuestLogTail(gpa, s, disk_path, log_path, report);
@@ -857,9 +1067,49 @@ pub fn resolveInVm(
             return error.ResolveFailed;
         },
     };
-    defer gpa.free(raw_json);
+}
 
-    return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
+const run_lock_suffix = ".lock";
+
+fn takeLock(cfg: *const builder.Config, path: [:0]const u8) Error!store.FileLock {
+    return store.FileLock.acquire(cfg.s, path, 10_000, 10, cfg.stopping) catch |err| switch (err) {
+        error.Cancelled => error.Cancelled,
+        error.Busy, error.IoFailed => error.IoFailed,
+    };
+}
+
+/// Removes the disks, scripts and logs of resolves whose process ended without removing them. The
+/// caller has the turn. What cannot be removed stays for the next, and so do the files of a
+/// resolve with no lock while one of them changed lately (`store.changedLately`).
+fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) void {
+    const names = s.listDir(gpa, resolve_dir) catch return;
+    defer sys.freeNames(gpa, names);
+    // A run's lock goes last: until then its other files are known for left.
+    for ([_]bool{ false, true }) |locks| {
+        for (names) |name| {
+            const run = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+            if (!store.isMadeName(run, "run-") or std.mem.endsWith(u8, name, run_lock_suffix) != locks) continue;
+            var buf: sys.PathBuf = undefined;
+            switch (store.ownerOf(s, sys.pathZ(&buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run }) catch continue)) {
+                .held => continue,
+                .gone => {},
+                .unmarked => if (runChangedLately(s, resolve_dir, names, run)) continue,
+            }
+            s.unlink(sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }) catch continue) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
+    }
+}
+
+/// Whether a file of resolve `run`, among `names`, changed lately.
+fn runChangedLately(s: *const Sys, resolve_dir: [:0]const u8, names: []const []const u8, run: []const u8) bool {
+    for (names) |name| {
+        if (!std.mem.startsWith(u8, name, run) or name.len == run.len or name[run.len] != '.') continue;
+        var buf: sys.PathBuf = undefined;
+        if (store.changedLately(s, sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }) catch return true)) return true;
+    }
+    return false;
 }
 
 fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const u8, host_log_path: [:0]const u8, report: *Report) void {
@@ -871,7 +1121,8 @@ fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const 
     } else |err| switch (err) {
         error.OutOfMemory, error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {},
     }
-    report.log_tail_len = builder.readTail(s, host_log_path, &report.log_tail_buf).len;
+    var tail: [builder.log_tail_max]u8 = undefined;
+    report.setLogTail(builder.readTail(s, host_log_path, &tail));
 }
 
 const store = @import("store.zig");

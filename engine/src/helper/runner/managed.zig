@@ -1195,6 +1195,14 @@ pub const Runner = struct {
                 r.reached.open(o.port_id, .preview, 0, o.host_port) catch return refused;
                 return .ok;
             },
+            .open_keyed_preview => |o| {
+                if (o.helper_gen != r.opts.generation) {
+                    r.reached.refuse(o.port_id);
+                    return refused;
+                }
+                conn.preview_key = r.reached.openKeyedPreview(o.port_id, o.host_port) catch return refused;
+                return .{ .preview_opened = .{ .key = &conn.preview_key } };
+            },
             // The held-request table keeps its own lock: an answer never waits on a slow command,
             // and a request it releases goes on at once.
             .answer => |a| {
@@ -1250,7 +1258,7 @@ pub const Runner = struct {
             .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
             .wipe_secret, .stop, .status, .ping => false,
             // Decided before any lock.
-            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again, .register_launch, .connect, .lifeline => false,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .connect, .lifeline => false,
         };
     }
 
@@ -1282,7 +1290,7 @@ pub const Runner = struct {
             .pause => r.pause(),
             .@"resume" => r.unpause(),
             // Taken before the lock, by `command`.
-            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again, .register_launch, .checkpoint, .fork => refused,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .checkpoint, .fork => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
@@ -1350,6 +1358,7 @@ pub const Runner = struct {
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
+            r.sayLine("gvproxy did not start again for policy {d}; the last program not started had error {d}: it is tried again at once", .{ p.epoch, daemon.spawn.lastRefusal() });
             // gvproxy starts again with it on the next tick.
             r.net.killGvproxy();
             return failed;

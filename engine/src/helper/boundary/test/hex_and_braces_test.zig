@@ -139,11 +139,11 @@ test "a compressed reply that echoes a value in hex or \\u{...} escapes is cut" 
         var g = try guard.Guard.init(gpa, &set, .gzip, 1 << 20);
         defer g.deinit(gpa);
         var sink: Null = .{};
-        g.content(coded, &sink);
+        g.content(coded, 0, &sink);
         const verdict = g.finish();
         try testing.expect(switch (verdict) {
             .cut => true,
-            .forward, .hold => false,
+            .forward => false,
         });
     }
 }

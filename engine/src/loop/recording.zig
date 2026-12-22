@@ -59,6 +59,8 @@ pub const Recording = struct {
     /// While a secret of the state has no value in the vault, the lines of computers' sources
     /// are refused (`VaultGate`). The runtime sets it after every start and every input.
     gated: bool = false,
+    /// The key the digests of names are written with (`recorder.search.Guard.digestOf`).
+    name_key: ?[32]u8,
     /// The cutoffs of each computer's sources taken when an operation that takes a checkpoint
     /// started, for the checkpoint's line: its moment is then, not when its line is written.
     /// Held in place, so writing a line allocates nothing; kept across a catch-up for want of
@@ -74,6 +76,9 @@ pub const Recording = struct {
         /// the process held, which a stop took away, rather than from its event alone. Never set
         /// in the engine.
         unlabelled_catch_up: bool = false,
+        /// The key of this data directory the digests of names are written with; none is written
+        /// without it.
+        name_key: ?[32]u8 = null,
     };
 
     pub const OpenError = recorder.OpenError;
@@ -100,6 +105,7 @@ pub const Recording = struct {
             .scratch = undefined,
             .segment_size_max = opts.segment_size_max,
             .unlabelled_catch_up = opts.unlabelled_catch_up,
+            .name_key = opts.name_key,
         };
         const ops = dir.ops;
         var rel_buf: [48]u8 = undefined;
@@ -149,6 +155,7 @@ pub const Recording = struct {
     }
 
     pub fn close(self: *Recording) void {
+        if (self.name_key) |*key| std.crypto.secureZero(u8, key);
         self.closeScopes();
         self.scratch.deinit();
     }
@@ -196,7 +203,8 @@ pub const Recording = struct {
     }
 
     /// Whether any form of the value is in the bytes of the files of `scope`, read as they are,
-    /// a part at a time, each part overlapping the last by the longest form.
+    /// a part at a time, each part overlapping the last by the longest form: as text, in a name
+    /// that is escaped, or in the list of a name's bytes (`recorder.named`).
     fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms) recorder.QueryError!bool {
         const ops = scope.ops;
         const dir = scope.dirZ();
@@ -207,11 +215,24 @@ pub const Recording = struct {
         defer sys.freeNames(scope.gpa, names);
         var longest: usize = 0;
         for (forms.slices()) |f| longest = @max(longest, f.len);
+        // A list takes four bytes for one: three digits and a comma.
+        longest *= 4;
+        const escaped = try recorder.named.escapedJson(scope.gpa, forms.raw);
+        defer {
+            std.crypto.secureZero(u8, escaped);
+            scope.gpa.free(escaped);
+        }
+        longest = @max(longest, escaped.len);
         const chunk = 1 << 20;
         const buf = try scope.gpa.alloc(u8, chunk + longest);
         defer {
             std.crypto.secureZero(u8, buf);
             scope.gpa.free(buf);
+        }
+        const list_buf = try scope.gpa.alloc(u8, buf.len);
+        defer {
+            std.crypto.secureZero(u8, list_buf);
+            scope.gpa.free(list_buf);
         }
         for (names) |name| {
             var pbuf: sys.PathBuf = undefined;
@@ -228,7 +249,8 @@ pub const Recording = struct {
             while (true) {
                 const got = try ops.preadFull(fd, buf[kept..][0..chunk], offset);
                 if (got == 0) break;
-                if (forms.foundIn(buf[0 .. kept + got])) return true;
+                const part = buf[0 .. kept + got];
+                if (storedHolds(part, forms, escaped, list_buf)) return true;
                 offset += got;
                 const end = kept + got;
                 kept = @min(longest, end);
@@ -238,6 +260,14 @@ pub const Recording = struct {
         return false;
     }
 
+    /// Whether any form of a value is in `bytes`, lines as they are stored: as text, in a name's
+    /// text, which holds the value as `escaped`, or in the list of a name's bytes. `list_buf` is as
+    /// long as `bytes`.
+    fn storedHolds(bytes: []const u8, forms: *const secret_vault.Forms, escaped: []const u8, list_buf: []u8) bool {
+        return forms.foundIn(bytes) or (escaped.len > 0 and std.mem.indexOf(u8, bytes, escaped) != null) or
+            recorder.named.rawListHolds(bytes, list_buf, forms, secret_vault.Forms.foundIn);
+    }
+
     const ValueScan = struct {
         forms: *const secret_vault.Forms,
         arena: std.heap.ArenaAllocator,
@@ -245,31 +275,68 @@ pub const Recording = struct {
 
         fn visit(scan: *ValueScan, line: *const recorder.Line) recorder.QueryError!bool {
             // Fast path: with no backslash escapes in the JSON line, every decoded string value
-            // appears verbatim in `line.bytes`. If no secret form is in the raw bytes, none can
-            // appear in any parsed string either.
-            if (std.mem.indexOfScalar(u8, line.bytes, '\\') == null and !scan.forms.foundIn(line.bytes)) {
+            // appears verbatim in `line.bytes`, and with no list of numbers no name is there as
+            // its bytes. If no secret form is in the raw bytes, none can appear in any parsed
+            // string either.
+            if (std.mem.indexOfScalar(u8, line.bytes, '\\') == null and !recorder.named.hasNumberList(line.bytes) and !scan.forms.foundIn(line.bytes)) {
                 return true;
             }
             _ = scan.arena.reset(.retain_capacity);
-            const parsed = receipts.parseLines(scan.arena.allocator(), line.bytes) catch |err| switch (err) {
+            const arena = scan.arena.allocator();
+            const parsed = receipts.parseLines(arena, line.bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // A line that does not read: its bytes as they are stored.
                 error.Damaged => &.{},
             };
-            scan.found = if (parsed.len == 1) receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn) else scan.forms.foundIn(line.bytes);
+            scan.found = if (parsed.len == 1)
+                receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn)
+            else
+                storedHolds(line.bytes, scan.forms, try recorder.named.escapedJson(arena, scan.forms.raw), try arena.alloc(u8, line.bytes.len));
             return !scan.found;
         }
     };
 
-    fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+    fn withoutValues(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
         if (!vault.appearsIn(text)) return null;
         return try vault.redact(gpa, text);
     }
 
+    fn holdsAny(ctx: *const anyopaque, text: []const u8) bool {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.appearsIn(text);
+    }
+
+    fn firstIn(ctx: *const anyopaque, text: []const u8, from: usize) ?recorder.search.Found {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.firstIn(text, from);
+    }
+
+    fn holdsNone(ctx: *const anyopaque) bool {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.isEmpty();
+    }
+
+    fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+        const self: *const Recording = @ptrCast(@alignCast(ctx));
+        return self.guardIn(gpa).clean(text, .{});
+    }
+
+    /// What takes the secrets' values out of a text in every form it is written in
+    /// (`recorder.search`). What it changes is made in `gpa`.
+    pub fn guardIn(self: *const Recording, gpa: std.mem.Allocator) recorder.search.Guard {
+        return .{
+            .filter = .{ .ctx = self.vault, .filter_fn = withoutValues, .gpa = gpa },
+            .holds_fn = holdsAny,
+            .first_fn = firstIn,
+            .empty_fn = holdsNone,
+            .name_key = if (self.name_key) |*key| key else null,
+        };
+    }
+
     /// The filter every string value of a line passes through.
     pub fn filter(self: *const Recording) json.Filter {
-        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.scratch.allocator() };
+        return .{ .ctx = self, .filter_fn = filterText, .gpa = self.scratch.allocator() };
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
@@ -302,7 +369,7 @@ pub const Recording = struct {
             self.counts_fields = buf;
             break :blk buf;
         };
-        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated, shared);
+        const c = try ScopeCounts.create(self.gpa, scope, self.guardIn(self.scratch.allocator()), &self.gated, shared);
         errdefer self.gpa.destroy(c);
         try c.log.recover(self.gpa, &c.counts);
         self.counts.putAssumeCapacity(computer, c);
@@ -617,9 +684,9 @@ pub const ScopeCounts = struct {
 
     /// `fields` is the one buffer all the counts of a recording read a line's fields into, one
     /// line at a time.
-    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool, fields: []u8) error{OutOfMemory}!*ScopeCounts {
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, guard: recorder.search.Guard, gate: *const bool, fields: []u8) error{OutOfMemory}!*ScopeCounts {
         const c = try gpa.create(ScopeCounts);
-        c.log = .{ .scope = scope, .filter = filter, .gate = gate };
+        c.log = .{ .scope = scope, .guard = guard, .gate = gate };
         c.counts = .init(&c.log, fields, silence_after_ns);
         return c;
     }

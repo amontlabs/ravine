@@ -1,0 +1,82 @@
+{
+  "about": "What the preview's proxy of computer 7 answers, by status. {guest} and {host} stand for the guest and Mac ports of its one open forward. Each head is sent once the one before is answered, all on one connection.",
+  "cases": [
+    {
+      "name": "a page, as WebKit asks for it",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n",
+        "GET /page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nConnection: keep-alive\r\n\r\n"
+      ],
+      "want": [200, 200]
+    },
+    {
+      "name": "a request of the computer's own page",
+      "sent": [
+        "CONNECT {guest}.C7.LocalHost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n",
+        "POST /own HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: http://{guest}.c7.localhost:{host}\r\nContent-Length: 0\r\n\r\n"
+      ],
+      "want": [200, 200]
+    },
+    {
+      "name": "a request of another site's page",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n",
+        "POST /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: https://attacker.example\r\nContent-Length: 0\r\n\r\n"
+      ],
+      "want": [200, 403]
+    },
+    {
+      "name": "a tunnel that asks for another name",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n",
+        "GET /refused HTTP/1.1\r\nHost: localhost:{host}\r\n\r\n"
+      ],
+      "want": [200, 421]
+    },
+    {
+      "name": "the open port at another port of the Mac",
+      "sent": ["CONNECT {guest}.c7.localhost:1 HTTP/1.1\r\nHost: {guest}.c7.localhost:1\r\n\r\n"],
+      "want": [404]
+    },
+    {
+      "name": "a port of the computer that is not open",
+      "sent": ["CONNECT 1.c7.localhost:{host} HTTP/1.1\r\nHost: 1.c7.localhost:{host}\r\n\r\n"],
+      "want": [404]
+    },
+    {
+      "name": "another computer's port, with no boundary to ask",
+      "sent": ["CONNECT {guest}.c8.localhost:{host} HTTP/1.1\r\nHost: {guest}.c8.localhost:{host}\r\n\r\n"],
+      "want": [403]
+    },
+    {
+      "name": "a site outside, with no boundary to ask",
+      "sent": ["CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"],
+      "want": [403]
+    },
+    {
+      "name": "a page asked for by its whole URL",
+      "sent": ["GET http://{guest}.c7.localhost:{host}/page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"],
+      "want": [200]
+    },
+    {
+      "name": "a port that is not open, by its whole URL",
+      "sent": ["GET http://1.c7.localhost:{host}/refused HTTP/1.1\r\nHost: 1.c7.localhost:{host}\r\n\r\n"],
+      "want": [404]
+    },
+    {
+      "name": "another site's page asking by the whole URL",
+      "sent": ["GET http://{guest}.c7.localhost:{host}/refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: https://attacker.example\r\n\r\n"],
+      "want": [403]
+    },
+    {
+      "name": "a site outside, by its whole URL",
+      "sent": ["GET http://example.com/refused HTTP/1.1\r\nHost: example.com\r\n\r\n"],
+      "want": [403]
+    },
+    {
+      "name": "no proxy request",
+      "sent": ["GET /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"],
+      "want": [400]
+    }
+  ]
+}

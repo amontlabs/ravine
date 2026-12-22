@@ -5,7 +5,26 @@ NIX_FLAGS = ["--extra-experimental-features", "nix-command flakes"]
 DIR = "/var/lib/ravine/recipe"
 
 def run(cmd, check=True):
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    if check and p.returncode != 0:
+        # The log is all a person sees of a resolve that ends here.
+        print(f"ravine-resolve: {' '.join(cmd[:1] + cmd[3:])} failed: {p.stderr.strip()[-600:]}", flush=True)
+        sys.exit(1)
+    return p
+
+def github(path):
+    """GitHub's answer to `path` of its API: the status, 0 when none came, and the body or why."""
+    p = run(["curl", "--proto", "=https", "--tlsv1.2", "-sSL", "-w", "\n%{http_code}", "-H", "Accept: application/vnd.github+json", "https://api.github.com/" + path], check=False)
+    if p.returncode != 0:
+        return 0, p.stderr.strip()[-300:] or f"curl ended with {p.returncode}"
+    body, _, code = p.stdout.rpartition("\n")
+    return int(code), body
+
+def no_answer(code, body):
+    """Why an answer of GitHub that is neither the thing asked nor its absence is none."""
+    if code in (403, 429):
+        return f"GitHub answered {code}: it takes a limited number of requests an hour from one address, so try again later"
+    return f"GitHub answered {code}" if code else f"GitHub did not answer: {body}"
 
 def flake_meta(ref):
     p = run([NIX, *NIX_FLAGS, "flake", "metadata", "--json", ref])
@@ -14,14 +33,24 @@ def flake_meta(ref):
     return locked["rev"], locked["narHash"]
 
 def check_on_branch(rev, branch):
-    url = f"https://api.github.com/repos/NixOS/nixpkgs/compare/{branch}...{rev}?per_page=1"
-    p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", url], check=False)
-    if p.returncode != 0:
-        return False
-    data = json.loads(p.stdout)
-    return data.get("status") in ("behind", "identical") and data.get("ahead_by") == 0
+    """Whether commit `rev` is on `branch`, and why that could not be told when it could not."""
+    code, body = github(f"repos/NixOS/nixpkgs/compare/{branch}...{rev}?per_page=1")
+    if code == 404:
+        return False, ""
+    if code != 200:
+        return False, no_answer(code, body)
+    data = json.loads(body)
+    return data.get("status") in ("behind", "identical") and data.get("ahead_by") == 0, ""
 
-def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
+def nix_error(stderr):
+    """What Nix says went wrong, without its trace."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip() and not set(ln.strip()) <= {"^", "~"}]
+    at = max((i for i, ln in enumerate(lines) if ln.startswith("error:") and ln != "error:"), default=0)
+    return " | ".join(lines[at:])[:400]
+
+def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys, probed=False):
+    """What nixpkgs holds for each of `attrs`. A name whose value fails alone says so for itself:
+    the others are evaluated without it."""
     if not attrs:
         return {}
     ref = f"github:NixOS/nixpkgs/{rev}?narHash={nar_hash}"
@@ -38,8 +67,11 @@ def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
         '  in self ++ sub; '
         'evalOne = attr: let '
         '  parts = builtins.filter builtins.isString (builtins.split "\\\\." attr); '
-        '  val = builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts; '
-        'in if val == null then { found = false; } else '
+        # A name nixpkgs retired throws what took its place as soon as it is looked at.
+        '  at = builtins.tryEval (builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts); '
+        '  val = at.value; '
+        'in if !at.success then { found = false; refused = true; } else if val == null then { found = false; } else '
+        'if !(builtins.isAttrs val && val ? drvPath) then { found = false; other = true; } else '
         'let res = builtins.tryEval ( '
         '  let unfree_names = pkgs.lib.unique (collectUnfree 4 val); '
         '      isUnfree = (builtins.length unfree_names) > 0; '
@@ -47,16 +79,37 @@ def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
         '      out = builtins.unsafeDiscardStringContext val.outPath; '
         '      ver = val.version or (builtins.parseDrvName (val.name or "")).version; '
         '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit unfree_names drv out; }) '
-        '); in if res.success then res.value else { found = false; }; '
+        '); in if res.success then res.value else { found = false; refused = true; }; '
         'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + nix_attrs + ')'
     )
     p = run([NIX, *NIX_FLAGS, "eval", "--impure", "--json", "--expr", expr], check=False)
     if p.returncode != 0:
-        lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip() and not set(ln.strip()) <= {"^", "~"}]
-        err = " | ".join(lines)[:400] or p.stderr.strip()[:400]
+        err = nix_error(p.stderr)
         print(f"ravine-resolve: nix eval failed ({nix_sys}): {err}", flush=True)
+        # When not even the package every other is made with evaluates, the fault is no one name's.
+        if len(attrs) > 1 and not probed and "err" in eval_nixpkgs_batch(rev, nar_hash, ["stdenv"], nix_sys).get("stdenv", {}):
+            return {a: {"found": False, "err": err} for a in attrs}
+        if len(attrs) > 1:
+            half = len(attrs) // 2
+            return {
+                **eval_nixpkgs_batch(rev, nar_hash, attrs[:half], nix_sys, True),
+                **eval_nixpkgs_batch(rev, nar_hash, attrs[half:], nix_sys, True),
+            }
         return {a: {"found": False, "err": err} for a in attrs}
-    return json.loads(p.stdout)
+    out = json.loads(p.stdout)
+    for name, info in out.items():
+        if info.get("refused"):
+            info["err"] = why_refused(rev, nar_hash, name, nix_sys)
+    return out
+
+def why_refused(rev, nar_hash, attr, nix_sys):
+    """What nixpkgs says of a package it does not evaluate: retired, insecure, broken, or not for
+    this system."""
+    ref = f"github:NixOS/nixpkgs/{rev}?narHash={nar_hash}"
+    path = ".".join(json.dumps(k) for k in attr.split("."))
+    expr = "(import (builtins.getFlake " + json.dumps(ref) + ") { system = " + json.dumps(nix_sys) + "; config.allowUnfree = true; })." + path + ".drvPath"
+    p = run([NIX, *NIX_FLAGS, "eval", "--impure", "--json", "--expr", expr], check=False)
+    return nix_error(p.stderr) or "nixpkgs does not evaluate it"
 
 def batch_cached(out_paths):
     if not out_paths:
@@ -205,19 +258,25 @@ def resolve_github(pkg):
     repo = pkg["repo"]
     asks = pkg["asks"]
     pat = pkg.get("asset")
+    def refused(code, body, absent):
+        if code == 404:
+            return {"name": pkg["name"], "status": "not_found", "detail": absent}
+        return {"name": pkg["name"], "status": "download_failed", "detail": no_answer(code, body)}
     if asks == "latest":
-        p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", f"https://api.github.com/repos/{repo}/releases/latest"], check=False)
-        if p.returncode != 0:
-            return {"name": pkg["name"], "status": "not_found", "detail": f"GitHub latest release lookup failed for {repo}"}
-        rel = json.loads(p.stdout)
+        code, body = github(f"repos/{repo}/releases/latest")
+        if code != 200:
+            return refused(code, body, f"{repo} has no latest release on GitHub")
+        rel = json.loads(body)
     else:
-        p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", f"https://api.github.com/repos/{repo}/releases?per_page=50"], check=False)
-        if p.returncode != 0:
-            return {"name": pkg["name"], "status": "not_found", "detail": f"GitHub releases lookup failed for {repo}"}
         rel = None
-        for r in json.loads(p.stdout):
-            if strip_tag_version(r.get("tag_name", "")) == asks:
-                rel = r
+        # GitHub lists the newest first, a thousand at most.
+        for page in range(1, 11):
+            code, body = github(f"repos/{repo}/releases?per_page=100&page={page}")
+            if code != 200:
+                return refused(code, body, f"{repo} is not a repository GitHub shows")
+            listed = json.loads(body)
+            rel = next((r for r in listed if strip_tag_version(r.get("tag_name", "")) == asks), None)
+            if rel is not None or len(listed) < 100:
                 break
         if rel is None:
             return {"name": pkg["name"], "status": "not_found", "detail": f"no GitHub release matching {asks} in {repo}"}
@@ -245,6 +304,30 @@ with open(os.path.join(DIR, "request.json")) as f:
     req = json.load(f)
 
 branch = req["branch"]
+
+def write_out(out):
+    tmp = os.path.join(DIR, "resolved.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(out, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, os.path.join(DIR, "resolved.json"))
+    print("ravine-resolve: done")
+
+if "check" in req:
+    # A lock from elsewhere: only whether its commits are on the branch is asked. The first
+    # GitHub does not answer ends it, as each of the others would be waited for in turn.
+    answers = []
+    for rev in req["check"]:
+        try:
+            on_branch, unknown = check_on_branch(rev, branch)
+        except (ValueError, AttributeError):
+            on_branch, unknown = False, "GitHub's answer could not be read"
+        answers.append({"rev": rev, "on_branch": on_branch, "detail": unknown})
+        if not on_branch:
+            break
+    write_out({"checked_commits": answers})
+    sys.exit(0)
+
 head_rev, head_hash = flake_meta(f"github:NixOS/nixpkgs/{branch}")
 explicit_map = {}
 explicit_out = []
@@ -253,10 +336,10 @@ for pkg in req["packages"]:
     if pkg["origin"] == "nixpkgs" and pkg.get("rev"):
         r = pkg["rev"]
         if r not in explicit_map:
-            ok_branch = check_on_branch(r, branch)
+            ok_branch, unknown = check_on_branch(r, branch)
             if not ok_branch:
                 explicit_map[r] = (r, "", False)
-                explicit_out.append({"rev": r, "nar_hash": "", "on_branch": False})
+                explicit_out.append({"rev": r, "nar_hash": "", "on_branch": False, "detail": unknown})
                 branch_rejected = True
             else:
                 er, eh = flake_meta(f"github:NixOS/nixpkgs/{r}")
@@ -324,8 +407,13 @@ for pkg in ([] if branch_rejected else req["packages"]):
             pkg_out.append(failed)
         elif not found_any:
             err = eval_cache.get((rev, "arm64"), {}).get(pkg["name"], {}).get("err") or eval_cache.get((rev, "x86_64"), {}).get(pkg["name"], {}).get("err") or ""
-            if err:
+            infos = [eval_cache.get((rev, arch), {}).get(pkg["name"], {}) for arch in ("arm64", "x86_64")]
+            if any(i.get("refused") for i in infos):
+                pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"nixpkgs does not give {pkg['name']}: {err}"})
+            elif err:
                 pkg_out.append({"name": pkg["name"], "status": "download_failed", "detail": f"nix eval failed: {err}"})
+            elif any(i.get("other") for i in infos):
+                pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"{pkg['name']} is in nixpkgs, but is not a package: it is a set of them, or a function"})
             else:
                 pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"attribute {pkg['name']} not found in nixpkgs"})
         else:
@@ -347,9 +435,4 @@ for pkg in ([] if branch_rejected else req["packages"]):
         pkg_out.append(err_entry or entry)
 
 out = {"nixpkgs_head": {"rev": head_rev, "nar_hash": head_hash}, "explicit_commits": explicit_out, "packages": pkg_out}
-tmp = os.path.join(DIR, "resolved.json.tmp")
-with open(tmp, "w") as f:
-    json.dump(out, f, indent=2)
-    f.write("\n")
-os.replace(tmp, os.path.join(DIR, "resolved.json"))
-print("ravine-resolve: done")
+write_out(out)

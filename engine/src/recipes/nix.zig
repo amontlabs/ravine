@@ -12,6 +12,8 @@
 //!   `allowUnfreePredicate` strictly to the approved unfree package names locked on that commit,
 //!   and fetches each direct package via fixed-output `pkgs.fetchurl`, unpacking archives whole
 //!   into `$out/libexec/<name>` with the target executable linked under `$out/bin/<cmd>`.
+//!   A lock names the Nix that builds it, and only one that holds the commit to its hash is used
+//!   (`holdsCommits`).
 //! - **The build script** runs as root in the isolated build computer, installs Nix for one user,
 //!   builds the flake evaluated pure, sets `/nix/var/nix/profiles/ravine`, puts `$HOME/.local/bin`
 //!   ahead of the recipe profile on `PATH`, strips identity files, writes the marker, and powers
@@ -29,6 +31,27 @@ const Arch = catalog.Arch;
 
 /// The version of Nix the build and resolve computers install.
 pub const default_nix_version = "2.31.3";
+/// The versions of Nix a lock may be built with: those known to fetch the commit the flake names
+/// and to hold it to the lock's `nar_hash`. Up to 2.24 Nix first looks a tree up by its hash, in
+/// the store and on cache.nixos.org, and never fetches the commit when it finds one; that cache
+/// also serves the sources nixpkgs packages are built from, so a lock could name a true commit of
+/// nixpkgs and the hash of anyone's packaged source, and build that. From 2.25.0 on
+/// (`libfetchers/fetchers.cc`, `Input::getAccessorUnchecked`) only an input marked final is looked
+/// up so, which one a flake names never is. A version goes in this list once that was read in its
+/// source and tried; every version Ravine ever put in a lock is in it.
+const trusted_nix = [_][]const u8{"2.31.3"};
+
+/// Whether Nix `version` is one that holds each commit it fetches to its hash.
+pub fn holdsCommits(version: []const u8) bool {
+    for (trusted_nix) |known| {
+        if (std.mem.eql(u8, known, version)) return true;
+    }
+    return false;
+}
+
+comptime {
+    if (!holdsCommits(default_nix_version)) @compileError("Ravine installs a Nix no lock may be built with");
+}
 /// The branch recipes resolve nixpkgs commits from.
 pub const nixpkgs_branch = "nixpkgs-unstable";
 /// The version of the lock's own format.
@@ -46,7 +69,8 @@ pub const nix_version_max = 16;
 pub const nixpkgs_max = 8;
 /// Matches `helper/daemon/lease.zig` `hosts_max`.
 pub const build_hosts_max = 64;
-pub const build_hosts_entries_max = 128;
+/// Every package beside each host it downloads from: only the hosts themselves are few.
+pub const build_hosts_entries_max = 8 + toml.limits.packages_max * pkg_downloads_max + toml.limits.direct_packages_max * pkg_hosts_max;
 pub const pkg_downloads_max = 4;
 pub const pkg_hosts_max = 8;
 pub const pkg_unfree_names_max = 16;
@@ -141,6 +165,19 @@ pub const ResolvedPackage = struct {
     /// Exact resolved version (or `"direct"` for an unversioned direct URL).
     version: []const u8,
     kind: Kind,
+    /// What the recipe's line asked when these facts were locked, as `verifyLock` reads it from
+    /// the recipe it holds the lock to; null for facts just resolved. The lock itself holds it in
+    /// the recipe beside it.
+    asked: ?Asked = null,
+
+    pub const Asked = struct {
+        /// The line named one exact version.
+        exact: bool,
+        /// The line named the nixpkgs commit itself.
+        rev: bool,
+        /// The line named the release file it takes.
+        asset: bool,
+    };
 
     pub const Kind = union(enum) {
         nixpkgs: struct {
@@ -238,6 +275,7 @@ pub const OwnedResolved = struct {
         for (src.packages, pkgs) |sp, *dp| {
             dp.name = try a.dupe(u8, sp.name);
             dp.version = try a.dupe(u8, sp.version);
+            dp.asked = sp.asked;
             dp.kind = switch (sp.kind) {
                 .nixpkgs => |n| .{ .nixpkgs = .{
                     .nixpkgs_index = n.nixpkgs_index,
@@ -998,6 +1036,17 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
         if (!std.mem.eql(u8, pj.asks, rp.asks)) return error.LockMismatch;
         dst.name = try a.dupe(u8, pj.name);
         dst.version = try a.dupe(u8, pj.version);
+        dst.asked = .{
+            .exact = rp.asks.len != 0 and !rp.isLatest(),
+            .rev = switch (rp.origin) {
+                .nixpkgs => |n| n.rev != null,
+                .github, .url => false,
+            },
+            .asset = switch (rp.origin) {
+                .github => |g| g.asset != null,
+                .nixpkgs, .url => false,
+            },
+        };
 
         switch (rp.origin) {
             .nixpkgs => {
@@ -1154,12 +1203,15 @@ pub fn writeNixInstall(w: *Writer, version: []const u8) Writer.Error!void {
 }
 
 pub const ScriptError = Writer.Error || error{
+    /// `holdsCommits` does not know this version of Nix.
+    UntrustedNix,
     FlakeEndsScript,
 };
 
 /// Writes the script that builds `flake` in the build computer, for the lock whose hash is
 /// `content_hash`. It runs as root, once, and holds no secret and reads none.
 pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) ScriptError!void {
+    if (!holdsCommits(nix_version)) return error.UntrustedNix;
     if (std.mem.indexOf(u8, flake, flake_end) != null) return error.FlakeEndsScript;
     try w.print(
         \\#!/bin/sh
@@ -1238,12 +1290,13 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
     , .{ .profile = guest_profile, .profile_script = guest_profile_script, .hash = content_hash });
 }
 
-pub fn buildScriptAlloc(gpa: std.mem.Allocator, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) (error{ OutOfMemory, FlakeEndsScript })![]u8 {
+pub fn buildScriptAlloc(gpa: std.mem.Allocator, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) (error{ OutOfMemory, FlakeEndsScript, UntrustedNix })![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     defer aw.deinit();
     writeBuildScript(&aw.writer, flake, nix_version, content_hash) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         error.FlakeEndsScript => return error.FlakeEndsScript,
+        error.UntrustedNix => return error.UntrustedNix,
     };
     return aw.toOwnedSlice();
 }

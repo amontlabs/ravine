@@ -16,7 +16,7 @@
 #include <zstd_errors.h>
 #include <brotli/decode.h>
 
-enum { RAVINE_GZIP = 1, RAVINE_ZLIB = 2, RAVINE_RAW_DEFLATE = 3, RAVINE_ZSTD = 4, RAVINE_BROTLI = 5 };
+enum { RAVINE_GZIP = 1, RAVINE_ZLIB = 2, RAVINE_RAW_DEFLATE = 3, RAVINE_ZSTD = 4, RAVINE_BROTLI = 5, RAVINE_MESSAGES = 6 };
 enum { RAVINE_MORE = 0, RAVINE_END = 1, RAVINE_BAD = -1, RAVINE_NO_MEMORY = -2 };
 
 typedef struct ravine_dec {
@@ -47,6 +47,7 @@ ravine_dec *ravine_dec_new(int kind) {
     case RAVINE_GZIP:
     case RAVINE_ZLIB:
     case RAVINE_RAW_DEFLATE:
+    case RAVINE_MESSAGES:
         if (inflateInit2(&d->z, z_window(kind)) != Z_OK) { free(d); return NULL; }
         d->z_open = 1;
         break;
@@ -74,6 +75,18 @@ void ravine_dec_free(ravine_dec *d) {
     free(d);
 }
 
+// Starts a raw stream again that may still refer to the bytes the last one decoded to.
+static int restart_window(z_stream *z) {
+    uint8_t window[32768];
+    uInt len = 0;
+    int ok = inflateGetDictionary(z, window, &len) == Z_OK && inflateReset(z) == Z_OK &&
+             (len == 0 || inflateSetDictionary(z, window, len) == Z_OK);
+    // What was decoded may hold a value of a secret.
+    volatile uint8_t *w = window;
+    for (size_t i = 0; i < sizeof window; i++) w[i] = 0;
+    return ok;
+}
+
 // Decodes from `in` into `out`. Returns RAVINE_MORE when it can go on with more input or more room
 // for output, RAVINE_END when the stream ended and nothing is left of it, or an error.
 int ravine_dec_step(ravine_dec *d, const uint8_t *in, size_t in_len, size_t *in_used,
@@ -83,13 +96,18 @@ int ravine_dec_step(ravine_dec *d, const uint8_t *in, size_t in_len, size_t *in_
     switch (d->kind) {
     case RAVINE_GZIP:
     case RAVINE_ZLIB:
-    case RAVINE_RAW_DEFLATE: {
+    case RAVINE_RAW_DEFLATE:
+    case RAVINE_MESSAGES: {
         if (d->z_ended) {
             if (in_len == 0) return RAVINE_END;
-            // Bytes after the end of a gzip member are another member. After a zlib or a raw
-            // stream they are not part of it.
-            if (d->kind != RAVINE_GZIP) return RAVINE_BAD;
-            if (inflateReset(&d->z) != Z_OK) return RAVINE_BAD;
+            // Bytes after the end of a gzip member are another member. A sender of messages may
+            // end its stream at any block, and what follows goes on with the same window
+            // (RFC 7692, 7.2.3.4). After a zlib or a raw stream they are not part of it.
+            if (d->kind == RAVINE_MESSAGES) {
+                if (!restart_window(&d->z)) return RAVINE_BAD;
+            } else if (d->kind != RAVINE_GZIP || inflateReset(&d->z) != Z_OK) {
+                return RAVINE_BAD;
+            }
             d->z_ended = 0;
         }
         d->z.next_in = (Bytef *)in;
@@ -141,6 +159,7 @@ int ravine_dec_at_end(ravine_dec *d) {
     case RAVINE_GZIP:
     case RAVINE_ZLIB:
     case RAVINE_RAW_DEFLATE:
+    case RAVINE_MESSAGES:
         return d->z_ended;
     case RAVINE_ZSTD:
         return !d->zstd_mid_frame;

@@ -297,20 +297,31 @@ const HelperModel = struct {
     ports: [16]u64 = @splat(0),
     /// The ids of forwards and previews closed or refused: never bound again (`Tombstone`).
     closed: [16]u64 = @splat(0),
+    /// The key of the preview in each slot of `ports`; null for one with none, and for a forward.
+    keys: [16]?[64]u8 = @splat(null),
+    keys_made: u8 = 0,
+    /// Planted fault: a preview asked for again while it is open is given another key.
+    new_key_each_time: bool = false,
     launches: usize = 0,
 
     /// The generation of this helper, as its `status` says.
     const generation: u64 = 1;
 
-    fn bind(m: *HelperModel, id: u64, gen: u64) control.Reply {
-        if (slotOf(&m.ports, id) != null) return ok;
-        if (gen != generation or slotOf(&m.closed, id) != null) {
+    fn bind(m: *HelperModel, id: u64, gen: u64, keyed: bool) control.Reply {
+        const open = slotOf(&m.ports, id);
+        const other_way = if (open) |at| (m.keys[at] != null) != keyed else false;
+        if (gen != generation or slotOf(&m.closed, id) != null or other_way) {
             m.tombstone(id);
             return refused;
         }
-        const free = slotOf(&m.ports, 0) orelse return refused;
-        m.ports[free] = id;
-        return ok;
+        const at = open orelse slotOf(&m.ports, 0) orelse return refused;
+        m.ports[at] = id;
+        if (open == null) m.keys[at] = null;
+        if (keyed and (open == null or m.new_key_each_time)) {
+            m.keys_made += 1;
+            m.keys[at] = std.fmt.bytesToHex(@as([32]u8, @splat(m.keys_made)), .lower);
+        }
+        return if (m.keys[at]) |*key| .{ .preview_opened = .{ .key = key } } else ok;
     }
 
     fn tombstone(m: *HelperModel, id: u64) void {
@@ -343,8 +354,9 @@ const HelperModel = struct {
             // A forward or a preview binds the port the engine gave, for the helper of its
             // generation only, once per id; the same open again is the same answer, and an id
             // closed or refused before is refused (`GenFence`, `Tombstone`).
-            .open_forward => |o| return m.bind(o.port_id, o.helper_gen),
-            .open_preview => |o| return m.bind(o.port_id, o.helper_gen),
+            .open_forward => |o| return m.bind(o.port_id, o.helper_gen, false),
+            .open_preview => |o| return m.bind(o.port_id, o.helper_gen, false),
+            .open_keyed_preview => |o| return m.bind(o.port_id, o.helper_gen, true),
             // As a helper's held-request table, which keeps its own lock: an answer to a request
             // it does not hold is kept for the same request sent again, and nothing held is told
             // again.
@@ -360,7 +372,7 @@ const HelperModel = struct {
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping, .open_port, .close_port, .answer, .ask_again, .open_forward, .open_preview => unreachable,
+            .ping, .open_port, .close_port, .answer, .ask_again, .open_forward, .open_preview, .open_keyed_preview => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;
@@ -1105,6 +1117,13 @@ test "planted fault: the contract helper's real socket server refuses invalid co
         try testing.expectError(error.ContractAnswerWrong, contract_probe.probe(try stamp.socketPath(&sb)));
         // What it lets through: a repeated checkpoint, a repeated port, a fork of nothing.
         try testing.expectError(error.ContractAnswerWrong, contract_probe.expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
+    }
+    // Planted fault: a helper that gives a preview still open another key each time is caught.
+    {
+        var forgetful: ContractFakeHelper = .{ .data = tmp.path(), .id = 1, .model = .{ .new_key_each_time = true } };
+        try forgetful.start();
+        defer forgetful.stop();
+        try testing.expectError(error.ContractAnswerWrong, contract_probe.probe(try forgetful.socketPath(&sb)));
     }
 }
 

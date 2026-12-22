@@ -49,16 +49,20 @@ pub fn tryTake(path: [:0]const u8) TakeError!?Lock {
 /// Whether no helper holds the lock at `path`: the engine takes a share of it and lets it go at
 /// once. A helper that tries in that moment finds it held and tries again. A share, for only a
 /// holder may be taken for one: two looks at once are not, and neither is the copy of a look's
-/// descriptor that a program just forked has until it starts.
+/// descriptor that a program just forked has until it starts. A lock whose file is not there is
+/// held by nobody, and the look does not make it: its computer's folder may be on its way out.
 pub fn probeFree(path: [:0]const u8) ProbeError!bool {
-    const fd = try look(path) orelse return false;
+    const fd = look(path) catch |err| switch (err) {
+        error.NotFound => return true,
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.LockFailed => |e| return e,
+    } orelse return false;
     sys.close(fd);
     return true;
 }
 
 /// The lock file at `path`, open with a share of its lock; null when a helper holds it.
 fn look(path: [:0]const u8) ProbeError!?sys.Fd {
-    const fd = try sys.open(path, .read_write_create);
+    const fd = try sys.open(path, .read);
     while (true) {
         const rc = c.flock(fd, c.LOCK.SH | c.LOCK.NB);
         if (rc == 0) return fd;
@@ -98,6 +102,8 @@ test "a look at the lock is not taken for a holder, by another look or by a copy
     defer dir.remove();
     var buf: sys.PathBuf = undefined;
     const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir.path(), file_name });
+    var first = (try tryTake(path)).?;
+    first.release();
     // One that has not let go yet, as the descriptor a forked program has until it starts.
     const looking = (try look(path)).?;
     try testing.expect(try probeFree(path));
@@ -108,6 +114,17 @@ test "a look at the lock is not taken for a holder, by another look or by a copy
     defer held.release();
     try testing.expect((try look(path)) == null);
     try testing.expect(!try probeFree(path));
+}
+
+test "a look at a lock that is not there finds it free, and makes no file" {
+    const dir = try TestDir.make();
+    defer dir.remove();
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir.path(), file_name });
+    try testing.expect(try probeFree(path));
+    try testing.expectError(error.NotFound, sys.open(path, .read));
+    // Nor where its folder is not there either.
+    try testing.expect(try probeFree(try sys.pathZ(&buf, "{s}/gone/{s}", .{ dir.path(), file_name })));
 }
 
 /// A private directory for one test, removed with what it holds.

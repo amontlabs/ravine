@@ -440,7 +440,8 @@ pub const RewriteError = error{ Malformed, Mismatch, TooLong };
 
 /// Rewrites the upstream answer `msg`, asked under `upstream_id`, to the query `q`, into `out`:
 /// - the answer section keeps only the records of the name asked and the names it is an alias
-///   of (CNAME), with no `HTTPS` or `SVCB` record and no address no connection reaches;
+///   of (CNAME), with no `HTTPS` or `SVCB` record and no address no connection reaches, nor any
+///   address when the answer is an error;
 /// - the authority section keeps only its SOA, for the time a "no such name" is remembered;
 /// - the additional section keeps nothing but Ravine's own OPT record, if the computer sent one.
 /// Every name is written uncompressed, and every TTL at most `ttl_max`.
@@ -513,6 +514,8 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
                         if (rdlen != 16) return error.Malformed;
                         break :a .{ .ip6 = msg[rdata_at..][0..16].*, .port = 0 };
                     };
+                    // An answer that says it failed, or that there is no such name, gives none.
+                    if (rcode != rcode_noerror) continue;
                     if (egress.isDeniedIp(a)) {
                         r.denied += 1;
                         continue;
@@ -793,6 +796,8 @@ pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline:
         if (readU16(answer, 2) & flag_tc == 0) return rewrite(q, id, answer, out) catch error.Malformed;
     }
     const answer = try askTcp(up, query, &answer_buf, deadline);
+    // The resolver names the length itself: it may be less than a header.
+    if (answer.len < 12) return error.Malformed;
     // Cut over TCP as well: what it holds is not the whole answer, and none of it is given.
     if (readU16(answer, 2) & flag_tc != 0) return error.Malformed;
     return rewrite(q, id, answer, out) catch error.Malformed;
@@ -1032,7 +1037,7 @@ pub const Resolver = struct {
 /// IPv4 then IPv6, and returns the first address a connection may reach. A name written as an
 /// address, a name inside and a reverse name are never asked. Nothing is remembered: what a
 /// computer may connect to is only what Ravine answered it (`ResolvedCache`). `no_answer` when the
-/// resolver could not be reached, apart from a name that has no address.
+/// resolver could not be reached or answered with an error, apart from a name that has no address.
 pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
     var refused = false;
@@ -1060,6 +1065,8 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
             return .{ .found = a };
         }
         if (got.denied > 0) refused = true;
+        // An answer that is an error says nothing of the name.
+        if (got.rcode != rcode_noerror and got.rcode != rcode_nxdomain) failed = true;
     }
     if (refused) return .refused;
     if (failed) return .no_answer;
@@ -1120,6 +1127,8 @@ pub const Server = struct {
     test_workers_max: usize = std.math.maxInt(usize),
     /// Tests only: a UDP worker waits this long after its answer, before it ends.
     test_answer_hold_ms: u32 = 0,
+    /// Tests only: how many times the TCP loop took no connection from a socket that had one.
+    test_failed_accepts: std.atomic.Value(u32) = .init(0),
 
     /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
     /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
@@ -1132,6 +1141,8 @@ pub const Server = struct {
     /// How long one query over TCP may take, from its first byte to the last of its answer.
     const tcp_message_ms = 10_000;
     const poll_ms = 200;
+    /// How long the TCP loop waits after a connection it could not take.
+    const accept_pause_ms = 50;
 
     const UdpJob = struct {
         from: net.Address,
@@ -1355,7 +1366,16 @@ pub const Server = struct {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            const fd = net.accept(s.tcp) orelse continue;
+            const fd = net.accept(s.tcp) orelse {
+                if (builtin.is_test) _ = s.test_failed_accepts.fetchAdd(1, .acq_rel);
+                // With no descriptor left, Linux keeps the connection waiting and the socket
+                // readable: without a pause the loop would take a whole core until one is freed.
+                net.waitOr(-1, true, accept_pause_ms, s.cancel_pipe[0]) catch |err| switch (err) {
+                    error.TimedOut => {},
+                    error.Closed => return,
+                };
+                continue;
+            };
             const slot = s.tcp_workers.take(fd, tcp_max) orelse {
                 net.close(fd);
                 continue;
@@ -1431,6 +1451,8 @@ const MockUpstream = struct {
     cut_udp: bool = false,
     /// Over TCP too, it says its answer is cut, and gives it all the same.
     cut_tcp: bool = false,
+    /// Over TCP, its answer ends after this many bytes, and its length says so.
+    tcp_answer_max: usize = message_max,
     stopping: std.atomic.Value(bool) = .init(false),
     mutex: c.pthread_mutex_t = .{},
     names: [512][254]u8 = undefined,
@@ -1525,6 +1547,19 @@ const MockUpstream = struct {
         var w: Writer = .{ .out = out };
         w.int16(q.id);
         const missing = std.mem.startsWith(u8, name, "missing.");
+        // One that says it failed, and gives an address all the same.
+        if (std.mem.startsWith(u8, name, "failed-with-address.")) {
+            for ([_]u16{ flag_qr | flag_rd | flag_ra | rcode_servfail, 1, 1, 0, 0 }) |v| w.int16(v);
+            w.bytes(q.question);
+            rr(&w, 0xc000 | 12, type_a, 300, &.{ 93, 184, 216, 34 });
+            return out[0..w.n];
+        }
+        // A resolver that could not find out: it says so, with no record.
+        if (std.mem.startsWith(u8, name, "servfail.")) {
+            for ([_]u16{ flag_qr | flag_rd | flag_ra | rcode_servfail, 1, 0, 0, 0 }) |v| w.int16(v);
+            w.bytes(q.question);
+            return out[0..w.n];
+        }
         w.int16(flag_qr | flag_rd | flag_ra | @as(u16, if (missing) rcode_nxdomain else 0));
         w.int16(1);
         const counts_at = w.n;
@@ -1634,7 +1669,8 @@ const MockUpstream = struct {
             readFull(&s, &len_buf, net.monotonicMs() + 1000) catch continue;
             const len = std.mem.readInt(u16, &len_buf, .big);
             readFull(&s, in[0..len], net.monotonicMs() + 1000) catch continue;
-            const answer = m.reply(in[0..len], &out) orelse continue;
+            const whole = m.reply(in[0..len], &out) orelse continue;
+            const answer = whole[0..@min(whole.len, m.tcp_answer_max)];
             if (m.cut_tcp) writeU16(&out, 2, readU16(&out, 2) | flag_tc);
             std.mem.writeInt(u16, &len_buf, @intCast(answer.len), .big);
             s.writeAll(&len_buf, 1000) catch continue;
@@ -2365,6 +2401,29 @@ test "the boundary's own lookup with no resolver to answer is told apart from a 
     }
 }
 
+test "the boundary's own lookup the resolver could not answer is not a name with no address" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    try testing.expect(resolveHost(mock.upstream(), "servfail.example.com", 443) == .no_answer);
+    try testing.expect(resolveHost(mock.upstream(), "missing.example.com", 443) == .not_found);
+}
+
+test "an address in an answer that says it failed is not taken, for a connection nor for a program" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    try testing.expect(resolveHost(mock.upstream(), "failed-with-address.example.com", 443) == .no_answer);
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const a = try Read.of(t.r.answer(testQuery(53, "failed-with-address.example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(rcode_servfail, a.rcode);
+    try testing.expectEqual(@as(u16, 0), a.an);
+    try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "failed-with-address.example.com"));
+}
+
 test "an answer over TCP that says it is cut is refused, and none of its addresses remembered" {
     var mock: MockUpstream = .{ .cut_tcp = true };
     try mock.start();
@@ -2377,6 +2436,21 @@ test "an answer over TCP that says it is cut is refused, and none of its address
     try testing.expectEqual(rcode_servfail, a.rcode);
     try testing.expectEqual(@as(u16, 0), a.an);
     try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "example.com"));
+}
+
+test "an answer over TCP shorter than a header is refused" {
+    for ([_]usize{ 0, 1, 3, 4, 11, 12 }) |len| {
+        var mock: MockUpstream = .{ .tcp_answer_max = len };
+        try mock.start();
+        defer mock.stop();
+        const t = try TestResolver.create(open_policy, mock.upstream());
+        defer t.destroy();
+        var qbuf: [512]u8 = undefined;
+        var out: [message_max]u8 = undefined;
+        const a = try Read.of(t.r.answer(testQuery(52, "example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+        try testing.expectEqual(rcode_servfail, a.rcode);
+        try testing.expectEqual(@as(u16, 0), a.an);
+    }
 }
 
 test "the resolver stops at once, even while its upstream says nothing" {
@@ -2447,6 +2521,39 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     try testing.expectEqual(@as(net.Fd, -1), server.tcp);
     try testing.expectEqual([2]net.Fd{ -1, -1 }, server.cancel_pipe);
     try testing.expect(server.udp_thread == null);
+}
+
+test "a TCP loop that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
+    const Stuck = struct {
+        var peer: net.Fd = -1;
+        /// Puts a socket that is always readable and never gives a connection in the listener's
+        /// place: what a listener is on Linux once no descriptor is left.
+        fn put(s: *Server) void {
+            var pair: [2]net.Fd = undefined;
+            if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return;
+            if (c.write(pair[1], "x", 1) != 1) return;
+            net.close(s.tcp);
+            s.tcp = pair[0];
+            peer = pair[1];
+        }
+    };
+    defer if (Stuck.peer >= 0) net.close(Stuck.peer);
+    var server: Server = .{ .resolver = &t.r, .test_before_tcp_thread = Stuck.put };
+    const t0 = net.monotonicMs();
+    try server.start();
+    var stopped = false;
+    defer if (!stopped) server.stop();
+    while (server.test_failed_accepts.load(.acquire) < 4) {
+        if (net.monotonicMs() - t0 > 10_000) return error.TestUnexpectedResult;
+        var nap: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&nap, null);
+    }
+    // Three whole pauses lie between four tries.
+    try testing.expect(net.monotonicMs() - t0 >= 3 * Server.accept_pause_ms);
+    server.stop();
+    stopped = true;
 }
 
 test "binding a loopback pair gets matching UDP and TCP sockets on one port while other sockets are open" {

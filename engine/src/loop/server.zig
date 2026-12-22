@@ -232,6 +232,8 @@ pub const Engine = struct {
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
+    /// The rows of the diff asked for last, while pages of it are left to ask for.
+    kept_diff: ?KeptDiff = null,
     /// The extensions the engine holds: those Ravine ships, and those imported into its store,
     /// `<data>/extensions/`.
     registry: extensions.registry.Registry,
@@ -271,6 +273,7 @@ pub const Engine = struct {
         self.accept_paused_until = null;
         self.indexes = .empty;
         self.block_cache = .{};
+        self.kept_diff = null;
         self.preview_ports = .{};
         self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
@@ -376,10 +379,12 @@ pub const Engine = struct {
         const self: *Engine = @ptrCast(@alignCast(ctx));
         const id: api.ComputerId = @fromBackingInt(computer);
         _ = indexOf(&self.rt.store.state.computers, id) orelse return null;
+        const taken_up = !self.rt.recording.counts.contains(computer);
         const sc = self.rt.recording.countsFor(computer) catch |err| switch (err) {
             // Its record cannot be opened or read now: the source is closed, and comes again.
             else => return null,
         };
+        if (taken_up) sc.counts.quietSince(self.now_ns);
         return &sc.counts;
     }
 
@@ -389,17 +394,21 @@ pub const Engine = struct {
     }
 
     /// The awake time `now` passed for every count open: a source silent past its interval gets
-    /// a silence. Paused computers are skipped so pausing never fabricates silence gaps (`B20g`).
+    /// a silence. The time a computer is paused is not counted, so pausing never fabricates
+    /// silence gaps (`B20g`).
     fn tickCounts(self: *Engine, now: u64) void {
         const st = self.rt.store.state;
         var it = self.rt.recording.counts.iterator();
         while (it.next()) |kv| {
             const comp_id: core.ids.ComputerId = @fromBackingInt(kv.key_ptr.*);
-            if (indexOf(&st.computers, comp_id)) |idx| {
-                switch (st.computers.items[idx].state) {
-                    .paused => continue,
-                    .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
-                }
+            // A dropped computer's record ended with it, and `recordCounts` no longer gives it.
+            const idx = indexOf(&st.computers, comp_id) orelse continue;
+            switch (st.computers.items[idx].state) {
+                .paused => {
+                    kv.value_ptr.*.counts.quietSince(now);
+                    continue;
+                },
+                .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
             }
             kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
                 // The silence is written at the next tick.
@@ -437,6 +446,7 @@ pub const Engine = struct {
         }
         self.indexes.deinit(self.gpa);
         self.indexes = .empty;
+        self.dropKeptDiff();
         self.block_cache.deinit(self.gpa);
     }
 
@@ -662,6 +672,7 @@ pub const Engine = struct {
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
+        if (self.kept_diff) |*k| if (k.reader == c) self.dropKeptDiff();
         if (c.fd >= 0) {
             socket.close(c.fd);
             // A descriptor is free again: a connection waiting to be taken may be.
@@ -1067,7 +1078,7 @@ pub const Engine = struct {
             }
             break :n total;
         };
-        try self.rt.callStaged(self.opts.origin, msg.header, msg.body, n, CallSink{ .engine = self, .c = c, .msg = msg });
+        try self.handToCore(c, msg, n, CallSink{ .engine = self, .c = c, .msg = msg });
     }
 
     fn extensionRemove(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, id: *const api.ExtensionId) RunError!void {
@@ -1085,7 +1096,7 @@ pub const Engine = struct {
                 return self.callRefused(c, msg, .unknown_extension);
             }
         }
-        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
+        try self.handToCore(c, msg, 0, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
     }
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
@@ -1287,7 +1298,18 @@ pub const Engine = struct {
             return self.callRefused(c, msg, .version_unsupported);
         }
         if (is_request and try self.extensionCall(c, msg)) return;
-        try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
+        try self.handToCore(c, msg, 0, CallSink{ .engine = self, .c = c, .msg = msg });
+    }
+
+    /// Hands a call to the runtime, with how many parts were staged for it. A call there was no
+    /// memory to check closes its connection, as a read there was none to answer does, and one a
+    /// record that does not read keeps from being checked is refused as a read of it is.
+    fn handToCore(self: *Engine, c: *Conn, msg: *const socket.Message, staged: u16, sink: anytype) RunError!void {
+        self.rt.callStaged(self.opts.origin, msg.header, msg.body, staged, sink) catch |err| switch (err) {
+            error.CallNotTaken => self.closeOutOfMemory(c),
+            error.RecordUnreadable => self.callRefused(c, msg, .log_damaged),
+            error.WriteFailed, error.CountersExhausted, error.OutOfMemory, error.Crashed, error.DataDirectoryGone, error.ReadFailed => |e| return e,
+        };
     }
 
     /// Whether a raw encoded `api.Request` body names a v9-only mutation (`ports.grant`,
@@ -1576,6 +1598,15 @@ pub const Engine = struct {
         const how = self.answerFor(call_value, c.negotiated_version) catch |err| switch (err) {
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
+        switch (call_value.*) {
+            .checkpoints => |q| switch (q) {
+                .diff => if (self.kept_diff) |*k| {
+                    k.reader = c;
+                },
+                .list => {},
+            },
+            else => {},
+        }
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
@@ -1883,7 +1914,9 @@ pub const Engine = struct {
                 .calls => .{ .sections = calls_sections, .keep_long_lines = true },
                 .lines => .{},
             };
-            try scope.walk(self.gpa, 1, filter, ev, foldLine);
+            var fold: PanelFold = .{ .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
+            defer fold.arena.deinit();
+            try scope.walk(self.gpa, 1, filter, &fold, PanelFold.line);
             switch (panel.rows) {
                 .calls => ev.read = scope.next_seq - 1,
                 .lines => {},
@@ -1899,9 +1932,24 @@ pub const Engine = struct {
         return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .panels_show } };
     }
 
-    fn foldLine(ev: *panels.Evaluator, line: *const recorder.Line) recorder.QueryError!bool {
-        ev.lineWithKind(line.bytes, line.kind_name);
-        return true;
+    /// Folds each line of a record into a panel, as it is handed out (`recorder.own_fields`).
+    const PanelFold = struct {
+        ev: *panels.Evaluator,
+        guard: ?recorder.search.Guard,
+        arena: std.heap.ArenaAllocator,
+
+        fn line(f: *PanelFold, l: *const recorder.Line) recorder.QueryError!bool {
+            _ = f.arena.reset(.retain_capacity);
+            const text = if (f.guard) |*g| try recorder.own_fields.handedOut(f.arena.allocator(), l.bytes, g) orelse l.bytes else l.bytes;
+            f.ev.lineWithKind(text, l.kind_name);
+            return true;
+        }
+    };
+
+    /// What takes the secrets' values out of a text in each form it is written in, or null while
+    /// there is none to look for.
+    fn guard(self: *const Engine) ?recorder.search.Guard {
+        return if (self.rt.vault.isEmpty()) null else self.rt.recording.guardIn(self.gpa);
     }
 
     /// Whether a panel's output would hand out a secret's value in a value it took from the
@@ -1917,8 +1965,9 @@ pub const Engine = struct {
         return panels_read.eachRecordValue(v, &self.rt.vault, vaultHolds);
     }
 
+    /// Whether `text`, or the name it is escaped, holds a secret's value.
     fn vaultHolds(vault: *const secret_vault.Vault, text: []const u8) bool {
-        return vault.appearsIn(text);
+        return recorder.search.textHolds(text, vault, secret_vault.Vault.appearsIn);
     }
 
     /// Lines that leave the engine are checked once more for a secret's value, in the text they
@@ -1926,7 +1975,7 @@ pub const Engine = struct {
     /// refused here rather than handed out. The engine's own words in a line are not looked at,
     /// so a short value such as `1` never refuses a clean record.
     fn linesLeak(self: *const Engine, lines: []const receipts.Line) bool {
-        return receipts.anyString(lines, &self.rt.vault, vaultHolds);
+        return receipts.anyString(lines, &self.rt.vault, secret_vault.Vault.appearsIn);
     }
 
     const LineVerdict = enum { clean, damaged, leaked };
@@ -2010,6 +2059,8 @@ pub const Engine = struct {
         source_valid: bool = true,
         checkpoint: bool = false,
         host: ?[]const u8 = null,
+        /// The line says more of its host than its name (`host_escaped`).
+        host_marked: bool = false,
         bytes_out: u64 = 0,
         bytes_in: u64 = 0,
 
@@ -2045,6 +2096,8 @@ pub const Engine = struct {
                 };
             } else if (std.mem.eql(u8, key, "host")) {
                 if (tokStr(value)) |h| l.host = h;
+            } else if (std.mem.startsWith(u8, key, "host_")) {
+                l.host_marked = true;
             } else if (std.mem.eql(u8, key, "bytes_out")) {
                 if (tokNonNegI64(value)) |n| l.bytes_out = n;
             } else if (std.mem.eql(u8, key, "bytes_in")) {
@@ -2123,10 +2176,41 @@ pub const Engine = struct {
     }
 
     /// Whether `text`, lines of the record as they are stored, holds no form of any secret's
-    /// value, whatever a line of it says: with no escape in it, each string is there as it reads.
+    /// value, whatever a line of it says: with no escape in it, each string is there as it reads,
+    /// and with no list of numbers no text is there as its bytes (`recorder.named`).
     fn clearOfSecrets(self: *const Engine, text: []const u8) bool {
         const vault = &self.rt.vault;
-        return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !vault.appearsIn(text));
+        return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !recorder.named.hasNumberList(text) and !vault.appearsIn(text));
+    }
+
+    /// Makes `text`, lines of the record as they are stored, what is handed out of them
+    /// (`recorder.own_fields.handedOut`): with the secrets' values taken out of the names in them.
+    /// A program chooses its files' names, and may choose one that spells a value only once it is
+    /// written: no name may refuse every answer that holds its line. A value that is in a text as
+    /// it is stays, and refuses the answer.
+    fn handOut(self: *const Engine, text: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        const g = self.guard() orelse return;
+        if (!recorder.own_fields.mayChange(text.items)) return;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        // The lines before `kept` are in `out`.
+        var kept: usize = 0;
+        var at: usize = 0;
+        while (at < text.items.len) {
+            const end = std.mem.indexOfScalarPos(u8, text.items, at, '\n') orelse text.items.len;
+            _ = arena.reset(.retain_capacity);
+            if (try recorder.own_fields.handedOut(arena.allocator(), text.items[at..end], &g)) |line| {
+                try out.appendSlice(self.gpa, text.items[kept..at]);
+                try out.appendSlice(self.gpa, line);
+                kept = end;
+            }
+            at = end + 1;
+        }
+        if (kept == 0) return;
+        try out.appendSlice(self.gpa, text.items[kept..]);
+        std.mem.swap(std.ArrayList(u8), text, &out);
     }
 
     /// Whether the line `raw` reads as `receipts.parseLines` reads one, and holds no secret's
@@ -2219,7 +2303,7 @@ pub const Engine = struct {
                     stack[open] = frame;
                     open += 1;
                 },
-                .string, .allocated_string => |s| if (looked_at and vault.appearsIn(s)) return .leaked,
+                .string, .allocated_string => |s| if (looked_at and vaultHolds(vault, s)) return .leaked,
                 .number, .allocated_number => |s| if (looked_at and isJsonNumberString(s) and vault.appearsIn(s)) return .leaked,
                 .true, .false, .null => {},
                 else => return .damaged,
@@ -2233,7 +2317,7 @@ pub const Engine = struct {
         if (!said.whole()) return .damaged;
         if (!clear) {
             if (!said.fromEngine() and vault.appearsIn(said.kind.?)) return .leaked;
-            if (out_of_order) {
+            if (out_of_order or recorder.named.hasNumberList(raw)) {
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,
@@ -2241,7 +2325,20 @@ pub const Engine = struct {
                 if (self.linesLeak(lines)) return .leaked;
             }
         }
-        if (host_acc) |acc| if (said.host) |h| try acc.add(host_arena, h, said.bytes_out, said.bytes_in);
+        if (host_acc) |acc| {
+            const plain = if (said.host) |h| !said.host_marked and !std.mem.startsWith(u8, h, "\x00") else false;
+            if (plain) {
+                // The text is the name's key.
+                try acc.add(host_arena, said.host.?, said.bytes_out, said.bytes_in);
+            } else {
+                // A name its line says more of, or does not hold as text, or none.
+                const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return .damaged,
+                };
+                for (lines) |*l| try acc.addLine(host_arena, l);
+            }
+        }
         return .clean;
     }
 
@@ -2278,7 +2375,7 @@ pub const Engine = struct {
         defer out.deinit(self.gpa);
         // From the blocks that hold the page, each checked against the hashes the scope's writer
         // holds: never the record from its first line.
-        const page = try scope.queryCached(self.gpa, .{
+        var page = try scope.queryCached(self.gpa, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
             .kinds = q.kinds,
@@ -2291,6 +2388,16 @@ pub const Engine = struct {
             .after_seq = q.after_seq,
             .byte_budget = api.RecordText.capacity,
         }, &self.block_cache, &out);
+        try self.handOut(&out);
+        if (out.items.len > api.RecordText.capacity) {
+            // A name is longer as text than as its bytes: the last lines go to the next page.
+            const end = if (std.mem.lastIndexOfScalar(u8, out.items[0..api.RecordText.capacity], '\n')) |nl| nl + 1 else return self.refuse(.source_full);
+            const last = if (std.mem.lastIndexOfScalar(u8, out.items[0 .. end - 1], '\n')) |nl| nl + 1 else 0;
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            page.next_seq = (try receipts.parseLines(arena.allocator(), out.items[last..end]))[0].seq;
+            out.shrinkRetainingCapacity(end);
+        }
         if (!(page.all_clean_json and self.clearOfSecrets(out.items))) {
             if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
         }
@@ -2312,7 +2419,7 @@ pub const Engine = struct {
     fn jsonValueLeaks(self: *const Engine, v: std.json.Value, depth: usize) error{Damaged}!bool {
         if (depth > 32) return error.Damaged;
         return switch (v) {
-            .string, .number_string => |s| self.rt.vault.appearsIn(s),
+            .string, .number_string => |s| vaultHolds(&self.rt.vault, s),
             .array => |arr| blk: {
                 for (arr.items) |item| if (try self.jsonValueLeaks(item, depth + 1)) break :blk true;
                 break :blk false;
@@ -2391,7 +2498,7 @@ pub const Engine = struct {
             const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
-            const refused = if (n > 0) try page.read(chunk[0..n]) else if (page.line.items.len > 0 or page.line_long) try page.endLine() else null;
+            const refused = if (n > 0) try page.read(chunk[0..n]) else try page.endFile();
             if (refused) |code| return self.refuse(code);
             if (n == 0) break;
         }
@@ -2454,6 +2561,18 @@ pub const Engine = struct {
             } else {
                 try p.line.appendSlice(p.eng.gpa, bytes);
             }
+        }
+
+        /// Takes in the end of the file. A last line without its newline is one the matcher is
+        /// still writing, or was when the machine stopped: it is a line once it reads whole, and
+        /// before that the file ends where it starts.
+        fn endFile(p: *OpinionPage) error{OutOfMemory}!?api.ErrorCode {
+            if (p.line.items.len == 0 and !p.line_long) return null;
+            const before: ?api.ErrorCode = try p.endLine();
+            return switch (before orelse return null) {
+                .log_damaged => null,
+                else => |code| code,
+            };
         }
 
         /// Puts the line read in the page, when it is one of the page's.
@@ -2535,6 +2654,7 @@ pub const Engine = struct {
         var span: SpanText = .{ .gpa = self.gpa, .upto = upto };
         defer span.text.deinit(self.gpa);
         try scope.walk(self.gpa, after + 1, .{}, &span, SpanText.take);
+        try self.handOut(&span.text);
         const text = try span.text.toOwnedSlice(self.gpa);
         loaded.texts.appendAssumeCapacity(text);
         return receipts.parseLines(arena, text);
@@ -2635,6 +2755,75 @@ pub const Engine = struct {
         return .reply;
     }
 
+    /// The names of one answer as a person reads them, each text by itself: no two are the same.
+    const Names = struct {
+        arena: std.mem.Allocator,
+        guard: ?*const recorder.search.Guard,
+        /// The most bytes a text may take.
+        max: usize,
+        given: std.StringHashMapUnmanaged(void) = .empty,
+        /// How many names were told apart by a number, by what they read as without it.
+        numbered: std.StringHashMapUnmanaged(usize) = .empty,
+
+        const more = "\u{2026}";
+
+        /// The text of `name`: cut to fit, with `…` where it is; and, with `noted`, or when another
+        /// name reads the same, whether it is written escaped, the digest a cut one is known by,
+        /// and last a number. A name can be the very text another is given with its note, so a
+        /// text given before is never given again. It is searched last, as it is handed out: where a
+        /// secret is so short that it is in every note, two names may read the same.
+        fn give(n: *Names, name: *const recorder.named.Shown, noted: bool) error{OutOfMemory}![]const u8 {
+            const known_by = name.digest[0..@min(name.digest.len, 64)];
+            const said = known_by.len > 0 or name.escaped;
+            if (!noted or !said) {
+                const plain = try n.written(name, "");
+                if (!(try n.given.getOrPut(n.arena, plain)).found_existing) return plain;
+            }
+            const words = try std.mem.join(n.arena, ", ", if (known_by.len > 0 and name.escaped)
+                &.{ known_by, "escaped" }
+            else if (known_by.len > 0) &.{known_by} else if (name.escaped) &.{"escaped"} else &.{});
+            const base = try n.written(name, words);
+            const count = try n.numbered.getOrPutValue(n.arena, base, if (said) 0 else 1);
+            var before: []const u8 = base;
+            while (true) {
+                count.value_ptr.* += 1;
+                const number = count.value_ptr.*;
+                const text = if (number == 1)
+                    base
+                else if (said)
+                    try n.written(name, try std.fmt.allocPrint(n.arena, "{s}, {d}", .{ words, number }))
+                else
+                    try n.written(name, try std.fmt.allocPrint(n.arena, "{d}", .{number}));
+                if (!(try n.given.getOrPut(n.arena, text)).found_existing) return text;
+                // The number does not show.
+                if (number > 1) if (std.mem.eql(u8, text, before)) return text;
+                before = text;
+            }
+        }
+
+        fn written(n: *Names, name: *const recorder.named.Shown, words: []const u8) error{OutOfMemory}![]const u8 {
+            const note = if (words.len == 0) "" else try std.fmt.allocPrint(n.arena, " ({s})", .{words});
+            var text = name.text;
+            // A placeholder may be longer than what it stands for.
+            var room = n.max - note.len;
+            while (true) : (room -|= 64) {
+                const whole = !name.cut and text.len <= room;
+                const begins = if (whole)
+                    text
+                else if (name.escaped)
+                    recorder.named.cut(text, room -| more.len)
+                else
+                    io.printable.cut(text, room -| more.len);
+                text = try std.mem.concat(n.arena, u8, &.{ begins, if (whole) "" else more, note });
+                text = try recorder.search.cleaned(n.arena, n.guard, text, .{ .escaped = name.escaped });
+                if (text.len <= n.max) return text;
+                // Nothing of the name is left to take away, and the note is still too long.
+                if (room == 0) return io.printable.cut(text, n.max);
+                text = name.text;
+            }
+        }
+    };
+
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
     /// reached and was refused.
     fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
@@ -2648,14 +2837,25 @@ pub const Engine = struct {
         const p = try self.indexed(arena.allocator(), computer);
         self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{}, .services = st.computers.items[i].services } } };
         const out = &self.reply.read.network_list_hosts;
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
-            for (pair[0].items.items) |host| {
+            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
+            // Hosts that are one with the values taken out are listed once.
+            var listed: std.StringHashMapUnmanaged(void) = .empty;
+            for (pair[0].items.items) |*host| {
+                var name = try recorder.named.shown(arena.allocator(), host.key);
                 // A host recorded before a secret whose value it holds was added: refused, as a
-                // page of the record that holds it is.
-                if (vaultHolds(&self.rt.vault, host)) return self.refuse(.not_allowed);
-                // A name the boundary saw that is no host the API names is left out.
-                const h = api.Host.init(host) catch continue;
-                pair[1].append(h) catch |err| switch (err) {
+                // page of the record that holds it is. One that no line holds as plain text is
+                // shown with the value taken out, as that page shows it.
+                if (host.as_text and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
+                name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
+                const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
+                if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
+                pair[1].append(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
+                    // `Names` gives at most the bound.
+                    error.TooLong => unreachable,
+                }) catch |err| switch (err) {
                     error.Full => break,
                 };
             }
@@ -2811,8 +3011,9 @@ pub const Engine = struct {
         var out: std.ArrayList(DiffFold) = .empty;
         for (paths.keys()) |path| {
             const base_size = base.sizes.get(path);
-            const present_from, const size_from = sizeOn(from_side, path, base_size);
-            const present_to, const size_to = sizeOn(to_side, path, base_size);
+            const there = base_size != null or foundThere(from_side, path) or foundThere(to_side, path);
+            const present_from, const size_from = sizeOn(from_side, path, there, base_size);
+            const present_to, const size_to = sizeOn(to_side, path, there, base_size);
             if (!present_from and !present_to) continue;
             const kind: api.DiffKind = if (!present_from and present_to)
                 .added
@@ -2833,23 +3034,151 @@ pub const Engine = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
     }
 
-    /// Whether the file `path` is there at the end of a branch, and its size then, given its
-    /// size where the branch leaves the other.
-    fn sizeOn(side: *const DiffFolder, path: []const u8, base_size: ?u64) struct { bool, ?u64 } {
-        const fold = side.folds.get(path) orelse return .{ base_size != null, base_size };
+    /// Whether a branch found the file `path` where it leaves the other: its first change of it
+    /// did not make it. A file no line names before, as one of the image, has no size there.
+    fn foundThere(side: *const DiffFolder, path: []const u8) bool {
+        const fold = side.folds.get(path) orelse return false;
+        return !fold.made;
+    }
+
+    /// Whether the file `path` is there at the end of a branch, and its size then, given whether
+    /// it was where the branch leaves the other, and its size there if a line gives it.
+    fn sizeOn(side: *const DiffFolder, path: []const u8, there: bool, base_size: ?u64) struct { bool, ?u64 } {
+        const fold = side.folds.get(path) orelse return .{ there, base_size };
         if (fold.gone) return .{ false, null };
         return .{ true, fold.size orelse base_size };
+    }
+
+    /// The rows of a diff a page of which was handed out and whose last was not, so that its next
+    /// pages read no line again, kept while the client that reads them is connected. They are what
+    /// the record held when its first page was read, so that every page is of one list; a first page
+    /// is always of the record as it is. What the vault searches for may change in between, and a
+    /// value it did not search for when the lines were read may be in any of them.
+    const KeptDiff = struct {
+        computer: api.ComputerId,
+        from: api.CheckpointId,
+        to: api.CheckpointId,
+        /// `Vault.values_kept` when the lines of the span were read.
+        values_kept: u64,
+        /// Holds `rows` and their paths.
+        arena: std.heap.ArenaAllocator,
+        rows: []const DiffFold,
+        /// The connection handed the last page: when it closes, nothing asks for the next one.
+        reader: ?*const Conn = null,
+
+        /// Whether `d` asks for the rows after some of these: from a row there is, past the
+        /// first. A first page is always read again, and so is one at a place no page ends.
+        fn answers(k: *const KeptDiff, d: *const api.Diff, vault: *const secret_vault.Vault) bool {
+            const after = d.after orelse return false;
+            if (after == 0 or after >= k.rows.len) return false;
+            return k.computer == d.computer and k.from == d.from and k.to == d.to and k.values_kept == vault.values_kept;
+        }
+    };
+
+    fn dropKeptDiff(self: *Engine) void {
+        if (self.kept_diff) |*k| k.arena.deinit();
+        self.kept_diff = null;
     }
 
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
     /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
     /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
-    /// restore, reverse order, or across forks; `mvp-api-v3`).
+    /// restore, reverse order, or across forks; `mvp-api-v3`). A first page reads the record;
+    /// those after it are read from the rows it made (`KeptDiff`).
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
+        const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
+        if (!known) {
+            self.dropKeptDiff();
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            errdefer arena.deinit();
+            const rows = try self.diffRows(arena.allocator(), d) orelse {
+                arena.deinit();
+                return self.refuse(.not_allowed);
+            };
+            self.kept_diff = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows };
+        }
+        const rows = self.kept_diff.?.rows;
+
+        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.checkpoints_diff;
+        var at: usize = if (d.after) |a| @as(usize, a) else 0;
+        while (at < rows.len) : (at += 1) {
+            if (out.rows.isFull()) {
+                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
+                break;
+            }
+            const row = rows[at];
+            out.rows.append(.{
+                .path = api.Path.init(row.path) catch |err| switch (err) {
+                    // `shownRows` cuts every path to the bound.
+                    error.TooLong => unreachable,
+                },
+                .kind = row.kind,
+                .size_before = row.size_before,
+                .size_after = row.size_after,
+            }) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        // The last page was handed out: nothing asks for the rows again.
+        if (out.next == null) self.dropKeptDiff();
+        return .reply;
+    }
+
+    /// `rows`, each with its file's name as a person reads it in place of its key, sorted by it:
+    /// no two read alike (`Names`). Where a name written escaped, or cut in its line, would read as
+    /// another, it says that it is, or which it is.
+    fn shownRows(arena: std.mem.Allocator, rows: []const DiffFold, guarded: ?*const recorder.search.Guard) error{OutOfMemory}![]const DiffFold {
+        const Row = struct {
+            fold: DiffFold,
+            name: recorder.named.Shown,
+            alike: bool = false,
+
+            /// Whether its text is its name, whole.
+            fn whole(r: *const @This()) bool {
+                return !r.name.escaped and !r.name.cut and r.name.text.len <= api.Path.capacity;
+            }
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return switch (std.mem.order(u8, a.fold.path, b.fold.path)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => if (a.whole() != b.whole()) a.whole() else if (a.name.escaped != b.name.escaped) b.name.escaped else switch (std.mem.order(u8, a.name.digest, b.name.digest)) {
+                        .lt => true,
+                        .gt => false,
+                        .eq => std.mem.lessThan(u8, a.name.text, b.name.text),
+                    },
+                };
+            }
+        };
+        var names: Names = .{ .arena = arena, .guard = guarded, .max = api.Path.capacity };
+        const list = try arena.alloc(Row, rows.len);
+        for (rows, list) |row, *n| {
+            n.* = .{ .fold = row, .name = try recorder.named.shown(arena, row.path) };
+            n.fold.path = try names.written(&n.name, "");
+        }
+        std.mem.sort(Row, list, {}, Row.lessThan);
+        for (list, 0..) |*n, i| {
+            n.alike = (i > 0 and std.mem.eql(u8, list[i - 1].fold.path, n.fold.path)) or
+                (i + 1 < list.len and std.mem.eql(u8, list[i + 1].fold.path, n.fold.path));
+        }
+        // The names that are their own text have it first.
+        for ([_]bool{ true, false }) |whole| {
+            for (list) |*n| if (n.whole() == whole) {
+                n.fold.path = try names.give(&n.name, n.alike);
+            };
+        }
+        const out = try arena.alloc(DiffFold, rows.len);
+        for (list, out) |*n, *row| row.* = n.fold;
+        return out;
+    }
+
+    /// Every row of the diff `d` asks for, sorted by path, made in `out` with their paths. Null
+    /// when a text between the two checkpoints holds a secret's value.
+    fn diffRows(self: *Engine, out: std.mem.Allocator, d: *const api.Diff) RecordError!?[]const DiffFold {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2877,41 +3206,27 @@ pub const Engine = struct {
         _ = try self.foldChanges(base_pieces, &base_fold, .before);
 
         const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
-            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return self.refuse(.not_allowed);
+            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return null;
             break :blk try base_fold.rows();
         } else blk: {
             var from_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer from_side.deinit();
             var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer to_side.deinit();
-            if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return self.refuse(.not_allowed);
-            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return self.refuse(.not_allowed);
+            if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return null;
+            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return null;
             break :blk try branchDiffRows(arena, &base_fold, &from_side, &to_side);
         };
 
-        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
-        const out = &self.reply.read.checkpoints_diff;
-        var at: usize = if (d.after) |a| @as(usize, a) else 0;
-        while (at < rows.len) : (at += 1) {
-            if (out.rows.isFull()) {
-                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
-                break;
-            }
-            const row = rows[at];
-            out.rows.append(.{
-                .path = api.Path.init(row.path) catch continue,
-                .kind = row.kind,
-                .size_before = row.size_before,
-                .size_after = row.size_after,
-            }) catch |err| switch (err) {
-                error.Full => break,
-            };
-        }
-        return .reply;
+        // Copied out of the arena the lines were folded in, which holds far more than the rows.
+        const held = self.guard();
+        const kept = try out.dupe(DiffFold, try shownRows(arena, rows, if (held) |*g| g else null));
+        for (kept) |*row| row.path = try out.dupe(u8, row.path);
+        return kept;
     }
 
     /// Folds the `file_change` facts of `pieces`, before the span a diff is of or in it. False
-    /// when one of the span holds a secret's value.
+    /// when a text of the span holds a secret's value.
     fn foldChanges(self: *Engine, pieces: []const Piece, folder: *DiffFolder, place: enum { before, in_span }) RecordError!bool {
         var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.file_diffs) };
         defer src.deinit();
@@ -2960,7 +3275,7 @@ pub const Engine = struct {
             // The title holds the label: refused as `checkpointList` refuses it, and as the
             // receipt that ends at this checkpoint is.
             if (self.linesLeak(line[0..1])) return self.refuse(.not_allowed);
-            out.rows.append(summaryOfSpan(.{
+            out.rows.append(try self.titled(summaryOfSpan(.{
                 .id = to.checkpoint,
                 .computer = l.computer,
                 .from = if (from) |f| f.checkpoint else null,
@@ -2968,7 +3283,7 @@ pub const Engine = struct {
                 .started_ns = if (from) |f| f.time_ns else p.index.first_time_ns.?,
                 .ended_ns = to.time_ns,
                 .label = labelOf(line),
-            })) catch |err| switch (err) {
+            }))) catch |err| switch (err) {
                 error.Full => break,
             };
         }
@@ -3282,6 +3597,23 @@ pub const Engine = struct {
         return self.putReceipt(arena, &found.receipt, found.computer);
     }
 
+    /// `summary` with its title searched last, as it is handed out: the label in it was searched
+    /// by itself.
+    fn titled(self: *const Engine, summary: api.ReceiptSummary) error{OutOfMemory}!api.ReceiptSummary {
+        const g = self.guard() orelse return summary;
+        const title = summary.title.slice();
+        const label_at = std.mem.indexOf(u8, title, ", ") orelse return summary;
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        try receipts.writeSearched(&out.writer, &g, title[0 .. label_at + 2], title[label_at + 2 ..]);
+        var with = summary;
+        with.title = api.ReceiptTitle.init(io.printable.cut(out.written(), api.ReceiptTitle.capacity)) catch |err| switch (err) {
+            // `cut` gives at most the bound.
+            error.TooLong => unreachable,
+        };
+        return with;
+    }
+
     /// A receipt as the protocol carries it: its first facts, each as one line of text cut to fit
     /// where a character ends, and how many facts come after them. A gap is a fact of the record,
     /// so nothing but the count says that facts were left out.
@@ -3289,7 +3621,9 @@ pub const Engine = struct {
         // Checked before any fact is copied: a refused receipt leaves no text of it in the
         // answer, nor in `arena`.
         if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
-        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{} } } };
+        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = try self.titled(summaryOfReceipt(r, computer)), .facts = .{} } } };
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         const out = &self.reply.read.receipts_get;
         for (r.lines) |*l| {
             const kind = factKind(l) orelse continue;
@@ -3297,7 +3631,7 @@ pub const Engine = struct {
                 out.omitted_facts +|= 1;
                 continue;
             }
-            const text = try receipts.factText(arena, l);
+            const text = try receipts.factText(arena, l, guarded);
             out.facts.appendAssumeCapacity(.{
                 .kind = kind,
                 .text = api.FactText.init(io.printable.cut(text, api.FactText.capacity)) catch |err| switch (err) {
@@ -3325,6 +3659,8 @@ pub const Engine = struct {
         // part of what it writes, and holds a part of its span, never all of it.
         const found = try self.resolveReceipt(arena, &loaded, e.target, .left);
         var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         defer src.deinit();
         // Every line is checked whole before a byte is written. The same pass finds which sections
         // have lines and what each host was sent, so the writers never read for either.
@@ -3354,9 +3690,9 @@ pub const Engine = struct {
         }
         src.sum = .{
             .sections_present = sections_present,
-            .hosts = try host_acc.toSlice(arena),
+            .hosts = try host_acc.toSlice(arena, guarded),
         };
-        const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs };
+        const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs, .guard = guarded };
         switch (e.format) {
             .markdown, .jsonl => {
                 const path = dest orelse {
@@ -3797,25 +4133,23 @@ const DiffFold = struct {
     kind: api.DiffKind,
     size_before: ?u64,
     size_after: ?u64,
-
-    fn pathLessThan(_: void, a: DiffFold, b: DiffFold) bool {
-        return std.mem.lessThan(u8, a.path, b.path);
-    }
 };
 
-/// What a path did across the span: whether it was made there, whether it is gone at its end,
-/// and its size at its end.
+/// What a path did across the span: whether its first change there made it, whether it is gone at
+/// its end, and its size at its end.
 const PathFold = struct {
     made: bool = false,
     gone: bool = false,
     size: ?u64 = null,
 };
 
-/// Folds `file_change` facts into one row a path, sorted by path: `added` for a path made in
+/// Folds `file_change` facts into one row a path, each path the key of its name, which is the
+/// name only of a file named by text (`recorder.named`, `Engine.shownRows`): `added` for a path made in
 /// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
-/// `changed` for any other; a path made and gone in the span has none. The size before is the
-/// last the facts before the span gave the path; a rename is its old path gone and its new one
-/// made. Each path is copied in: the line it came from is let go once folded.
+/// `changed` for any other; a path made and gone in the span, that no line shows before it, has
+/// none. The size before is the last the facts before the span gave the path; a rename is its old
+/// path gone and its new one made. Each path is copied in: the line it came from is let go once
+/// folded.
 const DiffFolder = struct {
     /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
@@ -3824,11 +4158,40 @@ const DiffFolder = struct {
     sizes_gpa: std.mem.Allocator,
     sizes: std.StringHashMapUnmanaged(u64) = .empty,
     folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+    /// The names of the fact read last, when they are not text in its line.
+    path_buf: std.ArrayList(u8) = .empty,
+    old_buf: std.ArrayList(u8) = .empty,
+    inode_buf: [32]u8 = undefined,
 
     fn deinit(f: *DiffFolder) void {
         var it = f.sizes.keyIterator();
         while (it.next()) |k| f.sizes_gpa.free(k.*);
         f.sizes.deinit(f.sizes_gpa);
+        f.path_buf.deinit(f.sizes_gpa);
+        f.old_buf.deinit(f.sizes_gpa);
+    }
+
+    /// What one fact says of a file. Its names are valid until the next fact is read.
+    const Change = struct { op: []const u8, path: []const u8, old: ?[]const u8, size: ?u64, named: bool };
+
+    /// Reads a fact: null for a block no file owns, which is no change of a file. A name that
+    /// does not read is said, never left out: the change is then one of `<inode N>`, or of
+    /// `<no name>`, and only that something changed is known of it.
+    fn changeOf(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!?Change {
+        const op = receipts.strField(l.object, "op") orelse "change";
+        if (std.mem.eql(u8, op, "unowned")) return null;
+        const size = receipts.intField(l.object, "size");
+        const path = try recorder.named.keyOf(f.sizes_gpa, &f.path_buf, l.object, "path") orelse {
+            const name = if (receipts.intField(l.object, "ino")) |ino|
+                std.fmt.bufPrint(&f.inode_buf, "<inode {d}>", .{ino}) catch |err| switch (err) {
+                    error.NoSpaceLeft => unreachable, // the digits of a u64 fit
+                }
+            else
+                "<no name>";
+            return .{ .op = "change", .path = name, .old = null, .size = null, .named = false };
+        };
+        const old = if (std.mem.eql(u8, op, "rename")) try recorder.named.keyOf(f.sizes_gpa, &f.old_buf, l.object, "old_path") else null;
+        return .{ .op = op, .path = path, .old = old, .size = size, .named = true };
     }
 
     fn forgetSize(f: *DiffFolder, path: []const u8) void {
@@ -3837,14 +4200,15 @@ const DiffFolder = struct {
 
     /// A fact up to the span's first checkpoint.
     fn before(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const path = receipts.strField(l.object, "path") orelse return;
-        const op = receipts.strField(l.object, "op") orelse return;
-        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| f.forgetSize(old);
-        if (std.mem.eql(u8, op, "unlink")) {
+        const change = try f.changeOf(l) orelse return;
+        if (!change.named) return;
+        const path = change.path;
+        if (change.old) |old| f.forgetSize(old);
+        if (std.mem.eql(u8, change.op, "unlink")) {
             f.forgetSize(path);
             return;
         }
-        const size = receipts.intField(l.object, "size") orelse return;
+        const size = change.size orelse return;
         const g = try f.sizes.getOrPut(f.sizes_gpa, path);
         if (!g.found_existing) {
             g.key_ptr.* = f.sizes_gpa.dupe(u8, path) catch |err| {
@@ -3857,14 +4221,14 @@ const DiffFolder = struct {
 
     /// A fact of the span.
     fn inSpan(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
-        const path = receipts.strField(l.object, "path") orelse return;
-        const op = receipts.strField(l.object, "op") orelse return;
-        if (std.mem.eql(u8, op, "unowned")) return;
-        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
+        const change = try f.changeOf(l) orelse return;
+        const path = change.path;
+        const op = change.op;
+        if (change.old) |old| {
             const g = try f.entry(old, false);
             g.gone = true;
             g.size = null;
-        };
+        }
         const made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "link") or std.mem.eql(u8, op, "rename");
         const g = try f.entry(path, made);
         if (std.mem.eql(u8, op, "unlink")) {
@@ -3872,12 +4236,9 @@ const DiffFolder = struct {
             g.size = null;
             return;
         }
-        if (g.gone) {
-            // Made again after it was gone in the span.
-            g.gone = false;
-            if (!f.sizes.contains(path)) g.made = true;
-        }
-        if (receipts.intField(l.object, "size")) |size| g.size = size;
+        // Made again after it was gone: it was there before the span unless the span made it.
+        g.gone = false;
+        if (change.size) |size| g.size = size;
     }
 
     fn entry(f: *DiffFolder, path: []const u8, made: bool) error{OutOfMemory}!*PathFold {
@@ -3896,7 +4257,7 @@ const DiffFolder = struct {
             const fold = kv.value_ptr.*;
             const path = kv.key_ptr.*;
             const was = f.sizes.get(path);
-            if (fold.made and fold.gone) continue;
+            if (fold.made and fold.gone and was == null) continue;
             const kind: api.DiffKind = if (fold.made and was == null) .added else if (fold.gone) .removed else .changed;
             try out.append(f.gpa, .{
                 .path = path,
@@ -3911,7 +4272,6 @@ const DiffFolder = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
     }
 };
@@ -4007,12 +4367,26 @@ const ExportJob = struct {
     format: api.ExportFormat,
     include_record: bool,
     include_diffs: bool,
+    /// What is searched for in the text of the export as it leaves, whatever made it.
+    guard: ?*const recorder.search.Guard,
 
     fn text(job: *const ExportJob, w: *std.Io.Writer) !void {
-        switch (job.format) {
-            .markdown => try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
-            .jsonl, .bundle => try receipts.writeJsonlFrom(w, job.r, job.src, job.include_record, job.include_diffs),
-        }
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                switch (j.format) {
+                    .markdown => try receipts.writeMarkdownFrom(out, j.arena, j.r, j.src, j.include_record, j.include_diffs),
+                    .jsonl, .bundle => try receipts.writeJsonlFrom(out, j.r, j.src, j.include_record, j.include_diffs),
+                }
+            }
+        }.write);
+    }
+
+    fn searched(job: *const ExportJob, w: *std.Io.Writer, comptime write: anytype) !void {
+        const g = job.guard orelse return write(job, w);
+        var last: recorder.search.LastSearch = .{ .out = w, .guard = g };
+        defer last.deinit();
+        write(job, &last.interface) catch |err| return if (last.out_of_memory) error.OutOfMemory else err;
+        try last.finish();
     }
 
     pub fn hasRecord(job: *const ExportJob) bool {
@@ -4022,13 +4396,25 @@ const ExportJob = struct {
         return job.include_diffs;
     }
     pub fn receiptMd(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, false, false);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeMarkdownFrom(out, j.arena, j.r, j.src, false, false);
+            }
+        }.write);
     }
     pub fn recordJsonl(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeRecordFrom(w, job.src);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeRecordFrom(out, j.src);
+            }
+        }.write);
     }
     pub fn diffsJson(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeDiffsFrom(w, job.src);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeDiffsFrom(out, j.src);
+            }
+        }.write);
     }
 };
 
@@ -4099,6 +4485,12 @@ const PieceSource = struct {
     /// Fills `src.chunk` with the next block-aligned chunk of lines matching `src.section_mask`.
     /// Returns false when all pieces have been exhausted.
     fn refill(src: *PieceSource) Error!bool {
+        if (!try src.readChunk()) return false;
+        try src.engine.handOut(&src.chunk);
+        return true;
+    }
+
+    fn readChunk(src: *PieceSource) Error!bool {
         while (true) {
             if (src.piece == src.pieces.len) return false;
             const pc = &src.pieces[src.piece];
@@ -4456,6 +4848,7 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.accept_paused_until = null;
     e.indexes = .empty;
     e.block_cache = .{};
+    e.kept_diff = null;
     e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
@@ -4768,6 +5161,7 @@ test "a follower that takes its events is active, and one that stopped reading i
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
+    e.kept_diff = null;
     e.now_ns = 0;
     var peers: [followers_max + 1]sys.Fd = @splat(-1);
     defer for (peers) |fd| if (fd >= 0) sys.close(fd);
@@ -4814,6 +5208,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
+    e.kept_diff = null;
     e.now_ns = 0;
     e.out_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(e.out_buf);
@@ -6031,6 +6426,7 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;
+    e.kept_diff = null;
 
     var fds: [2]sys.Fd = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -6258,6 +6654,1192 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
             .refused => |code| try std.testing.expectEqual(api.ErrorCode.not_allowed, code),
             else => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "the pages of a diff after its first read none of the record's lines again, and a value added between two pages is refused" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const Changes = struct {
+        fn write(eng: *Engine, first: usize, count: usize, op: []const u8, size: u64) !void {
+            const scope = try eng.rt.recording.scopeFor(1);
+            for (first..first + count) |i| {
+                var buf: [128]u8 = undefined;
+                const fields = try std.fmt.bufPrint(&buf, "op=\"{s}\";path=\"/work/f{d:0>4}\";size={d}", .{ op, i, size });
+                try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = fields });
+            }
+            try scope.commit();
+        }
+    };
+    // Files made before the first checkpoint, all changed between it and the second, with as
+    // many made there: four pages and more.
+    try Changes.write(e, 0, 100, "create", 5);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try Changes.write(e, 0, 200, "create", 9);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+    var after: ?u32 = null;
+    var rows: usize = 0;
+    var first_reads: u64 = 0;
+    while (true) {
+        const before = sim.op_calls.get(.pread);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } }, api.version));
+        const reads = sim.op_calls.get(.pread) - before;
+        const page = &e.reply.read.checkpoints_diff;
+        for (page.rows.constSlice()) |*row| {
+            var buf: [32]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "/work/f{d:0>4}", .{rows}), row.path.slice());
+            try std.testing.expectEqual(if (rows < 100) api.DiffKind.changed else .added, row.kind);
+            try std.testing.expectEqual(if (rows < 100) @as(?u64, 5) else null, row.size_before);
+            try std.testing.expectEqual(@as(?u64, 9), row.size_after);
+            rows += 1;
+        }
+        if (after == null) {
+            first_reads = reads;
+            try std.testing.expect(first_reads > 0);
+        } else try std.testing.expectEqual(@as(u64, 0), reads);
+        after = page.next orelse break;
+    }
+    try std.testing.expectEqual(@as(usize, 200), rows);
+
+    // A first page is read from the record again, and so is one that begins where no row is: what
+    // it asks for is not in the rows kept. The page after one goes on from them.
+    const Asked = struct { after: ?u32, reads: bool };
+    for ([_]Asked{ .{ .after = null, .reads = true }, .{ .after = null, .reads = true }, .{ .after = 48, .reads = false }, .{ .after = 200, .reads = true }, .{ .after = std.math.maxInt(u32), .reads = true } }) |asked| {
+        const before = sim.op_calls.get(.pread);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = asked.after } } }, api.version));
+        try std.testing.expectEqual(asked.reads, sim.op_calls.get(.pread) > before);
+    }
+
+    // A page of other checkpoints between two pages changes neither's rows.
+    const ask: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = 150 } } };
+    const back: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(1), .after = 150 } } };
+    for (0..2) |_| {
+        try expectReply(try e.answerFor(&ask, api.version));
+        try std.testing.expectEqual(api.DiffKind.added, e.reply.read.checkpoints_diff.rows.items[0].kind);
+        try expectReply(try e.answerFor(&back, api.version));
+        try std.testing.expectEqual(api.DiffKind.removed, e.reply.read.checkpoints_diff.rows.items[0].kind);
+    }
+
+    // The span holds the value of a secret added since its first page: no page of it is handed
+    // out, wherever the value is.
+    try expectReply(try e.answerFor(&ask, api.version));
+    try std.testing.expectEqual(@as(usize, 48), e.reply.read.checkpoints_diff.rows.len);
+    try e.rt.vault.putSearched(@fromBackingInt(91), "work/f0003");
+    try expectReply(try e.answerFor(&ask, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+}
+
+test "the engine's record verifies whole while the line of who calls waits for an input to follow it" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    // A connection's first call writes who calls; one refused before it is an input, as a call
+    // that holds a secret's value is, has no line after it.
+    const caller: io.peer_auth.Identity = .{};
+    try e.rt.recording.recordCaller(try ops.wallNs(), 1, &caller);
+    try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = null } } }, api.version));
+    try std.testing.expect(e.reply.read.record_verify.ok);
+}
+
+test "a source is called silent once its interval passed since the engine began to listen to it, never before, and never after its computer is dropped" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    const interval = @import("recording.zig").ScopeCounts.silence_after_ns;
+
+    e.now_ns = 10 * interval;
+    {
+        const cs = Engine.recordCounts(e, 1).?;
+        try cs.hello(boundary, 9, 1, null, e.now_ns);
+        try cs.hello(tap, 9, 1, null, e.now_ns);
+        try cs.line(boundary, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", e.now_ns);
+        try cs.line(tap, 2, 1, "file_change", "{\"op\":\"create\",\"path\":\"/work/a\"}", e.now_ns);
+        e.records.flushCounts(1, e.now_ns);
+    }
+    // The engine starts again, on a Mac awake for long. One source is back at once, the other a
+    // moment later: neither was silent.
+    e.dropIndexes();
+    e.rt.close(.crash);
+    try e.rt.open(std.testing.allocator, &ops, .{ .data = "/data", .segment_size_max = 700 });
+    const again = 20 * interval;
+    e.now_ns = again;
+    {
+        const cs = Engine.recordCounts(e, 1).?;
+        try cs.hello(boundary, 9, 1, 1, e.now_ns);
+        e.now_ns += interval / 2;
+        e.tickCounts(e.now_ns);
+        try std.testing.expectEqual(@as(usize, 0), try silences(e));
+        // One that does not come back is.
+        try cs.heartbeat(boundary, 1, 1, e.now_ns);
+        e.now_ns = again + interval;
+        e.tickCounts(e.now_ns);
+        try std.testing.expectEqual(@as(usize, 1), try silences(e));
+    }
+
+    // The computer is dropped while the engine holds a source's count open: its record ends.
+    const st = e.rt.state();
+    var sink: TestSink = .{};
+    try e.rt.call(.host, HostCalls.header(.register, 0, 0, ""), "", &sink);
+    h.session = @backingInt(sink.answered.?.registered);
+    h.number = 1;
+    try h.run(.{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1) } } });
+    try std.testing.expectEqual(@as(usize, 0), st.computers.constSlice().len);
+    const last = e.rt.recording.existingScope(1).?.head().?.seq;
+    e.now_ns += 10 * interval;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(last, e.rt.recording.existingScope(1).?.head().?.seq);
+}
+
+test "the time a computer is paused is no silence of its sources, while it is or after" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const interval = @import("recording.zig").ScopeCounts.silence_after_ns;
+    const second = std.time.ns_per_s;
+    e.now_ns = interval;
+    const cs = Engine.recordCounts(e, 1).?;
+    try cs.hello(boundary, 9, 1, null, e.now_ns);
+    try h.run(.{ .computers = .{ .start = .{ .computer = main } } });
+    try h.run(.{ .computers = .{ .pause = .{ .computer = main } } });
+    for (0..10) |_| {
+        e.now_ns += interval / 4;
+        e.tickCounts(e.now_ns);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try silences(e));
+    // Its sources, held with it, have not said a word yet when the clock next ticks.
+    try h.run(.{ .computers = .{ .@"resume" = .{ .computer = main } } });
+    e.now_ns += second;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(@as(usize, 0), try silences(e));
+    // One that stays quiet once the computer runs is silent.
+    e.now_ns += interval;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(@as(usize, 1), try silences(e));
+}
+
+/// How many silences the record of computer 1 holds.
+fn silences(e: *Engine) !usize {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    _ = try e.rt.recording.existingScope(1).?.query(std.testing.allocator, .{}, &out);
+    return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
+}
+
+test "the rows of a diff go with the client that reads it, whichever page it leaves at, and not with another" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    e.stats = .{};
+    e.stop_requested = .init(false);
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    e.read_request = try gpa.create(api.Read);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.out_buf);
+        gpa.destroy(e.read_request);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    for (0..100) |i| {
+        var buf: [64]u8 = undefined;
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.bufPrint(&buf, "op=\"create\";path=\"/f{d:0>3}\";size=1", .{i}) });
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+    const peer_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(peer_buf);
+    const Client = struct {
+        conn: Conn,
+        fd: sys.Fd,
+        nonce: @FieldType(api.Welcome, "nonce"),
+
+        fn open(c: *@This(), eng: *Engine, buf: *socket.FrameBuf) !void {
+            var fds: [2]sys.Fd = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            c.* = .{ .conn = .{ .fd = fds[0], .in = try std.testing.allocator.create(socket.FrameBuf) }, .fd = fds[1], .nonce = undefined };
+            try socket.setNonBlocking(fds[0]);
+            var hello: api.Hello = .{ .versions = .{}, .role = .command };
+            try hello.versions.append(api.version);
+            try socket.sendMessageVersioned(c.fd, buf, api.version, .hello, 0, 0, &socket.no_nonce, &hello);
+            try eng.onReadable(&c.conn);
+            var count: u64 = 0;
+            const got = socket.readFrame(c.fd, buf, &count);
+            var w: api.Welcome = undefined;
+            try socket.decodeBody(.welcome, &got.message, &w);
+            c.nonce = w.nonce;
+        }
+
+        fn ask(c: *@This(), eng: *Engine, buf: *socket.FrameBuf, after: ?u32) !void {
+            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } };
+            const body = try api.encodeRead(eng.rt.store.state.history, &call, buf[api.header_size..]);
+            try socket.sendRawVersioned(c.fd, buf, api.version, .read, 0, 0, &c.nonce, body.len);
+            try eng.onReadable(&c.conn);
+            try std.testing.expect(c.conn.live());
+        }
+
+        fn leave(c: *@This(), eng: *Engine) !void {
+            sys.close(c.fd);
+            try eng.onReadable(&c.conn);
+            try std.testing.expect(!c.conn.live());
+        }
+    };
+    var one: Client = undefined;
+    try one.open(e, peer_buf);
+    defer e.closeConn(&one.conn);
+    var other: Client = undefined;
+    try other.open(e, peer_buf);
+    defer e.closeConn(&other.conn);
+    // Another client leaves: the pages go on. The one that reads them does: nothing is kept.
+    try one.ask(e, peer_buf, null);
+    try std.testing.expect(e.kept_diff != null);
+    try other.leave(e);
+    try std.testing.expect(e.kept_diff != null);
+    try one.ask(e, peer_buf, 48);
+    try std.testing.expect(e.kept_diff != null);
+    try one.leave(e);
+    try std.testing.expect(e.kept_diff == null);
+}
+
+/// The changes of a diff's test, each `op path`, with `old>new` for a rename, and the size after
+/// it, as the disk tap's lines say them, folded into `fold`.
+fn foldText(arena: std.mem.Allocator, fold: *DiffFolder, text: []const u8, place: enum { before, in_span }) !void {
+    var it = std.mem.tokenizeAny(u8, text, ";");
+    while (it.next()) |change| {
+        var words = std.mem.tokenizeScalar(u8, change, ' ');
+        const op = words.next().?;
+        const names = words.next().?;
+        const size = words.next() orelse "0";
+        const arrow = std.mem.indexOfScalar(u8, names, '>');
+        const old = if (arrow) |a| try std.fmt.allocPrint(arena, ",\"old_path\":\"{s}\"", .{names[0..a]}) else "";
+        const path = if (arrow) |a| names[a + 1 ..] else names;
+        const line = try std.fmt.allocPrint(arena,
+            \\{{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{{"outside":"disk_tap"}},"is":"fact","kind":"file_change","op":"{s}","path":"{s}"{s},"size":{s}}}
+        , .{ op, path, old, size });
+        const lines = try receipts.parseLines(arena, line);
+        switch (place) {
+            .before => try fold.before(&lines[0]),
+            .in_span => try fold.inSpan(&lines[0]),
+        }
+    }
+}
+
+/// The rows of a diff as text: `+path after`, `-path before` or `~path before after`.
+fn rowsText(arena: std.mem.Allocator, rows: []const DiffFold) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try Engine.shownRows(arena, rows, null)) |*row| {
+        try out.append(arena, switch (row.kind) {
+            .added => '+',
+            .removed => '-',
+            .changed => '~',
+        });
+        try out.print(arena, "{s} {?d} {?d};", .{ row.path, row.size_before, row.size_after });
+    }
+    return out.items;
+}
+
+test "a diff's rows say a file was there before when a change of it says so, though no line gave its size" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const along = [_]struct { base: []const u8 = "", span: []const u8, want: []const u8 }{
+        .{ .span = "create /a 3", .want = "+/a null 3;" },
+        .{ .span = "change /a 3", .want = "~/a null 3;" },
+        .{ .span = "unlink /a", .want = "-/a null null;" },
+        .{ .span = "create /a 3;unlink /a", .want = "" },
+        .{ .span = "create /a 3;unlink /a;create /a 4", .want = "+/a null 4;" },
+        .{ .base = "create /a 3", .span = "unlink /a;create /a 4", .want = "~/a 3 4;" },
+        // A file of the image, which no line named before: taken away and made again, it was
+        // there on both sides.
+        .{ .span = "unlink /a;create /a 4", .want = "~/a null 4;" },
+        // A file saved by a rename over it, then taken away: it was there before.
+        .{ .base = "create /a 3", .span = "create /t 4;rename /t>/a 4;unlink /a", .want = "-/a 3 null;" },
+        .{ .base = "create /a 3", .span = "create /t 4;rename /t>/a 4", .want = "~/a 3 4;" },
+        .{ .base = "create /a 3", .span = "rename /a>/b 3", .want = "-/a 3 null;+/b null 3;" },
+    };
+    for (along) |c| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        try foldText(arena, &fold, c.base, .before);
+        try foldText(arena, &fold, c.span, .in_span);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, in the span: {s}\n", .{ c.base, c.span });
+            return err;
+        };
+    }
+
+    // Two branches that left a checkpoint, compared where each ends.
+    const across = [_]struct { base: []const u8 = "", from: []const u8 = "", to: []const u8 = "", want: []const u8 }{
+        .{ .to = "create /a 3", .want = "+/a null 3;" },
+        .{ .from = "create /a 3", .want = "-/a 3 null;" },
+        .{ .base = "create /a 2", .to = "change /a 3", .want = "~/a 2 3;" },
+        .{ .base = "create /a 2", .to = "unlink /a", .want = "-/a 2 null;" },
+        .{ .base = "create /a 2", .from = "unlink /a", .want = "+/a null 2;" },
+        // Files of the image, which no line named before the branches left.
+        .{ .to = "change /a 3", .want = "~/a null 3;" },
+        .{ .from = "change /a 3", .want = "~/a 3 null;" },
+        .{ .to = "unlink /a", .want = "-/a null null;" },
+        .{ .from = "unlink /a", .want = "+/a null null;" },
+        .{ .from = "unlink /a", .to = "unlink /a", .want = "" },
+        .{ .from = "unlink /a;create /a 5", .want = "~/a 5 null;" },
+        .{ .from = "create /a 5", .to = "create /a 6;unlink /a", .want = "-/a 5 null;" },
+    };
+    for (across) |c| {
+        var base: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var from: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var to: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        try foldText(arena, &base, c.base, .before);
+        try foldText(arena, &from, c.from, .in_span);
+        try foldText(arena, &to, c.to, .in_span);
+        const got = try rowsText(arena, try Engine.branchDiffRows(arena, &base, &from, &to));
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, from: {s}, to: {s}\n", .{ c.base, c.from, c.to });
+            return err;
+        };
+    }
+}
+
+test "a file whose name is not text is in the diff by its bytes, one of no name as a change with none, and a name longer than a row holds is cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"file_change\",";
+    const cases = [_]struct { base: []const u8 = "", span: []const u8, want: []const u8 }{
+        // `/w/\xff\p`, as a writer of JSON puts bytes that are not UTF-8.
+        .{ .span = "\"op\":\"create\",\"path\":[47,119,47,255,92,112],\"size\":4", .want = "+/w/\\xff\\\\p null 4;" },
+        .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"unlink\",\"path\":[47,254],\"size\":0", .want = "-/\\xfe 1 null;" },
+        .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"rename\",\"path\":\"/b\",\"old_path\":[47,254],\"size\":1", .want = "-/\\xfe 1 null;+/b null 1;" },
+        // A control character of such a name, and an invisible one, U+202E.
+        .{ .span = "\"op\":\"create\",\"path\":[47,10,226,128,174,255],\"size\":4", .want = "+/\n\u{202e}\\xff null 4;" },
+        // Not the bytes of a name: none, a number past a byte, a mix, nothing.
+        .{ .span = "\"op\":\"create\",\"path\":[47,256],\"ino\":12,\"size\":4", .want = "~<inode 12> null null;" },
+        .{ .span = "\"op\":\"unlink\",\"path\":[47,\"a\"]", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"create\",\"path\":7", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"create\",\"path\":[]", .want = "~<no name> null null;" },
+        .{ .span = "\"op\":\"write\"", .want = "~<no name> null null;" },
+        .{ .span = "\"path\":\"/a\",\"size\":3", .want = "~/a null 3;" },
+        // A block no file owns is no change of a file.
+        .{ .span = "\"op\":\"unowned\",\"size\":0", .want = "" },
+    };
+    for (cases) |c| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        defer fold.deinit();
+        if (c.base.len > 0) {
+            const lines = try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, c.base, "}" }));
+            try fold.before(&lines[0]);
+        }
+        const lines = try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, c.span, "}" }));
+        try fold.inSpan(&lines[0]);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, in the span: {s}\n", .{ c.base, c.span });
+            return err;
+        };
+    }
+
+    // Through the engine: a path longer than a row's text, and a value in the bytes of a name.
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    var h = try openForReads(e, std.testing.allocator, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        std.testing.allocator.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    var long_list: std.ArrayList(u8) = .empty;
+    try long_list.append(arena, '/');
+    for (0..800) |_| try long_list.appendSlice(arena, "d\u{e9}");
+    const long = long_list.items;
+    const scope = try e.rt.recording.scopeFor(1);
+    const tap: recorder.Source = .{ .outside_fact = .disk_tap };
+    try scope.append(1_800_000_000_000_000_000, "file_change", tap, RawFields{ .text = try std.fmt.allocPrint(arena, "op=\"create\";path=\"{s}\";size=1", .{long}) });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const first: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } };
+    try expectReply(try e.answerFor(&first, api.version));
+    const rows = e.reply.read.checkpoints_diff.rows.constSlice();
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const shown = rows[0].path.slice();
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\u{2026}"));
+    try std.testing.expect(std.mem.startsWith(u8, long, shown[0 .. shown.len - "\u{2026}".len]));
+    try std.testing.expect(shown.len > api.Path.capacity - 4 and std.unicode.utf8ValidateSlice(shown));
+
+    // `/s3cret-value\xff`.
+    try e.rt.vault.putSearched(@fromBackingInt(91), "s3cret-value");
+    try scope.append(1_800_000_000_000_000_000, "file_change", tap, RawFields{ .text = "op=\"create\";path=[47,115,51,99,114,101,116,45,118,97,108,117,101,255];size=1" });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(3), .after = null } } }, api.version));
+    const placeholder = api.placeholder(@fromBackingInt(91));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "/{s}\\xff", .{placeholder.slice()}), e.reply.read.checkpoints_diff.rows.items[0].path.slice());
+}
+
+test "a secret's value in a name held as its bytes is taken out of every answer, and one in a text refuses it" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    e.opts.out_queue_max = 4 << 20;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    const at = 1_800_000_000_000_000_000;
+    // The value and a byte that is no character, then many of them in lines whose name is far
+    // longer as text than as a list: past what one page of the record holds.
+    const numbers = "115,51,99,114,101,116,45,118,97,108,117,101";
+    try scope.append(at, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = "op=\"create\";path=[47," ++ numbers ++ ",255];size=1" });
+    try scope.append(at, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = "host=[" ++ numbers ++ ",255];bytes_out=7;bytes_in=8" });
+    var odd: std.ArrayList(u8) = .empty;
+    for (0..400) |_| try odd.appendSlice(arena, "254,1,");
+    for (0..90) |i| try scope.append(at, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.allocPrint(arena, "op=\"create\";path=[47,{s}{d},{s}];size=1", .{ odd.items, i + 1, numbers }) });
+    const last_clean = scope.next_seq - 1;
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try scope.append(at, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = "op=\"create\";path=\"/s3cret-value\";size=1" });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    // The value of a secret that the search of the record did not find when it was added.
+    try e.rt.vault.putSearched(@fromBackingInt(91), "s3cret-value");
+    const held = api.placeholder(@fromBackingInt(91));
+    const placeholder = held.slice();
+
+    const Check = struct {
+        fn clean(text: []const u8, want: []const u8) !void {
+            try std.testing.expect(std.mem.indexOf(u8, text, "s3cret-value") == null);
+            try std.testing.expect(std.mem.indexOf(u8, text, numbers) == null);
+            std.testing.expect(std.mem.indexOf(u8, text, want) != null) catch |err| {
+                std.debug.print("no {s} in {s}\n", .{ want, text[0..@min(text.len, 3000)] });
+                return err;
+            };
+        }
+    };
+    // The record, page by page, up to the second checkpoint: every line once.
+    var after: ?u64 = null;
+    var next: u64 = 1;
+    var pages: usize = 0;
+    while (next <= last_clean) : (pages += 1) {
+        try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = @intCast(last_clean + 1 - next), .after_seq = after } } }, api.version));
+        const page = &e.reply.read.record_query;
+        const text = page.lines.slice();
+        try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
+        for (try receipts.parseLines(arena, text)) |*l| {
+            try std.testing.expectEqual(next, l.seq);
+            next += 1;
+        }
+        if (after == null) try Check.clean(text, try std.fmt.allocPrint(arena, "\"path\":\"/{s}\\\\xff\",\"path_escaped\":true,\"size\":1}}", .{placeholder}));
+        try Check.clean(text, placeholder);
+        after = page.next_seq orelse break;
+        try std.testing.expectEqual(next - 1, after.?);
+    }
+    try std.testing.expectEqual(last_clean + 1, next);
+    try std.testing.expect(pages > 2);
+
+    // The receipt of the two checkpoints, its facts and every form of its export.
+    const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(2) };
+    try expectReply(try e.answerFor(&.{ .receipts = .{ .get = by_id } }, api.version));
+    try Check.clean(e.reply.read.receipts_get.facts.items[0].text.slice(), placeholder);
+    for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| for ([_]bool{ false, true }) |whole| {
+        const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = by_id, .format = format, .include_record = whole, .include_diffs = whole, .dest_path = null } } });
+        defer gpa.free(bytes);
+        try Check.clean(bytes, switch (format) {
+            .markdown => try std.fmt.allocPrint(arena, "| `{s}\\xff` (escaped) | 7 | 8 |", .{placeholder}),
+            .jsonl, .bundle => try std.fmt.allocPrint(arena, "{{\"host\":\"{s}\\\\xff\",\"host_escaped\":true,\"bytes_out\":7,\"bytes_in\":8}}", .{placeholder}),
+        });
+    };
+    try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\\xff (escaped)", .{placeholder}), e.reply.read.network_list_hosts.seen.items[0].slice());
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+    for (e.reply.read.checkpoints_diff.rows.constSlice()) |*row| try std.testing.expect(std.mem.indexOf(u8, row.path.slice(), "s3cret-value") == null);
+
+    // The line that holds it as text.
+    const third: api.ReceiptGet = .{ .by_id = @fromBackingInt(3) };
+    for (&[_]api.ReadCall{
+        .{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = last_clean } } },
+        .{ .receipts = .{ .get = third } },
+        .{ .receipts = .{ .@"export" = .{ .target = third, .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } },
+        .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(3), .after = null } } },
+    }) |*call| {
+        try expectReply(try e.answerFor(call, api.version));
+        try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    }
+}
+
+test "no answer says whether a cut name ends in a part of a secret's value: names with each next letter of it read the same but for the letter" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    e.opts.out_queue_max = 4 << 20;
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const value = "ghp_x7Kq92LmZa4RtQ0v";
+    try e.rt.vault.putSearched(@fromBackingInt(91), value);
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const scope = try e.rt.recording.scopeFor(1);
+    {
+        const cs = Engine.recordCounts(e, 1).?;
+        try cs.hello(tap, 9, 1, null, 0);
+        try cs.hello(boundary, 9, 1, null, 0);
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    var n: u64 = 0;
+    // What is known of it, a letter more each time: as far as all but its last. In each way a
+    // name is written, and as its base64 begins.
+    var base_buf: [64]u8 = undefined;
+    const base = std.base64.standard.Encoder.encode(&base_buf, value);
+    for ([_]struct { known: []const u8, how: enum { text, escaped, list } }{
+        .{ .known = value[0..4], .how = .text },
+        .{ .known = value[0..11], .how = .escaped },
+        .{ .known = value[0..18], .how = .list },
+        .{ .known = base[0..9], .how = .text },
+    }, 1..) |turn, taken| {
+        const before = scope.next_seq - 1;
+        for (letters) |letter| {
+            n += 1;
+            const start: []const u8 = switch (turn.how) {
+                .text => "/t/",
+                .escaped, .list => "/t\xff/",
+            };
+            const path = try namedField(arena, "path", try std.mem.concat(arena, u8, &.{ start, turn.known, &.{letter} }), turn.how == .list);
+            const host = try namedField(arena, "host", try std.mem.concat(arena, u8, &.{ start, turn.known, &.{letter} }), turn.how == .list);
+            const cs = Engine.recordCounts(e, 1).?;
+            try cs.line(tap, 1, n, "file_change", try std.fmt.allocPrint(arena, "{{\"op\":\"create\",{s},\"path_cut\":true,\"path_bytes\":9000,\"size\":1}}", .{path}), 0);
+            try cs.line(boundary, 2, n, "host_reached", try std.fmt.allocPrint(arena, "{{{s},\"host_cut\":true,\"host_bytes\":9000,\"bytes_out\":1,\"bytes_in\":1}}", .{host}), 0);
+        }
+        e.records.flushCounts(1, 0);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+        // Every answer, read as whoever tries the letters reads it: with each letter tried written
+        // `?` at the end of its name, all names are one.
+        var texts: std.ArrayList(u8) = .empty;
+        var after: ?u64 = before;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = after } } }, api.version));
+            try texts.appendSlice(arena, e.reply.read.record_query.lines.slice());
+            after = e.reply.read.record_query.next_seq orelse break;
+        }
+        const receipt: api.ReceiptGet = .{ .by_id = @fromBackingInt(taken + 1) };
+        for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+            const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = receipt, .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+            defer gpa.free(bytes);
+            try texts.appendSlice(arena, bytes);
+        }
+        var row: ?u32 = null;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(taken), .to = @fromBackingInt(taken + 1), .after = row } } }, api.version));
+            for (e.reply.read.checkpoints_diff.rows.constSlice()) |*one| try texts.print(arena, "{s}\n", .{one.path.slice()});
+            row = e.reply.read.checkpoints_diff.next orelse break;
+        }
+        try std.testing.expect(std.mem.indexOf(u8, texts.items, "ravine-secret-") == null);
+        const times = std.mem.count(u8, texts.items, try std.fmt.allocPrint(arena, "{s}{c}", .{ turn.known, letters[0] }));
+        try std.testing.expect(times >= 8 or turn.how == .list);
+        for (letters) |letter| {
+            try std.testing.expectEqual(times, std.mem.count(u8, texts.items, try std.fmt.allocPrint(arena, "{s}{c}", .{ turn.known, letter })));
+        }
+    }
+}
+
+test "a file made by an older helper and removed by a newer one is gone from a diff, though its name holds a secret's value" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // `/hunter2-x\xff`, stored as its bytes by an engine that left them.
+    try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = "op=\"create\";path=[47,104,117,110,116,101,114,50,45,120,255];size=4" });
+    try e.rt.vault.putSearched(@fromBackingInt(91), "hunter2-x");
+    const cs = Engine.recordCounts(e, 1).?;
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    try cs.hello(tap, 9, 1, null, 0);
+    try cs.line(tap, 1, 1, "file_change", "{\"op\":\"unlink\",\"path\":\"/hunter2-x\\\\xff\",\"path_escaped\":true,\"size\":0}", 0);
+    e.records.flushCounts(1, 0);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+    try std.testing.expectEqual(@as(usize, 0), e.reply.read.checkpoints_diff.rows.len);
+}
+
+test "an export stays JSON where a value is taken out of a text longer than what is searched at once" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.out_queue_max = 16 << 20;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // Backslashes, two letters each as JSON writes them, then a text that spells the value only as
+    // Markdown writes it, `\u003c5tok-secret`: with every number of letters after it, so that what is
+    // held is written out up to each place in the pairs.
+    const pairs: [26_000]u8 = @splat('\\');
+    for (0..24) |i| {
+        const fields = try std.fmt.allocPrint(arena, "op=\"create\";path=\"/{s}/{s}<5tok-secret{s}\";size=1", .{ "abc"[0 .. i % 4], &pairs, "xyz"[0 .. i / 4 % 4] });
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = fields });
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try e.rt.vault.putSearched(@fromBackingInt(91), "c5tok-secret");
+    const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "c5tok-secret") == null);
+    var blocks: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var in_block = false;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_block = !in_block;
+            continue;
+        }
+        if (!in_block) continue;
+        blocks += 1;
+        _ = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| {
+            std.debug.print("line {d} of the blocks is no JSON\n", .{blocks});
+            return err;
+        };
+    }
+    try std.testing.expect(blocks > 24);
+    try std.testing.expect(std.mem.count(u8, bytes, "ravine-secret-") >= 3 * 24);
+}
+
+test "a list of hosts and a diff are answered whatever secret there is, one of a single letter too" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "e", "(", "2", "\\", "x", "f", "s", "-", "0", "\u{2026}", "escaped", " " }) |value| {
+        errdefer std.debug.print("value {s}\n", .{value});
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.opts.driver.supports_diff = true;
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const scope = try e.rt.recording.scopeFor(1);
+        // Names held as their bytes, two of them reading alike once each is escaped.
+        for ([_][]const u8{ "104,255,255", "104,255,254", "104,255", "254" }) |list| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.bufPrint(&buf, "host=[{s}]", .{list}) });
+        }
+        for ([_][]const u8{ "[47,104,255]", "[47,104,92,120,102,102]", "[47,255,104]", "[47,255,103]" }) |list| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.bufPrint(&buf, "op=\"create\";path={s};size=1", .{list}) });
+        }
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        try e.rt.vault.putSearched(@fromBackingInt(91), value);
+        try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
+        const seen = e.reply.read.network_list_hosts.seen.constSlice();
+        try std.testing.expect(seen.len > 0);
+        // A placeholder that holds the value is searched again: a name of many stays of a size to answer.
+        const many = try gpa.alloc(u8, 300 * value.len);
+        defer gpa.free(many);
+        for (many, 0..) |*b, at| b.* = value[at % value.len];
+        const guarded = e.guard().?;
+        const left = (try guarded.clean(many, .{})).?;
+        defer gpa.free(left);
+        try std.testing.expect(!guarded.finds(left) and left.len < 512 << 10);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+        switch (e.reply.read) {
+            .checkpoints_diff => |*page| try std.testing.expectEqual(@as(usize, 4), page.rows.len),
+            // The word is one of the lines' own, as their check has always had it.
+            .refused => |code| try std.testing.expectEqual(api.ErrorCode.not_allowed, code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "a name cut to fit is cut between its escapes, never in one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each of its bytes takes two or four letters: whatever the room, what is shown reads back.
+    for ([_][]const u8{ "\xff", "\\\xff", "\\\\\xff", "a\xfe\\\u{e9}" }) |part| for (40..60) |max| {
+        const key = try std.mem.concat(arena, u8, &@as([64][]const u8, @splat(part)));
+        var names: Engine.Names = .{ .arena = arena, .guard = null, .max = max };
+        const text = try names.give(&try recorder.named.shown(arena, key), true);
+        const end = "\u{2026} (escaped)";
+        try std.testing.expect(text.len <= max and text.len + 4 > max);
+        try std.testing.expect(std.mem.endsWith(u8, text, end));
+        try std.testing.expect(recorder.named.isEscaped(text[0 .. text.len - end.len]));
+    };
+}
+
+test "a host whose shown name is longer than the list holds is in the list, cut" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // 60 bytes that are no characters, 61, two of 70 that begin alike, and a text of 300.
+    for ([_]struct { usize, u8 }{ .{ 60, 255 }, .{ 61, 255 }, .{ 70, 255 }, .{ 70, 254 } }) |host| {
+        var list: std.ArrayList(u8) = .empty;
+        for (0..host[0] - 1) |_| try list.appendSlice(arena, "255,");
+        try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.allocPrint(arena, "host=[{s}{d}]", .{ list.items, host[1] }) });
+    }
+    const long: [300]u8 = @splat('a');
+    try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.allocPrint(arena, "host=\"{s}\"", .{&long}) });
+    try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = @fromBackingInt(1) } } }, api.version));
+    const seen = e.reply.read.network_list_hosts.seen.constSlice();
+    try std.testing.expectEqual(@as(usize, 5), seen.len);
+    try std.testing.expect(std.mem.endsWith(u8, seen[0].slice(), "\\xff (escaped)"));
+    for (seen[1..4], [_][]const u8{ "\u{2026} (escaped)", "\u{2026} (escaped, 2)", "\u{2026} (escaped, 3)" }) |*host, end| {
+        try std.testing.expect(std.mem.startsWith(u8, host.slice(), "\\xff\\xff") and std.mem.endsWith(u8, host.slice(), end));
+    }
+    try std.testing.expect(std.mem.endsWith(u8, seen[4].slice(), "a\u{2026}"));
+}
+
+test "an export of a record costs no more memory where a secret's value is a word of the engine's own than where it is nowhere" {
+    const gpa = std.testing.allocator;
+    var used: [2]struct { calls: usize, bytes: usize } = undefined;
+    var sizes: [2]usize = undefined;
+    for ([_][]const u8{ "nowhere-in-it", "computer" }, &used, &sizes) |last, *u, *size| {
+        var counting: std.testing.FailingAllocator = .init(gpa, .{});
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReadsWith(e, gpa, counting.allocator(), &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const scope = try e.rt.recording.scopeFor(1);
+        for (0..200) |i| {
+            var buf: [96]u8 = undefined;
+            try scope.append(1_800_000_000_000_000_000, "tool_call", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.bufPrint(&buf, "tool=\"bash\";command=\"make -j{d}\";ok=true", .{i}) });
+        }
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        for (0..49) |i| {
+            var buf: [32]u8 = undefined;
+            try e.rt.vault.putSearched(@fromBackingInt(100 + i), try std.fmt.bufPrint(&buf, "a-secret-of-{d}-letters", .{i}));
+        }
+        try e.rt.vault.putSearched(@fromBackingInt(200), last);
+        sim.mkdirDurable("/out");
+        const calls = counting.allocations;
+        const bytes = counting.allocated_bytes;
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .jsonl, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out/r.jsonl") } } }, api.version));
+        try std.testing.expect(e.reply.read == .receipts_export);
+        u.* = .{ .calls = counting.allocations - calls, .bytes = counting.allocated_bytes - bytes };
+        const text = sim.contents("/out/r.jsonl").?;
+        size.* = text.len;
+        try std.testing.expect(std.mem.count(u8, text, "\"computer\"") >= 2 * 200);
+    }
+    try std.testing.expectEqual(sizes[0], sizes[1]);
+    try std.testing.expect(used[1].calls <= 3 * used[0].calls and used[1].bytes <= 3 * used[0].bytes);
+}
+
+/// The ways a program may spell a value it knows in the name of a file or a host, as bytes: some
+/// hold it, some only spell it once they are written.
+fn spelled(arena: std.mem.Allocator, r: std.Random, value: []const u8, secret: api.SecretId) ![]const u8 {
+    const hex = "0123456789abcdef";
+    var forms: secret_vault.Forms = undefined;
+    forms.fill(value);
+    defer forms.wipe();
+    // The value, or its base64, or as JSON writes it.
+    const form = try arena.dupe(u8, forms.slices()[r.uintLessThan(usize, 6)]);
+    const bad = "\xc0\xfe\xff\x80\xe9"[r.uintLessThan(usize, 5)];
+    return switch (r.uintLessThan(u8, 13)) {
+        0 => form,
+        1 => std.mem.concat(arena, u8, &.{ form, &.{bad} }),
+        2 => std.mem.concat(arena, u8, &.{ form[0 .. form.len / 2], &.{bad}, form[form.len / 2 ..] }),
+        // The letters an escape ends with begin it: `\xfe`, a line's end, `\u202e`, `\u003c`, `\u007c`.
+        3 => blk: {
+            const digit = std.mem.indexOfScalar(u8, hex, form[0]) orelse break :blk form[1..];
+            break :blk std.mem.concat(arena, u8, &.{ value, &.{0xf0 | @as(u8, @intCast(digit))}, form[1..] });
+        },
+        4 => std.mem.concat(arena, u8, &.{ "\n", form[1..], &.{bad} }),
+        5 => std.mem.concat(arena, u8, &.{ "\u{202e}", form[1..] }),
+        6 => std.mem.concat(arena, u8, &.{ "<", form[1..] }),
+        7 => std.mem.concat(arena, u8, &.{ "|", form[1..], &.{bad} }),
+        // What is left once it is taken out goes on from the placeholder's end.
+        8 => blk: {
+            const placeholder = api.placeholder(secret);
+            const end = placeholder.slice();
+            var n: usize = @min(end.len, value.len - 1);
+            while (n > 0 and !std.mem.endsWith(u8, end, value[0..n])) n -= 1;
+            break :blk std.mem.concat(arena, u8, &.{ value, value[n..], value[n..], value[n..], &.{bad} });
+        },
+        9 => std.mem.concat(arena, u8, &.{ form, form, "\\", form }),
+        10 => std.fmt.allocPrint(arena, "{x}", .{value}),
+        11 => blk: {
+            // As an escaped name writes it.
+            var out: std.ArrayList(u8) = .empty;
+            for (value) |b| if (b == '\\') try out.appendSlice(arena, "\\\\") else if (b >= 0x80) try out.print(arena, "\\x{x:0>2}", .{b}) else try out.append(arena, b);
+            break :blk out.items;
+        },
+        else => blk: {
+            const any = try arena.alloc(u8, r.intRangeAtMost(usize, 1, 40));
+            for (any) |*b| b.* = if (r.boolean()) r.intRangeAtMost(u8, 1, 255) else form[r.uintLessThan(usize, form.len)];
+            break :blk any;
+        },
+    };
+}
+
+/// The fields of a line that holds the name `bytes` as `field`: as the list of its bytes, or as
+/// text, escaped when it is none, as an older helper and a newer one write it.
+fn namedField(arena: std.mem.Allocator, field: []const u8, bytes: []const u8, as_list: bool) ![]const u8 {
+    if (as_list) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "\"{s}\":[", .{field});
+        for (bytes, 0..) |b, i| try out.print(arena, "{s}{d}", .{ if (i == 0) "" else ",", b });
+        try out.append(arena, ']');
+        return out.items;
+    }
+    if (std.unicode.utf8ValidateSlice(bytes)) return std.fmt.allocPrint(arena, "\"{s}\":{f}", .{ field, std.json.fmt(bytes, .{}) });
+    var text: std.ArrayList(u8) = .empty;
+    var it: io.printable.Iterator = .{ .bytes = bytes };
+    while (it.next()) |item| switch (item) {
+        .byte => |b| try text.print(arena, "\\x{x:0>2}", .{b}),
+        .char => |c| try text.appendSlice(arena, if (c.cp == '\\') "\\\\" else c.bytes),
+    };
+    return std.fmt.allocPrint(arena, "\"{s}\":{f},\"{s}_escaped\":true", .{ field, std.json.fmt(text.items, .{}), field });
+}
+
+test "no name a program chooses puts a secret's value in the record, a page, a diff, a receipt or an export, in any form it is searched in, and none refuses one" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x5ea4c4);
+    const r = prng.random();
+    // Hex letters and others to begin with, a quote and a backslash, a byte that is no character,
+    // the end of a placeholder, the words an export puts after a name; then random ones.
+    const fixed = [_][]const u8{ "e5tok-secret", "c5tok-secret", "n5tok-secret", "xfe-tok-secret", "u202e-token", "a\"b\\c-token", "tok\xfe\\srv\xff", "\\\\srv-token", "5b-token-of-it", "\\xff (escaped", "\\xff` (escaped)", "hunter2-hunter2" };
+    for (0..30) |round| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const value = if (round < fixed.len) fixed[round] else blk: {
+            const v = try arena.alloc(u8, r.intRangeAtMost(usize, 8, 24));
+            for (v) |*b| b.* = "0123456789abcdefnrtux\\\"'<|`-_ZQ\xfe\xff"[r.uintLessThan(usize, 34)];
+            break :blk v;
+        };
+        errdefer std.debug.print("round {d}, value {f}\n", .{ round, std.ascii.hexEscape(value, .lower) });
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.opts.driver.supports_diff = true;
+        e.opts.out_queue_max = 4 << 20;
+        var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+        e.records = &records;
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const secret: api.SecretId = @fromBackingInt(91);
+        const scope = try e.rt.recording.scopeFor(1);
+        const before = scope.next_seq - 1;
+        // Lines written before the value is known, whose texts do not hold it; then others through
+        // the recorder, which takes it out.
+        const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+        const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+        const known_from = 12;
+        var forms: secret_vault.Forms = undefined;
+        forms.fill(value);
+        defer forms.wipe();
+        var counted: u64 = 0;
+        for (0..30) |i| {
+            const bytes = try spelled(arena, r, value, secret);
+            const known = i >= known_from;
+            if (i == known_from) {
+                try e.rt.vault.putSearched(secret, value);
+                const cs = Engine.recordCounts(e, 1).?;
+                try cs.hello(tap, 9, 1, null, 0);
+                try cs.hello(boundary, 9, 1, null, 0);
+            }
+            const path = try std.mem.concat(arena, u8, &.{ "/", bytes });
+            const path_field = try namedField(arena, "path", path, !known or r.boolean());
+            const host_field = try namedField(arena, "host", bytes, !known or r.boolean());
+            if (known) {
+                counted += 1;
+                const cs = Engine.recordCounts(e, 1).?;
+                try cs.line(tap, 1, counted, "file_change", try std.fmt.allocPrint(arena, "{{\"op\":\"create\",{s},\"size\":1}}", .{path_field}), 0);
+                try cs.line(boundary, 2, counted, "host_reached", try std.fmt.allocPrint(arena, "{{{s},\"bytes_out\":7,\"bytes_in\":8}}", .{host_field}), 0);
+                try std.testing.expectEqual(@as(u64, 0), cs.violations);
+            } else {
+                const Whole = struct {
+                    text: []const u8,
+                    pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                        try jw.objectField("op");
+                        try jw.write("create");
+                        try jw.writer.writeByte(',');
+                        try jw.writer.writeAll(f.text);
+                    }
+                };
+                try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Whole{ .text = path_field });
+                try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, Whole{ .text = host_field });
+            }
+        }
+        e.records.flushCounts(1, 0);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+        const Check = struct {
+            fn clean(f: *const secret_vault.Forms, what: []const u8, text: []const u8) !void {
+                if (!f.foundIn(text)) return;
+                std.debug.print("{s} holds it: {s}\n", .{ what, text[0..@min(text.len, 6000)] });
+                return error.TestUnexpectedResult;
+            }
+
+            fn cleanJson(f: *const secret_vault.Forms, a: std.mem.Allocator, what: []const u8, text: []const u8) !void {
+                try clean(f, what, text);
+                var lines = std.mem.tokenizeScalar(u8, text, '\n');
+                while (lines.next()) |line| try cleanValue(f, what, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+            }
+
+            fn cleanValue(f: *const secret_vault.Forms, what: []const u8, v: std.json.Value) !void {
+                switch (v) {
+                    .string => |s| if (recorder.search.textHolds(s, f, secret_vault.Forms.foundIn)) return clean(f, what, s),
+                    .array => |a| {
+                        for (a.items) |item| try cleanValue(f, what, item);
+                    },
+                    .object => |o| for (o.values()) |item| try cleanValue(f, what, item),
+                    .null, .bool, .integer, .float, .number_string => {},
+                }
+            }
+        };
+        // The record: what the recorder wrote with the value known, then every page.
+        var stored: std.ArrayList(u8) = .empty;
+        _ = try scope.query(arena, .{ .after_seq = before + 2 * known_from }, &stored);
+        try Check.cleanJson(&forms, arena, "the record", stored.items);
+        var after: ?u64 = before;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = after } } }, api.version));
+            try Check.cleanJson(&forms, arena, "a page", e.reply.read.record_query.lines.slice());
+            after = e.reply.read.record_query.next_seq orelse break;
+        }
+        const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(2) };
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .get = by_id } }, api.version));
+        for (e.reply.read.receipts_get.facts.constSlice()) |*fact| try Check.clean(&forms, "a fact", fact.text.slice());
+        for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+            const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = by_id, .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+            defer gpa.free(bytes);
+            switch (format) {
+                .markdown => try Check.clean(&forms, "Markdown", bytes),
+                .jsonl, .bundle => try Check.cleanJson(&forms, arena, "JSON", bytes),
+            }
+        }
+        sim.mkdirDurable("/out");
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = by_id, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out/b") } } }, api.version));
+        try Check.clean(&forms, "a bundle's Markdown", sim.contents("/out/b/receipt.md").?);
+        try Check.cleanJson(&forms, arena, "a bundle's record", sim.contents("/out/b/record.jsonl").?);
+        try Check.cleanJson(&forms, arena, "a bundle's diffs", sim.contents("/out/b/diffs.json").?);
+        var row: ?u32 = null;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = row } } }, api.version));
+            for (e.reply.read.checkpoints_diff.rows.constSlice()) |*one| {
+                try Check.clean(&forms, "a row", one.path.slice());
+                try std.testing.expect(!(try seen.getOrPut(arena, try arena.dupe(u8, one.path.slice()))).found_existing);
+            }
+            row = e.reply.read.checkpoints_diff.next orelse break;
+        }
+        try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
+        for (e.reply.read.network_list_hosts.seen.constSlice()) |*host| try Check.clean(&forms, "a host", host.slice());
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } }, api.version));
+    }
+}
+
+test "two names are one file of a diff only when their bytes are: an escaped name is never the text that spells it, and a cut one is known by its digest" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"file_change\",";
+    // The file named by the four characters `\xff`, the one named by the byte, as an older helper
+    // writes it and as one that escapes it does.
+    const text = "\"path\":\"/w/\\\\xff\"";
+    const list = "\"path\":[47,119,47,255]";
+    const escaped = "\"path\":\"/w/\\\\xff\",\"path_escaped\":true";
+    const create = "\"op\":\"create\",";
+    const unlink = "\"op\":\"unlink\",";
+    const cut = "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9000";
+    const Case = struct { before: []const []const u8 = &.{}, span: []const []const u8, want: []const u8 };
+    var cases: std.ArrayList(Case) = .empty;
+    for ([_][]const u8{ list, escaped }) |bytes| {
+        const made = try std.mem.concat(arena, u8, &.{ create, bytes, ",\"size\":4" });
+        const gone = try std.mem.concat(arena, u8, &.{ unlink, bytes, ",\"size\":0" });
+        const text_made = create ++ text ++ ",\"size\":3";
+        try cases.appendSlice(arena, &.{
+            // The four histories of a file and of one that looks like it.
+            .{ .span = try arena.dupe([]const u8, &.{ text_made, made, gone }), .want = "+/w/\\xff null 3;" },
+            .{ .before = try arena.dupe([]const u8, &.{text_made}), .span = try arena.dupe([]const u8, &.{ made, gone }), .want = "" },
+            .{ .before = try arena.dupe([]const u8, &.{text_made}), .span = try arena.dupe([]const u8, &.{made}), .want = "+/w/\\xff null 4;" },
+            .{ .span = try arena.dupe([]const u8, &.{ made, text_made }), .want = "+/w/\\xff null 3;+/w/\\xff (escaped) null 4;" },
+            // And the other way: the text made and taken away hides nothing.
+            .{ .span = try arena.dupe([]const u8, &.{ made, text_made, unlink ++ text ++ ",\"size\":0" }), .want = "+/w/\\xff null 4;" },
+        });
+    }
+    try cases.appendSlice(arena, &.{
+        // An older helper's name and a newer one's are one name.
+        .{ .before = &.{create ++ list ++ ",\"size\":4"}, .span = &.{"\"op\":\"write\"," ++ escaped ++ ",\"size\":5"}, .want = "~/w/\\xff 4 5;" },
+        .{ .before = &.{create ++ escaped ++ ",\"size\":4"}, .span = &.{"\"op\":\"rename\",\"path\":\"/b\",\"old_path\":[47,119,47,255],\"size\":4"}, .want = "+/b null 4;-/w/\\xff 4 null;" },
+        // A backslash is written twice in an escaped name.
+        .{ .before = &.{create ++ "\"path\":[47,92,255],\"size\":4"}, .span = &.{unlink ++ "\"path\":\"/\\\\\\\\\\\\xff\",\"path_escaped\":true,\"size\":0"}, .want = "-/\\\\\\xff 4 null;" },
+        // Said to be escaped, and not as a name is: a name of its own.
+        .{ .span = &.{ create ++ "\"path\":\"/w/\\\\q\",\"path_escaped\":true,\"size\":4", create ++ "\"path\":\"/w/\\\\q\",\"size\":3" }, .want = "+/w/\\q null 3;+/w/\\q (escaped) null 4;" },
+        // A name that is the text another is given with its note.
+        .{ .span = &.{ create ++ list ++ ",\"size\":4", create ++ text ++ ",\"size\":3", create ++ "\"path\":\"/w/\\\\xff (escaped)\",\"size\":5" }, .want = "+/w/\\xff null 3;+/w/\\xff (escaped, 2) null 4;+/w/\\xff (escaped) null 5;" },
+        .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", create ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":5", create ++ "\"path\":\"/long\u{2026} (00112233aabbccdd)\",\"size\":6" }, .want = "+/long\u{2026} (00112233aabbccdd, 2) null 4;+/long\u{2026} (ffeeddcc00112233) null 5;+/long\u{2026} (00112233aabbccdd) null 6;" },
+        // Cut names that say they are escaped and are not written so, as one a value was taken from
+        // in the middle of an escape: their lengths and digests tell them apart all the same.
+        .{ .span = &.{ create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"path_cut\":true,\"path_bytes\":5000,\"path_digest\":\"00112233aabbccdd\",\"size\":4", create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"path_cut\":true,\"path_bytes\":5000,\"path_digest\":\"ffeeddcc00112233\",\"size\":5", create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"size\":6" }, .want = "+/caf\\PLACE null 6;+/caf\\PLACE\u{2026} (00112233aabbccdd, escaped) null 4;+/caf\\PLACE\u{2026} (ffeeddcc00112233, escaped) null 5;" },
+        // Two paths cut alike, of one length: the digest tells them apart, and says a third line
+        // is of the first.
+        .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", unlink ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":0", "\"op\":\"write\"," ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":7" }, .want = "+/long\u{2026} (00112233aabbccdd) null 7;-/long\u{2026} (ffeeddcc00112233) null null;" },
+        // Without one, its length; and a whole path that reads as the cut one is another file.
+        .{ .span = &.{ create ++ cut ++ ",\"size\":4", create ++ "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9001,\"size\":5", create ++ "\"path\":\"/long\",\"size\":6" }, .want = "+/long null 6;+/long\u{2026} null 4;+/long\u{2026} (2) null 5;" },
+    });
+    for (cases.items, 0..) |c, i| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        defer fold.deinit();
+        for (c.before) |fields| try fold.before(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
+        for (c.span) |fields| try fold.inSpan(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("case {d}, first line of the span: {s}\n", .{ i, c.span[0] });
+            return err;
+        };
     }
 }
 
@@ -6836,6 +8418,68 @@ test "a computer's opinions page by page are its file's lines, whatever ends a p
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
 }
 
+test "opinions whose last line was cut short read up to it, page by page, and the line is handed out once it is whole" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const op_path = "/data/computers/c-0000000000000001/opinions.jsonl";
+    const secret = "s3cret-value";
+    try e.rt.vault.put(@fromBackingInt(91), secret);
+    defer e.rt.vault.remove(@fromBackingInt(91));
+
+    const whole = "{\"n\":1}\n{\"n\":2}\n";
+    const last = "{\"n\":3,\"text\":\"ab\"}";
+    var file: [whole.len + last.len + 1]u8 = undefined;
+    @memcpy(file[0..whole.len], whole);
+    @memcpy(file[whole.len..][0..last.len], last);
+    file[whole.len + last.len] = '\n';
+    for (0..last.len + 2) |cut| {
+        sim.writeDurable(op_path, file[0 .. whole.len + cut]);
+        // A line whose newline alone is missing reads whole.
+        const want: []const u8 = if (cut >= last.len) &file else whole;
+        for ([_]?u32{ null, 1, 2 }) |limit| {
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(gpa);
+            var after: ?u64 = null;
+            while (true) {
+                try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = after, .limit = limit } } }, api.version));
+                switch (e.reply.read) {
+                    .record_opinions => |*page| {
+                        try got.appendSlice(gpa, page.lines.slice());
+                        after = page.next_seq orelse break;
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+            try std.testing.expectEqualStrings(want, got.items);
+        }
+    }
+
+    // The same bytes with a line after them are damage, and a whole line that holds a secret's
+    // value is refused with its newline or without.
+    const refused = [_]struct { text: []const u8, code: api.ErrorCode }{
+        .{ .text = whole ++ "{\"n\":3,\"te\n{\"n\":4}\n", .code = .log_damaged },
+        .{ .text = whole ++ "{\"n\":3,\"te\n", .code = .log_damaged },
+        .{ .text = whole ++ "{\"text\":\"" ++ secret ++ "\"}", .code = .not_allowed },
+    };
+    for (refused) |c| {
+        sim.writeDurable(op_path, c.text);
+        try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+        try std.testing.expectEqual(c.code, e.reply.read.refused);
+    }
+}
+
 test "the check of a stored line finds what reading it whole finds, on lines of every shape, with a secret's value anywhere" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -6870,10 +8514,13 @@ test "the check of a stored line finds what reading it whole finds, on lines of 
     };
     const keys = [_][]const u8{ "tool", "host", "state", "checkpoint", "bytes_out", "count", "seq", "text", word, "a\\nb" };
     const values = [_][]const u8{
-        "1",                          "0",                  "-7",                   "1.5e3",                  "null",
-        "true",                       "\"idle\"",           "\"\"",                 number,                   "\"" ++ word ++ "\"",
-        "\"x s3cret\\u002dvalue y\"", "{\"id\":1,\"n\":2}", "[]",                   "[1,\"" ++ word ++ "\"]", "{\"state\":\"" ++ word ++ "\"}",
+        "1",                          "0",                  "-7",                   "1.5e3",                                                "null",
+        "true",                       "\"idle\"",           "\"\"",                 number,                                                 "\"" ++ word ++ "\"",
+        "\"x s3cret\\u002dvalue y\"", "{\"id\":1,\"n\":2}", "[]",                   "[1,\"" ++ word ++ "\"]",                               "{\"state\":\"" ++ word ++ "\"}",
         "{\"name\":[{\"a\":\"b\"}]}", "{\"a\":1,\"a\":2}",  "\"" ++ number ++ "\"",
+            // The bytes of a text: one that holds the value, and one that does not.
+        "[47,115,51,99,114,101,116,45,118,97,108,117,101,255]", "[47,255]",
+        "[1,300]",
     };
     var prng: std.Random.DefaultPrng = .init(5);
     const r = prng.random();
