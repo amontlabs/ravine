@@ -183,8 +183,10 @@ fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Err
             if (refused.said_len != 0) return w.print("Nothing was imported, {s}. {s}", .{ @tagName(refused.refusal.code), refused.said() });
             const r = &refused.refusal;
             try w.print("The engine refused the manifest: {s}", .{@tagName(r.code)});
-            if (r.reason.len > 0) try w.print(", {s}", .{r.reason.slice()});
-            if (r.field.len > 0) try w.print(" at {s}", .{r.field.slice()});
+            if (r.reason.len > 0) try w.writeAll(", ");
+            try text.writeEscaped(w, r.reason.slice());
+            if (r.field.len > 0) try w.writeAll(" at ");
+            try text.writeEscaped(w, r.field.slice());
             try w.print(". {s}", .{failure.aboutCode(r.code)});
         },
         .manifest_unreadable, .digest_not_given => try w.writeAll(failure.about(f.*)),

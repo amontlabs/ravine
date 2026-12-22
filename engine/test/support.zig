@@ -327,6 +327,9 @@ pub const FakeEngine = struct {
     seen: [16][2]u64 = undefined,
     /// Sessions are numbered from 1, in the order of the registers.
     registers_seen: u64 = 0,
+    /// Fills the answer to a read and says true, or false for a read answered with the whole
+    /// state. Without it every read is. Set before any comes, and called on the engine's thread.
+    answer_read: ?*const fn (call: *const api.ReadCall, out: *api.ReplyBody) bool = null,
 
     pub fn start(gpa: std.mem.Allocator, data: [:0]const u8, history: api.HistoryId, follows: []const []const api.EventRecord) !*FakeEngine {
         var run_buf: sys.PathBuf = undefined;
@@ -493,7 +496,16 @@ pub const FakeEngine = struct {
                 const registered: api.Registered = .{ .session = @fromBackingInt(self.registers_seen) };
                 try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &socket.no_nonce, &registered);
             },
-            .read => try self.sendState(fd),
+            .read => {
+                const answer_read = self.answer_read orelse return self.sendState(fd);
+                const read = try self.gpa.create(api.Read);
+                defer self.gpa.destroy(read);
+                try socket.decodeBody(.read, &msg, read);
+                const reply = try self.gpa.create(api.ReplyBody);
+                defer self.gpa.destroy(reply);
+                if (!answer_read(&read.call, reply)) return self.sendState(fd);
+                try socket.sendMessage(fd, self.buf, .reply, 0, msg.header.number, &socket.no_nonce, reply);
+            },
             .request => {
                 const nth = self.requests_seen;
                 self.requests_seen += 1;

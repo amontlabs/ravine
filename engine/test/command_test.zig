@@ -2935,6 +2935,267 @@ fn expectTerminalSafe(out: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+/// What a hostile engine puts in every text it sends: a sequence that clears the screen, the C1
+/// control that begins one, and a character that turns the reading direction around.
+const hostile_word = "\x1b[2J\xc2\x9b\u{202e}";
+
+/// The same in a JSON string, which reads as those characters.
+const hostile_json = "\\u001b[2J\\u009b\\u202e";
+
+/// A value of `T` in which every text is `hostile_word`, every list holds one item and every
+/// optional a value; a union is of its case `nth`, counted round.
+fn hostileSample(comptime T: type, out: *T, nth: usize) void {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId) {
+        out.* = fake_history;
+        return;
+    }
+    if (comptime command.text.isText(T)) {
+        out.* = T.init(io.printable.cut(hostile_word, T.capacity)) catch unreachable;
+        return;
+    }
+    if (comptime command.text.isList(T)) {
+        hostileSample(T.Item, &out.items[0], nth);
+        out.len = 1;
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => out.* = nth % 2 == 1,
+        .int => out.* = 7,
+        .@"enum" => |e| switch (e.mode) {
+            .nonexhaustive => out.* = @fromBackingInt(7),
+            .exhaustive => inline for (e.field_names, 0..) |name, i| {
+                if (i == nth % e.field_names.len) out.* = @field(T, name);
+            },
+        },
+        .optional => |o| {
+            var inner: o.child = undefined;
+            hostileSample(o.child, &inner, nth);
+            out.* = inner;
+        },
+        .array => |arr| for (out) |*item| hostileSample(arr.child, item, nth),
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| hostileSample(F, &@field(out.*, name), nth),
+        .@"union" => |u| inline for (u.field_names, 0..) |name, i| {
+            if (i == nth % u.field_names.len) {
+                var payload: @FieldType(T, name) = undefined;
+                hostileSample(@FieldType(T, name), &payload, nth);
+                out.* = @unionInit(T, name, payload);
+            }
+        },
+        else => @compileError("no sample of " ++ @typeName(T)),
+    }
+}
+
+/// The most cases a union in `T` has: a hostile sample of each case is asked for once.
+fn casesIn(comptime T: type) usize {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId or command.text.isText(T)) return 1;
+    if (command.text.isList(T)) return casesIn(T.Item);
+    return switch (@typeInfo(T)) {
+        .optional => |o| casesIn(o.child),
+        .array => |a| casesIn(a.child),
+        .@"struct" => |s| blk: {
+            var most: usize = 1;
+            for (s.field_types) |F| most = @max(most, casesIn(F));
+            break :blk most;
+        },
+        .@"union" => |u| blk: {
+            var most: usize = u.field_names.len;
+            for (u.field_types) |F| most = @max(most, casesIn(F));
+            break :blk most;
+        },
+        else => 1,
+    };
+}
+
+const fake_history: api.HistoryId = @fromBackingInt(0xfa4e);
+
+/// The case the hostile engine answers with now.
+var hostile_case: std.atomic.Value(usize) = .init(0);
+
+/// The JSON a hostile engine gives for the answers that are JSON: every text it holds is
+/// hostile, in the fields the real engine writes.
+fn hostileText(comptime name: []const u8) []const u8 {
+    const w = hostile_json;
+    if (std.mem.eql(u8, name, "extensions_list")) return "{\"extensions\":[{\"id\":\"" ++ w ++ "\",\"origin\":\"" ++ w ++ "\",\"name\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"installations\":[{\"computer\":7,\"enabled\":true}]}],\"store\":{\"refused\":\"" ++ w ++ "\"}}";
+    if (std.mem.eql(u8, name, "extensions_inspect")) return "{\"id\":\"" ++ w ++ "\",\"grants_text\":\"" ++ w ++ "\\n" ++ w ++ "\\n\",\"files\":[{\"name\":\"" ++ w ++ "\"}],\"plan\":{\"computer\":7,\"hosts_to_allow\":[\"" ++ w ++ "\"],\"hosts_to_read\":[\"" ++ w ++ "\"],\"rules_to_add\":[{\"id\":\"" ++ w ++ "\"}]}}";
+    if (std.mem.eql(u8, name, "panels_list")) return "{\"panels\":[{\"extension\":\"" ++ w ++ "\",\"panel\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"refused\":\"" ++ w ++ "\"}]}";
+    if (std.mem.eql(u8, name, "panels_show")) return "{\"id\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"" ++ w ++ "\",\"value\":\"" ++ w ++ "\"}]},{\"kind\":\"table\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"groups\":1,\"truncated\":false},{\"kind\":\"list\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"seen\":1,\"truncated\":false}]}";
+    // Lines of a record: one whose strings are hostile, and one that is no line at all.
+    if (std.mem.eql(u8, name, "record_query") or std.mem.eql(u8, name, "record_opinions")) return "{\"v\":1,\"seq\":1,\"time\":\"" ++ w ++ "\",\"computer\":\"" ++ w ++ "\",\"source\":{\"inside\":\"" ++ w ++ "\"},\"is\":\"report\",\"kind\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"classifier\":\"" ++ w ++ "\",\"opinion\":{\"" ++ w ++ "\":\"" ++ w ++ "\"}}\n" ++ hostile_word ++ "\n";
+    // An export's text: Markdown.
+    return hostile_word ++ "\n";
+}
+
+/// Answers a read as a hostile engine does: `support.FakeEngine.answer_read`.
+fn answerHostile(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+    const nth = hostile_case.load(.acquire);
+    switch (call.*) {
+        inline else => |*actions, group| switch (actions.*) {
+            inline else => |_, action| {
+                const name = @tagName(group) ++ "_" ++ @tagName(action);
+                // `engine.snapshot` is answered with the whole state.
+                if (comptime !@hasField(api.ReadReply, name)) return false;
+                const T = @FieldType(api.ReadReply, name);
+                out.* = .{ .read = @unionInit(api.ReadReply, name, undefined) };
+                const answer = &@field(out.read, name);
+                if (T == api.Chunk) {
+                    answer.* = .{ .index = 0, .count = 1, .bytes = api.ChunkBytes.init(hostileText(name)) catch unreachable };
+                } else if (T == api.RecordLines) {
+                    answer.* = .{ .lines = @FieldType(T, "lines").init(hostileText(name)) catch unreachable, .next_seq = null };
+                } else {
+                    hostileSample(T, answer, nth);
+                    // One page: a page that names a next one is asked for again.
+                    if (@typeInfo(T) == .@"struct" and @hasField(T, "next")) answer.next = null;
+                    if (T == api.ExportResult) switch (answer.*) {
+                        .text => |*chunk| chunk.* = .{ .index = 0, .count = 1, .bytes = api.ChunkBytes.init(hostileText(name)) catch unreachable },
+                        .written => {},
+                    };
+                }
+                return true;
+            },
+        },
+    }
+}
+
+/// Runs `args` on the hostile engine and holds what it prints to no character a terminal takes
+/// as a command; with `shows`, the hostile text is there, escaped, so the answer was printed.
+fn expectSafeRun(data: []const u8, args: []const []const u8, stdin: []const u8, shows: bool) !void {
+    for ([_]bool{ false, true }) |json| {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, args);
+        if (json) try full.append(gpa, "--json");
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&ends));
+        defer sys.close(ends[0]);
+        try sys.writeAll(ends[1], stdin);
+        sys.close(ends[1]);
+        const ran = try runIn(data, full.items, .{ .stdin = ends[0] });
+        defer ran.deinit();
+        errdefer {
+            for (full.items) |word| std.debug.print("{s} ", .{word});
+            std.debug.print("exits {d}\n", .{ran.code});
+        }
+        try expectTerminalSafe(ran.out);
+        try expectTerminalSafe(ran.err);
+        // As JSON escapes it, or as a sentence does, which an error's JSON line holds too.
+        const shown = for ([_][]const u8{ ran.out, ran.err }) |printed| {
+            if (std.mem.indexOf(u8, printed, "x1b[2J") != null or std.mem.indexOf(u8, printed, "\\u001b[2J") != null) break true;
+        } else false;
+        if (shows and !shown) {
+            std.debug.print("does not print the answer\nstdout:\n{s}\nstderr:\n{s}\n", .{ ran.out, ran.err });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "no text of a hostile engine's answer reaches the terminal raw, whatever the action" {
+    var tmp = try support.TmpDir.make("cmd-hostile-engine");
+    defer tmp.remove();
+    const data = tmp.path();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fake = try support.FakeEngine.start(gpa, data, fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerHostile;
+
+    var raw: usize = 0;
+    inline for (comptime std.enums.values(table.Action)) |action| {
+        const group = comptime @tagName(table.groupOf(action));
+        const s = table.specOf(action);
+        var words: std.ArrayList([]const u8) = .empty;
+        try commandLineOf(a, action, if (s.forms.len == 0) null else s.forms[0], &words);
+        const answer = comptime group ++ "_" ++ table.nameOf(action);
+        if (comptime @hasField(api.ReadReply, answer)) {
+            const T = @FieldType(api.ReadReply, answer);
+            // The manifest comes from standard input: a file named in its place is not there.
+            if (action == .extensions_import) words.items[words.items.len - 1] = "-";
+            const texts = T == api.Chunk or T == api.RecordLines or comptime holdsText(T);
+            for (0..comptime casesIn(T)) |nth| {
+                hostile_case.store(nth, .release);
+                expectSafeRun(data, words.items, "{}", texts) catch |err| switch (err) {
+                    // Each action that prints a text raw is named, not the first alone.
+                    error.TestUnexpectedResult => raw += 1,
+                    else => |e| return e,
+                };
+            }
+        }
+    }
+    hostile_case.store(0, .release);
+
+    // What each accepted call prints, said of a call that prints whatever was accepted.
+    inline for (@typeInfo(api.Accepted).@"union".field_names, 0..) |_, i| {
+        const accepted = try a.create(api.Accepted);
+        hostileSample(api.Accepted, accepted, i);
+        const answers = try a.alloc(support.RequestAnswer, 2);
+        @memset(answers, .{ .reply = .{ .accepted = accepted.* } });
+        fake.mutex.lock();
+        fake.requests = answers;
+        fake.requests_seen = 0;
+        fake.mutex.unlock();
+        try expectSafeRun(data, &.{ "computers", "stop", "7" }, "", false);
+    }
+    try testing.expectEqual(@as(usize, 0), raw);
+}
+
+test "no text of a state, an event or an import's line is printed raw, whatever it holds" {
+    // The client takes no state whose texts break the engine's rules: this holds the printers to
+    // it all the same, on values nothing checked.
+    const Projection = engine.core.projection.Projection;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const state = try gpa.create(Projection);
+    defer gpa.destroy(state);
+    for (0..comptime casesIn(Projection)) |nth| {
+        hostileSample(Projection, state, nth);
+        try command.text.writeFields(gpa, &aw.writer, Projection, state);
+        try command.jsonl.followState(&aw.writer, state);
+        try expectTerminalSafe(aw.written());
+        try expectHolds(aw.written(), "\\x1b[2J");
+        aw.clearRetainingCapacity();
+    }
+    const record = try gpa.create(api.EventRecord);
+    defer gpa.destroy(record);
+    for (0..comptime casesIn(api.EventRecord)) |nth| {
+        hostileSample(api.EventRecord, record, nth);
+        try command.text.writeEvent(&aw.writer, record);
+        try command.jsonl.followEvent(&aw.writer, record);
+        try expectTerminalSafe(aw.written());
+        aw.clearRetainingCapacity();
+    }
+    for (0..comptime casesIn(api.FilesImported)) |nth| {
+        var line: api.FilesImported = undefined;
+        hostileSample(api.FilesImported, &line, nth);
+        try command.text.writeImported(&aw.writer, &line);
+        try command.text.writeImportFailed(&aw.writer, &line);
+        try command.jsonl.line(&aw.writer, api.FilesImported, &line);
+        try expectTerminalSafe(aw.written());
+        aw.clearRetainingCapacity();
+    }
+}
+
+/// Whether a `T` holds a text at any depth.
+fn holdsText(comptime T: type) bool {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId) return false;
+    if (command.text.isText(T)) return true;
+    if (command.text.isList(T)) return holdsText(T.Item);
+    return switch (@typeInfo(T)) {
+        .optional => |o| holdsText(o.child),
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (holdsText(F)) break true;
+        } else false,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (holdsText(F)) break true;
+        } else false,
+        else => false,
+    };
+}
+
 test "a closed standard input is never the engine's socket, and --value-fd is checked before anything is asked" {
     var e: WithReceipts = .{ .tmp = undefined };
     try e.start("cmd-fds");

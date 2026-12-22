@@ -911,7 +911,18 @@ fn parseExtensions(gpa: std.mem.Allocator, got: []const u8) RunError!std.json.Pa
 }
 
 /// Prints one JSON object of the engine's as a line, `v` first.
-fn extensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
+fn extensionsLine(gpa: std.mem.Allocator, w: *Writer, value: *const std.json.Value) (Writer.Error || error{OutOfMemory})!void {
+    var line: Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    writeExtensionsLine(&line.writer, value) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    // Its strings hold what the engine read out of a manifest, and are escaped as every line's.
+    try text.writeLines(w, line.written(), .json);
+}
+
+fn writeExtensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
     try jw.objectField("v");
@@ -920,6 +931,8 @@ fn extensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
         .object => |*o| {
             var it = o.iterator();
             while (it.next()) |entry| {
+                // The line's own version is the first `v`, and the only one.
+                if (std.mem.eql(u8, entry.key_ptr.*, "v")) continue;
                 try jw.objectField(entry.key_ptr.*);
                 try jw.write(entry.value_ptr.*);
             }
@@ -967,10 +980,13 @@ fn extensionsList(s: *Session) RunError!?Failure {
     const all = itemsOf(jsonField(&parsed.value, "extensions"));
     for (all) |*ext| {
         if (s.json) {
-            try extensionsLine(out, ext);
+            try extensionsLine(s.world.gpa, out, ext);
             continue;
         }
-        try out.print("{s}  {s}  {s}", .{ stringOf(jsonField(ext, "id")), stringOf(jsonField(ext, "origin")), stringOf(jsonField(ext, "name")) });
+        inline for (.{ "id", "origin", "name" }, 0..) |name, i| {
+            if (i > 0) try out.writeAll("  ");
+            try text.writeEscaped(out, stringOf(jsonField(ext, name)));
+        }
         const rows = itemsOf(jsonField(ext, "installations"));
         if (rows.len == 0) try out.writeAll("  installed nowhere");
         for (rows, 0..) |*row, i| {
@@ -989,7 +1005,11 @@ fn extensionsList(s: *Session) RunError!?Failure {
     if (!s.json and all.len == 0) try out.print("{s}\n", .{table.specOf(.extensions_list).empty});
     // Imports the engine could not read at its start are not listed: it says why.
     if (jsonField(jsonField(&parsed.value, "store") orelse &parsed.value, "refused")) |why| switch (why.*) {
-        .string => |t| if (!s.json) try s.world.err.print("ravine: the engine could not read the extensions you imported: {s}. Only those Ravine ships are listed.\n", .{t}),
+        .string => |t| if (!s.json) {
+            try s.world.err.writeAll("ravine: the engine could not read the extensions you imported: ");
+            try text.writeEscaped(s.world.err, t);
+            try s.world.err.writeAll(". Only those Ravine ships are listed.\n");
+        },
         .null, .bool, .integer, .float, .number_string, .object, .array => {},
     };
     return null;
@@ -1017,13 +1037,16 @@ fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) Ru
     defer parsed.deinit();
     const out = s.world.out;
     if (s.json) {
-        try extensionsLine(out, &parsed.value);
+        try extensionsLine(s.world.gpa, out, &parsed.value);
         return null;
     }
     // The grants, line for line as the engine renders them.
-    try out.writeAll(stringOf(jsonField(&parsed.value, "grants_text")));
+    try text.writeLines(out, stringOf(jsonField(&parsed.value, "grants_text")), .text);
     try out.writeAll("Files:");
-    for (itemsOf(jsonField(&parsed.value, "files"))) |*f| try out.print(" {s}", .{stringOf(jsonField(f, "name"))});
+    for (itemsOf(jsonField(&parsed.value, "files"))) |*f| {
+        try out.writeAll(" ");
+        try text.writeEscaped(out, stringOf(jsonField(f, "name")));
+    }
     try out.writeAll("\n");
     const plan = jsonField(&parsed.value, "plan") orelse return null;
     switch (plan.*) {
@@ -1039,13 +1062,19 @@ fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) Ru
         const hosts = itemsOf(jsonField(plan, list[0]));
         try out.print(" {s}", .{list[1]});
         if (hosts.len == 0) try out.writeAll(" nothing more");
-        for (hosts, 0..) |*h, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(h) });
+        for (hosts, 0..) |*h, i| {
+            try out.writeAll(if (i == 0) " " else ", ");
+            try text.writeEscaped(out, stringOf(h));
+        }
         try out.writeAll(";");
     }
     const rules = itemsOf(jsonField(plan, "rules_to_add"));
     try out.writeAll(" adds");
     if (rules.len == 0) try out.writeAll(" no rule");
-    for (rules, 0..) |*r, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(jsonField(r, "id")) });
+    for (rules, 0..) |*r, i| {
+        try out.writeAll(if (i == 0) " " else ", ");
+        try text.writeEscaped(out, stringOf(jsonField(r, "id")));
+    }
     try out.writeAll(".\n");
     return null;
 }
@@ -1105,7 +1134,11 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
             };
             // The install shows the grants and their digest before it changes anything
             // (`import-then-install`): the line names no digest, so they are seen first.
-            try s.world.out.print("Imported {s}. It changes no computer until you install it. See what it grants, then install it:\n  ravine extensions inspect {s}\n  ravine extensions install <computer> {s}\n", .{ x.id.slice(), x.id.slice(), x.id.slice() });
+            inline for (.{ "Imported ", ". It changes no computer until you install it. See what it grants, then install it:\n  ravine extensions inspect ", "\n  ravine extensions install <computer> " }) |before| {
+                try s.world.out.writeAll(before);
+                try text.writeEscaped(s.world.out, x.id.slice());
+            }
+            try s.world.out.writeAll("\n");
         },
     }
     return null;
@@ -1540,7 +1573,12 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
     const out = s.world.out;
     switch (got) {
         // The engine's bytes, as the C interface hands them to the app.
-        .bytes => |bytes| if (s.json) try jsonl.exportText(out, bytes) else try out.writeAll(bytes),
+        // They are escaped already by an engine that is what it says it is: escaped here, they are
+        // the same bytes, and those of any other engine are no command to the terminal.
+        .bytes => |bytes| if (s.json) try jsonl.exportText(out, bytes) else try text.writeLines(out, bytes, switch (format) {
+            .markdown, .bundle => .text,
+            .jsonl => .json,
+        }),
         .reply => |r| {
             const x = switch (client_mod.replyAs(.receipts_export, r)) {
                 .answer => |x| x,
@@ -2163,9 +2201,13 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
 const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read, all_calls, secret_needed };
 
 fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, comptime fmt: []const u8, args: anytype) RunError!void {
-    if (!s.json) return s.world.err.print(fmt ++ "\n", args);
     const message = try std.fmt.allocPrint(s.world.gpa, fmt, args);
     defer s.world.gpa.free(message);
+    // It names the secret's hosts, as the engine gave them.
+    if (!s.json) {
+        try text.writeEscaped(s.world.err, message);
+        return s.world.err.writeAll("\n");
+    }
     try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
 }
 
