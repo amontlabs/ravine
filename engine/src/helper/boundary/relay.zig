@@ -2628,41 +2628,9 @@ const Exchange = struct {
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
         const route: ?model.Route = self.routeOf(path);
-        // The computer's rules decide each request Ravine reads, by what it is
-        // (`allow-hold-or-deny`). A connection your yes let go as a whole is allowed by it: only
-        // a deny rule refuses its requests.
-        // A request that asks its host to take another method or path (`http1.Overrides`) is
-        // matched as one whose method or path is not known.
-        const overridden = rules.Overridden.of(request.overrides(head));
         var rule_text: policy.RuleText = undefined;
-        const ruled = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path, .overridden = overridden }, false, &rule_text);
-        const rule_action = self.actionOf(ruled.v);
-        const held_by_rule = if (rule_action) |a| switch (a) {
-            .hold => true,
-            .allow, .deny => false,
-        } else false;
-        // Whether the override is why the request is not let through as it would be without it:
-        // the record and the refusal then say so.
-        const by_override: rules.Overridden = if (!overridden.any() or (if (rule_action) |a| a.allows() else false)) .{} else blk: {
-            var plain_text: policy.RuleText = undefined;
-            const plain = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path }, false, &plain_text);
-            const plain_rank: u8 = if (self.actionOf(plain.v)) |a| a.rank() else 3;
-            const rank: u8 = if (rule_action) |a| a.rank() else 3;
-            break :blk if (rank > plain_rank) overridden else .{};
-        };
-        var override_buf: [40]u8 = undefined;
-        const override_note: []const u8 = if (by_override.any()) std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{by_override.word()}) catch "" else "";
-        if (if (rule_action) |a| a.denies() else true) {
-            self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version, override_note });
-            const why: refusal.Why = if (!by_override.any())
-                self.whyOf(ruled.rule, rule_text.reasonText())
-            else if (ruled.rule.len > 0)
-                .{ .rule = .{ .id = ruled.rule, .host = self.conn.host, .reason = rule_text.reasonText(), .overridden = by_override.words() } }
-            else
-                .{ .overridden = .{ .host = self.conn.host, .what = by_override.words() } };
-            self.refuseRequest(route, why);
-            return false;
-        }
+        const allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        const held_by_rule = allowed.held;
         var method_copy: [hold.method_max]u8 = undefined;
         const method_len = @min(request.method.of(head).len, method_copy.len);
         @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
@@ -2711,41 +2679,9 @@ const Exchange = struct {
             }
             self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
         }
-        const upgrade = request.isWebSocketUpgrade(head);
-        var ws_key_buf: [24]u8 = undefined;
-        var ws_key: ?[]const u8 = null;
-        var ws_offered_protos: ?http1.Request.OfferedProtocols = null;
-        defer if (ws_offered_protos) |*p| p.deinit(self.gpa);
-        if (upgrade) {
-            if (request.fields.sec_websocket_key) |k| {
-                const kb = k.of(head);
-                if (kb.len == ws_key_buf.len) {
-                    @memcpy(&ws_key_buf, kb);
-                    ws_key = &ws_key_buf;
-                }
-            }
-            ws_offered_protos = request.copyOfferedWebSocketProtocols(self.gpa, head) catch |err| switch (err) {
-                error.Invalid => {
-                    self.note("\"request-refused\",\"why\":\"bad-websocket-protocol\"", .{});
-                    self.answer("400 Bad Request", "bad-websocket-protocol");
-                    return false;
-                },
-                error.OutOfMemory => return error.Cut,
-            };
-        }
-        // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
-        // before it reaches the provider.
-        if (limited_model and (upgrade or request.fields.upgrade_websocket)) {
-            // Its messages would go on before they are read.
-            self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
-            self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
-            return false;
-        }
-        const req_ws_ext: ws.Extensions = if (request.fields.upgrade_websocket) parseWsExtensions(head, request.headers()) catch {
-            self.note("\"request-refused\",\"why\":\"unknown-websocket-extension\"", .{});
-            self.answer("400 Bad Request", "an unknown WebSocket extension is not allowed");
-            return false;
-        } else .{};
+        var upgrade: Upgrade = .{};
+        defer upgrade.deinit(self.gpa);
+        if (!try self.readUpgrade(head, &request, limited_model, &upgrade)) return false;
 
         // The swap, and the placeholders left where they were.
         const swapped = swap.swap(head, &request, .{ .computer = self.applied.cfg.computer, .host = self.conn.host }, self.secrets, self.out, self.scratch) catch |err| {
@@ -2753,22 +2689,13 @@ const Exchange = struct {
             self.answer("400 Bad Request", "its head could not be rewritten");
             return false;
         };
-        for (swapped.swaps()) |e| {
-            self.note("\"secret-swapped\",\"secret\":\"{s}\",\"place\":\"{t}\"", .{ self.secrets[e.secret].name, e.place });
-        }
-        for (swapped.notes()) |s| {
-            var name_buf: [80]u8 = undefined;
-            self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
-                self.secrets[s.secret].name,                              self.secrets[s.secret].computer, s.where,
-                if (s.header) |h| rec.esc(&name_buf, h.of(head)) else "", s.why,
-            });
-        }
+        self.noteSwaps(head, &swapped);
         {
             var path_buf: [300]u8 = undefined;
             // The path as the program wrote it. A value swapped into it is not in this copy.
             // Its length too: what is past the first 300 bytes is not in the record, and the
             // record says how much there was.
-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", ruled.rule, ruled.version });
+            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
         }
         // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
         // decoded in place (`ending-the-encrypted-connection-v2`, B19).
@@ -2877,7 +2804,7 @@ const Exchange = struct {
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, ruled.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
+                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
@@ -2885,10 +2812,107 @@ const Exchange = struct {
             try upstream.writeAll(held.items, timeouts.idle_ms);
         }
 
+        const keep = try self.relayReplies(is_head, early_reply, route, &upgrade);
+        return keep and !request.fields.connection_close;
+    }
+
+    /// What the rules let through: `held` waits for your answer first.
+    const Allowed = struct { held: bool, rule: []const u8, version: u64 };
+
+    /// The computer's rules decide each request Ravine reads, by what it is
+    /// (`allow-hold-or-deny`). A connection your yes let go as a whole is allowed by it: only a
+    /// deny rule refuses its requests. Null once the request was refused. `text` holds the words
+    /// of the rule that decided.
+    fn askRules(self: *Exchange, head: []const u8, request: *const http1.Request, route: ?model.Route, text: *policy.RuleText) ?Allowed {
+        // A request that asks its host to take another method or path (`http1.Overrides`) is
+        // matched as one whose method or path is not known.
+        const overridden = rules.Overridden.of(request.overrides(head));
+        const ruled = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = request.path.of(head), .overridden = overridden }, false, text);
+        const rule_action = self.actionOf(ruled.v);
+        // Whether the override is why the request is not let through as it would be without it:
+        // the record and the refusal then say so.
+        const by_override: rules.Overridden = if (!overridden.any() or (if (rule_action) |a| a.allows() else false)) .{} else blk: {
+            var plain_text: policy.RuleText = undefined;
+            const plain = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = request.path.of(head) }, false, &plain_text);
+            const plain_rank: u8 = if (self.actionOf(plain.v)) |a| a.rank() else 3;
+            const rank: u8 = if (rule_action) |a| a.rank() else 3;
+            break :blk if (rank > plain_rank) overridden else .{};
+        };
+        var override_buf: [40]u8 = undefined;
+        const override_note: []const u8 = if (by_override.any()) std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{by_override.word()}) catch "" else "";
+        if (if (rule_action) |a| a.denies() else true) {
+            self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version, override_note });
+            const why: refusal.Why = if (!by_override.any())
+                self.whyOf(ruled.rule, text.reasonText())
+            else if (ruled.rule.len > 0)
+                .{ .rule = .{ .id = ruled.rule, .host = self.conn.host, .reason = text.reasonText(), .overridden = by_override.words() } }
+            else
+                .{ .overridden = .{ .host = self.conn.host, .what = by_override.words() } };
+            self.refuseRequest(route, why);
+            return null;
+        }
+        const held = if (rule_action) |a| switch (a) {
+            .hold => true,
+            .allow, .deny => false,
+        } else false;
+        return .{ .held = held, .rule = ruled.rule, .version = ruled.version };
+    }
+
+    /// The WebSocket a request asks for, kept for the reply that confirms it.
+    const Upgrade = struct {
+        /// Set when the request is a whole WebSocket handshake: no other is confirmed.
+        key: ?[24]u8 = null,
+        protocols: ?http1.Request.OfferedProtocols = null,
+        extensions: ws.Extensions = .{},
+
+        fn deinit(u: *Upgrade, gpa: std.mem.Allocator) void {
+            if (u.protocols) |*p| p.deinit(gpa);
+            u.protocols = null;
+        }
+    };
+
+    /// Reads into `u` what the request asks of a WebSocket, if anything. False once it was
+    /// refused.
+    fn readUpgrade(self: *Exchange, head: []const u8, request: *const http1.Request, limited_model: bool, u: *Upgrade) OneError!bool {
+        const whole = request.isWebSocketUpgrade(head);
+        if (whole) {
+            if (request.fields.sec_websocket_key) |k| {
+                const key = k.of(head);
+                if (key.len == 24) u.key = key[0..24].*;
+            }
+            u.protocols = request.copyOfferedWebSocketProtocols(self.gpa, head) catch |err| switch (err) {
+                error.Invalid => {
+                    self.note("\"request-refused\",\"why\":\"bad-websocket-protocol\"", .{});
+                    self.answer("400 Bad Request", "bad-websocket-protocol");
+                    return false;
+                },
+                error.OutOfMemory => return error.Cut,
+            };
+        }
+        // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
+        // before it reaches the provider.
+        if (limited_model and (whole or request.fields.upgrade_websocket)) {
+            // Its messages would go on before they are read.
+            self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
+            self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
+            return false;
+        }
+        if (request.fields.upgrade_websocket) u.extensions = parseWsExtensions(head, request.headers()) catch {
+            self.note("\"request-refused\",\"why\":\"unknown-websocket-extension\"", .{});
+            self.answer("400 Bad Request", "an unknown WebSocket extension is not allowed");
+            return false;
+        };
+        return true;
+    }
+
+    /// Reads the host's reply and those before it (`1xx`), and forwards them. Returns whether the
+    /// connection can carry another request. After `early_reply`, a reply that came before the
+    /// request's body ended, it cannot.
+    fn relayReplies(self: *Exchange, is_head: bool, early_reply: bool, route: ?model.Route, upgrade: *Upgrade) OneError!bool {
         // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
-        const reply_deadline = net.deadlineIn(timeouts.response_header_ms);
+        const reply_deadline = net.deadlineIn(self.conn.shared.timeouts.response_header_ms);
         while (true) {
-            const reply_head_len = (http1.readHead(upstream, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
+            const reply_head_len = (http1.readHead(&self.conn.upstream, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
                 error.Closed => return error.Closed,
                 error.TimedOut => return error.TimedOut,
                 else => {
@@ -2907,10 +2931,10 @@ const Exchange = struct {
                 return false;
             };
             if (response.status == 101) {
-                const key = ws_key orelse return self.cut("upgrade-not-read");
-                const offered = ws_offered_protos orelse return self.cut("upgrade-not-read");
+                const key = if (upgrade.key) |*k| k else return self.cut("upgrade-not-read");
+                const offered = upgrade.protocols orelse return self.cut("upgrade-not-read");
                 const reply_head = self.ubuf[0..reply_head_len];
-                if (!upgrade or early_reply or !response.isWebSocketUpgrade() or
+                if (early_reply or !response.isWebSocketUpgrade() or
                     !response.matchesWebSocketKey(reply_head, key) or
                     !response.matchesWebSocketProtocol(reply_head, offered.items()))
                 {
@@ -2919,34 +2943,50 @@ const Exchange = struct {
                     // follows is not read.
                     return self.cut("upgrade-not-read");
                 }
-            }
-            if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
-            if (response.status == 101) {
+                try self.searchHead(self.ubuf[0..reply_head_len], &response);
                 const resp_ws_ext = parseWsExtensions(self.ubuf[0..reply_head_len], response.headers()) catch {
                     return self.cut("unknown-websocket-extension");
                 };
-                if (resp_ws_ext.permessage_deflate and !req_ws_ext.permessage_deflate) {
+                if (resp_ws_ext.permessage_deflate and !upgrade.extensions.permessage_deflate) {
                     return self.cut("unknown-websocket-extension");
                 }
-                if (ws_offered_protos) |*p| p.deinit(self.gpa);
-                ws_offered_protos = null;
-                try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
+                upgrade.deinit(self.gpa);
+                try self.sendProgram(self.ubuf[0..reply_head_len]);
                 try self.relayUpgraded(route, reply_head_len, resp_ws_ext);
                 return false;
             }
             if (response.status < 200) {
-                // An interim reply, such as 100 Continue: forwarded, and the reply is still to come.
-                try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
-                std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - reply_head_len], self.ubuf[reply_head_len..self.ulen]);
-                self.ulen -= reply_head_len;
+                try self.forwardInterim(reply_head_len, &response);
                 continue;
             }
             const keep = try self.relayReply(&response, reply_head_len, is_head, route);
-            if (early_reply) return false;
-            return keep and !request.fields.connection_close;
+            return keep and !early_reply;
         }
     }
 
+    /// Forwards a reply that comes before the reply, such as `100 Continue`, once searched.
+    fn forwardInterim(self: *Exchange, head_len: usize, response: *const http1.Response) OneError!void {
+        try self.searchHead(self.ubuf[0..head_len], response);
+        try self.sendProgram(self.ubuf[0..head_len]);
+        std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - head_len], self.ubuf[head_len..self.ulen]);
+        self.ulen -= head_len;
+    }
+
+    fn noteSwaps(self: *Exchange, head: []const u8, swapped: *const swap.Result) void {
+        for (swapped.swaps()) |e| {
+            self.note("\"secret-swapped\",\"secret\":\"{s}\",\"place\":\"{t}\"", .{ self.secrets[e.secret].name, e.place });
+        }
+        for (swapped.notes()) |s| {
+            var name_buf: [80]u8 = undefined;
+            self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
+                self.secrets[s.secret].name,                              self.secrets[s.secret].computer, s.where,
+                if (s.header) |h| rec.esc(&name_buf, h.of(head)) else "", s.why,
+            });
+        }
+    }
+
+    /// Holds the request for your answer, and readies it to be sent once let go. False once it
+    /// was refused.
     fn settleHeldRequest(
         self: *Exchange,
         b: *hold.Fingerprint.Begun,
@@ -3221,10 +3261,7 @@ const Exchange = struct {
         var response: http1.Response = undefined;
         response.parse(self.ubuf[0..end]) catch return true;
         if (response.status >= 200 or response.status == 101) return true;
-        try self.searchHead(self.ubuf[0..end], &response);
-        try self.conn.client.writeAll(self.ubuf[0..end], idle_ms);
-        std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - end], self.ubuf[end..self.ulen]);
-        self.ulen -= end;
+        try self.forwardInterim(end, &response);
         return false;
     }
 
