@@ -381,6 +381,25 @@ describe('persistent shell router (nav.ts)', () => {
     expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 300 }));
   });
 
+  it('gives up a page still loading when Back or Forward is used meanwhile', async () => {
+    const { shell, workshopLink } = mountShell('home');
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const home = makeController('home', document.querySelector('main')!).controller;
+    let arrive!: (controller: RouteController) => void;
+    activeNav = installNavigation({
+      initial: home,
+      loaders: { home: async () => home, workshop: () => new Promise((done) => { arrive = done; }) },
+      prewarmOnIdle: false,
+    });
+    workshopLink.click();
+    window.history.replaceState(null, '', '/?watch=architecture');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    arrive(makeController('workshop').controller);
+    await new Promise((done) => setTimeout(done, 0));
+    expect(shell.querySelector('main')).toBe(home.main);
+    expect(window.location.pathname).toBe('/');
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);

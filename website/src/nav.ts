@@ -337,6 +337,8 @@ export function installNavigation({
   const onPopState = () => {
     const url = new URL(win.location.href);
     const targetPage = routeForPath(url.pathname);
+    // Whatever was still loading is no longer what the reader wants.
+    navSeq++;
     if (targetPage === current.page) remember();
     if (!targetPage || targetPage === current.page) return;
     void navigateTo(url, 'pop');
