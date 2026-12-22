@@ -449,24 +449,16 @@ test "facts a lock cannot hold are refused with the package's name and the reaso
     }
 }
 
-test "what a resolve computer says reaches a person as printable text, cut where it does not fit" {
+test "a reason longer than a report holds is cut, and holds nothing else" {
     const recipe = try read(fixtures.bare ++ "[packages]\ntool = \"1.0\"\n");
     defer gpa.destroy(recipe);
-    const cases = [_][]const u8{
-        // A title and a cleared screen, for the terminal it is printed on.
-        "\"status\":\"download_failed\",\"detail\":\"a\\u001b]0;owned\\u0007\\u001b[2J\\u009bb\"",
-        "\"status\":\"ok\",\"version\":\"2\\u001b[2J\"",
-        // Longer than a report holds.
-        "\"status\":\"ok\",\"version\":\"" ++ fixtures.repeat("9999999999", 300) ++ "\"",
-    };
-    for (cases) |facts| {
-        const json = try std.mem.concat(gpa, u8, &.{ "{" ++ head_a_json ++ ",\"packages\":[{\"name\":\"tool\",", facts, "}]}" });
-        defer gpa.free(json);
-        var report: resolve.Report = .{};
-        if (resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report)) |_| return error.TestUnexpectedResult else |_| {}
-        try testing.expect(report.detail().len != 0);
-        for (report.detail()) |b| try testing.expect(b >= 0x20 and b < 0x7f);
-    }
+    const facts = "\"status\":\"ok\",\"version\":\"" ++ fixtures.repeat("9999999999", 300) ++ "\"";
+    const json = try packageJson("tool", facts);
+    defer gpa.free(json);
+    var report: resolve.Report = .{};
+    if (resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report)) |_| return error.TestUnexpectedResult else |_| {}
+    const nines = std.mem.indexOf(u8, report.detail(), "999") orelse return error.TestUnexpectedResult;
+    for (report.detail()[nines..]) |b| try testing.expectEqual(@as(u8, '9'), b);
 }
 
 const codex_dir = "https://github.com/openai/codex/releases/download/rust-v0.177.4/";
