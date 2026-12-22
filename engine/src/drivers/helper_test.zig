@@ -3677,3 +3677,54 @@ test "a secret its helper refused is not left in the lease, for the next engine 
     try testing.expectEqual(failed, try b.run(attach));
     try testing.expect((try b.leaseOf(1)).attaches(9));
 }
+
+test "a setup and a fork that fail leave no folder, and one of another computer's is not theirs to remove" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    // The machine's key beside the base is not a file: the setup fails with its disk made.
+    var buf: sys.PathBuf = undefined;
+    const key = try b.tmp.sub(&buf, "id_ed25519");
+    try sys.mkdirPrivate(key);
+    try b.world.computer(2, "second", .setting_up, .limited, 0);
+    const setup: core.Effect = .{ .setup_computer = .{ .computer = cid(2), .name = try api.ComputerName.init("second"), .network_mode = .limited } };
+    try testing.expectEqual(failed, try b.run(setup));
+    var dir_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try computerDir(&dir_buf, b.tmp.path(), 2)));
+    // A fork of a stopped computer, from a checkpoint it does not have.
+    try b.world.computer(3, "fork", .setting_up, .limited, 0);
+    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(3), .name = try api.ComputerName.init("fork") } }));
+    try testing.expect(!exists(try computerDir(&dir_buf, b.tmp.path(), 3)));
+    try testing.expect(exists(try computerDir(&dir_buf, b.tmp.path(), 1)));
+    // A folder that holds another setup's lease, as one an engine that lost its record left, stays.
+    try sys.rmdir(key);
+    const other = try computerDir(&dir_buf, b.tmp.path(), 2);
+    try sys.mkdirPrivate(other);
+    try writeTestFile(other, "lease", "a lease of a later version", 0o600);
+    try testing.expectEqual(failed, try b.run(setup));
+    try testing.expect(exists(other));
+}
+
+test "a start asked again right after the engine started waits for the lifeline of a helper whose gvproxy starts again" {
+    for ([_]helper.LaunchMode{ .direct, .launchd }) |mode| {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = mode, .lifeline_retry_ms = 60_000, .launchctl_path = "/usr/bin/true" });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        f.refuse_lifelines = 5;
+        b.computerRow(0).state = .starting;
+        // The lease of the start the engine before asked, its helper booted.
+        var l = try b.leaseOf(1);
+        l.generation = 1;
+        l.run = true;
+        var dir_buf: sys.PathBuf = undefined;
+        try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 0));
+    }
+}

@@ -1376,6 +1376,34 @@ pub const HelperDriver = struct {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
+        const outcome = try self.setupLocked(job, e);
+        switch (outcome) {
+            .failed, .gave_up => self.removeUnmade(id, @backingInt(job.row.id)),
+            .ok => {},
+        }
+        return outcome;
+    }
+
+    /// Removes the folder of computer `id`, whose setup or fork `effect` failed: the core keeps no
+    /// computer of it, so no drop ever comes for its disk. Only one that effect made: a folder with
+    /// a lease of another, or one that does not read, is not its own.
+    fn removeUnmade(self: *HelperDriver, id: u64, effect: u64) void {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return;
+        if (readLease(dir)) |l| {
+            if (l.effect != effect or l.generation != 0) return;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.Damaged, error.VersionNewer => return,
+        }
+        removeTree(self.gpa, dir, 4) catch |err| switch (err) {
+            // What cannot be removed stays: nothing runs from it.
+            error.Failed => {},
+        };
+    }
+
+    fn setupLocked(self: *HelperDriver, job: *Job, e: *const core.effects.SetupComputer) Stopping!Outcome {
+        const id: u64 = @backingInt(e.computer);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         self.makeDirs(dir) catch return failed;
@@ -2170,7 +2198,17 @@ pub const HelperDriver = struct {
         defer a.unlock();
         if (a != b) b.lock();
         defer if (a != b) b.unlock();
+        const outcome = try self.forkLocked(client, job, e);
+        switch (outcome) {
+            .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
+            .ok => {},
+        }
+        return outcome;
+    }
 
+    fn forkLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
+        const source: u64 = @backingInt(e.source);
+        const fork: u64 = @backingInt(e.fork);
         var src_buf: sys.PathBuf = undefined;
         const src = self.computerDir(&src_buf, source) orelse return failed;
         var dst_buf: sys.PathBuf = undefined;
