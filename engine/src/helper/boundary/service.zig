@@ -505,9 +505,7 @@ const Channel = struct {
     fn keepYes(self: *Channel, yes: ?hold.Yes, held: *const ?hold.Fingerprint) void {
         const y = yes orelse return;
         const fp = held.* orelse return;
-        self.shared.holds.giveBack(y, &fp) catch |err| switch (err) {
-            error.Full, error.LogFailed => {},
-        };
+        self.shared.holds.giveBack(y, &fp);
     }
 
     /// Why a newer policy cut this connection: its grant is gone, or its call's rules changed.
@@ -555,9 +553,7 @@ const Channel = struct {
             .deny => false,
         };
         if (goes) return false;
-        if (yes) |y| _ = self.shared.holds.spend(y) catch |err| switch (err) {
-            error.Full, error.LogFailed => false,
-        };
+        if (yes) |y| self.shared.holds.useUp(y);
         const f = factOf(call, &text, got.version, got.rule);
         if (!got.v.action.denies()) {
             var held = f;

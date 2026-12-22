@@ -376,11 +376,8 @@ pub const Policies = struct {
         self.older = first_list;
         self.older_len = n_first;
         // Every held request is decided again by the new rules, and every answer that waited
-        // for this rule version applied (`AnswerVersionFence`). One the table could not write
-        // down stays waiting, and is sent again by the engine.
-        if (self.holds) |h| h.applyVersion(next.cfg.rule_version) catch |err| switch (err) {
-            error.Full, error.LogFailed => {},
-        };
+        // for this rule version applied (`AnswerVersionFence`).
+        if (self.holds) |h| h.applyVersion(next.cfg.rule_version);
         // Connections cut by `next` may still write lines while they end: searched with the
         // values they hold.
         self.lingering.appendAssumeCapacity(before);
@@ -568,7 +565,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
@@ -606,6 +603,11 @@ pub const Shared = struct {
     fn endedHook(ctx: *anyopaque, fp: *const hold.Fingerprint, why: hold.Ended) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         if (self.hold_events) |e| e.ended(e.ctx, fp.key, why);
+    }
+
+    fn letGoHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        self.record.write("\"kind\":\"yes-not-kept\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
     }
 
     fn decideHook(ctx: *anyopaque, fp: *const hold.Fingerprint) ?hold.Action {
@@ -1263,9 +1265,7 @@ const Connection = struct {
             var rule_text: policy.RuleText = undefined;
             const now = self.registry().verdict(.{ .host = self.host }, false, &rule_text);
             if (now.v.denies() and !self.listedOrAllowed(now.v)) {
-                _ = self.shared.holds.spend(y) catch |err| switch (err) {
-                    error.Full, error.LogFailed => false,
-                };
+                self.shared.holds.useUp(y);
                 self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, &hello, now.rule, now.version);
                 return;
             }
@@ -1278,7 +1278,7 @@ const Connection = struct {
                 // nothing through.
                 if (yes) |y| {
                     const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
-                        error.Full, error.LogFailed => {
+                        error.LogFailed => {
                             self.giveBack(yes);
                             self.endUpstream(false);
                             self.refuse("yes-not-written", clienthello.alert_internal_error, &hello);
@@ -1382,10 +1382,7 @@ const Connection = struct {
     fn giveBack(self: *Connection, yes: ?hold.Yes) void {
         const y = yes orelse return;
         const fp = hold.Fingerprint.ofConnection(self.host, self.port);
-        self.shared.holds.giveBack(y, &fp) catch |err| switch (err) {
-            // The engine sends the answer again: it was never confirmed spent.
-            error.Full, error.LogFailed => {},
-        };
+        self.shared.holds.giveBack(y, &fp);
     }
 
     /// Holds the connection for your answer. Returns the yes that let it go, or null once it
@@ -1610,7 +1607,7 @@ const Connection = struct {
         if (keep) |y| {
             keep = null;
             const fresh = shared.holds.spend(y) catch |err| switch (err) {
-                error.Full, error.LogFailed => no: {
+                error.LogFailed => no: {
                     keep = y;
                     break :no false;
                 },
@@ -2372,9 +2369,7 @@ const Exchange = struct {
         var tool_text: policy.RuleText = undefined;
         const now = self.decidedNow(fp, facts, &http_text, &tool_text);
         if (!now.denied()) return now.version;
-        if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
-            error.Full, error.LogFailed => false,
-        };
+        if (yes) |y| self.conn.shared.holds.useUp(y);
         if (now.byTools()) |t| {
             var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
             const kind = rec.esc(&kind_buf, t.kind orelse "");
@@ -2476,10 +2471,7 @@ const Exchange = struct {
     fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8) bool {
         const shared = self.conn.shared;
         if (!self.upstreamOpen()) {
-            if (yes) |y| shared.holds.giveBack(y, fp) catch |err| switch (err) {
-                // The engine sends the answer again: it was never confirmed spent.
-                error.Full, error.LogFailed => {},
-            };
+            if (yes) |y| shared.holds.giveBack(y, fp);
             self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
             self.answer("502 Bad Gateway", "its host could not be reached again once it was let go");
             return false;
@@ -2489,10 +2481,8 @@ const Exchange = struct {
         _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
         const y = yes orelse return true;
         const fresh = shared.holds.spend(y) catch |err| switch (err) {
-            error.Full, error.LogFailed => {
-                shared.holds.giveBack(y, fp) catch |e| switch (e) {
-                    error.Full, error.LogFailed => {},
-                };
+            error.LogFailed => {
+                shared.holds.giveBack(y, fp);
                 self.note("\"request-refused\",\"why\":\"yes-not-written\"", .{});
                 self.refuseRequest(route, .held_not_answered);
                 return false;

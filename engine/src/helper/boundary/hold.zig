@@ -25,7 +25,12 @@
 //! - **A yes is never lost** (`YesNeverLost`): an answer is written durably when it arrives; a
 //!   request a yes released that ends without being forwarded gives the yes back, for the next
 //!   exact copy, unless the rules in force now let that copy through or deny it: then the yes is
-//!   spent.
+//!   spent. One there is no room to keep is let go: the engine's line still holds it, and it
+//!   sends the answer again once the next copy is held.
+//! - **An answer refused leaves nothing** : room for it, on disk and here, is made sure of before
+//!   it is applied, so that an answer the engine is told failed never takes effect later.
+//! - **A deny needs no room**: it uses the yes up in memory at once, and on disk by a line of its
+//!   own or, on a full disk, by writing over the line that holds the yes.
 //!
 //! The durable log, `answers.log` in the helper's own folder, is outside every checkpoint and
 //! never copied into a fork: a fork's requests are not the requests you answered.
@@ -477,12 +482,15 @@ pub const Hooks = struct {
     decide: *const fn (ctx: *anyopaque, fp: *const Fingerprint) ?Action,
     /// A held request ended without going on: its line stays open, and shows how it ended.
     ended: ?*const fn (ctx: *anyopaque, fp: *const Fingerprint, why: Ended) void = null,
+    /// A yes there was no room to keep, or that a damaged log named, was let go: the engine's line
+    /// holds it still.
+    let_go: ?*const fn (ctx: *anyopaque, key: Key, gen: u32) void = null,
 };
 
 pub const Action = enum { allow, hold, deny };
 
-/// The most late yeses and pending answers one helper keeps, and the most requests it holds at
-/// once. Spent yeses are all kept: each is one answer you gave, and one forgotten could let its
+/// The most late yeses one helper keeps, the most answers that wait for their rule version, and
+/// the most requests it holds at once. Spent yeses are all kept: each is one answer you gave, and one forgotten could let its
 /// request through again.
 pub const late_max = 256;
 pub const pending_max = 256;
@@ -500,8 +508,19 @@ pub const log_name = "answers.log";
 const log_compact_bytes = 256 * 1024;
 
 /// A yes kept for the next exact copy. Its fingerprint is known when a copy was held since the
-/// helper started: the rules can then decide it before any copy comes.
-const Late = struct { key: Key, gen: u32, version: u64, fp: ?Fingerprint = null };
+/// helper started: the rules can then decide it before any copy comes. `logged` says the log
+/// holds it as a late yes, not only as the answer that gave it.
+const Late = struct {
+    key: Key,
+    gen: u32,
+    version: u64,
+    fp: ?Fingerprint = null,
+    logged: bool = false,
+
+    fn yes(l: *const Late) Yes {
+        return .{ .key = l.key, .gen = l.gen, .version = l.version };
+    }
+};
 const Spent = struct { key: Key, gen: u32 };
 
 pub const Error = error{ Full, LogFailed };
@@ -524,7 +543,18 @@ pub const Faults = struct {
     /// What is written is not made durable: for a history whose crashes end the helper, never
     /// the Mac, so that the log holds every write either way.
     unflushed: bool = false,
+    /// What is written to the log is never made durable, and the disk says so.
+    flush_fails: bool = false,
+    /// What the disk takes of the log.
+    disk: Disk = .ok,
+    /// An answer the disk did not take is applied when the next version comes.
+    keep_failed: bool = false,
+    /// A yes a deny used up is not written spent, nor remembered as owed.
+    forget_used_up: bool = false,
 };
+
+/// Tests only: what a disk takes. A full one lets what is there be written over.
+pub const Disk = enum { ok, full, dead };
 
 pub const Table = struct {
     mutex: c.pthread_mutex_t = .{},
@@ -538,15 +568,20 @@ pub const Table = struct {
     late: std.ArrayList(Late) = .empty,
     pending: std.ArrayList(Given) = .empty,
     spent: std.AutoArrayHashMapUnmanaged(Spent, void) = .empty,
-    /// Yeses a released request carries now: their lines take no other answer until the yes is
-    /// spent or given back.
-    going: std.ArrayList(Yes) = .empty,
+    /// Yeses a released request carries now, each with that request's fingerprint: their lines take
+    /// no other answer until the yes is spent or given back.
+    going: std.ArrayList(Late) = .empty,
+    /// Yeses spent here that the log does not say are spent yet: the disk took no write.
+    owed: std.ArrayList(Spent) = .empty,
     seen: std.ArrayList(Fingerprint) = .empty,
     gpa: std.mem.Allocator,
     /// The durable log, or -1 when the table keeps nothing on disk (a test that says so).
     log_fd: c.fd_t = -1,
     log_dir: ?[:0]const u8 = null,
+    /// The bytes of the log's whole lines, each of them durable.
     log_bytes: usize = 0,
+    /// A write that failed may have left more than `log_bytes` in the file.
+    torn: bool = false,
     /// The log's size when it was last written again.
     compacted_bytes: usize = 0,
     /// Past this size, and twice `compacted_bytes`, the log is written again.
@@ -564,15 +599,10 @@ pub const Table = struct {
         if (dir) |d| {
             const owned = gpa.dupeSentinel(u8, d, 0) catch return error.Full;
             t.log_dir = owned;
+            // No other thread holds the table yet, so its lock is not taken (and never copied
+            // while held).
             try t.load(owned);
         }
-        // Answers read back that the version in force already covers are applied now: nothing
-        // is parked yet, so a yes becomes a late yes and an Allow & add is spent. No other
-        // thread holds the table yet, so its lock is not taken (and never copied while held).
-        // One that cannot be applied yet waits: it never keeps the computer from starting.
-        t.applyReady() catch |err| switch (err) {
-            error.Full, error.LogFailed => {},
-        };
     }
 
     /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
@@ -583,26 +613,15 @@ pub const Table = struct {
         return t;
     }
 
-    /// Applies every answer whose version is in force. One that could not be, with the disk or the
-    /// table full, waits for the next version or for the engine to send it again, and the others
-    /// are applied all the same.
-    fn applyReady(t: *Table) Error!void {
-        var failed: Error!void = {};
-        var i: usize = 0;
-        while (i < t.pending.items.len) {
-            const g = t.pending.items[i];
-            if (g.version > t.version) {
-                i += 1;
-                continue;
-            }
-            if (t.applyLocked(g)) {
-                _ = t.pending.orderedRemove(i);
-            } else |err| {
-                failed = err;
-                i += 1;
-            }
-        }
-        return failed;
+    /// Makes room in memory for one more live yes, whatever becomes of it: from here to its end
+    /// nothing that happens to it can fail for want of memory.
+    fn reserveYes(t: *Table) error{Full}!void {
+        const live = t.late.items.len + t.going.items.len + t.pending.items.len + 1;
+        t.late.ensureTotalCapacity(t.gpa, live) catch return error.Full;
+        t.going.ensureTotalCapacity(t.gpa, live) catch return error.Full;
+        t.pending.ensureTotalCapacity(t.gpa, live) catch return error.Full;
+        t.spent.ensureUnusedCapacity(t.gpa, live) catch return error.Full;
+        t.owed.ensureUnusedCapacity(t.gpa, live) catch return error.Full;
     }
 
     pub fn deinit(t: *Table) void {
@@ -610,6 +629,7 @@ pub const Table = struct {
         t.pending.deinit(t.gpa);
         t.spent.deinit(t.gpa);
         t.going.deinit(t.gpa);
+        t.owed.deinit(t.gpa);
         t.seen.deinit(t.gpa);
         if (t.log_dir) |d| {
             t.gpa.free(d);
@@ -643,6 +663,9 @@ pub const Table = struct {
         defer lates.deinit(t.gpa);
         var buf: [64 * 1024]u8 = undefined;
         var carry: usize = 0;
+        var damaged = false;
+        // Past the start of a line longer than any this file writes.
+        var in_long = false;
         _ = c.lseek(fd, 0, c.SEEK.SET);
         while (true) {
             const n = c.read(fd, buf[carry..].ptr, buf.len - carry);
@@ -650,14 +673,21 @@ pub const Table = struct {
             const have = carry + @as(usize, @intCast(n));
             var start: usize = 0;
             while (std.mem.findScalarPos(u8, buf[0..have], start, '\n')) |nl| {
-                t.replay(buf[start..nl], &answers, &lates) catch return error.LogFailed;
+                if (in_long) in_long = false else t.replay(buf[start..nl], &answers, &lates) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Full,
+                    error.Bad => damaged = true,
+                };
                 start = nl + 1;
             }
             std.mem.copyForwards(u8, buf[0 .. have - start], buf[start..have]);
             carry = have - start;
             t.log_bytes += @intCast(n);
             if (n == 0) break;
-            if (carry == buf.len) return error.LogFailed;
+            if (carry == buf.len) {
+                damaged = true;
+                in_long = true;
+                carry = 0;
+            }
         }
         // A last line with no newline is one a crash cut: it never counted, and it goes, so that
         // the next line written starts a line of its own.
@@ -667,36 +697,51 @@ pub const Table = struct {
         }
         // What is live: late yeses not spent, each once however often it was given back, and
         // answers neither spent nor turned into a late yes, which are applied again (a request
-        // they released ended with the helper).
-        for (lates.items) |l| if (!t.isSpent(l.key, l.gen) and t.findLate(l.key, l.gen) == null) {
-            t.late.append(t.gpa, l) catch return error.Full;
-        };
-        for (answers.items) |a| {
-            if (t.isSpent(a.key, a.gen) or t.findLate(a.key, a.gen) != null) continue;
-            t.pending.append(t.gpa, a) catch return error.Full;
+        // they released ended with the helper). Those there is no room for are let go, and all are
+        // when a line cannot be read: it may be the one that said a yes was spent.
+        var let_go = false;
+        for (lates.items) |l| {
+            if (t.isSpent(l.key, l.gen) or t.findLate(l.key, l.gen) != null) continue;
+            try t.reserveYes();
+            if (damaged or t.late.items.len >= late_max) {
+                t.letGo(l.key, l.gen);
+                let_go = true;
+            } else t.late.appendAssumeCapacity(l);
         }
-        // A log that could not be written again is read whole next time: only its size grows.
-        if (t.log_bytes > log_compact_bytes) t.compact() catch |err| switch (err) {
+        for (answers.items) |a| {
+            if (t.isSpent(a.key, a.gen) or t.findLate(a.key, a.gen) != null or t.findPending(a.key, a.gen) != null) continue;
+            try t.reserveYes();
+            const waits = a.version > t.version;
+            if (a.answer.yes() and (damaged or (if (waits) t.pending.items.len >= pending_max else t.late.items.len >= late_max))) {
+                t.letGo(a.key, a.gen);
+                let_go = true;
+            } else if (waits and t.pending.items.len < pending_max) {
+                t.pending.appendAssumeCapacity(a);
+            } else t.applyLocked(a);
+        }
+        // Written again without what was let go, so that no later start finds it. A log that could
+        // not be is read whole next time.
+        if (let_go or damaged or t.log_bytes > log_compact_bytes) t.compact() catch |err| switch (err) {
             error.LogFailed, error.Full => {},
         };
         t.compacted_bytes = t.log_bytes;
     }
 
-    fn replay(t: *Table, line: []const u8, answers: *std.ArrayList(Given), lates: *std.ArrayList(Late)) !void {
+    fn replay(t: *Table, line: []const u8, answers: *std.ArrayList(Given), lates: *std.ArrayList(Late)) error{ Bad, OutOfMemory }!void {
         var it = std.mem.tokenizeScalar(u8, line, ' ');
         const kind = it.next() orelse return;
         var key: Key = undefined;
         _ = std.fmt.hexToBytes(&key, it.next() orelse return error.Bad) catch return error.Bad;
-        const gen = try std.fmt.parseInt(u32, it.next() orelse return error.Bad, 10);
+        const gen = std.fmt.parseInt(u32, it.next() orelse return error.Bad, 10) catch return error.Bad;
         if (std.mem.eql(u8, kind, "S")) {
             try t.markSpent(key, gen);
         } else if (std.mem.eql(u8, kind, "A")) {
             const given = Answer.parse(it.next() orelse return error.Bad) orelse return error.Bad;
-            const version = try std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10);
+            const version = std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10) catch return error.Bad;
             try answers.append(t.gpa, .{ .key = key, .gen = gen, .answer = given, .version = version });
         } else if (std.mem.eql(u8, kind, "L")) {
-            const version = try std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10);
-            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = try fpRead(key, &it) });
+            const version = std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10) catch return error.Bad;
+            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = try fpRead(key, &it), .logged = true });
         } else return error.Bad;
     }
 
@@ -707,20 +752,79 @@ pub const Table = struct {
         text.appendSlice(t.gpa, line) catch return error.Full;
     }
 
-    /// Appends one line to the log and makes it durable before returning.
-    fn append(t: *Table, comptime fmt: []const u8, args: anytype) Error!void {
+    /// Appends one line to the log and makes it durable before returning. One that fails leaves
+    /// nothing of it: what a full disk took of the line, or a line that is not durable, goes.
+    fn append(t: *Table, comptime fmt: []const u8, args: anytype) error{LogFailed}!void {
         if (t.log_fd < 0) return;
         var buf: [line_max]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
-        const size = c.lseek(t.log_fd, 0, c.SEEK.END);
-        if (!writeAll(t.log_fd, line)) {
-            // A full disk may take part of the line. That part goes, so that the next line written
-            // is not joined to it: a joined line cannot be read, and the log with it.
-            if (size >= 0) _ = c.ftruncate(t.log_fd, size);
-            return error.LogFailed;
+        if (builtin.is_test and t.faults.disk != .ok) return error.LogFailed;
+        try t.mend();
+        if (writeAll(t.log_fd, line) and t.makeDurable(t.log_fd)) {
+            t.log_bytes += line.len;
+            return;
         }
-        if (!t.makeDurable(t.log_fd)) return error.LogFailed;
-        t.log_bytes += line.len;
+        t.torn = true;
+        try t.mend();
+        return error.LogFailed;
+    }
+
+    /// Cuts the log back to its whole lines after a write that failed. Nothing is written past
+    /// what could not be cut: a joined line cannot be read, and an answer refused must not be read
+    /// back.
+    fn mend(t: *Table) error{LogFailed}!void {
+        if (!t.torn) return;
+        if (c.ftruncate(t.log_fd, @intCast(t.log_bytes)) != 0 or !t.makeDurable(t.log_fd)) return error.LogFailed;
+        t.torn = false;
+    }
+
+    /// Says in the log that a yes is spent, durably: by a line of its own, or, when the disk has
+    /// no room for one, by writing over the line that holds the yes, which takes none.
+    fn writeSpent(t: *Table, key: Key, gen: u32) bool {
+        t.append("S {x} {d}", .{ key, gen }) catch return t.writeOver(key, gen);
+        return true;
+    }
+
+    /// Turns the log's line of a live yes into one that says it is spent: its first letter, `A` or
+    /// `L`, becomes `S`, and a line of `S` is read by its key and number alone. Returns whether the
+    /// log says it, durably. Any one line of the yes is enough: spent wins over the others.
+    fn writeOver(t: *Table, key: Key, gen: u32) bool {
+        const dir = t.log_dir orelse return false;
+        if (builtin.is_test and t.faults.disk == .dead) return false;
+        var path_buf: [1024]u8 = undefined;
+        const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ dir, log_name }, 0) catch return false;
+        // Opened again: a file open to append writes at its end whatever place it is given.
+        const fd = c.open(path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (fd < 0) return false;
+        defer _ = c.close(fd);
+        var name_buf: [96]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, " {x} {d} ", .{ key, gen }) catch return false;
+        var buf: [64 * 1024]u8 = undefined;
+        var at: usize = 0;
+        while (at < t.log_bytes) {
+            const n = c.pread(fd, &buf, @min(buf.len, t.log_bytes - at), @intCast(at));
+            if (n <= 0) return false;
+            const have = buf[0..@intCast(n)];
+            var start: usize = 0;
+            while (std.mem.findScalarPos(u8, have, start, '\n')) |nl| {
+                const line = have[start..nl];
+                if (line.len > name.len and (line[0] == 'A' or line[0] == 'L') and std.mem.startsWith(u8, line[1..], name)) {
+                    return c.pwrite(fd, "S", 1, @intCast(at + start)) == 1 and t.makeDurable(fd);
+                }
+                start = nl + 1;
+            }
+            if (start == 0) return false;
+            at += start;
+        }
+        return false;
+    }
+
+    /// Writes down the yeses spent while the disk took no write, as many as it takes now.
+    fn settleOwed(t: *Table) void {
+        while (t.owed.getLastOrNull()) |sp| {
+            if (!t.writeSpent(sp.key, sp.gen)) return;
+            _ = t.owed.pop();
+        }
     }
 
     /// Writes the log again with only what is live, once it doubled since it was last written
@@ -738,6 +842,7 @@ pub const Table = struct {
     /// makes the folder's new entry durable.
     fn compact(t: *Table) Error!void {
         const dir = t.log_dir orelse return;
+        if (builtin.is_test and t.faults.disk != .ok) return error.LogFailed;
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(t.gpa);
         for (t.spent.keys()) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
@@ -745,7 +850,7 @@ pub const Table = struct {
         for (t.late.items) |*l| try t.addLine(&text, "L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) });
         // A yes a released request carries comes back as a late yes if the helper crashes
         // before it is spent: the answer that gave it is not written again.
-        for (t.going.items) |y| try t.addLine(&text, "L {x} {d} {d}{s}", .{ y.key, y.gen, y.version, fpText(t.seenFp(y.key), &fp_buf) });
+        for (t.going.items) |*y| try t.addLine(&text, "L {x} {d} {d}{s}", .{ y.key, y.gen, y.version, fpText(if (y.fp) |*f| f else null, &fp_buf) });
         for (t.pending.items) |a| try t.addLine(&text, "A {x} {d} {s} {d}", .{ a.key, a.gen, a.answer.name(), a.version });
         var tmp_buf: [1024]u8 = undefined;
         var path_buf: [1024]u8 = undefined;
@@ -761,6 +866,10 @@ pub const Table = struct {
         _ = c.close(t.log_fd);
         t.log_fd = fd;
         t.log_bytes = text.items.len;
+        t.torn = false;
+        t.owed.clearRetainingCapacity();
+        for (t.late.items) |*l| l.logged = true;
+        for (t.going.items) |*y| y.logged = true;
         const dfd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
         if (dfd < 0) return error.LogFailed;
         defer _ = c.close(dfd);
@@ -768,6 +877,7 @@ pub const Table = struct {
     }
 
     fn makeDurable(t: *const Table, fd: c.fd_t) bool {
+        if (builtin.is_test and t.faults.flush_fails) return false;
         if (builtin.is_test and t.faults.unflushed) return true;
         return flush(fd);
     }
@@ -780,6 +890,11 @@ pub const Table = struct {
 
     fn markSpent(t: *Table, key: Key, gen: u32) error{OutOfMemory}!void {
         try t.spent.put(t.gpa, .{ .key = key, .gen = gen }, {});
+    }
+
+    fn findPending(t: *const Table, key: Key, gen: u32) ?usize {
+        for (t.pending.items, 0..) |p, i| if (p.gen == gen and std.mem.eql(u8, &p.key, &key)) return i;
+        return null;
     }
 
     fn findGoing(t: *const Table, key: Key, gen: u32) ?usize {
@@ -803,20 +918,34 @@ pub const Table = struct {
         };
     }
 
-    /// Keeps a yes for the next exact copy, written durably first.
-    fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?*const Fingerprint) Error!void {
-        if (t.isSpent(key, gen) or t.findLate(key, gen) != null) return;
+    /// Keeps a yes for the next exact copy, or lets it go when as many are kept as may be. The log
+    /// holds it already, as the answer that gave it: its line here only adds the request, so that
+    /// the rules can decide it after a restart, and a disk that takes none changes nothing.
+    fn keepLate(t: *Table, late: Late) void {
+        if (t.isSpent(late.key, late.gen) or t.findLate(late.key, late.gen) != null) return;
         if (builtin.is_test and t.faults.forget_late) return;
-        if (t.late.items.len >= late_max) return error.Full;
-        var fp_buf: [fp_text_max]u8 = undefined;
-        try t.append("L {x} {d} {d}{s}", .{ key, gen, version, fpText(fp, &fp_buf) });
-        t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = if (fp) |f| f.* else null }) catch return error.Full;
+        if (t.late.items.len >= late_max) return t.letGo(late.key, late.gen);
+        var l = late;
+        if (!l.logged) {
+            var fp_buf: [fp_text_max]u8 = undefined;
+            if (t.append("L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) })) {
+                l.logged = true;
+            } else |err| switch (err) {
+                error.LogFailed => {},
+            }
+        }
+        t.late.appendAssumeCapacity(l);
     }
 
-    fn spendLateAt(t: *Table, idx: usize) Error!void {
-        const l = t.late.items[idx];
-        try t.spendLocked(l.key, l.gen);
-        _ = t.late.orderedRemove(idx);
+    /// Forgets a yes there is no room to keep. It is not spent: the engine's line stays answered,
+    /// and the next copy held brings the answer again.
+    fn letGo(t: *Table, key: Key, gen: u32) void {
+        if (t.hooks.let_go) |f| f(t.hooks.ctx, key, gen);
+    }
+
+    fn useUpLateAt(t: *Table, idx: usize) void {
+        const l = t.late.orderedRemove(idx);
+        t.useUpLocked(l.key, l.gen);
     }
 
     /// Whether the rules in force decide a request with this fingerprint without holding it: a
@@ -840,12 +969,14 @@ pub const Table = struct {
         return null;
     }
 
-    /// Writes `key`, `gen` as spent, durably, then tells the engine. Called before the request it
-    /// let through is forwarded.
-    fn spendLocked(t: *Table, key: Key, gen: u32) Error!void {
+    /// Spends the yes `key`, `gen`, whatever the disk does, and tells the engine: a rule decided
+    /// its request, or you denied it. What the log could not take is written once it can. Room for
+    /// it was made when the yes came (`reserveYes`).
+    fn useUpLocked(t: *Table, key: Key, gen: u32) void {
         if (t.isSpent(key, gen)) return;
-        try t.append("S {x} {d}", .{ key, gen });
-        t.markSpent(key, gen) catch return error.Full;
+        t.spent.putAssumeCapacity(.{ .key = key, .gen = gen }, {});
+        const forget = builtin.is_test and t.faults.forget_used_up;
+        if (!forget and !t.writeSpent(key, gen) and t.log_fd >= 0) t.owed.appendAssumeCapacity(.{ .key = key, .gen = gen });
         t.hooks.spent(t.hooks.ctx, key, gen);
     }
 
@@ -856,27 +987,27 @@ pub const Table = struct {
     pub fn admit(t: *Table, w: *Waiter, action: ?Action) Error!Admitted {
         t.lock();
         defer t.unlock();
+        t.settleOwed();
         const late = t.lateFor(w.fp.key);
         // A late yes is spent by a rule that decides its request: an allow lets this copy through
         // anyway, and a deny uses the yes up (`hold-sentence`).
         if (action) |a| switch (a) {
             .allow => {
-                if (late) |i| try t.spendLateAt(i);
+                if (late) |i| t.useUpLateAt(i);
                 return .{ .go = null };
             },
             .deny => {
-                if (late) |i| try t.spendLateAt(i);
+                if (late) |i| t.useUpLateAt(i);
                 return .{ .refuse = .rule };
             },
             .hold => {},
         };
         // A late yes lets this exact copy pass, once.
         if (late) |i| {
-            const l = t.late.items[i];
-            const y: Yes = .{ .key = l.key, .gen = l.gen, .version = l.version };
-            t.going.append(t.gpa, y) catch return error.Full;
-            _ = t.late.orderedRemove(i);
-            return .{ .go = y };
+            var l = t.late.orderedRemove(i);
+            l.fp = w.fp;
+            t.going.appendAssumeCapacity(l);
+            return .{ .go = l.yes() };
         }
         if (action == null) return .{ .refuse = .rule };
         if (t.parked_n >= parked_max) return .{ .refuse = .full };
@@ -1005,60 +1136,61 @@ pub const Table = struct {
     // --- after a request was released
 
     /// Spends the yes a request carries, durably, before it is forwarded. Called once the rules
-    /// in force were asked again and still let it through (`DenyAlwaysWins`), and when a deny
-    /// uses it up. True only when this call spent it: a yes already spent, or one the table did
-    /// not hand out, lets nothing through (`YesSpentOnce`).
-    pub fn spend(t: *Table, y: Yes) Error!bool {
+    /// in force were asked again and still let it through (`DenyAlwaysWins`). True only when this
+    /// call spent it: a yes already spent, or one the table did not hand out, lets nothing through
+    /// (`YesSpentOnce`). When it cannot be written spent, the caller still carries it, and gives it
+    /// back.
+    pub fn spend(t: *Table, y: Yes) error{LogFailed}!bool {
         t.lock();
         defer t.unlock();
+        t.settleOwed();
         const i = t.findGoing(y.key, y.gen) orelse return false;
-        // Out of `going` before it is written spent, whatever comes of the write: a yes left
-        // there would be written back as a late yes when the log is written again. When the
-        // write fails, the caller that forwards gives the yes back (`giveBack`), which keeps it
-        // as a late yes or spends it; the caller a deny stopped lets it go: the engine, never
-        // told it was spent, sends the answer again, and the rules in force decide the copy it
-        // releases.
+        if (!t.writeSpent(y.key, y.gen)) return error.LogFailed;
         _ = t.going.orderedRemove(i);
-        if (t.isSpent(y.key, y.gen)) return false;
-        try t.spendLocked(y.key, y.gen);
-        // A copy parked while the yes was on its way: the yes's line is done, so the copy asks
-        // again, on a line of its own.
-        if (t.newestParked(y.key)) |w| t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
+        t.spent.putAssumeCapacity(.{ .key = y.key, .gen = y.gen }, {});
+        t.hooks.spent(t.hooks.ctx, y.key, y.gen);
+        t.askAgain(y.key);
         return true;
+    }
+
+    /// Uses up the yes a request carries: a rule refuses the request it let go
+    /// (`DenyAlwaysWins`).
+    pub fn useUp(t: *Table, y: Yes) void {
+        t.lock();
+        defer t.unlock();
+        t.settleOwed();
+        const i = t.findGoing(y.key, y.gen) orelse return;
+        _ = t.going.orderedRemove(i);
+        t.useUpLocked(y.key, y.gen);
+        t.askAgain(y.key);
+    }
+
+    /// A copy parked while a yes was on its way: the yes's line is done, so the copy asks again, on
+    /// a line of its own.
+    fn askAgain(t: *Table, key: Key) void {
+        if (t.newestParked(key)) |w| t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
     }
 
     /// A request a yes released ended without being forwarded: the program left, Ravine's limit
     /// on the wait for its address passed, or the lookup failed. The yes goes back for the next
     /// exact copy, once, unless the rules in force now let that copy through or deny it: then it
     /// is spent (`YesNeverLost`).
-    pub fn giveBack(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
+    pub fn giveBack(t: *Table, y: Yes, fp: *const Fingerprint) void {
         t.lock();
         defer t.unlock();
-        if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return t.dropGoing(y);
-        if (t.rulesDecide(fp)) {
-            t.spendLocked(y.key, y.gen) catch return t.keepUnwritten(y, fp);
-            return t.dropGoing(y);
+        t.settleOwed();
+        var late: Late = .{ .key = y.key, .gen = y.gen, .version = y.version };
+        if (t.findGoing(y.key, y.gen)) |i| {
+            late = t.going.orderedRemove(i);
+        } else {
+            t.reserveYes() catch return t.letGo(y.key, y.gen);
         }
+        late.fp = fp.*;
+        if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
+        if (t.rulesDecide(fp)) return t.useUpLocked(y.key, y.gen);
         // A copy parked while the yes was on its way goes on with it now.
-        if (t.newestParked(y.key)) |w| {
-            t.dropGoing(y);
-            return t.release(w, y);
-        }
-        t.keepLate(y.key, y.gen, y.version, fp) catch return t.keepUnwritten(y, fp);
-        t.dropGoing(y);
-    }
-
-    /// Keeps a yes given back for the next exact copy when no line can be written of it, or as
-    /// many are kept as may be. The log holds the line the yes came from, and nothing that says it
-    /// was spent: a restart brings it back.
-    fn keepUnwritten(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
-        t.late.append(t.gpa, .{ .key = y.key, .gen = y.gen, .version = y.version, .fp = fp.* }) catch return error.Full;
-        t.dropGoing(y);
-    }
-
-    /// Takes `y` out of `going`, unless a deny spent it or it was given back already.
-    fn dropGoing(t: *Table, y: Yes) void {
-        if (t.findGoing(y.key, y.gen)) |i| _ = t.going.orderedRemove(i);
+        if (t.newestParked(y.key)) |w| return t.release(w, late);
+        t.keepLate(late);
     }
 
     // --- your answers, and the rules
@@ -1073,11 +1205,15 @@ pub const Table = struct {
         applied,
     };
 
-    /// Takes one answer from the engine. It is written durably before anything is done with it,
-    /// so that a helper that crashes applies it again when it starts.
+    /// Takes one answer from the engine. A yes, or an answer that waits for its version, is written
+    /// durably before anything is done with it, so that a helper that crashes applies it again
+    /// when it starts; room for all it may lead to is made sure of before that, so that one
+    /// refused is neither written nor kept. A Deny in force needs no line: applied again, it
+    /// changes nothing.
     pub fn answer(t: *Table, g: Given) Error!Applied {
         t.lock();
         defer t.unlock();
+        t.settleOwed();
         if (t.isSpent(g.key, g.gen)) {
             t.hooks.spent(t.hooks.ctx, g.key, g.gen);
             return .spent;
@@ -1085,7 +1221,7 @@ pub const Table = struct {
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
         // that yes up: the same line answered again is never let through by the earlier answer.
         if (t.findLate(g.key, g.gen)) |i| {
-            if (!g.answer.yes()) try t.spendLateAt(i);
+            if (!g.answer.yes()) t.useUpLateAt(i);
             return .applied;
         }
         // The line's yes is on its way with a released request: the same yes again changes
@@ -1093,57 +1229,65 @@ pub const Table = struct {
         // not fresh) and is not kept for the next copy when it comes back (`giveBack`).
         if (t.findGoing(g.key, g.gen)) |i| {
             if (!g.answer.yes()) {
-                try t.spendLocked(g.key, g.gen);
                 _ = t.going.orderedRemove(i);
+                t.useUpLocked(g.key, g.gen);
                 t.endKey(g.key, .{ .refuse = .you }, null);
             }
             return .applied;
         }
-        for (t.pending.items, 0..) |p, i| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) {
-            if (g.answer.yes() or !p.answer.yes()) {
-                if (p.version > t.version) return .waiting;
-                // Its version is in force: it could not be applied when it came to be.
-                try t.applyLocked(p);
-                _ = t.pending.orderedRemove(i);
-                return .applied;
-            }
-            try t.spendLocked(g.key, g.gen);
+        if (t.findPending(g.key, g.gen)) |i| {
+            if (g.answer.yes() or !t.pending.items[i].answer.yes()) return .waiting;
             _ = t.pending.orderedRemove(i);
+            t.useUpLocked(g.key, g.gen);
             t.endKey(g.key, .{ .refuse = .you }, null);
             return .applied;
-        };
-        if (t.pending.items.len == pending_max) return error.Full;
-        try t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version });
-        if (g.version > t.version and !(builtin.is_test and t.faults.ignore_version)) {
-            t.pending.append(t.gpa, g) catch return error.Full;
-            return .waiting;
         }
-        t.applyLocked(g) catch |err| {
-            // Written down already: it is applied when it can be. With no memory to keep it, the
-            // engine sends it again.
-            t.pending.append(t.gpa, g) catch return error.Full;
+        try t.reserveYes();
+        const waits = g.version > t.version and !(builtin.is_test and t.faults.ignore_version);
+        if (!waits and !g.answer.yes()) {
+            t.applyLocked(g);
+            return .applied;
+        }
+        if (waits) {
+            if (t.pending.items.len >= pending_max) return error.Full;
+        } else if (t.newestParked(g.key) == null and t.late.items.len >= late_max) {
+            // Only a yes with no request to let go needs a place among the late ones.
+            const decided = if (t.seenFp(g.key)) |f| t.rulesDecide(f) else false;
+            if (!decided) return error.Full;
+        }
+        t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version }) catch |err| {
+            if (builtin.is_test and t.faults.keep_failed) t.pending.appendAssumeCapacity(g);
             return err;
         };
+        if (waits) {
+            t.pending.appendAssumeCapacity(g);
+            return .waiting;
+        }
+        t.applyLocked(g);
         return .applied;
     }
 
-    fn applyLocked(t: *Table, g: Given) Error!void {
+    /// Applies an answer whose version is in force. Nothing of it can fail: `reserveYes` made its
+    /// room.
+    fn applyLocked(t: *Table, g: Given) void {
         // The requests this line holds: every parked copy with its fingerprint. The newest is
         // the one a yes lets through.
-        const newest = t.newestParked(g.key);
         switch (g.answer) {
             .deny, .always => {
                 t.endKey(g.key, .{ .refuse = .you }, null);
-                try t.spendLocked(g.key, g.gen);
+                t.useUpLocked(g.key, g.gen);
             },
             .once, .add => {
-                const w = newest orelse {
+                const late: Late = .{ .key = g.key, .gen = g.gen, .version = g.version };
+                const w = t.newestParked(g.key) orelse {
                     // The hold ended already: the yes waits for the next exact copy, unless the
                     // rules in force let that copy through (an Allow & add whose rule is in
                     // force) or deny it, when it is spent now.
-                    const fp = t.seenFp(g.key);
-                    if (fp) |f| if (t.rulesDecide(f)) return t.spendLocked(g.key, g.gen);
-                    return t.keepLate(g.key, g.gen, g.version, fp);
+                    const f = t.seenFp(g.key) orelse return t.keepLate(late);
+                    if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen);
+                    var known = late;
+                    known.fp = f.*;
+                    return t.keepLate(known);
                 };
                 // Decided again at release: a deny in force, or no rule that matches any more,
                 // uses the yes up.
@@ -1151,12 +1295,12 @@ pub const Table = struct {
                 switch (now) {
                     .deny => if (!(builtin.is_test and t.faults.release_under_deny)) {
                         t.endKey(g.key, .{ .refuse = .rule }, null);
-                        return t.spendLocked(g.key, g.gen);
+                        return t.useUpLocked(g.key, g.gen);
                     },
                     .allow, .hold => {},
                 }
                 if (builtin.is_test and t.faults.hold_released) return;
-                try t.release(w, .{ .key = g.key, .gen = g.gen, .version = g.version });
+                t.release(w, late);
             },
         }
     }
@@ -1173,11 +1317,13 @@ pub const Table = struct {
         return newest;
     }
 
-    /// Lets `w` go on with yes `y`; the other copies parked with it end.
-    fn release(t: *Table, w: *Waiter, y: Yes) Error!void {
-        t.going.append(t.gpa, y) catch return error.Full;
+    /// Lets `w` go on with yes `late`; the other copies parked with it end.
+    fn release(t: *Table, w: *Waiter, late: Late) void {
+        var y = late;
+        y.fp = w.fp;
+        t.going.appendAssumeCapacity(y);
         t.endKey(y.key, .{ .refuse = .other_copy }, w);
-        t.end(w, .{ .go = y });
+        t.end(w, .{ .go = y.yes() });
     }
 
     /// Ends every parked request with fingerprint `key` but `except`.
@@ -1193,9 +1339,10 @@ pub const Table = struct {
     /// The helper now holds rule version `version`: every parked request is decided again, so a
     /// new deny refuses it and a new allow lets it go, and every answer that waited for this
     /// version is applied.
-    pub fn applyVersion(t: *Table, version: u64) Error!void {
+    pub fn applyVersion(t: *Table, version: u64) void {
         t.lock();
         defer t.unlock();
+        t.settleOwed();
         if (version <= t.version) return;
         if (builtin.is_test and t.faults.stale_version) return;
         t.version = version;
@@ -1209,20 +1356,34 @@ pub const Table = struct {
             }
             it = next;
         }
+        // A deny uses up the yes a request carries now, before the request asks: one that left, or
+        // a helper that crashed, would otherwise bring the yes back once the deny is gone.
+        var i: usize = 0;
+        while (i < t.going.items.len) {
+            const y = &t.going.items[i];
+            const denied = if (y.fp) |*f| if (t.hooks.decide(t.hooks.ctx, f)) |a| a == .deny else false else false;
+            if (denied and !(builtin.is_test and t.faults.release_under_deny)) {
+                const gone = t.going.orderedRemove(i);
+                t.useUpLocked(gone.key, gone.gen);
+            } else i += 1;
+        }
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
         // next copy through anyway. One whose request was not seen since the helper started is
         // decided when that copy comes.
-        var failed: Error!void = {};
-        var i: usize = 0;
+        i = 0;
         while (i < t.late.items.len) {
-            if (t.late.items[i].fp) |*f| if (t.rulesDecide(f)) {
-                if (t.spendLateAt(i)) continue else |err| failed = err;
-            };
-            i += 1;
+            const decided = if (t.late.items[i].fp) |*f| t.rulesDecide(f) else false;
+            if (decided) t.useUpLateAt(i) else i += 1;
         }
-        // The answers that waited are applied whatever became of the late yeses.
-        try t.applyReady();
-        return failed;
+        // Every answer that waited for this version. A yes there is no room to keep is let go.
+        i = 0;
+        while (i < t.pending.items.len) {
+            if (t.pending.items[i].version > t.version) {
+                i += 1;
+                continue;
+            }
+            t.applyLocked(t.pending.orderedRemove(i));
+        }
     }
 
     /// How many requests are parked, late yeses kept and answers waiting.
