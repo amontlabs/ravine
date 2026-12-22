@@ -1865,7 +1865,7 @@ final class FleetHarness {
     /// each try to connect: once in a while is enough to follow what is done there.
     @Test func aServerThatStaysUnableToConnectIsSeldomAskedAgain() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
-        let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7)
+        let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7, relation: .older)
         let untold = ServerCheckResult(outcome: .ready, tellsRunningEngine: false)
         for (first, asked, installed) in [(older, 2, 1), (rootless, 1, 0), (untold, 1, 0)] {
             let tries = Mutex(0)
@@ -2023,7 +2023,7 @@ final class FleetHarness {
             ServerCheckResult(
                 outcome: .rootNeeded, kvmOk: kvm == nil, kvmDetail: kvm ?? "kvm group", cowOk: cow == nil, cowDetail: cow ?? "XFS",
                 lingerOk: false, lingerDetail: "User linger off",
-                installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command)
+                installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command, relation: .older)
         }
         let command = "ssh -t me@devbox 'sudo loginctl enable-linger $USER'"
         let denied = rootless(kvm: "/dev/kvm permission denied", command: command)

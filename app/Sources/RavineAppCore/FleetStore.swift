@@ -1231,7 +1231,7 @@ public final class FleetStore {
 
     /// Whether a server may be updated without a word: it is known to run an older release.
     private static func isUpdatable(_ check: ServerCheckResult) -> Bool {
-        check.outcome == .olderInstalled && check.platform == .linux && check.tellsRunningEngine
+        check.outcome == .olderInstalled && check.platform == .linux && check.runsOlder
     }
 
     private var hasServerFiles: Bool { hasCustomServerInstaller || bundleDirectoryProvider() != nil }
@@ -1250,7 +1250,7 @@ public final class FleetStore {
         } else if check.outcome == .newerInstalled {
             remoteVersions[host] = check.installedVersion
             serverUpdateState[host] = .newer(remoteVersion: check.installedVersion)
-        } else if check.runsOlder(than: localVersion) {
+        } else if check.runsOlder {
             remoteVersions[host] = check.installedVersion
             // A later check of a server whose update failed says no more of why it did.
             let why: ServerInstallResult? = if case .updateFailed(_, _, _, let said) = serverUpdateState[host] { said } else { nil }

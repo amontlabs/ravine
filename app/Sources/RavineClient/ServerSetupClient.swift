@@ -32,6 +32,16 @@ public enum ServerCheckOutcome: String, Codable, Equatable, Sendable {
     case rootNeeded = "root_needed", olderInstalled = "older_installed", newerInstalled = "newer_installed", unsupportedPlatform = "unsupported_platform"
 }
 
+/// How a server's release stands to this Mac's.
+public enum ServerRelation: String, Codable, Equatable, Sendable { case older, same, newer }
+
+/// A server's own words on one line of the app: what does not print is shown as `?`.
+private func plain(_ said: String) -> String {
+    String(String.UnicodeScalarView(said.unicodeScalars.map {
+        $0.properties.generalCategory == .control || $0.properties.generalCategory == .format ? "?" : $0
+    }))
+}
+
 public struct ServerInstallPaths: Codable, Equatable, Sendable {
     public let libDir, binLink, serviceUnit: String
     public init(libDir: String, binLink: String, serviceUnit: String) {
@@ -53,11 +63,16 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     /// Whether the version is that of the engine the server runs. When nothing told which it runs,
     /// what is installed is no ground to update it: it can be a newer one.
     public let tellsRunningEngine: Bool
+    /// How the server's release stands to this Mac's; nil when it has none, or one it does not tell.
+    public let relation: ServerRelation?
+    /// An install was cut there. The next one ends it, or puts back what ran before: until then a
+    /// server with this release or a newer one is said to be `olderInstalled`.
+    public let cutInstall: Bool
 
     private enum CodingKeys: String, CodingKey {
         case outcome, platform, os, arch, distro, homeDir, dataDir, kvmOk, kvmDetail, cowOk, cowDetail, lingerOk
         case lingerDetail, installedVersion, installedProtocol, installedRavinePath, serviceActive, libDirExists
-        case rootCommand, installPaths
+        case rootCommand, installPaths, tellsRunningEngine, relation, cutInstall
     }
 
     public init(from decoder: any Decoder) throws {
@@ -74,11 +89,14 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
             lingerDetail: try c.decode(String.self, forKey: .lingerDetail),
             installedVersion: try c.decodeIfPresent(String.self, forKey: .installedVersion),
             installedProtocol: try c.decodeIfPresent(UInt16.self, forKey: .installedProtocol),
-            installedRavinePath: try c.decodeIfPresent(String.self, forKey: .installedRavinePath),
+            installedRavinePath: try c.decodeIfPresent(String.self, forKey: .installedRavinePath).map(plain),
             serviceActive: try c.decode(Bool.self, forKey: .serviceActive),
             libDirExists: try c.decode(Bool.self, forKey: .libDirExists),
             rootCommand: try c.decodeIfPresent(String.self, forKey: .rootCommand),
-            installPaths: try c.decode(ServerInstallPaths.self, forKey: .installPaths))
+            installPaths: try c.decode(ServerInstallPaths.self, forKey: .installPaths),
+            tellsRunningEngine: try c.decodeIfPresent(Bool.self, forKey: .tellsRunningEngine) ?? true,
+            relation: try c.decodeIfPresent(ServerRelation.self, forKey: .relation),
+            cutInstall: try c.decodeIfPresent(Bool.self, forKey: .cutInstall) ?? false)
     }
 
     public init(
@@ -89,7 +107,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         installedVersion: String? = nil, installedProtocol: UInt16? = nil, installedRavinePath: String? = nil,
         serviceActive: Bool = false, libDirExists: Bool = false, rootCommand: String? = nil,
         installPaths: ServerInstallPaths = ServerInstallPaths(libDir: "~/.local/lib/ravine/", binLink: "~/.local/bin/ravine", serviceUnit: "~/.config/systemd/user/ravine-engine.service"),
-        tellsRunningEngine: Bool = true
+        tellsRunningEngine: Bool = true, relation: ServerRelation? = nil, cutInstall: Bool = false
     ) {
         self.outcome = outcome; self.platform = platform; self.os = os; self.arch = arch; self.distro = distro
         self.homeDir = homeDir; self.dataDir = dataDir; self.kvmOk = kvmOk; self.kvmDetail = kvmDetail
@@ -97,67 +115,18 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         self.installedVersion = installedVersion; self.installedProtocol = installedProtocol
         self.installedRavinePath = installedRavinePath; self.serviceActive = serviceActive
         self.libDirExists = libDirExists; self.rootCommand = rootCommand; self.installPaths = installPaths
-        self.tellsRunningEngine = tellsRunningEngine
+        self.tellsRunningEngine = tellsRunningEngine; self.relation = relation; self.cutInstall = cutInstall
     }
 
     /// Whether an engine runs there as a service and nothing tells its release. The service can be the
     /// person's own and its engine a newer one: nothing is installed over it.
     public var hidesRunningEngine: Bool { serviceActive && !tellsRunningEngine }
 
-    /// How a release and its protocol stand to those of `mine`; nil when the version does not read.
-    static func relation(_ version: String, protocol spoken: UInt16?, to mine: RavineVersionInfo) -> ComparisonResult? {
-        if let spoken, spoken > mine.protocolVersion { return .orderedDescending }
-        if let spoken, spoken < mine.minProtocol { return .orderedAscending }
-        guard let a = ReleaseVersion(version), let b = ReleaseVersion(mine.version) else { return nil }
-        if a != b { return a < b ? .orderedAscending : .orderedDescending }
-        return spoken.map { $0 < mine.protocolVersion } == true ? .orderedAscending : .orderedSame
-    }
-
-    /// Whether the server is known to run an older release than `version`, also when it needs root
+    /// Whether the server is known to run an older release than this Mac's, also when it needs root
     /// before it can be updated.
-    public func runsOlder(than version: String) -> Bool {
-        guard tellsRunningEngine else { return false }
-        if outcome == .olderInstalled { return true }
-        guard outcome == .rootNeeded, let installedVersion, let built = try? readRavineVersionInfo() else { return false }
-        let mine = RavineVersionInfo(
-            version: version, protocolVersion: built.protocolVersion, minProtocol: built.minProtocol, versions: built.versions)
-        return Self.relation(installedVersion, protocol: installedProtocol, to: mine) == .orderedAscending
-    }
-
-    /// This check, by the engine the server runs instead of the first `ravine` in its path. It is
-    /// newer as soon as one of the two is: an install would replace both.
-    func served(by engine: ServedEngine?, mine: RavineVersionInfo) -> ServerCheckResult {
-        guard let engine, let relation = Self.relation(engine.version, protocol: engine.protocolVersion, to: mine) else {
-            return with(outcome, installedVersion, installedProtocol, installedRavinePath, tellsRunningEngine: false)
-        }
-        if outcome == .newerInstalled { return self }
-        let ready = kvmOk && cowOk && lingerOk
-        let shown: ServerCheckOutcome = switch (outcome, relation) {
-        case (_, .orderedDescending): .newerInstalled
-        case (.olderInstalled, .orderedSame), (.ready, .orderedSame): .installed
-        case (.rootNeeded, .orderedSame) where serviceActive: .installed
-        case (.installed, .orderedAscending): ready ? .olderInstalled : .rootNeeded
-        case (.ready, .orderedAscending): .olderInstalled
-        default: outcome
-        }
-        return with(
-            shown, engine.version, engine.protocolVersion, installedRavinePath ?? engine.ravinePath, tellsRunningEngine: true)
-    }
-
-    func with(rootCommand: String?) -> ServerCheckResult {
-        with(outcome, installedVersion, installedProtocol, installedRavinePath, tellsRunningEngine: tellsRunningEngine, rootCommand)
-    }
-
-    private func with(
-        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, _ ravinePath: String?, tellsRunningEngine: Bool,
-        _ command: String? = nil
-    ) -> ServerCheckResult {
-        ServerCheckResult(
-            outcome: outcome, platform: platform, os: os, arch: arch, distro: distro, homeDir: homeDir, dataDir: dataDir,
-            kvmOk: kvmOk, kvmDetail: kvmDetail, cowOk: cowOk, cowDetail: cowDetail, lingerOk: lingerOk,
-            lingerDetail: lingerDetail, installedVersion: version, installedProtocol: spoken,
-            installedRavinePath: ravinePath, serviceActive: serviceActive, libDirExists: libDirExists,
-            rootCommand: command ?? rootCommand, installPaths: installPaths, tellsRunningEngine: tellsRunningEngine)
+    public var runsOlder: Bool {
+        guard tellsRunningEngine || cutInstall else { return false }
+        return outcome == .olderInstalled || (outcome == .rootNeeded && relation == .older)
     }
 }
 
@@ -201,31 +170,17 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
     }
 }
 
-/// Probes a remote server over SSH without changing anything on it (`ravine_server_check`), then asks
-/// a Linux server which release its service starts, also when the service is stopped or waits for its
+/// Probes a remote server over SSH without changing anything on it (`ravine_server_check`). Its
+/// release is that of the engine its service starts, also when the service is stopped or waits for its
 /// restart, or no `ravine` is in the path.
 public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVersion: String? = nil, sshPath: String? = nil) throws(RavineError) -> ServerCheckResult {
-    func ask(_ version: String?) throws(RavineError) -> ServerCheckResult {
-        var out = emptyBuf
-        let status = withRavineStr(sshTarget) { t in
-            withOptionalRavineStr(remoteDataDir) { d in
-                withOptionalRavineStr(version) { v in withOptionalRavineStr(sshPath) { ravine_server_check(t, d, v, $0, &out) } }
-            }
+    var out = emptyBuf
+    let status = withRavineStr(sshTarget) { t in
+        withOptionalRavineStr(remoteDataDir) { d in
+            withOptionalRavineStr(localVersion) { v in withOptionalRavineStr(sshPath) { ravine_server_check(t, d, v, $0, &out) } }
         }
-        return try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
     }
-    let check = try ask(localVersion)
-    guard check.platform == .linux, check.outcome != .unsupportedPlatform, check.outcome != .unreachable else { return check }
-    let built = try readRavineVersionInfo()
-    let mine = RavineVersionInfo(
-        version: localVersion ?? built.version, protocolVersion: built.protocolVersion,
-        minProtocol: built.minProtocol, versions: built.versions)
-    let served = check.served(by: try ServedEngine.read(sshTarget: sshTarget, sshPath: sshPath), mine: mine)
-    guard served.outcome == .rootNeeded, check.outcome == .installed else { return served }
-    // Of a server that has this release in its path no root command is given, though the engine it runs
-    // is older. It is the one given to a Mac with a release above any.
-    let above = try ask("999999.0.0")
-    return above.outcome == .rootNeeded ? served.with(rootCommand: above.rootCommand) : served
+    return try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
 }
 
 private final class ServerInstallProgressBox: @unchecked Sendable {
