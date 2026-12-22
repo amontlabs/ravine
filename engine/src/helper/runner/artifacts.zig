@@ -226,8 +226,15 @@ pub const registry = [_]Artifact{
         .pattern = "computers/<id>/boundary.log",
         .kind = .diagnostic_log,
         .writer = "src/helper/runner/managed_net.zig (boundary.record)",
-        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig dumps its tail",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
         .purpose = "The boundary's own lines, also sent to the recorder",
+    },
+    .{
+        .pattern = "computers/<id>/boundary.log.1",
+        .kind = .diagnostic_log,
+        .writer = "src/helper/runner/managed_net.zig (boundary.record), once boundary.log is full",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
+        .purpose = "The lines before those of boundary.log",
     },
     .{
         .pattern = "computers/<id>/gvproxy.log",

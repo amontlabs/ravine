@@ -618,6 +618,29 @@ pub const Shared = struct {
         return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
+    /// Writes into `f` what an ask shows of a held request, or of a held call to a service, and
+    /// what the answers log keeps of it: its method, whole target and the path the rules match,
+    /// with every value of a secret of the computer in them written `*`, in any form a reply is
+    /// searched for, before they are cut to what an ask shows. The rules still match the path as
+    /// sent, kept in memory only: a value with a slash in it, cleared, would change what the path
+    /// names.
+    pub fn clearShown(self: *Shared, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
+        const shown = try self.gpa.alloc(u8, target.len + method.len);
+        defer {
+            std.crypto.secureZero(u8, shown);
+            self.gpa.free(shown);
+        }
+        const t = shown[0..target.len];
+        const m = shown[target.len..];
+        @memcpy(t, target);
+        @memcpy(m, method);
+        if (try self.record.scrubAll(t, .{ .lines = false })) {
+            f.show(t);
+            f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
+        }
+        if (try self.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
+    }
+
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         const version = self.holds.version;
@@ -638,8 +661,12 @@ pub const Shared = struct {
         // A request that asks its server for another method or path says which.
         var override_buf: [40]u8 = undefined;
         const override: []const u8 = if (!fp.overridden.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{fp.overridden.word()}) catch "";
-        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}{s}", .{
-            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by, service, override,
+        // A path the ask does not show whole says so, as a file's name cut to fit a line does
+        // (`managed_record.jwName`).
+        var cut_buf: [100]u8 = undefined;
+        const cut: []const u8 = if (fp.path_cut) |whole| std.fmt.bufPrint(&cut_buf, ",\"path_cut\":true,\"path_bytes\":{d},\"path_digest\":\"{x}\"", .{ whole.bytes, whole.digest }) catch "" else "";
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\"{s},\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}{s}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), cut, fp.body, fp.key, version, by, service, override,
         });
         if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
@@ -2940,28 +2967,6 @@ const Exchange = struct {
         return self.conn.reopenUpstream();
     }
 
-    /// Writes into `f` what an ask shows of a held request and what the answers log keeps of it:
-    /// its method, whole target and the path the rules match, with every value of a secret of
-    /// the computer in them written `*`, in any form a reply is searched for, before they are
-    /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
-    /// value with a slash in it, cleared, would change what the path names.
-    fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
-        const shown = try self.gpa.alloc(u8, target.len + method.len);
-        defer {
-            std.crypto.secureZero(u8, shown);
-            self.gpa.free(shown);
-        }
-        const t = shown[0..target.len];
-        const m = shown[target.len..];
-        @memcpy(t, target);
-        @memcpy(m, method);
-        if (try self.conn.shared.record.scrubAll(t, .{ .lines = false })) {
-            f.show(t);
-            f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
-        }
-        if (try self.conn.shared.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
-    }
-
     /// `kind`, a tool's kind as the request sent it, with every value of a secret of the
     /// computer in it written `*`, in any form a reply is searched for, in `out`.
     fn clearKind(self: *Exchange, kind: []const u8, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
@@ -3102,7 +3107,7 @@ const Exchange = struct {
         if (held_by_rule or limited_model) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
-            self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
+            shared.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
             begun = b;
@@ -3135,7 +3140,7 @@ const Exchange = struct {
             // The path as the program wrote it. A value swapped into it is not in this copy.
             // Its length too: what is past the first 300 bytes is not in the record, and the
             // record says how much there was.
-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
+            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), shared.record.shown(&path_buf, path, path_buf.len), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
         }
         // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
         // decoded in place (`ending-the-encrypted-connection-v2`, B19).
@@ -3162,7 +3167,7 @@ const Exchange = struct {
             if (shared.decoders) |d| self.request_body.reader = d.open(r, .request, .json, self.sink.sink());
             if (r.model) |m| {
                 var model_buf: [300]u8 = undefined;
-                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{rec.esc(&model_buf, m)});
+                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{shared.record.shown(&model_buf, m, model_buf.len)});
             }
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
@@ -3498,8 +3503,8 @@ const Exchange = struct {
         for (swapped.notes()) |s| {
             var name_buf: [80]u8 = undefined;
             self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
-                self.secrets[s.secret].name,                              self.secrets[s.secret].computer, s.where,
-                if (s.header) |h| rec.esc(&name_buf, h.of(head)) else "", s.why,
+                self.secrets[s.secret].name,                                                                  self.secrets[s.secret].computer, s.where,
+                if (s.header) |h| self.conn.shared.record.shown(&name_buf, h.of(head), name_buf.len) else "", s.why,
             });
         }
     }
@@ -4209,7 +4214,7 @@ const Exchange = struct {
                 if (lower(name, "anthropic-ratelimit-") or lower(name, "x-ratelimit-") or lower(name, "x-codex-") or lower(name, "retry-after") or lower(name, "request-id") or lower(name, "x-request-id")) {
                     var n_buf: [80]u8 = undefined;
                     var v_buf: [200]u8 = undefined;
-                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ rec.esc(&n_buf, name), rec.esc(&v_buf, h.value.of(head)) });
+                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ shared.record.shown(&n_buf, name, n_buf.len), shared.record.shown(&v_buf, h.value.of(head), v_buf.len) });
                 }
             }
         }
@@ -5903,6 +5908,63 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
         h.shared.holds.endAll();
         _ = try t.program.message(&pb);
     }
+}
+
+/// The value `ruledPolicy`'s secret `k` has, and what is written in its place.
+const k_value = "VAL-k-0123456789abcdef";
+const k_cleared: [k_value.len]u8 = @splat('*');
+
+test "a held request's line says its path was cut, how long it was and which it is, and is the same whatever a secret's value in it" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var pb: [4096]u8 = undefined;
+    const start = "/v1/charges/";
+    const fill: [hold.path_shown_max - start.len]u8 = comptime @splat('a');
+    // As long as an ask shows, whole; one byte longer, cut; the value across the cut, whole after it.
+    const targets = [_]struct { sent: []const u8, cleared: []const u8 }{
+        .{ .sent = chargeTo(start ++ fill), .cleared = start ++ fill },
+        .{ .sent = chargeTo(start ++ fill ++ "b"), .cleared = start ++ fill ++ "b" },
+        .{ .sent = chargeTo(start ++ fill ++ "c"), .cleared = start ++ fill ++ "c" },
+        .{ .sent = chargeTo(start ++ fill[4..] ++ k_value ++ "/d"), .cleared = start ++ fill[4..] ++ k_cleared ++ "/d" },
+        .{ .sent = chargeTo(start ++ fill ++ "/" ++ k_value), .cleared = start ++ fill ++ "/" ++ k_cleared },
+    };
+    for (targets) |target| {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        h.text.clearRetainingCapacity();
+        try t.program.write(target.sent);
+        try waitParked(h, 1);
+        const lines = try h.lines();
+        try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
+        var want_buf: [512]u8 = undefined;
+        const whole = target.cleared.len <= hold.path_shown_max;
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(target.cleared, &sum, .{});
+        const shown = target.cleared[0..@min(target.cleared.len, hold.path_shown_max)];
+        const want = if (whole)
+            try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}\",\"body_sha256\":", .{shown})
+        else
+            try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}\",\"path_cut\":true,\"path_bytes\":{d},\"path_digest\":\"{x}\",\"body_sha256\":", .{ shown, target.cleared.len, sum[0..8] });
+        try testing.expect(std.mem.find(u8, lines, want) != null);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+}
+
+test "a request's line shows no part of a secret's value its cut goes through" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    // The line holds the first 300 bytes of a path: the value begins before and ends after.
+    const start = "/v1/models/" ++ comptime @as([280]u8, @splat('a'));
+    _ = try t.once("GET " ++ start ++ k_value ++ "/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &hb, &pb);
+    const lines = try h.lines();
+    var want_buf: [400]u8 = undefined;
+    try testing.expect(std.mem.find(u8, lines, try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}{s}\",\"path_bytes\":{d},", .{ start, k_cleared[0 .. 300 - start.len], start.len + k_value.len + 2 })) != null);
+    try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
 }
 
 test "a held request's path keeps no value of a secret in the answers log: a late yes is written with it cleared" {
