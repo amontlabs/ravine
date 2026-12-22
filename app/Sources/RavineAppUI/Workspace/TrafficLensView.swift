@@ -299,12 +299,17 @@ enum TrafficFactParser {
             ?? stringValue(prefix: "request_id=", in: fact)
     }
 
-    static func model(in fields: [String: JSONValue]) -> String? {
+    /// The model a line says was asked for.
+    static func modelAsked(in fields: [String: JSONValue]) -> String? {
+        if let m = fields["model"]?.stringValue, fields["side"]?.stringValue != "reply" { return m }
         // A format whose requests name their model in the path has it as a field of the line.
-        if let m = (fields["model"] ?? fields["model_asked"])?.stringValue { return m }
-        guard let fact = fields["fact"]?.stringValue else { return nil }
-        return stringValue(prefix: "model_asked=", in: fact)
-            ?? stringValue(prefix: "model_answered=", in: fact)
+        return fields["model_asked"]?.stringValue ?? fields["fact"]?.stringValue.flatMap { stringValue(prefix: "model_asked=", in: $0) }
+    }
+
+    /// The model a line says answered, which can have another name than the one asked for.
+    static func modelAnswered(in fields: [String: JSONValue]) -> String? {
+        if let m = fields["model"]?.stringValue, fields["side"]?.stringValue == "reply" { return m }
+        return fields["fact"]?.stringValue.flatMap { stringValue(prefix: "model_answered=", in: $0) }
     }
 
     static func provider(in fields: [String: JSONValue]) -> String? {
@@ -429,7 +434,8 @@ struct TrafficRequestEntry: Identifiable {
     var toolRequestCount: Int
     var lines: [PresentedRecordLine]
     var newestOrder: Int
-    var model: String? = nil
+    var modelAsked: String? = nil
+    var modelAnswered: String? = nil
     var provider: String? = nil
     var tokensIn: UInt64? = nil
     var tokensOut: UInt64? = nil
@@ -445,7 +451,8 @@ struct TrafficConversation: Identifiable {
     let computerScope: RecordScope
     let conversation: String
     let provider: String?
-    let model: String?
+    let modelAsked: String?
+    let modelAnswered: String?
     let requests: [TrafficRequestEntry]
 
     /// Whether a line names the conversation, or the calls are those no line ties to one.
@@ -458,7 +465,8 @@ struct TrafficConversation: Identifiable {
         if let provider, !provider.isEmpty { words = words + " · \(name: provider)" }
         words = words + " · \(name: computer)"
         if isNamed { words = words + " · conversation \(name: conversation)" }
-        if let model, !model.isEmpty { words = words + " · asks for \(name: model)" }
+        if let modelAsked, !modelAsked.isEmpty { words = words + " · asks for \(name: modelAsked)" }
+        if let modelAnswered, !modelAnswered.isEmpty { words = words + " · answered by \(name: modelAnswered)" }
         return words
     }
 
@@ -530,7 +538,8 @@ struct TrafficConversation: Identifiable {
                 }
                 continue
             }
-            if let m = TrafficFactParser.model(in: f) { requests[at].model = m }
+            if let m = TrafficFactParser.modelAsked(in: f) { requests[at].modelAsked = m }
+            if let m = TrafficFactParser.modelAnswered(in: f) { requests[at].modelAnswered = m }
             if let p = TrafficFactParser.provider(in: f) { requests[at].provider = p }
             if let ti = TrafficFactParser.tokensIn(in: f) { requests[at].tokensIn = ti }
             if let to = TrafficFactParser.tokensOut(in: f) { requests[at].tokensOut = to }
@@ -560,7 +569,7 @@ struct TrafficConversation: Identifiable {
             }
             return TrafficConversation(
                 id: key, computerScope: group.scope, conversation: group.conversation,
-                provider: shared(\.provider), model: shared(\.model), requests: group.requests)
+                provider: shared(\.provider), modelAsked: shared(\.modelAsked), modelAnswered: shared(\.modelAnswered), requests: group.requests)
         }
         .sorted { ($0.requests.first?.newestOrder ?? 0) > ($1.requests.first?.newestOrder ?? 0) }
     }
@@ -577,12 +586,11 @@ struct TrafficConversation: Identifiable {
         guard !q.isEmpty else { return conversations }
         return conversations.compactMap { conv in
             let convMatches = conv.conversation.lowercased().contains(q)
-                || (conv.model?.lowercased().contains(q) ?? false)
-                || (conv.provider?.lowercased().contains(q) ?? false)
+                || [conv.modelAsked, conv.modelAnswered, conv.provider].contains { $0?.lowercased().contains(q) ?? false }
             if convMatches { return conv }
             let matchedReqs = conv.requests.filter { req in
                 if "request \(req.requestText)".lowercased().contains(q) { return true }
-                if req.model?.lowercased().contains(q) == true || req.provider?.lowercased().contains(q) == true { return true }
+                if [req.modelAsked, req.modelAnswered, req.provider].contains(where: { $0?.lowercased().contains(q) ?? false }) { return true }
                 return req.toolLines.contains { tool in
                     let f = tool.line.fields
                     let name = TrafficFactParser.tool(in: f) ?? ""
@@ -593,7 +601,7 @@ struct TrafficConversation: Identifiable {
             guard !matchedReqs.isEmpty else { return nil }
             return TrafficConversation(
                 id: conv.id, computerScope: conv.computerScope, conversation: conv.conversation,
-                provider: conv.provider, model: conv.model, requests: matchedReqs)
+                provider: conv.provider, modelAsked: conv.modelAsked, modelAnswered: conv.modelAnswered, requests: matchedReqs)
         }
     }
 }
@@ -805,7 +813,7 @@ private struct TrafficRequestInspector: View {
                     seqLinkRow("seq", line: rq.line)
                     WorkbenchKeyValueGrid(items: [
                         .init(key: "provider", value: request.provider ?? f["provider"]?.stringValue ?? "—"),
-                        .init(key: "model", value: request.model ?? f["model"]?.stringValue ?? "—"),
+                        .init(key: "model", value: request.modelAsked.map(ShownText.escaped) ?? "—"),
                         .init(key: "↑ out", value: f["bytes_out"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—"),
                         .init(key: "time", value: RecorderModel.clock(ns: rq.line.timeNs), help: rq.line.timeString),
                     ])
@@ -825,6 +833,7 @@ private struct TrafficRequestInspector: View {
                     seqLinkRow("seq", line: rp.line)
                     WorkbenchKeyValueGrid(items: [
                         .init(key: "status", value: request.status ?? "—"),
+                        .init(key: "model", value: request.modelAnswered.map(ShownText.escaped) ?? "—"),
                         .init(key: "tokens in", value: (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
                         .init(key: "tokens out", value: (request.tokensOut ?? f["tokens_out"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
                         .init(key: "took", value: (f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value).map(WorkbenchFormat.durationMs) ?? "—"),

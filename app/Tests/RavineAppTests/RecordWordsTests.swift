@@ -376,6 +376,16 @@ import Testing
         let header = conversation.header(count: "1 request", computer: "web")
         #expect(header.text == "1 request · api.x.com · web · asks for claude · 40 requests")
         #expect(header.pieces.filter(\.isName).map(\.text) == ["api.x.com", "web", "claude · 40 requests"])
+        // A provider can answer with another name than the one asked: each is said for what it is.
+        let answered = try #require(Self.conversations([
+            Self.call("model_asked=claude-sonnet-latest", seq: 1, side: "request"),
+            Self.call("model_answered=claude-sonnet-5-6-20261101", seq: 2),
+        ]).first)
+        #expect(answered.header(count: "1 request", computer: "web").text
+            == "1 request · web · asks for claude-sonnet-latest · answered by claude-sonnet-5-6-20261101")
+        for name in ["latest", "20261101"] { #expect(TrafficConversation.filter([answered], query: name).count == 1) }
+        let reply = try #require(Self.conversations([Self.call("model_answered=claude-sonnet-5-6", seq: 1)]).first)
+        #expect(reply.header(count: "1 request", computer: "web").text == "1 request · web · answered by claude-sonnet-5-6")
         let named = try #require(Self.conversations([Self.call("conversation=2 requests", seq: 1)]).first)
         #expect(named.header(count: "1 request", computer: "web").text == "1 request · web · conversation 2 requests")
     }
@@ -429,7 +439,7 @@ import Testing
     @MainActor
     @Test func aModelNamedInThePathIsTheCallsModel() throws {
         let asked = Self.line("model_call", ["id": 7, "request": 1, "side": "request", "model_asked": "gemini-4", "host": "a.example"], outside: "boundary")
-        #expect(try #require(Self.conversations([asked]).first).requests.map(\.model) == ["gemini-4"])
+        #expect(try #require(Self.conversations([asked]).first).requests.map(\.modelAsked) == ["gemini-4"])
     }
 
     @Test func aLookupSaysOnlyWhatHappened() {
@@ -463,7 +473,7 @@ import Testing
         #expect(tool("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=bash") == "bash")
         #expect(tool("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file cut=true") == "read file")
         #expect(tool("tool_call index=0 runs=program kind=tool_use id=x name=evil name=bash") == nil)
-        #expect(TrafficFactParser.model(in: ["fact": .string("model_asked=my model")]) == "my model")
+        #expect(TrafficFactParser.modelAsked(in: ["fact": .string("model_asked=my model")]) == "my model")
     }
 
     // MARK: Traffic
@@ -495,12 +505,12 @@ import Testing
         let requests = try #require(conversations.first).requests
         #expect(requests.count == 3)
         let first = try #require(requests.first { $0.lines.contains { $0.line.seq == 2 } })
-        #expect(first.model == "claude-sonnet-5-6" && first.provider == "api.anthropic.com" && first.status == "200")
+        #expect(first.modelAsked == "claude-sonnet-5-6" && first.provider == "api.anthropic.com" && first.status == "200")
         #expect(first.tokensOut == 340)
         #expect(first.toolRequestCount == 1)
         #expect(first.lines.map(\.line.seq) == [2, 6, 7, 8, 9])
         let other = try #require(requests.first { $0.lines.contains { $0.line.seq == 4 } })
-        #expect(other.model == "gpt-6" && other.provider == "api.openai.com" && other.tokensOut == 20 && other.status == nil)
+        #expect(other.modelAsked == "gpt-6" && other.provider == "api.openai.com" && other.tokensOut == 20 && other.status == nil)
         #expect(Set(requests.map(\.requestText)).count == 3, "each is named apart")
     }
 
@@ -529,7 +539,7 @@ import Testing
             fact("model_asked=claude-sonnet-5-6", seq: 3, count: 9, side: "request"),
         ])
         let requests = try #require(conversations.first).requests
-        #expect(requests.map(\.model) == ["claude-sonnet-5-6", "gpt-6"])
+        #expect(requests.map(\.modelAsked) == ["claude-sonnet-5-6", "gpt-6"])
         #expect(requests.map(\.tokensOut) == [nil, 20])
         #expect(Set(requests.map(\.id)).count == 2)
     }
@@ -547,7 +557,7 @@ import Testing
             Self.line("model_call", ["id": 7, "request": 1, "side": side, "fact": text, "count": ["id": count, "n": 1]], seq: seq, outside: "boundary")
         }
         func models(_ lines: [RecordLine]) -> [[String?]] {
-            Self.conversations(lines).flatMap(\.requests).map { [$0.model, $0.tokensOut.map(String.init), $0.requestText] }
+            Self.conversations(lines).flatMap(\.requests).map { [$0.modelAsked, $0.tokensOut.map(String.init), $0.requestText] }
         }
         let asked = fact("model_asked=gpt-6", seq: 2, count: 3, side: "request"), answered = fact("tokens.output=12", seq: 5, count: 4)
         let starting = Self.line("computer_state", ["computer_id": 1, "state": "starting"], seq: 3)

@@ -312,7 +312,7 @@ import Testing
 
         let conversations = TrafficConversation.build(lines.map(\.line))
         #expect(conversations.count == 1)
-        #expect(conversations[0].model == "claude-sonnet-4")
+        #expect(conversations[0].modelAsked == "claude-sonnet-4")
         #expect(conversations[0].provider == "api.anthropic.com")
         #expect(conversations[0].requests.count == 1)
         #expect(conversations[0].requests[0].tokensIn == 1500)

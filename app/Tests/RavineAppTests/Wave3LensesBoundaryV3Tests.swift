@@ -425,7 +425,7 @@ import Testing
         let conv = try #require(conversations.first)
         #expect(conv.conversation == "conv-a")
         #expect(conv.provider == "anthropic")
-        #expect(conv.model == "claude-sonnet-4-6")
+        #expect(conv.modelAsked == "claude-sonnet-4-6")
         #expect(conv.requests.map(\.requestText) == ["2", "1"])
 
         let req1 = conv.requests[1]
