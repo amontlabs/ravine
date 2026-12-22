@@ -811,10 +811,13 @@ pub const Scope = struct {
                     try ops.flushDir(self.dirZ());
                 } else {
                     const first = if (from_mending) r.mended.?.first else self.next_seq;
-                    const rest = try self.readRest(segments);
-                    defer self.gpa.free(rest);
-                    var kept_buf: [48]u8 = undefined;
-                    _ = try self.keepRest(&kept_buf, rest, first);
+                    // With no line read the first segment is one of those set aside whole.
+                    if (self.segment > 0) {
+                        const rest = try self.readRest(segments);
+                        defer self.gpa.free(rest);
+                        var kept_buf: [48]u8 = undefined;
+                        _ = try self.keepRest(&kept_buf, rest, first);
+                    }
                     try self.setAside(segments, first, opts);
                 }
             },
@@ -3636,6 +3639,35 @@ test "a segment that does not follow is set aside under the line it stood after,
     const others = try std.mem.concat(gpa, u8, &.{ after[0..at], after[at + added.len ..] });
     defer gpa.free(others);
     try testing.expectEqualStrings(before, others);
+}
+
+test "a first segment whose header does not read is set aside once" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    const first = try gpa.dupe(u8, sim.contents("/rec/c1/000001.ravinerec").?);
+    defer gpa.free(first);
+    first[0] ^= 1;
+    sim.writeDurable("/rec/c1/000001.ravinerec", first);
+    sim.removeDurable("/rec/c1/000002.ravinerec");
+    sim.removeDurable("/rec/c1/000003.ravinerec");
+    sim.removeDurable("/rec/c1/head");
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try testing.expectEqual(@as(?Head, null), scope.head());
+    const kept = try listKept(gpa, &ops);
+    defer gpa.free(kept);
+    const want = try std.fmt.allocPrint(gpa, "000001.lost-1 ({d})\n", .{first.len});
+    defer gpa.free(want);
+    try testing.expectEqualStrings(want, kept);
+    try testing.expectEqualSlices(u8, first, sim.contents("/rec/c1/000001.lost-1").?);
+    try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 1 });
+    try scope.commit();
+    try expectLines(&ops, "/rec/c1", 1);
 }
 
 /// A record left by an engine that took a failed flush of its lines as done, and stopped: the flush
