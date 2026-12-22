@@ -2864,10 +2864,15 @@ const Exchange = struct {
 
     /// Answers the program itself, in place of the host, and ends the connection.
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
+        self.answerWith(status, "", why);
+    }
+
+    /// `answer`, with `lines`, whole header lines, in its head.
+    fn answerWith(self: *Exchange, status: []const u8, lines: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return;
-        const text = http1.formatPlainReply(&buf, status, body) orelse return;
+        const text = http1.formatPlainReplyWith(&buf, status, lines, body) orelse return;
         bestEffort(self.conn.client.writeAll(text, self.idleMs()));
     }
 
@@ -3535,7 +3540,8 @@ const Exchange = struct {
             }
             if (!self.held_share.add(took.used)) {
                 self.note("\"request-refused\",\"why\":\"too-many-read-before-sending\"", .{});
-                self.answer("413 Content Too Large", "it is read whole before it is sent, and the computer has too many such requests under way");
+                // Nothing is wrong with this one: the same request passes once there is room.
+                self.answerWith("503 Service Unavailable", "Retry-After: 1\r\n", "it is read whole before it is sent, and other requests of this computer that are fill the room for that");
                 return error.Cut;
             }
             self.held.appendSlice(self.gpa, u.rest[0..took.used]) catch return error.Cut;
@@ -8880,7 +8886,9 @@ test "requests read whole before they are sent share one bound, past which one i
     const refused = try ts[2].program.message(&buf);
     _ = c.shutdown(ts[2].program.fd, c.SHUT.RDWR);
     more.join();
-    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 413 "));
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.find(u8, refused, "\r\nRetry-After: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, refused, "other requests of this computer") != null);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"too-many-read-before-sending\"") != null);
     try expectKept(h, 2 * piece.len);
     // One of the first ends: it goes to its host, and what it held is free before the reply came.

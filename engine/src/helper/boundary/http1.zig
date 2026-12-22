@@ -147,7 +147,12 @@ pub fn readHead(stream: anytype, buf: []u8, len: *usize, deadline: i64) !?usize 
 
 /// Formats a plain-text `Connection: close` HTTP/1.1 reply into `buf`.
 pub fn formatPlainReply(buf: []u8, status: []const u8, body: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch null;
+    return formatPlainReplyWith(buf, status, "", body);
+}
+
+/// `formatPlainReply`, with `lines`, whole header lines, in its head.
+pub fn formatPlainReplyWith(buf: []u8, status: []const u8, lines: []const u8, body: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "HTTP/1.1 {s}\r\n{s}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, lines, body.len, body }) catch null;
 }
 
 /// Whether a header's name is `want` (lower case), with `_` read as `-`.
