@@ -319,6 +319,15 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
     };
 }
 
+/// The entry an exact version of nixpkgs stays on through an update when the newest commit does
+/// not give it: `previous`'s own, when it already holds what the line asks.
+fn pinnedPrevious(rp: *const toml.Package, prev: ?*const nix.Resolved, mode: Mode) ?*const nix.ResolvedPackage {
+    if (mode != .update or rp.isDirect() or rp.asks.len == 0 or rp.isLatest()) return null;
+    const previous = prev orelse return null;
+    const prev_pkg = previous.findPackage(rp.name) orelse return null;
+    return if (previousMatchesRecipe(rp, prev_pkg, previous)) prev_pkg else null;
+}
+
 /// What the resolve computer may say of a package in place of "ok", and what stands for its reason
 /// when it gives none.
 const refusals = [_]struct { status: []const u8, err: Error, why: []const u8 }{
@@ -396,6 +405,7 @@ pub fn parseAndMerge(
         if (shouldKeepPrevious(rp, previous, mode, scope) != null) continue;
         const raw = findPkgRaw(doc.packages, rp.name) orelse continue;
         if (std.mem.eql(u8, raw.status, "ok")) continue;
+        if (pinnedPrevious(rp, previous, mode) != null) continue;
         for (refusals) |refusal| {
             if (!std.mem.eql(u8, raw.status, refusal.status)) continue;
             return report.refuse(rp.name, if (raw.detail.len != 0) raw.detail else refusal.why, refusal.err);
@@ -417,17 +427,12 @@ pub fn parseAndMerge(
             .nixpkgs => |orig| {
                 // Exact version pin check!
                 const exact_pin = rp.asks.len != 0 and !rp.isLatest();
-                if (exact_pin and !std.mem.eql(u8, raw.version, rp.asks)) {
+                const refused = !std.mem.eql(u8, raw.status, "ok");
+                if (exact_pin and (refused or !std.mem.eql(u8, raw.version, rp.asks))) {
                     // On `update`, if `previous` already satisfied this pin, keep it on its earlier commit!
-                    if (mode == .update) {
-                        if (previous) |prev| {
-                            if (prev.findPackage(rp.name)) |prev_pkg| {
-                                if (previousMatchesRecipe(rp, prev_pkg, prev)) {
-                                    dst.* = try copyPreviousPackage(a, prev_pkg, prev, &commits_buf, &commits_len);
-                                    continue;
-                                }
-                            }
-                        }
+                    if (pinnedPrevious(rp, previous, mode)) |prev_pkg| {
+                        dst.* = try copyPreviousPackage(a, prev_pkg, previous.?, &commits_buf, &commits_len);
+                        continue;
                     }
                     return report.refuseFmt(rp.name, "asked {s}, {s} holds {s}", .{ rp.asks, nix.nixpkgs_branch, raw.version }, error.PinUnsatisfied);
                 }

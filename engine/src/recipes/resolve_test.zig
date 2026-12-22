@@ -520,3 +520,25 @@ test "a line of an edited recipe that asks for other facts is resolved again, an
         try testing.expectEqual(case.moves, asked);
     }
 }
+test "an update keeps a pinned package on its commit when the newest one no longer gives it at all" {
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+    var first = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, initial_guest_json, &report);
+    defer first.deinit();
+    const ok_line = "{ \"name\": \"lychee\", \"status\": \"ok\", \"version\": \"0.25.0\", \"unfree\": false, \"arm64\": { \"prebuilt\": true }, \"x86_64\": { \"prebuilt\": true } }";
+    for ([_][]const u8{ "not_found", "unstated_downloads" }) |status| {
+        const refused = try std.mem.concat(gpa, u8, &.{ "{ \"name\": \"lychee\", \"status\": \"", status, "\", \"detail\": \"gone\" }" });
+        defer gpa.free(refused);
+        const json = try std.mem.replaceOwned(u8, gpa, moved_guest_json, ok_line, refused);
+        defer gpa.free(json);
+        try testing.expect(std.mem.indexOf(u8, json, status) != null);
+        var updated = try resolve.parseAndMerge(gpa, recipe, &first.value, .update, .all, json, &report);
+        defer updated.deinit();
+        try testing.expectEqualStrings("0.24.2", updated.value.findPackage("lychee").?.version);
+        try testing.expectEqualStrings("26.15.1", updated.value.findPackage("nodejs_26").?.version);
+        // With no lock to stay on, the refusal is the answer.
+        try testing.expect(if (resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report)) |_| false else |_| true);
+        try testing.expectEqualStrings("lychee", report.package());
+    }
+}
