@@ -1789,7 +1789,9 @@ pub const HelperDriver = struct {
         const how = lease_mod.giveUpStart(dir, l, effect, &fenced) catch return .gave_up;
         switch (how) {
             .failed => {
-                if (pid) |p| reapQuietly(p);
+                // One that did not come to the lock in its time would take it later, and exit once
+                // it read the lease; one that then hung would keep the computer from starting.
+                abandonLaunch(pid, null);
                 return failed;
             },
             .helper_may_live => {

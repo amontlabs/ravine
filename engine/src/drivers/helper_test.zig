@@ -3951,3 +3951,25 @@ test "a stop, a restore and a drop asked again by the engine started next, which
         try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
     }
 }
+
+test "a start given up before its helper took the computer ends that helper" {
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 300 });
+    defer b.deinit();
+    // A helper that comes to nothing, and ends by itself long after.
+    var bin_buf: sys.PathBuf = undefined;
+    var pid_buf: sys.PathBuf = undefined;
+    const pid_file = try b.tmp.sub(&pid_buf, "helper.pid");
+    var text_buf: [sys.path_max + 64]u8 = undefined;
+    try writeTestFile(b.tmp.path(), "late-helper", try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > '{s}'\nexec sleep 30\n", .{pid_file}), 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&bin_buf, "late-helper");
+    try b.setUp(1, "main", .limited);
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    const text = try readAll(pid_file);
+    defer testing.allocator.free(text);
+    const pid = try std.fmt.parseInt(c.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+    const lives = c.kill(pid, @fromBackingInt(0)) == 0;
+    if (lives) _ = c.kill(pid, c.SIG.KILL);
+    try testing.expect(!lives);
+}
