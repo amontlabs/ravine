@@ -1200,7 +1200,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('play', () => {
     // The event arrives after the fact: an element paused again since then has nothing to report.
-    if (fallbackClock || audio.paused) return;
+    if (audio.paused) return;
+    if (suspended) {
+      // A media key or the system's controls, with Home off the document: nothing on screen could stop the sound.
+      audio.pause?.();
+      return;
+    }
+    if (fallbackClock) return;
     if (filmPending) {
       // A media key or the system's controls started the sound during the wait: it waits like Play.
       audio.pause?.();

@@ -602,6 +602,18 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('stays silent when a media key asks for sound while Home is off the page', () => {
+    const { controller, audio, pauseSpy } = setup();
+    controller.play();
+    controller.suspend();
+    pauseSpy.mockClear();
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => false });
+    audio.dispatchEvent(new Event('play'));
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(document.querySelector('[data-video-stage]')!.classList.contains('is-paused')).toBe(true);
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.
