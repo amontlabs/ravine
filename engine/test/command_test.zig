@@ -1172,6 +1172,18 @@ test "what secrets attach says a host still needs is a command that does it" {
     try r.stop(gpa);
 }
 
+test "a flag of an import given with a recipe is said to go with --import, written as a flag" {
+    for ([_][2][]const u8{ .{ "--to", "app" }, .{ "--include-ignored", "" }, .{ "--include-env", "" }, .{ "--https-remotes", "" } }) |flag| {
+        const all = [_][]const u8{ "computers", "setup", "new", "open", "--recipe", "tools", flag[0], flag[1] };
+        const ran = try runIn("/tmp/ravine-no-engine-here", all[0 .. all.len - @intFromBool(flag[1].len == 0)], .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        var buf: [128]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "--recipe and {s} cannot both be given.", .{flag[0]}));
+        try expectLacks(ran.err, "takes no flag");
+    }
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

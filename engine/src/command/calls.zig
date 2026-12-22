@@ -1762,6 +1762,14 @@ fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []c
     } };
 }
 
+/// The parameter `name` of `action`.
+fn paramOf(comptime action: Action, comptime name: []const u8) *const Param {
+    const at = comptime for (table.specOf(action).params, 0..) |p, i| {
+        if (std.mem.eql(u8, p.name, name)) break i;
+    } else @compileError(@tagName(action) ++ " has no parameter " ++ name);
+    return &table.specOf(action).params[at];
+}
+
 /// A flag of an import given to `computers setup`: without `--import` it imports nothing.
 fn importFlagGiven(p: *const Parsed) ?*const Param {
     for (table.specOf(.computers_setup).params, p.slots[0..table.specOf(.computers_setup).params.len]) |*pm, *slot| {
@@ -1783,15 +1791,13 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     const mode = p.choice(.computers_setup, "network_mode", api.NetworkMode);
     if (p.optText(.computers_setup, "recipe")) |recipe_name| {
         // The parser refuses `--import` beside it; its flags alone import nothing either.
-        if (importFlagGiven(p)) |pm| return badUsage(.computers_setup, .{ .unknown_flag = pm.name });
+        if (importFlagGiven(p)) |pm| return badUsage(.computers_setup, .{ .exclusive = .{ paramOf(.computers_setup, "recipe"), pm } });
         return setupFromRecipe(s, name, mode, recipe_name);
     }
     const given = p.optText(.computers_setup, "import") orelse {
         if (importFlagGiven(p)) |pm| {
-            const import_param = for (table.specOf(.computers_setup).params) |*q| {
-                if (std.mem.eql(u8, q.name, "import")) break q;
-            } else pm;
-            return badUsage(.computers_setup, .{ .missing = import_param });
+            _ = pm;
+            return badUsage(.computers_setup, .{ .missing = paramOf(.computers_setup, "import") });
         }
         const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
         return mutate(s, &c);
