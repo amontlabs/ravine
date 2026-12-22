@@ -93,20 +93,12 @@ pub const Section = enum(u3) {
 };
 
 pub const all_sections: u8 = 0xff;
-pub const is_fact_bit: u8 = 1 << 0;
-pub const is_report_bit: u8 = 1 << 1;
-pub const all_is: u8 = is_fact_bit | is_report_bit;
 
 pub fn sectionBit(s: Section) u8 {
     return @as(u8, 1) << @backingInt(s);
 }
 
-pub fn isBit(is_report: bool) u8 {
-    return if (is_report) is_report_bit else is_fact_bit;
-}
-
-pub fn sectionOf(is_report: bool, from_engine: bool, kind: []const u8) Section {
-    const k = api.StoredKind.of(kind);
+fn sectionOf(k: api.StoredKind, is_report: bool, from_engine: bool) Section {
     return switch (k.shown(is_report, from_engine)) {
         .report => .reports,
         .gap => .gaps,
@@ -167,23 +159,11 @@ const Chain = struct {
         if (h.segment != n or h.computer != c.computer or h.first_seq != c.next_seq or !std.mem.eql(u8, &h.prev, &c.prev)) return error.Damaged;
     }
 
-    const Read = struct {
-        head: segment.LineHead,
-        time_ns: i64,
-        kind: KindIndex,
-        section: Section,
-        is_report: bool,
-        is_valid_class: bool,
-    };
-
     /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
     /// year 2262, is damage like a wrong link: every reader refuses it the same way.
-    fn line(c: *Chain, arena: std.mem.Allocator, bytes: []const u8) ChainError!Read {
-        const lh = segment.parseLineHead(arena, bytes) catch |err| switch (err) {
-            error.Damaged => return error.Damaged,
-            error.VersionUnsupported => return error.VersionUnsupported,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+    /// `n` and `offset` are where its frame is: its segment, and where it starts there.
+    fn line(c: *Chain, arena: std.mem.Allocator, n: u32, offset: u64, bytes: []const u8) ChainError!Line {
+        const lh = try segment.parseLineHead(arena, bytes);
         const prev_hex = segment.hexOf(&c.prev);
         if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, c.name())) {
             return error.Damaged;
@@ -193,15 +173,19 @@ const Chain = struct {
         c.next_seq += 1;
         c.lines += 1;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
-        const is_rep = std.mem.eql(u8, lh.is, "report");
-        const is_valid = is_rep or std.mem.eql(u8, lh.is, "fact");
+        const is_report = std.mem.eql(u8, lh.is, "report");
+        const kind = api.StoredKind.of(lh.kind);
         return .{
-            .head = lh,
+            .at = .{ .seq = lh.seq, .segment = n, .offset = offset, .len = @intCast(bytes.len), .hash = c.prev },
             .time_ns = time_ns,
-            .kind = kindIndex(is_rep, lh.kind),
-            .section = sectionOf(is_rep, !is_rep and lh.source_is_engine, lh.kind),
-            .is_report = is_rep,
-            .is_valid_class = is_valid,
+            .kind = kind.queryKind(is_report),
+            .section = sectionOf(kind, is_report, !is_report and lh.source_is_engine),
+            .is_report = is_report,
+            .is_valid_class = is_report or std.mem.eql(u8, lh.is, "fact"),
+            .clean_json = lh.clean_json,
+            .counted = lh.counted,
+            .kind_name = lh.kind,
+            .bytes = bytes,
         };
     }
 };
@@ -573,15 +557,15 @@ pub const Scope = struct {
                             .line => |l| {
                                 const prev = chain.prev;
                                 try self.blocks.ensureUnusedCapacity(self.gpa, 1);
-                                const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                                const line = chain.line(arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
                                     // A whole frame whose checksum holds was written whole: a wrong
                                     // number or link in it is damage, never a write cut short.
                                     error.Damaged => return error.Damaged,
                                     error.VersionUnsupported => return error.VersionUnsupported,
                                     error.OutOfMemory => return error.OutOfMemory,
                                 };
-                                last_time_ns = read.time_ns;
-                                self.noteLine(n, l.offset, segment.frame_header_size + l.bytes.len, prev, read.head.seq, read.time_ns, read.kind, read.section, read.is_report);
+                                last_time_ns = line.time_ns;
+                                self.noteLine(&line, prev);
                                 good_end = l.offset + segment.frame_header_size + l.bytes.len;
                                 last_line_segment = n;
                                 if (chain.lines == committed) {
@@ -728,14 +712,6 @@ pub const Scope = struct {
     /// `scratch` the line is made in its buffers and nothing is allocated: a filter that takes
     /// memory takes it from `Scratch.allocator`, and a line that does not fit is `LineTooLong`.
     pub fn append(self: *Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) AppendError!void {
-        const is = source.is();
-        const is_rep = isReport(is);
-        const from_engine = switch (source) {
-            .engine_event => true,
-            .outside_fact, .inside_report => false,
-        };
-        const kind_idx = kindIndex(is_rep, kind);
-        const sec = sectionOf(is_rep, from_engine, kind);
         if (self.scratch) |sc| {
             sc.reset();
             var w: std.Io.Writer = .fixed(sc.line[segment.frame_header_size..]);
@@ -743,13 +719,13 @@ pub const Scope = struct {
             var jw: json.Stringify = .{ .writer = &w };
             // A line that does not fit in the buffer, or whose filtered text does not fit in
             // the scratch, is longer than a line may be.
-            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+            writeLine(&jw, self, time_ns, kind, source, fields) catch |err| switch (err) {
                 error.WriteFailed => return error.LineTooLong,
             };
             const line_len = w.end;
             if (line_len > segment.line_size_max) return error.LineTooLong;
             segment.encodeFrameHeader(sc.line[segment.frame_header_size..][0..line_len], sc.line[0..segment.frame_header_size]);
-            try self.appendFramed(sc.line[0 .. segment.frame_header_size + line_len], @max(time_ns, 0), kind_idx, sec, is_rep);
+            try self.appendFramed(sc.line[0 .. segment.frame_header_size + line_len], @max(time_ns, 0), kind, source);
         } else {
             var aw: std.Io.Writer.Allocating = .init(self.gpa);
             defer {
@@ -761,14 +737,14 @@ pub const Scope = struct {
                 error.WriteFailed => return error.OutOfMemory,
             };
             var jw: json.Stringify = .{ .writer = &aw.writer };
-            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+            writeLine(&jw, self, time_ns, kind, source, fields) catch |err| switch (err) {
                 error.WriteFailed => return error.OutOfMemory,
             };
             const frame = aw.written();
             const line = frame[segment.frame_header_size..];
             if (line.len > segment.line_size_max) return error.LineTooLong;
             segment.encodeFrameHeader(line, frame[0..segment.frame_header_size]);
-            try self.appendFramed(frame, @max(time_ns, 0), kind_idx, sec, is_rep);
+            try self.appendFramed(frame, @max(time_ns, 0), kind, source);
         }
         // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
         self.last_time_ns = @max(time_ns, 0);
@@ -780,11 +756,10 @@ pub const Scope = struct {
 
     /// Writes one line's complete frame (8-byte frame header + line bytes) in a single syscall.
     /// It allocates nothing: room for more blocks is reserved after a line, never before it.
-    fn appendFramed(self: *Scope, frame: []const u8, time_ns: i64, kind: KindIndex, section: Section, is_report: bool) AppendError!void {
-        const line = frame[segment.frame_header_size..];
-        const frame_len = frame.len;
+    fn appendFramed(self: *Scope, frame: []const u8, time_ns: i64, kind_name: []const u8, source: Source) AppendError!void {
+        const bytes = frame[segment.frame_header_size..];
         const room = self.blocks.capacity > self.blocks.items.len;
-        const full = self.size > segment.header_size and self.size + frame_len > self.segment_size_max;
+        const full = self.size > segment.header_size and self.size + frame.len > self.segment_size_max;
         if (self.segment == 0 or (full and room)) {
             // The first segment's first line always has room: it is made when the scope opens.
             std.debug.assert(room);
@@ -795,9 +770,22 @@ pub const Scope = struct {
             };
         }
         try self.ops.pwriteAll(self.fd, frame, self.size);
-        self.noteLine(self.segment, self.size, frame_len, self.prev, self.next_seq, time_ns, kind, section, is_report);
-        self.size += frame_len;
-        self.prev = segment.lineHash(line);
+        const is_report = isReport(source.is());
+        const kind = api.StoredKind.of(kind_name);
+        const line: Line = .{
+            .at = .{ .seq = self.next_seq, .segment = self.segment, .offset = self.size, .len = @intCast(bytes.len), .hash = segment.lineHash(bytes) },
+            .time_ns = time_ns,
+            .kind = kind.queryKind(is_report),
+            .section = sectionOf(kind, is_report, switch (source) {
+                .engine_event => true,
+                .outside_fact, .inside_report => false,
+            }),
+            .is_report = is_report,
+            .bytes = bytes,
+        };
+        self.noteLine(&line, self.prev);
+        self.size += frame.len;
+        self.prev = line.at.hash;
         self.head_segment = self.segment;
         self.next_seq += 1;
         self.dirty = true;
@@ -839,44 +827,42 @@ pub const Scope = struct {
         return .{ .seq = self.next_seq - 1, .hash = self.prev, .segment = self.head_segment };
     }
 
-    /// Notes where line `seq` is: in the last block, when it follows that block's last line in
-    /// the same segment and the block is not full, or else first in a block of its own. Room for
-    /// one block more is made before.
-    fn noteLine(self: *Scope, n: u32, offset: u64, frame_len: u64, prev: [32]u8, seq: u64, time_ns: i64, kind: KindIndex, section: Section, is_report: bool) void {
-        const bit = kindBit(kind);
-        const sbit = sectionBit(section);
-        const ibit = isBit(is_report);
-        const fbit: u8 = if (frame_len > segment.frame_header_size + 65536) block_has_long_line else 0;
+    /// Notes where `line`, which follows the line of hash `prev`, is: in the last block, when it
+    /// follows that block's last line in the same segment and the block is not full, or else
+    /// first in a block of its own. Room for one block more is made before.
+    fn noteLine(self: *Scope, line: *const Line, prev: [32]u8) void {
+        const frame_len = segment.frame_header_size + @as(u64, line.at.len);
+        const kinds = kindBit(line.kind);
+        const sections = sectionBit(line.section);
+        const flags: u8 = if (line.at.len > long_line) block_has_long_line else 0;
         if (self.blocks.items.len > 0) {
             const last = &self.blocks.items[self.blocks.items.len - 1];
             const room = self.blocks.capacity > self.blocks.items.len;
-            if (last.segment == n and (last.len < block_size or !room)) {
-                std.debug.assert(last.offset + last.len == offset);
-                std.debug.assert(last.seq + last.lines == seq);
+            if (last.segment == line.at.segment and (last.len < block_size or !room)) {
+                std.debug.assert(last.offset + last.len == line.at.offset);
+                std.debug.assert(last.seq + last.lines == line.at.seq);
                 last.len += frame_len;
                 last.lines += 1;
-                last.min_time_ns = @min(last.min_time_ns, time_ns);
-                last.max_time_ns = @max(last.max_time_ns, time_ns);
-                last.kinds |= bit;
-                last.sections |= sbit;
-                last.is_mask |= ibit;
-                last.flags |= fbit;
+                last.min_time_ns = @min(last.min_time_ns, line.time_ns);
+                last.max_time_ns = @max(last.max_time_ns, line.time_ns);
+                last.kinds |= kinds;
+                last.sections |= sections;
+                last.flags |= flags;
                 return;
             }
         }
         self.blocks.appendAssumeCapacity(.{
-            .seq = seq,
+            .seq = line.at.seq,
             .lines = 1,
-            .segment = n,
-            .offset = offset,
+            .segment = line.at.segment,
+            .offset = line.at.offset,
             .len = frame_len,
             .prev = prev,
-            .min_time_ns = time_ns,
-            .max_time_ns = time_ns,
-            .kinds = bit,
-            .sections = sbit,
-            .is_mask = ibit,
-            .flags = fbit,
+            .min_time_ns = line.time_ns,
+            .max_time_ns = line.time_ns,
+            .kinds = kinds,
+            .sections = sections,
+            .flags = flags,
         });
     }
 
@@ -1027,24 +1013,9 @@ pub const Scope = struct {
             switch (frames.next()) {
                 .line => |l| {
                     if (out_lines.items.len == b.lines) return error.Damaged;
-                    const read = chain.line(arena, l.bytes) catch |err| switch (err) {
-                        error.Damaged => return error.Damaged,
-                        error.VersionUnsupported => return error.VersionUnsupported,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                    out_lines.appendAssumeCapacity(.{
-                        .at = .{ .seq = read.head.seq, .segment = b.segment, .offset = b.offset + l.offset, .len = @intCast(l.bytes.len), .hash = chain.prev },
-                        .time_ns = read.time_ns,
-                        .kind = read.kind,
-                        .section = read.section,
-                        .is_report = read.is_report,
-                        .is_valid_class = read.is_valid_class,
-                        .clean_json = read.head.clean_json,
-                        .counted = read.head.counted,
-                        .kind_name = read.head.kind,
-                        .block_end_seq = b.seq + b.lines - 1,
-                        .bytes = l.bytes,
-                    });
+                    var line = try chain.line(arena, b.segment, b.offset + l.offset, l.bytes);
+                    line.block_end_seq = b.seq + b.lines - 1;
+                    out_lines.appendAssumeCapacity(line);
                 },
                 .end => break,
                 .torn, .damaged => return error.Damaged,
@@ -1091,11 +1062,7 @@ pub const Scope = struct {
         var pager: Pager = .{ .gpa = gpa, .q = q, .out = out };
         if (q.limit) |lim| if (lim == 0) return pager.page;
         const from = if (q.after_seq) |a| std.math.add(u64, a, 1) catch return pager.page else 1;
-        const is_mask: u8 = if (q.is) |want| switch (want) {
-            .fact => is_fact_bit,
-            .report => is_report_bit,
-        } else all_is;
-        try self.walkWith(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q), .is_mask = is_mask }, null, cache, &pager, Pager.take);
+        try self.walkWith(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q) }, null, cache, &pager, Pager.take);
         return pager.page;
     }
 
@@ -1137,12 +1104,12 @@ pub const Block = struct {
     kinds: u8,
     /// The receipt sections of its lines, a bit of `Section` each (packed in trailing padding).
     sections: u8 = all_sections,
-    /// Whether its lines include facts (`is_fact_bit`) and/or reports (`is_report_bit`).
-    is_mask: u8 = all_is,
     /// Per-block flags (`block_has_long_line`), packed in the remaining trailing padding byte.
     flags: u8 = 0,
 };
 
+/// A line longer than this is long: a panel's fold counts it rather than reads it.
+const long_line = 64 << 10;
 pub const block_has_long_line: u8 = 1 << 0;
 
 comptime {
@@ -1236,7 +1203,7 @@ pub const Line = struct {
     bytes: []const u8,
 };
 
-/// The lines a walk hands out: in a span of time, and of some kinds, sections, or fact/report class.
+/// The lines a walk hands out: in a span of time, and of some kinds and sections.
 pub const Filter = struct {
     since_ns: ?i64 = null,
     until_ns: ?i64 = null,
@@ -1244,18 +1211,15 @@ pub const Filter = struct {
     kinds: u8 = all_kinds,
     /// A bit of `Section` for each receipt section let through.
     sections: u8 = all_sections,
-    /// `is_fact_bit` and/or `is_report_bit`.
-    is_mask: u8 = all_is,
     /// When true, never skip a block/line exceeding 64 KiB (used by panel folds for exact `skipped` counts).
     keep_long_lines: bool = false,
 
     fn lets(f: Filter, l: *const Line) bool {
         if (f.since_ns) |since| if (l.time_ns < since) return false;
         if (f.until_ns) |until| if (l.time_ns >= until) return false;
-        if (f.keep_long_lines and l.bytes.len > 65536) return true;
+        if (f.keep_long_lines and l.bytes.len > long_line) return true;
         if (f.kinds & kindBit(l.kind) == 0) return false;
-        if (f.sections & sectionBit(l.section) == 0) return false;
-        return f.is_mask & isBit(l.is_report) != 0;
+        return f.sections & sectionBit(l.section) != 0;
     }
 
     /// Whether a line of `b` may be let through: a block of none of the kinds/sections, or whose
@@ -1265,9 +1229,7 @@ pub const Filter = struct {
         if (f.until_ns) |until| if (b.min_time_ns >= until) return false;
         if (f.keep_long_lines and (b.flags & block_has_long_line) != 0) return true;
         if (f.kinds & b.kinds == 0) return false;
-        if (f.sections & b.sections == 0) return false;
-        if (f.is_mask & b.is_mask == 0) return false;
-        return true;
+        return f.sections & b.sections != 0;
     }
 };
 
@@ -1347,7 +1309,7 @@ fn headerDamaged(bytes: []const u8) bool {
     return false;
 }
 
-fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) json.Error!void {
+fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(source.lineVersion());
@@ -1382,7 +1344,7 @@ fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kin
     }
     try jw.endObject();
     try jw.objectField("is");
-    try jw.write(@tagName(is));
+    try jw.write(@tagName(source.is()));
     try jw.objectField("kind");
     try jw.write(kind);
     try fields.writeFields(jw);
@@ -1503,13 +1465,13 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
             _ = arena.reset(.retain_capacity);
             switch (try stream.next(gpa)) {
                 .line => |l| {
-                    const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                    const line = chain.line(arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
                         error.Damaged => return fail(&report, .damaged, n, l.offset),
                         error.VersionUnsupported => return fail(&report, .version_unsupported, n, l.offset),
                         error.OutOfMemory => return error.OutOfMemory,
                     };
                     report.lines += 1;
-                    report.head = .{ .seq = read.head.seq, .hash = chain.prev, .segment = n };
+                    report.head = .{ .seq = line.at.seq, .hash = line.at.hash, .segment = n };
                 },
                 .end => break,
                 .torn => |at| {
@@ -1625,25 +1587,16 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
             _ = arena.reset(.retain_capacity);
             switch (try stream.next(gpa)) {
                 .line => |l| {
-                    const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
-                        error.Damaged => return error.Damaged,
-                        error.VersionUnsupported => return error.VersionUnsupported,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                    const lh = read.head;
-                    last = .{ .seq = lh.seq, .hash = chain.prev, .segment = n };
+                    const line = try chain.line(arena.allocator(), n, l.offset, l.bytes);
+                    const seq = line.at.seq;
+                    last = .{ .seq = seq, .hash = line.at.hash, .segment = n };
                     if (page_full) continue;
-                    if (q.after_seq) |a| if (lh.seq <= a) continue;
-                    const t = read.time_ns;
-                    if (q.since_ns) |since| if (t < since) continue;
-                    if (q.until_ns) |until| if (t >= until) continue;
-                    const is_report = read.is_report;
-                    if (q.is) |want| switch (want) {
-                        .fact => if (is_report) continue,
-                        .report => if (!is_report) continue,
-                    };
+                    if (q.after_seq) |a| if (seq <= a) continue;
+                    if (q.since_ns) |since| if (line.time_ns < since) continue;
+                    if (q.until_ns) |until| if (line.time_ns >= until) continue;
+                    if (q.is) |want| if (line.is_report != isReport(want)) continue;
                     if (q.kinds) |mask| {
-                        const bit: u64 = @as(u64, 1) << @backingInt(read.kind);
+                        const bit: u64 = @as(u64, 1) << @backingInt(line.kind);
                         if (mask & bit == 0) continue;
                     }
                     const full = if (q.limit) |lim| page.lines >= lim else false;
@@ -1655,10 +1608,10 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
                     }
                     try out.appendSlice(gpa, l.bytes);
                     try out.append(gpa, '\n');
-                    if (!lh.clean_json) page.all_clean_json = false;
+                    if (!line.clean_json) page.all_clean_json = false;
                     used += l.bytes.len + 1;
                     page.lines += 1;
-                    last_seq = lh.seq;
+                    last_seq = seq;
                 },
                 .end => break,
                 // The engine cuts a torn tail when it starts; one seen here is still being
