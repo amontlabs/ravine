@@ -209,6 +209,7 @@ function siteHtml(): Plugin {
 }
 
 const jsdomTsTests = [
+  'src/chrome.test.ts',
   'src/home.test.ts',
   'src/nav.test.ts',
   'src/trilogy/sculpture/optics.test.ts',

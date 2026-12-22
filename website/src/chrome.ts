@@ -152,7 +152,8 @@ export function mountChrome(doc: Document = document): () => void {
     const observeTrack = (track: HTMLElement) => {
       if (observedTracks.has(track)) return;
       observedTracks.add(track);
-      trackMo.observe(track, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-selected', 'aria-pressed', 'class'] });
+      // characterData: a label whose number changes resizes its item without any other change in the track.
+      trackMo.observe(track, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['aria-selected', 'aria-pressed', 'class'] });
     };
     for (const track of doc.querySelectorAll<HTMLElement>('.cal-track')) observeTrack(track);
 
