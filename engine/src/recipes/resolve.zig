@@ -866,6 +866,8 @@ fn tryInstantResolve(
 ) Error!?nix.OwnedResolved {
     const prev = previous orelse return null;
     if (prev.nixpkgs.len == 0) return null;
+    // A lock no build may use is made anew.
+    if (!nix.holdsCommits(prev.nix_version)) return null;
     // An update of the whole recipe moves the lock to the newest nixpkgs commit, whatever its
     // packages: only the resolve computer finds which one that is.
     switch (scope) {

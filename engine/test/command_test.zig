@@ -5472,6 +5472,30 @@ test "a registered lock that nothing vouched for is held to the branch before it
     try expectHolds(asked.err, "The recipe build computer could not start");
 }
 
+test "a registered lock that builds with a Nix that trusts its checksum is not built, and says how to make it anew" {
+    var tmp = try support.TmpDir.make("cmd-recipe-old-nix");
+    defer tmp.remove();
+    try knowTestCommits(tmp.path());
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = tmp.path() };
+    var resolved = try makeTestResolved(recipe_system);
+    defer resolved.deinit();
+    resolved.value.nix_version = "2.24.9";
+    var diag: recipes.toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "tools", recipe_system, &resolved.value, &diag);
+    try sys.writeFileAtomic(tmp.path(), "base.raw", "prepared base");
+    var base_buf: sys.PathBuf = undefined;
+    const build = try runIn(tmp.path(), &.{ "recipe", "build", "tools", "--base-disk", try tmp.sub(&base_buf, "base.raw"), "--helper", "/nonexistent/ravine-helper" }, .{});
+    defer build.deinit();
+    try build.expectCode(1);
+    try expectHolds(build.err, "Nix 2.24.9");
+    try expectHolds(build.err, "ravine recipe update");
+    // It can still be looked at.
+    const show = try runIn(tmp.path(), &.{ "recipe", "plan", "tools" }, .{});
+    defer show.deinit();
+    try show.expectCode(0);
+    try expectHolds(show.out, "2.24.9");
+}
+
 test "ravine recipe preflight refuses unknown keys, modules, [agents], [tools], bad URLs and private hosts" {
     var tmp = try support.TmpDir.make("cmd-recipe-refusals");
     defer tmp.remove();

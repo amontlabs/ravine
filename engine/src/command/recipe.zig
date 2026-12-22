@@ -244,11 +244,17 @@ const Source = union(enum) {
 /// when all are: `askInComputer`, or a test's stand-in.
 const Ask = *const fn (world: *const World, data: []const u8, revs: []const checked.Rev, paths: parse.RecipePaths) Error!?Failure;
 
-/// Holds a lock to the branch recipes are built from (`nix-under-recipes-v2`): each nixpkgs commit
-/// of `resolved` is known to be on it, or asked about now, and the lock is refused when one is not
-/// or when GitHub cannot be asked. A commit once found there is not asked about again.
+/// Holds a lock to the branch recipes are built from (`nix-under-recipes-v2`): it builds with a Nix
+/// that checks what it fetches (`nix.holdsCommits`), and each nixpkgs commit of `resolved` is known
+/// to be on the branch, or asked about now. The lock is refused when one is not, or when GitHub
+/// cannot be asked. A commit once found there is not asked about again.
 fn holdToBranch(world: *const World, data: []const u8, resolved: *const nix.Resolved, source: Source, paths: parse.RecipePaths, ask: Ask) Error!?Failure {
     const s = &sys.real;
+    if (!nix.holdsCommits(resolved.nix_version)) {
+        try world.err.print("The lock builds with Nix {s}. Ravine builds with Nix {s}.\n", .{ resolved.nix_version, nix.default_nix_version });
+        try world.err.flush();
+        return .{ .recipe = .recipe_nix_untrusted };
+    }
     switch (source) {
         .elsewhere => {},
         .resolved_from => |previous| checked.note(s, data, checked.found(resolved, previous).slice()) catch return .{ .recipe = .recipe_io_failed },
@@ -1320,6 +1326,11 @@ const LockFromElsewhere = struct {
     };
 
     fn make(l: *LockFromElsewhere) !void {
+        return l.makeWith(nix.default_nix_version);
+    }
+
+    /// `make`, the lock one that builds with Nix `version`.
+    fn makeWith(l: *LockFromElsewhere, version: []const u8) !void {
         const gpa = std.testing.allocator;
         l.* = .{};
         var rnd: [8]u8 = undefined;
@@ -1330,7 +1341,9 @@ const LockFromElsewhere = struct {
         const recipe = try gpa.create(toml.Recipe);
         defer gpa.destroy(recipe);
         try toml.parseInto(recipe, recipe_text, &diag);
-        const lock = try nix.lockAlloc(gpa, recipe, &resolved);
+        var facts = resolved;
+        facts.nix_version = version;
+        const lock = try nix.lockAlloc(gpa, recipe, &facts);
         l.lock_text = lock.text;
         try sys.writeFileAtomic(l.dir, "demo.toml", recipe_text);
         try sys.writeFileAtomic(l.dir, "demo.json", l.lock_text);
@@ -1422,4 +1435,32 @@ test "a resolve vouches for the commits it found, and what it kept of an earlier
     try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
     try std.testing.expect(try holdToBranch(&world, l.dir, &LockFromElsewhere.resolved, .elsewhere, .{}, FakeAsk.ask) == null);
     try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
+}
+
+test "a lock that builds with a Nix that trusts its checksum is refused before anything is asked, at each door" {
+    for ([_][]const u8{ "2.24.9", "2.18.1", "2.31.2", "2.31.30", "3.0.0" }) |version| {
+        var l: LockFromElsewhere = undefined;
+        try l.makeWith(version);
+        defer l.deinit();
+        var world = l.world();
+        const registry = l.registry();
+        const added = try add(&world, &registry, "demo", l.source, l.lock, true, .{}, FakeAsk.ask);
+        try std.testing.expectEqual(RecipeFailure.recipe_nix_untrusted, added.?.recipe);
+        try std.testing.expect(std.mem.indexOf(u8, l.err.written(), version) != null);
+
+        var ends: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        {
+            defer sys.close(ends[0]);
+            const transfer: Transfer = .{ .source = LockFromElsewhere.recipe_text, .lock = l.lock_text };
+            try transfer.send(std.testing.allocator, ends[0]);
+        }
+        world.stdin = ends[1];
+        const sent = try importAndBuild(&world, &registry, "demo", FakeAsk.ask);
+        try std.testing.expectEqual(RecipeFailure.recipe_nix_untrusted, sent.?.recipe);
+        try std.testing.expect(!try l.isRegistered());
+        try std.testing.expectEqual(@as(usize, 0), FakeAsk.asked);
+        try std.testing.expectEqualStrings("", l.out.written());
+    }
 }
