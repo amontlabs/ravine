@@ -886,7 +886,7 @@ private struct SpineLeftCap: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: SpineCapText.gap) {
             ZStack {
                 RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
                     .fill(hoveringAperture ? palette.e3 : .clear)
@@ -894,7 +894,7 @@ private struct SpineLeftCap: View {
                     store: store, computer: computer, scope: scope,
                     onJumpToLine: onJumpToLine.map { jump in { jump($0, nil) } }, onFilterKind: onFilterKind)
             }
-            .frame(width: 38, height: 38)
+            .frame(width: SpineCapText.markSide, height: SpineCapText.markSide)
             .onHover { hoveringAperture = $0 }
             .ravineAnimation(Motion.hover, value: hoveringAperture)
 
@@ -904,9 +904,24 @@ private struct SpineLeftCap: View {
                 showsEndpoints: $showsEndpoints, spineModel: spineModel)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 8)
+        .padding(.leading, SpineCapText.leading)
+        .padding(.trailing, SpineCapText.trailing)
         .frame(maxHeight: .infinity)
+    }
+}
+
+/// The state's words in the left cap, and the room they have beside the mark.
+enum SpineCapText {
+    static let size: CGFloat = 13
+    static let font = RavineFonts.font(size: size, weight: .medium)
+    static let markSide: CGFloat = 38
+    static let gap: CGFloat = 9
+    static let leading: CGFloat = 10
+    static let trailing: CGFloat = 8
+
+    static func room(narrow: Bool) -> CGFloat {
+        let cap = narrow ? DesignTokens.Layout.spineLeftCapNarrowWidth : DesignTokens.Layout.spineLeftCapWidth
+        return cap - leading - markSide - gap - trailing
     }
 }
 
@@ -944,11 +959,13 @@ private struct SpineLeftCapStatusText: View {
                         .tracking(0.9)
                         .foregroundStyle(palette.ink3)
                         .lineLimit(1)
-                    Text(computer.stateWord)
-                        .font(RavineFonts.font(size: 13, weight: .medium))
+                    Text(computer.stateWordBesideMark)
+                        .font(SpineCapText.font)
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .help(computer.stateWord)
+                        .accessibilityLabel(computer.stateWord)
                 case .receipt(let span):
                     Text("RECEIPT")
                         .font(RavineFonts.font(size: 10.5, weight: .medium))

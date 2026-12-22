@@ -317,6 +317,8 @@ enum DesignCopy {
         static let paused = "Paused"
         static let pausedDiskFull = "Paused: disk full"
         static let pausedDiskFailed = "Paused: disk error"
+        static let diskFull = "Disk full"
+        static let diskFailed = "Disk error"
         static let stopped = "Stopped"
         static let settingUp = "Setting up…"
         static let starting = "Starting…"

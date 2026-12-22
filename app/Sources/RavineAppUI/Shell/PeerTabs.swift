@@ -325,10 +325,14 @@ struct PeerSwitcherLayer: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(verbatim: "\(computer.stateWord) · \(computer.networkMode.rawValue)")
+                // The name gives way first: the state and the network mode are read whole.
+                Text(verbatim: "\(computer.stateWordBesideMark) · \(computer.networkMode.rawValue)")
                     .font(RavineFonts.monoFont(size: 11.5))
                     .foregroundStyle(palette.ink3)
                     .lineLimit(1)
+                    .layoutPriority(1)
+                    .help(computer.stateWord)
+                    .accessibilityLabel("\(computer.stateWord), \(computer.networkMode.rawValue)")
                 Spacer(minLength: 6)
                 SwitcherFlagBadges(computer: computer, held: store.heldRequests[computer.id, default: 0])
             }

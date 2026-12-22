@@ -1,3 +1,4 @@
+import AppKit
 import RavineClient
 import Testing
 
@@ -126,11 +127,27 @@ import Testing
         #expect(queue.items.map(\.message) == ["b", "d"])
     }
 
+    /// Beside its mark, the cause is read whole in the narrowest cap the workspace has.
+    @Test func theCauseFitsBesideItsMarkInTheWorkspace() {
+        let font = RavineFonts.nsFont(size: SpineCapText.size, weight: .medium)
+        for cause in PauseCause.allCases {
+            let words = ComputerState.paused.wordBesideMark(cause)
+            let width = NSAttributedString(string: words, attributes: [.font: font]).size().width
+            #expect(width <= SpineCapText.room(narrow: true), "\(words) is \(width) wide")
+        }
+        // The mark says nothing of why: with no cause the word is the state's own.
+        #expect(ComputerState.paused.wordBesideMark(nil) == DesignCopy.StateWord.paused)
+        for state in ComputerState.allCases where state != .paused {
+            #expect(state.wordBesideMark(.diskFull) == state.workbenchWord(.diskFull))
+        }
+    }
+
     /// The state's own words are made with the words History and the notices use.
     @Test func theWordsOfAPauseAreTheSameEverywhere() {
         for cause in PauseCause.allCases {
             #expect(DesignCopy.StateWord.paused(cause) == "\(DesignCopy.StateWord.paused): \(UserText.why(cause))")
             #expect(ComputerState.paused.title(cause) == ComputerState.paused.workbenchWord(cause))
+            #expect(ComputerState.paused.wordBesideMark(cause).lowercased() == UserText.why(cause))
             // An operation on it is what its state says, whatever paused it.
             #expect(ComputerState.stopping.workbenchWord(cause) == ComputerState.stopping.workbenchWord(nil))
         }

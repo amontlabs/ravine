@@ -35,13 +35,28 @@ extension DesignCopy.StateWord {
     }
 }
 
+extension ComputerState {
+    /// The state in few words, for a narrow place beside its mark: the mark's two bars say that it is
+    /// paused, and the words why. What is written so gives `workbenchWord` as its tooltip and to
+    /// VoiceOver.
+    func wordBesideMark(_ cause: PauseCause?) -> String {
+        guard self == .paused, let cause else { return workbenchWord(cause) }
+        return switch cause {
+        case .diskFull: DesignCopy.StateWord.diskFull
+        case .diskFailed: DesignCopy.StateWord.diskFailed
+        }
+    }
+}
+
 extension ComputerRow {
     /// Its state in the workbench's words, with why it is paused when nobody asked for it.
     var stateWord: String { state.workbenchWord(pauseCause) }
+    var stateWordBesideMark: String { state.wordBesideMark(pauseCause) }
 }
 
 extension FleetComputerSummary {
     var stateWord: String { state.workbenchWord(pauseCause) }
+    var stateWordBesideMark: String { state.wordBesideMark(pauseCause) }
 }
 
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are

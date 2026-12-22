@@ -50,6 +50,8 @@ window.RAVINE_COPY = Object.freeze({
     "paused": "Paused",
     "pausedDiskFull": "Paused: disk full",
     "pausedDiskFailed": "Paused: disk error",
+    "diskFull": "Disk full",
+    "diskFailed": "Disk error",
     "stopped": "Stopped",
     "settingUp": "Setting up…",
     "starting": "Starting…",
