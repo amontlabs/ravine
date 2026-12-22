@@ -2698,6 +2698,22 @@ const Exchange = struct {
         var method_copy: [hold.method_max]u8 = undefined;
         const method_len = @min(request.method.of(head).len, method_copy.len);
         @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
+        // What the rules decide it by, kept for as long as it is on its way: the head's bytes make
+        // way for its body.
+        const method_of = request.method.of(head);
+        const words = self.gpa.alloc(u8, method_of.len + path.len) catch return error.Cut;
+        defer self.gpa.free(words);
+        defer std.crypto.secureZero(u8, words);
+        @memcpy(words[0..method_of.len], method_of);
+        @memcpy(words[method_of.len..], path);
+        var on_way: policy.Request = .{ .facts = .{
+            .host = self.conn.host,
+            .method = words[0..method_of.len],
+            .path = words[method_of.len..],
+            .overridden = rules.Overridden.of(request.overrides(head)),
+        } };
+        var tools_buf: [model.tools_max]rules.Tool = undefined;
+        defer self.conn.registry().requestOff(&self.conn.entry);
         // A limited computer reaches what its list says and nothing past it
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
         // host (one the policy names so or the decoders read calls to), on a matched model route
@@ -2774,6 +2790,7 @@ const Exchange = struct {
         const whole = hold_to_parse or held_by_rule;
         if (!whole) {
             if (!self.hostReady()) return false;
+            try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
@@ -2851,6 +2868,10 @@ const Exchange = struct {
             var tool_text: policy.RuleText = undefined;
             const read_tools: ?model.RequestRead = if (limited_model and tools_past and hold_to_parse and sent_body.content != 0) request_read else null;
             const tools_now: ?ToolsNow = if (read_tools) |*r| self.toolsNow(r.tools(), r.toolsOverflow(), &tool_text) else null;
+            // From what was read of it, which lasts as long as the request does.
+            if (read_tools) |_| if (request_read) |*t| {
+                on_way.tools = .{ .list = model.ruledTools(t.tools(), &tools_buf), .overflow = t.toolsOverflow() };
+            };
             const tools_hold = if (tools_now) |*t| switch (t.v.action) {
                 .deny => {
                     var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
@@ -2869,9 +2890,14 @@ const Exchange = struct {
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
+                switch (try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) {
+                    .refused => return false,
+                    .by_rule => {},
+                    .by_you => on_way.by_you = true,
+                }
             }
             if (!self.hostReady()) return false;
+            try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
@@ -3051,8 +3077,18 @@ const Exchange = struct {
         }
     }
 
-    /// Holds the request for your answer, and readies it to be sent once let go. False once it
-    /// was refused.
+    /// Registers a request about to be sent, so that a newer policy whose rules refuse it cuts it
+    /// whatever it still carries. One that came into force since it was decided cuts it here.
+    fn goesOn(self: *Exchange, request: *const policy.Request) OneError!void {
+        if (self.conn.registry().requestOn(&self.conn.entry, request)) return;
+        self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+        return error.Cut;
+    }
+
+    /// What became of a request held for your answer, once it is ready to be sent.
+    const Settled = enum { refused, by_rule, by_you };
+
+    /// Holds the request for your answer, and readies it to be sent once let go.
     fn settleHeldRequest(
         self: *Exchange,
         b: *hold.Fingerprint.Begun,
@@ -3062,7 +3098,7 @@ const Exchange = struct {
         tools_hold_now: ?ToolsNow,
         route: ?model.Route,
         method: []const u8,
-    ) OneError!bool {
+    ) OneError!Settled {
         var fp = b.finish(hold.bodyHash(held_body));
         if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
         fp.heldBy(http_rule, null);
@@ -3077,10 +3113,11 @@ const Exchange = struct {
             error.OutOfMemory => return error.Cut,
         };
         const yes = switch (try self.holdRequest(&fp, route, method)) {
-            .stop => return false,
+            .stop => return .refused,
             .go => |y| y,
         };
-        return self.readyAfterHold(&fp, yes, route, method);
+        if (!self.readyAfterHold(&fp, yes, route, method)) return .refused;
+        return if (yes == null) .by_rule else .by_you;
     }
 
     fn wipeHead(self: *Exchange, len: usize, scratch_used: usize) void {
@@ -5574,6 +5611,93 @@ test "an Allow & add on a request to a read host lets it go by the rule that lis
     try testing.expect(std.mem.endsWith(u8, try replyOf(&again, &buf), "\r\n\r\nok"));
 }
 
+const endless = "HTTP/1.1 200 OK\r\n\r\n";
+
+/// Whether `s` still gives bytes, more than what may have been on their way: false once it ended.
+fn stillGoes(s: *net.Stream) bool {
+    var buf: [64 * 1024]u8 = undefined;
+    const until = net.monotonicMs() + 300;
+    while (net.monotonicMs() < until) {
+        const n = s.read(&buf, 1000) catch return false;
+        if (n == 0) return false;
+    }
+    return true;
+}
+
+test "a host taken off the list is cut whatever it carries, however its connection was let go, and one never listed goes on by your yes" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = enum { opened_once_listed, allowed_and_added, allowed_once_then_listed, allowed_once };
+    for (std.enums.values(Case)) |case| {
+        var r: ReadRig = undefined;
+        try r.start(switch (case) {
+            .opened_once_listed => listed,
+            .allowed_and_added, .allowed_once_then_listed, .allowed_once => read_new,
+        }, true);
+        defer r.stop();
+        r.host.says = endless;
+        r.host.stream = true;
+        var next: [1024]u8 = undefined;
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        switch (case) {
+            .opened_once_listed => {},
+            .allowed_and_added => {
+                try waitParked(r.h, 1);
+                _ = try r.h.shared.holds.answer(.{ .key = heldKey(r.h), .gen = 1, .answer = .add, .version = 2 });
+                try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000);
+            },
+            .allowed_once_then_listed, .allowed_once => {
+                try waitParked(r.h, 1);
+                _ = try r.give(1, .once);
+            },
+        }
+        // The reply has begun.
+        var buf: [64]u8 = undefined;
+        try testing.expect(try p.read(&buf, 3000) > 0);
+        switch (case) {
+            .allowed_once_then_listed => try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000),
+            .opened_once_listed, .allowed_and_added, .allowed_once => {},
+        }
+        try testing.expect(stillGoes(&p));
+        // Off the list, or never on it: a newer policy without the host.
+        try r.h.apply(try ReadRig.policyText(&next, 3, r.host.port, read_new), 2000);
+        const goes = switch (case) {
+            .allowed_once => true,
+            .opened_once_listed, .allowed_and_added, .allowed_once_then_listed => false,
+        };
+        try testing.expectEqual(goes, stillGoes(&p));
+    }
+}
+
+test "a rule put in force stops the request it refuses or holds while its reply streams or its body goes, and no other" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = struct { action: []const u8, path: []const u8, goes: bool, upload: bool = false };
+    for ([_]Case{
+        .{ .action = "deny", .path = "/v1", .goes = false },
+        .{ .action = "hold", .path = "/v1", .goes = false },
+        .{ .action = "deny", .path = "/v1", .goes = false, .upload = true },
+        .{ .action = "deny", .path = "/other", .goes = true },
+        .{ .action = "allow", .path = "/v1", .goes = true },
+    }) |case| {
+        var r: ReadRig = undefined;
+        try r.start(listed, true);
+        defer r.stop();
+        r.host.says = endless;
+        r.host.stream = true;
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        // An upload whose end has not come, or a whole request.
+        try p.writeAll(if (case.upload) "POST /v1/x HTTP/1.1\r\nHost: new.example\r\nContent-Length: 1000\r\n\r\nbody" else post_x, 3000);
+        var buf: [64]u8 = undefined;
+        try testing.expect(try p.read(&buf, 3000) > 0);
+        var next: [1024]u8 = undefined;
+        var more: [512]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, try std.fmt.bufPrint(&more, "{s},\"rules\":[{{\"id\":\"later\",\"action\":\"{s}\",\"host\":\"new.example\",\"method\":\"POST\",\"path_prefix\":\"{s}\"}}]", .{ listed, case.action, case.path })), 2000);
+        try testing.expectEqual(case.goes, stillGoes(&p));
+    }
+}
+
 test "a program that leaves while its request to a read host waits ends the hold, its host never reached" {
     var r: ReadRig = undefined;
     try r.start(read_new, true);
@@ -5914,6 +6038,10 @@ const MockHost = struct {
     tls: ?*TlsRig = null,
     /// After its answer, it sends more for as long as the connection lasts.
     stream: bool = false,
+    /// Its answer.
+    says: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    /// Whether it answers the next request on the same connection, or closes after one.
+    keeps: bool = false,
     /// What the last connection sent, up to the end of its request.
     got: [8192]u8 = undefined,
     got_len: usize = 0,
@@ -5966,6 +6094,22 @@ const MockHost = struct {
         }
     }
 
+    /// Reads one request up to the end of its head, and answers it. False once the connection ends.
+    fn answerOne(m: *MockHost, s: *net.Stream) bool {
+        var n: usize = 0;
+        while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
+            const k = s.read(m.got[n..], 2000) catch break;
+            if (k == 0) break;
+            n += k;
+        }
+        if (n == 0 and m.keeps) return false;
+        m.got_len = n;
+        s.writeAll(m.says, 2000) catch |err| switch (err) {
+            error.Closed, error.TimedOut => return false,
+        };
+        return true;
+    }
+
     fn loop(m: *MockHost) void {
         while (!m.stopping.load(.acquire)) {
             net.waitOr(m.fd, true, 50, m.cancel_pipe[0]) catch |err| switch (err) {
@@ -5979,16 +6123,7 @@ const MockHost = struct {
                 s.end(false);
                 continue;
             };
-            var n: usize = 0;
-            while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
-                const k = s.read(m.got[n..], 2000) catch break;
-                if (k == 0) break;
-                n += k;
-            }
-            m.got_len = n;
-            s.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 2000) catch |err| switch (err) {
-                error.Closed, error.TimedOut => {},
-            };
+            while (m.answerOne(&s) and m.keeps) {}
             // A reply that never ends, until the other side is gone.
             while (m.stream and !m.stopping.load(.acquire)) {
                 s.writeAll("more", 2000) catch break;
