@@ -5504,6 +5504,8 @@ test "a read host off the list is asked about once, by its request, and is reach
         var r: ReadRig = undefined;
         try r.start(more, true);
         defer r.stop();
+        // It keeps the connection for the second request.
+        r.host.keeps = true;
         var p = try r.tls.program(r.path, r.host.port);
         defer p.end(false);
         var buf: [4096]u8 = undefined;
@@ -6139,7 +6141,8 @@ const MockHost = struct {
         }
     }
 
-    /// Reads one request up to the end of its head, and answers it. False once the connection ends.
+    /// Reads one request up to the end of its head, or of its body when it keeps the connection, and
+    /// answers it. False once the connection ends.
     fn answerOne(m: *MockHost, s: *net.Stream) bool {
         var n: usize = 0;
         while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
@@ -6147,7 +6150,15 @@ const MockHost = struct {
             if (k == 0) break;
             n += k;
         }
-        if (n == 0 and m.keeps) return false;
+        if (m.keeps) {
+            const e = std.mem.find(u8, m.got[0..n], "\r\n\r\n") orelse return false;
+            const whole = e + 4 + (contentLength(m.got[0 .. e + 4]) catch return false);
+            while (n < whole) {
+                const k = s.read(m.got[n..], 2000) catch return false;
+                if (k == 0) return false;
+                n += k;
+            }
+        }
         m.got_len = n;
         s.writeAll(m.says, 2000) catch |err| switch (err) {
             error.Closed, error.TimedOut => return false,
