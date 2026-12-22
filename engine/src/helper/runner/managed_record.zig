@@ -504,6 +504,8 @@ pub const Link = struct {
     /// Whether the disk tap's lines hold the mark of `disk_at`: `late` when it found no room, so
     /// that lines after the moment may have been dropped before it.
     disk_mark: enum { kept, owed, late } = .kept,
+    /// Nothing reads the disk's changes: said after each mark, so in the span of each checkpoint.
+    disk_unread: bool = false,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -707,6 +709,15 @@ pub const Link = struct {
         }
         s.putAs("control", fields, .kept);
         l.disk_mark = .kept;
+        if (l.disk_unread) l.ownGap(@tagName(observer.GapReason.journal));
+    }
+
+    /// No observer reads this disk, which the disk tap said once: from now on a gap says it again
+    /// after each mark.
+    pub fn diskUnread(l: *Link) void {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        l.disk_unread = true;
     }
 
     /// A gap of the disk tap's that the helper found itself: under the lock.

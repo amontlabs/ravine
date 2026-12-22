@@ -1011,6 +1011,31 @@ fn casePauseAndResume(slot: usize) !void {
     try run.stop();
 }
 
+fn caseUnreadDiskIsSaid(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    {
+        // The filesystem's superblock, overwritten: no journal to read changes from.
+        var db: sys.PathBuf = undefined;
+        const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{w.dir()}), .write_existing);
+        defer sys.close(fd);
+        try sys.pwriteAll(fd, &@as([4096]u8, @splat(0)), 0);
+    }
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try testing.expect(run.r.obs == null);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    link.mutex.lock();
+    defer link.mutex.unlock();
+    const kept = link.streams[1].bytes[0..@intCast(link.streams[1].byte_hi)];
+    // In the span of the checkpoint, and in the one after it.
+    for ([_][]const u8{ "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":0}", "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":1}" }) |want| {
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, kept, want));
+    }
+}
+
 fn caseCheckpointAndFork(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
@@ -3166,12 +3191,12 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     try run.stop();
 }
 
-/// A run that reads none of its disk says so once, in the disk tap's first line.
+/// A run that reads none of its disk says so once before any checkpoint, after the mark of the start.
 fn expectDiskUnread(run: *Running) !void {
     try testing.expect(run.r.obs == null);
     const link = run.r.link orelse return error.TestUnexpectedResult;
     const tap = link.snapshot(.disk_tap);
-    try testing.expectEqual(@as(u64, 2), tap.next_n);
+    try testing.expectEqual(@as(u64, 3), tap.next_n);
     try testing.expect(std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null);
     try testing.expectEqual(@as(u64, 1), run.r.bridge.stats.disk_gaps);
     // The matcher takes no report of a file for one that the disk bore out or not.
@@ -3210,6 +3235,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCallbackPortAndContract,
         caseCaSockHalfClose,
         caseCheckpointAndFork,
+        caseUnreadDiskIsSaid,
         caseLinkDelayedSender,
         caseCaDelayedReader,
         caseB10ForkUsesForkId,
