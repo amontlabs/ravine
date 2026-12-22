@@ -332,10 +332,14 @@ import Testing
         #expect(range.x(for: range.t0Ns, width: width) == OverviewTimeRange.leftMargin)
         #expect(range.x(for: range.t1Ns, width: width) == width - OverviewTimeRange.rightMargin)
         // 5.5 hours across ~942pt -> ~2.84 pt/min -> 30-min ticks (>= 70pt apart).
-        #expect(range.tickStepMinutes(width: width) == 30)
+        func steps(_ range: OverviewTimeRange) -> Set<Int64> {
+            let ticks = range.ticks(width: width).map(\.ns)
+            return Set(zip(ticks, ticks.dropFirst()).map { ($1 - $0) / OverviewTimeRange.minuteNs })
+        }
+        #expect(steps(range) == [30])
         // Short 10-min span across ~942pt -> ~94 pt/min -> 1-min ticks.
         let short = OverviewTimeRange(t0Ns: 0, t1Ns: 10 * OverviewTimeRange.minuteNs)
-        #expect(short.tickStepMinutes(width: width) == 1)
+        #expect(steps(short) == [1])
     }
 
     @Test func overviewCausalSpanValidatesLineageAndStaticRasterDrawsImage() throws {

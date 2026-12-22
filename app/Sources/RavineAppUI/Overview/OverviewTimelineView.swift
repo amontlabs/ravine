@@ -519,22 +519,107 @@ struct OverviewTimeRange: Equatable, Sendable {
         return t0Ns &+ Int64(truncatingIfNeeded: offset)
     }
 
-    /// Adaptive tick step in minutes (`[1, 5, 10, 15, 30, 60, 120, ...]`) so adjacent ticks stay
-    /// at least 70pt apart, matching `drawAxis` in `design/workbench/index.html`.
-    func tickStepMinutes(width: CGFloat) -> Int {
-        let usable = max(1, width - Self.leftMargin - Self.rightMargin)
-        let spanMinutes = max(1, spanNs / Double(Self.minuteNs))
-        let pxPerMin = usable / CGFloat(spanMinutes)
-        let candidates = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720, 1440]
-        return candidates.first { CGFloat($0) * pxPerMin >= 70 } ?? 1440
+    /// One mark of the axis: its moment and what is written under it.
+    struct Tick: Equatable, Sendable {
+        let ns: Int64
+        let text: String
     }
 
-    /// The first whole `stepNs` at or after the start of the range, or nil past the last moment an
-    /// `Int64` holds.
-    func firstTickNs(stepNs: Int64) -> Int64? {
-        let rem = t0Ns % stepNs
-        let (tick, overflow) = t0Ns.addingReportingOverflow(rem > 0 ? stepNs - rem : -rem)
-        return overflow ? nil : tick
+    /// How far apart the marks of the axis are: in minutes of the clock on the wall, in days, in
+    /// months or in years.
+    private enum Step {
+        case minutes(Int), days(Int), months(Int), years(Int)
+
+        static let all: [Step] = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720].map(Step.minutes)
+            + [1, 2, 7, 14].map(Step.days) + [1, 2, 3, 6].map(Step.months)
+            + [1, 2, 5, 10, 20, 50, 100, 200, 500].map(Step.years)
+
+        /// The least time between two marks of this step, in minutes.
+        var leastMinutes: Double {
+            switch self {
+            case .minutes(let n): Double(n)
+            case .days(let n): Double(n) * 1_440
+            case .months(let n): Double(n) * 1_440 * (n == 1 ? 28 : 29.5)
+            case .years(let n): Double(n) * 1_440 * 365
+            }
+        }
+    }
+
+    /// The marks of the axis, at least 70pt apart, on whole steps of `calendar`'s own clock and
+    /// days. A mark at the start of a day is written as its date (`7 Dec`), one on a month as the
+    /// month, and the first of a year with its year; every other as `HH:MM`.
+    func ticks(width: CGFloat, calendar: Calendar = .current) -> [Tick] {
+        let usable = Double(max(1, width - Self.leftMargin - Self.rightMargin))
+        let pointsPerMinute = usable / max(1, spanNs / Double(Self.minuteNs))
+        let step = Step.all.first { $0.leastMinutes * pointsPerMinute >= 70 } ?? .years(500)
+        let start = Date(timeIntervalSince1970: Double(t0Ns) / 1_000_000_000)
+        let end = Date(timeIntervalSince1970: Double(t1Ns) / 1_000_000_000)
+
+        var out: [Tick] = []
+        /// Keeps `date` when it is on the axis; false once past its end.
+        func add(_ date: Date, _ text: String) -> Bool {
+            guard date <= end else { return false }
+            let ns = TimelineTime.ns(date)
+            if ns >= t0Ns, ns <= t1Ns { out.append(Tick(ns: ns, text: text)) }
+            return out.count < 512
+        }
+        func dayText(_ day: Date) -> String {
+            let c = calendar.dateComponents([.day, .month], from: day)
+            return "\(c.day ?? 1) \(WorkbenchFormat.month(c.month ?? 1))"
+        }
+
+        switch step {
+        case .minutes(let n) where n <= 60:
+            let stepSeconds = Double(n) * 60
+            let offset = Double(calendar.timeZone.secondsFromGMT(for: start))
+            var tick = Date(
+                timeIntervalSince1970: ((start.timeIntervalSince1970 + offset) / stepSeconds).rounded(.up) * stepSeconds - offset)
+            while add(tick, calendar.startOfDay(for: tick) == tick ? dayText(tick) : Self.clockText(tick, calendar)) {
+                tick += stepSeconds
+            }
+        case .minutes(let n):
+            var day = calendar.startOfDay(for: start)
+            days: while add(day, dayText(day)) {
+                for minute in stride(from: n, to: 1_440, by: n) {
+                    // An hour the clock skips that day has no mark.
+                    guard let tick = calendar.date(
+                        bySettingHour: minute / 60, minute: minute % 60, second: 0, of: day, matchingPolicy: .strict)
+                    else { continue }
+                    guard add(tick, Self.clockText(tick, calendar)) else { break days }
+                }
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                day = calendar.startOfDay(for: next)
+            }
+        case .days(let n):
+            // Counted from a Monday, so that weeks start on one.
+            guard let monday = calendar.date(from: DateComponents(year: 2001, month: 1, day: 1)) else { break }
+            let first = calendar.startOfDay(for: start)
+            let past = (calendar.dateComponents([.day], from: monday, to: first).day ?? 0) % n
+            var day = calendar.date(byAdding: .day, value: past > 0 ? n - past : -past, to: first)
+            while let tick = day, add(calendar.startOfDay(for: tick), dayText(tick)) {
+                day = calendar.date(byAdding: .day, value: n, to: tick)
+            }
+        case .months(let n):
+            let c = calendar.dateComponents([.year, .month], from: start)
+            var month = calendar.date(from: DateComponents(year: c.year, month: ((c.month ?? 1) - 1) / n * n + 1, day: 1))
+            while let tick = month {
+                let c = calendar.dateComponents([.year, .month], from: tick)
+                let name = WorkbenchFormat.month(c.month ?? 1)
+                guard add(tick, c.month == 1 ? "\(name) \(c.year ?? 0)" : name) else { break }
+                month = calendar.date(byAdding: .month, value: n, to: tick)
+            }
+        case .years(let n):
+            var year = calendar.component(.year, from: start) / n * n
+            while let tick = calendar.date(from: DateComponents(year: year, month: 1, day: 1)), add(tick, "\(year)") {
+                year += n
+            }
+        }
+        return out
+    }
+
+    private static func clockText(_ date: Date, _ calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
     }
 
     static func fit(earliestNs: Int64?, latestNs: Int64?, nowNs: Int64) -> OverviewTimeRange {
@@ -1047,7 +1132,7 @@ private struct OverviewAxisCanvasRepresentable: NSViewRepresentable {
     }
 }
 
-/// 28pt CoreGraphics Retina axis bar drawing adaptive `HH:MM` ticks, neutral/amber `HH:MM` NOW
+/// 28pt CoreGraphics Retina axis bar drawing adaptive ticks, neutral/amber `HH:MM` NOW
 /// timestamp, and a solid Clay rounded pill with `e1` `HH:MM:SS` text when History's crosshair
 /// is active, hiding any tick text that would collide with the pill.
 @MainActor
@@ -1112,32 +1197,22 @@ final class OverviewAxisCanvasNSView: NSView {
             pillLabel = label
         }
 
-        // Adaptive HH:MM ticks
-        let stepMin = range.tickStepMinutes(width: W)
-        let stepNs = Int64(stepMin) * OverviewTimeRange.minuteNs
         let tickColor = palette.swatch(.ink3).opacity(0.7).cgColor
         let textColor = palette.swatch(.ink3).cgColor
-
-        var tick = range.firstTickNs(stepNs: stepNs)
-        var guardCount = 0
-        while let t = tick, t <= range.t1Ns, guardCount < 512 {
-            guardCount += 1
-            let tx = range.x(for: t, width: W).rounded()
-            let s = WorkbenchFormat.hourMinute(ns: t)
-            let label = OverviewLabel(s, font: font)
+        for tick in range.ticks(width: W) {
+            let tx = range.x(for: tick.ns, width: W).rounded()
+            let label = OverviewLabel(tick.text, font: font)
             let tw = label.width
             let l0 = max(4, tx - tw / 2)
 
             ctx.setFillColor(tickColor)
             ctx.fill(CGRect(x: tx, y: h - 5, width: 1, height: 5))
 
-            let hitsNow = abs(tx - nx) < tw + 14 || s == nowTxt
+            let hitsNow = abs(tx - nx) < tw + 14
             let hitsPill = pillRect.map { l0 < $0.maxX + 6 && l0 + tw > $0.minX - 6 } ?? false
             if !hitsNow && !hitsPill {
                 label.draw(x: l0, centerY: 12, color: textColor, in: ctx)
             }
-            let (next, overflow) = t.addingReportingOverflow(stepNs)
-            tick = overflow ? nil : next
         }
 
         // NOW timestamp & 7pt tick (neutral ink, or amber while recorder is behind)

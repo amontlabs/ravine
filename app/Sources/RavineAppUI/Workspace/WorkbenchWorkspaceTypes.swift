@@ -121,6 +121,11 @@ enum WorkbenchFormat {
     private static let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
     private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
+    /// The short name of a month, counted from 1.
+    static func month(_ number: Int) -> String {
+        months[max(0, min(11, number - 1))]
+    }
+
     static func formatBytes(_ value: UInt64, trimZero: Bool) -> String {
         guard value >= 1_000 else { return "\(value) B" }
         var scaled = Double(value) / 1_000
