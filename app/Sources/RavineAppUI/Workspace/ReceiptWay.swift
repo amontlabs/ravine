@@ -87,7 +87,7 @@ struct ReceiptWay {
     func compared(_ scope: ComputerScope) -> (from: UInt64, to: UInt64)? {
         switch scope {
         case .receipt(let span): (span.from ?? start(of: span.to)).map { ($0, span.to) }
-        case .live: nothingSince == nil ? own.last.flatMap { newest in start(of: newest).map { ($0, newest) } } : nil
+        case .live: nothingSince == nil ? own.max().flatMap { newest in start(of: newest).map { ($0, newest) } } : nil
         }
     }
 
@@ -96,7 +96,9 @@ struct ReceiptWay {
     var nothingSince: UInt64? {
         // Checkpoints are numbered in the order they are saved, whatever the Mac's clock did. One in
         // neither list is newer than the lists read.
-        guard let at, marks[at] != nil || at == forkedAt, at != own.max() else { return nil }
+        // A fork that saved none has no last checkpoint of its own: it is at the one it was forked at.
+        guard let at = at ?? (own.isEmpty ? forkedAt : nil), marks[at] != nil || at == forkedAt, at != own.max()
+        else { return nil }
         return at
     }
 

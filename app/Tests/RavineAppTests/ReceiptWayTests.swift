@@ -95,10 +95,25 @@ import Testing
         #expect(saved.nothingSince == nil)
         let forked = way(at: 2, [:], forkedAt: 2)
         #expect(forked.compared(.live) == nil && forked.nothingSince == 2)
+        // The engine gives a new fork no last checkpoint of its own.
+        let new = way(at: nil, [:], forkedAt: 2)
+        #expect(new.compared(.live) == nil && new.nothingSince == 2)
+        #expect(way(at: nil, [4: 2, 5: 4], forkedAt: 2).nothingSince == nil)
         let first = way(at: 1, [1: nil])
         #expect(first.compared(.live) == nil && first.nothingSince == nil, "its first checkpoint: there is none before it")
         #expect(way(at: 5, [1: nil, 2: 1]).nothingSince == nil, "saved, and not in the list read yet")
         #expect(way(at: nil, [1: nil, 2: 1]).compared(.live).map { [$0.from, $0.to] } == [1, 2])
+    }
+
+    /// The Mac's clock went back before #3 was saved: #3 is still the newest, and came from #2.
+    @Test func theNewestCheckpointIsTheLastNumbered() {
+        let rows = [(1, 5_000, nil), (2, 6_000, 1), (3, 1_000, 2)].map { (id: Int, ns: Int, parent: Int?) in
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": ns, "trigger": "asked", "label": NSNull(), "parent": parent.map { $0 as Any } ?? NSNull(),
+            ])
+        }
+        let way = ReceiptWay(.init(id: 1, forkedAt: nil, checkpoints: rows, at: 3), ancestors: [])
+        #expect(way.compared(.live).map { [$0.from, $0.to] } == [2, 3])
     }
 
     /// Parents that go round, as a damaged list can hold, end the walk.
