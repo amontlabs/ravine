@@ -1034,6 +1034,39 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
 
+test "lines written once memory came back are at the time of their input, and durable in every record it wrote" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    const main = try setupMain(&c);
+    _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try c.drive();
+    const checkpoint = c.rt.state().computers.constSlice()[0].last_checkpoint.?;
+
+    // A fork's lines go to three records: the engine's, the source's, and the new computer's,
+    // which has none yet and takes memory to begin.
+    c.sim.advance(1_000_000_000);
+    const forked_at = c.sim.wall_ns;
+    failing.fail_index = failing.alloc_index;
+    _ = try c.accepted(.{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("second") } } });
+    try testing.expect(c.rt.record_behind);
+    failing.fail_index = std.math.maxInt(usize);
+    c.sim.advance(3_600_000_000_000);
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    try testing.expect(!c.rt.record_behind);
+
+    const second = c.rt.state().computers.constSlice()[1].id;
+    for ([_]*const recorder.Scope{ &c.rt.recording.engine_scope, c.rt.recording.existingScope(@backingInt(main)).?, c.rt.recording.existingScope(@backingInt(second)).? }) |scope| {
+        const head = (try recorder.readHeadFileWithSys(testing.allocator, &c.ops, scope.dirZ())).?;
+        try testing.expectEqual(scope.head().?.seq, head.seq);
+    }
+    var time_buf: [30]u8 = undefined;
+    var needle_buf: [64]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&needle_buf, "\"time\":\"{s}\"", .{io.json.rfc3339(&time_buf, forked_at)});
+    try testing.expect(try countLines(&c, second, needle) > 0);
+}
+
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);

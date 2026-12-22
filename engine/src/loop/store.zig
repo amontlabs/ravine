@@ -70,8 +70,8 @@ pub const Store = struct {
     owns_buffers: bool = true,
     /// What the start found, for the engine's status.
     replayed: usize = 0,
-    /// The wall time of the last input replayed, or of the start when none was: the time the
-    /// record gives events it writes again after a stop.
+    /// The wall time of the last input written or replayed, or of the start when none was: the
+    /// time the record gives events it writes late, after a stop or a want of memory.
     last_wall_ns: i64 = 0,
     dropped_torn_tail: bool = false,
     /// True when startup replayed an older saved state or log slot format and upgraded it on disk.
@@ -423,6 +423,7 @@ pub const Store = struct {
         try self.ops.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
         try self.ops.flush(self.log_fd);
         self.slots += 1;
+        self.last_wall_ns = wall_ns;
         return wall_ns;
     }
 
