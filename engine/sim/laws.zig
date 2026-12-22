@@ -6911,21 +6911,34 @@ pub fn cellMet(t: *const Transition) ?Cell {
 // ---------------------------------------------------------------------------------------------
 
 /// Whether `view` is what a client is sent of `state`: its tables, and of each operation its
-/// kind and its computer.
+/// kind and its computer. Every field of the view is compared, one added later included.
 pub fn shows(view: *const Projection, state: *const State) bool {
-    if (view.history != state.history or ids.raw(view.seq) != state.ring.last) return false;
-    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules" }) |table| {
-        if (!same.eql(@FieldType(Projection, table), &@field(view, table), &@field(state, table))) return false;
+    const info = @typeInfo(Projection).@"struct";
+    inline for (info.field_names, info.field_types) |name, F| {
+        const same_there = switch (@field(std.meta.FieldEnum(Projection), name)) {
+            .seq => ids.raw(view.seq) == state.ring.last,
+            .ask_lines => showsAskLines(view, state),
+            .operations => showsOperations(view, state),
+            else => same.eql(F, &@field(view, name), &@field(state, name)),
+        };
+        if (!same_there) return false;
     }
-    // A line still gathered is on no ask yet.
-    var shown_idx: usize = 0;
+    return true;
+}
+
+/// Whether `view` holds every ask line of `state` but those still gathered, on no ask yet.
+fn showsAskLines(view: *const Projection, state: *const State) bool {
+    var shown: usize = 0;
     for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
         if (!t.shown) continue;
-        if (shown_idx >= view.ask_lines.len) return false;
-        if (!same.eql(api.AskLineRow, &view.ask_lines.items[shown_idx], row)) return false;
-        shown_idx += 1;
+        if (shown >= view.ask_lines.len) return false;
+        if (!same.eql(api.AskLineRow, &view.ask_lines.items[shown], row)) return false;
+        shown += 1;
     }
-    if (shown_idx != view.ask_lines.len) return false;
+    return shown == view.ask_lines.len;
+}
+
+fn showsOperations(view: *const Projection, state: *const State) bool {
     if (view.operations.len != state.operations.len) return false;
     for (view.operations.constSlice(), state.operations.constSlice()) |*row, *op| {
         const told: api.OperationRow = .{ .id = op.id, .computer = op.computer(), .kind = op.kind() };
@@ -8896,4 +8909,26 @@ test "policy_converges reads a confirmed number short of, or above, what the dri
     b.state.computers.items[0].acked_epoch = 1;
     told.getPtr(ids.raw(computer)).?.done_max = 0;
     try expectDetail("a computer's confirmed policy number is above what its drivers answered after every driver answered", policyConverged(b.state, &told));
+}
+
+test "a client view that lacks a row of any one table, or has one too many, is told from the state" {
+    const view = try testing.allocator.create(Projection);
+    defer testing.allocator.destroy(view);
+    const state = try testing.allocator.create(State);
+    defer testing.allocator.destroy(state);
+    state.init(ids.make(ids.HistoryId, 1));
+    same.project(view, state);
+    try testing.expect(shows(view, state));
+    inline for (@typeInfo(Projection).@"struct".field_names) |name| {
+        if (@FieldType(Projection, name) == ids.HistoryId or @FieldType(Projection, name) == ids.EventSeq) continue;
+        const table = &@field(view, name);
+        // The rows differ in number alone, so what the added one holds is not read.
+        table.len = 1;
+        testing.expect(!shows(view, state)) catch |err| {
+            std.debug.print("a view with a row too many in `{s}` passes\n", .{name});
+            return err;
+        };
+        table.len = 0;
+    }
+    try testing.expect(shows(view, state));
 }
