@@ -1,10 +1,10 @@
-//! The fix proposed for the zstd leak of this audit: know where each zstd block ends, and
-//! forward nothing past the end of the last whole block.
+//! Knows where each zstd block ends, so that nothing past the end of the last whole block is
+//! forwarded.
 //!
 //! zstd's streaming decoder takes a compressed block's bytes and decodes none of them until the
-//! block is whole, up to 128 KiB later. The prototype's guard decides on what was decoded, so it
-//! lets those bytes go: the program gets the block's literals, the value among them, before the
-//! guard sees the value. Reading the frame's own headers says where blocks end: every byte up to
+//! block is whole, up to 128 KiB later. A guard that decided on what was decoded alone would let
+//! those bytes go: the program would get the block's literals, a value among them, before the
+//! guard saw the value. Reading the frame's own headers says where blocks end: every byte up to
 //! `settled` was decoded and searched once it was fed, and the bytes after it wait.
 //!
 //! The walker follows RFC 8878: a frame's magic number and header, then blocks of three header

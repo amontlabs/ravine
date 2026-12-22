@@ -1,4 +1,4 @@
-//! The prototype's boundary: what is done with each connection a computer opens
+//! The boundary: what is done with each connection a computer opens
 //! (`ending-the-encrypted-connection`, `network-modes`, `secret-placeholder`, `secret-values`).
 //!
 //! A connection arrives with the address the computer asked for. The boundary reads the first
@@ -311,11 +311,8 @@ pub const Policies = struct {
 
     pub const ApplyError = policy.ApplyError || Applied.InitError;
 
-    /// Applies `next`, which it takes over: every connection it no longer allows is cut, and it
-    /// returns only once each of them has left, its sockets closed and its values wiped, and
-    /// every value `next` detached is wiped. Only then may the helper acknowledge `next`'s
-    /// epoch. `error.TimedOut`: `next` is in force, but connections it cut have not left in
-    /// `timeout_ms`; the helper must not acknowledge it, and ends the computer's network.
+    /// Fills `list` with `extra` and the values of the first `limit` of `lingering`; returns how
+    /// many sets it holds.
     fn collectSets(self: *const Policies, list: []*const match.Set, extra: ?*const match.Set, limit: usize) usize {
         var n: usize = 0;
         if (extra) |v| {
@@ -331,6 +328,11 @@ pub const Policies = struct {
         return n;
     }
 
+    /// Applies `next`, which it takes over: every connection it no longer allows is cut, and it
+    /// returns only once each of them has left, its sockets closed and its values wiped, and
+    /// every value `next` detached is wiped. Only then may the helper acknowledge `next`'s
+    /// epoch. `error.TimedOut`: `next` is in force, but connections it cut have not left in
+    /// `timeout_ms`; the helper must not acknowledge it, and ends the computer's network.
     pub fn apply(self: *Policies, next_cfg: config.Config, timeout_ms: i64) ApplyError!void {
         _ = c.pthread_mutex_lock(&self.applying);
         defer _ = c.pthread_mutex_unlock(&self.applying);
@@ -795,8 +797,6 @@ pub const Way = enum {
     connect,
 };
 
-/// Reads the PROXY protocol header the network stack puts before a connection it hands over,
-/// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
 const HandoffKind = enum { tcp, tcp_denied, udp, icmp };
 const Handoff = struct { kind: HandoffKind, address: net.Address };
 
@@ -818,6 +818,8 @@ fn handoffAddress(fam: u8, body: []const u8) ?net.Address {
     };
 }
 
+/// Reads the PROXY protocol header the network stack puts before a connection it hands over,
+/// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
 fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     const deadline = net.deadlineIn(timeout_ms);
@@ -2250,15 +2252,15 @@ const Exchange = struct {
         gpa.destroy(self);
     }
 
-    /// Whether the connection's host is a model host: one the policy names so, or one the
-    /// decoders read calls to. Asked only on a host the policy allows and marks read: it never
-    /// makes a host reachable or read (`explicit-hosts-and-reading`).
     /// The search a reply's content passes before its reading map reads it, when the host gets
     /// a secret and a decoder may read it.
     fn readerRedactor(self: *Exchange) ?*redact.Redactor {
         return if (self.reader_redactor) |*r| r else null;
     }
 
+    /// Whether the connection's host is a model host: one the policy names so, or one the
+    /// decoders read calls to. Asked only on a host the policy allows and marks read: it never
+    /// makes a host reachable or read (`explicit-hosts-and-reading`).
     fn isModelHost(self: *Exchange) bool {
         if (config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) return true;
         const d = self.conn.shared.decoders orelse return false;
