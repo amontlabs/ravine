@@ -1293,14 +1293,20 @@ pub const Observer = struct {
                 }
             }
         }
-        // An inode taken into use that no name in the transaction named.
+        // What each inode taken into use holds, after its making: said here when no name in the
+        // transaction named it.
         for (tags, marks) |tag, m| {
             const first = self.firstInodeOf(tag.fs_block) orelse continue;
             for (0..32) |i| {
-                if ((m.made & ~m.named) >> @intCast(i) & 1 == 0) continue;
+                const bit = @as(u32, 1) << @intCast(i);
+                if (m.made & bit == 0) continue;
                 const ino = first + @as(u32, @intCast(i));
                 const n = self.inode(ino) catch continue;
-                self.fact(seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .metadata = true });
+                const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
+                if (m.named & bit == 0) self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .metadata = true });
+                // An extent tree refused was a gap when the inode was learned.
+                const got = ext4.extents(&self.geo, &n, self.layered(), self.exts, self.tree) catch continue;
+                if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents]);
             }
         }
         // The copies before the transaction were what it was compared with: they go last.
@@ -1459,16 +1465,15 @@ pub const Observer = struct {
     fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, made: bool) void {
         const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
         const exts = self.learn(seq, ino, n);
-        const blocks_moved = (made or !std.mem.eql(u8, &o.iblock, &n.iblock)) and n.inUse();
-        // One taken into use is said by its name, once the names are.
-        if (!made) {
-            const what: types.What = .{
-                .size = o.size != n.size,
-                .mode = o.mode != n.mode,
-                .mtime = o.mtime != n.mtime,
-            };
-            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true }));
-        }
+        // One taken into use is said by its name, once the names are, and then by its blocks.
+        if (made) return;
+        const blocks_moved = !std.mem.eql(u8, &o.iblock, &n.iblock) and n.inUse();
+        const what: types.What = .{
+            .size = o.size != n.size,
+            .mode = o.mode != n.mode,
+            .mtime = o.mtime != n.mtime,
+        };
+        self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true }));
         if (blocks_moved) {
             if (exts) |e| self.blocksChanged(seq, key, n, e);
         }
@@ -2917,6 +2922,28 @@ test "a file removed and another made in one commit with its inode are told as t
             .gap, .commit => {},
         };
     }
+}
+
+test "a file that is made is told as made before what it holds" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try r.makeFile(11, "a", 30);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var made: ?usize = null;
+    var held: ?usize = null;
+    for (r.rec.events.items, 0..) |e, i| switch (e) {
+        .fact => |f| {
+            if (f.fact.what.blocks) held = i;
+            if (f.fact.entry != null) made = i;
+        },
+        .gap, .commit => {},
+    };
+    try testing.expect(made.? < held.?);
 }
 
 test "a file saved over another is told after the one it replaced is gone" {
