@@ -1081,7 +1081,7 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
         defer sys.close(session.fd);
         try push.run();
     }
-    const ended: ?remote.Ended = if (push.reader.timed_out) null else proc.waitUntil(session.pid, push.deadline);
+    const ended: ?remote.Ended = if (push.reader.timed_out) null else remote.waitUntil(session.pid, push.deadline);
     if (ended == null) {
         push.reader.timed_out = true;
         remote.reap(session.pid);

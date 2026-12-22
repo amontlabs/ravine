@@ -11,6 +11,7 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const hosts = @import("hosts.zig");
+const Said = @import("said.zig").Said;
 const proc = @import("proc.zig");
 const socket = @import("socket.zig");
 
@@ -112,9 +113,10 @@ fn buildArgv(argv: *Argv, ssh_path: [:0]const u8, target: []const u8, command: [
 }
 
 /// Runs `command` on `target` through `ssh_path`, its standard input and output one end of a
-/// socket pair, and returns the other end. Its standard error is this process's, so what ssh
-/// says of a host it cannot reach, or a key it is refused with, reaches the user. The caller
-/// ends the session with `reap`.
+/// socket pair, and returns the other end. What it says on its standard error is printed on this
+/// process's as it comes, escaped (`said.zig`), so what ssh says of a host it cannot reach, or a
+/// key it is refused with, reaches the user. The caller ends the session with `reap`, `wait` or
+/// `waitUntil`, each of which returns once all it said is printed.
 pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!Child {
     var argv: Argv = .{};
     try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
@@ -155,7 +157,41 @@ fn makeSocketPair() error{SpawnFailed}![2]Fd {
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair, and returns the other end. No shell reads `argv`.
 pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
-    return runWith(path, argv, .inherit);
+    const talk = std.heap.page_allocator.create(Talk) catch return error.SpawnFailed;
+    errdefer std.heap.page_allocator.destroy(talk);
+    try talk.said.start(messages_fd);
+    errdefer talk.said.finish();
+    const child = try runWith(path, argv, .{ .fd = talk.said.given });
+    talk.pid = child.pid;
+    talks_lock.lock();
+    defer talks_lock.unlock();
+    talk.next = talks;
+    talks = talk;
+    return child;
+}
+
+/// What a session under way says, printed until the session is over.
+const Talk = struct { said: Said, pid: Pid, next: ?*Talk };
+
+var talks: ?*Talk = null;
+var talks_lock: sys.Mutex = .{};
+/// Where what the sessions say is printed: this process's standard error, unless a test reads it.
+var messages_fd: Fd = c.STDERR_FILENO;
+
+/// Prints the last of what the session `pid`, which ended, said.
+fn endTalk(pid: Pid) void {
+    const talk = found: {
+        talks_lock.lock();
+        defer talks_lock.unlock();
+        var at = &talks;
+        while (at.*) |t| : (at = &t.next) if (t.pid == pid) {
+            at.* = t.next;
+            break :found t;
+        };
+        return;
+    };
+    talk.said.finish();
+    std.heap.page_allocator.destroy(talk);
 }
 
 /// As `run`, its standard error on a pipe.
@@ -191,7 +227,15 @@ pub const Ended = proc.Ended;
 /// Waits for the session `pid` to end by itself, as one does once its end of the socket is
 /// closed or its command is done.
 pub fn wait(pid: Pid) Ended {
+    defer endTalk(pid);
     return proc.wait(pid);
+}
+
+/// As `wait`, until `deadline`: null when the session is still there, for the caller to `reap`.
+pub fn waitUntil(pid: Pid, deadline: socket.Deadline) ?Ended {
+    const ended = proc.waitUntil(pid, deadline) orelse return null;
+    endTalk(pid);
+    return ended;
 }
 
 /// Ends the session `pid` and takes its exit, so that no ssh is left behind, running or as a
@@ -199,6 +243,7 @@ pub fn wait(pid: Pid) Ended {
 /// closed its end of the socket first.
 pub fn reap(pid: Pid) void {
     proc.reap(pid, stop_wait_ms, false);
+    endTalk(pid);
 }
 
 /// Options for `runBounded`.
@@ -283,7 +328,7 @@ pub fn runBounded(
         }
         break :timed_out !try converse(gpa, deadline, opts.input, &sent, &out, &said);
     };
-    const ended: ?Ended = if (timed_out) null else proc.waitUntil(session.pid, deadline);
+    const ended: ?Ended = if (timed_out) null else waitUntil(session.pid, deadline);
     if (ended == null) reap(session.pid);
 
     const stdout = try out.text.toOwnedSlice(gpa);
@@ -372,6 +417,33 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
     };
     try testing.expectEqual(want.len, args.len);
     for (want, args) |w, a| try testing.expectEqualStrings(w, a);
+}
+
+test "what a hostile host's program says on its standard error reaches the user as text, before the session is over" {
+    var td = try testdir.make();
+    defer td.remove();
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeFakeSsh(td.path(), "ssh-says", "printf 'first\\033[2J\\n' >&2\nread -r go\nprintf 'Permission denied (publickey).\\r\\n' >&2\nexit 255", &ssh_buf);
+    const ends = try sys.pipe();
+    defer for (ends) |end| sys.close(end);
+    messages_fd = ends[1];
+    defer messages_fd = c.STDERR_FILENO;
+
+    const session = try spawn(ssh, "me@devbox", &.{"ravine"}, 10);
+    defer sys.close(session.fd);
+    var buf: [256]u8 = undefined;
+    // Printed while the session goes on.
+    var got: usize = 0;
+    while (std.mem.indexOfScalar(u8, buf[0..got], '\n') == null) {
+        if (!try socket.pollReadable(ends[0], 20_000)) return error.TestUnexpectedResult;
+        got += try sys.readSome(ends[0], buf[got..]);
+    }
+    try testing.expectEqualStrings("first\\x1b[2J\n", buf[0..got]);
+    try sys.writeAll(session.fd, "go\n");
+    // All of it is there once the session is over.
+    try testing.expectEqual(Ended{ .exited = 255 }, wait(session.pid));
+    try testing.expectEqualStrings("Permission denied (publickey).\r\n", buf[0..try sys.readSome(ends[0], &buf)]);
+    try testing.expect(talks == null);
 }
 
 test "a target ssh would read as an option, or a word a shell would read as more, runs nothing" {
