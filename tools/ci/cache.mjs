@@ -84,6 +84,13 @@ export const SCOPES = Object.freeze({
   'website-tests': { paths: WEBSITE_FULL_PATHS, toolchain: nodeToolchainFn, websiteMode: true },
   'plan-tests': { paths: ['tools/plan', 'plan', ...CI_INPUTS], toolchain: nodeToolchainFn },
   'workshop-tests': { paths: ['tools/workshop', ...CI_INPUTS], toolchain: nodeToolchainFn },
+  'vm-stage-tests': {
+    paths: [
+      'vm/stage.sh', 'vm/test-stage.sh', 'vm/kernel', 'vm/libkrun', 'vm/gvproxy',
+      'app/Resources/THIRD_PARTY_NOTICES.txt', ...CI_INPUTS,
+    ],
+    toolchain: () => ['platform'],
+  },
   'ci-checks-tests': {
     paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh'],
     excludePaths: [APP_SWIFT_TESTS_LIB],

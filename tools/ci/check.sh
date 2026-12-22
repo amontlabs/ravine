@@ -321,15 +321,16 @@ vitest_worker_flags() {
 }
 
 # Every test suite, run concurrently and reported with fail-fast: the verdict check, the website's
-# (node --test, then vitest), the plan tool's, the Workshop tool's, and the CI checks verifier's.
+# (node --test, then vitest), the plan tool's, the Workshop tool's, the CI checks verifier's, and
+# the VM runtime staging's.
 tests() {
   prefer_direct_git
   local coord_dir batch_dir batch_ok=0 need_ramdisk=0 dir vw
-  local p0 p1 p2 p3 p4
+  local p0 p1 p2 p3 p4 p5
   coord_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-coord.XXXXXX") || { failed+=(tests); return 1; }
   RAVINE_TEMP_DIRS+=("$coord_dir")
   batch_dir="$coord_dir/batch"
-  if batch_cache_prepare "$batch_dir" website-tests plan-tests workshop-tests ci-checks-tests; then
+  if batch_cache_prepare "$batch_dir" website-tests plan-tests workshop-tests ci-checks-tests vm-stage-tests; then
     batch_ok=1
     export RAVINE_BATCH_CACHE_DIR="$batch_dir"
     if [ ! -f "$batch_dir/website-tests.hit" ] \
@@ -362,12 +363,15 @@ tests() {
   p3=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p3")
   run_step_bg ci-checks-tests "$dir/4.log" ci_checks_suite
   p4=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p4")
+  run_step_bg vm-stage-tests "$dir/5.log" vm_stage_tests
+  p5=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p5")
   wait_job_group 1 \
     tests-verdict "$p0" "$dir/0.log" \
     website-tests "$p1" "$dir/1.log" \
     plan-tests "$p2" "$dir/2.log" \
     workshop-tests "$p3" "$dir/3.log" \
-    ci-checks-tests "$p4" "$dir/4.log" || true
+    ci-checks-tests "$p4" "$dir/4.log" \
+    vm-stage-tests "$p5" "$dir/5.log" || true
   RAVINE_BG_PIDS=()
   [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
   rm -rf "$dir" "$coord_dir"
@@ -399,6 +403,17 @@ ci_checks_suite() {
     fi
     exit "$status"
   )
+}
+
+# vm/stage.sh's tests, for both targets, on fake assets and file:// releases: no network.
+vm_stage_tests() {
+  local key_before=""
+  if cache_get vm-stage-tests; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  "$ROOT/vm/test-stage.sh" || return 1
+  cache_put vm-stage-tests "vm/test-stage.sh: darwin-arm64 and linux-x86_64 ok" 2 "$key_before"
 }
 
 # strip_colors FILE: FILE without the terminal's color codes, which runners print when told to.
@@ -1793,12 +1808,12 @@ run_parallel_waves() {
   if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
     if [ "$mode" = "fast" ]; then
       if batch_cache_prepare "$batch_dir" \
-        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links; then
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests design links; then
         batch_ok=1
       fi
     else
       if node "$ROOT/tools/ci/cache.mjs" batch-get \
-        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links app \
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests vm-stage-tests design links app \
         --root "$ROOT" --materialize-dir "$batch_dir" \
         --engine-plan-out "$engine_plan_file" --engine-plan-group all >/dev/null 2>&1; then
         batch_ok=1
@@ -1916,6 +1931,7 @@ run_parallel_waves() {
   launch fast plan-tests cached_node_suite plan-tests 1 "$ROOT/tools/plan"
   launch fast workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
   launch fast ci-checks-tests ci_checks_suite
+  launch fast vm-stage-tests vm_stage_tests
   launch fast plan-check plan_check
   launch fast design-check design_check
   launch fast commits commits_check
