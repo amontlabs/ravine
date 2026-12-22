@@ -245,6 +245,8 @@ const Fetch = struct {
         const opts = f.opts;
         const content_length = response.head.content_length;
         var total_size: ?u64 = opts.expected_size;
+        // How much of the partial file the answer goes on from.
+        var kept = f.part.len;
         switch (status_code) {
             206 => {
                 if (f.part.len == 0) return error.HttpError;
@@ -257,7 +259,7 @@ const Fetch = struct {
                 }
             },
             200 => {
-                f.part = .{};
+                kept = 0;
                 if (content_length) |cl| total_size = cl;
             },
             416 => {
@@ -272,8 +274,10 @@ const Fetch = struct {
             else => return error.HttpError,
         }
 
-        const fd = try openPartForWrite(f.part_path, f.part.len);
+        const fd = try openPartForWrite(f.part_path, kept);
         defer sys.close(fd);
+        // Forgotten only now: a file that cannot be opened keeps its length for the next address.
+        if (kept == 0) f.part = .{};
         const begun_at = f.part.len;
         if (opts.on_progress) |cb| cb(opts.progress_ctx, f.part.len, total_size);
         // The rest is on its way: the bytes before it are needed now, for the hash of the whole.
@@ -478,6 +482,10 @@ const testing = std.testing;
 
 const TestServerMode = enum {
     full,
+    /// The whole image, whatever part is asked for.
+    no_ranges,
+    /// A 416 to any range, the whole image otherwise.
+    past_end,
     drop_after_first_half_then_resume,
     drop_without_content_length,
     corrupt_bytes,
@@ -496,6 +504,13 @@ const TestServer = struct {
     stop: std.atomic.Value(bool) = .init(false),
     wake: sys.Wake = undefined,
     thread: ?std.Thread = null,
+
+    fn sendWhole(self: *const TestServer, fd: sys.Fd) void {
+        var buf: [128]u8 = undefined;
+        const head = std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch return;
+        writeQuiet(fd, head);
+        writeQuiet(fd, self.payload);
+    }
 
     fn start(payload: []const u8, mode: TestServerMode, redirect_target: []const u8) !*TestServer {
         const self = try testing.allocator.create(TestServer);
@@ -623,9 +638,7 @@ const TestServer = struct {
                         writeQuiet(cfd, h);
                         writeQuiet(cfd, rem);
                     } else {
-                        const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
-                        writeQuiet(cfd, h);
-                        writeQuiet(cfd, self.payload);
+                        self.sendWhole(cfd);
                     }
                 },
                 .drop_without_content_length => {
@@ -633,6 +646,10 @@ const TestServer = struct {
                     writeQuiet(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
                     writeQuiet(cfd, self.payload[0..half]);
                 },
+                .no_ranges => self.sendWhole(cfd),
+                .past_end => if (range_start != null) {
+                    writeQuiet(cfd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else self.sendWhole(cfd),
                 .full => {
                     if (range_start) |rstart| {
                         const s: usize = @intCast(@min(rstart, self.payload.len));
@@ -641,9 +658,7 @@ const TestServer = struct {
                         writeQuiet(cfd, h);
                         writeQuiet(cfd, rem);
                     } else {
-                        const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
-                        writeQuiet(cfd, h);
-                        writeQuiet(cfd, self.payload);
+                        self.sendWhole(cfd);
                     }
                 },
             }
@@ -886,6 +901,37 @@ test "fetchVerified resumes interrupted partial download, falls back on corrupti
             .allow_http_loopback = true,
         });
         try testing.expect(!srv.saw_range.load(.acquire));
+        var dest_buf: sys.PathBuf = undefined;
+        const dest_p = try sys.pathZ(&dest_buf, "{s}/ubuntu.img", .{dir});
+        try testing.expect(fileMatchesSha256(dest_p, parseHexSha256(&hex).?));
+    }
+
+    // 7b. One as long as the image keeps its length past an address that sends the whole image: the
+    // next is asked for what follows it, says there is nothing, and the image is downloaded anew.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        try writeUnreadablePart(dir, payload.len);
+
+        const whole = try TestServer.start(payload, .no_ranges, "");
+        defer whole.deinit();
+        const ranged = try TestServer.start(payload, .past_end, "");
+        defer ranged.deinit();
+        var bufs: [2][64]u8 = undefined;
+        const urls = [_][]const u8{
+            try std.fmt.bufPrint(&bufs[0], "http://127.0.0.1:{d}/ubuntu.img", .{whole.port}),
+            try std.fmt.bufPrint(&bufs[1], "http://127.0.0.1:{d}/ubuntu.img", .{ranged.port}),
+        };
+        try fetchVerified(gpa, .{
+            .urls = &urls,
+            .expected_sha256_hex = &hex,
+            .expected_size = payload.len,
+            .dir_path = dir,
+            .dest_name = "ubuntu.img",
+            .part_name = "ubuntu.img.part",
+            .allow_http_loopback = true,
+        });
         var dest_buf: sys.PathBuf = undefined;
         const dest_p = try sys.pathZ(&dest_buf, "{s}/ubuntu.img", .{dir});
         try testing.expect(fileMatchesSha256(dest_p, parseHexSha256(&hex).?));
