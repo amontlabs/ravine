@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: 'Rebuild and overwrite an existing release for this vm/ tree hash'
+        description: 'Rebuild and overwrite an existing release for this vm/ tree hash; then commit the new lines of vm/release-sums.sha256 this run prints'
         type: boolean
         default: false
 
