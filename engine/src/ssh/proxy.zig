@@ -368,6 +368,7 @@ pub const chunk = 64 * 1024;
 
 pub const RelayError = error{RelayFailed};
 
+/// The bytes on their way from one end to the other.
 const Direction = struct {
     buf: [chunk]u8 = undefined,
     start: usize = 0,
@@ -375,41 +376,39 @@ const Direction = struct {
     /// The source ended: nothing more is read.
     closed: bool = false,
 
-    fn empty(self: *const Direction) bool {
-        return self.start == self.end;
+    fn held(self: *const Direction) []const u8 {
+        return self.buf[self.start..self.end];
     }
 
     fn room(self: *const Direction) bool {
-        return !self.closed and (self.end < self.buf.len or self.start > 0);
+        return !self.closed and self.held().len < self.buf.len;
     }
 
-    fn compact(self: *Direction) void {
+    /// Reads what `fd` has, as much as there is room for.
+    fn fill(self: *Direction, fd: Fd) RelayError!void {
+        while (self.room()) {
+            if (self.end == self.buf.len) {
+                std.mem.copyForwards(u8, &self.buf, self.held());
+                self.end -= self.start;
+                self.start = 0;
+            }
+            const got = (socket.recvSome(fd, self.buf[self.end..]) catch return error.RelayFailed) orelse return;
+            if (got == 0) self.closed = true;
+            self.end += got;
+        }
+    }
+
+    /// The first `n` bytes held are on their way.
+    fn drop(self: *Direction, n: usize) void {
+        self.start += n;
         if (self.start == self.end) {
             self.start = 0;
             self.end = 0;
-        } else if (self.start > 0) {
-            const len = self.end - self.start;
-            std.mem.copyForwards(u8, self.buf[0..len], self.buf[self.start..self.end]);
-            self.start = 0;
-            self.end = len;
         }
     }
 };
 
-/// Non-blocking read from `fd`: returns bytes read (`0` on EOF), or `null` on `EAGAIN`.
-fn readNonBlocking(fd: Fd, buf: []u8) RelayError!?usize {
-    while (true) {
-        const rc = c.read(fd, buf.ptr, buf.len);
-        if (rc >= 0) return @intCast(rc);
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            .AGAIN => return null,
-            else => return error.RelayFailed,
-        }
-    }
-}
-
-/// Non-blocking write to `fd` (up to `bytes.len`): returns bytes written, or `0` on `EAGAIN`.
+/// Writes to `fd`, a pipe or a socket, what it takes now: the bytes written, 0 when it takes none.
 fn writeSome(fd: Fd, bytes: []const u8) RelayError!usize {
     while (true) {
         const rc = c.write(fd, bytes.ptr, bytes.len);
@@ -433,101 +432,48 @@ pub fn relay(streams: Streams, conn: Fd) RelayError!void {
     // A write to a socket whose peer is gone is an error here, not a signal.
     socket.noSigpipe(conn);
     socket.noSigpipe(streams.stdout);
+    // Up: from ssh's input to the connection. Down: from the connection to ssh's output.
     var up: Direction = .{};
     var down: Direction = .{};
     var shut = false;
     while (true) {
-        // Up: from ssh's input to the connection. Down: from the connection to ssh's output.
-        if (up.closed and up.empty() and !shut) {
+        if (up.closed and up.held().len == 0 and !shut) {
             _ = c.shutdown(conn, c.SHUT.WR);
             shut = true;
         }
-        if (down.closed and down.empty()) return;
-        var fds: [4]socket.PollFd = undefined;
-        var n: usize = 0;
-        var up_in: ?usize = null;
-        var up_out: ?usize = null;
-        var down_in: ?usize = null;
-        var down_out: ?usize = null;
-        if (up.room()) {
-            fds[n] = .{ .fd = streams.stdin, .events = socket.poll_in, .revents = 0 };
-            up_in = n;
-            n += 1;
-        }
-        if (!up.empty()) {
-            fds[n] = .{ .fd = conn, .events = socket.poll_out, .revents = 0 };
-            up_out = n;
-            n += 1;
-        }
-        if (down.room()) {
-            fds[n] = .{ .fd = conn, .events = socket.poll_in, .revents = 0 };
-            down_in = n;
-            n += 1;
-        }
-        if (!down.empty()) {
-            fds[n] = .{ .fd = streams.stdout, .events = socket.poll_out, .revents = 0 };
-            down_out = n;
-            n += 1;
-        }
-        if (n == 0) return;
-        _ = socket.pollMany(fds[0..n], -1) catch return error.RelayFailed;
-        if (up_in) |i| if (fds[i].revents & socket.poll_readable != 0) {
-            while (up.room()) {
-                if (up.end == up.buf.len) up.compact();
-                const got = (try readNonBlocking(streams.stdin, up.buf[up.end..])) orelse break;
-                if (got == 0) {
+        if (down.closed and down.held().len == 0) return;
+        const up_waits = up.held().len > 0;
+        const down_waits = down.held().len > 0;
+        // `poll` passes over a descriptor below 0.
+        var fds = [_]socket.PollFd{
+            .{ .fd = if (up.room()) streams.stdin else -1, .events = socket.poll_in, .revents = 0 },
+            .{ .fd = if (down.room()) conn else -1, .events = socket.poll_in, .revents = 0 },
+            .{ .fd = if (up_waits) conn else -1, .events = socket.poll_out, .revents = 0 },
+            .{ .fd = if (down_waits) streams.stdout else -1, .events = socket.poll_out, .revents = 0 },
+        };
+        _ = socket.pollMany(&fds, -1) catch return error.RelayFailed;
+        if (fds[0].revents != 0) try up.fill(streams.stdin);
+        if (fds[1].revents != 0) try down.fill(conn);
+        // What was just read is written at once; what waited is, once its end takes it.
+        if (!up_waits or fds[2].revents != 0) while (up.held().len > 0) {
+            const sent = socket.sendSome(conn, up.held()) catch |err| switch (err) {
+                // The computer reads no more. What it still sends is written to ssh all the
+                // same, and what ssh sends after this is dropped.
+                error.SendFailed => {
+                    up.drop(up.held().len);
                     up.closed = true;
+                    shut = true;
                     break;
-                }
-                up.end += got;
-            }
+                },
+            };
+            if (sent == 0) break;
+            up.drop(sent);
         };
-        if (down_in) |i| if (fds[i].revents & socket.poll_readable != 0) {
-            while (down.room()) {
-                if (down.end == down.buf.len) down.compact();
-                const got = (socket.recvSome(conn, down.buf[down.end..]) catch return error.RelayFailed) orelse break;
-                if (got == 0) {
-                    down.closed = true;
-                    break;
-                }
-                down.end += got;
-            }
+        if (!down_waits or fds[3].revents != 0) while (down.held().len > 0) {
+            const put = try writeSome(streams.stdout, down.held());
+            if (put == 0) break;
+            down.drop(put);
         };
-        const try_up_out = !up.empty() and (up_out == null or (fds[up_out.?].revents & (socket.poll_out | socket.poll_err | socket.poll_hup) != 0));
-        if (try_up_out) {
-            while (!up.empty()) {
-                if (socket.sendSome(conn, up.buf[up.start..up.end])) |sent| {
-                    if (sent == 0) break;
-                    up.start += sent;
-                    if (up.start == up.end) {
-                        up.start = 0;
-                        up.end = 0;
-                    }
-                } else |err| switch (err) {
-                    // The computer reads no more. What it still sends is written to ssh all the
-                    // same, and what ssh sends after this is dropped.
-                    error.SendFailed => {
-                        up.start = 0;
-                        up.end = 0;
-                        up.closed = true;
-                        shut = true;
-                        break;
-                    },
-                }
-            }
-        }
-        const try_down_out = !down.empty() and (down_out == null or (fds[down_out.?].revents & (socket.poll_out | socket.poll_err | socket.poll_hup) != 0));
-        if (try_down_out) {
-            while (!down.empty()) {
-                const put = try writeSome(streams.stdout, down.buf[down.start..down.end]);
-                if (put == 0) break;
-                down.start += put;
-                if (down.start == down.end) {
-                    down.start = 0;
-                    down.end = 0;
-                }
-            }
-        }
     }
 }
 
