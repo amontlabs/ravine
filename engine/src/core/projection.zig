@@ -175,13 +175,11 @@ pub const Projection = struct {
             },
             .secret_deleted => |e| {
                 try remove(&self.secrets, e.secret);
-                var write: u16 = 0;
-                for (self.attachments.items[0..self.attachments.len], 0..) |*row, read| {
-                    if (row.secret == e.secret) continue;
-                    if (write != read) self.attachments.items[write] = row.*;
-                    write += 1;
+                var rows = meta.sweep(&self.attachments);
+                while (rows.next()) |row| {
+                    if (row.secret != e.secret) rows.keep();
                 }
-                self.attachments.len = write;
+                rows.finish();
             },
             .link_requested => |*e| try appendPtr(&self.links, e),
             .link_resolved => |e| try remove(&self.links, e.link),

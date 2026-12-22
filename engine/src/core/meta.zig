@@ -44,16 +44,44 @@ pub fn copyRow(comptime Row: type, to: *Row, from: *const Row) void {
     }
 }
 
-/// Removes every row of `list` whose `computer` is `computer`, keeping the order of the rest,
-/// in a single pass.
+/// Takes rows out of `list` in a single pass, keeping the order of the rest: `next` gives each row
+/// in turn, `keep` leaves the one just given in the list, and `finish` ends the pass. Until
+/// `finish`, the list has its old length.
+pub fn sweep(list: anytype) Sweep(@TypeOf(list.*)) {
+    return .{ .list = list };
+}
+
+fn Sweep(comptime List: type) type {
+    return struct {
+        list: *List,
+        read: u16 = 0,
+        kept: u16 = 0,
+
+        pub fn next(self: *@This()) ?*const List.Item {
+            if (self.read == self.list.len) return null;
+            self.read += 1;
+            return &self.list.items[self.read - 1];
+        }
+
+        pub fn keep(self: *@This()) void {
+            const at = self.read - 1;
+            if (self.kept != at) self.list.items[self.kept] = self.list.items[at];
+            self.kept += 1;
+        }
+
+        pub fn finish(self: *@This()) void {
+            self.list.len = self.kept;
+        }
+    };
+}
+
+/// Removes every row of `list` whose `computer` is `computer`, keeping the order of the rest.
 pub fn removeWhereComputer(list: anytype, computer: ids.ComputerId) void {
-    var write: u16 = 0;
-    for (list.items[0..list.len], 0..) |*item, read| {
-        if (item.computer == computer) continue;
-        if (write != read) list.items[write] = item.*;
-        write += 1;
+    var rows = sweep(list);
+    while (rows.next()) |row| {
+        if (row.computer != computer) rows.keep();
     }
-    list.len = write;
+    rows.finish();
 }
 
 test "a row is copied whole, its lists up to their length" {

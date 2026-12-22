@@ -443,13 +443,11 @@ fn dropHolders(state: *State, computer: ids.ComputerId) void {
 }
 
 fn removeId(list: anytype, id: anytype) void {
-    var write: u16 = 0;
-    for (list.items[0..list.len], 0..) |item, read| {
-        if (item == id) continue;
-        if (write != read) list.items[write] = item;
-        write += 1;
+    var items = meta.sweep(list);
+    while (items.next()) |item| {
+        if (item.* != id) items.keep();
     }
-    list.len = write;
+    items.finish();
 }
 
 fn holderIndex(state: *const State, secret: ids.SecretId, computer: ids.ComputerId) ?usize {
@@ -520,8 +518,8 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId, how: RunEnd) Error!void {
     switch (how) {
         .asked => {},
         .gone => {
-            var write: u16 = 0;
-            for (state.ports.items[0..state.ports.len], 0..) |*p, read| {
+            var ports = meta.sweep(&state.ports);
+            while (ports.next()) |p| {
                 const open = switch (p.state) {
                     .open => true,
                     .opening, .closing => false,
@@ -529,11 +527,10 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId, how: RunEnd) Error!void {
                 if (p.computer == computer and open) {
                     try emit(ctx, .port_closed, .{ .port = p.id, .computer = p.computer });
                 } else {
-                    if (write != read) state.ports.items[write] = p.*;
-                    write += 1;
+                    ports.keep();
                 }
             }
-            state.ports.len = write;
+            ports.finish();
             try clearListeners(ctx, computer);
         },
     }
@@ -556,16 +553,15 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId, how: RunEnd) Error!void {
 
 fn cancelLinks(ctx: *Ctx, computer: ids.ComputerId) Error!void {
     const state = ctx.state;
-    var write: u16 = 0;
-    for (state.links.items[0..state.links.len], 0..) |*link, read| {
+    var links = meta.sweep(&state.links);
+    while (links.next()) |link| {
         if (link.computer == computer) {
             try emit(ctx, .link_resolved, .{ .link = link.id, .outcome = .cancelled, .computer = computer });
         } else {
-            if (write != read) state.links.items[write] = link.*;
-            write += 1;
+            links.keep();
         }
     }
-    state.links.len = write;
+    links.finish();
 }
 
 fn countOf(list: anytype, computer: ids.ComputerId) usize {
@@ -1991,16 +1987,15 @@ fn ruleOutWidens(state: *const State, computer: ids.ComputerId, taken: *const ap
 /// Takes the rules of extension `id` out of `computer`, and marks its row disabled.
 fn takeDisable(ctx: *Ctx, computer: ids.ComputerId, id: *const api.ExtensionId) Error!void {
     const state = ctx.state;
-    var write: u16 = 0;
-    for (state.rules.items[0..state.rules.len], 0..) |*r, read| {
+    var rules = meta.sweep(&state.rules);
+    while (rules.next()) |r| {
         if (r.computer == computer and r.rule.extension.eql(id)) {
             try emit(ctx, .rule_removed, .{ .computer = computer, .id = r.rule.id });
         } else {
-            if (write != read) state.rules.items[write] = r.*;
-            write += 1;
+            rules.keep();
         }
     }
-    state.rules.len = write;
+    rules.finish();
     // A disable is accepted only of an installed extension, and nothing removes the row while
     // the disable is under way: a remove waits for it, and so does a drop of its computer.
     const at = checked.present(state_mod.extensionRowIndex(state.extensions.constSlice(), computer, id));
@@ -2048,16 +2043,15 @@ fn removeExtension(ctx: *Ctx, a: *const api.ExtensionRemove) Error!api.Reply {
     for (state.extensions.constSlice()) |*row| {
         if (row.id.eql(&a.id) and row.enabled) return refuse(.extension_enabled);
     }
-    var write: u16 = 0;
-    for (state.extensions.items[0..state.extensions.len], 0..) |*row, read| {
+    var rows = meta.sweep(&state.extensions);
+    while (rows.next()) |row| {
         if (row.id.eql(&a.id)) {
             try emit(ctx, .extension_row_removed, .{ .computer = row.computer, .id = row.id });
         } else {
-            if (write != read) state.extensions.items[write] = row.*;
-            write += 1;
+            rows.keep();
         }
     }
-    state.extensions.len = write;
+    rows.finish();
     // Parts staged for it are of an extension no longer kept.
     if (state.extension_staging.len > 0 and state.extension_staging.items[0].id.eql(&a.id)) state.extension_staging.len = 0;
     return accept(.{ .extension_removed = a.* });
@@ -2141,16 +2135,15 @@ fn deleteSecret(ctx: *Ctx, secret: ids.SecretId) Error!api.Reply {
     if (state_mod.indexOf(&state.secrets, secret) == null) return refuse(.unknown_secret);
     if (pendingSecret(state, .{ .delete = secret }).conflict) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
-    var write: u16 = 0;
-    for (state.attachments.items[0..state.attachments.len], 0..) |*row, read| {
+    var rows = meta.sweep(&state.attachments);
+    while (rows.next()) |row| {
         if (row.secret == secret) {
             try emit(ctx, .secret_detached, .{ .secret = secret, .computer = row.computer });
         } else {
-            if (write != read) state.attachments.items[write] = row.*;
-            write += 1;
+            rows.keep();
         }
     }
-    state.attachments.len = write;
+    rows.finish();
     var holders: api.List(ids.ComputerId, limits.computers) = .{};
     for (state.holders.constSlice()) |*row| {
         // A computer may hold a secret once: holders are unique by secret and computer.
@@ -2677,16 +2670,15 @@ fn revokeCloses(state: *const State, grant: *const api.PortRange, p: *const api.
 fn retellListeners(ctx: *Ctx, computer: ids.ComputerId) Error!void {
     const state = ctx.state;
     var set: api.ListenerSet = .{ .computer = computer, .rows = .{} };
-    var write: u16 = 0;
-    for (state.listeners.items[0..state.listeners.len], 0..) |*l, read| {
+    var listeners = meta.sweep(&state.listeners);
+    while (listeners.next()) |l| {
         if (l.computer == computer) {
             set.rows.appendAssumeCapacity(.{ .port = l.port, .loopback_only = l.loopback_only, .passed = l.passed });
         } else {
-            if (write != read) state.listeners.items[write] = l.*;
-            write += 1;
+            listeners.keep();
         }
     }
-    state.listeners.len = write;
+    listeners.finish();
     for (set.rows.constSlice()) |*l| state.listeners.appendAssumeCapacity(.{ .computer = computer, .port = l.port, .loopback_only = l.loopback_only, .passed = l.passed });
     try emit(ctx, .listeners_changed, set);
 }
@@ -3451,14 +3443,11 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 state.secrets.orderedRemove(index);
                 state.secret_digests.orderedRemove(index);
                 // Its attachments went with the call (`deleteSecret`).
-                var write: u16 = 0;
-                for (state.holders.items[0..state.holders.len], 0..) |*h, read| {
-                    if (h.secret != w.secret) {
-                        if (write != read) state.holders.items[write] = h.*;
-                        write += 1;
-                    }
+                var holders = meta.sweep(&state.holders);
+                while (holders.next()) |h| {
+                    if (h.secret != w.secret) holders.keep();
                 }
-                state.holders.len = write;
+                holders.finish();
                 try emit(ctx, .secret_deleted, .{ .secret = w.secret });
             },
             // A deletion is asked again until it holds (`retried`): no driver's failure ends it.
