@@ -50,9 +50,6 @@ pub const Timeouts = struct {
     response_header_ms: i32 = 300_000,
     /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
     idle_ms: i32 = 120_000,
-    /// How long a service that answered whole and said it closes, or closed, may leave what waits
-    /// of a call's body before it is taken to want none of it.
-    not_taken_ms: i32 = 1_000,
 };
 const read_max = 64 * 1024;
 /// What a request's body may decode to, for reading. Past it the body is forwarded unread.
