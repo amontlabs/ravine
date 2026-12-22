@@ -577,6 +577,9 @@ pub const Observer = struct {
     super_base: [1024]u8,
     /// The rest of block 0 past the superblock, as it was at the start.
     tail_base: [block_size - 2048]u8,
+    /// Whether block 0 on the disk says that the log is to be written back; null once it was written and
+    /// not read.
+    recovers: ?bool = null,
     reader: ext4.Reader,
     sup: ?jbd2.Super,
     /// The block of the journal's superblock as it was at the start: what the kernel's own writes of it
@@ -701,6 +704,7 @@ pub const Observer = struct {
             .tree_reads_max = limits.tree_reads,
         };
         errdefer self.deinitTables();
+        self.recovers = self.needsRecovery(&b0);
         try self.allocTables(limits);
         try self.layout();
         self.openJournal() catch |err| switch (err) {
@@ -988,6 +992,7 @@ pub const Observer = struct {
             if (within(range, e.key_ptr.*)) e.value_ptr.at.crossed = true;
         }
         self.owners.forgetListed(range);
+        if (within(range, 0)) self.recovers = null;
         for (self.jruns) |r| {
             if (!overlap(range, r.pblk, r.len)) continue;
             switch (self.following) {
@@ -1516,11 +1521,17 @@ pub const Observer = struct {
     }
 
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
-        // A kernel empties the log before it says that the disk needs no recovery. The one that starts
-        // on such a disk wipes the log, and writes nothing of it back.
-        if (b == 0 and self.mayHold() and !self.needsRecovery(data)) {
-            self.settle(b);
-            return self.outside(b, pending);
+        if (b == 0) {
+            // A kernel says that the disk needs recovery before it starts a log, and empties the log before
+            // it says otherwise. The one that starts on a disk that needs none wipes the log, and writes
+            // nothing of it back.
+            const now = self.needsRecovery(data);
+            const turned = self.recovers != now;
+            self.recovers = now;
+            if (self.mayHold() and (turned or !now)) {
+                self.settle(b);
+                return self.outside(b, pending);
+            }
         }
         const n = self.newest(b);
         if (n.waits()) {
@@ -4416,8 +4427,16 @@ test "the filesystem's superblock written in place with no recovery needed is a 
     r.write(&obs, 0, &clean);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
     try testing.expectEqual(@as(usize, 1), r.rec.gaps());
-    // Read-only, or frozen, the kernel empties the log first.
+    // Set again, the log is written back after all.
     r.write(&obs, 0, r.logical[0..block_size]);
+    try testing.expectEqual(@as(usize, 2), r.rec.gaps());
+    // The same after a part of the block was written: what that said is not known.
+    r.write(&obs, 0, &clean);
+    obs.written(0, clean[0..1536]);
+    r.write(&obs, 0, r.logical[0..block_size]);
+    try testing.expectEqual(@as(usize, 4), r.gapsOf(.metadata_outside_journal));
+    try testing.expectEqual(@as(usize, 5), r.rec.gaps());
+    // Read-only, or frozen, the kernel empties the log first.
     try j.checkpoint(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     r.rec.events.clearRetainingCapacity();
@@ -4460,6 +4479,9 @@ test "while where the log goes is not known, the superblock written with no reco
     // The kernel that starts then wipes that log.
     r.write(&obs, 0, &clean);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    // And writes it back after all.
+    r.write(&obs, 0, &dirty);
+    try testing.expectEqual(@as(usize, 2), r.gapsOf(.metadata_outside_journal));
 }
 
 test "a transaction that gives only the block that lists a file's tells what the file holds from then on" {
