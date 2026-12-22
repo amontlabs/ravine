@@ -661,8 +661,12 @@ pub const Shared = struct {
         // A request that asks its server for another method or path says which.
         var override_buf: [40]u8 = undefined;
         const override: []const u8 = if (!fp.overridden.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{fp.overridden.word()}) catch "";
-        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}{s}", .{
-            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by, service, override,
+        // A path the ask does not show whole says so, as a file's name cut to fit a line does
+        // (`managed_record.jwName`).
+        var cut_buf: [100]u8 = undefined;
+        const cut: []const u8 = if (fp.path_cut) |whole| std.fmt.bufPrint(&cut_buf, ",\"path_cut\":true,\"path_bytes\":{d},\"path_digest\":\"{x}\"", .{ whole.bytes, whole.digest }) catch "" else "";
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\"{s},\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}{s}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), cut, fp.body, fp.key, version, by, service, override,
         });
         if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
@@ -5909,6 +5913,43 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
 /// The value `ruledPolicy`'s secret `k` has, and what is written in its place.
 const k_value = "VAL-k-0123456789abcdef";
 const k_cleared: [k_value.len]u8 = @splat('*');
+
+test "a held request's line says its path was cut, how long it was and which it is, and is the same whatever a secret's value in it" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var pb: [4096]u8 = undefined;
+    const start = "/v1/charges/";
+    const fill: [hold.path_shown_max - start.len]u8 = comptime @splat('a');
+    // As long as an ask shows, whole; one byte longer, cut; the value across the cut, whole after it.
+    const targets = [_]struct { sent: []const u8, cleared: []const u8 }{
+        .{ .sent = chargeTo(start ++ fill), .cleared = start ++ fill },
+        .{ .sent = chargeTo(start ++ fill ++ "b"), .cleared = start ++ fill ++ "b" },
+        .{ .sent = chargeTo(start ++ fill ++ "c"), .cleared = start ++ fill ++ "c" },
+        .{ .sent = chargeTo(start ++ fill[4..] ++ k_value ++ "/d"), .cleared = start ++ fill[4..] ++ k_cleared ++ "/d" },
+        .{ .sent = chargeTo(start ++ fill ++ "/" ++ k_value), .cleared = start ++ fill ++ "/" ++ k_cleared },
+    };
+    for (targets) |target| {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        h.text.clearRetainingCapacity();
+        try t.program.write(target.sent);
+        try waitParked(h, 1);
+        const lines = try h.lines();
+        try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
+        var want_buf: [512]u8 = undefined;
+        const whole = target.cleared.len <= hold.path_shown_max;
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(target.cleared, &sum, .{});
+        const shown = target.cleared[0..@min(target.cleared.len, hold.path_shown_max)];
+        const want = if (whole)
+            try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}\",\"body_sha256\":", .{shown})
+        else
+            try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}\",\"path_cut\":true,\"path_bytes\":{d},\"path_digest\":\"{x}\",\"body_sha256\":", .{ shown, target.cleared.len, sum[0..8] });
+        try testing.expect(std.mem.find(u8, lines, want) != null);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+}
 
 test "a request's line shows no part of a secret's value its cut goes through" {
     const h = try Harness.create(ruledPolicy("1", hold_charges), null);
