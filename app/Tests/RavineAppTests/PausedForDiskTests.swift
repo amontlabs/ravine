@@ -81,6 +81,36 @@ import Testing
         await h.stop()
     }
 
+    /// Resumed and paused again by another client while the app is away: the two states the app sees
+    /// are the same, and the record says that it is another pause.
+    @Test func aSecondPauseWhileTheAppIsAwayIsToldThoughTheFirstNoticeWasClosed() async throws {
+        let (h, c) = try await running()
+        try await pause(h, c)
+        h.store.dismissToast(try #require(notices(h).first).id)
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        h.engine.resumedByAnother(c, thenPaused: .diskFull)
+        h.engine.restart()
+        try await h.converge("reached again")
+        try await h.eventually("the second pause told") { notices(h).count == 1 }
+        #expect(h.store.projection?.computer(c)?.stateWord == "Paused: disk full")
+
+        // Told once: neither the record read again nor another connection tells it anew.
+        h.store.dismissToast(try #require(notices(h).first).id)
+        h.engine.crash()
+        try await h.eventually("disconnected") { h.disconnected }
+        h.engine.restart()
+        try await h.converge("reached again")
+        try await h.eventually("its record read again") { h.store.recordsByComputer[c]?.isLoading == false }
+        #expect(notices(h).isEmpty)
+
+        // Both in one batch of events, while the app follows: it is another pause too.
+        h.engine.resumedByAnother(c, thenPaused: .diskFailed)
+        try await h.converge("resumed and paused at once")
+        #expect(notices(h).map(\.message) == ["work was paused: this Mac's disk gave an error. Resume it to try again."])
+        await h.stop()
+    }
+
     @Test func aPauseFromBeforeTheAppOpenedIsTold() async throws {
         let (h, c) = try await running()
         await h.stop()

@@ -888,6 +888,17 @@ final class FakeEngine: @unchecked Sendable {
         return (.computerState, ["computer": c, "state": s.rawValue, "pause_cause": cause.map { $0.rawValue as Any } ?? NSNull()])
     }
 
+    /// Another client resumed `c`, whether or not this app is connected, and its helper paused it
+    /// again before any client was told of either.
+    func resumedByAnother(_ c: UInt64, thenPaused cause: PauseCause) {
+        locked {
+            guard let i = index(c), state.computers[i].state == .paused, state.computers[i].op == nil else { return }
+            input([setState(c, .running)])
+            state.computers[i].pauseCause = cause
+            input([setState(c, .paused)])
+        }
+    }
+
     /// The helper of computer `c` paused it for the disk under it, and nobody asked for that. As the
     /// core, it takes it only of a computer that runs with no operation on it.
     func pauseForDisk(_ c: UInt64, _ cause: PauseCause) {
