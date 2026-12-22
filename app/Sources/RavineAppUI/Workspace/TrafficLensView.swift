@@ -563,13 +563,20 @@ struct TrafficConversation: Identifiable {
         return groups.map { key, group in
             // Calls no line ties together may be of several models: what they share is said, no more.
             let named = group.conversation != "—"
-            func shared(_ value: KeyPath<TrafficRequestEntry, String?>) -> String? {
-                let values = group.requests.compactMap { $0[keyPath: value] }
-                return named || Set(values).count == 1 ? values.first : nil
+            func isShared(_ value: KeyPath<TrafficRequestEntry, String?>) -> Bool {
+                named || Set(group.requests.compactMap { $0[keyPath: value] }).count == 1
             }
+            func shared(_ value: KeyPath<TrafficRequestEntry, String?>, of request: TrafficRequestEntry?) -> String? {
+                isShared(value) ? request?[keyPath: value] : nil
+            }
+            // Both names are of one call, the newest that says one: a model asked for in one call never
+            // stands beside the one that answered another.
+            let model = group.requests.first { $0.modelAsked != nil || $0.modelAnswered != nil }
             return TrafficConversation(
                 id: key, computerScope: group.scope, conversation: group.conversation,
-                provider: shared(\.provider), modelAsked: shared(\.modelAsked), modelAnswered: shared(\.modelAnswered), requests: group.requests)
+                provider: shared(\.provider, of: group.requests.first { $0.provider != nil }),
+                modelAsked: shared(\.modelAsked, of: model), modelAnswered: shared(\.modelAnswered, of: model),
+                requests: group.requests)
         }
         .sorted { ($0.requests.first?.newestOrder ?? 0) > ($1.requests.first?.newestOrder ?? 0) }
     }

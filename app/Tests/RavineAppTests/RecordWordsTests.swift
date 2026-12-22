@@ -386,6 +386,19 @@ import Testing
         for name in ["latest", "20261101"] { #expect(TrafficConversation.filter([answered], query: name).count == 1) }
         let reply = try #require(Self.conversations([Self.call("model_answered=claude-sonnet-5-6", seq: 1)]).first)
         #expect(reply.header(count: "1 request", computer: "web").text == "1 request · web · answered by claude-sonnet-5-6")
+        // The newest call says both names or its own alone: never one of it and one of an older call.
+        let two = try #require(Self.conversations([
+            Self.call("model_answered=claude-sonnet-5-6-20261101", seq: 1),
+            Self.call("model_asked=claude-opus-5-6", seq: 2, request: 2, side: "request"),
+        ]).first)
+        #expect(two.header(count: "2 requests", computer: "web").text == "2 requests · web · asks for claude-opus-5-6")
+        let failed = try #require(Self.conversations([
+            Self.call("conversation=c1", seq: 1, side: "request"), Self.call("model_asked=gpt-6", seq: 2, side: "request"),
+            Self.call("model_answered=gpt-6-2026", seq: 3),
+            Self.call("conversation=c1", seq: 4, request: 2, side: "request"),
+            Self.call("model_asked=gpt-6-mini", seq: 5, request: 2, side: "request"), Self.call("failure=overloaded", seq: 6, request: 2),
+        ]).first)
+        #expect(failed.header(count: "2 requests", computer: "web").text == "2 requests · web · conversation c1 · asks for gpt-6-mini")
         let named = try #require(Self.conversations([Self.call("conversation=2 requests", seq: 1)]).first)
         #expect(named.header(count: "1 request", computer: "web").text == "1 request · web · conversation 2 requests")
     }
