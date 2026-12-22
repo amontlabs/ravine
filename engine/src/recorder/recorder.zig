@@ -504,8 +504,8 @@ pub const Scope = struct {
     /// Its header names the last line of the one before, and a cut a stop undoes would put another
     /// line there.
     settled: bool = false,
-    /// The flushes of lines that passed, and the times the scope went back: what holds a place in
-    /// the record compares them with those it last saw.
+    /// The flushes of lines that passed, and the times the scope went back since its start: what
+    /// holds a place in the record compares them with those it last saw.
     flushes: u64 = 0,
     backs: u64 = 0,
     /// A line that says lines are missing (`mend`) stands after the last line of an engine event:
@@ -870,6 +870,8 @@ pub const Scope = struct {
             self.closeFd();
         }
         self.doubted = doubted;
+        // What the start went back for was nobody's place: no source had one yet.
+        self.backs = 0;
     }
 
     /// Writes the last segment again; false when that failed and left it as it was. When it failed
@@ -3765,6 +3767,38 @@ test "the first start after an engine that forgot a failed flush saves the lines
     }
     try testing.expect(saved > 0);
     try testing.expect(struck_calls > 100);
+}
+
+test "a start whose own flush failed shuts no source of the record out" {
+    const gpa = testing.allocator;
+    var clean: SimSys = .init(gpa, .{});
+    defer clean.deinit();
+    clean.mkdirDurable("/rec");
+    try leftByOlder(gpa, &clean, 0);
+    var went_on: u32 = 0;
+    for (1..10) |k| {
+        var sim = try clean.clone(gpa);
+        defer sim.deinit();
+        const ops = sim.ops();
+        sim.struck = false;
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + k, .op = .flush, .effect = .fail };
+        var scope = Scope.openWithSysOptions(gpa, &ops, "/rec/c1", 1, .{ .distrust = true }) catch |err| {
+            try testing.expectEqual(error.WriteFailed, err);
+            continue;
+        };
+        defer scope.close();
+        if (!sim.struck) break;
+        went_on += 1;
+        const log: counts.ScopeLog = .{ .scope = &scope, .guard = null, .refuses = true };
+        try testing.expect(scope.doubted);
+        try testing.expect(!log.shut());
+        // A flush that fails after the start does.
+        try scope.append(t0 + 100, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = 1 });
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+        try testing.expectError(error.WriteFailed, scope.commit());
+        try testing.expect(log.shut());
+    }
+    try testing.expect(went_on > 0);
 }
 
 test "a writer whose cut still waits calls its record whole, and counts no line it took back" {
