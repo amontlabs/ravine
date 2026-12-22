@@ -3902,3 +3902,52 @@ test "what is asked of a helper that does not answer does not fill its queue" {
         sys.sleepMs(1);
     } else return error.TestUnexpectedResult;
 }
+
+test "a stop, a restore and a drop asked again by the engine started next, which end the helper and fail, say the computer stopped" {
+    const Case = enum { stop, restore, drop };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        // The lease of the helper the engine before started: nothing in this driver watches it.
+        var l = try b.leaseOf(1);
+        l.generation = 3;
+        l.run = true;
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        try lease_mod.write(dir, &l);
+        const row = b.computerRow(0);
+        row.helper_gen = 3;
+        row.state = switch (case) {
+            .stop => .stopping,
+            .restore => .restoring,
+            .drop => .dropping,
+        };
+        b.driver.driver().setView(b.world.view());
+        try testing.expect(b.driver.watching(1) == null);
+        b.sink.setLive(&.{cid(1)});
+        const outcome = switch (case) {
+            .stop, .drop => outcome: {
+                try sys.chmod(dir, 0o500);
+                defer sys.chmod(dir, 0o700) catch |err| switch (err) {
+                    else => {},
+                };
+                break :outcome try b.run(if (case == .stop) .{ .stop_computer = .{ .computer = cid(1) } } else .{ .drop_computer = .{ .computer = cid(1) } });
+            },
+            .restore => outcome: {
+                try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
+                var again = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
+                again.op = @fromBackingInt(70);
+                break :outcome try b.runRow(&again);
+            },
+        };
+        try testing.expect(outcome == .failed);
+        try testing.expect(!f.isUp());
+        try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
+    }
+}

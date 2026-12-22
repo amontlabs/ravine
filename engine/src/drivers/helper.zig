@@ -376,6 +376,8 @@ const Snapshot = struct {
     port_computer: ?u64 = null,
     /// The engine's history: with the effect and the operation, it names an import's journal.
     history: u128 = 0,
+    /// The generation of the computer's helper as the engine had it, for an effect that ends it.
+    helper_gen: ?u32 = null,
 };
 
 const Job = struct {
@@ -1056,7 +1058,15 @@ pub const HelperDriver = struct {
         const job = try self.gpa.create(Job);
         job.* = .{ .row = row.* };
         errdefer job.deinit(self.gpa);
-
+        const ends: ?core.ids.ComputerId = switch (row.effect) {
+            .stop_computer => |e| e.computer,
+            .drop_computer => |e| e.computer,
+            .restore_checkpoint => |e| e.computer,
+            else => null,
+        };
+        if (ends) |id| if (self.view) |v| if (computerRow(v.state(), id)) |c_row| {
+            job.snap.helper_gen = c_row.helper_gen;
+        };
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
             else => {},
@@ -1632,7 +1642,13 @@ pub const HelperDriver = struct {
     fn drop(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
+        const ended = self.helperOf(id, job);
+        const outcome = try self.dropLocked(client, job, id);
+        if (outcome == .failed) self.sayStopped(id, ended);
+        return outcome;
+    }
 
+    fn dropLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -1879,23 +1895,40 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Hands the sink the exit of helper `gen` of computer `id`, which the driver ended for an
-    /// effect that then failed. The core puts the computer back where it was before such an
-    /// effect, running, and nothing watches the helper any more to say otherwise.
-    fn sayStopped(self: *HelperDriver, id: u64, gen: u32) void {
+    /// The generations the helper of computer `id` may have, read before an effect that ends it
+    /// changes anything: the one watched, or else the one its lease names; and the one the engine
+    /// has, for the effect may be one an earlier engine began, which wrote its own in the lease.
+    fn helperOf(self: *HelperDriver, id: u64, job: *const Job) [2]?u32 {
+        const engines = job.snap.helper_gen;
+        if (self.watching(id)) |gen| return .{ gen, engines };
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return .{ null, engines };
+        const l = readLease(dir) catch return .{ null, engines };
+        return .{ std.math.cast(u32, l.generation), engines };
+    }
+
+    /// Hands the sink the exit of the helper of computer `id`, whose generation is among `gens`:
+    /// the driver ended it, or found it gone, for an effect that then failed. The core puts the
+    /// computer back where it was before such an effect, running, and nothing watches the helper
+    /// any more to say otherwise. An exit of a generation the core does not have changes nothing.
+    fn sayStopped(self: *HelperDriver, id: u64, gens: [2]?u32) void {
         const sink = self.sink orelse return;
-        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
-            // An exit always has its place.
-            error.Full => self.dropEvent(),
-        };
+        for (gens, 0..) |one, i| {
+            const gen = one orelse continue;
+            if (i == 1 and gens[0] == gen) continue;
+            sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+                // An exit always has its place.
+                error.Full => self.dropEvent(),
+            };
+        }
     }
 
     fn stopComputer(self: *HelperDriver, client: *control.Client, job: *const Job, id: u64) Stopping!Outcome {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
-        const was = self.watching(id);
+        const ended = self.helperOf(id, job);
         const outcome = try self.stopLocked(client, id, job.row.id);
-        if (outcome == .failed) if (was) |gen| self.sayStopped(id, gen);
+        if (outcome == .failed) self.sayStopped(id, ended);
         return outcome;
     }
 
@@ -2219,10 +2252,10 @@ pub const HelperDriver = struct {
         const id: u64 = @backingInt(e.computer);
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
-        const was = self.watching(id);
+        const ended = self.helperOf(id, job);
         const outcome = try self.restoreLocked(client, job, e);
         // Its helper was stopped first, whatever failed after.
-        if (outcome == .failed) if (was) |gen| self.sayStopped(id, gen);
+        if (outcome == .failed) self.sayStopped(id, ended);
         return outcome;
     }
 
