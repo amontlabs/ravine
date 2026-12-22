@@ -307,6 +307,11 @@ const Proc = struct {
         return p.alive and !p.hung;
     }
 
+    /// Whether it came to where it makes its socket: once it decided to run.
+    fn listens(p: *const Proc) bool {
+        return p.alive and (p.step == .holding or p.step == .booted);
+    }
+
     fn booted(p: *const Proc) bool {
         return p.alive and p.step == .booted;
     }
@@ -857,6 +862,14 @@ pub const World = struct {
             if (p.h.computer != c.id) w.fail(.engine_ends_only_what_is_wanted_gone, ci, "another computer's helper killed");
             w.die(ci, i);
         }
+    }
+
+    /// Ends the helpers this engine started itself that have not come to the lock: its own children,
+    /// of a machine that is wanted gone.
+    fn endOwn(w: *World, ci: usize) void {
+        const c = &w.comps[ci];
+        if (!c.direct or !c.child) return;
+        for (0..c.procs.len) |i| w.die(ci, i);
     }
 
     /// `launchctl kill SIGKILL` by the job's label: launchd signals the job's processes, the
@@ -1503,6 +1516,7 @@ pub const World = struct {
                 };
                 if (!hd.lease.isDead(c.lockFree(), c.lease.run, fencing)) break :blk false;
                 // Only a free lock lets the start be recorded as failed.
+                w.endOwn(ci);
                 w.recordStopped(ci);
                 break :blk true;
             },
@@ -1538,6 +1552,7 @@ pub const World = struct {
                 }
                 if (!c.fencing()) break :blk false;
                 if (!hd.lease.isDead(c.lockFree(), c.lease.run, c.fencing())) break :blk false;
+                w.endOwn(ci);
                 w.recordStopped(ci);
                 break :blk true;
             },
@@ -1571,7 +1586,7 @@ pub const World = struct {
                 // A5: the lock free, and print finds no job: no helper runs or waits.
                 switch (w.opts.planted) {
                     .drop_without_bootout => if (!c.lockFree()) break :blk false,
-                    else => if (!c.lockFree() or !c.view_known or c.view_loaded) break :blk false,
+                    else => if (!c.lockFree() or !c.view_known or !c.view_fresh or c.view_loaded) break :blk false,
                 }
                 c.phase = .dropped;
                 c.op_deadline.clear();
@@ -1837,7 +1852,8 @@ pub const World = struct {
                 // A deadline that passes while a helper of the computer answers, or launchd is
                 // about to start one, is a fault: the helper or launchd was slow. One that passes
                 // with none left, or with a hung one, is the world's course.
-                if (c.anyResponsive() or c.launchPending()) {
+                // One that waits for the lock of a hung one answers nobody.
+                if ((c.anyResponsive() and !c.holderHangs()) or c.launchPending()) {
                     if (!w.mayFault() or w.r().uintLessThan(u8, 8) != 0) break :blk false;
                     w.faults += 1;
                 }
@@ -1863,6 +1879,7 @@ pub const World = struct {
             .f_hang => blk: {
                 const p = &c.procs[pi];
                 if (!w.mayFault() or !p.responsive()) break :blk false;
+                if (c.direct and !c.child and !p.listens()) break :blk false;
                 w.faults += 1;
                 p.hung = true;
                 break :blk true;
@@ -1931,9 +1948,12 @@ pub const World = struct {
                 // what it does then is what is looked at.
                 if (!w.mayFault()) break :blk false;
                 if (!plantedInTakingBack(w.opts.planted) and w.r().uintLessThan(u8, 8) != 0) break :blk false;
-                // The next engine could not reach a helper whose queue is full, nor end it: no
-                // engine can, but for the person who ends it.
-                for (&w.comps) |*x| if (x.waiting >= queue_room) break :blk false;
+                // The next engine could not reach a helper whose queue is full, or that hung before
+                // it listened, nor end it: no engine can, only the person.
+                for (&w.comps) |*x| {
+                    if (x.waiting >= queue_room) break :blk false;
+                    for (&x.procs) |*p| if (x.direct and p.alive and p.hung and !p.listens()) break :blk false;
+                }
                 w.faults += 1;
                 w.crashEngine();
                 break :blk true;
