@@ -378,6 +378,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             if (std.mem.eql(u8, name, "host")) return w.writeAll("--host needs the name of a registered server.");
             try w.print("--{s} takes no value.", .{name});
         },
+        .given_twice => |name| try w.print("--{s}{s} is given more than once.", .{ name, if (std.mem.eql(u8, name, "server")) " (or its alias --host)" else "" }),
         .missing => |p| {
             try writeScope(w, scope);
             try w.writeAll(" needs ");

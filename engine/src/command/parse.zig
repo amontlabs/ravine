@@ -261,6 +261,8 @@ pub const Problem = union(enum) {
     secret_value_flag,
     /// A flag of every command given a value it does not take, or none when it needs one.
     global_value: []const u8,
+    /// `--data` or `--server` given twice to a command that is no group.
+    given_twice: []const u8,
     missing: *const Param,
     extra_argument: []const u8,
     no_value: *const Param,
@@ -319,7 +321,7 @@ pub const Usage = struct {
         return switch (self.problem) {
             .invalid => |code| code,
             .refused_value => |r| r.code,
-            .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
+            .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value, .given_twice => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
             .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
             .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage, .ssh_entries_usage, .recipe_usage => null,
@@ -660,6 +662,13 @@ fn takeFlagSlot(args: []const []const u8, i: *usize, comptime name: []const u8, 
     return true;
 }
 
+/// What is wrong with `value` given to the flag `name`, whose slot holds `earlier`: it is empty,
+/// or the flag was given before, as itself or by its alias, said by the name `twice`.
+fn wrongSlot(earlier: ?[]const u8, value: []const u8, comptime name: []const u8, comptime twice: []const u8) ?Problem {
+    if (value.len == 0) return .{ .global_value = name };
+    return if (earlier != null) .{ .given_twice = twice } else null;
+}
+
 /// The flags of every command written before a command that is no group: `ravine --data <dir>
 /// store status` is `ravine store status --data <dir>`.
 const Leading = struct {
@@ -667,25 +676,32 @@ const Leading = struct {
     server: ?[]const u8 = null,
     /// Given though none of these commands takes it.
     json: bool = false,
+    /// One of them given twice or with no value: what is wrong, whatever the command.
+    problem: ?Problem = null,
     /// The place of the first word that is none of them.
     at: usize = 0,
 
-    /// Null when one of them is given twice or with no value, which `parse` says as it does
-    /// before a group.
-    fn read(args: []const []const u8) ?Leading {
+    fn read(args: []const []const u8) Leading {
         var lead: Leading = .{};
-        var bad = false;
         while (lead.at < args.len) : (lead.at += 1) {
             if (std.mem.eql(u8, args[lead.at], "--json")) {
                 lead.json = true;
                 continue;
             }
-            if (takeFlagSlot(args, &lead.at, "--data", &lead.data, &bad)) continue;
-            if (takeFlagSlot(args, &lead.at, "--server", &lead.server, &bad)) continue;
-            if (takeFlagSlot(args, &lead.at, "--host", &lead.server, &bad)) continue;
-            break;
+            if (flagValue(args, &lead.at, "--data")) |value| {
+                lead.take(&lead.data, value, "data", "data");
+            } else if (flagValue(args, &lead.at, "--server")) |value| {
+                lead.take(&lead.server, value, "server", "server");
+            } else if (flagValue(args, &lead.at, "--host")) |value| {
+                lead.take(&lead.server, value, "host", "server");
+            } else break;
         }
-        return if (bad) null else lead;
+        return lead;
+    }
+
+    fn take(lead: *Leading, slot: *?[]const u8, value: []const u8, comptime name: []const u8, comptime twice: []const u8) void {
+        lead.problem = lead.problem orelse wrongSlot(slot.*, value, name, twice);
+        if (slot.* == null) slot.* = value;
     }
 
     /// A request of a command that takes `--data`, wrong until its words are read.
@@ -1026,6 +1042,18 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
                 .{ "--gvproxy", &paths.gvproxy },
             }) |pair| {
                 if (flagValue(args, &i, pair[0])) |value| {
+                    const every: ?Problem = if (comptime std.mem.eql(u8, pair[0], "--data"))
+                        wrongSlot(req.data, value, "data", "data")
+                    else if (comptime std.mem.eql(u8, pair[0], "--server"))
+                        wrongSlot(req.host, value, "server", "server")
+                    else if (comptime std.mem.eql(u8, pair[0], "--host"))
+                        wrongSlot(req.host, value, "host", "server")
+                    else
+                        null;
+                    if (every) |problem| {
+                        req.what = .{ .usage = .{ .scope = .{ .recipe = true }, .problem = problem } };
+                        return req;
+                    }
                     if (value.len == 0 or isFlag(value) or pair[1].* != null) return req;
                     pair[1].* = value;
                     if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host") and !std.mem.eql(u8, pair[0], "--server") and !std.mem.eql(u8, pair[0], "--lock")) has_paths = true;
@@ -1135,7 +1163,7 @@ fn parseSshInstall(args: []const []const u8, lead: *const Leading) Request {
 
 /// Reads a command that is no group, or null when the words name none.
 fn parseAlone(args: []const []const u8) ?Request {
-    const lead = Leading.read(args) orelse return null;
+    const lead = Leading.read(args);
     const words = args[lead.at..];
     if (words.len == 0) return null;
     const first = words[0];
@@ -1155,6 +1183,11 @@ fn parseAlone(args: []const []const u8) ?Request {
         parseDataOnly(words[2..], &lead, .relay_usage, .relay)
     else
         return null;
+    // Asked for help, the command gives it all the same.
+    if (lead.problem) |problem| switch (req.what) {
+        .help => {},
+        else => req.what = .{ .usage = .{ .scope = .{}, .problem = problem } },
+    };
     // A program that asked for JSON reads JSON when it is told that there is none.
     for (words) |word| {
         if (std.mem.eql(u8, word, "--json")) req.json = true;
@@ -2121,6 +2154,23 @@ test "the flags of every command are read before a command that is no group as t
     try testing.expectEqual(Problem.host_usage, try problemOf(&.{ "--server", "devbox", "host", "list" }));
     try testing.expectEqual(Problem.store_usage, try problemOf(&.{ "--server", "devbox", "store", "status", "--server", "devbox" }));
     try testing.expectEqualStrings("Dev", (try problemOf(&.{ "--server", "Dev", "store", "status" })).bad_host);
+    // One given twice before the command is said as such, whatever the command.
+    for ([_][]const []const u8{ &.{ "store", "status" }, &.{ "server", "list" }, &.{ "host", "list" }, &.{ "proxy", "3" }, &.{ "proxy-vm", "3" }, &.{"ssh-install"}, &.{"ssh-entries"}, &.{ "engine", "relay" }, &.{ "recipe", "list" } }) |words| {
+        for ([_]struct { []const []const u8, []const u8 }{
+            .{ &.{ "--data", "/a", "--data", "/b" }, "data" },
+            .{ &.{ "--server", "devbox", "--server=mini" }, "server" },
+            .{ &.{ "--host", "devbox", "--server", "mini" }, "server" },
+        }) |given| {
+            var args: [8][]const u8 = undefined;
+            @memcpy(args[0..given[0].len], given[0]);
+            @memcpy(args[given[0].len..][0..words.len], words);
+            const all = args[0 .. given[0].len + words.len];
+            errdefer std.debug.print("{s} ... {s}\n", .{ given[0][0], words[0] });
+            try testing.expectEqualStrings(given[1], (try problemOf(all)).given_twice);
+        }
+        // One given no value, as before a group.
+        try testing.expectEqualStrings("data", (try problemOf(&.{ "--data=", words[0], words[words.len - 1] })).global_value);
+    }
     try testing.expectEqualStrings("Dev", (try problemOf(&.{ "recipe", "build", "tools", "--server", "Dev" })).bad_host);
     try testing.expect(parse(&.{ "--server", "local", "store", "status" }).what.store.host == null);
     // What prints plain text alone refuses --json, and says so as a program that gave it reads.
