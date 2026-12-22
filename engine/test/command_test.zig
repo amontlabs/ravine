@@ -6179,8 +6179,11 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_PAYLOAD");
 
     // Fake tools on server PATH: systemctl, uname (Linux x86_64), stat (btrfs CoW), loginctl, sha256sum.
-    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n");
+    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n");
     defer gpa.free(sc);
+    // A Mac has none, and nothing holds a lock here.
+    const fl = try writeExe(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n");
+    defer gpa.free(fl);
     const un = try writeExe(fake_bin, "uname", "#!/bin/sh\nif [ \"$1\" = -s ]; then echo Linux; elif [ \"$1\" = -m ]; then echo x86_64; else echo 'Linux x86_64'; fi\n");
     defer gpa.free(un);
     const st = try writeExe(fake_bin, "stat", "#!/bin/sh\nif [ \"$1\" = -f ] && [ \"$2\" = -c ]; then echo btrfs; exit 0; fi\nexec /usr/bin/stat \"$@\"\n");
@@ -6336,17 +6339,17 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     var local_home_buf: sys.PathBuf = undefined;
     const local_home = try tmp.sub(&local_home_buf, "local-home");
     try sys.mkdirPrivate(local_home);
-    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
+    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/lib/ravine/0.0.0", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
     for (local_sub) |sub| {
         try sys.mkdirPrivate(try sys.pathZ(&lib_check_buf, "{s}/{s}", .{ local_home, sub }));
     }
-    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine", .{local_home}), "ravine", "bin");
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0", .{local_home}), "ravine-engine", "bin");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user", .{local_home}), "ravine-engine.service", "[Unit]\n");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/share/ravine", .{local_home}), "sentinel", "keep-local\n");
     var bin_link_buf: sys.PathBuf = undefined;
     const bin_link = try sys.pathZ(&bin_link_buf, "{s}/.local/bin/ravine", .{local_home});
     var bin_target_buf: sys.PathBuf = undefined;
-    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/ravine", .{local_home});
+    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/0.0.0/ravine", .{local_home});
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(bin_target.ptr, bin_link.ptr));
 
     const uninst_local = try runProgramWithHome(local_home, &.{ "server", "uninstall", "--local" });

@@ -2518,6 +2518,8 @@ fn failServerError(gpa: std.mem.Allocator, err: ServerSetupError) RavineStatus {
         error.BundleReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.source_unreadable), "bundle_read_failed"),
         error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
         error.DataUnknown => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "data_unknown"),
+        error.EngineRunning => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "engine_running"),
+        error.EngineUnknown => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "engine_unknown"),
         error.OutOfMemory => looseOom(gpa),
     };
 }
@@ -2636,6 +2638,7 @@ pub export fn ravine_server_uninstall(ssh_target: RavineStr, remote_data_dir: Ra
         .removed_service = res.removed_service,
         .removed_bin = res.removed_bin,
         .removed_lib = res.removed_lib,
+        .detail = res.detail,
     });
 }
 

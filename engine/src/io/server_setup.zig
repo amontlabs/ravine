@@ -388,6 +388,10 @@ pub const UninstallOutcome = enum {
 pub const UninstallError = error{
     /// What is at a place on the way to the data directory could not be told: nothing was removed.
     DataUnknown,
+    /// The engine still runs, or holds its data directory: nothing was removed.
+    EngineRunning,
+    /// Whether the engine still runs could not be told: nothing was removed.
+    EngineUnknown,
     InvalidTarget,
     InvalidDataDir,
     InvalidHomeDir,
@@ -402,8 +406,11 @@ pub const UninstallResult = struct {
     removed_service: bool = false,
     removed_bin: bool = false,
     removed_lib: bool = false,
+    /// Why it failed, in the server's own words; null when it said nothing of it.
+    detail: ?[]u8 = null,
 
     pub fn deinit(self: *UninstallResult, gpa: std.mem.Allocator) void {
+        if (self.detail) |s| gpa.free(s);
         if (self.kept_data_dir) |s| gpa.free(s);
     }
 };
@@ -871,15 +878,31 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  REMOVED_SERVICE=0
     \\  REMOVED_BIN=0
     \\  REMOVED_LIB=0
+    \\  # The files go only once the engine is known to be stopped.
     \\  if command -v systemctl >/dev/null 2>&1; then
-    \\    if ! systemctl --user disable --now ravine-engine.service >/dev/null 2>&1; then
-    \\      # One that is not there fails too: only an engine that still runs keeps its files.
-    \\      if systemctl --user is-active --quiet ravine-engine.service >/dev/null 2>&1; then exit 1; fi
-    \\    fi
+    \\    # A service whose unit has no file any more cannot be disabled, and can be stopped.
+    \\    systemctl --user disable --now ravine-engine.service >/dev/null 2>&1 ||
+    \\      systemctl --user stop ravine-engine.service >/dev/null 2>&1 || true
+    \\    SHOWN=$(systemctl --user show -p LoadState -p ActiveState ravine-engine.service 2>/dev/null) || SHOWN=""
+    \\    case "$NL$SHOWN$NL" in
+    \\      *"${NL}ActiveState=inactive$NL"*|*"${NL}ActiveState=failed$NL"*) ;;
+    \\      *"${NL}ActiveState="*) stop "the engine is still running, so nothing was removed" ;;
+    \\      *) stop "whether the engine is stopped could not be told, as systemctl --user did not answer, so nothing was removed" ;;
+    \\    esac
+    \\  fi
+    \\  # An engine holds a lock on its data directory for as long as it runs, whoever started it.
+    \\  if [ -d "$DATA_DIR" ]; then
+    \\    HELD=0
+    \\    flock -n -s "$DATA_DIR" true 2>/dev/null || HELD=$?
+    \\    case "$HELD" in
+    \\      0) ;;
+    \\      1) stop "an engine is still running with the data in $DATA_DIR, so nothing was removed" ;;
+    \\      *) stop "whether an engine runs with the data in $DATA_DIR could not be told, as flock could not ask, so nothing was removed" ;;
+    \\    esac
     \\  fi
     \\  UNIT="$HOME_CLEAN/.config/systemd/user/ravine-engine.service"
     \\  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
-    \\    rm -f "$UNIT" || exit 1
+    \\    rm -f "$UNIT" || stop "$UNIT could not be removed"
     \\    REMOVED_SERVICE=1
     \\  fi
     \\  if command -v systemctl >/dev/null 2>&1; then
@@ -891,7 +914,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    case "$TARGET" in
     \\      *"/.."|*"/../"*|"../"*) ;;
     \\      "$HOME_CLEAN/.local/lib/ravine/"*)
-    \\        rm -f "$BIN" || exit 1
+    \\        rm -f "$BIN" || stop "$BIN could not be removed"
     \\        REMOVED_BIN=1
     \\        ;;
     \\    esac
@@ -902,7 +925,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    for entry in "$LIB"/*; do
     \\      if [ ! -d "$entry" ] || [ -L "$entry" ] || [ ! -f "$entry/ravine-engine" ]; then continue; fi
     \\      if on_route "/${entry##*/}"; then continue; fi
-    \\      take_files "$entry" || exit 1
+    \\      take_files "$entry" || stop "$entry could not be removed"
     \\      REMOVED_LIB=1
     \\    done
     \\    if ! on_route "" && rmdir "$LIB" 2>/dev/null; then REMOVED_LIB=1; fi
@@ -1482,8 +1505,8 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     })) orelse return .{ .outcome = .unreachable_host };
     defer ran.deinit(gpa);
     switch (ran.ended) {
-        .exited => |code| if (code != 0) return .{ .outcome = if (code == 255) .unreachable_host else .failed },
-        .signalled, .gone => return .{ .outcome = .failed },
+        .exited => |code| if (code == 255) return .{ .outcome = .unreachable_host } else if (code != 0) return failedUninstall(gpa, saidError(ran.stdout)),
+        .signalled, .gone => return failedUninstall(gpa, if (ran.timed_out) timed_out_detail else null),
     }
 
     var res: UninstallResult = .{ .outcome = .failed };
@@ -1509,14 +1532,28 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     return .{ .outcome = .failed };
 }
 
+fn failedUninstall(gpa: std.mem.Allocator, why: ?[]const u8) error{OutOfMemory}!UninstallResult {
+    return .{ .outcome = .failed, .detail = if (why) |text| try gpa.dupe(u8, text) else null };
+}
+
+/// The reason a script gave before it ended, when it gave one.
+fn saidError(stdout: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) return line["RAVINE_ERR ".len..];
+    }
+    return null;
+}
+
 /// Removes the three fixed user-owned Ravine install paths locally under `home_dir` without sudo,
 /// leaving `remote_data_dir` (or `<home_dir>/.local/share/ravine`) completely untouched.
 pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_dir: ?[]const u8) UninstallError!UninstallResult {
-    return uninstallLocalWith(gpa, home_dir, remote_data_dir, if (builtin.os.tag == .linux) runUserSystemctl else null);
+    return uninstallLocalWith(gpa, home_dir, remote_data_dir, if (builtin.os.tag == .linux and systemctlPath() != null) runUserSystemctl else null);
 }
 
-/// Runs systemctl with these words: whether it ran and said yes.
-const Systemctl = *const fn (words: []const [:0]const u8) bool;
+/// Runs systemctl with these words: what it printed, in `out`, or null when it failed or did not run.
+const Systemctl = *const fn (words: []const [:0]const u8, out: []u8) ?[]const u8;
 
 /// `uninstallLocal`, told how the user's systemd is asked; null where there is none.
 fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_dir: ?[]const u8, systemctl: ?Systemctl) UninstallError!UninstallResult {
@@ -1541,10 +1578,9 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     const route = try Route.of(arena.allocator(), kept_data);
 
     if (systemctl) |run| {
-        // As the script does: only an engine that still runs keeps its files.
-        if (!run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }) and
-            run(&.{ "systemctl", "--user", "is-active", "--quiet", "ravine-engine.service" })) return error.WriteFailed;
+        try stopService(run);
     }
+    try expectNoEngine(kept_data);
 
     var res: UninstallResult = .{ .outcome = .ok };
     var unit_buf: sys.PathBuf = undefined;
@@ -1554,7 +1590,10 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         res.removed_service = true;
     }
 
-    if (systemctl) |run| _ = run(&.{ "systemctl", "--user", "daemon-reload" });
+    if (systemctl) |run| {
+        var out: [64]u8 = undefined;
+        _ = run(&.{ "systemctl", "--user", "daemon-reload" }, &out);
+    }
 
     var bin_buf: sys.PathBuf = undefined;
     const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
@@ -1569,6 +1608,43 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     if (try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
     res.kept_data_dir = kept_data;
     return res;
+}
+
+/// Stops the user's service of the engine, and has systemd say that it is stopped: an answer that is
+/// missing is none.
+fn stopService(run: Systemctl) UninstallError!void {
+    var out: [256]u8 = undefined;
+    // A service whose unit has no file any more cannot be disabled, and can be stopped.
+    if (run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }, &out) == null) {
+        _ = run(&.{ "systemctl", "--user", "stop", "ravine-engine.service" }, &out);
+    }
+    const shown = run(&.{ "systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "ravine-engine.service" }, &out) orelse return error.EngineUnknown;
+    var lines = std.mem.splitScalar(u8, shown, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "ActiveState=")) continue;
+        const state = line["ActiveState=".len..];
+        if (std.mem.eql(u8, state, "inactive") or std.mem.eql(u8, state, "failed")) return;
+        return error.EngineRunning;
+    }
+    return error.EngineUnknown;
+}
+
+/// Fails unless no engine runs with the data directory `data`: one holds a lock on it for as long as
+/// it runs, whoever started it.
+fn expectNoEngine(data: []const u8) UninstallError!void {
+    var real_buf: [sys.path_max]u8 = undefined;
+    var path_buf: sys.PathBuf = undefined;
+    // The directory itself: the path given may end with a link to it.
+    const real = sys.realpath(try sys.pathZ(&path_buf, "{s}", .{data}), &real_buf) catch |err| switch (err) {
+        error.NotFound => return,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.EngineUnknown,
+    };
+    const fd = sys.openDir(try sys.pathZ(&path_buf, "{s}", .{real})) catch return error.EngineUnknown;
+    defer sys.close(fd);
+    sys.lockExclusive(fd) catch |err| return switch (err) {
+        error.AlreadyLocked => error.EngineRunning,
+        error.LockFailed => error.EngineUnknown,
+    };
 }
 
 /// The way to a path as the system goes it, each link on it followed.
@@ -1788,24 +1864,37 @@ fn waitFor(fd: sys.Fd, events: i16, deadline: socket.Deadline) bool {
     }
 }
 
-fn runUserSystemctl(args: []const [:0]const u8) bool {
-    const paths = [_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" };
-    const bin = for (paths) |p| {
-        if (c.access(p.ptr, c.X_OK) == 0) break p;
-    } else return false;
+/// The system's systemctl; null on one without systemd, where no service was installed.
+fn systemctlPath() ?[:0]const u8 {
+    for ([_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" }) |path| {
+        if (c.access(path.ptr, c.X_OK) == 0) return path;
+    }
+    return null;
+}
+
+fn runUserSystemctl(args: []const [:0]const u8, out: []u8) ?[]const u8 {
+    const bin = systemctlPath() orelse return null;
     var argv: [8]?[*:0]const u8 = @splat(null);
-    if (args.len >= argv.len) return false;
+    if (args.len >= argv.len) return null;
     for (args, 0..) |a, i| argv[i] = a.ptr;
-    const pid = proc.spawn(.{
+    const read_end, const write_end = sys.pipe() catch return null;
+    defer sys.close(read_end);
+    const started = proc.spawn(.{
         .path = bin,
         .argv = @ptrCast(&argv),
         .stdin = .dev_null,
-        .stdout = .dev_null,
+        .stdout = .{ .fd = write_end },
         .stderr = .dev_null,
-    }) catch return false;
-    return switch (proc.wait(pid)) {
-        .exited => |code| code == 0,
-        .signalled, .gone => false,
+    });
+    sys.close(write_end);
+    const pid = started catch return null;
+    // What it is asked prints less than `out`: more is no answer.
+    const n = sys.readFull(read_end, out) catch out.len;
+    const ended = proc.wait(pid);
+    if (n == out.len) return null;
+    return switch (ended) {
+        .exited => |code| if (code == 0) out[0..n] else null,
+        .signalled, .gone => null,
     };
 }
 
@@ -1843,7 +1932,7 @@ const Rig = struct {
             var buf: [64]u8 = undefined;
             try testdir.writeFile(rig.bundle, payload.name, try std.fmt.bufPrint(&buf, "FAKE_PAYLOAD_OF_{s}_0123456789", .{payload.name}));
         }
-        try rig.program("systemctl", "echo \"$*\" >> '{s}/systemctl.log'\n", .{rig.td.path()});
+        try rig.program("systemctl", "echo \"$*\" >> '{s}/systemctl.log'\ncase \"$*\" in *\" show \"*) printf 'LoadState=loaded\\nActiveState=inactive\\n' ;; esac\n", .{rig.td.path()});
         // The real one, and its use written down. A Mac has none.
         const flock = if (sys.is_darwin) "exec /usr/bin/perl -e '" ++ mac_flock ++ "' -- \"$@\"" else "exec /usr/bin/flock \"$@\"";
         try rig.program("flock", "echo \"$*\" >> '{s}/flock.log'\n{s}\n", .{ rig.td.path(), flock });
@@ -1940,6 +2029,15 @@ const Rig = struct {
         return sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/{s}", .{ rig.td.path(), name }), 16 * 1024);
     }
 };
+
+/// `uninstallLocal`, by a systemd of no user in which nothing runs.
+fn uninstallHere(gpa: std.mem.Allocator, home: []const u8, data: ?[]const u8) UninstallError!UninstallResult {
+    return uninstallLocalWith(gpa, home, data, struct {
+        fn run(_: []const [:0]const u8, _: []u8) ?[]const u8 {
+            return FakeSystemd.inactive;
+        }
+    }.run);
+}
 
 const bin_path = ".local/bin/ravine";
 const lib_path = ".local/lib/ravine";
@@ -2413,7 +2511,7 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
                 try rig.write(".local/bin", "ravine", "user-script");
                 var over_ssh = try rig.uninstall(gpa);
                 defer over_ssh.deinit(gpa);
-                var here = try uninstallLocal(gpa, rig.home, null);
+                var here = try uninstallHere(gpa, rig.home, null);
                 defer here.deinit(gpa);
                 for ([_]UninstallResult{ over_ssh, here }) |res| {
                     try testing.expectEqual(UninstallOutcome.ok, res.outcome);
@@ -2426,7 +2524,7 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
             var inst = try rig.install(gpa);
             defer inst.deinit(gpa);
             try testing.expectEqual(InstallOutcome.ok, inst.outcome);
-            var res = if (idx == 0) try rig.uninstall(gpa) else try uninstallLocal(gpa, rig.home, null);
+            var res = if (idx == 0) try rig.uninstall(gpa) else try uninstallHere(gpa, rig.home, null);
             defer res.deinit(gpa);
             try testing.expectEqual(UninstallOutcome.ok, res.outcome);
             try testing.expect(res.removed_service and res.removed_bin and res.removed_lib);
@@ -2464,7 +2562,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         var res = if (over_ssh)
             try uninstallServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .ssh_path = rig.ssh, .remote_data_dir = data_dir })
         else
-            try uninstallLocal(testing.allocator, rig.home, data_dir);
+            try uninstallHere(testing.allocator, rig.home, data_dir);
         defer res.deinit(testing.allocator);
         try testing.expectEqual(UninstallOutcome.ok, res.outcome);
         try testing.expect(res.removed_lib);
@@ -2480,7 +2578,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
 /// Uninstalls over ssh, or on this machine, the data directory being `data`: what was removed, or
 /// null when it was refused.
 fn uninstallOf(rig: *const Rig, over_ssh: bool, data: []const u8) !?UninstallResult {
-    if (!over_ssh) return uninstallLocal(testing.allocator, rig.home, data) catch |err| switch (err) {
+    if (!over_ssh) return uninstallHere(testing.allocator, rig.home, data) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
@@ -2579,37 +2677,93 @@ test "a data directory whose real path is longer than a path here is kept" {
     }
 }
 
-test "an uninstall whose service cannot be stopped removes nothing and says it failed" {
-    var rig: Rig = undefined;
-    try rig.make();
-    defer rig.remove();
-    try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
-    try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
-    try rig.program("systemctl", "case \"$*\" in *disable*) exit 1 ;; *is-active*) exit 0 ;; esac\n", .{});
-    var res = try rig.uninstall(testing.allocator);
-    defer res.deinit(testing.allocator);
-    try testing.expectEqual(UninstallOutcome.failed, res.outcome);
-    try rig.expectFile(unit_path, "unit");
-    try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
+/// What a user's systemd answers of the service, and whether it can be told to stop it.
+const FakeSystemd = struct {
+    /// What `show` prints; null when it cannot be asked.
+    shown: ?[]const u8,
+    /// `disable --now` works: one whose unit has no file fails.
+    disables: bool = true,
+    /// What `show` prints once `stop` was run.
+    stopped: ?[]const u8 = null,
 
-    // One that was never enabled, or is stopped already, is no failure.
-    try rig.program("systemctl", "case \"$*\" in *disable*|*is-active*) exit 1 ;; esac\n", .{});
-    var again = try rig.uninstall(testing.allocator);
-    defer again.deinit(testing.allocator);
-    try testing.expectEqual(UninstallOutcome.ok, again.outcome);
-    try rig.expectNone(unit_path);
+    const inactive = "LoadState=loaded\nActiveState=inactive\n";
 
-    // The same on this machine.
-    try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
-    try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
-    const Stuck = struct {
-        fn run(asked: []const [:0]const u8) bool {
-            return std.mem.eql(u8, asked[2], "is-active");
+    /// The same one for the script, as a program of `rig`.
+    fn install(self: FakeSystemd, rig: *const Rig) !void {
+        const none = "exit 1";
+        var shown_buf: [128]u8 = undefined;
+        var stopped_buf: [128]u8 = undefined;
+        const shown = if (self.shown) |text| try std.fmt.bufPrint(&shown_buf, "printf '%s' '{s}'", .{text}) else none;
+        const stopped = if (self.stopped) |text| try std.fmt.bufPrint(&stopped_buf, "printf '%s' '{s}'", .{text}) else shown;
+        try rig.program("systemctl", "case \"$*\" in\n*\" disable \"*) exit {d} ;;\n*\" stop \"*) touch '{s}/stopped' ;;\n*\" show \"*) if [ -e '{s}/stopped' ]; then {s}; else {s}; fi ;;\n*is-active*) exit 1 ;;\nesac\n", .{ @intFromBool(!self.disables), rig.td.path(), rig.td.path(), stopped, shown });
+    }
+
+    var now: FakeSystemd = undefined;
+    var was_stopped: bool = false;
+
+    fn run(words: []const [:0]const u8, _: []u8) ?[]const u8 {
+        if (std.mem.eql(u8, words[2], "disable")) return if (now.disables) "" else null;
+        if (std.mem.eql(u8, words[2], "stop")) was_stopped = true;
+        if (std.mem.eql(u8, words[2], "show")) return if (was_stopped) now.stopped orelse now.shown else now.shown;
+        return "";
+    }
+};
+
+test "an uninstall goes on only when the engine is known to be stopped, and says why it does not" {
+    const Case = struct { systemd: FakeSystemd, err: ?UninstallError = null, locked: bool = false };
+    const cases = [_]Case{
+        .{ .systemd = .{ .shown = FakeSystemd.inactive } },
+        .{ .systemd = .{ .shown = "ActiveState=failed\nLoadState=loaded\n" } },
+        // Never installed, or its unit's file is gone and nothing runs.
+        .{ .systemd = .{ .shown = "LoadState=not-found\nActiveState=inactive\n", .disables = false } },
+        // Its unit's file is gone and it runs: it can be stopped all the same.
+        .{ .systemd = .{ .shown = "LoadState=not-found\nActiveState=active\n", .disables = false, .stopped = "LoadState=not-found\nActiveState=inactive\n" } },
+        .{ .systemd = .{ .shown = "LoadState=loaded\nActiveState=active\n", .disables = false }, .err = error.EngineRunning },
+        .{ .systemd = .{ .shown = "LoadState=loaded\nActiveState=deactivating\n" }, .err = error.EngineRunning },
+        // Between a crash and its next start.
+        .{ .systemd = .{ .shown = "LoadState=loaded\nActiveState=activating\n" }, .err = error.EngineRunning },
+        // The user's bus is not there.
+        .{ .systemd = .{ .shown = null, .disables = false }, .err = error.EngineUnknown },
+        .{ .systemd = .{ .shown = "" }, .err = error.EngineUnknown },
+        // An engine that systemd did not start.
+        .{ .systemd = .{ .shown = FakeSystemd.inactive }, .err = error.EngineRunning, .locked = true },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
+        try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
+        try rig.write(data_path, "record", "kept");
+        var data_buf: sys.PathBuf = undefined;
+        const engine = try sys.openDir(try sys.pathZ(&data_buf, "{s}/{s}", .{ rig.home, data_path }));
+        defer sys.close(engine);
+        if (case.locked) try sys.lockExclusive(engine);
+        try case.systemd.install(&rig);
+        FakeSystemd.now = case.systemd;
+        FakeSystemd.was_stopped = false;
+
+        if (over_ssh) {
+            var res = try rig.uninstall(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(if (case.err == null) UninstallOutcome.ok else .failed, res.outcome);
+            try testing.expectEqual(case.err == null, res.detail == null);
+            if (case.err) |err| try testing.expect(std.mem.indexOf(u8, res.detail.?, if (err == error.EngineRunning) "still running" else "could not be told") != null);
+        } else if (case.err) |err| {
+            try testing.expectError(err, uninstallLocalWith(testing.allocator, rig.home, null, FakeSystemd.run));
+        } else {
+            var res = try uninstallLocalWith(testing.allocator, rig.home, null, FakeSystemd.run);
+            res.deinit(testing.allocator);
+        }
+        try rig.expectFile(data_path ++ "/record", "kept");
+        if (case.err == null) {
+            try rig.expectNone(unit_path);
+            try rig.expectNone(lib_path);
+        } else {
+            try rig.expectFile(unit_path, "unit");
+            try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
         }
     };
-    try testing.expectError(error.WriteFailed, uninstallLocalWith(testing.allocator, rig.home, null, Stuck.run));
-    try rig.expectFile(unit_path, "unit");
-    try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
 }
 
 /// A process that has ended, for the name of what an install left.
@@ -2661,7 +2815,7 @@ test "what an install cut short left is removed by the next one and by an uninst
             defer res.deinit(testing.allocator);
             try testing.expectEqual(InstallOutcome.ok, res.outcome);
         } else {
-            var res = if (how == 1) try rig.uninstall(testing.allocator) else try uninstallLocal(testing.allocator, rig.home, null);
+            var res = if (how == 1) try rig.uninstall(testing.allocator) else try uninstallHere(testing.allocator, rig.home, null);
             defer res.deinit(testing.allocator);
             try testing.expectEqual(UninstallOutcome.ok, res.outcome);
         }
@@ -2718,7 +2872,7 @@ test "an uninstall leaves what no install put with the programs, whatever the da
         try rig.write(lib_path ++ "/0.2.0/data", "record", "kept too");
         for (payload_files) |payload| try rig.write(lib_path ++ "/0.2.0", payload.name, "program");
         try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
-        var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallLocal(testing.allocator, rig.home, null);
+        var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallHere(testing.allocator, rig.home, null);
         defer res.deinit(testing.allocator);
         try testing.expect(res.removed_lib);
         try rig.expectFile(lib_path ++ "/data/record", "kept");

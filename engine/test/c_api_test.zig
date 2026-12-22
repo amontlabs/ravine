@@ -4761,7 +4761,10 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
 
     // 3. Install with progress callback succeeds, then uninstall leaves kept_data_dir untouched.
     var sc_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n", &sc_path_buf);
+    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n", &sc_path_buf);
+    // A Mac has none, and nothing holds a lock here.
+    var fl_path_buf: sys.PathBuf = undefined;
+    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
     const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
