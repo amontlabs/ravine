@@ -265,7 +265,7 @@ pub const Options = struct {
     buffers: ?loop.runtime.Buffers = null,
     /// Optional thread-safe cache of immutable verified scope states shared across `sweep` workers.
     scope_cache: ?*ScopeCheckCache = null,
-    /// Optional thread-safe cache of verified stopped post-finish states shared across `sweep` workers.
+    /// Optional thread-safe set of the stopped states already checked, shared across `sweep` workers.
     finish_dedup: ?*FinishDedup = null,
     /// The scripted history `runScenario` and `sweep` run.
     history: []const Action = &scenario,
@@ -317,12 +317,13 @@ const SyncAllocator = struct {
     }
 };
 
-/// Shared sharded cache of verified post-stop finish states keyed by `canonicalPreHash`.
+/// The stopped states the last start of a history was already checked from, shared by the workers
+/// of a sweep. The first history to reach one takes it, and checks it for every other.
 const FinishDedup = struct {
     const shards = 16;
     const Shard = struct {
         mu: sys.Mutex = .{},
-        passed: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
+        taken: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
     };
 
     gpa: Allocator,
@@ -333,23 +334,16 @@ const FinishDedup = struct {
     }
 
     fn deinit(self: *FinishDedup) void {
-        for (&self.shard_arr) |*s| s.passed.deinit(self.gpa);
+        for (&self.shard_arr) |*s| s.taken.deinit(self.gpa);
     }
 
-    fn contains(self: *FinishDedup, h: [16]u8) bool {
-        const idx = h[0] & (shards - 1);
-        const s = &self.shard_arr[idx];
+    /// Whether the caller is the first to reach `h`, and so the one that checks it.
+    fn take(self: *FinishDedup, h: [16]u8) bool {
+        const s = &self.shard_arr[h[0] & (shards - 1)];
         s.mu.lock();
         defer s.mu.unlock();
-        return s.passed.contains(h);
-    }
-
-    fn record(self: *FinishDedup, h: [16]u8) void {
-        const idx = h[0] & (shards - 1);
-        const s = &self.shard_arr[idx];
-        s.mu.lock();
-        defer s.mu.unlock();
-        s.passed.put(self.gpa, h, {}) catch {};
+        const gop = s.taken.getOrPut(self.gpa, h) catch return true;
+        return !gop.found_existing;
     }
 };
 
@@ -970,6 +964,8 @@ pub const World = struct {
     receipts_seen: std.AutoHashMapUnmanaged(ReceiptKey, u64) = .empty,
     /// The driver's catalog of the history moved aside by `lose_engine`.
     made_aside: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The stopped state `finish` made its last start from, when it looked it up in `finish_dedup`.
+    finished_from: ?[16]u8 = null,
     /// Every form of each value the vault looks for.
     forms: [value_names.len][]const []u8,
     owns_forms: bool = true,
@@ -1138,9 +1134,16 @@ pub const World = struct {
         return p;
     }
 
-    fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
+    /// Moves what the running process counted into the world's counts.
+    fn takeCounts(w: *World, p: *Runtime) void {
         w.stats.saves += p.stats.saves;
         w.stats.secrets_redacted += p.stats.dropped;
+        p.stats.saves = 0;
+        p.stats.dropped = 0;
+    }
+
+    fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
+        w.takeCounts(p);
         switch (how) {
             .clean => p.close(.clean),
             .crash => p.close(.crash),
@@ -2280,23 +2283,18 @@ pub const World = struct {
             if (w.proc == null) _ = w.ensureStarted() catch return;
             w.crash(c);
         } else w.stopClean();
-        var end_h_opt: ?[16]u8 = null;
         if (w.opts.finish_dedup) |fd| {
             if (w.violation == null and w.machine.fault == null and w.machine.bad_closes == 0 and w.machine.openFds() == 0) {
                 if (canonicalPreHash(w.gpa, w.machine, w, 0, false, null)) |h| {
-                    if (fd.contains(h)) return;
-                    end_h_opt = h;
+                    w.finished_from = h;
+                    if (!fd.take(h)) return;
+                    reseed(w.machine, h);
                 } else |_| {}
             }
         }
         _ = w.ensureStarted() catch return;
         w.stopClean();
         if (w.machine.openFds() != 0) w.fail(.descriptors_closed, "{d} descriptors open at the end", .{w.machine.openFds()});
-        if (end_h_opt) |h| {
-            if (w.violation == null and w.machine.bad_closes == 0 and w.machine.openFds() == 0) {
-                if (w.opts.finish_dedup) |fd| fd.record(h);
-            }
-        }
     }
 
     /// Stops the process cleanly. A fault that strikes its save is one more stop: the machine
@@ -3621,14 +3619,11 @@ const SweepSnapshots = struct {
     total: u64,
     snaps: []ActionSnapshot,
     call_meta: []sim_sys.CallMeta,
-    clean_actions_done: usize,
-    clean_post_h: [][16]u8,
 
     fn deinit(self: *SweepSnapshots, gpa: Allocator) void {
         for (self.snaps) |*s| s.deinit(gpa);
         gpa.free(self.snaps);
         gpa.free(self.call_meta);
-        gpa.free(self.clean_post_h);
     }
 };
 
@@ -3655,10 +3650,6 @@ fn buildSweepSnapshots(gpa: Allocator, opts: Options) !SweepSnapshots {
     }
     try snaps.ensureTotalCapacity(gpa, o.history.len);
 
-    const clean_post_h = try gpa.alloc([16]u8, o.history.len);
-    errdefer gpa.free(clean_post_h);
-    var clean_actions_done: usize = 0;
-
     for (o.history, 0..) |action, action_idx| {
         const start_call = machine.calls - w.harness_calls;
         var snap = try ActionSnapshot.capture(gpa, &machine, &w, action_idx, start_call);
@@ -3666,8 +3657,6 @@ fn buildSweepSnapshots(gpa: Allocator, opts: Options) !SweepSnapshots {
         errdefer if (!kept) snap.deinit(gpa);
 
         w.run(action) catch break;
-        clean_post_h[action_idx] = try canonicalStateHash(gpa, &machine, &w);
-        clean_actions_done = action_idx + 1;
         const end_call = machine.calls - w.harness_calls;
         if (end_call > start_call) {
             snap.end_call = end_call;
@@ -3690,8 +3679,6 @@ fn buildSweepSnapshots(gpa: Allocator, opts: Options) !SweepSnapshots {
         .total = total,
         .snaps = try snaps.toOwnedSlice(gpa),
         .call_meta = try trace_ops.toOwnedSlice(gpa),
-        .clean_actions_done = clean_actions_done,
-        .clean_post_h = clean_post_h,
     };
 }
 
@@ -3880,6 +3867,13 @@ fn hashWorldBody(
     }
 
     return canon_map;
+}
+
+/// Seeds the machine's random choices from the hash of the state it is in. A state many histories
+/// reach is walked on once, by whichever of them comes first: what follows must depend on the
+/// state alone, never on that history's own seed.
+fn reseed(machine: *SimSys, h: [16]u8) void {
+    machine.prng = .init(std.mem.readInt(u64, h[0..8], .little));
 }
 
 /// Computes a 128-bit digest of the stopped-process retry state before
@@ -4136,21 +4130,17 @@ fn takeWorldFromSnapshot(
     w.watch();
 }
 
-fn finishWorldSuffix(
-    machine: *SimSys,
-    w: *World,
-    remaining: []const Action,
-    end: ?sim_sys.Crash,
-    stats: *Stats,
-) ?Violation {
-    for (remaining) |action| w.run(action) catch break;
+/// What one end of a history found, and the stopped state its last start was made from.
+const Ended = struct { v: ?Violation, from: ?[16]u8 };
+
+fn finishWorld(machine: *SimSys, w: *World, end: ?sim_sys.Crash, stats: *Stats) Ended {
     w.finish(end);
     if (w.violation == null) machine.expectNoLeaks() catch |err| w.fail(.descriptors_closed, "{t} at the end", .{err});
     add(stats, &w.stats);
-    return w.violation;
+    return .{ .v = w.violation, .from = w.finished_from };
 }
 
-fn runSuffixFromSnapshot(
+fn finishFromSnapshot(
     gpa: Allocator,
     snap: *ActionSnapshot,
     opts: Options,
@@ -4160,7 +4150,7 @@ fn runSuffixFromSnapshot(
     worker_scratch: ?*WorkerScratch,
     end: ?sim_sys.Crash,
     stats: *Stats,
-) !?Violation {
+) !Ended {
     var machine = try snap.machine.clone(gpa);
     defer machine.deinit();
 
@@ -4168,7 +4158,7 @@ fn runSuffixFromSnapshot(
     try restoreWorldFromSnapshot(gpa, snap, opts, shared_forms, shared_matchers, worker_body, worker_scratch, &machine, &w);
     defer w.deinit();
 
-    return finishWorldSuffix(&machine, &w, opts.history[snap.action_idx..], end, stats);
+    return finishWorld(&machine, &w, end, stats);
 }
 
 const workers_max: usize = 16;
@@ -4180,144 +4170,173 @@ fn workerCount(tasks: usize) usize {
 const sweep_ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
 const sweep_effects = std.enums.values(sim_sys.Effect);
 
+/// The first error that stopped a worker of a sweep, and the fault it came with.
 const SweepWorkerFail = struct {
-    fail_idx: usize = std.math.maxInt(usize),
-    fail_k: u64 = 0,
-    fail_effect: sim_sys.Effect = .crash,
-    fail_end: ?sim_sys.Crash = null,
-    v: ?Violation = null,
+    idx: usize = std.math.maxInt(usize),
     err: ?anyerror = null,
 
-    fn record(
-        self: *SweepWorkerFail,
-        stop_at: *std.atomic.Value(usize),
-        idx: usize,
-        k: u64,
-        eff: sim_sys.Effect,
-        end: ?sim_sys.Crash,
-        v: ?Violation,
-        err: ?anyerror,
-    ) void {
-        if (idx < self.fail_idx) {
-            self.fail_idx = idx;
-            self.fail_k = k;
-            self.fail_effect = eff;
-            self.fail_end = end;
-            self.v = v;
+    fn record(self: *SweepWorkerFail, stop_at: *std.atomic.Value(usize), idx: usize, err: anyerror) void {
+        if (self.err == null or idx < self.idx) {
+            self.idx = idx;
             self.err = err;
         }
         _ = stop_at.fetchMin(idx, .acq_rel);
     }
 };
 
-const SweepJob = struct {
-    const ActionDedup = struct {
-        mu: sys.Mutex = .{},
-        pre_claimed: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
-        pre_to_post: std.AutoHashMapUnmanaged([16]u8, [16]u8) = .empty,
-        post_seen: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
+/// The states a sweep's histories reach, each walked on from once, and what each walk found.
+///
+/// A fault is a number: the slot of the call it strikes times the number of effects, plus its
+/// effect. Two faults that lead to one state have one future, which the first worker there walks
+/// for both. Which of them it is depends on the threads, so a violation is told of the lowest
+/// fault that leads to it (`earliest`), and never of the one whose worker found it.
+const Walks = struct {
+    mu: sys.Mutex = .{},
+    nodes: std.AutoArrayHashMapUnmanaged(Key, Node) = .empty,
+    found: std.ArrayList(Found) = .empty,
 
-        fn deinit(d: *@This(), alloc: Allocator) void {
-            d.pre_claimed.deinit(alloc);
-            d.pre_to_post.deinit(alloc);
-            d.post_seen.deinit(alloc);
+    /// A state, and where in the history it is: `order` grows along every history.
+    const Key = struct {
+        order: u32,
+        h: [16]u8,
+
+        /// The state action `at` is about to run from; past the last action, the history's end.
+        fn before(at: usize, h: [16]u8) Key {
+            return .{ .order = @intCast(2 * at), .h = h };
         }
 
-        fn isPreFullyCovered(d: *@This(), pre_h: [16]u8, ends_here: u5) bool {
-            d.mu.lock();
-            defer d.mu.unlock();
-            var covered: u5 = d.pre_claimed.get(pre_h) orelse 0;
-            if ((ends_here & ~covered) == 0) return true;
-            const post_h = d.pre_to_post.get(pre_h) orelse return false;
-            covered |= d.post_seen.get(post_h) orelse 0;
-            return (ends_here & ~covered) == 0;
+        /// The stopped state action `at` is tried again from.
+        fn retrying(at: usize, h: [16]u8) Key {
+            return .{ .order = @intCast(2 * at + 1), .h = h };
         }
 
-        fn reservePre(d: *@This(), alloc: Allocator, pre_h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
-            d.mu.lock();
-            defer d.mu.unlock();
-            var covered: u5 = 0;
-            if (d.pre_to_post.get(pre_h)) |post_h| {
-                covered |= d.post_seen.get(post_h) orelse 0;
+        /// The stopped state the last start of a history is made from.
+        fn stopped(h: [16]u8) Key {
+            return .{ .order = std.math.maxInt(u32), .h = h };
+        }
+    };
+
+    const Node = struct {
+        /// The lowest fault that leads here.
+        fault: usize = std.math.maxInt(usize),
+        next: ?Key = null,
+        ends: [sweep_ends.len]?Key = @splat(null),
+    };
+
+    /// What leads to a state: a fault itself, or the state before.
+    const From = union(enum) { fault: usize, node: Key };
+
+    const Found = struct {
+        from: From,
+        /// The index in `sweep_ends` of the end it was found after; null when found before any.
+        end: ?usize,
+        v: Violation,
+    };
+
+    fn deinit(self: *Walks, gpa: Allocator) void {
+        self.nodes.deinit(gpa);
+        self.found.deinit(gpa);
+    }
+
+    /// Notes that `from` leads to `key`. Whether the caller is the first there, and so the one
+    /// that walks on from it.
+    fn enter(self: *Walks, gpa: Allocator, from: From, key: Key) error{OutOfMemory}!bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const gop = try self.nodes.getOrPut(gpa, key);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        switch (from) {
+            .fault => |f| gop.value_ptr.fault = @min(gop.value_ptr.fault, f),
+            .node => |n| self.nodes.getPtr(n).?.next = key,
+        }
+        return !gop.found_existing;
+    }
+
+    /// Notes that the history which reached its end in state `at`, ended as `end` says, makes its
+    /// last start from `key`.
+    fn endsIn(self: *Walks, gpa: Allocator, at: Key, end: usize, key: Key) error{OutOfMemory}!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const gop = try self.nodes.getOrPut(gpa, key);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        self.nodes.getPtr(at).?.ends[end] = key;
+    }
+
+    fn fail(self: *Walks, gpa: Allocator, f: Found) error{OutOfMemory}!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.found.append(gpa, f);
+    }
+
+    fn any(self: *Walks) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.found.items.len > 0;
+    }
+
+    const Earliest = struct { fault: usize, end: ?usize, v: Violation };
+
+    /// The violation of the lowest fault that leads to one, after the first end that does. Every
+    /// worker is done.
+    fn earliest(self: *Walks, gpa: Allocator) error{OutOfMemory}!?Earliest {
+        if (self.found.items.len == 0) return null;
+        const At = struct { fault: usize, end: usize };
+        var stops: std.AutoHashMapUnmanaged(Key, At) = .empty;
+        defer stops.deinit(gpa);
+        const keys = try gpa.dupe(Key, self.nodes.keys());
+        defer gpa.free(keys);
+        std.mem.sort(Key, keys, {}, struct {
+            fn less(_: void, a: Key, b: Key) bool {
+                return a.order < b.order;
             }
-            const gop = try d.pre_claimed.getOrPut(alloc, pre_h);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            covered |= gop.value_ptr.*;
-            const todo = ends_here & ~covered;
-            gop.value_ptr.* |= todo;
-            return todo;
+        }.less);
+        // Along `order`, every state before one has its lowest fault when that one is reached.
+        for (keys) |key| {
+            const node = self.nodes.get(key).?;
+            if (node.next) |next| {
+                const n = self.nodes.getPtr(next).?;
+                n.fault = @min(n.fault, node.fault);
+            }
+            for (node.ends, 0..) |maybe, end| {
+                const gop = try stops.getOrPut(gpa, maybe orelse continue);
+                if (!gop.found_existing or node.fault < gop.value_ptr.fault) gop.value_ptr.* = .{ .fault = node.fault, .end = end };
+            }
         }
-
-        fn reservePost(d: *@This(), alloc: Allocator, post_h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
-            d.mu.lock();
-            defer d.mu.unlock();
-            const gop = try d.post_seen.getOrPut(alloc, post_h);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            const todo = ends_here & ~gop.value_ptr.*;
-            gop.value_ptr.* |= todo;
-            return todo;
+        var best: ?Earliest = null;
+        for (self.found.items) |*f| {
+            const e: Earliest = switch (f.from) {
+                .fault => |n| .{ .fault = n, .end = f.end, .v = f.v },
+                .node => |k| if (stops.get(k)) |at|
+                    .{ .fault = at.fault, .end = at.end, .v = f.v }
+                else
+                    .{ .fault = self.nodes.get(k).?.fault, .end = f.end, .v = f.v },
+            };
+            const b = best orelse {
+                best = e;
+                continue;
+            };
+            if (e.fault < b.fault or (e.fault == b.fault and (e.end orelse 0) < (b.end orelse 0))) best = e;
         }
+        return best;
+    }
+};
 
-        fn recordPreAndReservePost(
-            d: *@This(),
-            alloc: Allocator,
-            pre_h: [16]u8,
-            post_h: [16]u8,
-            ends_here: u5,
-        ) error{OutOfMemory}!u5 {
-            d.mu.lock();
-            defer d.mu.unlock();
-            try d.pre_to_post.put(alloc, pre_h, post_h);
-            const gop = try d.post_seen.getOrPut(alloc, post_h);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            const todo = ends_here & ~gop.value_ptr.*;
-            gop.value_ptr.* |= todo;
-            return todo;
-        }
-    };
-
-    const StepDedup = struct {
-        mu: sys.Mutex = .{},
-        seen: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
-
-        fn deinit(d: *@This(), alloc: Allocator) void {
-            d.seen.deinit(alloc);
-        }
-
-        fn reserve(d: *@This(), alloc: Allocator, h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
-            d.mu.lock();
-            defer d.mu.unlock();
-            const gop = try d.seen.getOrPut(alloc, h);
-            if (!gop.found_existing) gop.value_ptr.* = 0;
-            const todo = ends_here & ~gop.value_ptr.*;
-            gop.value_ptr.* |= todo;
-            return todo;
-        }
-    };
-
+const SweepJob = struct {
     const Chunk = struct {
         snap_idx: usize,
         slot_lo: usize,
         slot_hi: usize,
     };
 
-    const PreBucket = struct {
+    /// An action a fault stopped, to be tried again once its chunk's faults have struck.
+    const Retry = struct {
         snap: ActionSnapshot,
-        consumed: bool = false,
-        pre_h: [16]u8,
-        seed: u64,
+        key: Walks.Key,
         tries: usize,
         is_made: bool,
         made: ?api.MutationCall,
-        ends_mask: u5,
-        rep_idx: usize,
-        rep_k: u64,
-        rep_eff: sim_sys.Effect,
-        end_rep_idx: [sweep_ends.len]usize,
-        end_rep_eff: [sweep_ends.len]sim_sys.Effect,
+        fault: usize,
     };
-
-    const StreamOutcome = enum { ok, violation, fatal };
 
     gpa: Allocator,
     sync_gpa: SyncAllocator,
@@ -4329,14 +4348,12 @@ const SweepJob = struct {
     snapshots: SweepSnapshots,
     total: u64,
     call_slots: usize,
-    dedups: []ActionDedup,
-    step_dedups: []StepDedup,
+    walks: Walks,
     scope_cache: ScopeCheckCache,
     finish_dedup: FinishDedup,
     chunks: []Chunk,
     next_chunk: std.atomic.Value(usize),
     stop_at: std.atomic.Value(usize),
-    clean_ends_mask: std.atomic.Value(u8),
 
     fn create(gpa: Allocator, opts: Options, stride: u64) !*SweepJob {
         const self = try gpa.create(SweepJob);
@@ -4373,34 +4390,18 @@ const SweepJob = struct {
         self.snapshots = try buildSweepSnapshots(snap_pool.allocator(), opts);
         errdefer self.snapshots.deinit(snap_pool.allocator());
         self.total = self.snapshots.total;
+        self.walks = .{};
         if (self.total == 0) {
             self.call_slots = 0;
-            self.dedups = &.{};
-            self.step_dedups = &.{};
             self.chunks = &.{};
             self.scope_cache = .init(shared_gpa);
             self.finish_dedup = .init(shared_gpa);
             self.next_chunk = .init(0);
             self.stop_at = .init(std.math.maxInt(usize));
-            self.clean_ends_mask = .init(0);
             return;
         }
 
         self.call_slots = @intCast((self.total - 1) / stride + 1);
-        self.dedups = try gpa.alloc(ActionDedup, self.snapshots.snaps.len);
-        for (self.dedups) |*d| d.* = .{};
-        errdefer {
-            for (self.dedups) |*d| d.deinit(shared_gpa);
-            gpa.free(self.dedups);
-        }
-
-        self.step_dedups = try gpa.alloc(StepDedup, opts.history.len + 1);
-        for (self.step_dedups) |*d| d.* = .{};
-        errdefer {
-            for (self.step_dedups) |*d| d.deinit(shared_gpa);
-            gpa.free(self.step_dedups);
-        }
-
         self.scope_cache = .init(shared_gpa);
         errdefer self.scope_cache.deinit();
 
@@ -4431,7 +4432,6 @@ const SweepJob = struct {
         }.less);
         self.next_chunk = .init(0);
         self.stop_at = .init(std.math.maxInt(usize));
-        self.clean_ends_mask = .init(0);
     }
 
     fn deinit(self: *SweepJob) void {
@@ -4439,265 +4439,102 @@ const SweepJob = struct {
         self.gpa.free(self.chunks);
         self.finish_dedup.deinit();
         self.scope_cache.deinit();
-        for (self.step_dedups) |*d| d.deinit(shared_gpa);
-        self.gpa.free(self.step_dedups);
-        for (self.dedups) |*d| d.deinit(shared_gpa);
-        self.gpa.free(self.dedups);
+        self.walks.deinit(shared_gpa);
         self.snapshots.deinit(self.snap_pool.allocator());
         self.snap_pool.destroyOnHeap();
         freeForms(self.gpa, self.shared_forms[1]);
         freeForms(self.gpa, self.shared_forms[0]);
     }
 
-    fn streamSuffix(
-        self: *SweepJob,
+    /// What a worker keeps from one history to the next.
+    const Bench = struct {
         alloc: Allocator,
-        buffers: loop.runtime.Buffers,
-        worker_body: *[api.body_size_max]u8,
-        worker_scratch: *WorkerScratch,
-        local: *Stats,
+        opts: Options,
+        body: *[api.body_size_max]u8,
+        scratch: *WorkerScratch,
+        stats: *Stats,
         fail: *SweepWorkerFail,
-        action_idx: usize,
-        post_h: [16]u8,
-        seed: u64,
-        todo: u5,
+        retries: std.ArrayList(Retry) = .empty,
+    };
+
+    /// Whether a history looks up the state it is in after action `at`: seldom enough to be worth
+    /// a hash of the whole state, and at the same actions for all, so two that meet go on alike.
+    fn looksUpAfter(self: *const SweepJob, at: usize) bool {
+        return at + 1 == self.opts.history.len or (at & 3) == 3 or self.opts.history[at] == .save;
+    }
+
+    fn violated(self: *SweepJob, fault: usize, found: Walks.Found) error{OutOfMemory}!void {
+        try self.walks.fail(self.sync_gpa.allocator(), found);
+        _ = self.stop_at.fetchMin(fault, .acq_rel);
+    }
+
+    /// Runs the history from action `first_at` on, from the state `machine` and `w` are in, then
+    /// every end of it, unless another history did from a state on the way. A walk begun is never
+    /// given up, as another worker may have left its own to it.
+    fn walk(
+        self: *SweepJob,
+        b: *Bench,
+        fault: usize,
+        from: Walks.From,
+        first_at: usize,
         machine: *SimSys,
         w: *World,
-        machine_live: *bool,
-        world_live: *bool,
-        rep_idx: usize,
-        rep_k: u64,
-        rep_eff: sim_sys.Effect,
-        end_rep_idx: *const [sweep_ends.len]usize,
-        end_rep_eff: *const [sweep_ends.len]sim_sys.Effect,
-    ) StreamOutcome {
-        if (todo == 0) {
-            add(local, &w.stats);
-            return .ok;
-        }
+    ) !void {
         const shared_gpa = self.sync_gpa.allocator();
-        var suffix_todo = todo;
-
-        const earliestEnd = struct {
-            fn f(mask: u5, idx_arr: *const [sweep_ends.len]usize) usize {
-                var best: usize = 0;
-                var best_idx: usize = std.math.maxInt(usize);
-                var b = mask;
-                while (b != 0) {
-                    const ei: usize = @ctz(b);
-                    b &= b - 1;
-                    if (idx_arr[ei] < best_idx) {
-                        best_idx = idx_arr[ei];
-                        best = ei;
-                    }
-                }
-                return best;
+        var at = first_at;
+        var key: Walks.Key = .before(at, try canonicalStateHash(b.alloc, machine, w));
+        // What the process counted so far is this history's, whichever walks on.
+        if (w.proc) |p| w.takeCounts(p);
+        if (!try self.walks.enter(shared_gpa, from, key)) return add(b.stats, &w.stats);
+        reseed(machine, key.h);
+        while (at < self.opts.history.len) {
+            const ran = w.run(self.opts.history[at]);
+            if (w.violation) |v| {
+                add(b.stats, &w.stats);
+                return self.violated(fault, .{ .from = .{ .node = key }, .end = null, .v = v });
             }
-        }.f;
-
-        if (action_idx < self.snapshots.clean_actions_done and std.mem.eql(u8, &post_h, &self.snapshots.clean_post_h[action_idx])) {
-            const prev = self.clean_ends_mask.fetchOr(suffix_todo, .acq_rel);
-            suffix_todo &= ~@as(u5, @truncate(prev));
-            if (suffix_todo == 0) {
-                add(local, &w.stats);
-                return .ok;
-            }
-        }
-        suffix_todo = self.step_dedups[action_idx + 1].reserve(shared_gpa, post_h, suffix_todo) catch |err| {
-            const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
-            const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
-            fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
-            return .fatal;
-        };
-        if (suffix_todo == 0) {
-            add(local, &w.stats);
-            return .ok;
+            try ran;
+            at += 1;
+            if (!self.looksUpAfter(at - 1)) continue;
+            const next: Walks.Key = .before(at, try canonicalStateHash(b.alloc, machine, w));
+            if (w.proc) |p| w.takeCounts(p);
+            if (!try self.walks.enter(shared_gpa, .{ .node = key }, next)) return add(b.stats, &w.stats);
+            key = next;
+            reseed(machine, key.h);
         }
 
-        const next_action_idx = action_idx + 1;
-        var step_i = next_action_idx;
-        var stopped_early = false;
-        while (step_i < self.opts.history.len) : (step_i += 1) {
-            w.run(self.opts.history[step_i]) catch {
-                stopped_early = true;
-                break;
-            };
-            if (w.violation != null) {
-                stopped_early = true;
-                break;
-            }
-            const rel = step_i - next_action_idx;
-            const is_last = (step_i + 1 == self.opts.history.len);
-            const check_here = is_last or rel == 1 or (rel & 7) == 7 or self.opts.history[step_i] == .save;
-            if (check_here) {
-                const cur_h = canonicalStateHash(alloc, machine, w) catch |err| {
-                    const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
-                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
-                    fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
-                    return .fatal;
-                };
-                if (step_i < self.snapshots.clean_actions_done and std.mem.eql(u8, &cur_h, &self.snapshots.clean_post_h[step_i])) {
-                    const prev = self.clean_ends_mask.fetchOr(suffix_todo, .acq_rel);
-                    suffix_todo &= ~@as(u5, @truncate(prev));
-                    if (suffix_todo == 0) {
-                        add(local, &w.stats);
-                        return .ok;
-                    }
-                }
-                suffix_todo = self.step_dedups[step_i + 1].reserve(shared_gpa, cur_h, suffix_todo) catch |err| {
-                    const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
-                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
-                    fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
-                    return .fatal;
-                };
-                if (suffix_todo == 0) {
-                    add(local, &w.stats);
-                    return .ok;
-                }
-            }
-        }
-
-        if (stopped_early and w.violation != null) {
-            const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
-            const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
-            add(local, &w.stats);
-            fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], w.violation, null);
-            return .violation;
-        }
-
-        if (machine.pendingCount() == 0) {
-            std.debug.assert(w.proc != null);
-            const crash_bits = suffix_todo & 0b11110;
-            if (crash_bits != 0) {
-                const keep_crash: u5 = @as(u5, 1) << @intCast(earliestEnd(crash_bits, end_rep_idx));
-                suffix_todo = (suffix_todo & 1) | keep_crash;
-            }
-        }
-        var last_end_i: usize = 0;
-        var first_end_i: [sweep_ends.len]usize = undefined;
-        var n_extra: usize = 0;
-        var bits = suffix_todo;
-        while (bits != 0) {
-            const ei: usize = @ctz(bits);
-            bits &= bits - 1;
-            if (bits == 0) {
-                last_end_i = ei;
-            } else {
-                first_end_i[n_extra] = ei;
-                n_extra += 1;
-            }
-        }
-
-        var o = self.opts;
-        o.seed = seed;
-        o.buffers = buffers;
-        o.scope_cache = &self.scope_cache;
-        o.finish_dedup = &self.finish_dedup;
-
-        // Once ends are reserved in `ActionDedup`/`StepDedup`/`clean_ends_mask`, run every
-        // reserved end to completion without bailing on a lowered `stop_at` so no reserved end
-        // is ever abandoned after another worker skipped it.
-        var had_violation = false;
-        if (n_extra > 0) {
-            var end_snap = ActionSnapshot.capture(alloc, machine, w, self.opts.history.len, 0) catch |err| {
-                fail.record(&self.stop_at, rep_idx, rep_k, rep_eff, sweep_ends[last_end_i], null, err);
-                return .fatal;
-            };
-            defer end_snap.deinit(alloc);
-
-            if (finishWorldSuffix(machine, w, &.{}, sweep_ends[last_end_i], local)) |v| {
-                const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[last_end_i] / sweep_effects.len)) * self.stride;
-                fail.record(&self.stop_at, end_rep_idx[last_end_i], call_k, end_rep_eff[last_end_i], sweep_ends[last_end_i], v, null);
-                had_violation = true;
-            }
-            w.deinit();
-            world_live.* = false;
-            machine.deinit();
-            machine_live.* = false;
-
-            for (first_end_i[0..n_extra]) |ei| {
-                const found = runSuffixFromSnapshot(alloc, &end_snap, o, &self.shared_forms, &self.shared_matchers, worker_body, worker_scratch, sweep_ends[ei], local) catch |err| {
-                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[ei] / sweep_effects.len)) * self.stride;
-                    fail.record(&self.stop_at, end_rep_idx[ei], call_k, end_rep_eff[ei], sweep_ends[ei], null, err);
-                    return .fatal;
-                };
-                if (found) |v| {
-                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[ei] / sweep_effects.len)) * self.stride;
-                    fail.record(&self.stop_at, end_rep_idx[ei], call_k, end_rep_eff[ei], sweep_ends[ei], v, null);
-                    had_violation = true;
-                }
-            }
-            return if (had_violation) .violation else .ok;
-        } else {
-            if (finishWorldSuffix(machine, w, &.{}, sweep_ends[last_end_i], local)) |v| {
-                const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[last_end_i] / sweep_effects.len)) * self.stride;
-                fail.record(&self.stop_at, end_rep_idx[last_end_i], call_k, end_rep_eff[last_end_i], sweep_ends[last_end_i], v, null);
-                return .violation;
-            }
-            return .ok;
+        // With nothing left to flush, every crash leaves the same machine.
+        const ends: usize = if (machine.pendingCount() == 0) 2 else sweep_ends.len;
+        const ran_stats = w.stats;
+        w.stats = .{};
+        add(b.stats, &ran_stats);
+        var snap = try ActionSnapshot.capture(b.alloc, machine, w, self.opts.history.len, 0);
+        defer snap.deinit(b.alloc);
+        for (sweep_ends[0..ends], 0..) |end, i| {
+            const ended = if (i == 0)
+                finishWorld(machine, w, end, b.stats)
+            else
+                try finishFromSnapshot(b.alloc, &snap, b.opts, &self.shared_forms, &self.shared_matchers, b.body, b.scratch, end, b.stats);
+            if (ended.from) |h| try self.walks.endsIn(shared_gpa, key, i, .stopped(h));
+            const v = ended.v orelse continue;
+            try self.violated(fault, .{ .from = .{ .node = if (ended.from) |h| .stopped(h) else key }, .end = i, .v = v });
         }
     }
 
-    fn recordPreBucket(
-        self: *SweepJob,
-        alloc: Allocator,
-        dedup: *ActionDedup,
-        pre_map: *std.AutoHashMapUnmanaged([16]u8, PreBucket),
-        snap_action_idx: usize,
-        machine: *const SimSys,
-        w: *World,
-        pre_h: [16]u8,
-        seed: u64,
-        pre_gate: World.PreStartGate,
-        ends_here: u5,
-        rep_idx_val: usize,
-        rep_k_val: u64,
-        rep_eff_val: sim_sys.Effect,
-        end_rep_idx_val: *const [sweep_ends.len]usize,
-        end_rep_eff_val: *const [sweep_ends.len]sim_sys.Effect,
-        fail: *SweepWorkerFail,
-    ) bool {
-        if (dedup.isPreFullyCovered(pre_h, ends_here)) return true;
-        const gop = pre_map.getOrPut(alloc, pre_h) catch |err| {
-            fail.record(&self.stop_at, rep_idx_val, rep_k_val, rep_eff_val, sweep_ends[rep_idx_val % sweep_ends.len], null, err);
-            return false;
-        };
-        if (!gop.found_existing) {
-            const pre_snap = ActionSnapshot.capture(alloc, machine, w, snap_action_idx, 0) catch |err| {
-                _ = pre_map.remove(pre_h);
-                fail.record(&self.stop_at, rep_idx_val, rep_k_val, rep_eff_val, sweep_ends[rep_idx_val % sweep_ends.len], null, err);
-                return false;
-            };
-            gop.value_ptr.* = .{
-                .snap = pre_snap,
-                .pre_h = pre_h,
-                .seed = seed,
-                .tries = pre_gate.tries,
-                .is_made = pre_gate.is_made,
-                .made = pre_gate.made,
-                .ends_mask = ends_here,
-                .rep_idx = rep_idx_val,
-                .rep_k = rep_k_val,
-                .rep_eff = rep_eff_val,
-                .end_rep_idx = end_rep_idx_val.*,
-                .end_rep_eff = end_rep_eff_val.*,
-            };
-        } else {
-            const b = gop.value_ptr;
-            b.ends_mask |= ends_here;
-            if (rep_idx_val < b.rep_idx) {
-                b.rep_idx = rep_idx_val;
-                b.rep_k = rep_k_val;
-                b.rep_eff = rep_eff_val;
-            }
-            for (0..sweep_ends.len) |ei| {
-                if (end_rep_idx_val[ei] < b.end_rep_idx[ei]) {
-                    b.end_rep_idx[ei] = end_rep_idx_val[ei];
-                    b.end_rep_eff[ei] = end_rep_eff_val[ei];
-                }
-            }
-        }
-        return true;
+    /// Keeps the action a fault stopped, to be tried again, unless another fault led to the same
+    /// state.
+    fn keepRetry(self: *SweepJob, b: *Bench, fault: usize, at: usize, machine: *const SimSys, w: *World, gate: *const World.PreStartGate) !void {
+        const key: Walks.Key = .retrying(at, try canonicalPreHash(b.alloc, machine, w, gate.tries, gate.is_made, gate.made));
+        try b.retries.ensureUnusedCapacity(b.alloc, 1);
+        if (!try self.walks.enter(self.sync_gpa.allocator(), .{ .fault = fault }, key)) return;
+        b.retries.appendAssumeCapacity(.{
+            .snap = try ActionSnapshot.capture(b.alloc, machine, w, at, 0),
+            .key = key,
+            .tries = gate.tries,
+            .is_made = gate.is_made,
+            .made = gate.made,
+            .fault = fault,
+        });
     }
 
     fn runWorker(
@@ -4710,282 +4547,185 @@ const SweepJob = struct {
         fail: *SweepWorkerFail,
     ) void {
         if (self.total == 0) return;
-
-        const shared_gpa = self.sync_gpa.allocator();
-        var pre_map: std.AutoHashMapUnmanaged([16]u8, PreBucket) = .empty;
-        defer {
-            var it = pre_map.valueIterator();
-            while (it.next()) |b| {
-                if (!b.consumed) b.snap.deinit(alloc);
-            }
-            pre_map.deinit(alloc);
-        }
-
-        var base_o = self.opts;
-        base_o.buffers = buffers;
-        base_o.scope_cache = &self.scope_cache;
-        base_o.finish_dedup = &self.finish_dedup;
+        var opts = self.opts;
+        opts.buffers = buffers;
+        opts.scope_cache = &self.scope_cache;
+        opts.finish_dedup = &self.finish_dedup;
+        var b: Bench = .{ .alloc = alloc, .opts = opts, .body = worker_body, .scratch = worker_scratch, .stats = local, .fail = fail };
+        defer b.retries.deinit(alloc);
 
         while (true) {
-            const ci_chunk = self.next_chunk.fetchAdd(1, .monotonic);
-            if (ci_chunk >= self.chunks.len) return;
-            const chunk = self.chunks[ci_chunk];
-            if (chunk.slot_lo * sweep_effects.len >= self.stop_at.load(.acquire)) continue;
-            const si = chunk.snap_idx;
-            const snap = &self.snapshots.snaps[si];
-            const dedup = &self.dedups[si];
-            defer {
-                var pit = pre_map.valueIterator();
-                while (pit.next()) |b| {
-                    if (!b.consumed) b.snap.deinit(alloc);
-                }
-                pre_map.clearRetainingCapacity();
-            }
+            const ci = self.next_chunk.fetchAdd(1, .monotonic);
+            if (ci >= self.chunks.len) return;
+            const chunk = self.chunks[ci];
+            const snap = &self.snapshots.snaps[chunk.snap_idx];
 
-            // Stage 1: run canonical (k, effect) pairs in this chunk up to pre-restart stop or action completion.
+            var fault = chunk.slot_lo * sweep_effects.len;
             var slot = chunk.slot_lo;
             while (slot < chunk.slot_hi) : (slot += 1) {
-                const k: u64 = 1 + @as(u64, @intCast(slot)) * self.stride;
                 if (slot * sweep_effects.len >= self.stop_at.load(.acquire)) break;
-
-                const meta = self.snapshots.call_meta[@intCast(k - 1)];
-                var active_mask: [sweep_effects.len]u5 = @splat(0);
-                var rep_idx: [sweep_effects.len]usize = @splat(0);
-                var end_rep_idx: [sweep_effects.len][sweep_ends.len]usize = @splat(@splat(std.math.maxInt(usize)));
-                var end_rep_eff: [sweep_effects.len][sweep_ends.len]sim_sys.Effect = undefined;
-                for (sweep_effects, 0..) |eff, ei| {
-                    const idx = slot * sweep_effects.len + ei;
-                    const end_i = idx % sweep_ends.len;
-                    const canon = canonicalEffect(meta, eff);
-                    const ci = @backingInt(canon);
-                    const bit = @as(u5, 1) << @intCast(end_i);
-                    if (active_mask[ci] == 0 or idx < rep_idx[ci]) rep_idx[ci] = idx;
-                    if (idx < end_rep_idx[ci][end_i]) {
-                        end_rep_idx[ci][end_i] = idx;
-                        end_rep_eff[ci][end_i] = eff;
-                    }
-                    active_mask[ci] |= bit;
-                }
-
-                var skip_forked: [sweep_effects.len]bool = @splat(false);
-                for (sweep_effects, 0..) |canon_eff, ci| {
-                    if (skip_forked[ci]) continue;
-                    const ends_here = active_mask[ci];
-                    if (ends_here == 0) continue;
-                    if (rep_idx[ci] >= self.stop_at.load(.acquire)) continue;
-                    const rep_end_i = rep_idx[ci] % sweep_ends.len;
-                    const orig_eff = end_rep_eff[ci][rep_end_i];
-
-                    var o = base_o;
-                    o.seed = self.opts.seed *% 7919 +% k;
-
-                    var machine = snap.machine.clone(alloc) catch |err| {
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
-                        return;
-                    };
-                    var machine_live = true;
-                    defer if (machine_live) machine.deinit();
-                    machine.prng = .init(o.seed);
-
-                    var w: World = undefined;
-                    restoreWorldFromSnapshot(alloc, snap, o, &self.shared_forms, &self.shared_matchers, worker_body, worker_scratch, &machine, &w) catch |err| {
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
-                        return;
-                    };
-                    var world_live = true;
-                    defer if (world_live) w.deinit();
-
-                    const fork_torn = tornActsAsPreCrash(meta) and active_mask[@backingInt(sim_sys.Effect.torn)] != 0;
-                    var pre_crash_machine: SimSys = undefined;
-                    var pre_crash_armed = false;
-                    if (canon_eff == .crash and meta.pending_len > 0 and
-                        (fork_torn or
-                            active_mask[@backingInt(sim_sys.Effect.crash_partial)] != 0 or
-                            active_mask[@backingInt(sim_sys.Effect.crash_zero_fill)] != 0 or
-                            active_mask[@backingInt(sim_sys.Effect.crash_out_of_order)] != 0))
-                    {
-                        machine.crash_fork = &pre_crash_machine;
-                        pre_crash_armed = true;
-                    }
-
-                    machine.fault = .{ .at = k + snap.harness_calls, .effect = canon_eff };
-                    var pre_gate: World.PreStartGate = .{};
-                    defer pre_gate.deinit();
-                    w.runWithPreGate(self.opts.history[snap.action_idx], &pre_gate) catch {};
-                    const fork_captured = pre_crash_armed and machine.crash_fork == null;
-                    machine.crash_fork = null;
-                    defer if (fork_captured) pre_crash_machine.deinit();
-
-                    const struck = machine.fault == null;
-                    if (!struck) {
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, error.FaultNotStruck);
-                        return;
-                    }
-                    local.runs += 1;
-                    local.faults_struck += 1;
-
-                    if (w.violation) |v| {
-                        add(local, &w.stats);
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], v, null);
-                        continue;
-                    }
-
-                    if (pre_gate.paused) {
-                        const saved_stats = w.stats;
-                        add(local, &saved_stats);
-                        const pre_h = canonicalPreHash(alloc, &machine, &w, pre_gate.tries, pre_gate.is_made, pre_gate.made) catch |err| {
-                            fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
-                            return;
-                        };
-                        if (!self.recordPreBucket(alloc, dedup, &pre_map, snap.action_idx, &machine, &w, pre_h, o.seed, pre_gate, ends_here, rep_idx[ci], k, orig_eff, &end_rep_idx[ci], &end_rep_eff[ci], fail)) {
-                            return;
-                        }
-
-                        if (fork_captured and w.proc == null and machine.fds.count() == 0 and !(self.opts.planted == .values_swapped and pre_gate.pre_plant_kc == null)) {
-                            const fork_variants = [_]sim_sys.Effect{ .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order };
-                            for (fork_variants) |ce| {
-                                if (ce == .torn and !fork_torn) continue;
-                                const ce_i = @backingInt(ce);
-                                const ce_ends = active_mask[ce_i];
-                                if (ce_ends == 0 or rep_idx[ce_i] >= self.stop_at.load(.acquire)) continue;
-                                const ce_end_i = rep_idx[ce_i] % sweep_ends.len;
-                                const ce_orig_eff = end_rep_eff[ce_i][ce_end_i];
-                                skip_forked[ce_i] = true;
-
-                                var cm = pre_crash_machine.clone(alloc) catch |err| {
-                                    fail.record(&self.stop_at, rep_idx[ce_i], k, ce_orig_eff, sweep_ends[ce_end_i], null, err);
-                                    return;
-                                };
-                                defer cm.deinit();
-                                switch (ce) {
-                                    .torn => cm.crashKeeping(cm.pending.items.len, 0),
-                                    .crash_partial => cm.crashTorn(),
-                                    .crash_zero_fill => cm.crashZeroFill(),
-                                    .crash_out_of_order => cm.crashOutOfOrder(cm.prng.random()),
-                                    else => unreachable,
-                                }
-                                cm.restart();
-                                cm.fds.clearRetainingCapacity();
-                                cm.bad_closes = machine.bad_closes;
-                                cm.next_fd = machine.next_fd;
-
-                                // Preserve exact `World.afterStop` / `plantAfterStop` behavior on
-                                // each forked crash state without perturbing the primary world.
-                                const saved_machine = w.machine;
-                                w.machine = &cm;
-                                defer w.machine = saved_machine;
-                                var fork_kc_opt: ?keychain.Memory = null;
-                                defer if (fork_kc_opt) |*fkc| fkc.deinit();
-                                if (pre_gate.pre_plant_kc) |*base_kc| {
-                                    fork_kc_opt = base_kc.clone(alloc) catch |err| {
-                                        fail.record(&self.stop_at, rep_idx[ce_i], k, ce_orig_eff, sweep_ends[ce_end_i], null, err);
-                                        return;
-                                    };
-                                    std.mem.swap(keychain.Memory, &w.kc, &fork_kc_opt.?);
-                                }
-                                defer if (fork_kc_opt != null) {
-                                    std.mem.swap(keychain.Memory, &w.kc, &fork_kc_opt.?);
-                                };
-                                w.plantAfterStop();
-
-                                local.runs += 1;
-                                local.faults_struck += 1;
-                                add(local, &saved_stats);
-
-                                const ce_pre_h = canonicalPreHash(alloc, &cm, &w, pre_gate.tries, pre_gate.is_made, pre_gate.made) catch |err| {
-                                    fail.record(&self.stop_at, rep_idx[ce_i], k, ce_orig_eff, sweep_ends[ce_end_i], null, err);
-                                    return;
-                                };
-                                if (!self.recordPreBucket(alloc, dedup, &pre_map, snap.action_idx, &cm, &w, ce_pre_h, o.seed, pre_gate, ce_ends, rep_idx[ce_i], k, ce_orig_eff, &end_rep_idx[ce_i], &end_rep_eff[ce_i], fail)) {
-                                    return;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    const post_h = canonicalStateHash(alloc, &machine, &w) catch |err| {
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
-                        return;
-                    };
-                    const todo = dedup.reservePost(shared_gpa, post_h, ends_here) catch |err| {
-                        fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
-                        return;
-                    };
-                    if (self.streamSuffix(alloc, buffers, worker_body, worker_scratch, local, fail, snap.action_idx, post_h, o.seed, todo, &machine, &w, &machine_live, &world_live, rep_idx[ci], k, orig_eff, &end_rep_idx[ci], &end_rep_eff[ci]) == .fatal) {
-                        return;
-                    }
-                }
+                self.strike(&b, snap, slot, &fault) catch |err| return fail.record(&self.stop_at, fault, err);
             }
-
-            // Stage 2: run `ensureStarted` + action retry once per unique chunk pre-state, then stream unseen suffixes.
-            var pit = pre_map.valueIterator();
-            while (pit.next()) |b| {
-                if (b.rep_idx >= self.stop_at.load(.acquire)) continue;
-                const pre_todo = dedup.reservePre(shared_gpa, b.pre_h, b.ends_mask) catch |err| {
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
-                    return;
+            defer b.retries.clearRetainingCapacity();
+            for (b.retries.items, 0..) |*r, i| {
+                self.retry(&b, r) catch |err| {
+                    for (b.retries.items[i + 1 ..]) |*left| left.snap.deinit(alloc);
+                    return fail.record(&self.stop_at, r.fault, err);
                 };
-                if (pre_todo == 0) continue;
-
-                var o = base_o;
-                o.seed = b.seed;
-
-                var machine: SimSys = undefined;
-                var w: World = undefined;
-                takeWorldFromSnapshot(alloc, &b.snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w);
-                b.consumed = true;
-                var machine_live = true;
-                defer if (machine_live) machine.deinit();
-                var world_live = true;
-                defer if (world_live) w.deinit();
-
-                w.runFromRetry(self.opts.history[snap.action_idx], b.tries, b.is_made, b.made) catch {};
-                if (w.violation) |v| {
-                    add(local, &w.stats);
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], v, null);
-                    continue;
-                }
-
-                const post_h = canonicalStateHash(alloc, &machine, &w) catch |err| {
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
-                    return;
-                };
-                const todo = dedup.recordPreAndReservePost(shared_gpa, b.pre_h, post_h, pre_todo) catch |err| {
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
-                    return;
-                };
-                if (self.streamSuffix(alloc, buffers, worker_body, worker_scratch, local, fail, snap.action_idx, post_h, b.seed, todo, &machine, &w, &machine_live, &world_live, b.rep_idx, b.rep_k, b.rep_eff, &b.end_rep_idx, &b.end_rep_eff) == .fatal) {
-                    return;
-                }
             }
         }
     }
 
-    fn finishReport(self: *const SweepJob, fails: []const SweepWorkerFail) !?Violation {
-        var best_idx: usize = std.math.maxInt(usize);
-        var best_worker: ?usize = null;
-        for (fails, 0..) |*f, i| {
-            if ((f.err != null or f.v != null) and f.fail_idx < best_idx) {
-                best_idx = f.fail_idx;
-                best_worker = i;
+    /// Strikes the call of `slot` with every effect that differs there, and walks on from each
+    /// state it leaves; an action stopped waits in `retries`. `fault` is the one being struck.
+    fn strike(self: *SweepJob, b: *Bench, snap: *ActionSnapshot, slot: usize, fault: *usize) !void {
+        const alloc = b.alloc;
+        const k: u64 = 1 + @as(u64, @intCast(slot)) * self.stride;
+        const meta = self.snapshots.call_meta[@intCast(k - 1)];
+        // Of the effects that act alike on this call, the first stands for all.
+        var first_of: [sweep_effects.len]?usize = @splat(null);
+        for (sweep_effects, 0..) |eff, i| {
+            const c = @backingInt(canonicalEffect(meta, eff));
+            if (first_of[c] == null) first_of[c] = slot * sweep_effects.len + i;
+        }
+
+        var forked: [sweep_effects.len]bool = @splat(false);
+        for (sweep_effects, 0..) |effect, c| {
+            if (forked[c]) continue;
+            fault.* = first_of[c] orelse continue;
+            if (fault.* >= self.stop_at.load(.acquire)) continue;
+
+            var machine = try snap.machine.clone(alloc);
+            defer machine.deinit();
+            machine.prng = .init(self.opts.seed *% 7919 +% k);
+            var w: World = undefined;
+            try restoreWorldFromSnapshot(alloc, snap, b.opts, &self.shared_forms, &self.shared_matchers, b.body, b.scratch, &machine, &w);
+            defer w.deinit();
+
+            const fork_torn = tornActsAsPreCrash(meta) and first_of[@backingInt(sim_sys.Effect.torn)] != null;
+            var pre_crash_machine: SimSys = undefined;
+            var pre_crash_armed = false;
+            if (effect == .crash and meta.pending_len > 0 and
+                (fork_torn or
+                    first_of[@backingInt(sim_sys.Effect.crash_partial)] != null or
+                    first_of[@backingInt(sim_sys.Effect.crash_zero_fill)] != null or
+                    first_of[@backingInt(sim_sys.Effect.crash_out_of_order)] != null))
+            {
+                machine.crash_fork = &pre_crash_machine;
+                pre_crash_armed = true;
+            }
+
+            machine.fault = .{ .at = k + snap.harness_calls, .effect = effect };
+            var gate: World.PreStartGate = .{};
+            defer gate.deinit();
+            const ran = w.runWithPreGate(self.opts.history[snap.action_idx], &gate);
+            const fork_captured = pre_crash_armed and machine.crash_fork == null;
+            machine.crash_fork = null;
+            defer if (fork_captured) pre_crash_machine.deinit();
+            if (machine.fault != null) return error.FaultNotStruck;
+            b.stats.runs += 1;
+            b.stats.faults_struck += 1;
+
+            if (w.violation) |v| {
+                add(b.stats, &w.stats);
+                try self.violated(fault.*, .{ .from = .{ .fault = fault.* }, .end = null, .v = v });
+                continue;
+            }
+            try ran;
+            if (!gate.paused) {
+                try self.walk(b, fault.*, .{ .fault = fault.* }, snap.action_idx + 1, &machine, &w);
+                continue;
+            }
+
+            const struck_stats = w.stats;
+            add(b.stats, &struck_stats);
+            try self.keepRetry(b, fault.*, snap.action_idx, &machine, &w, &gate);
+            if (!fork_captured or w.proc != null or machine.fds.count() != 0) continue;
+            if (self.opts.planted == .values_swapped and gate.pre_plant_kc == null) continue;
+            for ([_]sim_sys.Effect{ .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order }) |variant| {
+                if (variant == .torn and !fork_torn) continue;
+                fault.* = first_of[@backingInt(variant)] orelse continue;
+                if (fault.* >= self.stop_at.load(.acquire)) continue;
+                forked[@backingInt(variant)] = true;
+
+                var cm = try pre_crash_machine.clone(alloc);
+                defer cm.deinit();
+                switch (variant) {
+                    .torn => cm.crashKeeping(cm.pending.items.len, 0),
+                    .crash_partial => cm.crashTorn(),
+                    .crash_zero_fill => cm.crashZeroFill(),
+                    .crash_out_of_order => cm.crashOutOfOrder(cm.prng.random()),
+                    else => unreachable,
+                }
+                cm.restart();
+                cm.fds.clearRetainingCapacity();
+                cm.bad_closes = machine.bad_closes;
+                cm.next_fd = machine.next_fd;
+
+                // The world stops on this machine as `World.afterStop` stops it on its own, and is
+                // put back after.
+                w.machine = &cm;
+                defer w.machine = &machine;
+                var held_kc: ?keychain.Memory = if (gate.pre_plant_kc) |*kc| try kc.clone(alloc) else null;
+                if (held_kc) |*kc| std.mem.swap(keychain.Memory, &w.kc, kc);
+                defer if (held_kc) |*kc| {
+                    std.mem.swap(keychain.Memory, &w.kc, kc);
+                    kc.deinit();
+                };
+                w.plantAfterStop();
+
+                b.stats.runs += 1;
+                b.stats.faults_struck += 1;
+                add(b.stats, &struck_stats);
+                try self.keepRetry(b, fault.*, snap.action_idx, &cm, &w, &gate);
             }
         }
-        if (best_worker) |bi| {
-            const f = &fails[bi];
-            if (f.err) |err| {
-                if (f.fail_k != 0 and self.opts.planted == .none) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ f.fail_k, self.total, f.fail_effect, err });
-                return err;
-            }
-            if (f.v) |v| {
-                if (self.opts.planted == .none) std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ f.fail_k, self.total, f.fail_effect, f.fail_end, v.property, v.step, v.text() });
-                return v;
-            }
+    }
+
+    /// Starts the process again and does the action a fault stopped, then walks on.
+    fn retry(self: *SweepJob, b: *Bench, r: *Retry) !void {
+        var machine: SimSys = undefined;
+        var w: World = undefined;
+        takeWorldFromSnapshot(b.alloc, &r.snap, b.opts, &self.shared_forms, &self.shared_matchers, b.body, &machine, &w);
+        defer machine.deinit();
+        defer w.deinit();
+        reseed(&machine, r.key.h);
+        const ran = w.runFromRetry(self.opts.history[r.snap.action_idx], r.tries, r.is_made, r.made);
+        if (w.violation) |v| {
+            add(b.stats, &w.stats);
+            return self.violated(r.fault, .{ .from = .{ .node = r.key }, .end = null, .v = v });
         }
-        for (fails) |*f| {
-            if (f.err) |err| return err;
+        try ran;
+        try self.walk(b, r.fault, .{ .node = r.key }, r.snap.action_idx + 1, &machine, &w);
+    }
+
+    fn failed(self: *SweepJob) bool {
+        return self.stop_at.load(.acquire) != std.math.maxInt(usize);
+    }
+
+    fn finishReport(self: *SweepJob, fails: []const SweepWorkerFail) !?Violation {
+        var first: SweepWorkerFail = .{};
+        for (fails) |f| {
+            if (f.err != null and (first.err == null or f.idx < first.idx)) first = f;
         }
-        return null;
+        const tell = self.opts.planted == .none;
+        if (first.err) |err| {
+            if (tell) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ self.callOf(first.idx), self.total, sweep_effects[first.idx % sweep_effects.len], err });
+            return err;
+        }
+        const e = try self.walks.earliest(self.gpa) orelse return null;
+        if (tell) {
+            std.debug.print("call {d} of {d}, {t}", .{ self.callOf(e.fault), self.total, sweep_effects[e.fault % sweep_effects.len] });
+            if (e.end) |end| {
+                if (sweep_ends[end]) |crash| std.debug.print(", then {t}", .{crash}) else std.debug.print(", then a clean stop", .{});
+            }
+            std.debug.print(": {t} at step {d}: {s}\n", .{ e.v.property, e.v.step, e.v.text() });
+        }
+        return e.v;
+    }
+
+    fn callOf(self: *const SweepJob, fault: usize) u64 {
+        return 1 + @as(u64, @intCast(fault / sweep_effects.len)) * self.stride;
     }
 };
 
@@ -4994,11 +4734,16 @@ const SweepJob = struct {
 /// cleanly. Every fault must strike its call. Worker-shared allocations against `gpa` are
 /// synchronized internally via `SyncAllocator`, so `gpa` need not be thread-safe.
 pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violation {
+    return sweepWith(gpa, opts, stride, workers_max, stats);
+}
+
+/// `sweep`, on at most `workers` threads: what it runs and what it finds are the same for any.
+fn sweepWith(gpa: Allocator, opts: Options, stride: u64, workers: usize, stats: *Stats) !?Violation {
     const job = try SweepJob.create(gpa, opts, stride);
     defer job.destroy();
     if (job.total == 0) return null;
 
-    const n_workers = workerCount(job.chunks.len);
+    const n_workers = @min(workers, workerCount(job.chunks.len));
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
         local: Stats = .{},
@@ -5006,23 +4751,23 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
 
         fn run(self: *@This(), j: *SweepJob) void {
             const pool = PoolAllocator.createOnHeap(self.dbg.allocator()) catch |err| {
-                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                self.fail.record(&j.stop_at, 0, err);
                 return;
             };
             defer pool.destroyOnHeap();
             const alloc = pool.allocator();
             const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
-                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                self.fail.record(&j.stop_at, 0, err);
                 return;
             };
             defer buffers.deinit(alloc);
             const worker_body = alloc.create([api.body_size_max]u8) catch |err| {
-                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                self.fail.record(&j.stop_at, 0, err);
                 return;
             };
             defer alloc.destroy(worker_body);
             const worker_scratch = WorkerScratch.init(alloc) catch |err| {
-                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                self.fail.record(&j.stop_at, 0, err);
                 return;
             };
             defer worker_scratch.deinit(alloc);
@@ -5836,14 +5581,14 @@ pub fn main(init: std.process.Init) !void {
 
             if (!ctx.sweep_abort.load(.acquire)) {
                 ctx.job1.runWorker(alloc, buffers, worker_body, worker_scratch, &self.local, &self.fail1);
-                if (self.fail1.err != null or self.fail1.v != null) {
+                if (ctx.job1.failed()) {
                     ctx.sweep_abort.store(true, .release);
                 }
             }
 
             if (!ctx.sweep_abort.load(.acquire)) {
                 ctx.job2.runWorker(alloc, buffers, worker_body, worker_scratch, &self.local, &self.fail2);
-                if (self.fail2.err != null or self.fail2.v != null) {
+                if (ctx.job2.failed()) {
                     ctx.sweep_abort.store(true, .release);
                 }
             }
@@ -5927,6 +5672,8 @@ pub fn main(init: std.process.Init) !void {
         if (s.t_err) |err| return err;
     }
     if (leaked) return error.MemoryLeak;
+    // A failure stops the workers wherever they are: the counts of such a run say nothing.
+    if (failed) std.process.exit(1);
     std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} import lines checked, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.imports_checked, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
@@ -5935,7 +5682,6 @@ pub fn main(init: std.process.Init) !void {
         stats.bytes_scanned,   stats.stops_before_lines, stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry,
         stats.lines_compared,
     });
-    if (failed) std.process.exit(1);
 }
 
 fn usage() noreturn {
@@ -6806,6 +6552,33 @@ test "sweep exercises fast paths and catches every post-stop planted fault by it
     }
     if (first_err) |err| return err;
     if (leaked) return error.MemoryLeak;
+}
+
+test "a sweep runs the same histories and finds the same violation on one thread as on many" {
+    const histories = [_]struct { opts: Options, stride: u64 }{
+        .{ .opts = .{ .seed = 2 }, .stride = 41 },
+        .{ .opts = .{ .seed = 2, .history = &ports_scenario }, .stride = 11 },
+    };
+    for (histories) |h| {
+        var alone: Stats = .{};
+        try expectNone(try sweepWith(testing.allocator, h.opts, h.stride, 1, &alone));
+        for ([_]usize{ 2, 5, workers_max }) |workers| {
+            var many: Stats = .{};
+            try expectNone(try sweepWith(testing.allocator, h.opts, h.stride, workers, &many));
+            try testing.expectEqualDeep(alone, many);
+        }
+    }
+    for ([_]Property{ .record_verifies, .descriptors_closed, .receipts_follow_lineage }) |property| {
+        const opts: Options = .{ .seed = 2, .planted = plants.get(property) };
+        var stats: Stats = .{};
+        const alone = (try sweepWith(testing.allocator, opts, 41, 1, &stats)) orelse return error.TestUnexpectedResult;
+        for (0..3) |_| {
+            const many = (try sweepWith(testing.allocator, opts, 41, workers_max, &stats)) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(alone.property, many.property);
+            try testing.expectEqual(alone.step, many.step);
+            try testing.expectEqualStrings(alone.text(), many.text());
+        }
+    }
 }
 
 test "sweep preserves World.rng across snapshots on probabilistic histories" {
