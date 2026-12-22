@@ -97,6 +97,9 @@ pub fn Reader(comptime Sink: type) type {
         key_hash: [256]u8,
         /// Whether a string's pieces are under way, so that the next piece is not its first.
         in_string: bool = false,
+        /// The first rule whose event and path match the string under way: every piece of it lies
+        /// at one path, so the rules before are passed over from its second piece on.
+        string_rule: usize = 0,
         /// A string is complete only if the scratch received each piece once in order.
         string_piece_idx: u64 = 0,
         scratch_next_piece: u64 = 0,
@@ -139,6 +142,7 @@ pub fn Reader(comptime Sink: type) type {
                 if (self.key_hash[slot] == 0) self.key_hash[slot] = @intCast(k);
             }
             self.in_string = false;
+            self.string_rule = s.rules.end();
             self.string_piece_idx = 0;
             self.scratch_next_piece = 0;
             self.scratch_ok = false;
@@ -256,9 +260,16 @@ pub fn Reader(comptime Sink: type) type {
             if (self.event_last_mask[@backingInt(ev)] & last_bit == 0) return;
             const p = self.prog;
             const s = self.side;
-            for (p.rules[s.rules.from..s.rules.end()]) |rule| {
+            const goes_on = !ctx.first and switch (v) {
+                .string => true,
+                .begin, .end, .number, .bool, .null => false,
+            };
+            const from = if (goes_on) self.string_rule else s.rules.from;
+            if (ctx.first) self.string_rule = s.rules.end();
+            for (p.rules[from..s.rules.end()], from..) |rule, ri| {
                 if (rule.events & ev.bit() == 0) continue;
                 if (!self.anyPattern(rule.pats, &ctx)) continue;
+                if (ctx.first) self.string_rule = @min(self.string_rule, ri);
                 if (rule.guard) |g| {
                     if (!self.cond(g, &ctx)) continue;
                 }
