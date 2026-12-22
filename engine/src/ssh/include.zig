@@ -370,13 +370,16 @@ fn takesPlaceOf(item: []const u8, name: []const u8) bool {
     return globMatch(item, name);
 }
 
-/// The words of a settings line, split at spaces, tabs and `=`, with the quotes taken off.
+/// The words of a settings line, split at spaces, tabs and `=`, with the quotes taken off, up to
+/// its comment: a `#` after a space or a tab, where a word would start.
 const LineWords = struct {
     rest: []const u8,
 
     fn next(self: *LineWords) ?[]const u8 {
         const trimmed = std.mem.trimStart(u8, self.rest, " \t=");
         if (trimmed.len == 0) return null;
+        const passed = self.rest[0 .. self.rest.len - trimmed.len];
+        if (trimmed[0] == '#' and passed.len > 0 and passed[passed.len - 1] != '=') return null;
         if (trimmed[0] == '"') {
             const close = std.mem.indexOfScalarPos(u8, trimmed, 1, '"') orelse trimmed.len;
             self.rest = if (close < trimmed.len) trimmed[close + 1 ..] else "";
@@ -691,6 +694,7 @@ pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, da
 }
 
 const testing = std.testing;
+const effective = @import("effective.zig");
 const testdir = @import("io").testdir;
 
 const inc = "/Users/me/Library/Application Support/Ravine/ssh/ravine.conf";
@@ -777,6 +781,42 @@ test "a Host line that leaves a name out with a negated pattern takes no place o
         .{ "Host *.devbox !api.devbox\nHost api.devbox\n", 0 },
         .{ "Host *.devbox !other.devbox\n", 0 },
     }) |case| try testing.expectEqual(case[1], findCollision(case[0], &names_of));
+}
+
+test "a Host or Match line takes the place of a computer exactly when ssh applies it to it" {
+    var td = try testdir.make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const config = try sys.pathZ(&path_buf, "{s}/config", .{td.path()});
+    for ([_][]const u8{
+        "Host *.devbox",
+        "Host *.devbox !api.devbox",
+        // A comment starts where a word would, and says nothing.
+        "Host *.devbox # leave !api.devbox for later",
+        "Host *.devbox #!api.devbox",
+        "Host web.devbox # api.devbox",
+        "Host web.devbox #api.devbox",
+        "Host *.devbox\t# !api.devbox",
+        // In a word or in quotes, `#` is one of its letters.
+        "Host a#b api.devbox",
+        "Host \"a\"#b api.devbox",
+        "Host \"# a\" api.devbox",
+        "Host *.devbox \"#\" !api.devbox",
+        "Match host *.devbox # !api.devbox",
+        "Match originalhost web.devbox # host api.devbox",
+        "Match host *.devbox,!api.devbox",
+    }) |line| {
+        var text_buf: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "{s}\n  User applied\n", .{line});
+        try writeFile(config, text, 0o600);
+        var out: [16384]u8 = undefined;
+        const said = try effective.run(testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config, "api.devbox" });
+        const applied = std.mem.indexOf(u8, said, "\nuser applied\n") != null;
+        testing.expectEqual(applied, findCollision(text, &.{"api.devbox"}) != null) catch |err| {
+            std.debug.print("ssh applies `{s}`: {}\n", .{ line, applied });
+            return err;
+        };
+    }
 }
 
 test "the line is found first only when no other setting stands before it" {
