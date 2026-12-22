@@ -402,6 +402,13 @@ pub const DiskTap = struct {
         return l.seq > older_seq and l.seq < settled;
     }
 
+    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or
+    /// one it says itself.
+    pub fn saysMissing(t: *const DiskTap, l: *const Line) bool {
+        if (std.mem.eql(u8, l.kind, "disk_gap")) return fromOutside(l, "disk_tap");
+        return t.gapOf(l) != null;
+    }
+
     fn gapOf(t: *const DiskTap, l: *const Line) ?*const Gap {
         if (!std.mem.eql(u8, l.kind, "gap") or !fromOutside(l, "recorder")) return null;
         const i = std.sort.binarySearch(Gap, t.gaps.items, l.seq, struct {

@@ -7,6 +7,8 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const drivers = @import("drivers");
+const receipts = @import("receipts");
+const recorder = @import("recorder");
 const loop = @import("loop");
 const client = @import("client");
 const support = @import("support");
@@ -477,6 +479,411 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
         }
     }
     try expectRefused(&b, .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(9), .after = null } } }, .unknown_checkpoint);
+}
+
+/// What the engine says of the files that differ between checkpoints `from` and `to` of
+/// `computer`: what is missing of them first, then the inodes of the files added.
+const Told = struct {
+    gaps: []const []const u8,
+    added: []const u64,
+
+    fn of(b: *Bench, arena: std.mem.Allocator, computer: u64, from: u64, to: u64) !Told {
+        const d: api.Diff = .{ .computer = @fromBackingInt(computer), .from = @fromBackingInt(from), .to = @fromBackingInt(to), .after = null };
+        // Another reading of the same diff, left at its first page.
+        var left = client.Pages(.checkpoints_diff).init(b.reads.?, d);
+        defer left.deinit();
+        _ = try left.next();
+        var gaps: std.ArrayList([]const u8) = .empty;
+        switch (try client.diffGaps(b.reads.?, &d)) {
+            .ok => |found| for (found.?.facts.constSlice()) |*f| {
+                try testing.expectEqual(api.FactKind.gap, f.kind);
+                try gaps.append(arena, try arena.dupe(u8, f.text.slice()));
+            },
+            .refused => return error.TestUnexpectedResult,
+        }
+        var added: std.ArrayList(u64) = .empty;
+        var pages = client.Pages(.checkpoints_diff).init(b.reads.?, d);
+        defer pages.deinit();
+        while (try pages.next()) |got| for (got.ok.rows.constSlice()) |*row| {
+            try testing.expectEqual(api.DiffKind.added, row.kind);
+            const path = row.path.slice();
+            try added.append(arena, try std.fmt.parseInt(u64, path["<inode ".len .. path.len - 1], 10));
+        };
+        return .{ .gaps = gaps.items, .added = added.items };
+    }
+};
+
+/// While held, the link keeps the disk tap's lines, as when the recorder is behind.
+fn holdDisk(link: *rec.Link, held: bool) void {
+    link.mutex.lock();
+    link.streams[1].welcomed = !held;
+    link.mutex.unlock();
+    link.wake.signal();
+}
+
+fn diffDriver(b: *Bench) drivers.Driver {
+    var d = b.mock.driver();
+    d.supports_diff = true;
+    return d;
+}
+
+test "a checkpoint's diff and receipt hold the files it holds though their lines come after its own, say so until they come, and the next holds none of them" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-late", diffDriver(&b));
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.setupMain();
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true });
+    defer link.destroy();
+    link.diskAt(0);
+    try link.start();
+    try waitHeld(link, &.{.disk_tap});
+    link.diskAt(1);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+    try waitHeld(link, &.{.disk_tap});
+
+    // The recorder is behind: the helper holds the lines of these files while checkpoint 2 is
+    // taken, and its line is written.
+    holdDisk(link, true);
+    for (20..30) |ino| _ = link.diskEvent(diskFact(.create, ino, 1), null);
+    link.diskAt(2);
+    // Made after the moment, before the checkpoint's line.
+    _ = link.diskEvent(diskFact(.create, 40, 1), null);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = try api.Label.init("late") } } });
+    {
+        const told = try Told.of(&b, arena, main, 1, 2);
+        try testing.expectEqual(@as(usize, 0), told.added.len);
+        try testing.expectEqual(@as(usize, 1), told.gaps.len);
+        try testing.expectEqualStrings("{\"missing\":null,\"cause\":\"not_yet_recorded\"}", told.gaps[0]);
+    }
+    holdDisk(link, false);
+    try waitHeld(link, &.{.disk_tap});
+    const two = try Told.of(&b, arena, main, 1, 2);
+    try testing.expectEqualSlices(u64, &.{ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 }, two.added);
+    try testing.expectEqual(@as(usize, 0), two.gaps.len);
+    link.diskAt(3);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+    try waitHeld(link, &.{.disk_tap});
+    const three = try Told.of(&b, arena, main, 2, 3);
+    try testing.expectEqualSlices(u64, &.{40}, three.added);
+    try testing.expectEqual(@as(usize, 0), three.gaps.len);
+
+    // The receipt holds them too, and ends with the checkpoint's own line.
+    const r = try b.reads.?.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(2) } } });
+    defer gpa.destroy(r);
+    const receipt = switch (client.replyAs(.receipts_get, r)) {
+        .answer => |x| x,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 10), receipt.facts.len);
+    try testing.expectEqualStrings("Until checkpoint 2, late", receipt.summary.title.slice());
+}
+
+test "a helper from before its lines named checkpoints is cut as it was, and one updated between two checkpoints leaves out no file of either" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-updated", diffDriver(&b));
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.setupMain();
+    const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } };
+    {
+        const old = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200 });
+        defer old.destroy();
+        try old.start();
+        _ = old.diskEvent(diskFact(.create, 1, 1), null);
+        try waitHeld(old, &.{.disk_tap});
+        try b.call(create);
+        _ = old.diskEvent(diskFact(.create, 2, 1), null);
+        try waitHeld(old, &.{.disk_tap});
+        try b.call(create);
+        _ = old.diskEvent(diskFact(.create, 3, 1), null);
+        try waitHeld(old, &.{.disk_tap});
+    }
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true });
+    defer link.destroy();
+    link.diskAt(2);
+    _ = link.diskEvent(diskFact(.create, 4, 1), null);
+    link.diskAt(3);
+    _ = link.diskEvent(diskFact(.create, 5, 1), null);
+    try link.start();
+    try waitHeld(link, &.{.disk_tap});
+    try b.call(create);
+    link.diskAt(4);
+    try b.call(create);
+    try waitHeld(link, &.{.disk_tap});
+    for ([_][]const u64{ &.{2}, &.{ 3, 4 }, &.{5} }, 1..) |want, from| {
+        const told = try Told.of(&b, arena, main, from, from + 1);
+        try testing.expectEqualSlices(u64, want, told.added);
+        try testing.expectEqual(@as(usize, 0), told.gaps.len);
+    }
+}
+
+test "a file made after a moment whose mark found no room, and dropped before the mark, is said missing in the checkpoint that holds it" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-late-mark", diffDriver(&b));
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.setupMain();
+    const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } };
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 50, .entries_max = 8, .disk_moments = true });
+    defer link.destroy();
+    link.diskAt(0);
+    try link.start();
+    try waitHeld(link, &.{.disk_tap});
+    link.diskAt(1);
+    try b.call(create);
+    try waitHeld(link, &.{.disk_tap});
+    // The recorder is behind, and lines that keep room of their own fill the ring to its end.
+    holdDisk(link, true);
+    for (0..8) |_| _ = link.diskEvent(.{ .gap = .{ .reason = .journal } }, null);
+    link.diskAt(2);
+    _ = link.diskEvent(diskFact(.create, 20, 1), null);
+    try b.call(create);
+    holdDisk(link, false);
+    try waitHeld(link, &.{.disk_tap});
+    link.diskAt(3);
+    try b.call(create);
+    try waitHeld(link, &.{.disk_tap});
+    // The file is checkpoint 3's; its line took a number, and nothing else.
+    const told = try Told.of(&b, arena, main, 2, 3);
+    try testing.expectEqual(@as(usize, 0), told.added.len);
+    try testing.expectEqual(@as(usize, 1), told.gaps.len);
+    try testing.expect(std.mem.endsWith(u8, told.gaps[0], "\"missing\":1}"));
+}
+
+/// A computer whose files, checkpoints and helpers are made at random, its helper's link and the
+/// engine being the real ones, held after each step to what each checkpoint holds.
+const History = struct {
+    const Files = std.StaticBitSet(512);
+    const cps_max = 40;
+
+    b: *Bench,
+    computer: u64,
+    random: std.Random,
+    link: ?*rec.Link = null,
+    held_back: bool = false,
+    /// The files on the disk, each made once, by inode.
+    disk: Files = .empty,
+    made: usize = 0,
+    /// The newest checkpoint the disk's store holds, and the one the computer is at.
+    newest: u64 = 0,
+    at: u64 = 0,
+    /// What each checkpoint holds, and the one it was taken after.
+    holds: [cps_max]Files = @splat(.empty),
+    parent: [cps_max]u64 = @splat(0),
+    taken: usize = 0,
+    /// A helper died, or a line found no room: a gap may be said.
+    lost: bool = false,
+
+    fn start(h: *History) !void {
+        // Room for few lines, so that a held link fills it.
+        h.link = try rec.Link.create(gpa, h.b.tmp.path(), h.computer, .{ .retry_ms = 5, .heartbeat_ms = 20, .entries_max = 12, .disk_moments = true });
+        h.link.?.diskAt(h.newest);
+        try h.link.?.start();
+        // The computer boots: its count is open long before it takes a checkpoint.
+        try waitHeld(h.link.?, &.{.disk_tap});
+    }
+
+    fn hold(h: *History, on: bool) void {
+        holdDisk(h.link.?, on);
+        h.held_back = on;
+    }
+
+    fn stop(h: *History, how: enum { clean, killed }) !void {
+        const link = h.link orelse return;
+        switch (how) {
+            .clean => {
+                h.hold(false);
+                try waitHeld(link, &.{.disk_tap});
+            },
+            .killed => {
+                link.opts.end_wait_ms = 0;
+                h.lost = true;
+            },
+        }
+        h.lost = h.lost or link.snapshot(.disk_tap).dropped > 0;
+        link.destroy();
+        h.link = null;
+        h.held_back = false;
+    }
+
+    /// The connection ends with the helper alive: the recorder ends its counts, and the lines it
+    /// did not acknowledge, some of which it holds, come again in new ones.
+    fn cutLink(h: *History) void {
+        const link = h.link orelse return;
+        h.lost = true;
+        _ = std.c.shutdown(link.fd, std.c.SHUT.RDWR);
+    }
+
+    /// A file made: the store's newest checkpoint is told with it, as the hook does.
+    fn make(h: *History) void {
+        const link = h.link orelse return;
+        if (h.made == Files.bit_length) return;
+        link.diskAt(h.newest);
+        _ = link.diskEvent(diskFact(.create, h.made, 1), null);
+        h.disk.set(h.made);
+        h.made += 1;
+        h.lost = h.lost or link.snapshot(.disk_tap).dropped > 0;
+    }
+
+    fn moment(h: *History) u64 {
+        const id = h.taken + 1;
+        h.holds[id] = h.disk;
+        h.parent[id] = h.at;
+        h.newest = id;
+        return id;
+    }
+
+    fn checkpoint(h: *History) !void {
+        if (h.taken + 1 == cps_max) return;
+        const id = h.moment();
+        // Files made after the moment come before the mark is asked for, or after.
+        for (0..h.random.uintLessThan(usize, 3)) |_| h.make();
+        if (h.link) |l| l.diskAt(id);
+        for (0..h.random.uintLessThan(usize, 3)) |_| h.make();
+        try h.b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(h.computer), .label = null } } });
+        h.taken += 1;
+        h.at = id;
+    }
+
+    /// The computer stops, its disk is saved, and it goes back to an older checkpoint.
+    fn restore(h: *History) !void {
+        if (h.taken == 0 or h.taken + 1 == cps_max) return;
+        try h.stop(if (h.random.boolean()) .clean else .killed);
+        const target = 1 + h.random.uintLessThan(u64, h.taken);
+        _ = h.moment();
+        h.taken += 1;
+        h.disk = h.holds[target];
+        h.at = target;
+        try h.b.call(.{ .checkpoints = .{ .restore = .{ .computer = @fromBackingInt(h.computer), .checkpoint = @fromBackingInt(target) } } });
+    }
+
+    fn step(h: *History) !void {
+        switch (h.random.uintLessThan(u8, 16)) {
+            0...6 => for (0..1 + h.random.uintLessThan(usize, 4)) |_| h.make(),
+            7, 8, 9 => try h.checkpoint(),
+            10, 11 => if (h.link != null) h.hold(!h.held_back),
+            12 => try h.stop(.clean),
+            13 => try h.stop(.killed),
+            14 => try h.restore(),
+            else => h.cutLink(),
+        }
+        if (h.link == null and h.random.boolean()) try h.start();
+    }
+
+    /// Each receipt the engine exports, which reads a part of the record, is the one the receipts
+    /// module cuts out of the whole of it.
+    fn checkReceipts(h: *History, arena: std.mem.Allocator) !void {
+        const lines = try receipts.parseLines(arena, try h.b.record(arena, h.computer));
+        const all = try receipts.causalMarks(arena, lines);
+        try testing.expectEqual(h.taken, all.len);
+        var name_buf: [24]u8 = undefined;
+        for (all) |c| {
+            const r = try receipts.receiptAlong(arena, recorder.scopeName(&name_buf, h.computer), lines, all, null, c.mark.checkpoint);
+            const got = try h.b.reads.?.read(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(c.mark.checkpoint) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+            defer got.deinit(gpa);
+            try testing.expectEqualStrings(try receipts.render(arena, &r, .markdown, true, true), got.bytes);
+        }
+    }
+
+    /// Every checkpoint's diff with its parent claims only files it holds and its parent does
+    /// not, and says a gap when it leaves one out; settled, with nothing lost, it says none.
+    fn check(h: *History, arena: std.mem.Allocator, settled: bool) !void {
+        // Lines still come for the newest alone; at the end, every one is held to it.
+        const from = if (settled) 1 else @max(1, h.taken -| 1);
+        for (from..h.taken + 1) |id| {
+            if (h.parent[id] == 0) continue;
+            const told = try Told.of(h.b, arena, h.computer, h.parent[id], id);
+            var missing = h.holds[id].differenceWith(h.holds[h.parent[id]]);
+            for (told.added) |ino| {
+                if (!missing.isSet(ino)) {
+                    std.debug.print("checkpoint {d} after {d}: its diff has file {d}, which is not of its span or is there twice\n", .{ id, h.parent[id], ino });
+                    return error.TestUnexpectedResult;
+                }
+                missing.unset(ino);
+            }
+            if (missing.count() > 0 and told.gaps.len == 0) {
+                std.debug.print("checkpoint {d} after {d}: its diff leaves out {d} files and says nothing\n", .{ id, h.parent[id], missing.count() });
+                return error.TestUnexpectedResult;
+            }
+            if (settled and !h.lost and told.gaps.len > 0) {
+                std.debug.print("checkpoint {d} after {d}: nothing was lost and its diff says {s}\n", .{ id, h.parent[id], told.gaps[0] });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+};
+
+test "random files, checkpoints, restores, helpers killed, links cut and a recorder behind: a diff never claims a file of another span, and never leaves one out without a word" {
+    for (0..4) |seed| {
+        var name_buf: [32]u8 = undefined;
+        var b: Bench = .{ .tmp = undefined };
+        try b.start(try std.fmt.bufPrint(&name_buf, "record-moments-{d}", .{seed}), diffDriver(&b));
+        defer b.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var h: History = .{ .b = &b, .computer = try b.setupMain(), .random = prng.random() };
+        defer if (h.link) |l| l.destroy();
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        try h.start();
+        for (0..40) |_| {
+            try h.step();
+            _ = arena_state.reset(.retain_capacity);
+            try h.check(arena_state.allocator(), false);
+        }
+        if (h.link == null) try h.start();
+        h.hold(false);
+        try waitHeld(h.link.?, &.{.disk_tap});
+        try h.check(arena_state.allocator(), true);
+        try h.checkReceipts(arena_state.allocator());
+    }
+}
+
+test "a fork's diff from the checkpoint it was made of holds its files whose lines come late, and none of its parent's later ones" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-fork-late", diffDriver(&b));
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const main = try b.setupMain();
+    const opts: rec.Options = .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true };
+    const parent = try rec.Link.create(gpa, b.tmp.path(), main, opts);
+    defer parent.destroy();
+    parent.diskAt(0);
+    _ = parent.diskEvent(diskFact(.create, 1, 1), null);
+    try parent.start();
+    parent.diskAt(1);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+    _ = parent.diskEvent(diskFact(.create, 2, 1), null);
+    try waitHeld(parent, &.{.disk_tap});
+    const made = try b.calls.?.call(&.{ .checkpoints = .{ .fork = .{ .computer = @fromBackingInt(main), .checkpoint = @fromBackingInt(1), .name = try api.ComputerName.init("fork") } } });
+    try support.waitIdle(b.tmp.path());
+    const fork = @backingInt(made.accepted.computer.computer);
+    // A fork's disk has no checkpoint of its own.
+    const link = try rec.Link.create(gpa, b.tmp.path(), fork, opts);
+    defer link.destroy();
+    link.diskAt(0);
+    try link.start();
+    try waitHeld(link, &.{.disk_tap});
+    holdDisk(link, true);
+    _ = link.diskEvent(diskFact(.create, 3, 1), null);
+    link.diskAt(2);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(fork), .label = null } } });
+    const early = try Told.of(&b, arena_state.allocator(), fork, 1, 2);
+    try testing.expectEqual(@as(usize, 0), early.added.len);
+    try testing.expectEqual(@as(usize, 1), early.gaps.len);
+    holdDisk(link, false);
+    try waitHeld(link, &.{.disk_tap});
+    const told = try Told.of(&b, arena_state.allocator(), fork, 1, 2);
+    try testing.expectEqualSlices(u64, &.{3}, told.added);
+    try testing.expectEqual(@as(usize, 0), told.gaps.len);
 }
 
 test "an engine whose record socket cannot be made does not start, and leaves no socket of its callers behind" {

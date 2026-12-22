@@ -2815,7 +2815,7 @@ test "every value of the protocol the command prints holds to the schema --llms 
     defer manifest.deinit();
     inline for (comptime std.enums.values(table.Action)) |action| {
         const T = table.Line(action);
-        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != table.ExtensionsLine and T != table.PanelLine and T != table.ImportLine and T != engine.core.projection.Projection;
+        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != table.ExtensionsLine and T != table.PanelLine and T != table.ImportLine and T != table.DiffLine and T != engine.core.projection.Projection;
         if (printed_whole) {
             inline for (.{ false, true }) |alt| {
                 const v = try gpa.create(T);
@@ -2844,6 +2844,25 @@ test "every value of the protocol the command prints holds to the schema --llms 
         }
         const schema = (try manifest.action("computers", name)).get("output").?.object.get("line").?;
         const odd = try std.json.parseFromSlice(Value, gpa, "{\"v\":" ++ form_v ++ ",\"computer\":1,\"op\":2,\"outcome\":{\"kind\":\"maybe\"}}", .{});
+        defer odd.deinit();
+        try testing.expect(violation(schema, odd.value) != null);
+    }
+    // A diff's lines: a file that differs, or a gap, each as itself; one that is neither does not
+    // hold.
+    inline for (.{ api.DiffRow, api.Fact }) |T| {
+        inline for (.{ false, true }) |alt| {
+            const v = try gpa.create(T);
+            defer gpa.destroy(v);
+            sample(T, v, alt);
+            var lines: std.Io.Writer.Allocating = .init(gpa);
+            defer lines.deinit();
+            try command.jsonl.line(&lines.writer, T, v);
+            try manifest.expectLinesHold("checkpoints", "diff", lines.written());
+        }
+    }
+    {
+        const schema = (try manifest.action("checkpoints", "diff")).get("output").?.object.get("line").?;
+        const odd = try std.json.parseFromSlice(Value, gpa, "{\"v\":" ++ form_v ++ ",\"kind\":\"gap\",\"path\":\"/a\"}", .{});
         defer odd.deinit();
         try testing.expect(violation(schema, odd.value) != null);
     }
@@ -6693,4 +6712,82 @@ test "ravine ssh-install installs single ravine.conf Include and refuses symlink
     try testing.expectEqualStrings("", refused.out);
     try expectHolds(refused.err, "symlink");
     try expectHolds(refused.err, std.mem.trimEnd(u8, want_line, "\n"));
+}
+
+/// A line's fields after its kind, as the JSON object given.
+const RawFields = struct {
+    raw: []const u8,
+
+    pub fn writeFields(self: RawFields, jw: *io.json.Stringify) io.json.Error!void {
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, self.raw, .{}) catch return error.WriteFailed;
+        defer parsed.deinit();
+        var it = parsed.value.object.iterator();
+        while (it.next()) |kv| {
+            try jw.objectField(kv.key_ptr.*);
+            try jw.write(kv.value_ptr.*);
+        }
+    }
+};
+
+test "checkpoints diff says what the record is missing of its files, in its text and in its JSON" {
+    var tmp = try support.TmpDir.make("command-diff-gaps");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var drv = mock.driver();
+    drv.supports_diff = true;
+    const opts: @import("loop").Options = .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys };
+    var history: api.HistoryId = undefined;
+    {
+        const r = try support.Running.start(gpa, opts);
+        defer r.stop(gpa) catch {};
+        const c = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer c.close();
+        _ = try c.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        try support.waitIdle(tmp.path());
+        _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+        try support.waitIdle(tmp.path());
+        history = c.history();
+    }
+    {
+        // What a flood leaves: one file, and a count of the lines that found no room.
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}/record/h{x:0>32}/c1", .{ tmp.path(), @backingInt(history) });
+        var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, 1);
+        defer scope.close();
+        const t = scope.last_time_ns.?;
+        const by_recorder: recorder.Source = .{ .outside_fact = .recorder };
+        const by_tap: recorder.Source = .{ .outside_fact = .disk_tap };
+        try scope.append(t, "mark", by_recorder, RawFields{ .raw = "{\"mark\":\"count_open\",\"count\":{\"id\":1,\"source\":{\"outside\":\"disk_tap\"}},\"process\":7,\"source_version\":1}" });
+        try scope.append(t, "file_change", by_tap, RawFields{ .raw = "{\"count\":{\"id\":1,\"n\":1},\"op\":\"create\",\"path\":\"/a\",\"size\":3}" });
+        try scope.append(t, "gap", by_recorder, RawFields{ .raw = "{\"count\":{\"id\":1},\"first\":2,\"missing\":1388}" });
+        try scope.append(t, "mark", by_recorder, RawFields{ .raw = "{\"mark\":\"count_end\",\"count\":{\"id\":1,\"n\":1389}}" });
+        try scope.commit();
+    }
+    const r = try support.Running.start(gpa, opts);
+    defer r.stop(gpa) catch {};
+    {
+        const c = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer c.close();
+        for (0..2) |_| {
+            _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+            try support.waitIdle(tmp.path());
+        }
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const said = try live.text("checkpoints", "diff", &.{ "1", "1", "2" });
+    try expectHolds(said, "/a");
+    try expectHolds(said, "Gaps, what the record is missing: files that differ may not be listed.");
+    try expectHolds(said, "\"missing\":1388");
+    const lines = try live.lines("checkpoints", "diff", &.{ "1", "1", "2" });
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings("gap", str(lines[0], "kind"));
+    try expectHolds(str(lines[0], "text"), "\"missing\":1388");
+    try testing.expectEqualStrings("/a", str(lines[1], "path"));
+    // A span with no gap says none.
+    try testing.expectEqualStrings("No file differs.\n", try live.text("checkpoints", "diff", &.{ "1", "2", "3" }));
+    try testing.expectEqual(@as(usize, 0), (try live.lines("checkpoints", "diff", &.{ "1", "2", "3" })).len);
 }

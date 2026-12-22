@@ -1611,7 +1611,8 @@ pub const Engine = struct {
         };
         switch (call_value.*) {
             .checkpoints => |q| switch (q) {
-                .diff => if (self.kept_diff) |*k| {
+                // The gaps of a diff are asked while another reading of it may be under way.
+                .diff => |d| if (d.after != api.diff_gaps) if (self.kept_diff) |*k| {
                     k.reader = c;
                 },
                 .list => {},
@@ -3085,6 +3086,68 @@ pub const Engine = struct {
         return .{ true, fold.size orelse base_size };
     }
 
+    /// The stretches of the record a diff reads: those up to where the ways to its two checkpoints
+    /// part, then those of each way.
+    const Between = struct { base: []const Piece, from: []const Piece, to: []const Piece };
+
+    fn piecesBetween(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, d: *const api.Diff) RecordError!Between {
+        const from_chain = try self.lineageOf(arena, loaded, d.computer, @backingInt(d.from));
+        const to_chain = try self.lineageOf(arena, loaded, d.computer, @backingInt(d.to));
+
+        var lca_len: usize = 0;
+        while (lca_len < from_chain.len and lca_len < to_chain.len and
+            from_chain[lca_len].computer_id == to_chain[lca_len].computer_id and
+            from_chain[lca_len].mark.checkpoint == to_chain[lca_len].mark.checkpoint)
+        {
+            lca_len += 1;
+        }
+        return .{
+            .base = try piecesForRange(arena, from_chain, 0, lca_len),
+            .from = try piecesForRange(arena, from_chain, lca_len, from_chain.len),
+            .to = try piecesForRange(arena, to_chain, lca_len, to_chain.len),
+        };
+    }
+
+    /// What the record is missing of the files that changed on the ways of a diff
+    /// (`api.diff_gaps`): that lines are still to come, then each gap of the disk tap, oldest
+    /// first, as a receipt says it.
+    fn diffGaps(self: *Engine, d: *const api.Diff) RecordError!Answered {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var loaded: Loaded = .{};
+        defer loaded.deinit(self.gpa);
+        const between = try self.piecesBetween(arena, &loaded, d);
+        const ways = [_][]const Piece{ between.from, between.to };
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
+
+        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = .{
+            .id = @fromBackingInt(@backingInt(d.to)),
+            .computer = d.computer,
+            .from = d.from,
+            .to = d.to,
+            .started_ns = 0,
+            .ended_ns = 0,
+            .title = .{},
+        }, .facts = .{} } } };
+        const out = &self.reply.read.receipts_get;
+        for (ways) |pieces| if (anyWaits(pieces)) {
+            putFact(out, .gap, receipts.waiting_text);
+            break;
+        };
+        for (ways) |pieces| {
+            var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.gaps) };
+            defer src.deinit();
+            while (try src.next()) |l| {
+                if (!pieces[src.piece].p.index.disk.saysMissing(l)) continue;
+                if (self.linesLeak(l[0..1])) return self.refuse(.not_allowed);
+                if (out.facts.isFull()) out.omitted_facts +|= 1 else putFact(out, .gap, try receipts.factText(arena, l, guarded));
+            }
+        }
+        return .reply;
+    }
+
     /// The rows of a diff a page of which was handed out and whose last was not, so that its next
     /// pages read no line again, kept while the client that reads them is connected. They are what
     /// the record held when its first page was read, so that every page is of one list; a first page
@@ -3120,8 +3183,11 @@ pub const Engine = struct {
     /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
     /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
     /// restore, reverse order, or across forks; `mvp-api-v3`). A first page reads the record;
-    /// those after it are read from the rows it made (`KeptDiff`).
+    /// those after it are read from the rows it made (`KeptDiff`). What the record is missing of
+    /// them is asked for apart (`api.diff_gaps`), while another reading may be under way: it leaves
+    /// the rows kept for that one alone.
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
+        if (d.after == api.diff_gaps) return self.diffGaps(d);
         const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
         if (!known) {
             self.dropKeptDiff();
@@ -3218,20 +3284,10 @@ pub const Engine = struct {
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
 
-        const from_chain = try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.from));
-        const to_chain = try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.to));
-
-        var lca_len: usize = 0;
-        while (lca_len < from_chain.len and lca_len < to_chain.len and
-            from_chain[lca_len].computer_id == to_chain[lca_len].computer_id and
-            from_chain[lca_len].mark.checkpoint == to_chain[lca_len].mark.checkpoint)
-        {
-            lca_len += 1;
-        }
-
-        const base_pieces = try piecesForRange(arena, from_chain, 0, lca_len);
-        const from_pieces = try piecesForRange(arena, from_chain, lca_len, from_chain.len);
-        const to_pieces = try piecesForRange(arena, to_chain, lca_len, to_chain.len);
+        const between = try self.piecesBetween(arena, &loaded, d);
+        const base_pieces = between.base;
+        const from_pieces = between.from;
+        const to_pieces = between.to;
 
         var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
         defer base_fold.deinit();
@@ -7285,12 +7341,61 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
     // Another client leaves: the pages go on. The one that reads them does: nothing is kept.
     try one.ask(e, peer_buf, null);
     try std.testing.expect(e.kept_diff != null);
+    // Nor does one that asks what the same diff is missing take them with it.
+    try other.ask(e, peer_buf, api.diff_gaps);
     try other.leave(e);
     try std.testing.expect(e.kept_diff != null);
     try one.ask(e, peer_buf, 48);
     try std.testing.expect(e.kept_diff != null);
     try one.leave(e);
     try std.testing.expect(e.kept_diff == null);
+}
+
+test "what a diff is missing is said while another reading of it is under way" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropKeptDiff();
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    const t = 1_800_000_000_000_000_000;
+    try scope.append(t, "mark", .{ .outside_fact = .recorder }, RawFields{ .text = "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=2" });
+    for (0..200) |i| {
+        var buf: [96]u8 = undefined;
+        try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.bufPrint(&buf, "count={{\"id\":9,\"n\":{d}}};op=\"create\";path=\"/f{d:0>3}\";since=1", .{ i + 1, i }) });
+    }
+    try scope.append(t, "gap", .{ .outside_fact = .recorder }, RawFields{ .text = "count={\"id\":9};after=200;missing=null;cause=\"source_died\"" });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+    const Asked = struct {
+        fn page(eng: *Engine, after: ?u32) !*const api.ReadReply {
+            const how = try eng.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } }, api.version);
+            try std.testing.expect(how == .reply);
+            return &eng.reply.read;
+        }
+    };
+    const next = (try Asked.page(e, null)).checkpoints_diff.next.?;
+    const kept = e.kept_diff.?.rows;
+    // The answer to what is missing is no page of rows, and takes none from the reading under way.
+    const missing = (try Asked.page(e, api.diff_gaps)).receipts_get.facts.constSlice();
+    try std.testing.expect(missing.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, missing[missing.len - 1].text.slice(), "\"cause\":\"source_died\"") != null);
+    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    const second = &(try Asked.page(e, next)).checkpoints_diff;
+    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    try std.testing.expectEqualStrings(kept[next].path, second.rows.constSlice()[0].path.slice());
 }
 
 /// The changes of a diff's test, each `op path`, with `old>new` for a rename, and the size after

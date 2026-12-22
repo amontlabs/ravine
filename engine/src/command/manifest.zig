@@ -324,7 +324,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.ImportLine) try writeImportLineSchema(jw) else if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else if (T == table.PanelLine) try writePanelLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.ImportLine) try writeImportLineSchema(jw) else if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else if (T == table.PanelLine) try writePanelLineSchema(jw) else if (T == table.DiffLine) try writeDiffLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -333,6 +333,16 @@ fn writeDefs(jw: *Stringify) Error!void {
 fn writeVersion(jw: *Stringify, version_of: u16) Error!void {
     try jw.objectField("v");
     try constObj(jw, version_of);
+}
+
+/// The schema of a line of `checkpoints diff`: a row or a gap, each as itself.
+fn writeDiffLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("oneOf");
+    try jw.beginArray();
+    inline for (@typeInfo(table.DiffLine).@"union".field_types) |F| try writeTypeSchema(jw, F, true);
+    try jw.endArray();
+    try jw.endObject();
 }
 
 /// The schema of a line of `extensions list` or `extensions inspect`: the engine's own object,

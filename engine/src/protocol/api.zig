@@ -933,7 +933,19 @@ pub const Detach = struct { secret: SecretId, computer: ComputerId };
 pub const CheckpointCreate = struct { computer: ComputerId, label: ?Label };
 pub const Restore = struct { computer: ComputerId, checkpoint: CheckpointId };
 pub const Fork = struct { computer: ComputerId, checkpoint: CheckpointId, name: ComputerName };
-pub const Diff = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId, after: ?u32 };
+pub const Diff = struct {
+    computer: ComputerId,
+    from: CheckpointId,
+    to: CheckpointId,
+    /// The rows to pass over, from the previous page; or `diff_gaps`.
+    after: ?u32,
+};
+/// As `Diff.after`: not a page of rows but what the record is missing of the span, answered as
+/// `receipts.get` answers, with facts of the kind `gap` alone, and how many more there are. An
+/// engine from before this was asked has no row so far on, and answers with a page of none.
+/// Asked before the rows: with none missing then, every line of the span has come, and rows read
+/// later are whole.
+pub const diff_gaps: u32 = std.math.maxInt(u32);
 pub const CheckpointsQuery = struct { computer: ComputerId, after: ?CheckpointId };
 pub const SecretsQuery = struct { after: ?SecretId };
 pub const LinksQuery = struct { after: ?LinkId };
