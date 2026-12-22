@@ -921,6 +921,31 @@ test "65 reports of one fact: the 65th, of another run, still makes it several r
     try w.expect(c10, .{ .unattributed = .several_runs });
 }
 
+test "a file removed and one made with its inode in one transaction are two files, each with its reports" {
+    var w = try W.init();
+    defer w.deinit();
+    const dir: FileKey = .{ .dev = root_dev, .ino = 500, .gen = 3 };
+    const a = try entry(500, "a");
+    // `rm a; touch b`, then `rm a; touch a`: npm, git and editors.
+    for ([_]types.Entry{ try entry(500, "b"), a }, 20..) |b, t| {
+        const tid: types.Tid = @intCast(t);
+        const old: FileKey = .{ .dev = root_dev, .ino = 1000 + t, .gen = 7 };
+        const new: FileKey = .{ .dev = root_dev, .ino = 1000 + t, .gen = 8 };
+        const first = w.m.nextReport();
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = old, .tid = tid, .entry = a } });
+        try w.rep(100, .{ .name = .{ .op = .create, .file = new, .tid = tid, .entry = b } });
+        try w.rep(100, write(new, tid));
+        const f = try w.commit(tid, &.{
+            .{ .op = .unlink, .file = old, .entry = a },
+            .{ .op = .create, .file = new, .mode = 0o644, .entry = b, .metadata = true },
+            blocksFact(new, 9, 6000, 1),
+            inodeChange(dir, .{ .mtime = true }, 4096),
+        });
+        for (0..4) |k| try w.expect(f + k, .{ .matched = run_a });
+        for (first..first + 3) |j| try testing.expectEqual(ReportOpinion.matched, w.m.ofReport(j).?);
+    }
+}
+
 test "a restore puts nothing in doubt of a file the disk source knew before it" {
     var w = try W.init();
     defer w.deinit();
