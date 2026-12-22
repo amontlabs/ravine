@@ -1048,6 +1048,8 @@ const Connection = struct {
     /// computer asked for, a fact; the name in its hello is only what the program claims
     /// (`network-modes-v2`).
     dialed: ?net.Address = null,
+    /// The record the program's hello came in: the names `peekClientHello` returns lie in it.
+    hello_buf: [5 + clienthello.record_max]u8 = undefined,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
 
@@ -1111,7 +1113,6 @@ const Connection = struct {
     }
 
     fn peekClientHello(self: *Connection, allow_plain_tcp: bool) ?clienthello.Hello {
-        var peek_buf: [5 + clienthello.record_max]u8 = undefined;
         const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
         var have: usize = 0;
         var wait_ns: c_long = 1_000_000;
@@ -1120,7 +1121,7 @@ const Connection = struct {
                 self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
                 return null;
             };
-            const n = net.peekUntil(self.client.fd, &peek_buf, deadline, self.cancel) catch |err| {
+            const n = net.peekUntil(self.client.fd, &self.hello_buf, deadline, self.cancel) catch |err| {
                 self.refuse(switch (err) {
                     error.TimedOut => "no-hello-in-time",
                     error.Closed => "closed-before-hello",
@@ -1131,7 +1132,7 @@ const Connection = struct {
                 self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
                 return null;
             }
-            const need = clienthello.recordLength(peek_buf[0..n]) catch {
+            const need = clienthello.recordLength(self.hello_buf[0..n]) catch {
                 if (allow_plain_tcp) {
                     self.send_tls_alert = false;
                     return .{};
@@ -1145,7 +1146,7 @@ const Connection = struct {
                         self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
                         return null;
                     };
-                    return clienthello.parse(peek_buf[0..len]) catch |err| {
+                    return clienthello.parse(self.hello_buf[0..len]) catch |err| {
                         switch (err) {
                             error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
                                 self.send_tls_alert = false;
@@ -6839,4 +6840,32 @@ test "partial ClientHello followed by peer FIN exits immediately as closed-befor
     const elapsed = net.monotonicMs() - t0;
     try testing.expect(elapsed < 500);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"closed-before-hello\"") != null);
+}
+
+test "the host a connection names is still what its hello says once other code ran on the stack" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    var pair: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| net.close(fd);
+    try net.setNonBlocking(pair[0]);
+    var hello_bytes: std.ArrayList(u8) = .empty;
+    defer hello_bytes.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello_bytes, .{ .server_name = "api.example.com" });
+    try testing.expectEqual(@as(isize, @intCast(hello_bytes.items.len)), c.write(pair[1], hello_bytes.items.ptr, hello_bytes.items.len));
+
+    var conn: Connection = .{ .shared = h.shared, .id = 1, .client = .{ .fd = pair[0] }, .asked = null, .named = null, .port = 443 };
+    // Never inlined: inlined, what it keeps on its own stack would be on this one.
+    const hello = @call(.never_inline, Connection.peekClientHello, .{ &conn, false }) orelse return error.Refused;
+    const Below = struct {
+        noinline fn overwrite() void {
+            var bytes: [4 * clienthello.record_max]u8 = undefined;
+            @memset(&bytes, 'x');
+            std.mem.doNotOptimizeAway(&bytes);
+        }
+    };
+    Below.overwrite();
+    try testing.expectEqualStrings("api.example.com", hello.server_name.?);
 }
