@@ -2567,6 +2567,7 @@ pub export fn ravine_server_check(ssh_target: RavineStr, remote_data_dir: Ravine
         .lib_dir_exists = res.lib_dir_exists,
         .root_command = res.root_command,
         .tells_running_engine = res.tells_running_engine,
+        .serves_data_dir = res.serves_data_dir,
         .relation = if (res.relation) |relation| @tagName(relation) else null,
         .cut_install = res.cut_install,
         .install_paths = .{

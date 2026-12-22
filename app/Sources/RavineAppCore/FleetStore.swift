@@ -1073,7 +1073,7 @@ public final class FleetStore {
         switch result.outcome {
         case .ready: addServerLastCheck = result; stage = .planReady(result)
         case .rootNeeded: addServerLastCheck = result; stage = .planRoot(result)
-        case .installed: addServerLastCheck = result; stage = .planInstalled(result)
+        case .installed: addServerLastCheck = result; stage = result.runsAsAsked ? .planInstalled(result) : .versionMismatch(result)
         case .olderInstalled:
             addServerLastCheck = result
             if result.platform == .mac {
@@ -1122,7 +1122,7 @@ public final class FleetStore {
             addServerStage = left
             return left
         }
-        let skipsLinuxInstall = check.outcome == .installed
+        let skipsLinuxInstall = check.runsAsAsked
             || (check.platform == .mac && check.outcome == .olderInstalled && Self.isProtocolCompatible(check.installedProtocol))
         if skipsLinuxInstall {
             do {
@@ -1167,7 +1167,7 @@ public final class FleetStore {
         case .newerInstalled:
             addServerStage = .serverNewer(now)
             return addServerStage
-        case .installed:
+        case .installed where now.runsAsAsked:
             do {
                 try await finishAddHost(
                     candidate: candidate, check: now, remoteRavinePath: now.installedRavinePath,
@@ -1183,7 +1183,7 @@ public final class FleetStore {
         case .unsupportedPlatform:
             addServerStage = .unsupportedPlatform(os: now.os, arch: now.arch)
             return addServerStage
-        case .ready, .olderInstalled, .unreachable: break
+        case .ready, .installed, .olderInstalled, .unreachable: break
         }
         let reportProgress: @Sendable (ServerInstallProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in

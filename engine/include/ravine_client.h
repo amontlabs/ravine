@@ -623,14 +623,17 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * ravine_server_check: "installed_version" is the release of the engine that the server's
  * ravine-engine.service starts, or of the first ravine in its path when that one is newer or the
  * service tells none; "tells_running_engine" is false in that last case, and what is installed is
- * then no ground to update the server. "relation" is "older", "same" or "newer" than this library,
+ * then no ground to update the server. "installed_ravine_path" is where the ravine of that release
+ * is. "serves_data_dir" is false when the service's engine has another data directory than
+ * remote_data_dir, or than the default when that is empty: a server that is "installed" does not then
+ * run what is asked for, and an install has it do so. "relation" is "older", "same" or "newer" than this library,
  * or null when nothing is installed or the engine that runs tells no release. "cut_install" is true
  * when an install was cut there: the next one ends it, or puts back what ran before, and until then a
  * server that is "installed" or "newer_installed" is said to be "older_installed".
  *
  * ravine_server_install installs nothing over a newer release, judged before the files are sent and
  * once more before they are put in place. "outcome" is "ok" also when the server runs this release
- * already. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
+ * already, with remote_data_dir. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
  * it: "newer_installed" ("found_version" is that release), "engine_unknown" (an engine runs and tells
  * no release), "changed_meanwhile" (the server has another release than before the files were sent),
  * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the

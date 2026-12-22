@@ -1271,6 +1271,11 @@ final class FleetHarness {
             box.set(.success(installed))
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(installed))
 
+            // Of this release, with another data folder than the one asked for: an install is what is offered.
+            let elsewhere = ServerCheckResult(outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", servesDataDir: false)
+            box.set(.success(elsewhere))
+            #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: "/srv/b") == .versionMismatch(elsewhere))
+
             let older = ServerCheckResult(
                 outcome: .olderInstalled,
                 installedVersion: "0.1.4",
@@ -1780,6 +1785,18 @@ final class FleetHarness {
                 #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
             }
         }
+
+        // One that runs this release with another data folder than the one asked for does not run what is
+        // asked for: it is installed, and the plan says what changes.
+        let elsewhere = ServerCheckResult(
+            outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", serviceActive: true, servesDataDir: false, relation: .same)
+        try await updating([elsewhere], ends: [.ok]) { fleet, _, _, installs in
+            let before = installs()
+            let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: "/srv/b", check: elsewhere)
+            #expect(stage == .live(serverName: "gpu-box") && installs() == before + 1)
+        }
+        #expect(OnboardingCopy.otherDataFolder(elsewhere, hostName: "gpu-box")?.contains("After this it uses /srv/b") == true)
+        #expect(OnboardingCopy.otherDataFolder(older, hostName: "gpu-box") == nil)
 
         // A server whose `ravine` no connection can start is not added: it could never connect.
         let spaced = ServerCheckResult(

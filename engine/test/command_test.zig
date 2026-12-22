@@ -6156,8 +6156,8 @@ test "ravine server update never sets a server back, and says why it installs no
     defer add.deinit();
     try add.expectCode(0);
     for ([_]struct { seen: []const u8, code: u8, says: []const u8 }{
-        .{ .seen = "yes|yes|yes|ravine 99.0.0, protocol 9|", .code = 1, .says = "ravine host: the server runs a newer Ravine (99.0.0) than this machine (" },
-        .{ .seen = "yes|yes|no||", .code = 1, .says = "ravine host: ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
+        .{ .seen = "yes|yes|yes|yes|ravine 99.0.0, protocol 9|", .code = 1, .says = "ravine host: the server runs a newer Ravine (99.0.0) than this machine (" },
+        .{ .seen = "yes|yes|no|yes||", .code = 1, .says = "ravine host: ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
     }) |row| {
         var body_buf: [512]u8 = undefined;
         var ssh_buf: sys.PathBuf = undefined;
@@ -6168,6 +6168,36 @@ test "ravine server update never sets a server back, and says why it installs no
         try expectHolds(update.err, row.says);
         try testing.expectEqualStrings("", update.out);
     }
+}
+
+test "ravine server setup installs on a server that runs this release with another data directory" {
+    var tmp = try support.TmpDir.make("cmd-srv-data");
+    defer tmp.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try tmp.sub(&data_buf, "data");
+    try sys.mkdirPrivate(data);
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for (io.server_setup.payload_files) |payload| try sys.writeFileAtomic(bundle, payload.name, "x");
+    // The check finds this very release; an install says that another one has the server's lock.
+    const version = try runProgram(&.{"--version"}, null);
+    defer version.deinit();
+    var body_buf: [2048]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-other-data", try std.fmt.bufPrint(&body_buf,
+        \\if [ "$4" = 0.0.0 ]; then printf 'RAVINE_WHY busy\nRAVINE_ERR It is busy.\n'; exit 1; fi
+        \\cat >/dev/null
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=/srv/b\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version={s}\nsame_data=no\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+    , .{std.mem.trimEnd(u8, version.out, "\n")}), &ssh_buf);
+    const setup = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--remote-data", "/srv/b", "--data", data, "--ssh-path", ssh }, null);
+    defer setup.deinit();
+    try setup.expectCode(2);
+    try expectHolds(setup.err, "It is busy.");
+    try testing.expectEqualStrings("", setup.out);
+    const listed = try runProgram(&.{ "host", "list", "--data", data }, null);
+    defer listed.deinit();
+    try testing.expect(std.mem.indexOf(u8, listed.out, "devbox") == null);
 }
 
 test "ravine server setup, update, and uninstall end-to-end with verified push, CA signing, and untouched data dir" {

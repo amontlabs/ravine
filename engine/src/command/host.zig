@@ -579,6 +579,11 @@ fn setupServer(
     var install_res: ?server_setup.InstallResult = null;
     defer if (install_res) |*ir| ir.deinit(world.gpa);
 
+    // One that runs this release with another data directory does not run what is asked for.
+    const runs_as_asked = check_res.serves_data_dir and switch (check_res.outcome) {
+        .installed => true,
+        .unreachable_host, .root_needed, .ready, .older_installed, .newer_installed, .unsupported_platform => false,
+    };
     switch (check_res.outcome) {
         .unreachable_host => return fail(world, "the server is unreachable over ssh.", .engine_unreachable),
         .unsupported_platform => return fail(world, "the server's platform or architecture is not supported (requires Linux x86_64).", .refused),
@@ -603,14 +608,13 @@ fn setupServer(
             }
             return @backingInt(Exit.refused);
         },
-        .ready, .older_installed => {
+        .ready, .older_installed, .installed => if (!runs_as_asked) {
             install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path, false)) {
                 .ok => |ir| ir,
                 .failed => |code| return code,
             };
             installed_now = true;
         },
-        .installed => {},
     }
 
     const raw_ravine_path: ?[]const u8 = if (install_res) |*ir|

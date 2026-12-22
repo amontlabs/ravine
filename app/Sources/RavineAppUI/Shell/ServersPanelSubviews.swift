@@ -76,6 +76,13 @@ enum OnboardingCopy {
         }
     }
 
+    /// What an install changes on a server whose engine has another data folder; nil for any other.
+    static func otherDataFolder(_ check: ServerCheckResult, hostName: String) -> String? {
+        guard !check.servesDataDir else { return nil }
+        return "The engine on \(hostName) uses another data folder. After this it uses \(check.dataDir), "
+            + "and the computers of the other folder stay on disk but are not listed."
+    }
+
     /// What a refused uninstall is said with: the server's sentence tells what to do about it.
     static func uninstallFailure(_ result: ServerUninstallResult, hostName: String) -> String {
         let failed = "Uninstall failed on \(hostName)."
@@ -1154,8 +1161,9 @@ struct AddServerView: View {
                 lines: [
                     CopyTemplate.fill(
                         DesignCopy.Onboarding.planOtherVersionDetail,
-                        ["host": resolvedName, "localVersion": fleet.localVersion])
-                ])
+                        ["host": resolvedName, "localVersion": fleet.localVersion]),
+                    OnboardingCopy.otherDataFolder(check, hostName: resolvedName),
+                ].compactMap { $0 })
 
         case .serverNewer(let check):
             let remoteVer = check.installedVersion ?? "?"

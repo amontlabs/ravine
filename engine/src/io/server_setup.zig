@@ -266,11 +266,15 @@ pub const CheckResult = struct {
     /// the path is the newer of the two, of that one.
     installed_version: ?[]u8 = null,
     installed_protocol: ?u16 = null,
+    /// Where the `ravine` of that release is.
     installed_ravine_path: ?[]u8 = null,
     service_active: bool = false,
     /// Whether the engine the service starts told its release. When it did not, what is installed is
     /// no ground to update the server: what runs there can be a newer one.
     tells_running_engine: bool = true,
+    /// Whether the engine the service starts has the data directory asked for. One that tells no
+    /// release is not known to have another.
+    serves_data_dir: bool = true,
     /// How the server's release stands to this machine's; null when it has none, or an engine runs
     /// there that does not tell its own.
     relation: ?VersionRelation = null,
@@ -564,11 +568,30 @@ const release_lib: []const u8 =
     \\      limited "${real%/*}/ravine" --version 2>/dev/null | one_line 200
     \\    }
     \\  )
-    \\  # Leaves both in SERVED_PATH and SERVED.
+    \\  # Leaves both in SERVED_PATH and SERVED. SERVED_AT is where a client reaches that `ravine`: the
+    \\  # link an install puts in ~/.local/bin when it leads there, as an update has it lead to the next
+    \\  # one, and else the file.
     \\  see_served() {
     \\    SERVED=$(read_served)
     \\    SERVED_PATH=${SERVED%%"$NL"*}
     \\    case "$SERVED" in *"$NL"*) SERVED=${SERVED#*"$NL"} ;; *) SERVED="" ;; esac
+    \\    SERVED_AT="$SERVED_PATH"
+    \\    if [ -n "$SERVED_PATH" ] && one_place "$SERVED_PATH" "${HOME%/}/.local/bin/ravine"; then SERVED_AT="${HOME%/}/.local/bin/ravine"; fi
+    \\  }
+    \\  # Whether the paths $1 and $2 lead to one place.
+    \\  one_place() {
+    \\    [ "$1" = "$2" ] || [ "$(readlink -f "$1" 2>/dev/null || printf 1)" = "$(readlink -f "$2" 2>/dev/null || printf 2)" ]
+    \\  }
+    \\  # Leaves in ITS_DATA the data directory of the engine the service starts, and in SAME_DATA whether
+    \\  # it is $1. A service that tells no release has none that is known.
+    \\  see_data() {
+    \\    ITS_DATA=$(systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null)
+    \\    case "$ITS_DATA" in
+    \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%[ \;]*} ;;
+    \\      *) ITS_DATA="${HOME%/}/.local/share/ravine" ;;
+    \\    esac
+    \\    SAME_DATA=yes
+    \\    if [ -n "$SERVED" ] && ! one_place "$ITS_DATA" "$1"; then SAME_DATA=no; fi
     \\  }
     \\  # Leaves in FOUND_PATH the first `ravine` in the path, and in FOUND what it says of its release.
     \\  see_found() {
@@ -717,6 +740,7 @@ pub const check_script: []const u8 =
     \\  fi
     \\  see_found
     \\  see_served
+    \\  see_data "$data_dir"
     \\  service_active="no"
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    if systemctl --user is-active --quiet ravine-engine.service 2>/dev/null; then
@@ -750,8 +774,9 @@ pub const check_script: []const u8 =
     \\  printf 'linger_state=%s\n' "$linger_state"
     \\  printf 'ravine_path=%s\n' "$FOUND_PATH"
     \\  printf 'ravine_version=%s\n' "$FOUND"
-    \\  printf 'served_path=%s\n' "$SERVED_PATH"
+    \\  printf 'served_path=%s\n' "$SERVED_AT"
     \\  printf 'served_version=%s\n' "$SERVED"
+    \\  printf 'same_data=%s\n' "$SAME_DATA"
     \\  printf 'service_active=%s\n' "$service_active"
     \\  printf 'lib_exists=%s\n' "$lib_exists"
     \\  printf 'cut=%s\n' "$cut"
@@ -958,32 +983,23 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # and would write it into the output of a later command that this script reads.
     \\  say() { printf '%s\n' "$1" 2>/dev/null || { exec >/dev/null; printf '\n'; }; }
     \\  step() { say RAVINE_STEP; }
-    \\  # The data directory of the engine the service starts, in ITS_DATA.
-    \\  see_data() {
-    \\    ITS_DATA=$(service show -p ExecStart --value ravine-engine.service 2>/dev/null)
-    \\    case "$ITS_DATA" in
-    \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%[ \;]*} ;;
-    \\      *) ITS_DATA="$HOME_CLEAN/.local/share/ravine" ;;
-    \\    esac
-    \\  }
     \\  # Whether the engine with the data in $2 does what the `ravine` at $1 asks of it.
     \\  answers() { limited "$1" --host local --data "$2" computers list >/dev/null 2>&1 9>&-; }
-    \\  # Looks at the releases this server has and says them. The Mac judges them, as no version is
-    \\  # compared here but for being the same text.
+    \\  # Looks at the releases this server has and says them, with whether the engine the service starts
+    \\  # has the data directory this install is asked for. The Mac judges them, as no version is compared
+    \\  # here but for being the same text.
     \\  see() {
     \\    ACTIVE=no
     \\    if service is-active --quiet ravine-engine.service 2>/dev/null; then ACTIVE=yes; fi
     \\    see_served 9>&-
     \\    see_found 9>&-
+    \\    see_data "$DATA_DIR" 9>&-
     \\    ANSWERS=no
-    \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ]; then
-    \\      see_data
-    \\      if answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
-    \\    fi
-    \\    say "RAVINE_AT ${FOUND_PATH:-$SERVED_PATH}"
+    \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ] && answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
+    \\    say "RAVINE_AT $SERVED_AT"
     \\    SETTLED=yes
     \\    if [ -d "$KEPT" ]; then SETTLED=no; fi
-    \\    say "RAVINE_SEEN $ACTIVE|$SETTLED|$ANSWERS|$SERVED|$FOUND"
+    \\    say "RAVINE_SEEN $ACTIVE|$SETTLED|$ANSWERS|$SAME_DATA|$SERVED|$FOUND"
     \\  }
     \\  # The directory of the programs' one that the unit $1 starts its engine from, in NAMED, and its
     \\  # version, in RELEASE; nothing for a unit that is no install's.
@@ -1024,7 +1040,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    FIRST="$MAIN"
     \\    named_by "$UNIT"
     \\    see_served 9>&-
-    \\    see_data
+    \\    see_data "$DATA_DIR" 9>&-
     \\    ASKED="$SERVED_PATH"
     \\    if [ -n "$NAMED" ]; then ASKED="$LIB/$NAMED/ravine"; fi
     \\    TURN=0
@@ -1197,8 +1213,11 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    exec 9>&-
     \\  fi
     \\  see
-    \\  WAS="$SERVED|$FOUND"
+    \\  WAS="$SERVED|$ITS_DATA"
+    \\  WAS_FOUND="$FOUND"
     \\  WAS_ACTIVE="$ACTIVE"
+    \\  # Whether this release is put there again when the server has it: the Mac says so with the hashes.
+    \\  AGAIN=no
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
     \\  if ! true 2>/dev/null >"$MANIFEST"; then stop "$TAKEN"; fi
@@ -1207,6 +1226,10 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    if [ "$fname" = "END" ]; then
     \\      GOT_END=1
     \\      break
+    \\    fi
+    \\    if [ "$fname" = "AGAIN" ]; then
+    \\      AGAIN=yes
+    \\      continue
     \\    fi
     \\    case "$fname" in
     \\      ravine|ravine-engine|ravine-helper|libkrun.so|gvproxy|vmlinux) ;;
@@ -1286,7 +1309,14 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # The files took their time: what the Mac judged is there still, or nothing is installed. A
     \\  # service that tells no release and was stopped then may run now.
     \\  see
-    \\  if [ "$SERVED|$FOUND" != "$WAS" ] || { [ -z "$SERVED" ] && [ "$ACTIVE" = yes ] && [ "$WAS_ACTIVE" = no ]; }; then
+    \\  CHANGED=no
+    \\  if [ "$SERVED|$ITS_DATA" != "$WAS" ] || [ "$FOUND" != "$WAS_FOUND" ] || { [ -z "$SERVED" ] && [ "$ACTIVE" = yes ] && [ "$WAS_ACTIVE" = no ]; }; then CHANGED=yes; fi
+    \\  # This very release, put there meanwhile with the data directory asked for, is replaced as it is
+    \\  # when it was there from the start.
+    \\  if [ "$AGAIN" = yes ] && [ "$SERVED" = "$SAYS" ] && [ "$SAME_DATA" = yes ]; then
+    \\    case "$FOUND" in "$WAS_FOUND"|"$SAYS") CHANGED=no ;; esac
+    \\  fi
+    \\  if [ "$CHANGED" = yes ]; then
     \\    # An uninstall may have left the programs' directory to this install alone.
     \\    LIB_EXISTED=0
     \\    refuse changed_meanwhile "Another Mac changed Ravine on this server while the files were sent, so nothing was installed. Run this again."
@@ -1427,9 +1457,9 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    named_by "$UNIT"
     \\    clear_copies "$NAMED"
     \\    see
-    \\    AGAIN=${SERVED#ravine }
-    \\    AGAIN=${AGAIN%%,*}
-    \\    refuse went_back "Ravine $VER did not start on this server, so ${AGAIN:-what ran before} runs there again."
+    \\    RUNS=${SERVED#ravine }
+    \\    RUNS=${RUNS%%,*}
+    \\    refuse went_back "Ravine $VER did not start on this server, so ${RUNS:-what ran before} runs there again."
     \\  fi
     \\  if [ "$WENT" = none ]; then
     \\    drop_kept
@@ -1647,6 +1677,7 @@ const CheckSaid = struct {
     ravine_version: []const u8 = "",
     served_path: []const u8 = "",
     served_version: []const u8 = "",
+    same_data: []const u8 = "",
     service_active: []const u8 = "",
     lib_exists: []const u8 = "",
     cut: []const u8 = "",
@@ -1684,8 +1715,6 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.distro = try gpa.dupe(u8, if (said.distro.len > 0) said.distro else said.os);
     res.home_dir = try gpa.dupe(u8, said.home);
     res.data_dir = try gpa.dupe(u8, said.data_dir);
-    const ravine_path = if (said.ravine_path.len > 0) said.ravine_path else said.served_path;
-    if (ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, ravine_path);
     const mine: Release = .{ .version = opts.local_version, .protocol = opts.local_protocol, .min_protocol = opts.min_protocol };
     const seen: Seen = .{ .active = res.service_active, .served = parseServed(said.served_version), .found = parseVersionLine(said.ravine_version) };
     const judged = judge(seen, mine);
@@ -1693,6 +1722,11 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
         res.installed_version = try gpa.dupe(u8, v.version);
         res.installed_protocol = v.protocol;
     }
+    // The first `ravine` in the path can be another than the one of the engine that runs.
+    const of_served = seen.served != null and !seen.showsFound(judged);
+    const ravine_path = if (of_served or said.ravine_path.len == 0) said.served_path else said.ravine_path;
+    if (ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, ravine_path);
+    res.serves_data_dir = !is(u8, said.same_data, "no");
     res.tells_running_engine = res.platform != .linux or seen.served != null;
     res.relation = judged.relation();
 
@@ -1766,11 +1800,14 @@ const Seen = struct {
 
     /// The release a server judged so is told to have.
     fn shown(self: Seen, judged: Judged) ?ParsedVersion {
-        const served = self.served orelse return self.found;
-        const found = self.found orelse return served;
-        // Of a newer one, the newer of the two.
-        if (judged == .newer and compareSemver(found.version, served.version) == .gt) return found;
-        return served;
+        return if (self.showsFound(judged)) self.found else self.served;
+    }
+
+    /// Whether that is the one in the path: of a newer server, the newer of its two.
+    fn showsFound(self: Seen, judged: Judged) bool {
+        const served = self.served orelse return true;
+        const found = self.found orelse return false;
+        return judged == .newer and compareSemver(found.version, served.version) == .gt;
     }
 };
 
@@ -1941,7 +1978,8 @@ const Push = struct {
     home: ?[]u8 = null,
     data: ?[]u8 = null,
     detail: ?[]u8 = null,
-    /// What the script saw last of the releases there, and where the `ravine` of one is.
+    /// What the script saw last of the releases there, and where the `ravine` of the engine is that the
+    /// service starts.
     seen: ?[]u8 = null,
     at: ?[]u8 = null,
 
@@ -1962,7 +2000,7 @@ const Push = struct {
         self.within(limits.ready_ms orelse (@as(u32, self.opts.connect_timeout_s) + 20) * 1000);
         self.send(install_script);
         if (try self.reaches("RAVINE_READY")) {
-            if (self.settledBySight(self.opts.replace_same)) {
+            if (self.settledBySight()) {
                 // The script ends as nothing comes, and what it says of that is of no use.
                 _ = c.shutdown(self.fd, c.SHUT.WR);
                 return self.within(@min(limits.finish_ms, end_ms));
@@ -1987,14 +2025,14 @@ const Push = struct {
     }
 
     /// Judges what the script saw. True when that ends the install: the server has a release that is
-    /// not replaced, or runs this one already.
-    fn settledBySight(self: *Push, replace_same: bool) bool {
+    /// not replaced, or runs this one already, with the data directory asked for.
+    fn settledBySight(self: *Push) bool {
         const seen = self.lastSeen() orelse return false;
         switch (judge(seen.releases, self.mine())) {
             .newer => self.reason = .newer_installed,
             .hidden => self.reason = .engine_unknown,
             .same => {
-                if (replace_same or !seen.settled or !seen.answers) return false;
+                if (self.opts.replace_same or !seen.settled or !seen.answers or !seen.asked_data) return false;
                 self.there = true;
             },
             .none, .older => return false,
@@ -2006,18 +2044,21 @@ const Push = struct {
         return .{ .version = self.opts.version, .protocol = self.opts.local_protocol, .min_protocol = self.opts.min_protocol };
     }
 
-    /// The last line `RAVINE_SEEN <service runs>|<no install was cut>|<its engine answers>|<its release>|<the path's>`.
-    fn lastSeen(self: *const Push) ?struct { releases: Seen, settled: bool, answers: bool } {
+    /// The last line `RAVINE_SEEN <service runs>|<no install was cut>|<its engine answers>|<it has the
+    /// data directory asked for>|<its release>|<the path's>`.
+    fn lastSeen(self: *const Push) ?struct { releases: Seen, settled: bool, answers: bool, asked_data: bool } {
         var parts = std.mem.splitScalar(u8, self.seen orelse return null, '|');
         const active = parts.first();
         const settled = parts.next() orelse return null;
         const answers = parts.next() orelse return null;
+        const asked_data = parts.next() orelse return null;
         const served = parts.next() orelse return null;
         const found = parts.next() orelse return null;
         return .{
             .releases = .{ .active = std.mem.eql(u8, active, "yes"), .served = parseServed(served), .found = parseVersionLine(found) },
             .settled = std.mem.eql(u8, settled, "yes"),
             .answers = std.mem.eql(u8, answers, "yes"),
+            .asked_data = std.mem.eql(u8, asked_data, "yes"),
         };
     }
 
@@ -2107,14 +2148,15 @@ const Push = struct {
         }
     }
 
-    /// The name and the SHA-256 of each file, one a line, then `END`.
+    /// The name and the SHA-256 of each file, one a line, `AGAIN` when this release is put there again
+    /// where the server has it, then `END`.
     fn sendManifest(self: *Push) InstallError!void {
         var buf: [1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         for (payload_files, self.bundle.files) |payload, file| {
             w.print("{s} {s}\n", .{ payload.name, file.sha256_hex }) catch return error.InvalidBundle;
         }
-        w.writeAll("END\n") catch return error.InvalidBundle;
+        w.writeAll(if (self.opts.replace_same) "AGAIN\nEND\n" else "END\n") catch return error.InvalidBundle;
         self.send(w.buffered());
     }
 
@@ -2156,7 +2198,7 @@ const Push = struct {
         };
         // Another Mac was faster. What it put there is judged as what was there before.
         if (self.reason == .changed_meanwhile) {
-            _ = self.settledBySight(false);
+            _ = self.settledBySight();
             if (self.there) self.reason = null;
         }
         var res: InstallResult = .{ .outcome = if (self.there)
@@ -3119,6 +3161,23 @@ const Rig = struct {
     /// The unit of a release, as far as the tests read it.
     const unit_of = "[Service]\nExecStart=%h/" ++ lib_path ++ "/{s}/ravine-engine --driver helper\n";
 
+    /// Has another Mac's install be whole by the time the first file of this one is hashed: `unit` is
+    /// the service then, and runs.
+    fn overtake(rig: *const Rig, unit: []const u8) !void {
+        try testdir.writeFile(rig.td.path(), "their-unit", unit);
+        try rig.program("sha256sum",
+            \\if [ ! -e '{0s}/came' ]; then
+            \\  cat '{0s}/their-unit' > "$HOME/{1s}"
+            \\  systemctl --user daemon-reload && systemctl --user restart ravine-engine.service
+            \\  rm -f '{0s}/systemctl.log'
+            \\  : > '{0s}/came'
+            \\fi
+            \\if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum "$@"; fi
+            \\exec /usr/bin/shasum -a 256 "$@"
+            \\
+        , .{ rig.td.path(), unit_path });
+    }
+
     /// Runs `line` on the server.
     fn shell(rig: *const Rig, comptime line: []const u8, args: anytype) !void {
         var line_buf: [1024]u8 = undefined;
@@ -3782,23 +3841,11 @@ test "an install another Mac overtook while its files were sent changes nothing"
         var rig: Rig = undefined;
         try rig.make();
         defer rig.remove();
-        // The other Mac's install is whole by the time the first file is hashed.
         try rig.serveRelease(row.put, false);
         try rig.serveRelease("0.1.4", false);
         var unit_buf: [256]u8 = undefined;
         const unit = try std.fmt.bufPrint(&unit_buf, Rig.unit_of, .{row.put});
-        try testdir.writeFile(rig.td.path(), "their-unit", unit);
-        try rig.program("sha256sum",
-            \\if [ ! -e '{0s}/came' ]; then
-            \\  cat '{0s}/their-unit' > "$HOME/{1s}"
-            \\  systemctl --user daemon-reload && systemctl --user restart ravine-engine.service
-            \\  rm -f '{0s}/systemctl.log'
-            \\  : > '{0s}/came'
-            \\fi
-            \\if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum "$@"; fi
-            \\exec /usr/bin/shasum -a 256 "$@"
-            \\
-        , .{ rig.td.path(), unit_path });
+        try rig.overtake(unit);
         var res = try rig.install(gpa);
         defer res.deinit(gpa);
         try testing.expectEqual(row.outcome, res.outcome);
@@ -3808,6 +3855,87 @@ test "an install another Mac overtook while its files were sent changes nothing"
         const systemctl = try rig.log("systemctl.log");
         defer gpa.free(systemctl);
         try testing.expect(std.mem.indexOf(u8, systemctl, "restart") == null);
+    }
+}
+
+test "an install is done only with the data directory it was asked for" {
+    const gpa = testing.allocator;
+    // The release the service starts and its directory of the home: at first, and as another Mac left it
+    // while the files were sent. This install asks for `asked`.
+    for ([_]struct { version: []const u8, data: []const u8, then: ?[]const u8 = null, update: bool = false, reason: ?Reason = null, ours: bool }{
+        .{ .version = "0.2.0", .data = "asked", .ours = false },
+        .{ .version = "0.2.0", .data = "other", .ours = true },
+        .{ .version = "0.1.4", .data = "other", .ours = true },
+        .{ .version = "0.1.4", .data = "asked", .then = "asked", .ours = false },
+        .{ .version = "0.1.4", .data = "asked", .then = "other", .reason = .changed_meanwhile, .ours = false },
+        // The same release put there again, as asked, also when another Mac put it there first.
+        .{ .version = "0.1.4", .data = "asked", .then = "asked", .update = true, .ours = true },
+        .{ .version = "0.1.4", .data = "asked", .then = "other", .update = true, .reason = .changed_meanwhile, .ours = false },
+    }) |row| {
+        errdefer std.debug.print("has {s} in {s}, then {?s}, an update: {}\n", .{ row.version, row.data, row.then, row.update });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        for ([_][]const u8{ "asked", "other" }) |dir| try rig.mkdirs(dir);
+        const unit_in = "[Service]\nExecStart=%h/" ++ lib_path ++ "/{s}/ravine-engine --driver helper --data {s}/{s}\n";
+        try rig.serveRelease("0.2.0", true);
+        try rig.serveRelease(row.version, true);
+        var unit_buf: [512]u8 = undefined;
+        var theirs = try std.fmt.bufPrint(&unit_buf, unit_in, .{ row.version, rig.home, row.data });
+        try rig.write(".config/systemd/user", "ravine-engine.service", theirs);
+        try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service; rm '{s}/systemctl.log'", .{rig.td.path()});
+        if (row.then) |data| {
+            theirs = try std.fmt.bufPrint(&unit_buf, unit_in, .{ "0.2.0", rig.home, data });
+            try rig.overtake(theirs);
+        }
+        var asked_buf: sys.PathBuf = undefined;
+        const asked = try sys.pathZ(&asked_buf, "{s}/asked", .{rig.home});
+        var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .remote_data_dir = asked, .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .replace_same = row.update });
+        defer res.deinit(gpa);
+        try testing.expectEqual(row.reason, res.reason);
+        try testing.expectEqual(if (row.reason == null) InstallOutcome.ok else .failed, res.outcome);
+        if (row.reason == null) try testing.expectEqualStrings(asked, res.remote_data_dir.?);
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        const systemctl = try rig.log("systemctl.log");
+        defer gpa.free(systemctl);
+        try testing.expectEqual(row.ours, std.mem.indexOf(u8, systemctl, "restart") != null);
+        if (!row.ours) {
+            try testing.expectEqualStrings(theirs, unit);
+            continue;
+        }
+        var data_buf: [512]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, unit, try std.fmt.bufPrint(&data_buf, "--data {s} ", .{asked})) != null);
+        var named_buf: [64]u8 = undefined;
+        var dir_buf: [128]u8 = undefined;
+        try rig.expectBundled(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{try unitNames(&rig, &named_buf)}));
+    }
+}
+
+test "a server that has the release already is reached by the `ravine` of the engine that runs" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |linked| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // An older one is ahead in the path.
+        try rig.program("ravine", "if [ \"$1\" != --version ]; then exit 1; fi\necho 'ravine 0.1.4, protocol 9'\n", .{});
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        try rig.serveRelease("0.2.0", false);
+        if (linked) {
+            try rig.mkdirs(".local/bin");
+            try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/0.2.0/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
+        }
+        // The link is what an update keeps leading to the one that runs.
+        const want = if (linked) "/home/" ++ bin_path else "/home/" ++ lib_path ++ "/0.2.0/ravine";
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.ok, res.outcome);
+        try testing.expect(std.mem.endsWith(u8, res.remote_ravine_path.?, want));
+        var check = try rig.check(gpa);
+        defer check.deinit(gpa);
+        try testing.expectEqual(VersionRelation.same, check.relation.?);
+        try testing.expect(std.mem.endsWith(u8, check.installed_ravine_path.?, want));
     }
 }
 
@@ -5392,7 +5520,7 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
 test "what a server says of releases that no script says is no reason and no crash" {
     for ([_][]const u8{
         "RAVINE_WHY newer_installed\\nRAVINE_ERR no",    "RAVINE_WHY changed_meanwhile\\nRAVINE_ERR no",
-        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
+        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
         "RAVINE_WHY \\nRAVINE_WHY gone\\nRAVINE_ERR no",
     }) |lines| {
         var rig: Rig = undefined;
