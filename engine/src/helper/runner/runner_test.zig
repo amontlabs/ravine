@@ -2499,6 +2499,22 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     try run.stop();
 }
 
+/// Data written in place after the last commit, which none follows, still has its opinion once the
+/// computer stopped.
+fn caseLastWriteInPlace(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 0, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 50, .gen = 1 } }, .checksum_unchecked = false } });
+    try run.stop();
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":1,") != null);
+}
+
 fn caseBurstOfRingRecords(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -3034,6 +3050,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseBurstOfRingRecords,
         caseOpinionsNameTheirLines,
         caseConnectionReadsItsReport,
+        caseLastWriteInPlace,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,

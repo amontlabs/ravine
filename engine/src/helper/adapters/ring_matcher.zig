@@ -695,6 +695,14 @@ pub const Bridge = struct {
         };
     }
 
+    /// The computer stopped for good, and the rings were read for the last time: the disk holds the
+    /// data written in place after its last commit, which no other will follow.
+    pub fn finish(self: *Bridge) void {
+        self.ringsGone();
+        if (self.m.waiting() > 0) self.applied(self.nextCommit());
+        self.flushFacts();
+    }
+
     /// Nothing more will be read of the rings: what a commit waits for is not coming.
     pub fn ringsGone(self: *Bridge) void {
         self.has_rings = false;

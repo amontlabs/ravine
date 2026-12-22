@@ -1013,8 +1013,7 @@ pub const Runner = struct {
         // The rings are read from the helper's own mapping, which stays until the end; with none,
         // only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
-        r.bridge.ringsGone();
-        r.bridge.flushFacts();
+        r.bridge.finish();
         r.noteOpinions();
         const m = r.matcher orelse return;
         m.finish() catch {
