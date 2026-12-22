@@ -1272,6 +1272,109 @@ test "files imported: a chosen folder that Git ignores is sent, and the plan say
     try testing.expect(!(try walk.plan(testing.allocator, &root, &opts)).ignored);
 }
 
+test "files imported: a chosen folder is said to be ignored only when Git itself ignores it" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const T = struct {
+        /// After what `git init` wrote.
+        config: []const u8 = "",
+        worktree: []const u8 = "",
+        user: []const u8 = "",
+        /// Git's default excludes file.
+        default: []const u8 = "",
+        gitignore: []const u8 = "",
+        ignored: bool,
+        /// Git ignores it, and Ravine cannot tell.
+        unsure: bool = false,
+    };
+    const old = "[core]\n\texcludesFile = old\n";
+    const new = "[core]\n\texcludesFile = new\n";
+    const own = "[extensions]\n\tworktreeConfig = true\n";
+    const cases = [_]T{
+        .{ .config = old ++ new, .ignored = false },
+        .{ .config = new ++ old, .ignored = true },
+        .{ .config = new, .default = "/chosen/\n", .ignored = false },
+        .{ .default = "/chosen/\n", .ignored = true },
+        .{ .config = new, .user = "[core]\n\texcludesFile = ~/mine\n", .ignored = false },
+        .{ .user = "[core]\n\texcludesFile = ~/mine\n", .default = "x\n", .ignored = true },
+        .{ .config = "[core]\n\texcludesFile =\n", .default = "/chosen/\n", .ignored = false },
+        .{ .config = old ++ "[core]\n\texcludesFile = :(optional)none\n", .ignored = false },
+        .{ .config = "[core]\n\texcludesFile = :(optional)none\n", .default = "/chosen/\n", .ignored = true },
+        .{ .config = "[core]\n\texcludesFile = none\n", .default = "/chosen/\n", .ignored = false },
+        // A config of a worktree counts only where Git reads one.
+        .{ .config = new ++ own, .worktree = old, .ignored = true },
+        .{ .config = "[core]\n\trepositoryformatversion = -1\n" ++ new ++ own, .worktree = old, .ignored = false },
+        // A condition Ravine cannot tell, and one it can.
+        .{ .config = old ++ "[includeIf \"hasconfig:remote.*.url:x\"]\n\tpath = new.cfg\n", .ignored = true, .unsure = true },
+        .{ .config = new ++ "[includeIf \"hasconfig:remote.*.url:x\"]\n\tpath = old.cfg\n", .ignored = false },
+        .{ .config = new ++ "[includeIf \"gitdir:/\"]\n\tpath = old.cfg\n", .ignored = true },
+        // The disk's way to match case is not Git's.
+        .{ .config = "[core]\n\tignoreCase = false\n", .gitignore = "/CHOSEN/\n", .ignored = false },
+        .{ .config = "[core]\n\tignoreCase = true\n", .gitignore = "/CHOSEN/\n", .ignored = true },
+        .{ .config = "[core]\n\tignoreCase = false\n", .gitignore = "/chosen/\n", .ignored = true },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        const home = try tmp.mkdir(try std.fmt.allocPrint(a, "home{d}", .{i}));
+        for ([_][]const u8{ ".config", ".config/git" }) |dir| _ = try tmp.mkdir(try std.fmt.allocPrint(a, "home{d}/{s}", .{ i, dir }));
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        for ([_][2][]const u8{
+            .{ ".git/config", try std.mem.concat(a, u8, &.{ had, case.config }) }, .{ ".git/config.worktree", case.worktree },
+            .{ ".git/old.cfg", old },                                              .{ ".git/new.cfg", new },
+            .{ "old", "/chosen/\n" },                                              .{ "new", "hidden.txt\n" },
+            .{ ".gitignore", case.gitignore },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        for ([_][2][]const u8{ .{ ".gitconfig", case.user }, .{ "mine", "/chosen/\n" }, .{ ".config/git/ignore", case.default } }) |file| {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "home{d}/{s}", .{ i, file[0] }), file[1]);
+        }
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/chosen", .{rel}));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/chosen/keep.txt", .{rel}), "ID-1.");
+        try testing.expectEqual(case.ignored, try gitIgnoresFor(home, repo, "chosen"));
+        try expectSaid(try std.fmt.allocPrint(a, "{s}/chosen", .{repo}), home, case.ignored and !case.unsure);
+    }
+
+    // A folder in a submodule: the repository around it ignores the submodule, which is nothing to
+    // the submodule's own.
+    const home = try tmp.mkdir("home");
+    const seed = try tmp.mkdir("seed");
+    const top = try tmp.mkdir("top");
+    try fixture.expectRun(&.{ "git", "init", "-q", seed });
+    try fixture.expectRun(&.{ "git", "-C", seed, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i" });
+    try fixture.expectRun(&.{ "git", "init", "-q", top });
+    try fixture.expectRun(&.{ "git", "-C", top, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", seed, "inner" });
+    _ = try tmp.writeFile("top/.gitignore", "/inner/\n");
+    _ = try tmp.mkdir("top/inner/chosen");
+    _ = try tmp.writeFile("top/inner/chosen/keep.txt", "ID-1.");
+    const inner = try tmp.path("top/inner");
+    for ([_]bool{ false, true }) |ignored| {
+        if (ignored) _ = try tmp.writeFile("top/inner/.gitignore", "/chosen/\n");
+        try testing.expectEqual(ignored, try gitIgnoresFor(home, inner, "chosen"));
+        try expectSaid(try tmp.path("top/inner/chosen"), home, ignored);
+    }
+    // Nor where its Git directory is not as Git makes one, so that the walk goes by both.
+    _ = try tmp.writeFile("top/inner/.gitignore", "");
+    try fixture.expectRun(&.{ "/bin/rm", "-r", try tmp.path("top/.git/modules/inner/refs") });
+    const refs = try tmp.writeFile("top/.git/modules/inner/refs", "");
+    try fixture.expectRun(&.{ "/bin/chmod", "755", refs });
+    try testing.expect(!try gitIgnoresFor(home, inner, "chosen"));
+    try expectSaid(try tmp.path("top/inner/chosen"), home, false);
+}
+
+/// The folder `chosen` is sent, and said to be one Git ignores as `said` has it.
+fn expectSaid(chosen: []const u8, home: []const u8, said: bool) !void {
+    const opts: walk.Options = .{ .home = home };
+    var root = try walk.Root.open(testing.allocator, chosen, &opts);
+    defer root.close();
+    try testing.expectEqual(said, (try walk.plan(testing.allocator, &root, &opts)).ignored);
+    var walked = try walkTo(chosen, &opts);
+    defer walked.deinit();
+    try testing.expect(walked.holds("ID-1."));
+}
+
 test "files imported: a condition on where a repository is may hold through a link" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();

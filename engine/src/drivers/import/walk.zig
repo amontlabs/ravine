@@ -479,7 +479,8 @@ pub const Root = struct {
     holders: []Holder = &.{},
 
     /// Where its top is in `prefix`, and the first file of `above` in it.
-    const Holder = struct { top: compose.Path.Length = .{}, first: usize = 0, settings: Settings };
+    /// `plain` is that of its `Repository`.
+    const Holder = struct { top: compose.Path.Length = .{}, first: usize = 0, plain: bool = true, settings: Settings };
 
     /// Opens `source`, an absolute path, and reads what the walk needs from outside it.
     pub fn open(gpa: std.mem.Allocator, source: []const u8, opts: *const Options) Error!Root {
@@ -685,7 +686,7 @@ pub const Root = struct {
             if (levels.items[i].top != null) {
                 const repository = (try Repository.open(gpa, dir_fd, opts)) orelse return error.SourceChanged;
                 defer repository.close();
-                holders.appendAssumeCapacity(.{ .top = base, .first = files.items.len, .settings = try Settings.read(gpa, opts, &repository, dir_fd) });
+                holders.appendAssumeCapacity(.{ .top = base, .first = files.items.len, .plain = repository.plain, .settings = try Settings.read(gpa, opts, &repository, dir_fd) });
             }
             if (try readPatterns(gpa, dir_fd, ".gitignore", opts, .not_followed, null)) |bytes| {
                 try addPatterns(gpa, &files, prefix.upTo(base), bytes);
@@ -958,6 +959,9 @@ const Settings = struct {
     folded: bool = false,
     /// The patterns of the repository's `info/exclude`.
     info: ?Patterns = null,
+    /// What Git goes by, which only what is said of the folder chosen asks: its one excludes file,
+    /// and its way to match case, both where Ravine cannot tell.
+    git: struct { excludes: ?usize = null, exact: bool = true, folded: bool = false } = .{},
 
     /// The patterns of one file, which apply from the top of the repository.
     const Patterns = struct {
@@ -1020,23 +1024,40 @@ const Settings = struct {
             try own.read(sys.pathZ(&buf, "{s}/config", .{shared}) catch return error.SourceUnreadable, null);
             const each_its_own = own.worktree_config;
             const placed = own.versioned and (r.common == null or each_its_own);
+            // Git reads no config of a worktree beside one that `placed` passes over.
+            const without = if (own.versioned) null else own.in_force;
             if (each_its_own) try own.read(sys.pathZ(&buf, "{s}/config.worktree", .{where.gitdir.?}) catch return error.SourceUnreadable, null);
+            if (without) |in_force| own.in_force = in_force;
             // The config a linked worktree shares says where the repository's own files are, and
             // Git goes by it in the linked one only where each may have a config of its own.
             if (placed) try own.checkWorktree(r.common != null or isSubmodules(where.gitdir.?));
         }
 
+        const excludes_by: *const Config = switch (own.in_force.excludes) {
+            .unset => &user,
+            .default, .none, .file, .unknown => &own,
+        };
         for ([_]*const Config{ &user, &own }) |config| {
-            for (config.excludes.items) |*named| {
+            for (config.excludes.items, 0..) |*named, i| {
                 if (named.replaced) if (config.reach) |from| if (!from.inRepository(named.path)) continue;
-                try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
+                const added = try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
+                switch (excludes_by.in_force.excludes) {
+                    .file => |n| if (config == excludes_by and n == i) {
+                        s.git.excludes = added;
+                    },
+                    .unset, .default, .none, .unknown => {},
+                }
             }
         }
         if (repository) |r| if (try r.infoExclude(gpa, opts, &reach.?)) |bytes| {
             s.info = try patternsOf(gpa, bytes);
         };
         if (user.to_default or own.to_default) if (xdg_git) |d| {
-            try s.addExcludes(gpa, opts, sys.pathZ(&buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable, null, null);
+            const added = try s.addExcludes(gpa, opts, sys.pathZ(&buf, "{s}/ignore", .{d}) catch return error.SourceUnreadable, null, null);
+            switch (excludes_by.in_force.excludes) {
+                .unset, .default => s.git.excludes = added,
+                .none, .file, .unknown => {},
+            }
         };
         // The disk's way stays whatever a config says: one that came with the folder could say to
         // Ravine what it does not say to Git. Where none says anything Git tells case apart, as in
@@ -1045,14 +1066,25 @@ const Settings = struct {
         const said = user.exact or user.folded or own.exact or own.folded;
         s.folded = disk_folds or user.folded or own.folded;
         s.exact = !disk_folds or user.exact or own.exact or (repository != null and !said);
+        const case = switch (own.in_force.case) {
+            .unset => user.in_force.case,
+            .exact, .folded, .unknown => |case| case,
+        };
+        s.git.exact, s.git.folded = switch (case) {
+            .unset, .exact => .{ true, false },
+            .folded => .{ false, true },
+            .unknown => .{ true, true },
+        };
         return s;
     }
 
-    fn addExcludes(s: *Settings, gpa: std.mem.Allocator, opts: *const Options, path: []const u8, asked: ?Asked, reach: ?*const Reach) Error!void {
-        const bytes = (try readExcludesFile(gpa, path, opts, asked, reach)) orelse return;
+    /// Its place in `excludes`; null when it is not there.
+    fn addExcludes(s: *Settings, gpa: std.mem.Allocator, opts: *const Options, path: []const u8, asked: ?Asked, reach: ?*const Reach) Error!?usize {
+        const bytes = (try readExcludesFile(gpa, path, opts, asked, reach)) orelse return null;
         var patterns = try patternsOf(gpa, bytes);
         errdefer patterns.deinit(gpa);
         try s.excludes.append(gpa, patterns);
+        return s.excludes.items.len - 1;
     }
 
     fn patternsOf(gpa: std.mem.Allocator, bytes: []u8) Error!Patterns {
@@ -1234,6 +1266,23 @@ const Config = struct {
     /// either. Its `path` is as it is written.
     worktree: ?Named = null,
 
+    /// What Git goes by, where the lists above hold all that it may go by.
+    in_force: InForce = .{},
+
+    /// Each is what the last line that sets it says, `unknown` below a condition Ravine cannot tell.
+    const InForce = struct {
+        excludes: union(enum) {
+            unset,
+            /// Git's default file.
+            default,
+            none,
+            /// The one at this place in `Config.excludes`.
+            file: usize,
+            unknown,
+        } = .unset,
+        case: enum { unset, exact, folded, unknown } = .unset,
+    };
+
     /// The repository the config is read for, which conditions ask about; nothing in none.
     const Where = struct {
         top: ?[]const u8 = null,
@@ -1341,6 +1390,7 @@ const Config = struct {
                 const says = boolean(e.value);
                 if (g.doubted or says != true) g.exact = true;
                 if (g.doubted or says != false) g.folded = true;
+                g.in_force.case = if (g.doubted or says == null) .unknown else if (says.?) .folded else .exact;
             } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
                 g.worktree_config = boolean(e.value) orelse true;
             } else if (is(section, "core") and is(e.key, "repositoryformatversion") and g.depth == 1) {
@@ -1405,6 +1455,10 @@ const Config = struct {
     /// folder to start from.
     fn setExcludes(g: *Config, value: []const u8, by: Asked) Error!void {
         const optional = ":(optional)";
+        g.in_force.excludes = .none;
+        defer if (g.doubted) {
+            g.in_force.excludes = .unknown;
+        };
         const path = (try g.resolve(if (std.mem.startsWith(u8, value, optional)) value[optional.len..] else value, g.where.top, by)) orelse return;
         const named: Named = try .at(g.gpa, path, by);
         var kept = false;
@@ -1416,8 +1470,10 @@ const Config = struct {
         }
         if (std.mem.startsWith(u8, value, optional) and !isThere(path)) {
             g.to_default = true;
+            g.in_force.excludes = .default;
             return;
         }
+        g.in_force.excludes = .{ .file = g.excludes.items.len };
         try g.excludes.append(g.gpa, named);
         kept = true;
     }
@@ -2046,41 +2102,57 @@ const Walker = struct {
     fn ignored(w: *Walker, is_dir: bool) Error!bool {
         var each = w.scope;
         while (each) |scope| : (each = scope.around) {
-            // A repository is asked only of what is in it.
-            if (w.full.length().written <= scope.top.written) continue;
             if (try w.ignoredSpelled(scope, .written, is_dir)) return true;
             if (!w.full.below(scope.top).isOne() and try w.ignoredSpelled(scope, .composed, is_dir)) return true;
         }
         return false;
     }
 
-    /// Whether Git ignores the folder that was chosen, `full` being its path: itself, or with one
-    /// above it, since Git looks into no folder it ignores. One that is a repository of its own is
-    /// for Git no part of the one around it, and Git's own folder is nothing it ignores.
+    /// Whether Git itself ignores the folder that was chosen, `full` being its path: that folder, or
+    /// one above it, since Git looks into no folder it ignores. Only the repository it belongs to
+    /// says so, and nothing where Ravine cannot tell which that is. One that is a repository of its
+    /// own is for Git no part of the one around it, and Git's own folder is nothing it ignores.
     fn isChosenIgnored(w: *Walker) Error!bool {
+        const holders = w.root.holders;
         if (w.opts.include_ignored or w.root.place.dot_git or w.full.length().written == 0) return false;
-        if (try topOf(w.gpa, w.root.fd, w.opts)) |plain| if (plain) return false;
-        const answer = while (w.full.length().written > 0) : (w.full.pop()) {
-            if (try w.ignored(true)) break true;
+        if (!holders[holders.len - 1].plain or try topOf(w.gpa, w.root.fd, w.opts) != null) return false;
+        const scope = w.scope.?;
+        const answer = while (w.full.length().written > scope.top.written) : (w.full.pop()) {
+            if (try w.gitIgnores(scope)) break true;
         } else false;
         w.full.shrinkTo(.{});
         try w.full.pushPath(w.gpa, w.root.prefix.below(.{}));
         return answer;
     }
 
-    fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
-        if (scope.settings.exact and try w.ignoredAs(scope, spelling, is_dir, false)) return true;
-        return scope.settings.folded and try w.ignoredAs(scope, spelling, is_dir, true);
+    /// Whether Git ignores the folder `full` is at by what it goes by at `scope`, where `ignored`
+    /// asks all that it may go by. Both spellings of the name have to be ignored: which one Git reads
+    /// is a setting of its own.
+    fn gitIgnores(w: *Walker, scope: *const Scope) Error!bool {
+        const by = scope.settings.git;
+        const excludes = if (by.excludes) |i| scope.settings.excludes.items[i..][0..1] else &.{};
+        for ([_]compose.Spelling{ .written, .composed }) |spelling| {
+            for ([_]bool{ by.exact, by.folded }, [_]bool{ false, true }) |asked, fold| {
+                if (asked and !try w.ignoredAs(scope, excludes, spelling, true, fold)) return false;
+            }
+        }
+        return true;
     }
 
-    fn ignoredAs(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
+    fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
+        const excludes = scope.settings.excludes.items;
+        if (scope.settings.exact and try w.ignoredAs(scope, excludes, spelling, is_dir, false)) return true;
+        return scope.settings.folded and try w.ignoredAs(scope, excludes, spelling, is_dir, true);
+    }
+
+    fn ignoredAs(w: *Walker, scope: *const Scope, excludes: []const Settings.Patterns, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
         const stopping = w.opts.stopping;
         if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, stopping)) |says| return says;
         const rel = w.full.below(scope.top);
         if (scope.settings.info) |*info| {
             if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, stopping)) |says| return says;
         }
-        for (scope.settings.excludes.items) |*e| {
+        for (excludes) |*e| {
             if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, stopping) orelse false) return true;
         }
         return false;
