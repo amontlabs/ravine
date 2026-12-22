@@ -165,6 +165,80 @@ test "the copies of a first write are on the drive before the hook lets it throu
     try testing.expectEqualSlices(u8, before_img, img);
 }
 
+test "a resume ends the fault before it at the computer's first change, and never one met since" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    const Plant = struct {
+        fn copyFails(rig: *Rig, block: u64) !void {
+            rig.sim.fault = .{ .at = rig.sim.op_calls[@backingInt(sio.Op.write)] + 1, .op = .write, .effect = .no_space };
+            try testing.expectEqual(krun.HookVerdict.fail, rig.before(.write, block * bs, bs));
+        }
+    };
+    try Plant.copyFails(&r, 0);
+    // The guest writes before the resume is answered: its write lands.
+    r.hook.beginResume();
+    try testing.expect(r.hook.pausedByFault());
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 0, bs));
+    try r.done(.write, 0, bs, true);
+    r.hook.unpause();
+    try testing.expect(!r.hook.pausedByFault() and !r.store.paused);
+
+    // A second copy fails before the answer: the answer does not take it for the first.
+    try Plant.copyFails(&r, 1);
+    r.hook.beginResume();
+    try Plant.copyFails(&r, 2);
+    r.hook.unpause();
+    try testing.expect(r.hook.pausedByFault());
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 9 * bs, bs));
+    try testing.expectEqual(@as(u32, 3), r.hook.faults());
+
+    // Refused: all as it was, though the worker made a change that was still queued.
+    r.hook.beginResume();
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 3 * bs, bs));
+    try r.done(.write, 3 * bs, bs, true);
+    r.hook.stayPaused();
+    try testing.expect(r.hook.pausedByFault());
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 9 * bs, bs));
+    try testing.expectEqual(@as(u32, 3), r.hook.faults());
+
+    // With no change in between, the answer ends it.
+    r.hook.beginResume();
+    r.hook.unpause();
+    try testing.expect(!r.hook.pausedByFault());
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 0, bs));
+    try r.done(.write, 0, bs, true);
+}
+
+test "what a command says of a fault while the worker makes a change waits for nothing, and a fault that change meets is a new one" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    // As in the middle of a change: the worker has the lock, and none of these asks for it.
+    r.hook.mutex.lock();
+    defer r.hook.mutex.unlock();
+    r.hook.fault();
+    try testing.expectEqual(@as(u32, 1), r.hook.faults());
+    r.hook.beginResume();
+    // The copy of a change that came before the resume fails now: the answer leaves it.
+    r.hook.fault();
+    r.hook.unpause();
+    try testing.expect(r.hook.pausedByFault());
+    try testing.expectEqual(@as(u32, 2), r.hook.faults());
+    // Refused after a fault of its own: paused for one or the other, and counted once.
+    r.hook.beginResume();
+    r.hook.fault();
+    r.hook.stayPaused();
+    try testing.expect(r.hook.pausedByFault());
+    try testing.expectEqual(@as(u32, 3), r.hook.faults());
+    // A resume of a computer a person paused, refused: no fault comes of it.
+    r.hook.unpause();
+    r.hook.beginResume();
+    r.hook.stayPaused();
+    try testing.expect(!r.hook.pausedByFault());
+    try testing.expectEqual(@as(u32, 3), r.hook.faults());
+}
+
 test "a copy or a flush that fails fails the change and pauses; a change past the end only fails" {
     var r: Rig = undefined;
     try r.init(32, true);

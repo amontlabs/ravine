@@ -38,8 +38,8 @@
 //! libkrun's worker thread calls `before`, `written` and `done`, and a control thread of the
 //! helper `takeMoment`, `flushDisk`, and `enter` and `leave` around what else it does with the
 //! store: each takes `mutex`, which the guest may keep for as long as its change takes. The helper
-//! never waits for it while it holds the lock its commands are taken under. `pausedByFault` and
-//! `unpause` take no lock.
+//! never waits for it while it holds the lock its commands are taken under. What it says and asks of
+//! a fault takes no lock (`Fault`).
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -78,13 +78,24 @@ pub const Stats = struct {
     moments_waited: u64 = 0,
 };
 
-/// What the disk's worker and the helper's control loop tell each other of a fault.
-pub const Fault = enum(u8) {
-    none,
-    /// A copy or a flush failed: the computer is to be paused.
-    failed,
-    /// The computer goes on: the worker tells the store before the next change.
-    resumed,
+/// What the disk's worker and the helper's commands tell each other of a copy or a flush that
+/// failed, in one word that either changes at once, with no lock: a command never waits for the
+/// guest's change to say that the computer goes on.
+const Fault = packed struct(u64) {
+    /// How many there were: the helper tells each once.
+    count: u32 = 0,
+    /// The computer is to be paused, and the store takes no change.
+    now: bool = false,
+    /// Whether it was so as the resume under way began, put back when that is refused.
+    was: bool = false,
+    resuming: enum(u2) {
+        no,
+        /// Asked for, and no change came since.
+        began,
+        /// A change came since: the fault before the resume is over, and any now is a new one.
+        went_on,
+    } = .no,
+    _: u28 = 0,
 };
 
 pub const Hook = struct {
@@ -96,8 +107,8 @@ pub const Hook = struct {
     /// Where the filesystem the observer reads starts on the disk, in bytes.
     fs_offset: u64 = 0,
     next_req_id: u64 = 1,
-    /// One word, so that neither side ever undoes what the other said last.
-    fault: std.atomic.Value(Fault) = .init(.none),
+    /// A `Fault`.
+    fault_word: std.atomic.Value(u64) = .init(0),
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
     /// Calls of the control threads that wait for `mutex` or hold it, each counted before it asks:
@@ -141,7 +152,7 @@ pub const Hook = struct {
         defer self.mutex.unlock();
         // A moment asked for is made before the next change.
         self.letIn();
-        if (self.fault.cmpxchgStrong(.resumed, .none, .acq_rel, .acquire) == null) self.store.unpause();
+        self.store.paused = self.changeFault(.change_begins).now;
         switch (kind) {
             .write => self.stats.writes += 1,
             .write_zeroes => self.stats.zeroes += 1,
@@ -213,11 +224,9 @@ pub const Hook = struct {
         self.store.forget(id);
         self.stats.failed += 1;
         switch (err) {
-            error.OutOfRange => {},
-            // The store paused before: said again only when nobody was told, so a computer that
-            // goes on is not paused for the fault it was resumed from.
-            error.Paused => _ = self.fault.cmpxchgStrong(.none, .failed, .acq_rel, .acquire),
-            else => self.fault.store(.failed, .release),
+            // The store takes no change while there is a fault, which was said as it came.
+            error.OutOfRange, error.Paused => {},
+            else => self.fault(),
         }
         return .fail;
     }
@@ -357,24 +366,92 @@ pub const Hook = struct {
         self.enter();
         defer self.leave();
         const taken = self.store.flushDisk() catch |err| {
-            self.fault.store(.failed, .release);
+            self.fault();
             return err;
         };
         @memcpy(out[0..taken.len], taken);
         return out[0..taken.len];
     }
 
-    /// Whether a copy or a flush failed and the computer is to be paused.
-    pub fn pausedByFault(self: *const Hook) bool {
-        return switch (self.fault.load(.acquire)) {
-            .failed => true,
-            .none, .resumed => false,
-        };
+    // --- Faults. None of these takes a lock.
+
+    const FaultEvent = enum { met, change_begins, resume_begins, resumed, refused };
+
+    /// The word after `event`, and in its place.
+    fn changeFault(self: *Hook, event: FaultEvent) Fault {
+        var old = self.fault_word.load(.acquire);
+        while (true) {
+            const w: Fault = @bitCast(old);
+            var next = w;
+            const over = switch (w.resuming) {
+                .no, .began => true,
+                .went_on => false,
+            };
+            const began = switch (w.resuming) {
+                .began => true,
+                .no, .went_on => false,
+            };
+            switch (event) {
+                // Met by a change that came before the resume under way, it is a new one all the
+                // same: the resume's answer does not end it.
+                .met => {
+                    if (!w.now or began) next.count +%= 1;
+                    next.now = true;
+                    if (began) next.resuming = .went_on;
+                },
+                // The guest may run before the resume that lets it is answered: its first change
+                // does not meet the fault the computer was paused for.
+                .change_begins => if (began) {
+                    next.now = false;
+                    next.resuming = .went_on;
+                },
+                .resume_begins => {
+                    next.was = w.now;
+                    next.resuming = .began;
+                },
+                .resumed => {
+                    if (over) next.now = false;
+                    next.resuming = .no;
+                },
+                .refused => {
+                    next.now = w.now or w.was;
+                    next.resuming = .no;
+                },
+            }
+            old = self.fault_word.cmpxchgWeak(old, @bitCast(next), .acq_rel, .acquire) orelse return next;
+        }
     }
 
-    /// The computer goes on after a pause for a fault the helper dealt with: the store takes
-    /// changes again from the next one.
+    /// A copy or a flush failed: the helper pauses the computer.
+    pub fn fault(self: *Hook) void {
+        _ = self.changeFault(.met);
+    }
+
+    /// Whether a copy or a flush failed and the computer is to be paused.
+    pub fn pausedByFault(self: *const Hook) bool {
+        const w: Fault = @bitCast(self.fault_word.load(.acquire));
+        return w.now;
+    }
+
+    /// How many faults there were.
+    pub fn faults(self: *const Hook) u32 {
+        const w: Fault = @bitCast(self.fault_word.load(.acquire));
+        return w.count;
+    }
+
+    /// The computer is about to be resumed. The fault it was paused for ends with the first change
+    /// that comes, or with `unpause`; `stayPaused` says that the resume was refused.
+    pub fn beginResume(self: *Hook) void {
+        _ = self.changeFault(.resume_begins);
+    }
+
+    /// The computer runs again. A fault met since `beginResume` is a new one, and stays.
     pub fn unpause(self: *Hook) void {
-        self.fault.store(.resumed, .release);
+        _ = self.changeFault(.resumed);
+    }
+
+    /// The computer stays paused, for the fault it was paused for, if any, or one met since.
+    pub fn stayPaused(self: *Hook) void {
+        _ = self.changeFault(.refused);
     }
 };
