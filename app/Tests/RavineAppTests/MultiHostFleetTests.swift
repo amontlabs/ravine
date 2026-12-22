@@ -469,7 +469,7 @@ final class FleetHarness {
         #expect(back.computers.map(\.qualifiedName) == ["api.devbox"])
         #expect(back.computers.map(\.actionsEnabled) == [true])
         let seen = try #require(h.fleet.lastSeenNs[devbox])
-        #expect(try h.registry.load().first?.lastSeenNs == seen, "kept in hosts.json for ravine")
+        try await h.eventually("kept in hosts.json for ravine") { (try? h.registry.load().first?.lastSeenNs) == seen }
 
         // Gone again after it was seen: still listed with the computers last seen, actions off,
         // and when it was last seen.
