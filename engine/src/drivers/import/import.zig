@@ -131,7 +131,7 @@ fn runSaying(gpa: std.mem.Allocator, ctx: *const Context, why: *walk.Why) Result
 
     // 1. A stage this import made whole goes straight to the commit.
     const staged = journal.readStaged(gpa, ctx.journal_dir, effect, d) catch return failed(.unknown, null);
-    journal.removeOthers(gpa, ctx.journal_dir, effect, if (staged != null) ctx.key.op else null) catch return failed(.unknown, null);
+    journal.removeOthers(gpa, ctx.journal_dir, effect, ctx.key.op, staged != null) catch return failed(.unknown, null);
     if (staged) |s| return commit(gpa, ctx, s.nonce, s.summary);
     // The journal read and holds no whole stage of this import: no commit of it was ever asked,
     // since the journal says so, flushed, before one is. What fails from here placed nothing.
@@ -582,7 +582,8 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             ctx.key.effect = 0x64;
             ctx.limits.bytes = 2;
             _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
-            try testing.expect(!fixture.lexists(try m.tmp.path("computer/imports/000000000000002a.why")));
+            // The import after it leaves that there: who waited for the first may read it only now.
+            try testing.expect(fixture.lexists(try m.tmp.path("computer/imports/000000000000002a.why")));
             // One that went on without a folder above it says which, in the same place.
             try m.dir("shut");
             try m.dir("shut/inner");
