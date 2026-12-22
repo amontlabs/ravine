@@ -334,6 +334,81 @@ test "one file reached by two paths is removed once, and every checksum holds" {
     for ([_]u32{ 19, 22, 25 }) |ino| try testing.expectEqualSlices(u8, inodeBytes(d, ino), inodeBytes(out, ino));
 }
 
+fn own(d: []u8, ino: u32, uid: u32) void {
+    std.mem.writeInt(u16, inodeBytes(d, ino)[2..4], @truncate(uid), .little);
+    std.mem.writeInt(u16, inodeBytes(d, ino)[120..122], @truncate(uid >> 16), .little);
+}
+
+test "a user's link removes a file of the home's owner alone, and refuses the fork when it leads to another's" {
+    // Ana is a user whose number does not fit in its first sixteen bits.
+    const ana = 70_000;
+    const bob = 1001;
+    const Case = enum { ana_to_shadow, ana_to_bob, bobs_link_in_the_way, ana_to_her_own_folder, root_to_shared_folder, no_link, ana_to_a_folder_of_root };
+    for (std.enums.values(Case)) |case| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        const root = image.root_block;
+        try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
+        try image.makeFile(d, 14, 41, 40, "shadow", "root:shadowsecret");
+        try image.makeDir(d, 15, 42, image.root_ino, root, "home");
+        try image.makeDir(d, 16, 43, 15, 42, "ana");
+        own(d, 16, ana);
+        try image.makeDir(d, 17, 44, image.root_ino, root, "srv");
+        try image.makeFile(d, 18, 45, 44, "claude.json", secret);
+        var gone = true;
+        switch (case) {
+            .ana_to_shadow => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/etc/shadow", 0);
+                own(d, 19, ana);
+            },
+            .ana_to_bob => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/claude.json", 0);
+                own(d, 19, ana);
+                own(d, 18, bob);
+            },
+            // Root's link leads to one of bob's, which leads to a file of root.
+            .bobs_link_in_the_way => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/next", 0);
+                try image.makeLink(d, 20, 44, "next", "claude.json", 0);
+                own(d, 20, bob);
+            },
+            .ana_to_her_own_folder => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/claude.json", 0);
+                own(d, 19, ana);
+                own(d, 18, ana);
+            },
+            .root_to_shared_folder => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/claude.json", 0);
+                own(d, 18, bob);
+            },
+            .no_link => {
+                try image.makeFile(d, 19, 46, 43, ".claude.json", "a file root made in ana's home");
+            },
+            // Nothing there is a file to remove.
+            .ana_to_a_folder_of_root => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv", 0);
+                own(d, 19, ana);
+                gone = false;
+            },
+        }
+        errdefer std.debug.print("{t}\n", .{case});
+        switch (case) {
+            .ana_to_shadow, .ana_to_bob, .bobs_link_in_the_way => try refused(error.Owner, d),
+            .ana_to_her_own_folder, .root_to_shared_folder, .ana_to_a_folder_of_root => {
+                var out = try Scrubbed.run(d);
+                defer out.sim.deinit();
+                try testing.expect(out.holds("shadowsecret"));
+                try testing.expectEqual(!gone, out.holds(secret));
+            },
+            .no_link => {
+                var out = try Scrubbed.run(d);
+                defer out.sim.deinit();
+                try testing.expect(!out.holds("a file root made"));
+            },
+        }
+    }
+}
+
 /// A tree of folders, files and links as the kernel sees it, by whole paths, and its lookup written
 /// the plainest way: a link's target takes its place in the text of the path, which is read again
 /// from the start.
@@ -346,12 +421,15 @@ const Model = struct {
         name: []const u8,
         target: []const u8 = "",
         there: bool = true,
+        uid: u32 = 0,
     };
     nodes: std.ArrayList(Node) = .empty,
     a: std.mem.Allocator,
     /// The links the last lookup followed, and the files removed past one or more.
     links: usize = 0,
     past_links: usize = 0,
+    /// One of those links was a user's.
+    users: bool = false,
 
     fn child(m: *const Model, dir: usize, name: []const u8) ?usize {
         for (m.nodes.items, 0..) |n, i| {
@@ -365,6 +443,7 @@ const Model = struct {
         var path = whole;
         var links: usize = 0;
         defer m.links = links;
+        m.users = false;
         again: while (true) {
             const must_be_dir = std.mem.endsWith(u8, path, "/") or std.mem.endsWith(u8, path, "/.") or std.mem.endsWith(u8, path, "/..");
             var at: usize = 0;
@@ -383,6 +462,7 @@ const Model = struct {
                 if (n.link) {
                     links += 1;
                     if (links > 40) return null;
+                    m.users = m.users or n.uid != 0;
                     const before = if (std.mem.startsWith(u8, n.target, "/")) "" else done.items;
                     path = try std.fmt.allocPrint(m.a, "{s}/{s}{s}", .{ before, n.target, path[parts.index..] });
                     continue :again;
@@ -395,11 +475,30 @@ const Model = struct {
         }
     }
 
-    fn remove(m: *Model, path: []const u8) !void {
+    fn remove(m: *Model, path: []const u8, owner: u32) !void {
         const at = try m.lookup(path) orelse return;
         if (m.nodes.items[at].dir) return;
+        if (m.users and m.nodes.items[at].uid != owner) return error.Owner;
         m.nodes.items[at].there = false;
         m.past_links += @intFromBool(m.links > 0);
+    }
+
+    /// Removes what the login paths `logins` of each home and the host keys lead to.
+    fn removeLogins(m: *Model, logins: []const []const u8) !void {
+        if (try m.lookup("/etc/ssh/")) |ssh| {
+            for (m.nodes.items) |n| {
+                if (n.parent != ssh or !n.there) continue;
+                if (std.mem.startsWith(u8, n.name, "ssh_host_") and std.mem.endsWith(u8, n.name, "_key"))
+                    try m.remove(try std.fmt.allocPrint(m.a, "/etc/ssh/{s}", .{n.name}), 0);
+            }
+        }
+        for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/root/{s}", .{l}), 0);
+        const homes = try m.lookup("/home/") orelse return;
+        for (m.nodes.items, 0..) |n, i| {
+            if (i == 0 or n.parent != homes) continue;
+            const home = try m.lookup(try std.fmt.allocPrint(m.a, "/home/{s}/", .{n.name})) orelse continue;
+            for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/home/{s}/{s}", .{ n.name, l }), m.nodes.items[home].uid);
+        }
     }
 };
 
@@ -410,7 +509,8 @@ test "the scrub removes the files a plain lookup of each login path finds, whate
     const r = prng.random();
     var gone: usize = 0;
     var through_links: usize = 0;
-    for (0..1200) |round| {
+    var refusals: usize = 0;
+    for (0..1600) |round| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -420,6 +520,8 @@ test "the scrub removes the files a plain lookup of each login path finds, whate
         try m.nodes.append(a, .{ .dir = true, .parent = 0, .name = "" });
         // Node i is inode 10 + i, and what it holds lies in block 100 + i.
         const count = 6 + r.uintLessThan(usize, 44);
+        // In half of the disks, some of it belongs to users.
+        const users = round % 2 == 0;
         for (1..count) |i| {
             const parent = for (0..64) |_| {
                 const p = r.uintLessThan(usize, i);
@@ -470,26 +572,24 @@ test "the scrub removes the files a plain lookup of each login path finds, whate
                 try m.nodes.append(a, .{ .dir = true, .parent = parent, .name = name });
             }
         }
-        const was = m.nodes.items.len;
-        if (try m.lookup("/etc/ssh/")) |ssh| {
-            for (m.nodes.items) |n| {
-                if (n.parent != ssh or !n.there) continue;
-                if (std.mem.startsWith(u8, n.name, "ssh_host_") and std.mem.endsWith(u8, n.name, "_key"))
-                    try m.remove(try std.fmt.allocPrint(a, "/etc/ssh/{s}", .{n.name}));
-            }
-        }
-        for (logins) |l| try m.remove(try std.fmt.allocPrint(a, "/root/{s}", .{l}));
-        if (try m.lookup("/home/")) |homes| {
-            for (m.nodes.items, 0..) |n, i| {
-                if (i == 0 or n.parent != homes) continue;
-                for (logins) |l| try m.remove(try std.fmt.allocPrint(a, "/home/{s}/{s}", .{ n.name, l }));
-            }
-        }
-        try testing.expectEqual(was, m.nodes.items.len);
-        var out = Scrubbed.run(d) catch |err| {
-            std.debug.print("round {d}: refused\n", .{round});
-            return err;
+        if (users) for (m.nodes.items[1..], 1..) |*n, i| {
+            if (n.name.len == 0 or r.boolean()) continue;
+            n.uid = 1000 + r.uintLessThan(u32, 2);
+            own(d, @intCast(10 + i), n.uid);
         };
+        const was = m.nodes.items.len;
+        const refuses = if (m.removeLogins(&logins)) |_| false else |err| switch (err) {
+            error.Owner => true,
+            else => |e| return e,
+        };
+        refusals += @intFromBool(refuses);
+        try testing.expectEqual(was, m.nodes.items.len);
+        errdefer std.debug.print("round {d}\n", .{round});
+        if (refuses) {
+            try refused(error.Owner, d);
+            continue;
+        }
+        var out = try Scrubbed.run(d);
         defer out.sim.deinit();
         for (m.nodes.items, 0..) |n, i| {
             if (n.dir or n.link or n.name.len == 0) continue;
@@ -504,9 +604,10 @@ test "the scrub removes the files a plain lookup of each login path finds, whate
         through_links += m.past_links;
     }
     // Files went, and some of them past a link.
-    errdefer std.debug.print("{d} files went, {d} past links\n", .{ gone, through_links });
+    errdefer std.debug.print("{d} files went, {d} past links, {d} disks refused\n", .{ gone, through_links, refusals });
     try testing.expect(gone > 300);
     try testing.expect(through_links > 50);
+    try testing.expect(refusals > 10);
 }
 
 test "a folder's block with a wrong checksum on the way to a login refuses the fork" {
