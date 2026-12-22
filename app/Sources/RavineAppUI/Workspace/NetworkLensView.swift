@@ -221,7 +221,7 @@ enum NetworkHostTally {
     static func filter(_ entries: [Entry], query: String) -> [Entry] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return entries }
-        return entries.filter { $0.host.localizedCaseInsensitiveContains(q) }
+        return entries.filter { RecordPhrase.finds(q, inName: $0.host) }
     }
 }
 

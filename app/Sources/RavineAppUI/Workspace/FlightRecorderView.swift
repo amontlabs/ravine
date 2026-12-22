@@ -383,12 +383,8 @@ enum WorkbenchRecordFormatter {
         phrase(row, on: host, port: port).text
     }
 
-    /// The words of a row, as the filter looks in them.
-    static func typedText(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
-        phrase(row, on: host, port: port).typed
-    }
-
-    private static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
+    /// The words of a row, with the names in them.
+    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
         let line = row.line
         let f = line.fields
         let words = WorkspaceRecordText.phrase(line, on: host)
@@ -1342,11 +1338,10 @@ struct RecorderModel: Sendable {
         var tag: String { RecordLineTag.of(line) }
         var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
-        /// Its words, as VoiceOver reads them.
-        var plainText: String { WorkbenchRecordFormatter.plainText(row, on: host, port: port) }
-
-        /// Its words, as the filter looks in them.
-        var typedText: String { WorkbenchRecordFormatter.typedText(row, on: host, port: port) }
+        /// Its words, which the filter looks in.
+        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port) }
+        /// The same as VoiceOver reads them.
+        var plainText: String { phrase.text }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
@@ -1737,7 +1732,7 @@ struct RecorderModel: Sendable {
             let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
-                if !rawMatches && !display.typedText.localizedStandardContains(query) {
+                if !rawMatches && !display.phrase.holds(query) {
                     if let kept { built[id] = kept }
                     continue
                 }

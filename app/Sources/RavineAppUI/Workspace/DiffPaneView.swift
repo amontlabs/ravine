@@ -467,7 +467,7 @@ enum DiffRowText {
     static func filter(_ rows: [DiffRow], query: String) -> [DiffRow] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return rows }
-        return rows.filter { $0.path.localizedCaseInsensitiveContains(q) }
+        return rows.filter { RecordPhrase.finds(q, inName: $0.path) }
     }
 }
 

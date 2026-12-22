@@ -17,8 +17,18 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
     private(set) var pieces: [Piece]
 
     var text: String { pieces.map(\.text).joined() }
-    /// What a search looks in: a name is found as it is, not as its row has it.
+    /// The text with each name as it is.
     var typed: String { pieces.map(\.typed).joined() }
+
+    /// Whether a search for `query` finds it. A name is found as it is, and as its row has it: a mark
+    /// nobody sees can only be typed as the row shows it.
+    func holds(_ query: String) -> Bool {
+        if typed.localizedStandardContains(query) { return true }
+        return pieces.contains { $0.isName && $0.text != $0.typed } && text.localizedStandardContains(query)
+    }
+
+    /// The same for a name that stands alone.
+    static func finds(_ query: String, inName name: String) -> Bool { ("\(name: name)" as RecordPhrase).holds(query) }
 
     /// The first `limit` characters, and `…` when there are more.
     func clipped(to limit: Int) -> RecordPhrase {

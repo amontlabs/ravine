@@ -107,7 +107,7 @@ import Testing
         let raw = #"{"v":1,"seq":1,"prev":"\#(String(repeating: "0", count: 64))","time":"2026-12-22T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","# + stored
         let lines = [try RecordLine.decode(line: raw)]
         #expect(lines[0].fields["path"]?.stringValue == name)
-        for query in [name, "write \(name)"] {
+        for query in [name, "write \(name)", ShownText.escaped(name)] {
             let key = RecorderKey(
                 count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], epoch: 1, window: .live, pill: .all, search: query)
             #expect(try #require(await RecorderModel.build(lines: lines, key: key, version: 1)).rows.count == 1, "\(query)")
@@ -115,7 +115,26 @@ import Testing
         let report = Wire.recordLine(
             seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "odd", is: "report",
             fields: ["what": name], outside: "agent")
-        #expect(RecorderModel.DisplayRow(PresentedRecordLine(report)).typedText == "odd  what=\(name) unverified report")
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(report)).phrase.typed == "odd  what=\(name) unverified report")
+    }
+
+    /// Every lens finds a name as it is and as its row shows it: a mark that turns text around cannot
+    /// be typed, and is what the row is there to show.
+    @MainActor
+    @Test func everyFilterFindsANameAsItsRowShowsIt() {
+        let name = "a\u{202E}b", shown = #"A\u{202e}b"#
+        #expect(RecordPhrase.finds(name, inName: name) && RecordPhrase.finds(shown, inName: name))
+        #expect(!RecordPhrase.finds("ab", inName: name) && !RecordPhrase.finds(shown, inName: "ab"))
+        // Backslashes the name really has are found as they are.
+        #expect(RecordPhrase.finds(shown, inName: #"a\u{202e}b"#))
+        let hosts = NetworkHostTally.of([Self.line(1, ["host": name, "id": 1, "way": "ended"]), Self.line(2, ["host": "ab", "id": 2, "way": "ended"])])
+        let calls = RecordWordsTests.conversations([
+            RecordWordsTests.call("model_asked=\(name)", seq: 1, side: "request"), RecordWordsTests.call("model_asked=ab", seq: 2, connection: 8, side: "request"),
+        ])
+        for query in [name, shown] {
+            #expect(NetworkHostTally.filter(hosts, query: query).map(\.host) == [name])
+            #expect(TrafficConversation.filter(calls, query: query).flatMap(\.requests).map(\.modelAsked) == [name])
+        }
     }
 
     // MARK: Runs

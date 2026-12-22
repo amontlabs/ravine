@@ -589,20 +589,16 @@ struct TrafficConversation: Identifiable {
     }
 
     static func filter(_ conversations: [TrafficConversation], query: String) -> [TrafficConversation] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return conversations }
+        func found(_ names: [String?]) -> Bool { names.contains { $0.map { RecordPhrase.finds(q, inName: $0) } ?? false } }
         return conversations.compactMap { conv in
-            let convMatches = conv.conversation.lowercased().contains(q)
-                || [conv.modelAsked, conv.modelAnswered, conv.provider].contains { $0?.lowercased().contains(q) ?? false }
-            if convMatches { return conv }
+            if found([conv.conversation, conv.modelAsked, conv.modelAnswered, conv.provider]) { return conv }
             let matchedReqs = conv.requests.filter { req in
-                if "request \(req.requestText)".lowercased().contains(q) { return true }
-                if [req.modelAsked, req.modelAnswered, req.provider].contains(where: { $0?.lowercased().contains(q) ?? false }) { return true }
+                if found(["request \(req.requestText)", req.modelAsked, req.modelAnswered, req.provider]) { return true }
                 return req.toolLines.contains { tool in
                     let f = tool.line.fields
-                    let name = TrafficFactParser.tool(in: f) ?? ""
-                    let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
-                    return name.lowercased().contains(q) || target.lowercased().contains(q)
+                    return found([TrafficFactParser.tool(in: f), f["command"]?.stringValue ?? f["path"]?.stringValue])
                 }
             }
             guard !matchedReqs.isEmpty else { return nil }
