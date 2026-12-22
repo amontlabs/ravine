@@ -156,9 +156,16 @@ const Chain = struct {
     }
 
     fn header(c: *Chain, n: u32, bytes: []const u8) ChainError!void {
+        if (!try c.follows(n, bytes)) return error.Damaged;
+    }
+
+    /// Whether the header `bytes`, of segment `n` of this scope, names the last line read as the
+    /// one before its first. A header of another scope, or of another segment, is damage.
+    fn follows(c: *const Chain, n: u32, bytes: []const u8) ChainError!bool {
         if (bytes.len < segment.header_size) return error.Damaged;
         const h = try segment.decodeHeader(bytes[0..segment.header_size]);
-        if (h.segment != n or h.computer != c.computer or h.first_seq != c.next_seq or !std.mem.eql(u8, &h.prev, &c.prev)) return error.Damaged;
+        if (h.segment != n or h.computer != c.computer) return error.Damaged;
+        return h.first_seq == c.next_seq and std.mem.eql(u8, &h.prev, &c.prev);
     }
 
     /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
@@ -516,11 +523,17 @@ pub const Scope = struct {
         /// Begun and not finished: its header never made it to disk whole, so no line of it was
         /// ever committed.
         header_torn,
+        /// Its header is whole, and names another line than the last one read as the line before
+        /// it.
+        not_next,
         /// After its last whole line, where the file ends too.
         whole: u64,
-        /// After its last whole line, with bytes past it that hold none.
+        /// After its last whole line, with bytes past it that are no line of the record.
         cut: u64,
     };
+
+    /// A segment that ends in bytes that are no line, and where its last line ends.
+    const Tail = struct { segment: u32, end: u64 };
 
     fn recover(self: *Scope, segments: []const u32) OpenError!void {
         const ops = self.ops;
@@ -544,29 +557,29 @@ pub const Scope = struct {
         };
         defer r.deinit();
         const chain = &r.chain;
-        // Only the last segment can end in a write cut short, and only after the head.
+        var tails: std.ArrayList(Tail) = .empty;
+        defer tails.deinit(self.gpa);
+        // A segment after the head's line that does not continue the record.
+        var stray: ?u32 = null;
         for (segments) |n| switch (try self.recoverSegment(&r, n)) {
             .whole => |end| {
                 self.segment = n;
                 self.size = end;
             },
+            // The segment after this one follows its last line, or there is none: were it
+            // otherwise, `not_next` says so of the next one.
             .cut => |end| {
-                if (n != segments.len or chain.lines < r.committed) return error.Damaged;
-                const fd = try self.openSegmentToWrite(n);
-                defer ops.close(fd);
-                try ops.truncate(fd, end);
-                try ops.flush(fd);
+                try tails.append(self.gpa, .{ .segment = n, .end = end });
                 self.segment = n;
                 self.size = end;
             },
-            // The segment is removed, and the next line goes on at the end of the one before,
+            // Nothing of the segment was ever acknowledged, for the head names a line before it:
+            // one that was not begun, whose removal a stop undid, or one that follows a line never
+            // made durable. It is removed, and the next line goes on at the end of the one before,
             // never over its header.
-            .header_torn => {
+            .header_torn, .not_next => {
                 if (n != segments.len or chain.lines < r.committed) return error.Damaged;
-                var pbuf: sys.PathBuf = undefined;
-                try ops.unlink(try self.segmentPath(&pbuf, n));
-                try ops.flushDir(self.dirZ());
-                self.segment = n - 1;
+                stray = n;
             },
         };
         // The head names a line the segments must hold, with the same hash.
@@ -580,6 +593,11 @@ pub const Scope = struct {
         self.head_segment = r.last_line_segment;
         self.last_engine_event = chain.last_engine_event;
         self.last_time_ns = r.last_time_ns;
+        if (stray) |n| {
+            var pbuf: sys.PathBuf = undefined;
+            try ops.unlink(try self.segmentPath(&pbuf, n));
+            try ops.flushDir(self.dirZ());
+        }
         // Lines past the head, or a segment begun after the head's, were written by a run that
         // stopped before its next head: a flush of theirs may have failed and dropped them, the
         // segment's bytes or its entry (`fail_dropping`), while the system's cache still shows
@@ -587,9 +605,18 @@ pub const Scope = struct {
         // whole, under a new entry, and flushed with the scope's directory before a head names a
         // line of it. Segments before it were flushed whole, with their entries, before the next
         // one was begun.
-        if (self.segment > 0 and (chain.lines > r.committed or self.segment > r.committed_segment)) {
-            try self.rewriteSegment(self.segment);
+        const again = self.segment > 0 and (chain.lines > r.committed or self.segment > r.committed_segment);
+        // Bytes past a segment's lines are cut where they are when the head names its last line:
+        // written again for that alone, the segment would lose lines acknowledged when the flush
+        // of its new entry failed and the machine stopped. A segment written again leaves them out.
+        for (tails.items) |t| {
+            if (again and t.segment == self.segment) continue;
+            const fd = try self.openSegmentToWrite(t.segment);
+            defer ops.close(fd);
+            try ops.truncate(fd, t.end);
+            try ops.flush(fd);
         }
+        if (again) try self.rewriteSegment(self.segment);
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
         if (chain.lines > r.committed) {
@@ -614,7 +641,7 @@ pub const Scope = struct {
         var stream = try SegmentStream.begin(self.gpa, self.ops, fd, &r.stream_buf);
         const header = stream.headerBytes();
         if (header.len < segment.header_size or (stream.eof and stream.filled == segment.header_size and headerDamaged(header))) return .header_torn;
-        try r.chain.header(n, header);
+        if (!try r.chain.follows(n, header)) return .not_next;
         var end: u64 = segment.header_size;
         while (true) {
             _ = r.arena.reset(.retain_capacity);
@@ -622,9 +649,14 @@ pub const Scope = struct {
                 .line => |l| {
                     const prev = r.chain.prev;
                     try self.blocks.ensureUnusedCapacity(self.gpa, 1);
-                    // A whole frame whose checksum holds was written whole: a wrong number or
-                    // link in it is damage, never a write cut short.
-                    const line = try r.chain.line(r.arena.allocator(), n, l.offset, l.bytes);
+                    // A whole frame whose checksum holds was written whole: one with a wrong number
+                    // or link is damage, never a write cut short. After the head it is a line never
+                    // acknowledged, that followed one taken back since; at the end of a closed
+                    // segment the next one follows, it is none. The record ends before it.
+                    const line = r.chain.line(r.arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
+                        error.Damaged => return .{ .cut = end },
+                        error.VersionUnsupported, error.OutOfMemory => |e| return e,
+                    };
                     self.noteLine(&line, prev);
                     end = l.offset + segment.frame_header_size + l.bytes.len;
                     r.last_time_ns = line.time_ns;
@@ -2219,6 +2251,141 @@ test "a segment that could not be begun is begun once there is room" {
         defer scope.close();
         try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
     }
+}
+
+test "a segment that could not be begun and is back after a stop is taken away: the lines before it are the record" {
+    // The disk fails while a segment is begun: its file is taken away, and that is not flushed. A
+    // shorter line then goes on in the segment before, and the machine stops, keeping any part of
+    // what was not flushed: the file can be back, after a line it does not follow.
+    var back: u32 = 0;
+    for ([_]io.sim_sys.Fault{
+        .{ .at = 0, .op = .flush_dir, .effect = .fail },
+        .{ .at = 0, .op = .flush_dir, .effect = .fail_dropping },
+        .{ .at = 0, .op = .flush, .effect = .fail },
+    }) |fault| for (0..300) |seed| {
+        var sim: SimSys = .init(testing.allocator, .{ .seed = seed });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const text: [700]u8 = @splat('x');
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            scope.segment_size_max = 1100;
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            sim.fault = fault;
+            sim.fault.?.at = sim.op_calls.get(fault.op.?) + 1;
+            // The segment before is flushed first, then the header.
+            if (fault.op == .flush) sim.fault.?.at += 1;
+            try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text }));
+            try testing.expect(sim.struck);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = "short" });
+        }
+        sim.crashAs(.out_of_order);
+        sim.restart();
+        back += @intFromBool(sim.exists("/rec/c1/000002.ravinerec"));
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            const seq = scope.head().?.seq;
+            try testing.expect(seq == 1 or seq == 2);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            const report = try scope.verify();
+            try testing.expectEqual(Outcome.intact, report.outcome);
+            try testing.expectEqual(seq + 1, report.lines);
+        }
+        try sim.expectNoLeaks();
+    };
+    // Some of those stops did bring the file back.
+    try testing.expect(back > 20);
+}
+
+/// The frames of `bytes`, a segment's whole file: where each one ends.
+fn frameEnds(bytes: []const u8, ends: []usize) void {
+    var frames: segment.Frames = .{ .bytes = bytes };
+    for (ends) |*e| {
+        const l = frames.next().line;
+        e.* = l.offset + segment.frame_header_size + l.bytes.len;
+    }
+}
+
+test "after the line the head names, a whole line that does not follow ends the record there, and one before it is damage" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    const seg = "/rec/c1/000001.ravinerec";
+    // Two records of the same two lines first, whose later lines are as long in each.
+    var files: [2][]u8 = undefined;
+    for (&files, [_][]const u8{ "/a", "/b" }, [_]u64{ 3, 6 }) |*f, dir, from| {
+        sim.mkdirDurable(dir);
+        var dir_buf: sys.PathBuf = undefined;
+        var scope = try Scope.openWithSys(gpa, &ops, try sys.pathZ(&dir_buf, "{s}/c1", .{dir}), 1);
+        defer scope.close();
+        for ([_]u64{ 1, 2, from, from + 1 }) |n| try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+        try scope.commit();
+        f.* = try gpa.dupe(u8, sim.contents(try sys.pathZ(&dir_buf, "{s}/c1/000001.ravinerec", .{dir})).?);
+    }
+    defer for (files) |f| gpa.free(f);
+    var ends: [4]usize = undefined;
+    frameEnds(files[0], &ends);
+    // Line 3 of one and line 4 of the other: written again after they were taken back, and kept in
+    // part by a stop.
+    const mixed = try gpa.dupe(u8, files[0]);
+    defer gpa.free(mixed);
+    @memcpy(mixed[ends[2]..], files[1][ends[2]..]);
+    var buf: [160]u8 = undefined;
+    for ([_]u64{ 2, 3, 4 }) |named_line| {
+        sim.mkdirDurable("/rec/c1");
+        sim.writeDurable(seg, mixed);
+        const at = ends[named_line - 2 ..][0..2];
+        const hex = segment.hexOf(&segment.lineHash(mixed[at[0] + segment.frame_header_size .. at[1]]));
+        sim.writeDurable("/rec/c1/head", try std.fmt.bufPrint(&buf, "{{\"v\":1,\"seq\":{d},\"hash\":\"{s}\",\"segment\":1}}\n", .{ named_line, &hex }));
+        if (named_line == 4) {
+            try testing.expectError(error.Damaged, Scope.openWithSys(gpa, &ops, "/rec/c1", 1));
+            try testing.expectEqualSlices(u8, mixed, sim.contents(seg).?);
+            continue;
+        }
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 3), scope.head().?.seq);
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+        try testing.expectEqualSlices(u8, mixed[0..ends[2]], sim.contents(seg).?);
+    }
+    try sim.expectNoLeaks();
+}
+
+test "bytes past the last line of a closed segment are cut when the next segment follows that very line" {
+    const gpa = testing.allocator;
+    // What an engine left there that began a segment over a part of a line it could not write.
+    for ([_]usize{ 1, segment.frame_header_size, 300 }) |len| for ([_]u8{ 0, 'x' }) |byte| {
+        var sim: SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        var w: Writer = .{};
+        try w.run(&ops);
+        const segs = try listSegments(gpa, &ops, "/rec/c1");
+        defer gpa.free(segs);
+        try testing.expect(segs.len >= 3);
+        for ([_][]const u8{ "/rec/c1/000001.ravinerec", "/rec/c1/000002.ravinerec" }) |seg| {
+            const whole = sim.contents(seg).?;
+            const hurt = try gpa.alloc(u8, whole.len + len);
+            defer gpa.free(hurt);
+            @memcpy(hurt[0..whole.len], whole);
+            @memset(hurt[whole.len..], byte);
+            sim.writeDurable(seg, hurt);
+        }
+        try testing.expectEqual(Outcome.damaged, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
+        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
+        sim.crash();
+        sim.restart();
+        try testing.expectEqual(Outcome.intact, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
+        try sim.expectNoLeaks();
+    };
 }
 
 test "a directory that cannot be read, or a head that cannot, is a failure and not damage" {
