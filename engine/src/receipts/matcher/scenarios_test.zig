@@ -914,6 +914,29 @@ test "a write's reach ends at the first of its file's syncs after it, however ma
     try w.expect(f, .{ .matched = run_b });
 }
 
+test "a matched write whose data is never seen to land is let go once its minute is over" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    // Each write is matched by its inode's time; its data lands in blocks of no known file.
+    const each = 50;
+    var facts: [each]FileFact = undefined;
+    const commits = 200;
+    for (1..commits + 1) |t| {
+        const tid: types.Tid = @intCast(t);
+        for (&facts, 0..) |*f, i| {
+            const key: FileKey = .{ .dev = root_dev, .ino = t * each + i, .gen = 1 };
+            try w.rep(100, write(key, tid));
+            f.* = .{ .op = .change, .file = key, .what = .{ .mtime = true }, .mode = 0o644, .size = 9 };
+        }
+        _ = try w.commitAt(tid, @as(u64, t) * second, &facts);
+        try w.take(&tally);
+        // Those of the last minute, and no more than that.
+        try testing.expect(w.m.report_live <= 62 * each);
+    }
+    try testing.expectEqual(@as(u32, @intCast(commits * each)), tally.of_a);
+}
+
 test "more open reports than the table holds: the oldest go, and what they could have said is a gap" {
     var w = try W.init();
     defer w.deinit();

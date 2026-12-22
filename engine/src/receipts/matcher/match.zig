@@ -57,8 +57,8 @@
 //!   what a later one asks of it is noted: on each open report of its file, the first commit that
 //!   ended the report's account, and in `files.zig` the file's names, mode and size.
 //! - A report is let go once it has its opinion and no fact to come can be its own: a name's or an
-//!   attribute's once its transaction is settled, a write's once its data landed or the sync that
-//!   bounds it is passed, a sync once the writes it settles are gone, a raw write once a commit
+//!   attribute's once its transaction is settled, a write's once its data landed, its minute is
+//!   over or the sync that bounds it is passed, a sync once the writes it settles are gone, a raw write once a commit
 //!   touched its blocks.
 //! - What stays open for good (a write whose data never lands, a connection nothing passed) stays
 //!   while there is room. Once three quarters of the reports are open, those no fact can match any
@@ -2180,6 +2180,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         fn letReportsGo(self: *Self) void {
+            const latest = self.lastTimed(self.settled[self.current]);
             for (0..self.report_len) |jj| {
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
@@ -2200,7 +2201,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             }
                         },
                         .write => {
-                            if (tid > s or !self.isOver(j)) continue;
+                            if (tid > s or !(self.isOver(j) or self.isExpired(j, s, latest))) continue;
                             if (self.hasOpenSync(j)) continue;
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
