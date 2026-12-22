@@ -960,9 +960,11 @@ private func sigusr1Disposition() -> Int {
         window.close()
     }
 
-    @Test func aTopBarClickDuringABackdropsFadeOutIsNotCaught() async throws {
+    @Test func aTopBarClickDuringABackdropsFadeOutIsNotCaught() {
         let shell = ShellState()
         let (bridge, tracer, _, window) = setUp(shell)
+        var now = ContinuousClock.now
+        bridge.now = { now }
         let button = ButtonLikeView(frame: NSRect(x: 300, y: 265, width: 30, height: 30))
         window.contentView?.addSubview(button)
         bridge.noteTopBarControl(RavineAccessibilityID.topBarSecrets, frame: CGRect(x: 300, y: 5, width: 30, height: 30))
@@ -974,11 +976,12 @@ private func sigusr1Disposition() -> Int {
 
         // The panel has just closed: its backdrop is still fading out over the button.
         bridge.noteShellChanged("panel.close", before: .panel(.newComputer), shell: shell)
+        now += AppKitTracerBridge.settleDelay - .milliseconds(1)
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
         #expect(tracer.failures.isEmpty)
 
         // Once the close has settled, a backdrop still there is caught.
-        try await Task.sleep(for: AppKitTracerBridge.settleDelay + .milliseconds(100))
+        now += .milliseconds(1)
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
         #expect(Set(kinds(tracer)) == [.staleOverlayHit, .topBarClickIntercepted])
         bridge.uninstall()

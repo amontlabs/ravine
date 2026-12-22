@@ -82,6 +82,8 @@ final class AppKitTracerBridge {
     private var escapePending = false
     private var lastShellChange: ContinuousClock.Instant?
 
+    /// The clock that tells whether a change of the shell has rested.
+    var now: () -> ContinuousClock.Instant = { ContinuousClock.now }
     /// Whether the app is the active one.
     var appIsActive: () -> Bool = { NSApp?.isActive ?? false }
     /// Whether `window` is on screen.
@@ -328,7 +330,7 @@ final class AppKitTracerBridge {
             "panelBefore": panelBefore, "switcherBefore": String(before == .switcher),
             "panel": shell.panel?.traceName ?? "none", "showsSwitcher": String(shell.showsSwitcher),
         ])
-        lastShellChange = .now
+        lastShellChange = now()
         scheduleSettle()
     }
 
@@ -662,7 +664,7 @@ final class AppKitTracerBridge {
     /// No change of the shell is still coming or going.
     private var isSettled: Bool {
         guard let last = lastShellChange else { return true }
-        return ContinuousClock.now - last >= Self.settleDelay
+        return now() - last >= Self.settleDelay
     }
 
     /// The top bar control whose frame holds `point`, a point in the window, kept 2 points in
