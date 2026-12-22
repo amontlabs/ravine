@@ -2234,6 +2234,16 @@ final class Harness {
         await h.stop()
     }
 
+    /// A line that counts for more bytes than its text leaves the log with as many as it came with.
+    @Test func aLineLeavesTheLogWithTheBytesItCameWith() {
+        let large = UnreadableRecordLine(seq: 1, after: nil, raw: "{", byteCount: RecordLog.byteCapacity, reason: "cut")
+        let next = RecordLogBoundsTests.line(2)
+        var log = RecordLog(entries: [.unreadable(large)])
+        log.merge([next])
+        #expect(log.unreadable.isEmpty && log.lines.map(\.seq) == [2])
+        #expect(log.byteCount == next.raw.utf8.count)
+    }
+
     @Test func boundedCaches() {
         var log = RecordLog()
         func line(_ seq: UInt64) -> RecordLine {

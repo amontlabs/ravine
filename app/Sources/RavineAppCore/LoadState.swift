@@ -400,7 +400,7 @@ public struct RecordLog: Equatable, Sendable {
             while total > 0 && (total > Self.capacity || bytes > Self.byteCapacity) {
                 if dropU < unreadable.count,
                    dropL == lines.count || unreadable[dropU].position < RecordPosition(seq: lines[dropL].seq, sub: 0) {
-                    bytes -= unreadable[dropU].raw.utf8.count; dropU += 1
+                    bytes -= unreadable[dropU].byteCount; dropU += 1
                 } else {
                     bytes -= lines[dropL].raw.utf8.count; dropL += 1
                 }
