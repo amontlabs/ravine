@@ -932,10 +932,6 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             }
 
             fn checkNew(s: *Scratch, cov: *coverage.Coverage, found: *?Found, at_node: usize, at_move: ?usize, depth: usize) !void {
-                if (laws.tablesReadBack(s.state, s.back, s.saved_b, 0)) |detail| {
-                    setFound(found, .saved_state_round_trips, detail, depth, at_node, at_move);
-                    return;
-                }
                 const saved = try core.codec.encodeState(s.state, 1, s.saved_a);
                 if (laws.readsBack(saved, 1, s.state, s.back, s.saved_b)) |detail| {
                     setFound(found, .saved_state_round_trips, detail, depth, at_node, at_move);

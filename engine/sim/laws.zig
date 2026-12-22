@@ -6920,34 +6920,11 @@ pub fn readsBack(bytes: []const u8, save: u64, state: *const State, back: *State
     return null;
 }
 
-/// `saved_state_round_trips`, of what one input changed: every table of `state`, and every event
-/// after `since`, is encoded into `buf` and reads back the same. A saved state is these same
-/// encodings one after the other, so this holds every state to the law at the cost of its rows.
-pub fn tablesReadBack(state: *const State, back: *State, buf: []u8, since: u64) ?[]const u8 {
-    const info = @typeInfo(State).@"struct";
-    inline for (info.field_names, info.field_types) |name, F| {
-        if (F == core.events.Ring) {
-            var seq = @max(since +| 1, state.ring.oldest());
-            while (seq <= state.ring.last) : (seq += 1) {
-                const record = state.ring.get(seq) orelse return "an event is not in the ring under its number";
-                const bytes = api.encodeToBuffer(api.EventRecord, record, buf) catch |err| return @errorName(err);
-                var read: api.EventRecord = undefined;
-                api.decodeAll(api.EventRecord, bytes, &read) catch |err| return @errorName(err);
-                if (!same.eql(api.EventRecord, record, &read)) return "an event reads back as another event";
-            }
-        } else {
-            const bytes = api.encodeToBuffer(F, &@field(state, name), buf) catch |err| return @errorName(err);
-            api.decodeAll(F, bytes, &@field(back, name)) catch |err| return @errorName(err);
-            if (!same.eql(F, &@field(state, name), &@field(back, name))) return "a part of the state reads back as another";
-        }
-    }
-    return null;
-}
-
-/// `tablesReadBack`, skipping tables whose value did not change from `before` (which was already
-/// verified on the prior step or initial `save()`), while still round-tripping every changed table
-/// and every newly appended ring event. Each table that reads back is kept in `before`, which is
-/// then the state before the next input.
+/// `saved_state_round_trips`, of what one input changed: every table of `state` that differs from
+/// `before`, and every event after its last, is encoded into `buf` and reads back the same. A
+/// saved state is these same encodings one after the other, so this holds every state to the law
+/// at the cost of its changed rows. Each table that reads back is kept in `before`, which is then
+/// the state before the next input.
 pub fn changedReadBack(before: *Before, state: *const State, back: *State, buf: []u8) ?[]const u8 {
     const info = @typeInfo(State).@"struct";
     inline for (info.field_names, info.field_types) |name, F| {
