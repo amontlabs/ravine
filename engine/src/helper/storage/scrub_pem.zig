@@ -397,30 +397,28 @@ fn nextRun(window: []const u8, at: usize, to: usize) ?Run {
 }
 
 /// The length of the run of base64 `b` starts with and its characters: its slashes may be escaped,
-/// as JSON may, and its signs written with a percent, as an address does.
+/// as JSON may, and its signs written as their codes, as .NET writes JSON and as an address does.
 fn runAt(b: []const u8) struct { len: usize, chars: usize } {
     var n: usize = 0;
     var chars: usize = 0;
     while (n < b.len) : (chars += 1) switch (b[n]) {
         'a'...'z', 'A'...'Z', '0'...'9', '+', '/' => n += 1,
-        '\\' => {
-            const slash = std.mem.indexOfNonePos(u8, b, n, "\\") orelse break;
-            if (b[slash] != '/') break;
-            n = slash + 1;
-        },
-        '%' => n += percentAt(b[n..], &.{ "%2B", "%2b", "%2F", "%2f" }) orelse break,
+        '\\', '%' => n += codeAt(b[n..], &.{ "/", "u002B", "u002b", "u002F", "u002f", "%2B", "%2b", "%2F", "%2f" }) orelse break,
         else => break,
     };
     if (n == 0) return .{ .len = 0, .chars = 0 };
     for (0..2) |_| {
-        if (n < b.len and b[n] == '=') n += 1 else n += percentAt(b[n..], &.{ "%3D", "%3d" }) orelse break;
+        if (n < b.len and b[n] == '=') n += 1 else n += codeAt(b[n..], &.{ "u003D", "u003d", "%3D", "%3d" }) orelse break;
         chars += 1;
     }
     return .{ .len = n, .chars = chars };
 }
 
-fn percentAt(b: []const u8, signs: []const []const u8) ?usize {
-    for (signs) |s| if (std.mem.startsWith(u8, b, s)) return s.len;
+/// The length of the escaped sign that `b` starts with, one of `signs`: all but those with a percent
+/// stand behind a backslash or more.
+fn codeAt(b: []const u8, signs: []const []const u8) ?usize {
+    const n = std.mem.indexOfNone(u8, b, "\\") orelse return null;
+    for (signs) |s| if (std.mem.startsWith(u8, b[n..], s) and (n == 0) == (s[0] == '%')) return n + s.len;
     return null;
 }
 

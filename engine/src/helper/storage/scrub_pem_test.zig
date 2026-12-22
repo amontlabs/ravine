@@ -481,3 +481,32 @@ test "of a key in Docker's log that a page of a database cuts, what stands betwe
         }
     }
 }
+
+test "a private key whose signs JSON writes as escapes goes whole" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(12, 40, &bytes);
+    // A line may start with a sign, and the last one ends with two.
+    @memcpy(bytes[3][0..2], "+/");
+    @memcpy(bytes[11][38..40], "==");
+    for ([_][]const u8{ "\\u00", "\\\\u00" }) |code| for ([_]bool{ true, false }) |capital| {
+        var t: Text = .{};
+        defer t.deinit();
+        try t.put("{{\"key\":\"", .{});
+        for (0..body.len + 2) |l| {
+            const line = if (l == 0) "-----BEGIN PRIVATE KEY-----" else if (l > body.len) "-----END PRIVATE KEY-----" else body[l - 1];
+            const from = t.has.written().len;
+            for (line) |c| switch (c) {
+                '+' => try t.has.writer.print("{s}{s}", .{ code, if (capital) "2B" else "2b" }),
+                '/' => try t.has.writer.print("{s}{s}", .{ code, if (capital) "2F" else "2f" }),
+                '=' => try t.has.writer.print("{s}{s}", .{ code, if (capital) "3D" else "3d" }),
+                else => try t.has.writer.writeByte(c),
+            };
+            try t.want.writer.splatByteAll(0, t.has.written().len - from);
+            try t.put("{s}n", .{code[0 .. code.len - 3]});
+        }
+        try t.put("\",\"next\":\"\\u002Bkept\\u003D\"}}", .{});
+        const out = try scrubbed(t.has.written());
+        defer gpa.free(out);
+        try testing.expectEqualStrings(t.want.written(), out);
+    };
+}
