@@ -13,6 +13,7 @@
 #include <string.h>
 #include <zlib.h>
 #include <zstd.h>
+#include <zstd_errors.h>
 #include <brotli/decode.h>
 
 enum { RAVINE_GZIP = 1, RAVINE_ZLIB = 2, RAVINE_RAW_DEFLATE = 3, RAVINE_ZSTD = 4, RAVINE_BROTLI = 5 };
