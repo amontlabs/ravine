@@ -19,6 +19,8 @@ public enum HostReachability: Equatable, Sendable {
     case updating(from: String?, to: String)
     /// Server speaks a breaking newer protocol than this Mac app.
     case updateMacApp(localVersion: String, remoteVersion: String?)
+    /// Server is older than this Mac app, shares no protocol version with it, and could not be updated.
+    case updateFailed(from: String?, to: String)
     /// Not reached; `lastSeenNs` is when it last was, if ever.
     case offline(lastSeenNs: Int64?)
 
@@ -26,7 +28,7 @@ public enum HostReachability: Equatable, Sendable {
 
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
 
-    /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`,
+    /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`, `Update failed`,
     /// or `Offline · last seen 14:32`.
     public func badge(timeZone: TimeZone = .current) -> String {
         switch self {
@@ -34,6 +36,7 @@ public enum HostReachability: Equatable, Sendable {
         case .connecting: return "Connecting"
         case .updating: return "Updating…"
         case .updateMacApp: return "Update Mac app"
+        case .updateFailed: return "Update failed"
         case .offline(nil): return "Offline"
         case .offline(let ns?):
             var calendar = Self.gregorianCalendar
@@ -60,6 +63,8 @@ public enum ServerVersionState: Equatable, Sendable {
     case same
     case updating(from: String?, to: String)
     case newer(remoteVersion: String?)
+    /// The server is older, and its last update did not succeed.
+    case updateFailed(from: String?, to: String)
 }
 
 /// Where the Add server flow stands (`server-set-up-from-add-server`).
@@ -527,6 +532,9 @@ public final class FleetStore {
         }
         guard let store = store(for: host) else { return .offline(lastSeenNs: nil) }
         if case .disconnected(let error) = store.connectionState {
+            if case .updateFailed(let from, let to) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
+                return .updateFailed(from: from, to: to)
+            }
             if let error, Self.isVersionUnsupportedError(error) {
                 let remote = remoteVersions[host].flatMap { $0 != localVersion ? $0 : nil }
                 return .updateMacApp(localVersion: localVersion, remoteVersion: remote)
@@ -726,25 +734,24 @@ public final class FleetStore {
             }
             let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
             if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
-                let alreadyNewer: String? = if case .newer(let probed) = self.serverUpdateState[host] {
-                    probed.flatMap { $0 != self.localVersion ? $0 : nil }
-                } else {
-                    nil
+                let known = switch self.serverUpdateState[host] {
+                case .newer(let probed?): probed != self.localVersion
+                case .updateFailed: true
+                case .newer(nil), .same, .updating, nil: false
                 }
-                if alreadyNewer == nil {
+                if !known {
                     self.remoteVersions[host] = nil
-                }
-                self.serverUpdateState[host] = .newer(remoteVersion: alreadyNewer)
-                if case .remote(let name) = host, alreadyNewer == nil {
-                    self.scheduleNewerVersionProbeIfNeeded(for: name)
+                    self.serverUpdateState[host] = .newer(remoteVersion: nil)
+                    if case .remote(let name) = host { self.scheduleNewerVersionProbeIfNeeded(for: name) }
                 }
             }
             if state.isLive, !wasLive, case .remote(let name) = host {
                 self.timesReached[name, default: 0] += 1
                 self.probedNewerVersionHosts.remove(name)
                 self.versionProbeTasks.removeValue(forKey: name)?.cancel()
-                if case .newer = self.serverUpdateState[host] {
-                    self.serverUpdateState[host] = .same
+                switch self.serverUpdateState[host] {
+                case .newer, .updateFailed: self.serverUpdateState[host] = .same
+                case .same, .updating, nil: break
                 }
                 if let p = store?.projection {
                     lastComputers = p.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
@@ -1083,29 +1090,43 @@ public final class FleetStore {
         check.outcome == .olderInstalled && check.platform == .linux && check.tellsRunningEngine
     }
 
+    /// Shows a server that is not updated, by what `check` said of it.
+    private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
+        let host = HostID.remote(hostName)
+        if remoteStores[hostName]?.connectionState.isLive == true {
+            remoteVersions[host] = check.installedVersion
+            serverUpdateState[host] = .same
+        } else if check.outcome == .newerInstalled {
+            remoteVersions[host] = check.installedVersion
+            serverUpdateState[host] = .newer(remoteVersion: check.installedVersion)
+        } else if check.platform == .linux, check.runsOlder(than: localVersion) {
+            remoteVersions[host] = check.installedVersion
+            serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: localVersion)
+        }
+    }
+
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
         guard !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil,
               hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
               let hostEntry = entry(for: host) else { return }
-        probedNewerVersionHosts.insert(hostName)
         let checker = serverChecker, version = localVersion
         versionProbeTasks[hostName] = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self?.versionProbeTasks.removeValue(forKey: hostName) } }
             let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
+            // Without an answer nothing was learned: the next try to connect asks again.
             guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil, case .newer = self.serverUpdateState[host],
-                  let check else { return }
-            if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version {
+                  let check, check.outcome != .unreachable else { return }
+            self.probedNewerVersionHosts.insert(hostName)
+            if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
+               self.hasCustomServerInstaller || self.bundleDirectoryProvider() != nil {
                 // It is this Mac that is newer: the server is updated as any older one.
                 self.remoteVersions[host] = check.installedVersion
                 await self.updateServer(hostName)
-                return
+            } else {
+                self.showUnupdated(hostName, check)
             }
-            guard check.outcome == .newerInstalled,
-                  let installed = check.installedVersion, !installed.isEmpty, installed != self.localVersion else { return }
-            self.remoteVersions[host] = installed
-            self.serverUpdateState[host] = .newer(remoteVersion: installed)
         }
     }
 
@@ -1165,14 +1186,19 @@ public final class FleetStore {
         let checker = serverChecker
         let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
-        guard let check, Self.isUpdatable(check) else {
-            if check?.outcome == .newerInstalled, let newer = check?.installedVersion {
-                remoteVersions[host] = newer
-                let live = remoteStores[hostName]?.connectionState.isLive == true
-                serverUpdateState[host] = live ? .same : .newer(remoteVersion: newer)
-            } else {
-                if let found = check?.installedVersion { remoteVersions[host] = found }
-                serverUpdateState[host] = .same
+        guard let check, check.outcome != .unreachable else {
+            // Nothing was learned: the server is asked again at its next connection, or try at one.
+            attemptedAutoUpdateVersions[hostName] = nil
+            probedNewerVersionHosts.remove(hostName)
+            serverUpdateState[host] = .same
+            return
+        }
+        guard Self.isUpdatable(check) else {
+            serverUpdateState[host] = .same
+            showUnupdated(hostName, check)
+            // Another Mac may have updated it to this release: it connects then.
+            if serverUpdateState[host] == .same {
+                probedNewerVersionHosts.remove(hostName)
                 remoteStores[hostName]?.reconnectNow()
             }
             return
@@ -1195,10 +1221,11 @@ public final class FleetStore {
             }
             remoteVersions[host] = targetVersion
             serverUpdateState[host] = .same
+            probedNewerVersionHosts.remove(hostName)
             remoteStores[hostName]?.reconnectNow()
             scheduleSshSync(for: hostName)
         } else {
-            serverUpdateState[host] = .same
+            serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion)
         }
     }
 

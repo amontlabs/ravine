@@ -109,6 +109,17 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         return spoken.map { $0 < mine.protocolVersion } == true ? .orderedAscending : .orderedSame
     }
 
+    /// Whether the server is known to run an older release than `version`, also when it needs root
+    /// before it can be updated.
+    public func runsOlder(than version: String) -> Bool {
+        guard tellsRunningEngine else { return false }
+        if outcome == .olderInstalled { return true }
+        guard outcome == .rootNeeded, let installedVersion, let built = try? readRavineVersionInfo() else { return false }
+        let mine = RavineVersionInfo(
+            version: version, protocolVersion: built.protocolVersion, minProtocol: built.minProtocol, versions: built.versions)
+        return Self.relation(installedVersion, protocol: installedProtocol, to: mine) == .orderedAscending
+    }
+
     /// This check, by the engine the server runs instead of the first `ravine` in its path. It is
     /// newer as soon as one of the two is: an install would replace both.
     func served(by engine: ServedEngine?, mine: RavineVersionInfo) -> ServerCheckResult {

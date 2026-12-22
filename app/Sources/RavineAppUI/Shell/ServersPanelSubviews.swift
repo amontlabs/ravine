@@ -13,7 +13,7 @@ enum OnboardingCopy {
         switch reachability {
         case .live, .connecting: palette.ink3
         case .updating, .updateMacApp: palette.amberText
-        case .offline: palette.crimsonText
+        case .offline, .updateFailed: palette.crimsonText
         }
     }
 
@@ -47,10 +47,16 @@ enum OnboardingCopy {
         return "Update Ravine on this Mac (\(localVersion) → newer). ssh still works."
     }
 
+    static func updateFailedNote(hostName: String, from: String?, to: String) -> String {
+        "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)). It is tried again when you open Ravine again. ssh still works."
+    }
+
     @MainActor
     static func versionDisplay(for host: HostEntry, fleet: FleetStore) -> (text: String, isAmber: Bool)? {
         switch fleet.reachability(of: host.id) {
         case .updating(let from, let to):
+            return (from.map { "\($0) → \(to)" } ?? to, true)
+        case .updateFailed(let from, let to):
             return (from.map { "\($0) → \(to)" } ?? to, true)
         case .updateMacApp(let local, let remote):
             if let text = remote, !text.isEmpty, text != local {
@@ -661,6 +667,10 @@ struct ServerDetailView: View {
                                     hostName: host.name,
                                     localVersion: local,
                                     remoteVersion: remote))
+                        } else if case .updateFailed(let from, let to) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber,
+                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to))
                         }
 
                         if let syncError = fleet.sshSyncErrors[host.id] {

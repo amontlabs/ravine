@@ -1612,12 +1612,11 @@ final class FleetHarness {
             #expect(!fleet.canAct(on: devbox))
             #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
             #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api")?.contains("api.devbox") == true)
-            // Wait for the one-shot probe to run, then wait briefly across reconnect ticks to verify it does not spam.
-            try await waitUntil("one-shot newer version probe ran") {
-                ctrl.lock.withLock { ctrl.checkCount } >= checksBeforeBreak + 1
+            // A check without an answer is made again at the next tries, and updates nothing.
+            try await waitUntil("the server is asked again") {
+                ctrl.lock.withLock { ctrl.checkCount } >= checksBeforeBreak + 3
             }
-            try await Task.sleep(for: .milliseconds(60))
-            #expect(ctrl.lock.withLock { ctrl.checkCount } == checksBeforeBreak + 1)
+            #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
 
             // Case B: reconnect live briefly, then hit breaking version where one-shot probe discovers "0.3.0".
             ctrl.lock.withLock { ctrl.throwVersionUnsupported = false }
@@ -1625,7 +1624,6 @@ final class FleetHarness {
             try await waitUntil("devbox back live") {
                 fleet.reachability(of: devbox) == .live
             }
-            let checksBeforeProbe3 = ctrl.lock.withLock { ctrl.checkCount }
             ctrl.lock.withLock {
                 ctrl.nextCheck = ServerCheckResult(
                     outcome: .newerInstalled,
@@ -1643,16 +1641,17 @@ final class FleetHarness {
             #expect(
                 OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: "0.3.0")
                     == "Update Ravine on this Mac (0.2.0 → 0.3.0). ssh still works.")
+            let checksOnceKnown = ctrl.lock.withLock { ctrl.checkCount }
             try await Task.sleep(for: .milliseconds(60))
-            #expect(ctrl.lock.withLock { ctrl.checkCount } == checksBeforeProbe3 + 1, "one-shot probe does not spam")
+            #expect(ctrl.lock.withLock { ctrl.checkCount } == checksOnceKnown, "a server that answered is not asked again")
             #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "still never downgrades server")
         }
     }
 
     /// A fleet of one server whose checks answer `checks` in turn, the last one again and again, and
-    /// whose connections fail with `unsupported` until an install.
+    /// whose connections fail with `unsupported` until an install, which succeeds when `installed`.
     private func updating(
-        _ checks: [ServerCheckResult?], unsupported: Bool = false,
+        _ checks: [ServerCheckResult?], unsupported: Bool = false, installed: Bool = true,
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
@@ -1666,7 +1665,7 @@ final class FleetHarness {
             local: FleetHarness.store(of: FakeEngine()), registry: registry,
             transportFactory: { entry in
                 FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
-                    if unsupported, count.withLock({ $0.installs == 0 }) {
+                    if unsupported, !installed || count.withLock({ $0.installs == 0 }) {
                         throw .failed(.versionUnsupported, message: "version_unsupported")
                     }
                     return try engine.connect()
@@ -1684,6 +1683,7 @@ final class FleetHarness {
             },
             serverInstaller: { _, _, _, _, _ throws(RavineError) in
                 count.withLock { $0.installs += 1 }
+                guard installed else { return ServerInstallResult(outcome: .failed, detail: "tar_failed") }
                 return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
             },
             localVersion: "0.2.0")
@@ -1746,6 +1746,45 @@ final class FleetHarness {
         try await updating([older], unsupported: true) { fleet, _, checks, installs in
             try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
             #expect(fleet.serverUpdateState[devbox] == .same && fleet.remoteVersions[devbox] == "0.2.0")
+        }
+    }
+
+    /// Such a server cannot connect, so each try at it asks for its version until one check is
+    /// answered, the one just before the install too.
+    @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])
+    func aServerThatCannotConnectIsAskedForItsVersionUntilItAnswers(silence: ServerCheckResult?) async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        try await updating([silence, silence, older, silence, older], unsupported: true) { fleet, _, checks, installs in
+            try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
+            #expect(checks() >= 6)
+        }
+    }
+
+    /// An older server that could not be updated says that, at every later try too: updating this
+    /// Mac's app would not help it.
+    @Test func anOlderServerThatCouldNotBeUpdatedSaysSo() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        try await updating([older], unsupported: true, installed: false) { fleet, _, checks, installs in
+            let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0")
+            try await waitUntil("the failure is said") { fleet.reachability(of: devbox) == failed }
+            #expect(fleet.reachability(of: devbox).badge() == "Update failed" && !fleet.canAct(on: devbox))
+            let asked = checks()
+            for _ in 0..<50 {
+                try await Task.sleep(for: .milliseconds(2))
+                #expect(fleet.reachability(of: devbox) == failed)
+            }
+            #expect(installs() == 1 && checks() == asked)
+        }
+        // One that needs root first cannot be updated at all.
+        let rootless = ServerCheckResult(
+            outcome: .rootNeeded, kvmOk: false, installedVersion: "0.1.0", installedProtocol: 7)
+        for checked in [[rootless], [older, rootless]] {
+            try await updating(checked, unsupported: true) { fleet, _, _, installs in
+                try await waitUntil("the failure is said") {
+                    fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0")
+                }
+                #expect(installs() == 0)
+            }
         }
     }
 

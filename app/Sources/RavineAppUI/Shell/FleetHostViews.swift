@@ -38,7 +38,7 @@ extension HostReachability {
         switch self {
         case .live: .connected
         case .connecting, .updating, .updateMacApp: .connecting
-        case .offline: .disconnected
+        case .offline, .updateFailed: .disconnected
         }
     }
 }
