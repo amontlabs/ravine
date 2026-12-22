@@ -178,6 +178,30 @@ import Testing
         #expect(OverviewWorkbenchModel(lanes: [lane(2, [])], range: range).place(key) == nil)
     }
 
+    // MARK: Waiting
+
+    /// What waits for you on a computer is its held requests and its links.
+    @MainActor
+    @Test func aLaneSaysTheRequestsItHolds() {
+        func summary(links: Int) -> FleetComputerSummary {
+            FleetComputerSummary(
+                id: 1, name: "web", state: .running, networkMode: .limited, sshAlias: nil, waitingLinkCount: links,
+                recentRefusedCount: 0, hasRecentGap: false, hasVerifyFailure: false)
+        }
+        #expect(OverviewLaneAlerts(summary: summary(links: 0), held: 2).alerts.map(\.text) == ["2 held"])
+        #expect(OverviewLaneAlerts(summary: summary(links: 1), held: 1).alerts.map(\.text) == ["1 held", "1 link"])
+        #expect(OverviewLaneAlerts(summary: summary(links: 0), held: 0).alerts.isEmpty)
+
+        func ask(_ computer: UInt64, _ line: Int, _ status: String) -> AskLineRow {
+            Wire.decode(AskLineRow.self, [
+                "computer": computer, "fingerprint": String(repeating: "a", count: 64), "line": line, "host": "api.example.com",
+                "port": 0, "method": "GET", "path": "/a", "body_sha256": NSNull(), "rule_version": 1, "status": status,
+                "answer": NSNull(), "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 0,
+            ])
+        }
+        #expect(WaitingRequests.held([ask(1, 1, "held"), ask(1, 2, "held"), ask(1, 3, "not_answered"), ask(2, 1, "held")]) == [1: 2, 2: 1])
+    }
+
     // MARK: Restoring
 
     /// A restore asked about on a row the search has since hidden is not made: nothing on screen

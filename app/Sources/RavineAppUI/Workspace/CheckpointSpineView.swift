@@ -1731,8 +1731,9 @@ private struct SpineApertureCapView: View {
         case .live:
             let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
                 ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
+            let held = WaitingRequests.held(store.projection?.askLines ?? [])[computer.id, default: 0]
             return ApertureModel(
-                computer: computer, profile: feed.aperture, waitingLinkCount: waiting,
+                computer: computer, profile: feed.aperture, waitingLinkCount: waiting + held,
                 isObserved: computer.state != .notObserved)
         case .receipt:
             guard let receiptKey else {
@@ -1752,6 +1753,7 @@ enum SpineAperture {
         switch scope {
         case .live:
             let waiting = store.projection?.links.filter { $0.computer == computer.id }.count ?? 0
+                + WaitingRequests.held(store.projection?.askLines ?? [])[computer.id, default: 0]
             return ApertureModel(computer: computer, profile: store.feed(computer.id).aperture, waitingLinkCount: waiting)
         case .receipt(let span):
             let segments: [ReceiptCut.Segment]

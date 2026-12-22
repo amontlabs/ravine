@@ -352,7 +352,7 @@ private struct OverviewLaneRowView: View {
 
     var body: some View {
         let summary = lane.computerId.flatMap { cid in store.fleetSummary.computers.first { $0.id == cid } }
-        let alerts = OverviewLaneAlerts(summary: summary).alerts
+        let alerts = OverviewLaneAlerts(summary: summary, held: lane.heldRequestCount).alerts
         let stopped = lane.state == .stopped
         let subtitle = rowSubtitle
 
@@ -361,6 +361,7 @@ private struct OverviewLaneRowView: View {
                 OverviewLaneApertureCell(
                     feed: store.feed(cid),
                     summary: summary,
+                    heldRequestCount: lane.heldRequestCount,
                     hovered: apertureHovered,
                     onJumpToLine: { seq in onJumpToLine(cid, seq) },
                     onFilterKind: { kind in onFilterKind(cid, kind) }
@@ -423,22 +424,25 @@ private struct OverviewLaneRowView: View {
 private struct OverviewLaneApertureCell: View {
     let feed: ComputerFeed
     let summary: FleetComputerSummary
+    let heldRequestCount: Int
     let hovered: Bool
     let onJumpToLine: @MainActor (UInt64) -> Void
     let onFilterKind: @MainActor (ApertureParticleKind) -> Void
 
     @Environment(\.palette) private var palette
 
+    private var aperture: ApertureModel {
+        var model = ApertureModel(summary: summary, profile: feed.aperture, isObserved: summary.state != .notObserved)
+        if heldRequestCount > 0 { model.isWaiting = true }
+        return model
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
                 .fill(hovered ? palette.e4 : .clear)
             ContainmentApertureView(
-                model: ApertureModel(
-                    summary: summary,
-                    profile: feed.aperture,
-                    isObserved: summary.state != .notObserved
-                ),
+                model: aperture,
                 size: DesignGeometry.Aperture.overviewLaneSize,
                 pulseToken: feed.pulseToken,
                 pulseStratum: feed.pulseStratum,
@@ -673,6 +677,8 @@ struct OverviewWorkbenchModel: Equatable {
         let parentComputerId: UInt64?
         let parentCheckpointId: UInt64?
         let waitingLinkCount: Int
+        /// How many requests it holds for your answer.
+        var heldRequestCount = 0
         let checkpoints: [CheckpointRow]
         let restoreArcs: [RestoreArc]
         let grainVersion: UInt64
@@ -701,6 +707,7 @@ struct OverviewWorkbenchModel: Equatable {
         // Gather checkpoints & timestamps per computer first so we can sort tree siblings by start time.
         var checkpointsByComputer: [UInt64: [CheckpointRow]] = [:]
         var allCheckpointsById: [UInt64: CheckpointRow] = [:]
+        let held = WaitingRequests.held(store.projection?.askLines ?? [])
         var startByComputer: [UInt64: Int64] = [:]
         var endByComputer: [UInt64: Int64] = [:]
 
@@ -808,6 +815,7 @@ struct OverviewWorkbenchModel: Equatable {
                 parentComputerId: parentLane ?? row.parentComputer,
                 parentCheckpointId: row.parentCheckpoint,
                 waitingLinkCount: summaryById[id]?.waitingLinkCount ?? 0,
+                heldRequestCount: held[id, default: 0],
                 checkpoints: ownCps,
                 restoreArcs: arcs,
                 grainVersion: feed.grainVersion
@@ -1965,7 +1973,7 @@ final class OverviewTimelineCanvasNSView: NSView {
             ])
         }
 
-        if lane.waitingLinkCount > 0 {
+        if lane.waitingLinkCount + lane.heldRequestCount > 0 {
             ctx.setFillColor(palette.swatch(.amber).cgColor)
             ctx.fillEllipse(in: CGRect(x: nowX + 12 - 3, y: ry - 3, width: 6, height: 6))
         }
@@ -2212,6 +2220,16 @@ final class OverviewTimelineCanvasNSView: NSView {
 
 /// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
 /// refused or is wrong. Nothing for a computer that needs nothing.
+/// The requests that wait for your answer.
+enum WaitingRequests {
+    /// How many each computer holds now: one that ended unanswered, or is answered, waits no more.
+    static func held(_ lines: [AskLineRow]) -> [UInt64: Int] {
+        lines.reduce(into: [:]) { counts, line in
+            if line.status == .held { counts[line.computer, default: 0] += 1 }
+        }
+    }
+}
+
 struct OverviewLaneAlerts: Equatable {
     struct Alert: Equatable, Hashable {
         let tone: AlertChip.Tone
@@ -2220,12 +2238,13 @@ struct OverviewLaneAlerts: Equatable {
 
     let alerts: [Alert]
 
-    init(summary: FleetComputerSummary?) {
+    init(summary: FleetComputerSummary?, held: Int = 0) {
         guard let summary else {
             alerts = []
             return
         }
         var list: [Alert] = []
+        if held > 0 { list.append(Alert(tone: .amber, text: "\(held) held")) }
         if summary.waitingLinkCount > 0 {
             list.append(Alert(tone: .amber, text: summary.waitingLinkCount == 1 ? "1 link" : "\(summary.waitingLinkCount) links"))
         }
