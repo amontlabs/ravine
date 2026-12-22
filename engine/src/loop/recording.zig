@@ -125,10 +125,19 @@ pub const Recording = struct {
         if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
         try recorder.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
+        // A history an engine wrote that took a failed flush as done has no such file: each of its
+        // scopes is written again once, at the first start after it.
+        var settled_buf: sys.PathBuf = undefined;
+        const distrust = found and if (ops.stat(try sys.pathZ(&settled_buf, "{s}/{s}", .{ self.rootZ(), settled_name }))) |_| false else |err| switch (err) {
+            error.NotFound => true,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        if (!found) self.noteSettled();
         self.scratch = try recorder.Scratch.init(gpa);
         errdefer self.scratch.deinit();
         var buf: sys.PathBuf = undefined;
-        self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
+        self.engine_scope = try recorder.Scope.openWithSysOptions(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0, .{ .distrust = distrust });
         self.engine_scope.segment_size_max = self.segment_size_max;
         self.engine_scope.scratch = self.scratch;
         errdefer self.closeScopes();
@@ -142,16 +151,29 @@ pub const Recording = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer sys.freeNames(gpa, names);
+        var doubted = self.engine_scope.doubted;
         for (names) |name| {
             const id = computerOfScope(name) orelse continue;
             // `engine_scope` already flushed `record/h<history>` above, covering every existing
             // computer scope directory listed here: skip redundant per-scope parent fsyncs.
-            const scope = try self.openComputerScope(id, false);
+            const scope = try self.openComputerScope(id, .{ .flush_parent = false, .distrust = distrust });
+            doubted = doubted or scope.doubted;
             // Scopes are opened to learn where they stop; their files are opened again when
             // they are written.
             scope.closeFd();
         }
+        if (distrust and !doubted) self.noteSettled();
         return self;
+    }
+
+    /// The file that says no scope of the history holds lines a failed flush was forgotten for.
+    const settled_name = "settled";
+
+    /// Writes that file. One that cannot be written costs the next start the same work again.
+    fn noteSettled(self: *const Recording) void {
+        self.dir.ops.writeFileAtomic(self.rootZ(), settled_name, "1\n") catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => {},
+        };
     }
 
     pub fn close(self: *Recording) void {
@@ -359,16 +381,16 @@ pub const Recording = struct {
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
-        return self.openComputerScope(computer, true);
+        return self.openComputerScope(computer, .{});
     }
 
-    fn openComputerScope(self: *Recording, computer: u64, flush_parent: bool) OpenError!*recorder.Scope {
+    fn openComputerScope(self: *Recording, computer: u64, opts: recorder.OpenOptions) OpenError!*recorder.Scope {
         if (self.computers.get(computer)) |s| return s;
         var buf: sys.PathBuf = undefined;
         const p = try sys.pathZ(&buf, "{s}/c{d}", .{ self.rootZ(), computer });
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
-        scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, .{ .flush_parent = flush_parent });
+        scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, opts);
         scope.segment_size_max = self.segment_size_max;
         scope.scratch = self.scratch;
         errdefer scope.close();

@@ -208,6 +208,10 @@ pub const mends_changed = true;
 pub const OpenOptions = struct {
     /// `mends_changed`, which a test sets to hold either answer.
     mends_changed: bool = mends_changed,
+    /// Whether the last segment and the head are written again whatever the head says: an engine
+    /// that took a failed flush as done can have left lines there that only the system's cache
+    /// still holds. A disk with no room for that does not stop the start (`Scope.doubted`).
+    distrust: bool = false,
     /// Flush the parent directory after creating/finding the scope directory. Set to `false` when
     /// opening many sibling scopes under one parent directory and flushing that parent once after.
     flush_parent: bool = true,
@@ -499,6 +503,8 @@ pub const Scope = struct {
     /// A line that says lines are missing (`mend`) stands after the last line of an engine event:
     /// the events before it can be among those missing.
     mended_last: bool = false,
+    /// A start asked to distrust the record (`OpenOptions.distrust`) could not write it again.
+    doubted: bool = false,
     /// A fault planted for the loop's simulator, to show it catches it: a failed flush is
     /// forgotten, its lines kept as if the next one covered them. Never set in the engine.
     forgets_failed_flush: bool = false,
@@ -800,21 +806,21 @@ pub const Scope = struct {
         // line of it. Segments before it were flushed whole, with their entries, before the next
         // one was begun.
         const again = self.segment > 0 and (!found or chain.lines > r.committed or self.segment > r.committed_segment);
+        const distrusts = opts.distrust and self.segment > 0 and !again;
+        // A mending wrote the segment with its own line.
+        const written = if (again) mending or try self.rewriteSegment(self.segment) else distrusts and try self.rewriteIfRoom();
         // Bytes past a segment's lines are cut where they are when the head names its last line:
         // written again for that alone, the segment would lose lines acknowledged when the flush
         // of its new entry failed and the machine stopped. A segment written again leaves them out.
         for (tails.items) |t| {
-            if (again and t.segment == self.segment) continue;
+            if (written and t.segment == self.segment) continue;
             const fd = try self.openSegmentToWrite(t.segment);
             defer ops.close(fd);
             try ops.truncate(fd, t.end);
             try ops.flush(fd);
         }
-        if (again) {
-            // A mending wrote it with its own line.
-            if (!mending) try self.rewriteSegment(self.segment);
-            self.settled = true;
-        }
+        self.settled = written;
+        self.doubted = distrusts and !written;
         self.setMark();
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
@@ -830,7 +836,31 @@ pub const Scope = struct {
                 error.WriteFailed, error.LineTooLong => return error.WriteFailed,
                 error.OutOfMemory => return error.OutOfMemory,
             };
+        } else if (distrusts and self.next_seq > 1) {
+            self.dirty = true;
+            self.commit() catch |err| switch (err) {
+                // The head there is names the same line: the next commit writes it again.
+                error.WriteFailed, error.LineTooLong => self.doubted = true,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            self.closeFd();
         }
+    }
+
+    /// Writes the last segment again; false when that failed and left it as it was. When it failed
+    /// once the new file was in its place the start fails: what is written in it after would go
+    /// with an entry that may never reach the disk.
+    fn rewriteIfRoom(self: *Scope) OpenError!bool {
+        var pbuf: sys.PathBuf = undefined;
+        const p = try self.segmentPath(&pbuf, self.segment);
+        const before = self.ops.stat(p) catch return error.ReadFailed;
+        return self.rewriteSegment(self.segment) catch |err| switch (err) {
+            error.WriteFailed => {
+                const now = self.ops.stat(p) catch return error.ReadFailed;
+                return if (now.dev == before.dev and now.ino == before.ino) false else error.WriteFailed;
+            },
+            else => |e| return e,
+        };
     }
 
     /// Reads segment `n`, the next one of the chain, and notes each of its lines.
@@ -1025,8 +1055,8 @@ pub const Scope = struct {
     }
 
     /// Writes segment `n` again, its bytes up to `size`, beside it, flushed, renamed over it, and
-    /// the scope's directory flushed.
-    fn rewriteSegment(self: *Scope, n: u32) OpenError!void {
+    /// the scope's directory flushed. Always true.
+    fn rewriteSegment(self: *Scope, n: u32) OpenError!bool {
         const ops = self.ops;
         var pbuf: sys.PathBuf = undefined;
         const p = try self.segmentPath(&pbuf, n);
@@ -1042,6 +1072,7 @@ pub const Scope = struct {
             error.WriteFailed => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
+        return true;
     }
 
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
@@ -3138,6 +3169,102 @@ test "segments that go on from a line never acknowledged are set aside with the 
     try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
     try testing.expectEqualSlices(u8, first[ends[0]..], sim.contents("/rec/c1/000001.lost-2").?);
     try testing.expectEqualSlices(u8, second, sim.contents("/rec/c1/000002.lost-2").?);
+}
+
+/// A record left by an engine that took a failed flush of its lines as done, and stopped: the flush
+/// `k` dropped its lines, which reads still show; none did for 0.
+fn leftByOlder(alloc: std.mem.Allocator, sim: *SimSys, k: u64) !void {
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(alloc, &ops, "/rec/c1", 1);
+    defer scope.close();
+    scope.segment_size_max = Writer.segment_size;
+    scope.forgets_failed_flush = true;
+    if (k > 0) sim.fault = .{ .at = sim.op_calls.get(.flush) + k, .op = .flush, .effect = .fail_dropping };
+    while (scope.next_seq <= Writer.lines_total) {
+        const n = scope.next_seq;
+        scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| switch (err) {
+            error.WriteFailed => continue,
+            else => return err,
+        };
+        if (n % 2 == 0 or n == Writer.lines_total) {
+            scope.commit() catch |err| switch (err) {
+                error.WriteFailed => {},
+                else => return err,
+            };
+        }
+    }
+    if (scope.dirty) try scope.commit();
+}
+
+test "the first start after an engine that forgot a failed flush saves the lines only the system's cache still holds, whatever call of it fails" {
+    const gpa = testing.allocator;
+    const Start = struct {
+        /// Opens the record of `from` as that start does, `fault` calls after its first, again when
+        /// that fails; commits one line more, and stops the machine. Whether every line is there
+        /// then, null when the start could not do its work and said so.
+        fn allThere(from: *const SimSys, distrust: bool, fault: ?io.sim_sys.Fault, struck: *bool) !?bool {
+            var sim = try from.clone(gpa);
+            defer sim.deinit();
+            const ops = sim.ops();
+            sim.struck = false;
+            sim.fault = fault;
+            if (sim.fault) |*f| f.at += sim.calls;
+            const held, const doubted = blk: {
+                var scope = for (0..2) |_| {
+                    break Scope.openWithSysOptions(gpa, &ops, "/rec/c1", 1, .{ .distrust = distrust }) catch |err| switch (err) {
+                        error.WriteFailed, error.ReadFailed => {
+                            try testing.expect(sim.struck);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                } else return error.TestUnexpectedResult;
+                defer scope.close();
+                struck.* = sim.struck;
+                sim.fault = null;
+                try testing.expectEqual(@as(u64, Writer.lines_total), scope.head().?.seq);
+                try scope.append(t0 + 100, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = Writer.lines_total + 1 });
+                try scope.commit();
+                break :blk .{ scope.head().?.seq, scope.doubted };
+            };
+            sim.crash();
+            sim.restart();
+            var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+            defer scope.close();
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            const there = scope.head().?.seq == held and !scope.mended_last;
+            return if (doubted and !there) null else there;
+        }
+    };
+    var saved: u32 = 0;
+    var struck_calls: u32 = 0;
+    // Each flush of the engine before, in turn; none for 0.
+    for (0..12) |k| {
+        var clean: SimSys = .init(gpa, .{ .seed = k });
+        defer clean.deinit();
+        clean.mkdirDurable("/rec");
+        try leftByOlder(gpa, &clean, k);
+        if (k > 0 and !clean.struck) break;
+        var struck = false;
+        const before = (try Start.allThere(&clean, false, null, &struck)).?;
+        const with = (try Start.allThere(&clean, true, null, &struck)).?;
+        try testing.expect(before or k > 0);
+        try testing.expect(with or !before);
+        saved += @intFromBool(with and !before);
+        for ([_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping }) |effect| {
+            var at: u64 = 1;
+            while (true) : (at += 1) {
+                const there = try Start.allThere(&clean, true, .{ .at = at, .effect = effect }, &struck);
+                if (!struck) break;
+                struck_calls += 1;
+                // A record that lost nothing before loses nothing now, whether the work was done.
+                if (before) try testing.expectEqual(@as(?bool, true), there);
+                if (there) |t| try testing.expectEqual(with, t);
+            }
+        }
+    }
+    try testing.expect(saved > 0);
+    try testing.expect(struck_calls > 100);
 }
 
 /// A writer the process keeps running after a call failed, as the engine does: it writes again the

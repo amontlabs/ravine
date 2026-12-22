@@ -1160,6 +1160,40 @@ test "a start goes on without the lines a power cut took from a record, for the 
     }
 }
 
+test "a history an older engine wrote has each of its records written again once, at a later start when the first could not" {
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    _ = try setupMain(&c);
+    var buf: sys.PathBuf = undefined;
+    const settled = try sys.pathZ(&buf, "{s}/settled", .{c.rt.recording.rootZ()});
+    try testing.expect(c.sim.exists(settled));
+    const Start = struct {
+        /// Starts the engine again; the files put in place of others by its start.
+        fn renames(caller: *Caller, fault: ?io.sim_sys.Fault) !u64 {
+            caller.rt.close(.clean);
+            const before = caller.sim.op_calls.get(.rename);
+            caller.sim.fault = fault;
+            if (caller.sim.fault) |*f| f.at += before;
+            try caller.rt.open(testing.allocator, &caller.ops, .{ .data = "/data", .keychain = &caller.kc_iface });
+            try testing.expect(caller.sim.fault == null);
+            for ([_]*const recorder.Scope{ &caller.rt.recording.engine_scope, caller.rt.recording.computers.values()[0] }) |scope| {
+                try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            }
+            return caller.sim.op_calls.get(.rename) - before;
+        }
+    };
+    const plain = try Start.renames(&c, null);
+    c.sim.removeDurable(settled);
+    // Two records, each its last segment and its head, and the file that says so. The first
+    // rename the start makes fails: what it was of is left as it was, and the file is not written.
+    try testing.expectEqual(plain + 4, try Start.renames(&c, .{ .at = plain + 1, .op = .rename, .effect = .fail }));
+    try testing.expect(!c.sim.exists(settled));
+    try testing.expectEqual(plain + 5, try Start.renames(&c, null));
+    try testing.expect(c.sim.exists(settled));
+    try testing.expectEqual(plain, try Start.renames(&c, null));
+}
+
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
