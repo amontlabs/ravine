@@ -139,11 +139,44 @@ pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
         error.Busy, error.EntropyFailed, error.WriteFailed => return err,
     }
 
-    sys.mkdirPrivate(data_z) catch return error.WriteFailed;
-    sys.mkdirPrivate(base_z) catch return error.WriteFailed;
+    try makeBase(&sys.real, data_z, base_z);
     var lock = try clients.takeLock(base_z);
     defer lock.release();
     return ensureCaInBaseLocked(gpa, base_z);
+}
+
+/// Makes the folder the key is kept in, and the data directory when it is not there, each with its
+/// entry on the disk: a stop would take a folder away with a key already given.
+fn makeBase(ops: *const sys.Sys, data: [:0]const u8, base: [:0]const u8) CaError!void {
+    try makeDir(ops, data, std.fs.path.dirname(data) orelse ".");
+    try makeDir(ops, base, data);
+}
+
+/// Makes the directory `path` in `parent` when it is not there. One whose entry could not be flushed
+/// is taken away again, so that the next call makes it anew: the system may have dropped the entry,
+/// and no later flush would write it. The entry of one found is flushed too, for a call before this
+/// one may have stopped before it did; a folder that has long been there refuses no key for that.
+fn makeDir(ops: *const sys.Sys, path: [:0]const u8, parent: []const u8) CaError!void {
+    var parent_buf: sys.PathBuf = undefined;
+    const parent_z = sys.pathZ(&parent_buf, "{s}", .{parent}) catch return error.NameTooLong;
+    if (ops.stat(path)) |_| {
+        ops.flushDir(parent_z) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        return;
+    } else |err| switch (err) {
+        error.NotFound => {},
+        error.NameTooLong => return error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+    }
+    try ops.mkdirPrivate(path);
+    ops.flushDir(parent_z) catch |err| {
+        ops.rmdir(path) catch |rmdir_err| switch (rmdir_err) {
+            // The call already failed and says so.
+            error.WriteFailed => {},
+        };
+        return err;
+    };
 }
 
 /// Loads or creates `{base_dir}/user_ca` + `{base_dir}/user_ca.pub`. Caller MUST hold
@@ -933,12 +966,21 @@ test "verifyClientCert rejects tampered signatures, wrong subject, wrong CA, wro
 }
 
 test "a server is given one signing key, whatever call of making it fails or stops, and is refused none while no image trusts one" {
-    const From = enum { nothing, public_alone, private_alone, both, two_keys, image_and_both, image_and_private, image_and_public, image_and_two_keys };
+    const From = enum { no_folder, folder_not_flushed, nothing, public_alone, private_alone, both, two_keys, image_and_both, image_and_private, image_and_public, image_and_two_keys };
     const Public = [Ed25519.PublicKey.encoded_length]u8;
     const dir = "/data/base";
     const effects = std.enums.values(io.sim_sys.Effect);
     const Case = struct {
         var struck: std.atomic.Value(u32) = .init(0);
+
+        /// As `ensureCa`, but for the lock, which is the system's own.
+        fn ask(gpa: std.mem.Allocator, ops: *const sys.Sys, base: [:0]const u8) CaError!Ca {
+            if (loadCaInBase(gpa, ops, base)) |found| {
+                if (found) |ca| return ca;
+            } else |err| if (err != error.Damaged) return err;
+            try makeBase(ops, "/data", base);
+            return ensureCaOn(gpa, ops, base);
+        }
 
         fn run(idx: usize, gpa: std.mem.Allocator, _: void) anyerror!void {
             const from = std.enums.values(From)[idx];
@@ -957,20 +999,24 @@ test "a server is given one signing key, whatever call of making it fails or sto
                     var sim: io.sim_sys.SimSys = .init(gpa, .{ .seed = at });
                     defer sim.deinit();
                     const ops = sim.ops();
-                    sim.mkdirDurable("/data");
-                    sim.mkdirDurable(dir);
+                    switch (from) {
+                        .no_folder => {},
+                        // As a call that stopped, and not the machine, leaves it.
+                        .folder_not_flushed => for ([_][:0]const u8{ "/data", dir }) |path| try ops.mkdirPrivate(path),
+                        else => sim.mkdirDurable(dir),
+                    }
                     const private = switch (from) {
                         .private_alone, .both, .two_keys, .image_and_both, .image_and_private, .image_and_two_keys => true,
-                        .nothing, .public_alone, .image_and_public => false,
+                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .image_and_public => false,
                     };
                     const public: ?[]const u8 = switch (from) {
                         .both, .image_and_both, .public_alone, .image_and_public => mine.public_line,
                         .two_keys, .image_and_two_keys => other.public_line,
-                        .nothing, .private_alone, .image_and_private => null,
+                        .no_folder, .folder_not_flushed, .nothing, .private_alone, .image_and_private => null,
                     };
                     const image = switch (from) {
                         .image_and_both, .image_and_private, .image_and_public, .image_and_two_keys => true,
-                        .nothing, .public_alone, .private_alone, .both, .two_keys => false,
+                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .private_alone, .both, .two_keys => false,
                     };
                     if (private) sim.writeDurable(dir ++ "/" ++ ca_private_name, mine.private_pem);
                     if (public) |line| sim.writeDurable(dir ++ "/" ++ ca_public_name, line);
@@ -986,7 +1032,7 @@ test "a server is given one signing key, whatever call of making it fails or sto
                     for (0..3) |call| {
                         if (call == 2) two = sim.calls;
                         const before = sim.struck;
-                        if (ensureCaOn(gpa, &ops, dir)) |made| {
+                        if (ask(gpa, &ops, dir)) |made| {
                             var ca = made;
                             defer ca.deinit(gpa);
                             const key = ca.keypair.public_key.bytes;
