@@ -2653,7 +2653,26 @@ test "a raw write whose range runs past 64 bits never traps the matcher" {
 }
 
 test "no value a guest can give stops the matcher, with its tables full or not" {
-    const small = match.MatcherSized(.none, .{ .reports = 24, .facts = 14, .commits = 6, .raws = 2, .skips = 3 });
+    const small = match.MatcherSized(.none, .{
+        .reports = 24,
+        .facts = 14,
+        .commits = 6,
+        .processes = 4,
+        .launches = 1,
+        .counts = 3,
+        .gaps = 4,
+        .moments = 2,
+        .marks = 2,
+        .files = 4,
+        .raws = 2,
+        .skips = 3,
+        .history = 8,
+        .turns = 2,
+        .high = 2,
+        .lists = 2,
+        .answers = 2,
+        .runs = 3,
+    });
     const m = try testing.allocator.create(small);
     defer testing.allocator.destroy(m);
     for (0..300) |seed| {
@@ -2705,7 +2724,7 @@ test "no value a guest can give stops the matcher, with its tables full or not" 
                     m.checkpoint(moment) catch {};
                     if (r.uintLessThan(u8, 6) == 0) _ = m.restore(moment, 0, 0) catch {};
                 },
-                22 => m.forgetBlocks(edge(r, u64), edge(r, u32)),
+                22 => if (r.boolean()) m.procs.launch(3, "C", "value") catch {} else m.forgetBlocks(edge(r, u64), edge(r, u32)),
                 else => {
                     if (r.uintLessThan(u8, 10) == 0) m.diskGap(c, edge(r, u32)) catch {};
                     _ = m.decide() catch {};

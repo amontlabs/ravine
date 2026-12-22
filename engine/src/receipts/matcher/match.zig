@@ -93,10 +93,7 @@ const Moment = types.Moment;
 const FactOpinion = types.FactOpinion;
 const ReportOpinion = types.ReportOpinion;
 const limits = types.limits;
-const Counts = counts_mod.Counts;
-const Procs = procs_mod.Procs;
 const Author = procs_mod.Author;
-const Files = files_mod.Files;
 const Change = files_mod.Change;
 const List = lists_mod.List;
 const Ended = lists_mod.Ended;
@@ -148,16 +145,11 @@ pub const Planted = enum {
     slot_is_a_gap,
     /// An inode freed is its last remover's, whatever names of it are left or could be.
     names_left_ignored,
+    /// With no place left for the runs of a file's writes, the question is refused.
+    full_table_stops,
 };
 
-/// The tables whose size a history can reach: `matcher-sim` runs the matcher with small ones too.
-pub const Size = struct {
-    reports: u32 = limits.reports,
-    facts: u32 = limits.facts,
-    commits: u32 = limits.commits,
-    raws: u32 = limits.raws,
-    skips: u32 = limits.skips,
-};
+pub const Size = types.Size;
 
 /// What the helper saw at one time: how far the ring was drained and the boundary's number.
 pub const Mark = struct { count: Count, drained: Number, boundary: u64 };
@@ -693,7 +685,10 @@ pub fn MatcherOf(comptime planted: Planted) type {
 pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
     return struct {
         const Self = @This();
-        const Lists = lists_mod.Lists(size.reports, size.facts, Answered, Run);
+        const Counts = counts_mod.CountsSized(size);
+        const Procs = procs_mod.ProcsSized(size);
+        const Files = files_mod.FilesSized(size);
+        const Lists = lists_mod.Lists(size, Answered, Run);
 
         /// The device of the filesystem the disk source reads.
         root_dev: u32,
@@ -752,15 +747,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         commits: [size.commits]CommitSeen,
         commit_len: u32,
-        marks: [limits.marks]Mark,
+        marks: [size.marks]Mark,
         mark_len: u32,
 
         /// By count, the settled commit: every fact and every name of a commit up to it has its
         /// opinion, and no fact of one is still to come.
-        settled: [limits.counts]Tid,
-        forgotten: [limits.counts]Forgotten,
+        settled: [size.counts]Tid,
+        forgotten: [size.counts]Forgotten,
         /// The files whose blocks the disk source forgot in this count, once it forgot one.
-        blind: files_mod.Blind,
+        blind: files_mod.BlindSized(size),
         /// The author of the report with the highest number, for the fault `smear_onto_latest_run`.
         latest: ?struct { count: Count, n: Number, author: Author },
         /// The second of the commits' time, or the commit, at which every write kept was last looked
@@ -857,7 +852,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Whether everything of count `c` had its room: none was refused, left out or let go for
         /// want of it.
         pub fn hadRoom(self: *const Self, c: Count) bool {
-            return !self.forgotten[c].room;
+            const info = &self.counts.infos[c];
+            return !self.forgotten[c].room and !info.gaps_joined and !info.moments_gone and !self.files.forgotten[c].replaced;
         }
 
         /// The opinion of the fact at `index` among all those given: null while it is not matched
@@ -1290,8 +1286,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// A mark. With the table full the oldest goes: a packet drained before it is never called
         /// a mismatch.
         pub fn mark(self: *Self, m: Mark) Error!void {
-            if (self.mark_len == limits.marks) {
-                std.mem.copyForwards(Mark, self.marks[0 .. limits.marks - 1], self.marks[1..]);
+            if (self.mark_len == size.marks) {
+                std.mem.copyForwards(Mark, self.marks[0 .. size.marks - 1], self.marks[1..]);
                 self.mark_len -= 1;
             }
             self.marks[self.mark_len] = m;
@@ -1624,7 +1620,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             _ = try self.decide();
             self.current = try self.counts.open(to.count, to.kernel, to.commit);
             self.settled[self.current] = to.commit;
-            if (!self.procs.restored(&self.counts, self.current)) try self.counts.lost(self.current, .lifecycle, to.kernel, 1);
+            if (!self.procs.restored(&self.counts, self.current)) {
+                self.forgotten[self.current].room = true;
+                try self.counts.lost(self.current, .lifecycle, to.kernel, 1);
+            }
             return self.current;
         }
 
@@ -1886,7 +1885,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             var own: Summary = .{ .needs = sum.needs, .gap = sum.gap, .told = says.told };
             try self.accountsKeyed(i, key, sum.any, &own);
-            if (!self.lists.hasRoom()) self.lists.begin();
+            self.lists.roomForAnswer();
             // The orders may have been begun again since.
             self.lists.keepAnswer(self.lists.inCommit(self.listOf(f.count, key), c).?, .{ .says = says, .sum = own });
             sum.merge(&own);
@@ -1931,7 +1930,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // Data lands at a writeback from the write's transaction on, never before, and only its
                 // first landing is the write's: up to the transaction a sync of the file after it made
                 // commit, and without one within the window.
-                if (data) self.accountsOpen(sum, i, l, ended, c_time, landed);
+                if (data) try self.accountsOpen(sum, i, l, ended, c_time, landed);
                 // One `write(2)` can change the time in one transaction and the size in the next: the
                 // report names the last, and accounts for a change of time or size alone in the one
                 // before. Its data, and blocks allocated for it, never land before it.
@@ -2137,7 +2136,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// The writes of the file of a transaction up to the fact's, whose account no fact ended before
         /// it (`ended`, the last that ended one) and whose data can land in its commit, account for
         /// `covers` of it.
-        fn accountsOpen(self: *Self, sum: *Summary, i: u32, l: *List, ended: ?Ended, c_time: ?u64, covers: Parts) void {
+        fn accountsOpen(self: *Self, sum: *Summary, i: u32, l: *List, ended: ?Ended, c_time: ?u64, covers: Parts) Error!void {
             const f = &self.facts[i];
             const c = f.commit;
             const ids = self.lists.idsOf(l.writes_by_tid);
@@ -2161,13 +2160,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const doubt = self.doubtBefore(l, c);
             const sure = if (doubt > 0) @max(from, @min(to, self.tidPlace(ids, doubt + 1))) else from;
             var part: Summary = .{};
-            self.ask(.{ .sum = &part, .i = i, .l = l, .ids = ids, .from = @intCast(from), .to = @intCast(sure), .c_time = c_time, .covers = covers });
+            try self.ask(.{ .sum = &part, .i = i, .l = l, .ids = ids, .from = @intCast(from), .to = @intCast(sure), .c_time = c_time, .covers = covers });
             sum.addAll(&part, covers);
             if (part.any) sum.gap = true;
-            self.ask(.{ .sum = sum, .i = i, .l = l, .ids = ids, .from = @intCast(sure), .to = @intCast(to), .c_time = c_time, .covers = covers });
+            try self.ask(.{ .sum = sum, .i = i, .l = l, .ids = ids, .from = @intCast(sure), .to = @intCast(to), .c_time = c_time, .covers = covers });
         }
 
-        fn ask(self: *Self, q: Question) void {
+        fn ask(self: *Self, q: Question) Error!void {
             const l = q.l;
             if (q.from >= q.to) return;
             // A few, and those the first question of a file is about, are taken one by one; many commits
@@ -2178,7 +2177,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return self.askEach(&q, q.from, q.to);
             }
             self.joinSyncs(l, self.facts[q.i].mark);
-            const runs = self.lists.runsOf(l) orelse return self.askEach(&q, q.from, q.to);
+            const runs = self.lists.runsOf(l) orelse {
+                if (planted == .full_table_stops) return error.TooMany;
+                return self.askEach(&q, q.from, q.to);
+            };
             if (!runs.made) _ = self.makeRuns(q.ids, runs.all, 0, Lists.leavesOf(l));
             self.askRuns(&q, runs.all, 0, Lists.leavesOf(l));
         }
@@ -2383,7 +2385,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 for (self.within(l.names, c, c)) |j| {
                     if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .{ .rest = true });
                 }
-                if (self.lists.inCommit(l, c)) |x| if (x.lands) self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
+                if (self.lists.inCommit(l, c)) |x| if (x.lands) try self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
             var link = self.dir_heads[self.dirBucket(key.ino, c)];
@@ -2749,7 +2751,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn settleReports(self: *Self) Error!void {
             if (!self.unsettled) return;
             self.unsettled = false;
-            var ready: [limits.counts]?Tid = @splat(null);
+            var ready: [size.counts]?Tid = @splat(null);
             // Syncs first: they settle the writes reported before them.
             for (self.open_reports..self.report_len) |jj| {
                 const j: u32 = @intCast(jj);

@@ -177,220 +177,234 @@ pub const File = struct {
     removed: ?types.FactOpinion = null,
 };
 
-const ways = 8;
-const rows = limits.files / ways;
+pub const Files = FilesSized(.{});
 
-pub const Files = struct {
-    table: [rows][ways]File = undefined,
-    filled: [rows]u8 = @splat(0),
-    clock: u32 = 0,
-    hasher: Hasher = .of(0),
-    /// By count, what the files that gave their place leave: any of the count can be one of them.
-    forgotten: [limits.counts]Forgotten = @splat(.{}),
-    /// The same as it was when every file was last forgotten at once: each file since then can be one of
-    /// those. One that gave its place alone is not looked for among the files that came after it.
-    cleared: [limits.counts]Forgotten = @splat(.{}),
+pub fn FilesSized(comptime size: types.Size) type {
+    return struct {
+        const Self = @This();
+        const ways = @min(8, size.files);
+        const rows = size.files / ways;
 
-    pub const Forgotten = struct {
-        /// The last commit one was changed by.
-        to: Tid = 0,
-        /// The last write one was waiting for the data of, and whether one had a write let go open.
-        waiting: Tid = 0,
-        short: bool = false,
-        /// Past the last sync of one let go for room.
-        unsynced_below: Number = 0,
-    };
+        table: [rows][ways]File = undefined,
+        filled: [rows]u8 = @splat(0),
+        clock: u32 = 0,
+        hasher: Hasher = .of(0),
+        /// By count, what the files that gave their place leave: any of the count can be one of them.
+        forgotten: [size.counts]Forgotten = @splat(.{}),
+        /// The same as it was when every file was last forgotten at once: each file since then can be one of
+        /// those. One that gave its place alone is not looked for among the files that came after it.
+        cleared: [size.counts]Forgotten = @splat(.{}),
 
-    pub fn init(self: *Files, hasher: Hasher) void {
-        self.hasher = hasher;
-        self.clear();
-    }
+        pub const Forgotten = struct {
+            /// The last commit one was changed by.
+            to: Tid = 0,
+            /// The last write one was waiting for the data of, and whether one had a write let go open.
+            waiting: Tid = 0,
+            short: bool = false,
+            /// Past the last sync of one let go for room.
+            unsynced_below: Number = 0,
+            /// One gave its place to another.
+            replaced: bool = false,
+        };
 
-    /// Forgets every file.
-    pub fn clear(self: *Files) void {
-        @memset(&self.filled, 0);
-        self.clock = 0;
-        self.forgotten = @splat(.{});
-        self.cleared = @splat(.{});
-    }
+        pub fn init(self: *Self, hasher: Hasher) void {
+            self.hasher = hasher;
+            self.clear();
+        }
 
-    fn noteForgotten(self: *Files, f: *const File) void {
-        const x = &self.forgotten[f.count];
-        x.to = @max(x.to, f.state_at, f.ended_at, f.content_at);
-        x.waiting = @max(x.waiting, f.waiting);
-        x.short = x.short or f.short;
-        x.unsynced_below = @max(x.unsynced_below, f.unsynced_below);
-    }
-
-    /// Forgets every file, for what commit `to` of count `count` did not say of any.
-    pub fn forgetAll(self: *Files, count: Count, to: Tid) void {
-        // None was looked at since the last time.
-        if (self.clock > 0) {
-            for (&self.table, self.filled) |*row, n| for (row[0..n]) |*f| self.noteForgotten(f);
+        /// Forgets every file.
+        pub fn clear(self: *Self) void {
             @memset(&self.filled, 0);
             self.clock = 0;
+            self.forgotten = @splat(.{});
+            self.cleared = @splat(.{});
         }
-        const x = &self.forgotten[count];
-        x.to = @max(x.to, to);
-        self.cleared = self.forgotten;
-    }
 
-    fn rowOf(self: *const Files, count: Count, key: FileKey) usize {
-        return @intCast(self.hasher.file(count, key) & (rows - 1));
-    }
-
-    pub fn find(self: *const Files, count: Count, key: FileKey) ?*const File {
-        const r = self.rowOf(count, key);
-        for (self.table[r][0..self.filled[r]]) |*f| {
-            if (f.count == count and f.key.eql(key)) return f;
+        fn noteForgotten(self: *Self, f: *const File) void {
+            const x = &self.forgotten[f.count];
+            x.to = @max(x.to, f.state_at, f.ended_at, f.content_at);
+            x.waiting = @max(x.waiting, f.waiting);
+            x.short = x.short or f.short;
+            x.unsynced_below = @max(x.unsynced_below, f.unsynced_below);
         }
-        return null;
-    }
 
-    /// The file's place, made when it has none.
-    pub fn get(self: *Files, count: Count, key: FileKey) *File {
-        const r = self.rowOf(count, key);
-        self.clock +%= 1;
-        const row = &self.table[r];
-        var oldest: usize = 0;
-        for (row[0..self.filled[r]], 0..) |*f, i| {
-            if (f.count == count and f.key.eql(key)) {
-                f.used = self.clock;
-                return f;
+        /// Forgets every file, for what commit `to` of count `count` did not say of any.
+        pub fn forgetAll(self: *Self, count: Count, to: Tid) void {
+            // None was looked at since the last time.
+            if (self.clock > 0) {
+                for (&self.table, self.filled) |*row, n| for (row[0..n]) |*f| self.noteForgotten(f);
+                @memset(&self.filled, 0);
+                self.clock = 0;
             }
-            if (self.clock -% f.used > self.clock -% row[oldest].used) oldest = i;
+            const x = &self.forgotten[count];
+            x.to = @max(x.to, to);
+            self.cleared = self.forgotten;
         }
-        const at = if (self.filled[r] < ways) blk: {
-            self.filled[r] += 1;
-            break :blk self.filled[r] - 1;
-        } else blk: {
-            self.noteForgotten(&row[oldest]);
-            break :blk oldest;
-        };
-        const gone = &self.cleared[count];
-        row[at] = .{ .key = key, .count = count, .used = self.clock, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
-        return &row[at];
-    }
-};
+
+        fn rowOf(self: *const Self, count: Count, key: FileKey) usize {
+            return @intCast(self.hasher.file(count, key) & (rows - 1));
+        }
+
+        pub fn find(self: *const Self, count: Count, key: FileKey) ?*const File {
+            const r = self.rowOf(count, key);
+            for (self.table[r][0..self.filled[r]]) |*f| {
+                if (f.count == count and f.key.eql(key)) return f;
+            }
+            return null;
+        }
+
+        /// The file's place, made when it has none.
+        pub fn get(self: *Self, count: Count, key: FileKey) *File {
+            const r = self.rowOf(count, key);
+            self.clock +%= 1;
+            const row = &self.table[r];
+            var oldest: usize = 0;
+            for (row[0..self.filled[r]], 0..) |*f, i| {
+                if (f.count == count and f.key.eql(key)) {
+                    f.used = self.clock;
+                    return f;
+                }
+                if (self.clock -% f.used > self.clock -% row[oldest].used) oldest = i;
+            }
+            const at = if (self.filled[r] < ways) blk: {
+                self.filled[r] += 1;
+                break :blk self.filled[r] - 1;
+            } else blk: {
+                self.noteForgotten(&row[oldest]);
+                self.forgotten[row[oldest].count].replaced = true;
+                break :blk oldest;
+            };
+            const gone = &self.cleared[count];
+            row[at] = .{ .key = key, .count = count, .used = self.clock, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
+            return &row[at];
+        }
+    };
+}
 
 /// The files and directories whose blocks the disk source forgot, by inode. What is said of one, or
 /// of a name in one, is in doubt up to the commit its inode next changed in, when the disk source
 /// reads it again. An inode has a bit of its own up to the 4,194,304 of the largest disk there is; those
 /// of a filesystem made with more are kept one by one, as many as there is room for.
-pub const Blind = struct {
-    now: [words]u64,
-    /// Those ever forgotten: no other is in doubt.
-    ever: [words]u64,
-    /// When each was last forgotten and read again; a newer one takes its place, and what is said
-    /// of it then is what is said of all those that lost theirs.
-    turns: [4096]Turn,
-    lost: Turn,
-    /// How many of those with a place are forgotten now, and the last commit one was read again in.
-    len: u32,
-    learned_to: Tid,
-    /// The inodes past the bits. One whose place another took is in doubt up to `high_lost`, and so is
-    /// every one of them.
-    high: [512]High,
-    high_lost: ?Tid,
+pub const Blind = BlindSized(.{});
 
-    const High = struct { ino: u64 = 0, now: bool = false, turn: Turn = .{} };
-    const inodes = 1 << 22;
-    const words = inodes / 64;
-    const Turn = struct { bit: u32 = none, forgot: Tid = 0, learned: Tid = 0 };
-    const none = std.math.maxInt(u32);
-    const always = std.math.maxInt(Tid);
+pub fn BlindSized(comptime size: types.Size) type {
+    return struct {
+        const Self = @This();
 
-    pub fn clear(self: *Blind) void {
-        @memset(&self.now, 0);
-        @memset(&self.ever, 0);
-        @memset(&self.turns, .{});
-        self.lost = .{};
-        self.len = 0;
-        self.learned_to = 0;
-        @memset(&self.high, .{});
-        self.high_lost = null;
-    }
+        now: [words]u64,
+        /// Those ever forgotten: no other is in doubt.
+        ever: [words]u64,
+        /// When each was last forgotten and read again; a newer one takes its place, and what is said
+        /// of it then is what is said of all those that lost theirs.
+        turns: [size.turns]Turn,
+        lost: Turn,
+        /// How many of those with a place are forgotten now, and the last commit one was read again in.
+        len: u32,
+        learned_to: Tid,
+        /// The inodes past the bits. One whose place another took is in doubt up to `high_lost`, and so is
+        /// every one of them.
+        high: [size.high]High,
+        high_lost: ?Tid,
 
-    fn has(set: *const [words]u64, bit: u32) bool {
-        return set[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
-    }
+        const High = struct { ino: u64 = 0, now: bool = false, turn: Turn = .{} };
+        const inodes = 1 << 22;
+        const words = inodes / 64;
+        const Turn = struct { bit: u32 = none, forgot: Tid = 0, learned: Tid = 0 };
+        const none = std.math.maxInt(u32);
+        const always = std.math.maxInt(Tid);
 
-    fn turnOf(self: *const Blind, bit: u32) *const Turn {
-        const t = &self.turns[bit % self.turns.len];
-        return if (t.bit == bit) t else &self.lost;
-    }
-
-    fn turnFor(self: *Blind, bit: u32) *Turn {
-        const t = &self.turns[bit % self.turns.len];
-        if (t.bit != bit) {
-            self.lost.forgot = @max(self.lost.forgot, t.forgot);
-            self.lost.learned = @max(self.lost.learned, t.learned);
-            t.* = .{ .bit = bit };
+        pub fn clear(self: *Self) void {
+            @memset(&self.now, 0);
+            @memset(&self.ever, 0);
+            @memset(&self.turns, .{});
+            self.lost = .{};
+            self.len = 0;
+            self.learned_to = 0;
+            @memset(&self.high, .{});
+            self.high_lost = null;
         }
-        return t;
-    }
 
-    /// The disk source forgot inode `ino` while it read commit `commit`.
-    pub fn forget(self: *Blind, ino: u64, commit: Tid) void {
-        if (ino >= inodes) {
-            const h = &self.high[@intCast(ino % self.high.len)];
-            if (h.ino != ino) {
-                if (h.ino != 0) self.high_lost = @max(self.high_lost orelse 0, if (h.now) always else h.turn.learned);
-                if (h.now) self.len -= 1;
-                h.* = .{ .ino = ino };
+        fn has(set: *const [words]u64, bit: u32) bool {
+            return set[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+        }
+
+        fn turnOf(self: *const Self, bit: u32) *const Turn {
+            const t = &self.turns[bit % self.turns.len];
+            return if (t.bit == bit) t else &self.lost;
+        }
+
+        fn turnFor(self: *Self, bit: u32) *Turn {
+            const t = &self.turns[bit % self.turns.len];
+            if (t.bit != bit) {
+                self.lost.forgot = @max(self.lost.forgot, t.forgot);
+                self.lost.learned = @max(self.lost.learned, t.learned);
+                t.* = .{ .bit = bit };
             }
-            if (!h.now) self.len += 1;
-            h.now = true;
-            h.turn.forgot = @max(h.turn.forgot, commit);
-            return;
+            return t;
         }
-        const bit: u32 = @intCast(ino);
-        const word = @as(u64, 1) << @intCast(bit % 64);
-        if (!has(&self.now, bit)) self.len += 1;
-        self.now[bit / 64] |= word;
-        self.ever[bit / 64] |= word;
-        const t = self.turnFor(bit);
-        t.forgot = @max(t.forgot, commit);
-    }
 
-    /// The inode changed in commit `commit`, and the disk source read it again; not when it forgot
-    /// it in that commit, which could be because it found no room for it.
-    pub fn changed(self: *Blind, ino: u64, commit: Tid) void {
-        if (ino >= inodes) {
-            const h = &self.high[@intCast(ino % self.high.len)];
-            if (h.ino != ino or !h.now or h.turn.forgot >= commit) return;
-            h.now = false;
-            h.turn.learned = @max(h.turn.learned, commit);
+        /// The disk source forgot inode `ino` while it read commit `commit`.
+        pub fn forget(self: *Self, ino: u64, commit: Tid) void {
+            if (ino >= inodes) {
+                const h = &self.high[@intCast(ino % self.high.len)];
+                if (h.ino != ino) {
+                    if (h.ino != 0) self.high_lost = @max(self.high_lost orelse 0, if (h.now) always else h.turn.learned);
+                    if (h.now) self.len -= 1;
+                    h.* = .{ .ino = ino };
+                }
+                if (!h.now) self.len += 1;
+                h.now = true;
+                h.turn.forgot = @max(h.turn.forgot, commit);
+                return;
+            }
+            const bit: u32 = @intCast(ino);
+            const word = @as(u64, 1) << @intCast(bit % 64);
+            if (!has(&self.now, bit)) self.len += 1;
+            self.now[bit / 64] |= word;
+            self.ever[bit / 64] |= word;
+            const t = self.turnFor(bit);
+            t.forgot = @max(t.forgot, commit);
+        }
+
+        /// The inode changed in commit `commit`, and the disk source read it again; not when it forgot
+        /// it in that commit, which could be because it found no room for it.
+        pub fn changed(self: *Self, ino: u64, commit: Tid) void {
+            if (ino >= inodes) {
+                const h = &self.high[@intCast(ino % self.high.len)];
+                if (h.ino != ino or !h.now or h.turn.forgot >= commit) return;
+                h.now = false;
+                h.turn.learned = @max(h.turn.learned, commit);
+                self.len -= 1;
+                self.learned_to = @max(self.learned_to, commit);
+                return;
+            }
+            const bit: u32 = @intCast(ino);
+            if (!has(&self.now, bit) or self.turnOf(bit).forgot >= commit) return;
+            self.now[bit / 64] &= ~(@as(u64, 1) << @intCast(bit % 64));
             self.len -= 1;
+            const t = self.turnFor(bit);
+            t.learned = @max(t.learned, commit);
             self.learned_to = @max(self.learned_to, commit);
-            return;
         }
-        const bit: u32 = @intCast(ino);
-        if (!has(&self.now, bit) or self.turnOf(bit).forgot >= commit) return;
-        self.now[bit / 64] &= ~(@as(u64, 1) << @intCast(bit % 64));
-        self.len -= 1;
-        const t = self.turnFor(bit);
-        t.learned = @max(t.learned, commit);
-        self.learned_to = @max(self.learned_to, commit);
-    }
 
-    /// Whether what the disk showed of the inode in commit `commit` is not all said.
-    pub fn is(self: *const Blind, ino: u64, commit: Tid) bool {
-        if (ino >= inodes) {
-            if (self.high_lost) |t| if (commit <= t) return true;
-            const h = &self.high[@intCast(ino % self.high.len)];
-            return h.ino == ino and (h.now or commit <= h.turn.learned);
+        /// Whether what the disk showed of the inode in commit `commit` is not all said.
+        pub fn is(self: *const Self, ino: u64, commit: Tid) bool {
+            if (ino >= inodes) {
+                if (self.high_lost) |t| if (commit <= t) return true;
+                const h = &self.high[@intCast(ino % self.high.len)];
+                return h.ino == ino and (h.now or commit <= h.turn.learned);
+            }
+            const bit: u32 = @intCast(ino);
+            if (has(&self.now, bit)) return true;
+            return has(&self.ever, bit) and commit <= self.turnOf(bit).learned;
         }
-        const bit: u32 = @intCast(ino);
-        if (has(&self.now, bit)) return true;
-        return has(&self.ever, bit) and commit <= self.turnOf(bit).learned;
-    }
 
-    /// Whether data landed in commit `commit` in a block of no file could be a file's.
-    pub fn any(self: *const Blind, commit: Tid) bool {
-        return self.len > 0 or self.high_lost == always or commit <= self.learned_to;
-    }
-};
+        /// Whether data landed in commit `commit` in a block of no file could be a file's.
+        pub fn any(self: *const Self, commit: Tid) bool {
+            return self.len > 0 or self.high_lost == always or commit <= self.learned_to;
+        }
+    };
+}
 
 const testing = std.testing;
 

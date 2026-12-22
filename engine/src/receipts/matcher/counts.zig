@@ -43,225 +43,237 @@ pub const CountInfo = struct {
     disk_gap: ?Tid = null,
     /// The first number the lifecycle ring lost: from it on, who a process is is not known.
     lifecycle_gap: ?Number = null,
+    /// For want of room, two gaps of it were made one, and a moment of it was let go: a gap reaches
+    /// facts it would not.
+    gaps_joined: bool = false,
+    moments_gone: bool = false,
 };
 
 /// A run of numbers the act ring lost: [from, end).
 pub const Gap = struct { count: Count, from: Number, end: Number };
 
-pub const Counts = struct {
-    infos: [limits.counts]CountInfo = undefined,
-    len: u32 = 0,
-    /// Those of one count in the order of their numbers.
-    gaps: [limits.gaps]Gap = undefined,
-    gap_len: u32 = 0,
-    /// In the order they were taken.
-    moments: [limits.moments]Moment = undefined,
-    moment_len: u32 = 0,
+pub const Counts = CountsSized(.{});
 
-    /// Opens a count. The first one has no parent; one opened by a restore or a fork starts from
-    /// the moment of a checkpoint of its parent: the kernel's number and the disk's commit then.
-    pub fn open(self: *Counts, parent: ?Count, below: Number, commit: Tid) Error!Count {
-        if (self.len == limits.counts) return error.TooMany;
-        if (parent) |p| {
-            if (p >= self.len) return error.UnknownCount;
-        }
-        const id: Count = self.len;
-        self.infos[id] = .{
-            .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit } else null,
-            .start = below,
-            .drained = below,
-            .commit = commit,
-            .delivered = commit,
-        };
-        self.len += 1;
-        return id;
-    }
+pub fn CountsSized(comptime size: types.Size) type {
+    return struct {
+        const Self = @This();
 
-    pub fn info(self: *Counts, c: Count) Error!*CountInfo {
-        if (c >= self.len) return error.UnknownCount;
-        return &self.infos[c];
-    }
+        infos: [size.counts]CountInfo = undefined,
+        len: u32 = 0,
+        /// Those of one count in the order of their numbers.
+        gaps: [size.gaps]Gap = undefined,
+        gap_len: u32 = 0,
+        /// In the order they were taken.
+        moments: [size.moments]Moment = undefined,
+        moment_len: u32 = 0,
 
-    pub fn infoConst(self: *const Counts, c: Count) Error!CountInfo {
-        if (c >= self.len) return error.UnknownCount;
-        return self.infos[c];
-    }
-
-    /// `ring` lost `len` reports from number `from` on.
-    pub fn lost(self: *Counts, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
-        const i = try self.info(c);
-        if (len == 0) return;
-        switch (ring) {
-            // Only the first matters: what comes after it is unknown already.
-            .lifecycle => i.lifecycle_gap = if (i.lifecycle_gap) |g| @min(g, from) else from,
-            .act => {
-                const end = from +| len;
-                var k = self.gap_len;
-                while (k > 0) {
-                    k -= 1;
-                    const g = &self.gaps[k];
-                    if (g.count != c) continue;
-                    if (from <= g.end and g.from <= end) {
-                        g.from = @min(g.from, from);
-                        g.end = @max(g.end, end);
-                        return;
-                    }
-                    break;
-                }
-                if (self.gap_len == limits.gaps) self.joinNearest();
-                self.gaps[self.gap_len] = .{ .count = c, .from = from, .end = end };
-                self.gap_len += 1;
-            },
-        }
-    }
-
-    /// Makes one gap of the two nearest of one count. There are more gaps than counts, so two of
-    /// one count are always there.
-    fn joinNearest(self: *Counts) void {
-        comptime std.debug.assert(limits.gaps > limits.counts);
-        var last: [limits.counts]?u32 = @splat(null);
-        var best: ?struct { a: u32, b: u32, apart: Number } = null;
-        for (self.gaps[0..self.gap_len], 0..) |g, i| {
-            if (last[g.count]) |p| {
-                const apart = g.from -| self.gaps[p].end;
-                if (best == null or apart < best.?.apart) best = .{ .a = p, .b = @intCast(i), .apart = apart };
+        /// Opens a count. The first one has no parent; one opened by a restore or a fork starts from
+        /// the moment of a checkpoint of its parent: the kernel's number and the disk's commit then.
+        pub fn open(self: *Self, parent: ?Count, below: Number, commit: Tid) Error!Count {
+            if (self.len == size.counts) return error.TooMany;
+            if (parent) |p| {
+                if (p >= self.len) return error.UnknownCount;
             }
-            last[g.count] = @intCast(i);
-        }
-        const b = best orelse return;
-        self.gaps[b.a].from = @min(self.gaps[b.a].from, self.gaps[b.b].from);
-        self.gaps[b.a].end = @max(self.gaps[b.a].end, self.gaps[b.b].end);
-        std.mem.copyForwards(Gap, self.gaps[b.b .. self.gap_len - 1], self.gaps[b.b + 1 .. self.gap_len]);
-        self.gap_len -= 1;
-    }
-
-    /// The disk source lost transaction `commit` of count `c`, or part of it.
-    pub fn diskLost(self: *Counts, c: Count, commit: Tid) Error!void {
-        const i = try self.info(c);
-        i.disk_gap = if (i.disk_gap) |g| @min(g, commit) else commit;
-    }
-
-    /// Whether the disk source lost a transaction of `c` up to `commit`: what the disk shows at
-    /// `commit` is not known. A count restored or forked from a moment inherits its parent's
-    /// disk at the moment's commit, and so a gap of the parent up to it.
-    pub fn diskGapUpTo(self: *const Counts, c: Count, commit: Tid) bool {
-        var cur = c;
-        var upto = commit;
-        var steps: u32 = 0;
-        while (steps < limits.counts) : (steps += 1) {
-            if (cur >= self.len) return false;
-            const i = &self.infos[cur];
-            if (i.disk_gap) |g| if (g <= upto) return true;
-            const p = i.parent orelse return false;
-            cur = p.count;
-            upto = p.commit;
-        }
-        return false;
-    }
-
-    /// Every report numbered below `through` in `c` has left the ring.
-    pub fn drainedTo(self: *Counts, c: Count, through: Number) Error!void {
-        const i = try self.info(c);
-        if (through > i.drained) i.drained = through;
-    }
-
-    /// Whether the ring has been drained past `mark` in `c`: no report of the act behind a fact
-    /// with that mark can still be in it.
-    pub fn drainedPast(self: *const Counts, c: Count, mark: Number) Error!bool {
-        const i = try self.infoConst(c);
-        return i.drained >= mark;
-    }
-
-    /// Whether a gap of the act ring of `c` lies in [lo, hi). Lifecycle gaps are read by
-    /// `lifecycleGapBefore`.
-    pub fn gapIn(self: *const Counts, c: Count, lo: Number, hi: Number) bool {
-        if (lo >= hi) return false;
-        for (self.gaps[0..self.gap_len]) |g| {
-            if (g.count == c and g.from < hi and lo < g.end) return true;
-        }
-        return false;
-    }
-
-    /// Whether the lifecycle ring lost a report before the point (`c`, `n`), in its past: a fork
-    /// or a `ptrace` attach that could change who the process at that point is. A gap numbered
-    /// after the point never counts, so an opinion does not depend on when it is decided.
-    pub fn lifecycleGapBefore(self: *const Counts, c: Count, n: Number) bool {
-        var cur = c;
-        var steps: u32 = 0;
-        while (steps < limits.counts) : (steps += 1) {
-            if (cur >= self.len) return false;
-            const i = &self.infos[cur];
-            if (i.lifecycle_gap) |g| {
-                if (if (cur == c) g <= n else g < self.belowOf(c, cur)) return true;
-            }
-            cur = (i.parent orelse return false).count;
-        }
-        return false;
-    }
-
-    /// The number below which the reports of `ancestor` are in the past of `c`.
-    fn belowOf(self: *const Counts, c: Count, ancestor: Count) Number {
-        var cur = c;
-        var below: Number = std.math.maxInt(Number);
-        while (cur != ancestor) {
-            const p = self.infos[cur].parent orelse return 0;
-            below = p.below;
-            cur = p.count;
-        }
-        return below;
-    }
-
-    /// Whether the report (`rc`, `n`) is in the past of count `c`: in `c` itself, or in a count
-    /// `c` was restored or forked from, below the moment it starts from. A report of a branch
-    /// a restore left is in no later count's past.
-    pub fn visible(self: *const Counts, c: Count, rc: Count, n: Number) bool {
-        var cur = c;
-        var below: Number = std.math.maxInt(Number);
-        var steps: u32 = 0;
-        while (steps <= self.len) : (steps += 1) {
-            if (cur >= self.len) return false;
-            if (cur == rc) return n < below;
-            const p = self.infos[cur].parent orelse return false;
-            below = p.below;
-            cur = p.count;
-        }
-        return false;
-    }
-
-    /// Keeps a moment. A fact's window starts at the last moment it comes after, so the oldest is
-    /// the one to let go: without it a window starts earlier and more gaps reach the fact.
-    pub fn addMoment(self: *Counts, m: Moment) Error!void {
-        if (m.count >= self.len) return error.UnknownCount;
-        if (self.moment_len == limits.moments) {
-            std.mem.copyForwards(Moment, self.moments[0 .. limits.moments - 1], self.moments[1..]);
-            self.moment_len -= 1;
-        }
-        self.moments[self.moment_len] = m;
-        self.moment_len += 1;
-    }
-
-    /// A fact's place in its own source: its commit, or the boundary's number.
-    pub const Place = union(enum) { commit: Tid, boundary: u64 };
-
-    /// Where the gap window of a fact of count `c` starts: the kernel number at the moment of the
-    /// last checkpoint or restore of its count that the fact comes after, by its own source. With
-    /// none, the count's start. `at_line` takes the kernel number at the checkpoint's line
-    /// instead: the fault `window_at_line` plants.
-    pub fn windowStart(self: *const Counts, c: Count, place: Place, at_line: bool) Error!Number {
-        var lo = (try self.infoConst(c)).start;
-        for (self.moments[0..self.moment_len]) |m| {
-            if (m.count != c) continue;
-            const after = switch (place) {
-                .commit => |t| t > m.commit,
-                .boundary => |n| n > m.boundary,
+            const id: Count = self.len;
+            self.infos[id] = .{
+                .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit } else null,
+                .start = below,
+                .drained = below,
+                .commit = commit,
+                .delivered = commit,
             };
-            if (!after) continue;
-            const k = if (at_line) m.kernel_at_line else m.kernel;
-            if (k > lo) lo = k;
+            self.len += 1;
+            return id;
         }
-        return lo;
-    }
-};
+
+        pub fn info(self: *Self, c: Count) Error!*CountInfo {
+            if (c >= self.len) return error.UnknownCount;
+            return &self.infos[c];
+        }
+
+        pub fn infoConst(self: *const Self, c: Count) Error!CountInfo {
+            if (c >= self.len) return error.UnknownCount;
+            return self.infos[c];
+        }
+
+        /// `ring` lost `len` reports from number `from` on.
+        pub fn lost(self: *Self, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
+            const i = try self.info(c);
+            if (len == 0) return;
+            switch (ring) {
+                // Only the first matters: what comes after it is unknown already.
+                .lifecycle => i.lifecycle_gap = if (i.lifecycle_gap) |g| @min(g, from) else from,
+                .act => {
+                    const end = from +| len;
+                    var k = self.gap_len;
+                    while (k > 0) {
+                        k -= 1;
+                        const g = &self.gaps[k];
+                        if (g.count != c) continue;
+                        if (from <= g.end and g.from <= end) {
+                            g.from = @min(g.from, from);
+                            g.end = @max(g.end, end);
+                            return;
+                        }
+                        break;
+                    }
+                    if (self.gap_len == size.gaps) self.joinNearest();
+                    self.gaps[self.gap_len] = .{ .count = c, .from = from, .end = end };
+                    self.gap_len += 1;
+                },
+            }
+        }
+
+        /// Makes one gap of the two nearest of one count. There are more gaps than counts, so two of
+        /// one count are always there.
+        fn joinNearest(self: *Self) void {
+            comptime std.debug.assert(size.gaps > size.counts);
+            var last: [size.counts]?u32 = @splat(null);
+            var best: ?struct { a: u32, b: u32, apart: Number } = null;
+            for (self.gaps[0..self.gap_len], 0..) |g, i| {
+                if (last[g.count]) |p| {
+                    const apart = g.from -| self.gaps[p].end;
+                    if (best == null or apart < best.?.apart) best = .{ .a = p, .b = @intCast(i), .apart = apart };
+                }
+                last[g.count] = @intCast(i);
+            }
+            const b = best orelse return;
+            self.infos[self.gaps[b.a].count].gaps_joined = true;
+            self.gaps[b.a].from = @min(self.gaps[b.a].from, self.gaps[b.b].from);
+            self.gaps[b.a].end = @max(self.gaps[b.a].end, self.gaps[b.b].end);
+            std.mem.copyForwards(Gap, self.gaps[b.b .. self.gap_len - 1], self.gaps[b.b + 1 .. self.gap_len]);
+            self.gap_len -= 1;
+        }
+
+        /// The disk source lost transaction `commit` of count `c`, or part of it.
+        pub fn diskLost(self: *Self, c: Count, commit: Tid) Error!void {
+            const i = try self.info(c);
+            i.disk_gap = if (i.disk_gap) |g| @min(g, commit) else commit;
+        }
+
+        /// Whether the disk source lost a transaction of `c` up to `commit`: what the disk shows at
+        /// `commit` is not known. A count restored or forked from a moment inherits its parent's
+        /// disk at the moment's commit, and so a gap of the parent up to it.
+        pub fn diskGapUpTo(self: *const Self, c: Count, commit: Tid) bool {
+            var cur = c;
+            var upto = commit;
+            var steps: u32 = 0;
+            while (steps < size.counts) : (steps += 1) {
+                if (cur >= self.len) return false;
+                const i = &self.infos[cur];
+                if (i.disk_gap) |g| if (g <= upto) return true;
+                const p = i.parent orelse return false;
+                cur = p.count;
+                upto = p.commit;
+            }
+            return false;
+        }
+
+        /// Every report numbered below `through` in `c` has left the ring.
+        pub fn drainedTo(self: *Self, c: Count, through: Number) Error!void {
+            const i = try self.info(c);
+            if (through > i.drained) i.drained = through;
+        }
+
+        /// Whether the ring has been drained past `mark` in `c`: no report of the act behind a fact
+        /// with that mark can still be in it.
+        pub fn drainedPast(self: *const Self, c: Count, mark: Number) Error!bool {
+            const i = try self.infoConst(c);
+            return i.drained >= mark;
+        }
+
+        /// Whether a gap of the act ring of `c` lies in [lo, hi). Lifecycle gaps are read by
+        /// `lifecycleGapBefore`.
+        pub fn gapIn(self: *const Self, c: Count, lo: Number, hi: Number) bool {
+            if (lo >= hi) return false;
+            for (self.gaps[0..self.gap_len]) |g| {
+                if (g.count == c and g.from < hi and lo < g.end) return true;
+            }
+            return false;
+        }
+
+        /// Whether the lifecycle ring lost a report before the point (`c`, `n`), in its past: a fork
+        /// or a `ptrace` attach that could change who the process at that point is. A gap numbered
+        /// after the point never counts, so an opinion does not depend on when it is decided.
+        pub fn lifecycleGapBefore(self: *const Self, c: Count, n: Number) bool {
+            var cur = c;
+            var steps: u32 = 0;
+            while (steps < size.counts) : (steps += 1) {
+                if (cur >= self.len) return false;
+                const i = &self.infos[cur];
+                if (i.lifecycle_gap) |g| {
+                    if (if (cur == c) g <= n else g < self.belowOf(c, cur)) return true;
+                }
+                cur = (i.parent orelse return false).count;
+            }
+            return false;
+        }
+
+        /// The number below which the reports of `ancestor` are in the past of `c`.
+        fn belowOf(self: *const Self, c: Count, ancestor: Count) Number {
+            var cur = c;
+            var below: Number = std.math.maxInt(Number);
+            while (cur != ancestor) {
+                const p = self.infos[cur].parent orelse return 0;
+                below = p.below;
+                cur = p.count;
+            }
+            return below;
+        }
+
+        /// Whether the report (`rc`, `n`) is in the past of count `c`: in `c` itself, or in a count
+        /// `c` was restored or forked from, below the moment it starts from. A report of a branch
+        /// a restore left is in no later count's past.
+        pub fn visible(self: *const Self, c: Count, rc: Count, n: Number) bool {
+            var cur = c;
+            var below: Number = std.math.maxInt(Number);
+            var steps: u32 = 0;
+            while (steps <= self.len) : (steps += 1) {
+                if (cur >= self.len) return false;
+                if (cur == rc) return n < below;
+                const p = self.infos[cur].parent orelse return false;
+                below = p.below;
+                cur = p.count;
+            }
+            return false;
+        }
+
+        /// Keeps a moment. A fact's window starts at the last moment it comes after, so the oldest is
+        /// the one to let go: without it a window starts earlier and more gaps reach the fact.
+        pub fn addMoment(self: *Self, m: Moment) Error!void {
+            if (m.count >= self.len) return error.UnknownCount;
+            if (self.moment_len == size.moments) {
+                self.infos[self.moments[0].count].moments_gone = true;
+                std.mem.copyForwards(Moment, self.moments[0 .. size.moments - 1], self.moments[1..]);
+                self.moment_len -= 1;
+            }
+            self.moments[self.moment_len] = m;
+            self.moment_len += 1;
+        }
+
+        /// A fact's place in its own source: its commit, or the boundary's number.
+        pub const Place = union(enum) { commit: Tid, boundary: u64 };
+
+        /// Where the gap window of a fact of count `c` starts: the kernel number at the moment of the
+        /// last checkpoint or restore of its count that the fact comes after, by its own source. With
+        /// none, the count's start. `at_line` takes the kernel number at the checkpoint's line
+        /// instead: the fault `window_at_line` plants.
+        pub fn windowStart(self: *const Self, c: Count, place: Place, at_line: bool) Error!Number {
+            var lo = (try self.infoConst(c)).start;
+            for (self.moments[0..self.moment_len]) |m| {
+                if (m.count != c) continue;
+                const after = switch (place) {
+                    .commit => |t| t > m.commit,
+                    .boundary => |n| n > m.boundary,
+                };
+                if (!after) continue;
+                const k = if (at_line) m.kernel_at_line else m.kernel;
+                if (k > lo) lo = k;
+            }
+            return lo;
+        }
+    };
+}
 
 const testing = std.testing;
 

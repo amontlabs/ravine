@@ -151,24 +151,23 @@ pub const List = struct {
 /// What the reports of one file and transaction numbered below `below` come to, once asked.
 pub const Folded = struct { below: Number = 0, result: ?Fold = null };
 
-/// The orders of the files asked for in a round. `reports` and `facts` are the tables' sizes, `Answer`
-/// what is kept of a fact's question, `Run` what is kept of writes that lie together.
-pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, comptime Run: type) type {
+/// The orders of the files asked for in a round. `Answer` is what is kept of a fact's question, `Run`
+/// what is kept of writes that lie together.
+pub fn Lists(comptime size: types.Size, comptime Answer: type, comptime Run: type) type {
     return struct {
         const Self = @This();
+        const reports = size.reports;
+        const facts = size.facts;
 
         /// How many writes a run of the lowest level holds.
         pub const run_len = if (reports < 4096) 2 else 64;
         /// Writes it takes no longer to look at one by one: a file with no more has no runs.
         pub const few = if (reports < 4096) 2 else 8;
-        /// The runs of every file at once, whatever the files: none has more of them than one for each
-        /// `few + 1` of its writes, or one for each write where a run holds two.
-        pub const run_room = if (reports < 4096) reports else reports / (few + 1) + 1;
 
         hasher: files_mod.Hasher,
         round: u64,
         slots: [slot_count]Slot,
-        lists: [list_count]List,
+        lists: [size.lists]List,
         list_len: u32,
         /// Places of reports.
         ids: [2 * reports]u32,
@@ -188,15 +187,14 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         told_len: u32,
         folds: [reports]Folded,
         fold_len: u32,
-        answers: [list_count]Kept,
+        answers: [size.answers]Kept,
         answer_len: u32,
-        runs: [run_room]Run,
+        runs: [size.runs]Run,
         run_count: u32,
+        /// Those of its tables that had no place left at some time, for `matcher-sim`.
+        full: struct { lists: bool, answers: bool, runs: bool },
 
         const slot_count = 16384;
-        /// Twice the files one transaction of 1,024 journal blocks can change, 16 inodes a block: a
-        /// round can decide more than one.
-        const list_count = 32768;
         const Slot = struct { round: u64, first: u32 };
         const Kept = struct { answer: Answer, next: u32 };
 
@@ -204,6 +202,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
             self.hasher = hasher;
             for (&self.slots) |*s| s.* = .{ .round = 0, .first = nil };
             self.round = 0;
+            self.full = .{ .lists = false, .answers = false, .runs = false };
             self.begin();
         }
 
@@ -241,7 +240,10 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         /// file, once, so the tables hold those of every file; when there are more files than lists,
         /// every other order is forgotten.
         pub fn make(self: *Self, c: Count, key: FileKey) *List {
-            if (self.list_len == list_count) self.begin();
+            if (self.list_len == size.lists) {
+                self.full.lists = true;
+                self.begin();
+            }
             const s = self.slotOf(c, key);
             const at = self.list_len;
             self.lists[at] = .{ .count = c, .key = key, .next = s.first };
@@ -271,9 +273,11 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
             return .{ .lists = self, .at = x.answers };
         }
 
-        /// Whether there is room for one more answer: with none, every order is forgotten first.
-        pub fn hasRoom(self: *const Self) bool {
-            return self.answer_len < self.answers.len;
+        /// Makes room for one more answer: with none left, every order is forgotten.
+        pub fn roomForAnswer(self: *Self) void {
+            if (self.answer_len < self.answers.len) return;
+            self.full.answers = true;
+            self.begin();
         }
 
         pub fn keepAnswer(self: *Self, x: *Shown, answer: Answer) void {
@@ -300,7 +304,10 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
             const made = l.runs != nil;
             const len = placesFor(l.writes_by_tid.len);
             if (!made) {
-                if (len > self.runs.len - self.run_count) return null;
+                if (len > self.runs.len - self.run_count) {
+                    self.full.runs = true;
+                    return null;
+                }
                 l.runs = self.run_count;
                 self.run_count += len;
             }
@@ -436,19 +443,18 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
 const testing = std.testing;
 
 test "the table of runs holds those of every file, whatever files the reports are of" {
-    inline for (.{ types.limits.reports, 16 }) |reports| {
-        const L = Lists(reports, 8, void, void);
-        // All the reports being writes of files with so many each, for every number.
-        var most_places: u64 = 0;
-        for (L.few + 1..reports + 1) |writes| {
-            most_places = @max(most_places, L.placesFor(@intCast(writes)) * @as(u64, reports) / writes);
-        }
-        try testing.expect(most_places <= L.run_room);
+    const reports = types.limits.reports;
+    const L = Lists(.{}, void, void);
+    // All the reports being writes of files with so many each, for every number.
+    var most_places: u64 = 0;
+    for (L.few + 1..reports + 1) |writes| {
+        most_places = @max(most_places, L.placesFor(@intCast(writes)) * @as(u64, reports) / writes);
     }
+    try testing.expect(most_places <= types.limits.runs);
 }
 
 test "the least transaction of the syncs past a number is the one a walk of them finds" {
-    const L = Lists(64, 8, void, void);
+    const L = Lists(.{ .reports = 64, .facts = 8 }, void, void);
     const l = try testing.allocator.create(L);
     defer testing.allocator.destroy(l);
     l.init(.of(7));

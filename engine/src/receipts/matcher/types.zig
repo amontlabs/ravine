@@ -48,9 +48,43 @@ pub const limits = struct {
     pub const skips = 400;
     /// Process reports kept to give a restored count its past.
     pub const history = 4096;
+    /// Inodes forgotten whose turns are kept one by one, and those numbered past the bits.
+    pub const turns = 4096;
+    pub const high = 512;
+    /// Files whose reports and facts are kept in order at once in a round: twice those one transaction of
+    /// 1,024 journal blocks can change, 16 inodes a block, since a round can decide more than one. And
+    /// the answers kept with them.
+    pub const lists = 32768;
+    pub const answers = 32768;
+    /// Runs of writes: those of every file at once, whatever files the reports are of. A file has no more
+    /// of them than one for each nine of its writes.
+    pub const runs = reports / 9 + 1;
     pub const ranges_per_fact = 4;
     pub const text = 192;
     pub const name = 255;
+};
+
+/// The size of each table a history can fill: `matcher-sim` runs the matcher with small ones too, so
+/// that each is full in some history.
+pub const Size = struct {
+    reports: u32 = limits.reports,
+    facts: u32 = limits.facts,
+    commits: u32 = limits.commits,
+    processes: u32 = limits.processes,
+    launches: u32 = limits.launches,
+    counts: u32 = limits.counts,
+    gaps: u32 = limits.gaps,
+    moments: u32 = limits.moments,
+    marks: u32 = limits.marks,
+    files: u32 = limits.files,
+    raws: u32 = limits.raws,
+    skips: u32 = limits.skips,
+    history: u32 = limits.history,
+    turns: u32 = limits.turns,
+    high: u32 = limits.high,
+    lists: u32 = limits.lists,
+    answers: u32 = limits.answers,
+    runs: u32 = limits.runs,
 };
 
 pub const Error = error{
