@@ -176,7 +176,7 @@ fn scrubReason(err: Error) []const u8 {
         error.Dirent => "a folder or a link that cannot be read, or something that is neither where a folder should be",
         error.TooMany => "more entries than Ravine reads",
         error.Links => "links that lead through more folders than Ravine reads",
-        error.Owner => "a link of a user leads to a file of another user",
+        error.Owner => "a link of a user leads to a file that is not theirs",
         error.Extent => "the blocks of a file cannot be read",
         error.Inode => "a name that leads to no file",
         error.Unreadable => "a block cannot be read",

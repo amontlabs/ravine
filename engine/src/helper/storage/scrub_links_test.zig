@@ -339,11 +339,11 @@ fn own(d: []u8, ino: u32, uid: u32) void {
     std.mem.writeInt(u16, inodeBytes(d, ino)[120..122], @truncate(uid >> 16), .little);
 }
 
-test "a user's link removes a file of the home's owner alone, and refuses the fork when it leads to another's" {
+test "a user's link removes a file of that same user alone, and refuses the fork when it leads to another's" {
     // Ana is a user whose number does not fit in its first sixteen bits.
     const ana = 70_000;
     const bob = 1001;
-    const Case = enum { ana_to_shadow, ana_to_bob, bobs_link_in_the_way, ana_to_her_own_folder, root_to_shared_folder, no_link, ana_to_a_folder_of_root };
+    const Case = enum { ana_to_shadow, ana_to_bob, bobs_link_in_the_way, ana_to_her_own_folder, root_to_shared_folder, no_link, ana_to_a_folder_of_root, ana_in_a_home_of_root, roots_home_through_anas_link, bobs_link_to_a_file_of_ana, bobs_link_to_his_own_file, two_users_links };
     for (std.enums.values(Case)) |case| {
         const d = try testImage(64);
         defer gpa.free(d);
@@ -384,6 +384,38 @@ test "a user's link removes a file of the home's owner alone, and refuses the fo
             .no_link => {
                 try image.makeFile(d, 19, 46, 43, ".claude.json", "a file root made in ana's home");
             },
+            // A home of root's that users write to: the file is its owner's, and not ana's.
+            .ana_in_a_home_of_root => {
+                own(d, 16, 0);
+                try image.makeLink(d, 19, 43, ".claude.json", "/etc/shadow", 0);
+                own(d, 19, ana);
+            },
+            .roots_home_through_anas_link => {
+                try image.makeDir(d, 21, 47, image.root_ino, root, "root");
+                try image.makeLink(d, 19, 47, ".claude.json", "/home/ana/next", 0);
+                try image.makeLink(d, 20, 43, "next", "/etc/shadow", 0);
+                own(d, 20, ana);
+            },
+            .bobs_link_to_a_file_of_ana => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/claude.json", 0);
+                own(d, 19, bob);
+                own(d, 18, ana);
+            },
+            .bobs_link_to_his_own_file => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/claude.json", 0);
+                own(d, 19, bob);
+                own(d, 18, bob);
+            },
+            // The file is of the user whose link comes last, and of the one whose link comes first.
+            .two_users_links => {
+                try image.makeLink(d, 19, 43, ".claude.json", "/srv/next", 0);
+                try image.makeLink(d, 20, 44, "next", "claude.json", 0);
+                own(d, 19, ana);
+                own(d, 20, bob);
+                own(d, 18, ana);
+                try refused(error.Owner, d);
+                own(d, 18, bob);
+            },
             // Nothing there is a file to remove.
             .ana_to_a_folder_of_root => {
                 try image.makeLink(d, 19, 43, ".claude.json", "/srv", 0);
@@ -393,8 +425,8 @@ test "a user's link removes a file of the home's owner alone, and refuses the fo
         }
         errdefer std.debug.print("{t}\n", .{case});
         switch (case) {
-            .ana_to_shadow, .ana_to_bob, .bobs_link_in_the_way => try refused(error.Owner, d),
-            .ana_to_her_own_folder, .root_to_shared_folder, .ana_to_a_folder_of_root => {
+            .ana_to_shadow, .ana_to_bob, .bobs_link_in_the_way, .ana_in_a_home_of_root, .roots_home_through_anas_link, .bobs_link_to_a_file_of_ana, .two_users_links => try refused(error.Owner, d),
+            .ana_to_her_own_folder, .root_to_shared_folder, .ana_to_a_folder_of_root, .bobs_link_to_his_own_file => {
                 var out = try Scrubbed.run(d);
                 defer out.sim.deinit();
                 try testing.expect(out.holds("shadowsecret"));
@@ -428,8 +460,8 @@ const Model = struct {
     /// The links the last lookup followed, and the files removed past one or more.
     links: usize = 0,
     past_links: usize = 0,
-    /// One of those links was a user's.
-    users: bool = false,
+    /// The users whose links those were.
+    users: std.ArrayList(u32) = .empty,
 
     fn child(m: *const Model, dir: usize, name: []const u8) ?usize {
         for (m.nodes.items, 0..) |n, i| {
@@ -443,7 +475,7 @@ const Model = struct {
         var path = whole;
         var links: usize = 0;
         defer m.links = links;
-        m.users = false;
+        m.users = .empty;
         again: while (true) {
             const must_be_dir = std.mem.endsWith(u8, path, "/") or std.mem.endsWith(u8, path, "/.") or std.mem.endsWith(u8, path, "/..");
             var at: usize = 0;
@@ -462,7 +494,7 @@ const Model = struct {
                 if (n.link) {
                     links += 1;
                     if (links > 40) return null;
-                    m.users = m.users or n.uid != 0;
+                    if (n.uid != 0) try m.users.append(m.a, n.uid);
                     const before = if (std.mem.startsWith(u8, n.target, "/")) "" else done.items;
                     path = try std.fmt.allocPrint(m.a, "{s}/{s}{s}", .{ before, n.target, path[parts.index..] });
                     continue :again;
@@ -475,10 +507,10 @@ const Model = struct {
         }
     }
 
-    fn remove(m: *Model, path: []const u8, owner: u32) !void {
+    fn remove(m: *Model, path: []const u8) !void {
         const at = try m.lookup(path) orelse return;
         if (m.nodes.items[at].dir) return;
-        if (m.users and m.nodes.items[at].uid != owner) return error.Owner;
+        for (m.users.items) |user| if (user != m.nodes.items[at].uid) return error.Owner;
         m.nodes.items[at].there = false;
         m.past_links += @intFromBool(m.links > 0);
     }
@@ -489,15 +521,14 @@ const Model = struct {
             for (m.nodes.items) |n| {
                 if (n.parent != ssh or !n.there) continue;
                 if (std.mem.startsWith(u8, n.name, "ssh_host_") and std.mem.endsWith(u8, n.name, "_key"))
-                    try m.remove(try std.fmt.allocPrint(m.a, "/etc/ssh/{s}", .{n.name}), 0);
+                    try m.remove(try std.fmt.allocPrint(m.a, "/etc/ssh/{s}", .{n.name}));
             }
         }
-        for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/root/{s}", .{l}), 0);
+        for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/root/{s}", .{l}));
         const homes = try m.lookup("/home/") orelse return;
         for (m.nodes.items, 0..) |n, i| {
             if (i == 0 or n.parent != homes) continue;
-            const home = try m.lookup(try std.fmt.allocPrint(m.a, "/home/{s}/", .{n.name})) orelse continue;
-            for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/home/{s}/{s}", .{ n.name, l }), m.nodes.items[home].uid);
+            for (logins) |l| try m.remove(try std.fmt.allocPrint(m.a, "/home/{s}/{s}", .{ n.name, l }));
         }
     }
 };

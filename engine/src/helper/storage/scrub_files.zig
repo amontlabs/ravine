@@ -7,9 +7,10 @@
 //!   file another hard link still names. The fork makes its own host keys and signs in on its
 //!   own (`fork-identity`, `RavineLoginIsolation`'s `RemoveFile`). A symbolic link anywhere on the
 //!   path to one is followed as the computer's kernel follows it, inside the image, and the file it
-//!   leads to is removed where it lies; the link stays (`login-handling`). A user's link that leads
-//!   to a file which is not the home's owner's fails the scrub: a user cannot have another's file
-//!   removed, and no login stays without a word;
+//!   leads to is removed where it lies; the link stays (`login-handling`). A link of
+//!   root's leads anywhere. One of another user's on the way counts only when the file in the end is
+//!   that same user's, and fails the scrub otherwise: a user cannot have another's file removed,
+//!   and no login stays without a word;
 //! - the files on the orphan list or in the orphan file, open after their last name went, have
 //!   their blocks punched; a file being truncated has those past its end punched. The list stays:
 //!   the fork's kernel finishes the deletions at mount and frees the blocks;
@@ -74,7 +75,8 @@ pub const Error = io_mod.Error || ext4.Error || names.Error || error{
     /// The links on the paths of logins and host keys make the scrub read more than
     /// `linked_blocks_max` blocks.
     Links,
-    /// A link that is not root's leads from a login's path to a file that is not of the home's owner.
+    /// A link on a login's path is a user's, not root's, and the file it leads to in the end is not
+    /// that user's.
     Owner,
     /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
     /// wrong one: the scrub does not seal what it cannot trust.
@@ -345,13 +347,39 @@ pub const Fs = struct {
         return f.found;
     }
 
+    /// The users other than root who made the links on a path.
+    const Users = union(enum) {
+        none,
+        one: u32,
+        /// Two or more: no file is of each of them.
+        many,
+
+        fn with(users: Users, uid: u32) Users {
+            if (uid == root_uid) return users;
+            return switch (users) {
+                .none => .{ .one = uid },
+                .one => |other| if (other == uid) users else .many,
+                .many => .many,
+            };
+        }
+
+        /// Whether their links may have a file of `owner` removed.
+        fn mayRemove(users: Users, owner: u32) bool {
+            return switch (users) {
+                .none => true,
+                .one => |uid| uid == owner,
+                .many => false,
+            };
+        }
+    };
+
     /// Where a path leads: inode `ino`, and the directory and the name it lies under there. The
     /// root, and a path that ends with a slash or a dot, has no name.
     const Place = struct {
         ino: u32,
         dir: u32,
-        /// A link on the way belongs to a user, not to root.
-        users_link: bool = false,
+        /// Whose links lie on the way, root's left out.
+        made_by: Users = .none,
         name_buf: [name_max]u8 = undefined,
         name_len: usize = 0,
 
@@ -379,7 +407,7 @@ pub const Fs = struct {
         try dirs.append(self.gpa, root_ino);
         var at: usize = 0;
         var links: u32 = 0;
-        var users_link = false;
+        var made_by: Users = .none;
         for (0..lookup_steps_max) |_| {
             try self.spend();
             while (at < rest.len and rest[at] == '/') at += 1;
@@ -408,7 +436,7 @@ pub const Fs = struct {
                     if (links > links_max) return null;
                     try self.spend();
                     self.past_link = true;
-                    users_link = users_link or ownerOf(raw[f.off..]) != root_uid;
+                    made_by = made_by.with(ownerOf(raw[f.off..]));
                     var held: Block = undefined;
                     const target = try self.linkTarget(&f.inode, raw[f.off..][0..self.geo.inode_size], &held);
                     if (target[0] == '/') dirs.shrinkRetainingCapacity(1);
@@ -423,7 +451,7 @@ pub const Fs = struct {
                         .other => if (links == 0) error.Dirent else null,
                         .file, .dir, .link => null,
                     };
-                    var place: Place = .{ .ino = ino, .dir = dir, .users_link = users_link, .name_len = part.len };
+                    var place: Place = .{ .ino = ino, .dir = dir, .made_by = made_by, .name_len = part.len };
                     @memcpy(place.name_buf[0..part.len], part);
                     return place;
                 },
@@ -576,14 +604,13 @@ pub const Fs = struct {
         var keys: NameList = .{ .gpa = self.gpa, .max = host_keys_max, .wanted = isHostKey };
         defer keys.deinit();
         try self.list("/etc/ssh/", .host_keys, &keys);
-        for (keys.names.items) |*key| try self.removeAt(&.{ "/etc/ssh/", key.slice() }, .host_keys, root_uid);
-        for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/root/", login.path() }, .{ .of_root = login }, root_uid);
+        for (keys.names.items) |*key| try self.removeAt(&.{ "/etc/ssh/", key.slice() }, .host_keys);
+        for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/root/", login.path() }, .{ .of_root = login });
         var homes: NameList = .{ .gpa = self.gpa, .max = homes_max };
         defer homes.deinit();
         try self.list("/home/", .homes, &homes);
         for (homes.names.items) |*home| {
-            const owner = try self.ownerOfHome(home.slice()) orelse continue;
-            for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login.path() }, .{ .of_home = login }, owner);
+            for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login.path() }, .{ .of_home = login });
         }
         self.past_link = false;
     }
@@ -633,31 +660,18 @@ pub const Fs = struct {
         try self.entries(place.ino, out, NameList.visit);
     }
 
-    /// Who owns the home that `/home/<name>` leads to; null when it leads to no folder, and then
-    /// nothing under it is a login.
-    fn ownerOfHome(self: *Fs, name: []const u8) Error!?u32 {
-        const path = try std.mem.concat(self.gpa, u8, &.{ "/home/", name, "/" });
-        defer self.gpa.free(path);
-        const place = try self.resolve(path, .homes) orelse return null;
-        var raw: Block = undefined;
-        const home = try self.load(place.ino, &raw);
-        return ownerOf(raw[home.off..]);
-    }
-
-    /// Removes the file the path of `parts` leads to, if it leads to one. Past a user's link, the
-    /// file must be `owner`'s, who owns the home.
-    fn removeAt(self: *Fs, parts: []const []const u8, look: Look, owner: u32) Error!void {
+    /// Removes the file the path of `parts` leads to, if it leads to one that the users whose links
+    /// lie on the way may have removed.
+    fn removeAt(self: *Fs, parts: []const []const u8, look: Look) Error!void {
         const path = try std.mem.concat(self.gpa, u8, parts);
         defer self.gpa.free(path);
         const place = try self.resolve(path, look) orelse return;
         if (place.name_len == 0) return;
-        if (place.users_link) {
-            var raw: Block = undefined;
-            const f = try self.load(place.ino, &raw);
-            switch (f.inode.kind()) {
-                .file => if (ownerOf(raw[f.off..]) != owner) return error.Owner,
-                .dir, .link, .other => {},
-            }
+        var raw: Block = undefined;
+        const f = try self.load(place.ino, &raw);
+        switch (f.inode.kind()) {
+            .file => if (!place.made_by.mayRemove(ownerOf(raw[f.off..]))) return error.Owner,
+            .dir, .link, .other => {},
         }
         try self.remove(place.dir, place.ino, place.name());
         try self.spend();
