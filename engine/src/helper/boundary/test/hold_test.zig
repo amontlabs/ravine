@@ -651,8 +651,8 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                 carried = @splat(null);
                 const v = t.version;
                 t.deinit();
-                t = try Table.init(gpa, rules.hooks(), v, dir.path);
-                t.faults = trouble;
+                // It starts on the disk as it is, trouble and all.
+                try t.initWith(gpa, rules.hooks(), v, dir.path, trouble);
                 engine.restarted(&t);
             },
             // The disk is full, or takes nothing at all, and then takes writes again.
