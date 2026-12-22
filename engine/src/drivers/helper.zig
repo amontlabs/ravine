@@ -800,10 +800,11 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        // The monitor started them, and nobody else does. Each wakes the monitor as it ends: what
+        // wakes it is closed after the last one.
+        for (&self.stoppers) |*slot| self.joinStopper(slot);
         if (self.monitor_wake) |*w| w.deinit();
         self.monitor_wake = null;
-        // The monitor started them, and nobody else does.
-        for (&self.stoppers) |*slot| self.joinStopper(slot);
         for (&self.clients) |*cl| if (cl.*) |client| {
             self.gpa.destroy(client);
             cl.* = null;
