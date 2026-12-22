@@ -1975,6 +1975,7 @@ pub fn decodeUnionPayload(comptime T: type, tag: std.meta.Tag(T), r: *Reader, ou
     const Tag = u.tag_type.?;
     inline for (u.field_names, u.field_types) |name, F| {
         if (tag == @field(Tag, name)) {
+            if (comptime @sizeOf(F) <= small_case_max and !mayHold(T, SecretValue)) return decodeSmallCase(T, name, r, out);
             // Decoded in place, never through a copy: a copy of each case would take
             // its size of the caller's stack, all of them at once in a debug build.
             out.* = @unionInit(T, name, undefined);
@@ -1982,6 +1983,39 @@ pub fn decodeUnionPayload(comptime T: type, tag: std.meta.Tag(T), r: *Reader, ou
             return;
         }
     }
+}
+
+/// The largest payload of a union decoded through a copy of its own.
+const small_case_max = 256;
+
+/// Decodes the case `name` of `T` through a copy of its small payload. Taking the case in place
+/// first writes the whole union, which for an `Event` is a link's URL in length, whatever the case.
+/// A union that may hold a secret's value is never decoded here: the whole write covers the value
+/// `out` held before.
+noinline fn decodeSmallCase(comptime T: type, comptime name: []const u8, r: *Reader, out: *T) DecodeError!void {
+    var payload: @FieldType(T, name) = undefined;
+    try decodeInto(@FieldType(T, name), r, &payload);
+    out.* = @unionInit(T, name, payload);
+}
+
+/// Whether `T` holds a `Needle` anywhere in its fields. A pointer may point at one.
+pub fn mayHold(comptime T: type, comptime Needle: type) bool {
+    @setEvalBranchQuota(1_000_000);
+    if (T == Needle) return true;
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (mayHold(F, Needle)) break true;
+        } else false,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (mayHold(F, Needle)) break true;
+        } else false,
+        .optional => |o| mayHold(o.child, Needle),
+        .array => |a| mayHold(a.child, Needle),
+        .void, .bool, .int, .@"enum" => false,
+        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => true,
+        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => true,
+        .enum_literal, .spirv => true,
+    };
 }
 
 /// The case `u` holds. Uses `@as` directly rather than `std.meta.activeTag(u.*)` so a debug
