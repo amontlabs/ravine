@@ -126,3 +126,28 @@ fn lineEnd(b: []const u8) ?usize {
     if (std.mem.startsWith(u8, b, "\r\n")) return 2;
     return if (std.mem.startsWith(u8, b, "\n")) 1 else null;
 }
+
+const testing = std.testing;
+
+/// The shortest token each known program gives: its prefix, and how many characters follow it.
+const shortest = [_]struct { []const u8, usize }{
+    .{ "ghp_", 36 },        .{ "gho_", 36 },   .{ "ghu_", 36 },    .{ "ghs_", 36 },     .{ "ghr_", 36 },
+    .{ "github_pat_", 82 }, .{ "glpat-", 20 }, .{ "sk-ant-", 80 }, .{ "sk-proj-", 48 }, .{ "sk-svcacct-", 48 },
+    .{ "sk-admin-", 48 },   .{ "xoxb-", 29 },  .{ "xoxp-", 29 },   .{ "ya29.", 40 },
+};
+
+test "the shortest token of every known program is a token, whatever follows it" {
+    const known = @import("scrub.zig").login_token_prefixes;
+    try testing.expectEqual(known.len, shortest.len);
+    for (known, shortest) |prefix, s| {
+        try testing.expectEqualStrings(prefix, s[0]);
+        var buf: [128]u8 = @splat('7');
+        @memcpy(buf[0..prefix.len], prefix);
+        const len = prefix.len + s[1];
+        try testing.expectEqual(len, tokenEnd(buf[0..len], 0, prefix));
+        for ([_]u8{ 0, '\n', '"', '\\', 0xFF }) |after| {
+            buf[len] = after;
+            try testing.expectEqual(len, tokenEnd(buf[0 .. len + 1], 0, prefix));
+        }
+    }
+}
