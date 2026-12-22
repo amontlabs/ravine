@@ -206,14 +206,13 @@ const Known = struct {
 
     /// The index in `order` of the last run that starts at or before `b`.
     fn floor(self: *const Known, b: u64) ?usize {
-        var lo: usize = 0;
-        var hi: usize = self.count;
-        for (0..64) |_| {
-            if (lo >= hi) break;
-            const mid = lo + (hi - lo) / 2;
-            if (self.runs[self.order[mid]].start <= b) lo = mid + 1 else hi = mid;
-        }
-        return if (lo == 0) null else lo - 1;
+        const Key = struct { runs: []const Run, b: u64 };
+        const after = std.sort.upperBound(u32, self.order[0..self.count], Key{ .runs = self.runs, .b = b }, struct {
+            fn order(k: Key, ri: u32) std.math.Order {
+                return std.math.order(k.b, k.runs[ri].start);
+            }
+        }.order);
+        return if (after == 0) null else after - 1;
     }
 
     /// The file whose run holds block `b`; it becomes the newest.
@@ -380,17 +379,14 @@ fn itableLess(_: void, a: ITable, b: ITable) bool {
     return a.start < b.start;
 }
 
-/// The index of the last element of `items` whose `key` is at or before `b`: a binary search of
-/// a slice sorted by that key.
+/// The index of the last element of `items`, sorted by `key`, whose `key` is at or before `b`.
 fn floorOf(comptime T: type, comptime key: []const u8, items: []const T, b: u64) ?usize {
-    var lo: usize = 0;
-    var hi: usize = items.len;
-    for (0..64) |_| {
-        if (lo >= hi) break;
-        const mid = lo + (hi - lo) / 2;
-        if (@field(items[mid], key) <= b) lo = mid + 1 else hi = mid;
-    }
-    return if (lo == 0) null else lo - 1;
+    const after = std.sort.upperBound(T, items, b, struct {
+        fn order(k: u64, item: T) std.math.Order {
+            return std.math.order(k, @field(item, key));
+        }
+    }.order);
+    return if (after == 0) null else after - 1;
 }
 
 /// The bytes of the ext4 superblock (`struct ext4_super_block`) a running kernel rewrites in place
@@ -651,6 +647,14 @@ pub const Observer = struct {
         self.sink.emit(self.sink.ctx, .{ .gap = g });
     }
 
+    /// `f`, of the one block `b`.
+    fn ofBlock(b: u64, f: FileFact) FileFact {
+        var one = f;
+        one.ranges[0] = .{ .start = b, .len = 1 };
+        one.range_count = 1;
+        return one;
+    }
+
     fn fact(self: *Observer, commit: types.Tid, f: FileFact) void {
         const unchecked = if (self.sup) |s| !s.checksummed() else true;
         self.sink.emit(self.sink.ctx, .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = unchecked } });
@@ -701,16 +705,13 @@ pub const Observer = struct {
             const b = first + i;
             const data: *const Block = bytes[i * block_size ..][0..block_size];
             if (self.journalPos(b)) |pos| {
-                if (pending) |p| {
-                    self.fact(0, p);
-                    pending = null;
-                }
+                self.say(&pending);
                 if (self.keepJournal(pos, data)) commit_seen = true;
                 continue;
             }
             self.inPlace(b, data, &pending);
         }
-        if (pending) |p| self.fact(0, p);
+        self.say(&pending);
         if (commit_seen) self.drain();
     }
 
@@ -964,24 +965,11 @@ pub const Observer = struct {
 
     // --- Writes in place.
 
-    fn sameInPlaceTarget(a_op: types.FileOp, a_file: ?types.FileKey, b_op: types.FileOp, b_file: ?types.FileKey) bool {
-        const op_eq = switch (a_op) {
-            .write => switch (b_op) {
-                .write => true,
-                .create, .change, .unowned, .link, .unlink, .rename => false,
-            },
-            .unowned => switch (b_op) {
-                .unowned => true,
-                .create, .write, .change, .link, .unlink, .rename => false,
-            },
-            .create, .change, .link, .unlink, .rename => false,
-        };
-        if (!op_eq) return false;
-        if (a_file) |af| {
-            const bf = b_file orelse return false;
-            return af.eql(bf);
-        }
-        return b_file == null;
+    /// Says the fact of the blocks written in place that was held for the next to join it.
+    fn say(self: *Observer, pending: *?FileFact) void {
+        const f = pending.* orelse return;
+        pending.* = null;
+        self.fact(0, f);
     }
 
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
@@ -991,10 +979,7 @@ pub const Observer = struct {
             // Bytes no commit holds: the committed copy stays, for every later read of the block.
             if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
                 if (!self.superWrite(b, data)) {
-                    if (pending.*) |p| {
-                        self.fact(0, p);
-                        pending.* = null;
-                    }
+                    self.say(pending);
                     self.gap(.{ .reason = .metadata_outside_journal, .block = b });
                 }
                 return;
@@ -1004,10 +989,7 @@ pub const Observer = struct {
         }
         if (self.isMetadata(b)) {
             if (!self.superWrite(b, data)) {
-                if (pending.*) |p| {
-                    self.fact(0, p);
-                    pending.* = null;
-                }
+                self.say(pending);
                 self.gap(.{ .reason = .metadata_outside_journal, .block = b });
             }
             return;
@@ -1015,32 +997,30 @@ pub const Observer = struct {
         const owner: ?types.FileKey = if (self.owners.lookup(b)) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
         const op: types.FileOp = if (owner != null) .write else .unowned;
         if (pending.*) |*p| {
-            if (sameInPlaceTarget(p.op, p.file, op, owner)) {
-                const last = &p.ranges[p.range_count - 1];
-                if (last.start + last.len == b) {
-                    last.len += 1;
-                    return;
-                }
-                if (p.range_count < p.ranges.len) {
-                    p.ranges[p.range_count] = .{ .start = b, .len = 1 };
-                    p.range_count += 1;
-                    return;
-                }
+            // A fact held has an owner or is of none, and its operation says no more than that.
+            const same = if (p.file) |f| (if (owner) |o| f.eql(o) else false) else owner == null;
+            const last = &p.ranges[p.range_count - 1];
+            if (same and last.start + last.len == b) {
+                last.len += 1;
+                return;
             }
-            self.fact(0, p.*);
+            if (same and p.range_count < p.ranges.len) {
+                p.ranges[p.range_count] = .{ .start = b, .len = 1 };
+                p.range_count += 1;
+                return;
+            }
+            self.say(pending);
         }
-        var f: FileFact = .{ .op = op, .file = owner };
-        f.ranges[0] = .{ .start = b, .len = 1 };
-        f.range_count = 1;
-        pending.* = f;
+        pending.* = ofBlock(b, .{ .op = op, .file = owner });
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
     /// superblock: `ext4_commit_super()` writes it outside the journal at mount, at unmount and on
     /// errors. It is taken when block 0 holds the superblock, the boot sector before it and the
-    /// rest of the block after it are as they were, its checksum holds when the filesystem keeps checksums, and every byte that differs
-    /// from the superblock at the start is one of `super_runtime`, or the recovery or orphan
-    /// file's bit of the features. Anything else is a gap.
+    /// rest of the block after it are as they were, its checksum holds when the filesystem keeps
+    /// checksums, and every byte that differs from the superblock at the start is one of
+    /// `super_runtime`, or the recovery or orphan file's bit of the features. Anything else is a
+    /// gap.
     fn superWrite(self: *const Observer, b: u64, data: *const Block) bool {
         if (b != 0 or self.geo.first_data != 0) return false;
         if (!std.mem.eql(u8, data[0..1024], &self.boot)) return false;
@@ -1140,14 +1120,14 @@ pub const Observer = struct {
 
     fn applyTag(self: *Observer, seq: u32, tag: jbd2.Tag, inodes: bool) void {
         const copy = get(self, tag.pos) orelse return;
-        var data: Block = undefined;
-        jbd2.Txn.dataOf(tag, copy, &data);
         if (!self.geo.within(tag.fs_block, 1)) {
             if (inodes) self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
             return;
         }
         const first_ino = self.firstInodeOf(tag.fs_block);
         if ((first_ino != null) != inodes) return;
+        var data: Block = undefined;
+        jbd2.Txn.dataOf(tag, copy, &data);
         var old: Block = undefined;
         const had = self.previous(tag.fs_block, &old);
         if (first_ino) |ino| {
@@ -1155,10 +1135,7 @@ pub const Observer = struct {
         } else if (self.dirs.lookup(tag.fs_block)) |dir| {
             if (had) self.dirBlock(seq, tag.fs_block, dir.ino, &old, &data) else self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
         } else {
-            var f: FileFact = .{ .op = .unowned, .metadata = true };
-            f.ranges[0] = .{ .start = tag.fs_block, .len = 1 };
-            f.range_count = 1;
-            self.fact(seq, f);
+            self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true }));
         }
         self.remember(tag.fs_block, &data);
     }
@@ -1196,10 +1173,7 @@ pub const Observer = struct {
                 .mode = o.mode != n.mode,
                 .mtime = o.mtime != n.mtime,
             };
-            var f: FileFact = .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true };
-            f.ranges[0] = .{ .start = b, .len = 1 };
-            f.range_count = 1;
-            self.fact(seq, f);
+            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true }));
         }
         if (blocks_moved) {
             if (exts) |e| self.blocksChanged(seq, key, n, e);
@@ -1309,9 +1283,7 @@ pub const Observer = struct {
                 continue;
             };
             const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
-            var f: FileFact = .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true };
-            f.ranges[0] = .{ .start = b, .len = 1 };
-            f.range_count = 1;
+            var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
             if (moved) |m| {
                 f.op = .rename;
                 f.old = self.entryOf(seq, b, dir, m.name) orelse continue;
@@ -1337,10 +1309,7 @@ pub const Observer = struct {
                 self.gap(.{ .reason = .structure, .block = b, .commit = seq });
                 continue;
             };
-            var f: FileFact = .{ .op = .unlink, .file = .{ .dev = self.dev, .ino = o.ino, .gen = n.generation }, .entry = entry, .metadata = true };
-            f.ranges[0] = .{ .start = b, .len = 1 };
-            f.range_count = 1;
-            self.fact(seq, f);
+            self.fact(seq, ofBlock(b, .{ .op = .unlink, .file = .{ .dev = self.dev, .ino = o.ino, .gen = n.generation }, .entry = entry, .metadata = true }));
         }
     }
 
