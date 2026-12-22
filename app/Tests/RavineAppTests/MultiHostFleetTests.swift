@@ -1775,6 +1775,17 @@ final class FleetHarness {
             #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
         }
 
+        // Under a home folder with such a name no link helps: the `ravine` can be in its place already.
+        let homed = ServerCheckResult(
+            outcome: .installed, homeDir: "/home/me@corp.com", installedVersion: "0.2.0", installedProtocol: 9,
+            installedRavinePath: "/home/me@corp.com/.local/bin/ravine", serviceActive: true)
+        try await updating([homed]) { fleet, _, _, _ in
+            let stage = await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil)
+            guard case .leftAsIs(_, let detail) = stage else { Issue.record("\(stage)"); return }
+            #expect(detail == "Its ravine is at /home/me@corp.com/.local/bin/ravine, and the name of the home folder there "
+                + "cannot be used: only a path of letters, digits, ., _, - and / can.")
+        }
+
         // The plan of Add server, shown for as long as the person reads it.
         try await updating([newer]) { fleet, _, _, installs in
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)

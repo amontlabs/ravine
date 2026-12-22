@@ -978,10 +978,16 @@ public final class FleetStore {
         case .ready, .olderInstalled, .rootNeeded: break
         case .installed:
             guard let path = check.installedRavinePath, !SSHEndpoint.validRemoteDataDir(path) else { return nil }
+            // A link in a home folder of such a name is at a path that cannot be used either.
+            var home = check.homeDir
+            while home.hasSuffix("/") { home.removeLast() }
+            let link = home.isEmpty || SSHEndpoint.validRemoteDataDir(home)
             return .leftAsIs(
                 title: "Ravine on \(name) cannot be started from here",
-                detail: "Its ravine is at \(path), and only a path of letters, digits, ., _, - and / can be used. "
-                    + "Put a link to it at ~/.local/bin/ravine, then check again.")
+                detail: "Its ravine is at \(path), and " + (link
+                    ? "only a path of letters, digits, ., _, - and / can be used. "
+                        + "Put a link to it at ~/.local/bin/ravine, then check again."
+                    : "the name of the home folder there cannot be used: only a path of letters, digits, ., _, - and / can."))
         case .newerInstalled, .unreachable, .unsupportedPlatform: return nil
         }
         guard check.hidesRunningEngine else { return nil }
