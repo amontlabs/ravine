@@ -811,7 +811,7 @@ test "runOn enforces total_timeout_ms deadline and handles interleaved write/rea
     var td = try testdir.make();
     defer td.remove();
     var slow_buf: sys.PathBuf = undefined;
-    const slow_ssh = try remote.writeFakeSsh(td.path(), "ssh-slow", "sleep 10", &slow_buf);
+    const slow_ssh = try remote.writeFakeSsh(td.path(), "ssh-slow", "exec sleep 10", &slow_buf);
     const h: hosts.Host = .{ .name = "slow", .ssh_target = "me@slow", .added_at_ns = 1 };
     const said = (try runOn(gpa, .{ .ssh_path = slow_ssh, .total_timeout_ms = 120 }, &h, &.{"ssh-entries"}, "hello", 4096)).?;
     defer gpa.free(said.text);

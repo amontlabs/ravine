@@ -230,7 +230,7 @@ pub fn reap(pid: Pid) void {
 /// Options for `runBounded`.
 pub const BoundedOpts = struct {
     connect_timeout_s: u16 = 10,
-    /// Total wall/awake deadline in ms (`null` derives `(connect_timeout_s + 20) * 1000`).
+    /// The whole session's time, in ms (`null` derives `(connect_timeout_s + 20) * 1000`).
     total_timeout_ms: ?u32 = null,
     input: []const u8 = "",
     stdout_max: usize = 64 * 1024,
@@ -253,8 +253,32 @@ pub const BoundedResult = struct {
     }
 };
 
-/// Runs `command` on `target` over `ssh_path` using non-blocking interleaved write/read under a
-/// total deadline, bounding stdout (and optional stderr). Returns `null` if spawning fails.
+/// One stream of a session read without waiting, its first `max` bytes kept.
+const Capture = struct {
+    fd: Fd,
+    max: usize,
+    open: bool,
+    /// It said more than `max` bytes.
+    cut: bool = false,
+    text: std.ArrayList(u8) = .empty,
+
+    /// Reads once what is there: a stream that never falls silent is left between two reads, so
+    /// that the caller sees its deadline.
+    fn take(self: *Capture, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        var buf: [16 * 1024]u8 = undefined;
+        const got = (socket.recvSome(self.fd, &buf) catch |err| switch (err) {
+            error.RecvFailed => 0,
+        }) orelse return;
+        if (got == 0) self.open = false;
+        const room = self.max - self.text.items.len;
+        if (got > room) self.cut = true;
+        try self.text.appendSlice(gpa, buf[0..@min(got, room)]);
+    }
+};
+
+/// Runs `command` on `target` over `ssh_path`, its input written while its output is read, and
+/// both bounded. The deadline holds for the whole of it: a session still there when it passes,
+/// its streams open or closed, is ended. Returns `null` if spawning fails.
 pub fn runBounded(
     gpa: std.mem.Allocator,
     ssh_path: [:0]const u8,
@@ -263,178 +287,83 @@ pub fn runBounded(
     opts: BoundedOpts,
 ) error{OutOfMemory}!?BoundedResult {
     const capture_stderr = opts.stderr_max > 0;
-    var fd: Fd = -1;
-    var stderr_fd: Fd = -1;
-    var pid: Pid = -1;
-    if (capture_stderr) {
-        const s = spawnWithStderr(ssh_path, target, command, opts.connect_timeout_s) catch |err| switch (err) {
-            error.BadWord, error.SpawnFailed => return null,
-        };
-        fd = s.fd;
-        stderr_fd = s.stderr_fd;
-        pid = s.pid;
-    } else {
-        const s = spawn(ssh_path, target, command, opts.connect_timeout_s) catch |err| switch (err) {
-            error.BadWord, error.SpawnFailed => return null,
-        };
-        fd = s.fd;
-        pid = s.pid;
-    }
-    var fd_open = true;
-    var err_fd_open = capture_stderr;
-    var reaped = false;
-    errdefer {
-        if (fd_open) sys.close(fd);
-        if (err_fd_open) sys.close(stderr_fd);
-        if (!reaped) reap(pid);
-    }
-
-    sys.setNonBlocking(fd) catch |err| switch (err) {
-        error.NonBlockingFailed => {},
+    const total_ms = opts.total_timeout_ms orelse (@as(u32, opts.connect_timeout_s) + 20) * 1000;
+    const deadline = socket.Deadline.afterMs(total_ms) catch return null;
+    const session: ChildWithStderr = if (capture_stderr)
+        spawnWithStderr(ssh_path, target, command, opts.connect_timeout_s) catch return null
+    else plain: {
+        const s = spawn(ssh_path, target, command, opts.connect_timeout_s) catch return null;
+        break :plain .{ .fd = s.fd, .stderr_fd = -1, .pid = s.pid };
     };
-    if (capture_stderr) sys.setNonBlocking(stderr_fd) catch |err| switch (err) {
-        error.NonBlockingFailed => {},
-    };
+    var out: Capture = .{ .fd = session.fd, .max = opts.stdout_max, .open = true };
+    errdefer out.text.deinit(gpa);
+    var said: Capture = .{ .fd = session.stderr_fd, .max = opts.stderr_max, .open = capture_stderr };
+    errdefer said.text.deinit(gpa);
 
-    const total_ms: u32 = opts.total_timeout_ms orelse (@as(u32, opts.connect_timeout_s) + 20) * 1000;
-    const deadline = socket.Deadline.afterMs(total_ms) catch null;
-
-    var stdout: std.ArrayList(u8) = .empty;
-    errdefer stdout.deinit(gpa);
-    var stderr: std.ArrayList(u8) = .empty;
-    errdefer stderr.deinit(gpa);
-
-    var write_pos: usize = 0;
-    var write_open = opts.input.len > 0;
     var sent = true;
-    if (!write_open) {
-        _ = c.shutdown(fd, c.SHUT.WR);
-    }
-    var out_open = true;
-    var err_open = capture_stderr;
-    var cut = false;
-    var timed_out = false;
-    var buf: [4096]u8 = undefined;
-
-    while (write_open or out_open or err_open) {
-        var poll_ms: i32 = -1;
-        if (deadline) |dl| {
-            const rem = dl.remainingMs() catch 0;
-            if (rem == 0) {
-                timed_out = true;
-                break;
-            }
-            poll_ms = rem;
+    const timed_out = timed_out: {
+        errdefer reap(session.pid);
+        defer {
+            sys.close(session.fd);
+            if (capture_stderr) sys.close(session.stderr_fd);
         }
-        var pfds: [2]socket.PollFd = undefined;
-        var n: usize = 0;
-        var main_idx: ?usize = null;
-        var err_idx: ?usize = null;
-        if (write_open or out_open) {
-            var ev: i16 = 0;
-            if (out_open) ev |= socket.poll_in;
-            if (write_open) ev |= socket.poll_out;
-            main_idx = n;
-            pfds[n] = .{ .fd = fd, .events = ev, .revents = 0 };
-            n += 1;
-        }
-        if (err_open) {
-            err_idx = n;
-            pfds[n] = .{ .fd = stderr_fd, .events = socket.poll_in, .revents = 0 };
-            n += 1;
-        }
-        if (n == 0) break;
-        const ready = socket.pollMany(pfds[0..n], poll_ms) catch |err| switch (err) {
-            error.PollFailed => break,
-        };
-        if (ready == 0) continue;
-
-        if (main_idx) |i| {
-            const rev = pfds[i].revents;
-            if (write_open and (rev & (socket.poll_out | socket.poll_err | socket.poll_hup | c.POLL.NVAL) != 0)) {
-                while (write_pos < opts.input.len) {
-                    if (socket.sendSome(fd, opts.input[write_pos..])) |wrote| {
-                        if (wrote == 0) break;
-                        write_pos += wrote;
-                    } else |err| switch (err) {
-                        error.SendFailed => {
-                            sent = false;
-                            write_open = false;
-                            break;
-                        },
-                    }
-                }
-                if (write_open and write_pos == opts.input.len) {
-                    write_open = false;
-                    _ = c.shutdown(fd, c.SHUT.WR);
-                }
-            }
-            if (out_open and (rev & (socket.poll_readable | c.POLL.NVAL) != 0)) {
-                while (true) {
-                    if (socket.recvSome(fd, &buf)) |maybe_got| {
-                        const got = maybe_got orelse break;
-                        if (got == 0) {
-                            out_open = false;
-                            break;
-                        }
-                        const room = opts.stdout_max - stdout.items.len;
-                        if (got > room) cut = true;
-                        if (room > 0) try stdout.appendSlice(gpa, buf[0..@min(got, room)]);
-                    } else |err| switch (err) {
-                        error.RecvFailed => {
-                            out_open = false;
-                            break;
-                        },
-                    }
-                }
-            }
-        }
-        if (err_idx) |i| if (pfds[i].revents & (socket.poll_readable | c.POLL.NVAL) != 0) {
-            while (true) {
-                if (socket.recvSome(stderr_fd, &buf)) |maybe_got| {
-                    const got = maybe_got orelse break;
-                    if (got == 0) {
-                        err_open = false;
-                        break;
-                    }
-                    const room = opts.stderr_max - stderr.items.len;
-                    if (room > 0) try stderr.appendSlice(gpa, buf[0..@min(got, room)]);
-                } else |err| switch (err) {
-                    error.RecvFailed => {
-                        err_open = false;
-                        break;
-                    },
-                }
-            }
-        };
-    }
-
-    sys.close(fd);
-    fd_open = false;
-    if (capture_stderr) {
-        sys.close(stderr_fd);
-        err_fd_open = false;
-    }
-    var ended: Ended = .gone;
-    if (timed_out) {
-        reap(pid);
-        reaped = true;
-        ended = .signalled;
-    } else {
-        ended = wait(pid);
-        reaped = true;
-    }
-    const out_slice = try stdout.toOwnedSlice(gpa);
-    errdefer gpa.free(out_slice);
-    const err_slice = try stderr.toOwnedSlice(gpa);
-    return .{
-        .stdout = out_slice,
-        .stderr = err_slice,
-        .cut = cut,
-        .sent = sent,
-        .timed_out = timed_out,
-        .ended = ended,
+        break :timed_out !try converse(gpa, deadline, opts.input, &sent, &out, &said);
     };
+    const ended: ?Ended = if (timed_out) null else proc.waitUntil(session.pid, deadline);
+    if (ended == null) reap(session.pid);
+
+    const stdout = try out.text.toOwnedSlice(gpa);
+    errdefer gpa.free(stdout);
+    return .{
+        .stdout = stdout,
+        .stderr = try said.text.toOwnedSlice(gpa),
+        .cut = out.cut,
+        .sent = sent,
+        .timed_out = ended == null,
+        .ended = ended orelse .signalled,
+    };
+}
+
+/// Writes `input` to the session and reads `out` and `said` until all three are done. False when
+/// the deadline passed first. `sent` is false once the session took no more of the input.
+fn converse(gpa: std.mem.Allocator, deadline: socket.Deadline, input: []const u8, sent: *bool, out: *Capture, said: *Capture) error{OutOfMemory}!bool {
+    for ([_]*const Capture{ out, said }) |stream| {
+        if (stream.open) sys.setNonBlocking(stream.fd) catch |err| switch (err) {
+            // It is read only once `poll` says it has something.
+            error.NonBlockingFailed => {},
+        };
+    }
+    var left = input;
+    var writing = left.len > 0;
+    if (!writing) _ = c.shutdown(out.fd, c.SHUT.WR);
+    while (writing or out.open or said.open) {
+        const wait_ms = deadline.remainingMs() catch return false;
+        if (wait_ms == 0) return false;
+        const events = (if (out.open) socket.poll_in else 0) | (if (writing) socket.poll_out else 0);
+        // `poll` passes over a descriptor below 0.
+        var fds = [_]socket.PollFd{
+            .{ .fd = if (events != 0) out.fd else -1, .events = events, .revents = 0 },
+            .{ .fd = if (said.open) said.fd else -1, .events = socket.poll_in, .revents = 0 },
+        };
+        _ = socket.pollMany(&fds, wait_ms) catch return true;
+        if (writing and fds[0].revents & ~socket.poll_in != 0) {
+            if (socket.sendSome(out.fd, left)) |wrote| {
+                left = left[wrote..];
+                if (left.len == 0) {
+                    writing = false;
+                    _ = c.shutdown(out.fd, c.SHUT.WR);
+                }
+            } else |err| switch (err) {
+                error.SendFailed => {
+                    writing = false;
+                    sent.* = false;
+                },
+            }
+        }
+        if (out.open and fds[0].revents & ~socket.poll_out != 0) try out.take(gpa);
+        if (said.open and fds[1].revents != 0) try said.take(gpa);
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -745,6 +674,24 @@ test "spawnWithStderr separates child stdout and stderr cleanly" {
         .exited => |code| try testing.expectEqual(@as(u8, 2), code),
         .signalled, .gone => return error.TestUnexpectedResult,
     }
+}
+
+test "a session that closes its streams and stays is ended at the deadline, as one that times out" {
+    var dir_buf: sys.PathBuf = undefined;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(dir);
+    defer sys.removeTreeQuiet(testing.allocator, dir, 1);
+    var path_buf: sys.PathBuf = undefined;
+    const fake = try writeFakeSsh(dir, "ssh", "echo said; exec sleep 5 <&- >&- 2>&-", &path_buf);
+    const began = try sys.tryAwakeNs();
+    const ran = (try runBounded(testing.allocator, fake, "devbox", &.{"ravine"}, .{ .total_timeout_ms = 300 })).?;
+    defer ran.deinit(testing.allocator);
+    try testing.expect(try sys.tryAwakeNs() - began < 3 * std.time.ns_per_s);
+    try testing.expect(ran.timed_out);
+    try testing.expectEqual(Ended.signalled, ran.ended);
+    try testing.expectEqualStrings("said\n", ran.stdout);
 }
 
 test "concurrent writeFakeSsh and spawn never race on writable script descriptors (Linux ETXTBSY)" {

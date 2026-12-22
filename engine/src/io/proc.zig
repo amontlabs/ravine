@@ -358,15 +358,26 @@ pub fn killGroup(pid: Pid, sig: c.SIG) void {
     if (c.kill(-pid, sig) != 0) _ = c.kill(pid, sig);
 }
 
+/// Waits for `pid` to end until `deadline`: how it ended, or null when it is still running.
+pub fn waitUntil(pid: Pid, deadline: socket.Deadline) ?Ended {
+    // A process that closed its streams is most often ending already: the first pauses are short.
+    var pause_ms: u32 = 1;
+    while (true) {
+        if (tryWait(pid)) |ended| return ended;
+        if (deadline.expired()) return null;
+        sys.sleepMs(pause_ms);
+        pause_ms = @min(pause_ms * 2, 8);
+    }
+}
+
 /// Stops `pid` (or its process group when `kill_group` is true) with `SIGTERM`, waits up to
 /// `wait_ms`, then sends `SIGKILL` and reaps.
 pub fn reap(pid: Pid, wait_ms: u32, kill_group: bool) void {
     if (kill_group) killGroup(pid, c.SIG.TERM) else _ = c.kill(pid, c.SIG.TERM);
-    var waited: u32 = 0;
-    while (waited < wait_ms) {
-        if (tryWait(pid) != null) return;
-        sys.sleepMs(5);
-        waited += 5;
+    if (socket.Deadline.afterMs(wait_ms)) |deadline| {
+        if (waitUntil(pid, deadline) != null) return;
+    } else |err| switch (err) {
+        error.ClockFailed => {},
     }
     if (kill_group) killGroup(pid, c.SIG.KILL) else _ = c.kill(pid, c.SIG.KILL);
     _ = wait(pid);
