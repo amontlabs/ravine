@@ -2534,3 +2534,41 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     }
     try run.stop();
 }
+
+test "a file the disk came with is said by its path from the guest's first write" {
+    const image = storage.image;
+    const bs = storage.ext4.block_size;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    // The base disk holds /home/ravine/f1.
+    const disk = try gpa.alloc(u8, disk_blocks * bs);
+    defer gpa.free(disk);
+    try image.format(disk, true);
+    try image.makeDir(disk, 12, 26, image.root_ino, image.root_block, "home");
+    try image.makeDir(disk, 13, 27, 12, 26, "ravine");
+    try image.makeFile(disk, 14, 28, 27, "f1", "one");
+    var db: sys.PathBuf = undefined;
+    {
+        const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{w.dir()}), .write_existing);
+        defer sys.close(fd);
+        try sys.pwriteAll(fd, disk, 0);
+    }
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    // f1 is written again: its inode alone changes.
+    const logical = try gpa.dupe(u8, disk);
+    defer gpa.free(logical);
+    image.writeInode(logical, 14, 0x8180, 4, 1, 28, 1, 1);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    try j.commit(logical, disk, &.{image.inodeBlock(14)}, &touched, gpa);
+    for (touched.items) |b| try Fake.guestWrite(b * bs, disk[@intCast(b * bs)..][0..bs]);
+    const l = run.r.link orelse return error.TestUnexpectedResult;
+    l.mutex.lock();
+    const said = std.mem.indexOf(u8, l.fields_buf, "\"path\":\"/home/ravine/f1\"") != null;
+    l.mutex.unlock();
+    try testing.expect(said);
+    try run.stop();
+}

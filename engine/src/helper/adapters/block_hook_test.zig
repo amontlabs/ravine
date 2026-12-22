@@ -6,6 +6,7 @@ const std = @import("std");
 const daemon = @import("helper_daemon");
 const storage = @import("storage");
 const bh = @import("block_hook.zig");
+const sys = @import("io").sys;
 
 const krun = daemon.krun;
 const delta = storage.delta;
@@ -414,7 +415,7 @@ test "a moment waits for the change in flight to be done, landed or failed, and 
             r.hook.mutex.unlock();
             if (waited == i + 1) break;
             std.Thread.yield() catch {};
-            @import("io").sys.sleepMs(1);
+            sys.sleepMs(1);
         }
         try testing.expect(!asker.finished.load(.acquire));
         try testing.expectEqual(@as(?u64, id - 1), r.store.openId());
@@ -474,7 +475,7 @@ test "a moment waiting for the change in flight comes before the guest's next ch
         r.hook.mutex.lock();
         waited = r.hook.stats.moments_waited;
         r.hook.mutex.unlock();
-        if (waited == 0) @import("io").sys.sleepMs(1);
+        if (waited == 0) sys.sleepMs(1);
     }
     try testing.expectEqual(@as(u64, 1), waited);
     // The worker ends its change and at once asks for the next: the moment is made between.
@@ -523,4 +524,116 @@ test "a guest writing without a pause never keeps a moment waiting" {
     t.join();
     try testing.expectEqual(@as(?u64, 39), r.store.openId());
     try testing.expect(!r.hook.paused_by_fault);
+}
+
+/// A disk whose reads wait until they are let go, as a slow drive's do.
+const SlowDisk = struct {
+    mr: MemReader,
+    mutex: sys.Mutex = .{},
+    moved: sys.Cond = .{},
+    slow: bool = false,
+    waiting: bool = false,
+
+    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
+        const d: *SlowDisk = @ptrCast(@alignCast(ctx));
+        {
+            d.mutex.lock();
+            defer d.mutex.unlock();
+            d.waiting = d.slow;
+            d.moved.broadcast();
+            while (d.slow) d.moved.wait(&d.mutex);
+            d.waiting = false;
+        }
+        return d.mr.reader().get(b, out);
+    }
+
+    fn set(d: *SlowDisk, slow: bool) void {
+        d.mutex.lock();
+        defer d.mutex.unlock();
+        d.slow = slow;
+        d.moved.broadcast();
+    }
+
+    fn untilWaiting(d: *SlowDisk) void {
+        d.mutex.lock();
+        defer d.mutex.unlock();
+        while (!d.waiting) d.moved.wait(&d.mutex);
+    }
+};
+
+/// The thread that reads the disk's names, as the helper runs it.
+const NamesThread = struct {
+    hook: *bh.Hook,
+    obs: *observer.Observer,
+    stop: std.atomic.Value(bool) = .init(false),
+    failed: bool = false,
+
+    fn run(t: *NamesThread) void {
+        var reader = observer.NameReader.init(gpa, t.obs, t.hook.guard()) catch {
+            t.failed = true;
+            return;
+        };
+        defer reader.deinit();
+        while (!t.stop.load(.acquire)) {
+            while (reader.step()) {}
+            t.hook.waitNames(&t.stop);
+        }
+    }
+};
+
+test "the guest's writes land while the names of a slow disk are read, and each has its path after" {
+    var r: Rig = undefined;
+    try r.init(64, false);
+    defer r.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    const img = try gpa.alloc(u8, 64 * bs);
+    defer gpa.free(img);
+    try image.format(img, true);
+    // The base disk holds /home/f1.
+    try image.makeDir(img, 12, 40, image.root_ino, image.root_block, "home");
+    try image.makeFile(img, 13, 41, 40, "f1", "one");
+    const logical = try gpa.dupe(u8, img);
+    defer gpa.free(logical);
+    var disk: SlowDisk = .{ .mr = .{ .img = img } };
+    defer disk.moved.deinit();
+    var obs = try observer.Observer.init(gpa, .{ .ctx = &disk, .read = SlowDisk.read }, heard.sink(), 7, .{});
+    defer obs.deinit();
+    r.hook.observer = &obs;
+    var names: NamesThread = .{ .hook = &r.hook, .obs = &obs };
+    disk.set(true);
+    const t = try std.Thread.spawn(.{}, NamesThread.run, .{&names});
+    disk.untilWaiting();
+    // The names are being read, and the drive does not answer: the guest's file is written.
+    try image.makeFile(logical, 14, 42, 40, "f2", "two");
+    image.writeInode(logical, 12, 0x41ED, bs, 2, 40, 1, 1);
+    logical[image.inodeBlock(12) * bs + 11 * image.inode_size + 16] = 9;
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    try j.commit(logical, img, &.{ image.inodeBlock(12), 40 }, &touched, gpa);
+    // The first block of the log is its superblock and the last its commit; the observer reads no
+    // block of the disk for the ones between, and for the commit the old copies of two.
+    for (touched.items, 0..) |b, i| {
+        if (i + 1 == touched.items.len) disk.set(false);
+        try testing.expectEqual(krun.HookVerdict.capture, r.before(.write, b * bs, bs));
+        try r.land(b * bs, img[@intCast(b * bs)..][0..bs], true);
+    }
+    var buf: [observer.path_max]u8 = undefined;
+    for (0..5000) |_| {
+        r.hook.mutex.lock();
+        const wait = obs.namesWait();
+        r.hook.mutex.unlock();
+        if (!wait) break;
+        sys.sleepMs(1);
+    }
+    r.hook.mutex.lock();
+    try testing.expectEqualStrings("/home/f1", obs.path(13, &buf));
+    try testing.expectEqualStrings("/home/f2", obs.path(14, &buf));
+    r.hook.mutex.unlock();
+    names.stop.store(true, .release);
+    r.hook.wakeNames();
+    t.join();
+    try testing.expect(!names.failed);
+    try testing.expectEqual(@as(usize, 0), heard.gaps(.table_full));
 }

@@ -30,7 +30,9 @@
 //! `zeroes_read_max` bytes, and as a `zeroes_unread` gap past that.
 //!
 //! Every function takes `mutex`: libkrun's worker thread calls `before`, `written` and `done`,
-//! the helper's control thread `takeMoment`, `flushDisk` and `unpause`.
+//! the helper's control thread `takeMoment`, `flushDisk` and `unpause`. The thread that reads the
+//! names of the disk for the observer (`observer.NameReader`) takes it through `guard`, for the
+//! moments it touches the observer and never while it reads: no write waits for the disk's names.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -86,11 +88,14 @@ pub const Hook = struct {
     moment_waiters: u32 = 0,
     /// Signalled when the change in flight is done, and when a moment was made.
     settled: io.sys.Cond = .{},
+    /// Signalled when a change left the observer names of the disk to read.
+    names_wait: io.sys.Cond = .{},
     stats: Stats = .{},
 
     /// Frees the hook's condition, once the machine stopped and no thread calls it.
     pub fn deinit(self: *Hook) void {
         self.settled.deinit();
+        self.names_wait.deinit();
     }
 
     /// The hook libkrun is given. The `BlockHook` must stay at one address while the machine
@@ -227,6 +232,7 @@ pub const Hook = struct {
         }
         if (bytes.len % block_size != 0) self.stats.partial_block_gaps += 1;
         obs.written(rel / block_size, bytes);
+        if (obs.namesWait()) self.names_wait.broadcast();
     }
 
     /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in
@@ -250,6 +256,39 @@ pub const Hook = struct {
             at += n;
             left -= n;
         }
+    }
+
+    // --- The thread that reads the disk's names.
+
+    /// What holds the observer still for `observer.NameReader`.
+    pub fn guard(self: *Hook) observer.Guard {
+        return .{ .ctx = self, .lock = hold, .unlock = letGo };
+    }
+
+    fn hold(ctx: *anyopaque) void {
+        of(ctx).mutex.lock();
+    }
+
+    fn letGo(ctx: *anyopaque) void {
+        of(ctx).mutex.unlock();
+    }
+
+    /// Waits until the observer has names to read, or `stop` is set and `wakeNames` called.
+    pub fn waitNames(self: *Hook, stop: *const std.atomic.Value(bool)) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (!stop.load(.acquire)) {
+            if (self.observer) |obs| {
+                if (obs.namesWait()) return;
+            }
+            self.names_wait.wait(&self.mutex);
+        }
+    }
+
+    pub fn wakeNames(self: *Hook) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.names_wait.broadcast();
     }
 
     // --- The helper's control thread.
