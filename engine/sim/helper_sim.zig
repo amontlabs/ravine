@@ -1251,10 +1251,11 @@ pub const World = struct {
                         .{ .kind = .policy, .computer = c.id, .gen = gen, .epoch = c.lease.policy.epoch }
                     else if (c.control) |e|
                         .{ .kind = .control, .computer = c.id, .gen = gen, .effect = e }
-                    else if (c.link == .approved)
-                        .{ .kind = .open_port, .computer = c.id, .gen = gen, .effect = c.link_effect }
+                        // Before a port, whose bind may fail for as long as another holds it.
                     else if (c.secrets_pending) |e|
                         .{ .kind = .secrets, .computer = c.id, .gen = gen, .effect = e }
+                    else if (c.link == .approved)
+                        .{ .kind = .open_port, .computer = c.id, .gen = gen, .effect = c.link_effect }
                     else
                         break :blk false,
                     else => break :blk false,
