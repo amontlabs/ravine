@@ -581,7 +581,8 @@ const release_lib: []const u8 =
     \\  }
     \\  # The first line of what it reads: $1 bytes of it at most, each one `|` or not printable made `?`.
     \\  one_line() { head -n 1 | tr -d '\n' | LC_ALL=C tr -c ' -{}~' '?' | head -c "$1"; }
-    \\  # Prints where the `ravine` beside the engine of ravine-engine.service is, then what it says of
+    \\  # Prints where the `ravine` beside the engine of ravine-engine.service is, byte for byte, as it is
+    \\  # what is run. Whoever prints it for the Mac cleans it. Then comes what that `ravine` says of
     \\  # its release: nothing when no service is set up, or it does not say which engine it starts. The
     \\  # engine is the program `ExecStart` runs, or the one that `nice`, `env`, `sudo`, `systemd-run`, or
     \\  # the `exec` of an `sh -c` that does nothing else, runs in its place. A path anywhere else can be
@@ -642,10 +643,9 @@ const release_lib: []const u8 =
     \\      done
     \\      if [ -z "$engine" ] || [ -n "$several" ]; then exit; fi
     \\      real=$(readlink -f "$engine" 2>/dev/null || true)
-    \\      case "$real" in /*/ravine-engine) ;; *) exit ;; esac
+    \\      case "$real" in *"$NL"*) exit ;; /*/ravine-engine) ;; *) exit ;; esac
     \\      if [ "$(head -c 4 "$real" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then exit; fi
-    \\      printf '%s\n' "${real%/*}/ravine" | one_line 4000
-    \\      printf '\n'
+    \\      printf '%s\n' "${real%/*}/ravine"
     \\      limited "${real%/*}/ravine" --version 2>/dev/null | one_line 200
     \\    }
     \\  )
@@ -855,7 +855,7 @@ pub const check_script: []const u8 =
     \\  printf 'linger_state=%s\n' "$linger_state"
     \\  printf 'ravine_path=%s\n' "$FOUND_PATH"
     \\  printf 'ravine_version=%s\n' "$FOUND"
-    \\  printf 'served_path=%s\n' "$SERVED_AT"
+    \\  printf 'served_path=%s\n' "$(printf '%s\n' "$SERVED_AT" | one_line 4000)"
     \\  printf 'served_version=%s\n' "$SERVED"
     \\  printf 'same_data=%s\n' "$SAME_DATA"
     \\  printf 'service_active=%s\n' "$service_active"
@@ -1096,7 +1096,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\      whose "${SERVED_PATH%/ravine}/ravine-engine"
     \\      if [ "$ITS" != no ] && answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
     \\    fi
-    \\    say "RAVINE_AT $SERVED_AT"
+    \\    say "RAVINE_AT $(printf '%s\n' "$SERVED_AT" | one_line 4000)"
     \\    SETTLED=yes
     \\    if [ -d "$KEPT" ]; then SETTLED=no; fi
     \\    say "RAVINE_SEEN $ACTIVE|$SETTLED|$ANSWERS|$SAME_DATA|$SERVED|$FOUND"
@@ -1124,7 +1124,8 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    if [ -r /proc/self/cmdline ]; then
     \\      tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline" | head -n 1
     \\    else
-    \\      ps -o args= -p "$1" 2>/dev/null | sed 's/ -.*//'
+    \\      # It prints the letters of the language it is told only.
+    \\      LC_ALL=en_US.UTF-8 ps -o args= -p "$1" 2>/dev/null | sed 's/ -.*//'
     \\    fi
     \\  }
     \\  # Leaves in ITS whether the process of the service runs the engine $1: `yes`; `no`, for another
@@ -4941,6 +4942,29 @@ test "an engine that is not the one its service names is not told as the release
     defer res.deinit(gpa);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
     try testing.expect(std.mem.startsWith(u8, try runsThere(&rig, &runs_buf), "0.2.0"));
+}
+
+test "an engine at a path with other letters is asked by that path" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try writeRelease(&rig, "\u{f6}wn", "ravine 0.2.0, protocol 9");
+    // It answers, as `ask-engine` does, when it is reached.
+    try rig.shell("printf '#!/bin/sh\\nif [ \"$1\" != --version ]; then exec ask-engine; fi\\necho ravine 0.2.0, protocol 9\\n' > \"$HOME/\u{f6}wn/ravine\"", .{});
+    try rig.write(".config/systemd/user", "ravine-engine.service", "[Service]\nExecStart=%h/\u{f6}wn/ravine-engine --driver helper\n");
+    try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service", .{});
+    try rig.program("tar", "echo sent >> '{s}/tar.log'\nexit 1\n", .{rig.td.path()});
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    // It is there already, so nothing is sent. The path is told cleaned, as all a server says is.
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+    try testing.expect(std.mem.endsWith(u8, res.remote_ravine_path.?, "/home/??wn/ravine"));
+    try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+    var checked = try rig.check(gpa);
+    defer checked.deinit(gpa);
+    try testing.expectEqualStrings("0.2.0", checked.installed_version.?);
+    try testing.expect(std.mem.endsWith(u8, checked.installed_ravine_path.?, "/home/??wn/ravine"));
 }
 
 test "a service systemd did not read again is not told as started" {
