@@ -106,6 +106,8 @@ public enum AddServerStage: Equatable, Sendable {
     case versionMismatch(ServerCheckResult)
     case serverNewer(ServerCheckResult)
     case unsupportedPlatform(os: String, arch: String)
+    /// Only checked: nothing can be done from here, and the server is left as it is.
+    case leftAsIs(title: String, detail: String)
     case unreachable(target: String)
     case sending(ServerInstallProgress)
     case failHash(file: String)
@@ -953,7 +955,7 @@ public final class FleetStore {
         case .installed, .newerInstalled, .unreachable, .unsupportedPlatform: return nil
         }
         guard check.hidesRunningEngine else { return nil }
-        return .failInstall(
+        return .leftAsIs(
             title: "Ravine on \(name) is left as it is",
             detail: "ravine-engine.service runs there, and which release it starts could not be read. "
                 + "Update Ravine there to \(localVersion), with ravine in ~/.local/bin, then check again.")
@@ -1002,7 +1004,7 @@ public final class FleetStore {
             if result.platform == .mac {
                 stage = Self.isProtocolCompatible(result.installedProtocol)
                     ? .planInstalled(result)
-                    : .failInstall(
+                    : .leftAsIs(
                         title: "\(candidate.name) runs Ravine \(result.installedVersion ?? "an older version")",
                         detail: "Update Ravine on \(candidate.name) to \(version), then check again.")
             } else {
@@ -1056,7 +1058,7 @@ public final class FleetStore {
         }
         if check.platform == .mac {
             let detail = "Automatic install supports Linux x86_64 servers. Update Ravine on \(resolvedName), then check again."
-            addServerError = detail; addServerStage = .failInstall(title: "Update Ravine on \(resolvedName)", detail: detail)
+            addServerError = detail; addServerStage = .leftAsIs(title: "Update Ravine on \(resolvedName)", detail: detail)
             return addServerStage
         }
         let bundleURL = bundleDirectoryProvider()

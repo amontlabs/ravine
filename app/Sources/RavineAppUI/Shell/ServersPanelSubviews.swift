@@ -888,11 +888,12 @@ struct AddServerView: View {
         trimmedName.isEmpty ? HostRegistry.inferName(from: trimmedTarget) : trimmedName
     }
 
-    private var currentStep: Int {
-        switch fleet.addServerStage {
+    /// The step of the bar `stage` stands on: Install only once something is sent to the server.
+    static func step(of stage: AddServerStage) -> Int {
+        switch stage {
         case .target: 0
         case .checking, .planReady, .planRoot, .planInstalled, .versionMismatch, .serverNewer,
-             .unsupportedPlatform, .unreachable: 1
+             .unsupportedPlatform, .leftAsIs, .unreachable: 1
         case .sending, .failHash, .failStart, .failInstall: 2
         case .live: 3
         }
@@ -957,8 +958,8 @@ struct AddServerView: View {
                         .frame(height: 1)
                         .frame(maxWidth: .infinity)
                 }
-                let isDone = index < currentStep
-                let isCurrent = index == currentStep
+                let isDone = index < Self.step(of: fleet.addServerStage)
+                let isCurrent = index == Self.step(of: fleet.addServerStage)
                 HStack(spacing: 6) {
                     ZStack {
                         if isCurrent {
@@ -1159,6 +1160,9 @@ struct AddServerView: View {
                 OnboardingCmdBox(command: journalCmd, wrap: true)
             }
 
+        case .leftAsIs(let title, let detail):
+            planHead(tone: .amber, title: title, lines: detail.isEmpty ? [] : [detail])
+
         case .failInstall(let title, let detail):
             planHead(
                 tone: .bad,
@@ -1242,7 +1246,7 @@ struct AddServerView: View {
                 id: RavineAccessibilityID.panelHostsInstallAndAdd
             ) { startInstall(check: check) }
 
-        case .serverNewer, .unsupportedPlatform:
+        case .serverNewer, .unsupportedPlatform, .leftAsIs:
             planFooter(
                 title: DesignCopy.Onboarding.checkAgain,
                 role: .secondary,

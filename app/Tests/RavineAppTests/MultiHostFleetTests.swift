@@ -1307,7 +1307,7 @@ final class FleetHarness {
             box.set(.success(olderMac))
             #expect(await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil) == .planInstalled(olderMac))
 
-            // Remote Mac with incompatible older protocol refuses Linux push via .failInstall.
+            // Remote Mac with incompatible older protocol is left as it is: nothing was tried.
             let ancientMac = ServerCheckResult(
                 outcome: .olderInstalled,
                 platform: .mac,
@@ -1317,8 +1317,8 @@ final class FleetHarness {
                 installedProtocol: 3)
             box.set(.success(ancientMac))
             let ancientStage = await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil)
-            guard case .failInstall(let ancientTitle, _) = ancientStage else {
-                Issue.record("expected .failInstall for incompatible Mac protocol, got \(ancientStage)")
+            guard case .leftAsIs(let ancientTitle, _) = ancientStage else {
+                Issue.record("expected .leftAsIs for incompatible Mac protocol, got \(ancientStage)")
                 return
             }
             #expect(ancientTitle.contains("mini"))
@@ -1744,7 +1744,8 @@ final class FleetHarness {
             let hidden = ServerCheckResult(outcome: outcome, serviceActive: true, tellsRunningEngine: false)
             try await updating([hidden]) { fleet, _, _, installs in
                 let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: hidden)
-                guard case .failInstall(let title, let detail) = stage else { Issue.record("\(outcome): \(stage)"); return }
+                guard case .leftAsIs(let title, let detail) = stage else { Issue.record("\(outcome): \(stage)"); return }
+                #expect(AddServerView.step(of: stage) == AddServerView.step(of: .serverNewer(hidden)))
                 #expect(title == "Ravine on gpu-box is left as it is" && detail.contains("ravine-engine.service"))
                 #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == stage)
                 #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
