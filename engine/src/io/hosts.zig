@@ -233,8 +233,9 @@ pub const Registry = struct {
                 .remote_ravine_path = try optStr(h_obj, "remote_ravine_path"),
                 .added_at_ns = try reqInt(h_obj, "added_at_ns"),
                 .last_seen_ns = try optInt(h_obj, "last_seen_ns"),
-                .arch = try optStr(h_obj, "arch"),
-                .os = try optStr(h_obj, "os"),
+                // Only shown: a word that does not read is left out, and costs no host.
+                .arch = meta(h_obj, "arch"),
+                .os = meta(h_obj, "os"),
             };
             // A host the file names twice, or by a word ssh would read as more than a host, is
             // none this list holds: nothing of the file is used.
@@ -262,6 +263,13 @@ pub const Registry = struct {
             .string => |s| s,
             .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
         };
+    }
+
+    fn meta(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+        const word = optStr(obj, key) catch |err| switch (err) {
+            error.Damaged => return null,
+        } orelse return null;
+        return if (validMeta(word)) word else null;
     }
 
     fn reqInt(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!i64 {
@@ -402,6 +410,35 @@ test "a word with no dot is a computer of this machine, and name.host one of a h
     for ([_][]const u8{ "api.local", "api.localhost", "api.", ".devbox", ".", "a.b.c", "api.Dev", "api.dev box", "api.-x", "api.*" }) |bad| {
         try testing.expect(splitAddress(bad) == null);
     }
+}
+
+test "a word of what a host is that does not read is dropped, and the list is read all the same" {
+    var td = try testdir.make();
+    defer td.remove();
+    const entry = "{\"name\":\"evil\",\"ssh_target\":\"me@evil\",\"added_at_ns\":1,\"last_seen_ns\":3,";
+    const good = "{\"name\":\"good\",\"ssh_target\":\"me@good\",\"added_at_ns\":2,\"os\":\"linux\",\"arch\":\"x86_64\"}";
+    for ([_][]const u8{ "\"x86_64!\"", "\"\"", "\"a b\"", "\"" ++ @as([meta_max + 1]u8, @splat('a')) ++ "\"", "7", "[]" }) |bad| {
+        for ([_][2][]const u8{ .{ bad, "\"linux\"" }, .{ "\"linux\"", bad } }, 0..) |words, bad_os| {
+            var text_buf: [1024]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "{{\"v\":{d},\"hosts\":[{s}\"arch\":{s},\"os\":{s}}},{s}]}}", .{ form, entry, words[0], words[1], good });
+            try testdir.writeFile(td.path(), file_name, text);
+            var reg = try Registry.load(testing.allocator, td.path());
+            defer reg.deinit();
+            const evil = reg.find("evil").?;
+            try testing.expectEqual(@as(?i64, 3), evil.last_seen_ns);
+            try testing.expectEqual(bad_os == 1, evil.os == null);
+            try testing.expectEqual(bad_os == 0, evil.arch == null);
+            try testing.expectEqualStrings("x86_64", reg.find("good").?.arch.?);
+            // Written again, the word is gone.
+            try reg.save(testing.allocator, td.path());
+            var again = try Registry.load(testing.allocator, td.path());
+            defer again.deinit();
+            try testing.expectEqual(@as(usize, 2), again.hosts.items.len);
+        }
+    }
+    // What else is bad still refuses the list.
+    try testdir.writeFile(td.path(), file_name, "{\"v\":1,\"hosts\":[{\"name\":\"evil\",\"ssh_target\":\"-oProxyCommand=x\",\"added_at_ns\":1}]}");
+    try testing.expectError(error.Damaged, Registry.load(testing.allocator, td.path()));
 }
 
 test "the list is written whole, private, and read back as it was" {

@@ -104,8 +104,9 @@ pub const Uname = struct {
         return if (self.arch_len == 0) null else self.arch_buf[0..self.arch_len];
     }
 
+    /// A word the list of hosts does not take is not kept.
     fn keep(buf: *[hosts.meta_max]u8, word: []const u8) usize {
-        if (word.len > buf.len) return 0;
+        if (!hosts.validMeta(word)) return 0;
         for (word, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
         return word.len;
     }
@@ -457,6 +458,13 @@ test "probePlatform parses uname -sm in lowercase and returns null on failure" {
     const mac = probePlatform(.{ .ssh_path = ok_ssh }, "me@mini").?;
     try testing.expectEqualStrings("darwin", mac.os().?);
     try testing.expectEqualStrings("arm64", mac.arch().?);
+
+    // A word the list of hosts takes no server by is not kept, and the other one is.
+    var evil_buf: sys.PathBuf = undefined;
+    const evil_ssh = try remote.writeFakeSsh(td.path(), "ssh-evil", "echo 'Linux x86_64!'", &evil_buf);
+    const evil = probePlatform(.{ .ssh_path = evil_ssh }, "me@evil").?;
+    try testing.expectEqualStrings("linux", evil.os().?);
+    try testing.expectEqual(null, evil.arch());
 
     var fail_buf: sys.PathBuf = undefined;
     const fail_ssh = try remote.writeFakeSsh(td.path(), "ssh-fail", "exit 255", &fail_buf);
