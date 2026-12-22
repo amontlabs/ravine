@@ -13,6 +13,34 @@ import Synchronization
 /// exhaust libdispatch's bounded worker pool and starve `CallQueue`.
 let clientIO = DispatchQueue(label: "dev.ravine.client-io", qos: .userInitiated, attributes: .concurrent)
 
+/// Calls waiting for their turn, first come first served.
+private struct FIFO<Element> {
+    private var slots: [Element?] = []
+    /// The next element in `slots`; those before were taken.
+    private var next = 0
+
+    var count: Int { slots.count - next }
+
+    mutating func append(_ element: Element) { slots.append(element) }
+
+    /// Releases taken slots once empty or half-taken past 32 entries, so sustained queues never
+    /// grow without bound or retain completed closures.
+    mutating func popFirst() -> Element? {
+        guard next < slots.count else { return nil }
+        let element = slots[next]
+        slots[next] = nil
+        next += 1
+        if next == slots.count {
+            slots.removeAll(keepingCapacity: true)
+            next = 0
+        } else if next >= 32, next * 2 >= slots.count {
+            slots.removeFirst(next)
+            next = 0
+        }
+        return element
+    }
+}
+
 /// The calls of one connection, one at a time, in a fixed order: every action asked before any
 /// read still waiting, and within each kind first come first served.
 ///
@@ -33,41 +61,13 @@ public final class CallQueue: Sendable {
     private struct Waiting: ~Copyable {
         /// A thread is carrying out the calls.
         var busy = false
-        var actions: [Job?] = []
-        var reads: [Job?] = []
-        /// The next action and read in `actions` and `reads`; those before were taken.
-        var nextAction = 0
-        var nextRead = 0
+        var actions = FIFO<Job>()
+        var reads = FIFO<Job>()
 
         mutating func take() -> Job? {
-            if nextAction < actions.count {
-                let job = actions[nextAction]
-                actions[nextAction] = nil
-                nextAction += 1
-                Self.compact(&actions, &nextAction)
-                return job
-            }
-            if nextRead < reads.count {
-                let job = reads[nextRead]
-                reads[nextRead] = nil
-                nextRead += 1
-                Self.compact(&reads, &nextRead)
-                return job
-            }
+            if let job = actions.popFirst() ?? reads.popFirst() { return job }
             busy = false
             return nil
-        }
-
-        /// Releases consumed slots once empty or half-consumed past 32 entries, so sustained
-        /// queues never grow without bound or retain completed closures.
-        private static func compact(_ queue: inout [Job?], _ next: inout Int) {
-            if next == queue.count {
-                queue.removeAll(keepingCapacity: true)
-                next = 0
-            } else if next >= 32, next * 2 >= queue.count {
-                queue.removeFirst(next)
-                next = 0
-            }
         }
     }
 
@@ -77,7 +77,7 @@ public final class CallQueue: Sendable {
 
     /// How many calls wait for their turn, not counting the one being carried out.
     var waitingCount: Int {
-        waiting.withLock { ($0.actions.count - $0.nextAction) + ($0.reads.count - $0.nextRead) }
+        waiting.withLock { $0.actions.count + $0.reads.count }
     }
 
     /// Carries out `work` off the caller's thread once every call before it in the queue's
@@ -186,8 +186,7 @@ final class SessionThread: Sendable {
     /// avoiding a retain cycle so `SessionThread.deinit` can always signal shutdown.
     private final class Inbox: @unchecked Sendable {
         private let cond = NSCondition()
-        private var jobs: [Job?] = []
-        private var nextJob = 0
+        private var jobs = FIFO<Job>()
         private var started = false
         private var finished = false
 
@@ -232,21 +231,11 @@ final class SessionThread: Sendable {
         private func take() -> Job? {
             cond.lock()
             defer { cond.unlock() }
-            while nextJob == jobs.count {
+            while true {
+                if let job = jobs.popFirst() { return job }
                 if finished { return nil }
                 cond.wait()
             }
-            let job = jobs[nextJob]
-            jobs[nextJob] = nil
-            nextJob += 1
-            if nextJob == jobs.count {
-                jobs.removeAll(keepingCapacity: true)
-                nextJob = 0
-            } else if nextJob >= 32, nextJob * 2 >= jobs.count {
-                jobs.removeFirst(nextJob)
-                nextJob = 0
-            }
-            return job
         }
     }
 
