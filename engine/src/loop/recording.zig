@@ -180,7 +180,8 @@ pub const Recording = struct {
     /// one checked block at a time and the visitor keeps only one parsed line. A line that does
     /// not read as a record line, and a scope whose lines do not read in order (damage, or lines
     /// of a newer version), are searched as they are stored, every form of the value in their
-    /// bytes: one bad line never stops a value from being added, and never lets one through.
+    /// bytes: one bad line never stops a value from being added, and never lets one through. So are
+    /// the files of a scope set aside when it was mended.
     pub fn holdsValue(self: *const Recording, value: []const u8) recorder.QueryError!bool {
         var forms: secret_vault.Forms = undefined;
         forms.fill(value);
@@ -196,16 +197,16 @@ pub const Recording = struct {
 
     fn scopeHolds(gpa: std.mem.Allocator, scope: *const recorder.Scope, scan: *ValueScan) recorder.QueryError!bool {
         scope.walk(gpa, 1, .{}, scan, ValueScan.visit) catch |err| switch (err) {
-            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms),
+            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms, .every_file),
             error.OutOfMemory, error.ReadFailed, error.NameTooLong => |e| return e,
         };
-        return scan.found;
+        return scan.found or try rawHolds(scope, scan.forms, .set_aside);
     }
 
     /// Whether any form of the value is in the bytes of the files of `scope`, read as they are,
     /// a part at a time, each part overlapping the last by the longest form: as text, in a name
     /// that is escaped, or in the list of a name's bytes (`recorder.named`).
-    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms) recorder.QueryError!bool {
+    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms, which: Which) recorder.QueryError!bool {
         const ops = scope.ops;
         const dir = scope.dirZ();
         const names = ops.listDir(scope.gpa, dir) catch |err| switch (err) {
@@ -213,6 +214,9 @@ pub const Recording = struct {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
         };
         defer sys.freeNames(scope.gpa, names);
+        for (names) |name| {
+            if (which.takes(name)) break;
+        } else return false;
         var longest: usize = 0;
         for (forms.slices()) |f| longest = @max(longest, f.len);
         // A list takes four bytes for one: three digits and a comma.
@@ -235,6 +239,7 @@ pub const Recording = struct {
             scope.gpa.free(list_buf);
         }
         for (names) |name| {
+            if (!which.takes(name)) continue;
             var pbuf: sys.PathBuf = undefined;
             const path = try sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name });
             const fd = ops.open(path, .read) catch |err| switch (err) {
@@ -259,6 +264,20 @@ pub const Recording = struct {
         }
         return false;
     }
+
+    /// The files of a scope that are searched.
+    const Which = enum {
+        every_file,
+        /// Those set aside when it was mended (`recorder.Scope`).
+        set_aside,
+
+        fn takes(w: Which, name: []const u8) bool {
+            return switch (w) {
+                .every_file => true,
+                .set_aside => std.mem.indexOf(u8, name, recorder.kept_infix) != null,
+            };
+        }
+    };
 
     /// Whether any form of a value is in `bytes`, lines as they are stored: as text, in a name's
     /// text, which holds the value as `escaped`, or in the list of a name's bytes. `list_buf` is as
@@ -394,12 +413,14 @@ pub const Recording = struct {
         if (state.ring.last == 0) return;
         // The engine's scope holds every event, each written before the next input was taken:
         // only the last input's lines can be missing, and the ring holds two inputs' events.
-        if (self.engine_scope.last_engine_event + 1 < state.ring.oldest()) return error.RecordLinesLost;
+        // A record that says itself that lines are missing after its last event (`mended_last`) is
+        // no record whose files were taken: it goes on from the events the ring holds.
+        if (!self.engine_scope.mended_last and self.engine_scope.last_engine_event + 1 < state.ring.oldest()) return error.RecordLinesLost;
         // A computer's scope holds its first event, `computer_added`: once that left the ring, a
         // scope with no line of an event is one whose lines were taken.
         for (state.computers.constSlice()) |*c| {
             const scope = self.computers.get(@backingInt(c.id));
-            const holds_lines = if (scope) |s| s.last_engine_event != 0 else false;
+            const holds_lines = if (scope) |s| s.last_engine_event != 0 or s.mended_last else false;
             if (!holds_lines and !ringHoldsAdded(state, c.id)) return error.RecordLinesLost;
         }
         var seq = state.ring.oldest();

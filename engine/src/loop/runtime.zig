@@ -1102,6 +1102,64 @@ test "a secret's value that cannot be looked for in the record refuses its call,
     try testing.expectEqual(@as(usize, 1), c.rt.state().secrets.constSlice().len);
 }
 
+test "a start goes on without the lines a power cut took from a record, for the engine's own and a computer's, and finds a value in what it set aside" {
+    for ([_]bool{ true, false }) |engine_scope| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        defer c.close();
+        const main = try setupMain(c);
+        const Text = struct {
+            pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.write("/work/kept-aside-77");
+            }
+        };
+        const written = if (engine_scope) &c.rt.recording.engine_scope else c.rt.recording.existingScope(@backingInt(main)).?;
+        try written.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Text{});
+        try written.commit();
+        // The events of the lines lost leave the ring: only the record held them.
+        while (c.rt.state().ring.oldest() <= 8) try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}", .{written.dirZ()});
+        const computer = written.computer;
+        c.rt.close(.clean);
+
+        // The bytes of the engine's second line, or of the computer's first, never reached the disk;
+        // the whole of the record after them did.
+        var path_buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&path_buf, "{s}/000001.ravinerec", .{dir});
+        const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+        defer testing.allocator.free(bytes);
+        var frames: recorder.segment.Frames = .{ .bytes = bytes };
+        if (engine_scope) _ = frames.next();
+        @memset(@constCast(frames.next().line.bytes), 0);
+        c.sim.writeDurable(path, bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "kept-aside-77") != null);
+
+        // Once mended, and again: the record then ends in lines of events.
+        for (0..2) |_| {
+            try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+            const scope = if (engine_scope) &c.rt.recording.engine_scope else c.rt.recording.existingScope(@backingInt(main)).?;
+            try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            _ = try recorder.queryWithSys(testing.allocator, &c.ops, dir, computer, .{}, &out);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\"cause\":\"not_on_disk\""));
+            try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "kept-aside-77"));
+            if (engine_scope) try testing.expectEqual(c.rt.state().ring.last, scope.last_engine_event);
+            try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+            c.session = @backingInt(c.answered.?.registered);
+            c.number = 1;
+            // A value that is in the bytes set aside is in the record.
+            try c.expectRefused(try addSecret("late", &.{"api.example.com"}, "kept-aside-77"));
+            try testing.expect(try c.send(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } }) == .reply);
+            c.rt.close(.crash);
+        }
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    }
+}
+
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);

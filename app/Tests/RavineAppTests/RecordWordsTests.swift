@@ -126,6 +126,17 @@ import Testing
         #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what VoiceOver reads")
     }
 
+    @Test func aRecordThatWasMendedSaysWhy() {
+        for (cause, why) in [
+            ("not_on_disk", "part of it never reached the disk"), ("changed", "part of it was changed or taken away on the disk"),
+        ] {
+            let gap = PresentedRecordLine(Self.line("gap", [
+                "missing": 4812, "first_line": 91, "cause": cause, "named": ["seq": 4902, "hash": "00"], "kept": "000002.lost-91",
+            ], outside: "recorder"))
+            #expect(WorkspaceRecordText.summary(gap.line) == "\(WorkbenchFormat.number(4812)) lines missing from the record: \(why)")
+        }
+    }
+
     // MARK: Files
 
     /// The disk tap writes a removed name as `unlink` with a size of 0: no size is said of it.
