@@ -1026,7 +1026,10 @@ const Settings = struct {
         }
 
         for ([_]*const Config{ &user, &own }) |config| {
-            for (config.excludes.items) |*named| try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
+            for (config.excludes.items) |*named| {
+                if (named.replaced) if (config.reach) |from| if (!from.inRepository(named.path)) continue;
+                try s.addExcludes(gpa, opts, named.path, named.asked(), config.reach);
+            }
         }
         if (repository) |r| if (try r.infoExclude(gpa, opts, &reach.?)) |bytes| {
             s.info = try patternsOf(gpa, bytes);
@@ -1110,6 +1113,20 @@ const Reach = struct {
         return std.mem.startsWith(u8, path, folder) and (path.len == folder.len or path[folder.len] == '/' or folder.len == 1);
     }
 
+    /// Whether `real`, a real path, is in the repository.
+    fn isOwn(r: *const Reach, real: []const u8) bool {
+        for (0..r.dirs) |i| {
+            if (isIn(real, r.dir(i))) return true;
+        }
+        return false;
+    }
+
+    /// Whether what `path` leads to is there, in the repository.
+    fn inRepository(r: *const Reach, path: []const u8) bool {
+        var buf: [sys.path_max]u8 = undefined;
+        return r.isOwn(realPath(path, &buf) orelse return false);
+    }
+
     /// Whether the file open on `fd`, which `m` describes and `path` led to, may be read as `role`.
     fn covers(r: *const Reach, fd: Fd, m: Meta, path: []const u8, role: Role) bool {
         for (r.known.items) |known| {
@@ -1117,10 +1134,7 @@ const Reach = struct {
         }
         var real_buf: [sys.path_max]u8 = undefined;
         const real = realPathOf(fd, &real_buf) orelse return false;
-        for (0..r.dirs) |i| {
-            if (isIn(real, r.dir(i))) return true;
-        }
-        if (isGitFile(real, role) or r.isKept(real, role)) return true;
+        if (r.isOwn(real) or isGitFile(real, role) or r.isKept(real, role)) return true;
         // A link in the person's own setup is theirs, wherever it leads.
         var folder_buf: [sys.path_max]u8 = undefined;
         const folder = realPath(std.fs.path.dirnamePosix(path) orelse "/", &folder_buf) orelse return false;
@@ -1206,7 +1220,8 @@ const Config = struct {
     doubted: bool = false,
     /// What `core.excludesFile` names. Git reads the last one set, and in the person's own configs
     /// each takes the place of those before it, but where `doubted`. A config that came with the
-    /// folder takes none out: what looks like the last one to Ravine may not be the last to Git.
+    /// folder takes none out: what looks like the last one to Ravine may not be the last to Git. It
+    /// only marks those before it as `replaced`.
     excludes: std.ArrayList(Named) = .empty,
     /// Git's default file may be the one in force: none is set, or an optional one is not there.
     to_default: bool = false,
@@ -1235,6 +1250,10 @@ const Config = struct {
         path: []u8,
         config: []u8,
         line: usize,
+        /// An excludes file that a later line of the same config takes the place of, with no
+        /// condition between the two. One outside the repository is then not read: Git reads
+        /// none, and a project may not name it.
+        replaced: bool = false,
 
         /// `path`, which it owns from here on, named at `by`.
         fn at(gpa: std.mem.Allocator, path: []u8, by: Asked) error{OutOfMemory}!Named {
@@ -1282,6 +1301,8 @@ const Config = struct {
         var r: remotes.Reader = .init(g.gpa, file.bytes);
         defer r.deinit();
         var by: Asked = .{ .config = path, .line = 1 };
+        // The first of `excludes` that a line of this file replaces.
+        var since = g.excludes.items.len;
         while (try r.next()) |line| {
             defer by.line += std.mem.count(u8, file.bytes[line.start..line.end], "\n");
             // Read otherwise than Git reads it, a line could hide what Git ignores. A person's own
@@ -1308,10 +1329,15 @@ const Config = struct {
                         try g.include(e.value orelse continue, by);
                     },
                 }
+                since = g.excludes.items.len;
             } else if (is(section, "include") and is(e.key, "path")) {
                 try g.include(e.value orelse continue, by);
             } else if (is(section, "core") and is(e.key, "excludesfile")) {
-                try g.setExcludes(e.value orelse continue, by);
+                const value = e.value orelse continue;
+                if (g.reach != null) for (g.excludes.items[since..]) |*before| {
+                    before.replaced = true;
+                };
+                try g.setExcludes(value, by);
             } else if (is(section, "core") and is(e.key, "ignorecase")) {
                 const says = boolean(e.value);
                 if (g.doubted or says != true) g.exact = true;

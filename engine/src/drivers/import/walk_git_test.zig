@@ -1194,6 +1194,75 @@ test "files imported: every excludes file a config that came with the folder set
     try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
 }
 
+test "files imported: an excludes file that its config replaces is read only in the repository" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.mkdir("folder");
+    const old = try tmp.writeFile("old", "unused.txt\n");
+    _ = try tmp.writeFile("home/.gitignore_global", "unused.txt\n");
+    const T = struct {
+        config: []const u8,
+        /// The line of the config the import ends at.
+        line: ?usize = null,
+        /// Whether Git reads `new`, the last one set.
+        new: bool = true,
+        worktree: []const u8 = "",
+        unused_sent: bool = true,
+    };
+    const outside = try std.fmt.allocPrint(a, "[core]\n\texcludesFile = {s}\n", .{old});
+    const new = "[core]\n\texcludesFile = new\n";
+    const when = "[includeIf \"gitdir:/nowhere/\"]\n\tpath = none.cfg\n";
+    const cases = [_]T{
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, new }) },
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, "[core]\n\texcludesFile =\n" }), .new = false },
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, "[core]\n\texcludesFile = :(optional)none\n" }), .new = false },
+        // What an include brings, the config that includes it replaces.
+        .{ .config = "[include]\n\tpath = outside.cfg\n" ++ new },
+        // Replaced, it is not even looked at: a folder is no file of patterns.
+        .{ .config = try std.fmt.allocPrint(a, "[core]\n\texcludesFile = {s}\n{s}", .{ try tmp.path("folder"), new }) },
+        .{ .config = "[core]\n\texcludesFile = ~/.gitignore_global\n" ++ new },
+        // One in the repository is read beside the last.
+        .{ .config = "[core]\n\texcludesFile = .git/old\n" ++ new, .unused_sent = false },
+        // The last one, whatever it replaces, and one with a condition or another file after it.
+        .{ .config = try std.mem.concat(a, u8, &.{ new, outside }), .line = 4, .new = false },
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, new, outside }), .line = 6, .new = false },
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, when, new }), .line = 2 },
+        .{ .config = try std.mem.concat(a, u8, &.{ outside, "[include]\n\tpath = new.cfg\n" }), .line = 2 },
+        .{ .config = try std.mem.concat(a, u8, &.{ "[extensions]\n\tworktreeConfig = true\n", outside }), .worktree = new, .line = 4 },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("case {d}\n", .{i});
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        for ([_][2][]const u8{
+            .{ ".git/config", try std.mem.concat(a, u8, &.{ had, case.config }) },
+            .{ ".git/config.worktree", case.worktree },
+            .{ ".git/outside.cfg", outside },
+            .{ ".git/new.cfg", new },
+            .{ ".git/old", "unused.txt\n" },
+            .{ "new", "hidden.txt\n" },
+            .{ "hidden.txt", "ID-1." },
+            .{ "unused.txt", "ID-2." },
+            .{ "keep.txt", "ID-3." },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        try testing.expectEqual(case.new, try gitIgnoresFor(home, repo, "hidden.txt"));
+        if (case.line) |line| {
+            const at = std.mem.count(u8, had, "\n") + line;
+            try expectStopped(repo, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{at}), "a part of your own Git setup" });
+            continue;
+        }
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expectEqual(case.unused_sent, walked.holds("ID-2."));
+        try testing.expect(walked.holds("ID-3."));
+    }
+}
+
 test "files imported: a config that came with the folder is read whole, or the import names the line" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
