@@ -305,9 +305,9 @@ test "an answer waits until the helper holds its rule version, and a new version
     defer rules.deinit();
     var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
     defer t.deinit();
-    var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443, false) };
-    var other: Waiter = .{ .fp = Fingerprint.ofConnection("other.example", 443, false) };
-    var third: Waiter = .{ .fp = Fingerprint.ofConnection("noisy.example", 443, false) };
+    var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443) };
+    var other: Waiter = .{ .fp = Fingerprint.ofConnection("other.example", 443) };
+    var third: Waiter = .{ .fp = Fingerprint.ofConnection("noisy.example", 443) };
     _ = try t.admit(&w, .hold);
     _ = try t.admit(&other, .hold);
     _ = try t.admit(&third, .hold);

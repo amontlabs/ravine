@@ -341,12 +341,14 @@ pub fn rulesOf(p: *const Config, host: []const u8) [32]u8 {
 pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]u8, held: []const Held, released: bool) bool {
     const now = decide(p, ask);
     // A held connection your yes let go is allowed until a rule refuses it: it was allowed by
-    // the yes, not by the rules. Whether it is read is not in the yes. One still held is cut only by a refusal: a policy that now lets
-    // it through ends its hold, and it goes on as that policy decides it (`Registry.redecide`).
+    // the yes, not by the rules. Whether it is read is not in the yes. One still held is cut only
+    // by a refusal: a policy that now lets it through ends its hold, and it goes on as that policy
+    // decides it (`Registry.redecide`). One held request by request is read already: it is cut
+    // once its host is not read any more.
     if (released) {
         if (now.refused() or now.reads() != was.reads()) return false;
     } else switch (was) {
-        .hold => if (now.refused()) return false,
+        .hold => |after| if (now.refused() or (after == .read and !now.reads())) return false,
         .refuse, .pass, .read => if (!now.same(was)) return false,
     }
     if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules_digest)) return false;
@@ -1028,9 +1030,10 @@ test "a held connection your yes let go is cut when reading is turned on or off 
         defer reg.leave(&e);
         try testing.expect(decision.same(.{ .hold = if (was == 1) .read else .pass }));
         if (while_held) {
-            // Its hold does not end: it is not yet decided whether it goes on.
+            // One held as a whole stays held: it is not yet decided whether it goes on. One held
+            // request by request is read already, and is no connection to pass unread.
             _ = try reg.begin(&after);
-            try testing.expect(!e.isCut());
+            try testing.expectEqual(was == 1, e.isCut());
             try testing.expect(!reg.release(&e, true));
         } else {
             try testing.expect(reg.release(&e, true));

@@ -1066,8 +1066,11 @@ const Connection = struct {
     dialed: ?net.Address = null,
     /// The record the program's hello came in: the names `peekClientHello` returns lie in it.
     hello_buf: [5 + clienthello.record_max]u8 = undefined,
-    /// Whether it was held as a connection to a host Ravine reads: part of what your yes is for.
-    held_reading: bool = false,
+    /// Whether nothing of its host was looked up or reached yet: a read host its computer may reach
+    /// only once you let a request to it go (`reachHost`).
+    unreached: bool = false,
+    /// Whether the program's hello hides a name (ECH), for the record.
+    ech: bool = false,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
 
@@ -1098,6 +1101,7 @@ const Connection = struct {
     }
 
     fn endUpstream(self: *Connection, clean: bool) void {
+        if (self.upstream.fd < 0) return;
         self.registry().detach(&self.entry, upstream_slot);
         self.upstream.end(clean);
     }
@@ -1184,6 +1188,7 @@ const Connection = struct {
 
         const name = hello.server_name orelse "";
         const valid_name = !hello.name_is_address and mint.isHostName(name);
+        self.ech = hello.has_ech;
         if (valid_name) self.host = std.ascii.lowerString(&self.host_buf, name);
         if (self.named) |n| {
             if (!valid_name or !std.ascii.eqlIgnoreCase(n, self.host)) {
@@ -1216,12 +1221,23 @@ const Connection = struct {
         }
         var cfg = &applied.cfg;
 
+        // A read host is held by its first request, which your ask then shows, not by a connection
+        // that says nothing of it: the program's TLS ends here, and nothing of the host is looked
+        // up or reached before a request is let go.
+        switch (decision) {
+            .hold => |after| if (after == .read) {
+                if (!self.givenAddress(&hello)) return;
+                self.unreached = true;
+                return self.endTls(applied, &hello);
+            },
+            .refuse, .pass, .read => {},
+        }
+
         // A held connection waits here for your answer, before anything of it goes anywhere
         // (`held-requests-and-asks`): no address is looked up upstream, no byte is sent.
         var yes: ?hold.Yes = null;
         const then: policy.Decision = switch (decision) {
-            .hold => |after| then: {
-                self.held_reading = after == .read;
+            .hold => then: {
                 const released = self.holdConnection(&hello) orelse return;
                 yes = released;
                 if (released == null) {
@@ -1243,10 +1259,7 @@ const Connection = struct {
                         },
                     };
                 }
-                break :then switch (after) {
-                    .pass => .pass,
-                    .read => .read,
-                };
+                break :then .pass;
             },
             .refuse, .pass, .read => decision,
         };
@@ -1296,7 +1309,7 @@ const Connection = struct {
                 }
                 self.pass(&hello);
             },
-            .read => self.endTls(applied, &hello, yes),
+            .read => self.endTls(applied, &hello),
             .refuse, .hold => {
                 self.endUpstream(false);
                 self.refuse("held", clienthello.alert_access_denied, &hello);
@@ -1330,17 +1343,81 @@ const Connection = struct {
         }
     }
 
+    /// Why a host was not reached, as the record says it, and the TLS alert that says it to a
+    /// program whose TLS did not end here.
+    const Unreached = struct {
+        why: []const u8,
+        alert: u8 = clienthello.alert_internal_error,
+
+        fn ofDial(err: net.DialError) Unreached {
+            return switch (err) {
+                error.Denied => .{ .why = "destination-is-a-private-address", .alert = clienthello.alert_access_denied },
+                error.TunnelDefault => .{ .why = "default-route-is-a-tunnel" },
+                error.NoRoute => .{ .why = "no-default-route" },
+                error.Closed, error.TimedOut => .{ .why = "host-out-of-reach" },
+            };
+        }
+    };
+
+    /// Reaches the host for the first time, once a request to it was let go: looks it up, dials it
+    /// and shakes hands with it, each within its limit. Returns why it could not, or null once it
+    /// is ready.
+    fn reachHost(self: *Connection) ?[]const u8 {
+        const applied = self.applied orelse return "policy-narrowed";
+        const address = applied.cfg.addressOf(self.host) orelse switch (self.find(self.registry().limits().resolve_ms)) {
+            .address => |a| a,
+            .none => |not| return not.why,
+        };
+        self.dialed = address;
+        if (self.shared.dial.checked() and egress.isDeniedIp(address)) return Unreached.ofDial(error.Denied).why;
+        if (builtin.is_test) if (self.shared.test_resolved) |hook| hook.f(hook.ctx);
+        self.upstream.fd = self.dialHost(address) catch |err| return Unreached.ofDial(err).why;
+        self.upstream.cancel = self.cancel;
+        if (!self.registry().attach(&self.entry, upstream_slot, self.upstream.fd)) {
+            self.endUpstream(false);
+            return "policy-narrowed";
+        }
+        const conn = self.startHostTls() catch {
+            self.noteHostHandshake();
+            self.endUpstream(false);
+            return "host-handshake-failed";
+        };
+        self.unreached = false;
+        self.noteEnded(conn);
+        return null;
+    }
+
+    /// Records why the host's TLS handshake failed.
+    fn noteHostHandshake(self: *Connection) void {
+        const failed = self.upstream.conn orelse return;
+        var f: tls.Fail = undefined;
+        tls.stls_failure(failed, &f);
+        var detail: [260]u8 = undefined;
+        var esc_buf: [300]u8 = undefined;
+        self.shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
+            self.id,                                                                 rec.esc(&esc_buf, self.host),                                       tls.whyHostSide(&f),
+            if (f.verify != 0) std.mem.span(tls.stls_verify_text(f.verify)) else "", if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", rec.esc(&detail, f.text()),
+        });
+    }
+
+    /// Records a connection whose TLS ends here on both sides, once both are ready.
+    fn noteEnded(self: *Connection, up_conn: *tls.Conn) void {
+        const client_conn = self.client.conn orelse return;
+        var esc_buf: [300]u8 = undefined;
+        var addr_buf: [64]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
+            self.id,                                     rec.esc(&esc_buf, self.host),               self.dialedText(&addr_buf),              self.ech,
+            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
+        });
+    }
+
     /// Opens the host's side at `address`. When it cannot, gives `yes` back, refuses the
     /// connection and returns false.
     fn connectHost(self: *Connection, address: net.Address, yes: ?hold.Yes, hello: *const clienthello.Hello) bool {
         self.upstream.fd = self.dialHost(address) catch |err| {
             self.giveBack(yes);
-            switch (err) {
-                error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, hello),
-                error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, hello),
-                error.NoRoute => self.refuse("no-default-route", clienthello.alert_internal_error, hello),
-                error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello),
-            }
+            const not = Unreached.ofDial(err);
+            self.refuse(not.why, not.alert, hello);
             return false;
         };
         self.upstream.cancel = self.cancel;
@@ -1384,8 +1461,18 @@ const Connection = struct {
     /// (`YesNeverLost`).
     fn giveBack(self: *Connection, yes: ?hold.Yes) void {
         const y = yes orelse return;
-        const fp = hold.Fingerprint.ofConnection(self.host, self.port, self.held_reading);
+        const fp = hold.Fingerprint.ofConnection(self.host, self.port);
         self.shared.holds.giveBack(y, &fp);
+    }
+
+    /// Whether a connection about to be held came by a name, or by an address Ravine gave for this
+    /// host. One that did not is refused.
+    fn givenAddress(self: *Connection, hello: *const clienthello.Hello) bool {
+        const a = self.asked orelse return true;
+        if (if (placeholders.isPlaceholder(a)) self.shared.placeholders.standsFor(a, self.host) else self.shared.resolvedFor(a, self.host)) return true;
+        self.dialed = a;
+        self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
+        return false;
     }
 
     /// Holds the connection for your answer. Returns the yes that let it go, or null once it
@@ -1393,15 +1480,8 @@ const Connection = struct {
     /// a connection that reached Ravine by its address may be held: a placeholder Ravine gave for
     /// this host, or an address it resolved for it.
     fn holdConnection(self: *Connection, hello: *const clienthello.Hello) ??hold.Yes {
-        if (self.asked) |a| {
-            const ours = if (placeholders.isPlaceholder(a)) self.shared.placeholders.standsFor(a, self.host) else self.shared.resolvedFor(a, self.host);
-            if (!ours) {
-                self.dialed = a;
-                self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
-                return null;
-            }
-        }
-        var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port, self.held_reading) };
+        if (!self.givenAddress(hello)) return null;
+        var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port) };
         const outcome = self.shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
                 self.refuse("hold-not-written", clienthello.alert_internal_error, hello);
@@ -1483,10 +1563,20 @@ const Connection = struct {
         return true;
     }
 
-    /// Looks the host up with Ravine's resolver, its waits upstream ending within `limit_ms` in
-    /// all when given; refuses the connection and returns null when it has no address a
-    /// connection may reach.
+    /// `find`, which refuses the connection and returns null when there is no address.
     fn lookUp(self: *Connection, hello: *const clienthello.Hello, limit_ms: ?u32) ?net.Address {
+        switch (self.find(limit_ms)) {
+            .address => |a| return a,
+            .none => |not| {
+                self.refuse(not.why, not.alert, hello);
+                return null;
+            },
+        }
+    }
+
+    /// Looks the host up with Ravine's resolver, its waits upstream ending within `limit_ms` in
+    /// all when given: an address a connection may reach, or why there is none.
+    fn find(self: *Connection, limit_ms: ?u32) union(enum) { address: net.Address, none: Unreached } {
         var up = self.shared.upstream;
         if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
@@ -1498,31 +1588,20 @@ const Connection = struct {
         defer for (wake) |fd| if (fd >= 0) net.close(fd);
         if (wake[0] >= 0) {
             if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
-                self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
-                return null;
+                return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
             }
             up.cut = wake[1];
         }
         const resolved = dns.resolveHost(up, self.host, self.port);
         if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
         if (!self.registry().check(&self.entry)) {
-            self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
-            return null;
+            return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
         }
         return switch (resolved) {
-            .found => |a| a,
-            .refused => {
-                self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
-                return null;
-            },
-            .not_found => {
-                self.refuse("name-not-found", clienthello.alert_unrecognized_name, hello);
-                return null;
-            },
-            .no_answer => {
-                self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello);
-                return null;
-            },
+            .found => |a| .{ .address = a },
+            .refused => .{ .none = .{ .why = "name-is-a-private-address", .alert = clienthello.alert_access_denied } },
+            .not_found => .{ .none = .{ .why = "name-not-found", .alert = clienthello.alert_unrecognized_name } },
+            .no_answer => .{ .none = .{ .why = "host-out-of-reach" } },
         };
     }
 
@@ -1538,28 +1617,21 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, yes: ?hold.Yes) void {
+    /// Ends the TLS of both sides here and relays the requests inside. The host of an `unreached`
+    /// connection is reached once a request to it is let go.
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello) void {
         const shared = self.shared;
-        // A yes not yet spent when the connection ends goes back for the next copy.
-        var keep = yes;
-        defer self.giveBack(keep);
         var esc_buf: [300]u8 = undefined;
         const host_esc = rec.esc(&esc_buf, self.host);
 
         // The host first: the program gets no answer until the host is known to be the real one.
-        const up_conn = self.startHostTls() catch {
-            const failed = self.upstream.conn orelse {
+        const up_conn: ?*tls.Conn = if (self.unreached) null else self.startHostTls() catch {
+            if (self.upstream.conn == null) {
                 self.endUpstream(false);
                 self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
                 return;
-            };
-            var f: tls.Fail = undefined;
-            tls.stls_failure(failed, &f);
-            var detail: [260]u8 = undefined;
-            shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
-                self.id,                                                                 host_esc,                                                           tls.whyHostSide(&f),
-                if (f.verify != 0) std.mem.span(tls.stls_verify_text(f.verify)) else "", if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", rec.esc(&detail, f.text()),
-            });
+            }
+            self.noteHostHandshake();
             self.endUpstream(false);
             const bytes = clienthello.alert(clienthello.alert_handshake_failure);
             self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
@@ -1604,29 +1676,7 @@ const Connection = struct {
             self.endUpstream(true);
             return;
         }
-        // The yes is written spent once both sides are ready, before any byte of the program
-        // goes on (`YesSpentOnce`): a handshake that failed keeps it for the next copy. One
-        // already spent, or used up by a deny meanwhile, lets nothing through.
-        if (keep) |y| {
-            keep = null;
-            const fresh = shared.holds.spend(y) catch |err| switch (err) {
-                error.LogFailed => no: {
-                    keep = y;
-                    break :no false;
-                },
-            };
-            if (!fresh) {
-                shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\"", .{ self.id, host_esc, if (keep != null) "yes-not-written" else "yes-already-used" });
-                self.endClient(false);
-                self.endUpstream(true);
-                return;
-            }
-        }
-        var addr_buf: [64]u8 = undefined;
-        shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
-            self.id,                                     host_esc,                                   self.dialedText(&addr_buf),              hello.has_ech,
-            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
-        });
+        if (up_conn) |conn| self.noteEnded(conn);
         self.exchange(applied);
     }
 
@@ -2476,7 +2526,7 @@ const Exchange = struct {
         if (!self.upstreamOpen()) {
             if (yes) |y| shared.holds.giveBack(y, fp);
             self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
-            self.answer("502 Bad Gateway", "its host could not be reached again once it was let go");
+            self.answer("502 Bad Gateway", "its host could not be reached once it was let go");
             return false;
         }
         // Decided again once the host's side is ready: a deny put in force while it was
@@ -2502,9 +2552,27 @@ const Exchange = struct {
         return true;
     }
 
+    /// Whether the host was reached, now if it was not before (`Connection.reachHost`). Records why
+    /// it could not be.
+    fn hostReached(self: *Exchange) bool {
+        if (!self.conn.unreached) return true;
+        const why = self.conn.reachHost() orelse return true;
+        self.note("\"host-not-reached\",\"why\":\"{s}\"", .{why});
+        return false;
+    }
+
+    /// `hostReached` before a request no rule holds is sent. One that cannot be is refused.
+    fn hostReady(self: *Exchange) bool {
+        if (self.hostReached()) return true;
+        self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
+        self.answer("502 Bad Gateway", "its host could not be reached");
+        return false;
+    }
+
     /// Whether the host's side is open and quiet, as an idle connection is, or was opened again.
     fn upstreamOpen(self: *Exchange) bool {
         const up = &self.conn.upstream;
+        if (self.conn.unreached) return self.hostReached();
         if (up.fd >= 0 and self.ulen == 0 and !up.buffered() and !peerGone(up.fd, true)) return true;
         self.ulen = 0;
         return self.conn.reopenUpstream();
@@ -2699,6 +2767,7 @@ const Exchange = struct {
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
         if (!whole) {
+            if (!self.hostReady()) return false;
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
@@ -2796,6 +2865,7 @@ const Exchange = struct {
                 };
                 if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
             }
+            if (!self.hostReady()) return false;
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
@@ -5084,7 +5154,7 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     var got: []const u8 = "";
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, net.Address.loopback(host.port), &buf, &got });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", host.port, false).key;
+    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
     try testing.expectEqual(hold.Table.Applied.waiting, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .add, .version = 2 }));
     var second_buf: [512]u8 = undefined;
     const second = try std.fmt.bufPrint(&second_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"allow\":[\"new.example\"],\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
@@ -5175,7 +5245,7 @@ test "a held connection a yes let go is decided again once its address is found:
     var buf: [4096]u8 = undefined;
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", 9, false).key;
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
     try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
     th.join();
     try meanwhile.join();
@@ -5212,7 +5282,7 @@ test "a deny put in force while a connection a yes let go waits on a silent reso
     var buf: [4096]u8 = undefined;
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", 9, false).key;
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     // The lookup has asked the resolver.
     var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
@@ -5234,41 +5304,326 @@ fn heldKey(h: *Harness) hold.Key {
     return seen[seen.len - 1].key;
 }
 
+/// What a test needs to end real TLS on both sides of the boundary: one authority, which signs
+/// for the boundary and for the test's hosts, and which the boundary and the test's programs
+/// trust.
+const TlsRig = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    shared: *Shared,
+
+    fn start(h: *Harness) !TlsRig {
+        const gpa = testing.allocator;
+        const now = @divTrunc(net.nowMs(), 1000);
+        h.shared.leaf_key = try mint.KeyPair.generateDeterministic(@splat(5));
+        h.shared.authority = try mint.Authority.create(gpa, @splat(6), "Test authority", now, 30);
+        errdefer h.shared.authority.deinit(gpa);
+        const text = try mint.pem(gpa, "CERTIFICATE", h.shared.authority.cert);
+        defer gpa.free(text);
+        var path_buf: [160]u8 = undefined;
+        const sock = try testSocketPath(&path_buf, "roots");
+        var z_buf: [170]u8 = undefined;
+        const path = try std.mem.printSentinel(&z_buf, "{s}.pem", .{sock}, 0);
+        const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = c.unlink(path.ptr);
+        const wrote = c.write(fd, text.ptr, text.len);
+        net.close(fd);
+        if (wrote != text.len) return error.WriteFailed;
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(server_ctx);
+        const client_ctx = tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(client_ctx);
+        var key_buf: [160]u8 = undefined;
+        const key = try mint.privateKeyDer(h.shared.leaf_key, &key_buf);
+        const cert = h.shared.authority.cert;
+        if (tls.stls_ctx_set_server_creds(server_ctx, cert.ptr, cert.len, key.ptr, key.len) == 0) return error.TlsSetupFailed;
+        h.shared.server_ctx = server_ctx;
+        h.shared.client_ctx = client_ctx;
+        return .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .shared = h.shared };
+    }
+
+    fn stop(rig: *TlsRig) void {
+        tls.stls_ctx_free(rig.server_ctx);
+        tls.stls_ctx_free(rig.client_ctx);
+        rig.shared.authority.deinit(testing.allocator);
+    }
+
+    /// Ends the TLS of a connection `s` to the host `name`, as that host.
+    fn asHost(rig: *TlsRig, s: *net.Stream, name: []const u8) !void {
+        var leaf_buf: [leaf_der_max]u8 = undefined;
+        const leaf = try rig.shared.leafFor(name, &leaf_buf);
+        s.conn = tls.stls_server_new(rig.server_ctx, s.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.TlsSetupFailed;
+        try s.handshake(3000);
+    }
+
+    /// A program's connection through the handoff at `path` to `new.example`, its TLS ended by the
+    /// boundary.
+    fn program(rig: *TlsRig, path: []const u8, port: u16) !net.Stream {
+        const fd = try connectUnix(path);
+        errdefer net.close(fd);
+        try (Peer{ .fd = fd }).write(&proxyHeader(net.Address.loopback(port)));
+        try net.setNonBlocking(fd);
+        const alpn = "\x08http/1.1";
+        var s: net.Stream = .{ .fd = fd };
+        s.conn = tls.stls_client_new(rig.client_ctx, fd, "new.example", alpn, alpn.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_free(s.conn);
+        try s.handshake(3000);
+        return s;
+    }
+};
+
+/// One reply a program reads: its head and the body its length declares.
+fn replyOf(s: *net.Stream, buf: []u8) ![]const u8 {
+    var have: usize = 0;
+    while (true) {
+        if (std.mem.find(u8, buf[0..have], "\r\n\r\n")) |e| {
+            if (have >= e + 4 + try contentLength(buf[0 .. e + 4])) return buf[0..have];
+        }
+        const n = try s.read(buf[have..], 5000);
+        if (n == 0) return buf[0..have];
+        have += n;
+    }
+}
+
+/// A boundary that asks on unlisted hosts and reads `new.example`, with real TLS on both sides.
+const ReadRig = struct {
+    h: *Harness,
+    tls: TlsRig,
+    host: MockHost,
+    l: HandoffListener,
+    seen: HeldSeen,
+    path_buf: [128]u8,
+    path: []const u8,
+
+    /// The policy at `epoch`: `new.example` is at `port` unless it is 0, and `more` ends it.
+    fn policyText(buf: []u8, epoch: u64, port: u16, more: []const u8) ![]const u8 {
+        var at_buf: [128]u8 = undefined;
+        const at = if (port == 0) "" else try std.fmt.bufPrint(&at_buf, ",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]", .{port});
+        return std.fmt.bufPrint(buf, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}{s}}}", .{ epoch, at, more });
+    }
+
+    /// `resolved` says whether the policy places the host, which is otherwise looked up at
+    /// `upstream`.
+    fn start(r: *ReadRig, more: []const u8, resolved: bool) !void {
+        r.host = .{};
+        try r.host.start();
+        errdefer r.host.stop();
+        var buf: [1024]u8 = undefined;
+        r.h = try Harness.create(try policyText(&buf, 1, if (resolved) r.host.port else 0, more), null);
+        errdefer r.h.destroy();
+        r.tls = try TlsRig.start(r.h);
+        errdefer r.tls.stop();
+        r.host.tls = &r.tls;
+        r.h.shared.dial = .{ .test_unchecked = true };
+        r.h.shared.test_any_resolved = true;
+        r.seen = .{};
+        r.h.shared.hold_events = r.seen.events();
+        r.path = try testSocketPath(&r.path_buf, "readhost");
+        try r.l.start(r.h.shared, r.path, .{});
+    }
+
+    fn stop(r: *ReadRig) void {
+        r.l.stop();
+        r.host.stop();
+        r.tls.stop();
+        r.h.destroy();
+    }
+
+    fn give(r: *ReadRig, gen: u32, a: hold.Answer) !hold.Key {
+        const key = heldKey(r.h);
+        _ = try r.h.shared.holds.answer(.{ .key = key, .gen = gen, .answer = a, .version = r.h.shared.holds.version });
+        return key;
+    }
+
+    fn reached(r: *ReadRig) u32 {
+        return r.host.connects.load(.acquire);
+    }
+};
+
+const read_new = ",\"read\":[\"new.example\"]";
+const post_x = "POST /v1/x?a=1 HTTP/1.1\r\nHost: new.example\r\nContent-Length: 4\r\n\r\nbody";
+
+test "a read host off the list is asked about once, by its request, and is reached only after your yes, which lets one request go" {
+    // Held by asking on unlisted hosts, then by a rule on the whole host.
+    for ([_][]const u8{ read_new, read_new ++ ",\"rules\":[{\"id\":\"ask-new\",\"action\":\"hold\",\"host\":\"new.example\"}]" }) |more| {
+        var r: ReadRig = undefined;
+        try r.start(more, true);
+        defer r.stop();
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        var buf: [4096]u8 = undefined;
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        try testing.expectEqualStrings("/v1/x?a=1", r.seen.path_buf[0..r.seen.path_len]);
+        try testing.expectEqual(@as(u32, 0), r.reached());
+        const key = try r.give(1, .once);
+        try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+        try testing.expect(std.mem.startsWith(u8, r.host.got[0..r.host.got_len], "POST /v1/x?a=1 "));
+        try testing.expectEqual(@as(u32, 1), r.reached());
+        try testing.expect(r.h.shared.holds.spentYes(key, 1));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+        // The next request on the connection is another ask.
+        try p.writeAll("GET /two HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+        try waitParked(r.h, 1);
+        _ = try r.give(1, .deny);
+        try testing.expect(std.mem.startsWith(u8, try replyOf(&p, &buf), "HTTP/1.1 403 "));
+        try testing.expectEqual(@as(u32, 1), r.reached());
+    }
+}
+
+test "a held request to a read host that gets no yes, or a deny, leaves its host not looked up and not reached" {
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    var r: ReadRig = undefined;
+    try r.start(read_new ++ ",\"hold_limit_ms\":150,\"rules\":[{\"id\":\"no-delete\",\"action\":\"deny\",\"host\":\"new.example\",\"method\":\"DELETE\"}]", false);
+    defer r.stop();
+    r.h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 1 };
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    var buf: [4096]u8 = undefined;
+    // No answer within the limit.
+    try p.writeAll(post_x, 3000);
+    try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), refusal.held_sentence) != null);
+    // A request a rule denies asks nothing.
+    var denied = try r.tls.program(r.path, r.host.port);
+    defer denied.end(false);
+    try denied.writeAll("DELETE /v1/x HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+    try testing.expect(std.mem.find(u8, try replyOf(&denied, &buf), "no-delete") != null);
+    // What is not HTTP asks nothing either.
+    var other = try r.tls.program(r.path, r.host.port);
+    defer other.end(false);
+    try other.writeAll("\x00\x01 not HTTP\r\n\r\n", 3000);
+    try testing.expect(std.mem.startsWith(u8, try replyOf(&other, &buf), "HTTP/1.1 400 "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+    // Nothing asked the resolver, and nothing reached the host.
+    var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 0));
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
+test "a deny rule put in force while a request to a read host waits refuses it, its host never reached" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    var next: [1024]u8 = undefined;
+    // On POST alone: one on the whole host cuts the connection.
+    try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, read_new ++ ",\"rules\":[{\"id\":\"no-post\",\"action\":\"deny\",\"host\":\"new.example\",\"method\":\"POST\"}]"), 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), "no-post") != null);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
+test "a yes for a request to a read host that cannot be reached goes back, and lets the next copy go once" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    // A port nothing listens on.
+    var next: [1024]u8 = undefined;
+    try r.h.apply(try ReadRig.policyText(&next, 2, 1, read_new), 2000);
+    var buf: [4096]u8 = undefined;
+    const key = key: {
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        const key = try r.give(1, .once);
+        try testing.expect(std.mem.startsWith(u8, try replyOf(&p, &buf), "HTTP/1.1 502 "));
+        break :key key;
+    };
+    try testing.expect(!r.h.shared.holds.spentYes(key, 1));
+    try testing.expectEqual(@as(usize, 1), r.h.shared.holds.counts().late);
+    try testing.expect(std.mem.find(u8, try r.h.lines(), "\"host-not-reached\",\"why\":\"host-out-of-reach\"") != null);
+    // The host is there now: the same request goes on with the yes, once.
+    try r.h.apply(try ReadRig.policyText(&next, 3, r.host.port, read_new), 2000);
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+    try testing.expect(r.h.shared.holds.spentYes(key, 1));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+}
+
+test "an Allow & add on a request to a read host lets it go by the rule that lists its host, and the next one with it" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    _ = try r.h.shared.holds.answer(.{ .key = heldKey(r.h), .gen = 1, .answer = .add, .version = 2 });
+    var next: [1024]u8 = undefined;
+    try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, read_new ++ ",\"allow\":[\"new.example\"]"), 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+    var again = try r.tls.program(r.path, r.host.port);
+    defer again.end(false);
+    try again.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&again, &buf), "\r\n\r\nok"));
+}
+
+test "a program that leaves while its request to a read host waits ends the hold, its host never reached" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    p.end(false);
+    try waitParked(r.h, 0);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
 test "a yes given while a host was read lets no unread connection to it go, nor the other way round" {
-    const read = ",\"read\":[\"new.example\"]";
-    for ([_][2][]const u8{ .{ read, "" }, .{ "", read } }, 0..) |change, i| {
-        // A resolver that never answers: the connection a yes let go waits on it.
+    for ([_][2][]const u8{ .{ read_new, "" }, .{ "", read_new } }, 0..) |change, i| {
+        // A resolver that never answers: what a yes let go waits on it.
         const silent = try net.listenUdp(net.Address.loopback(0));
         defer net.close(silent);
-        var cfg_buf: [256]u8 = undefined;
-        const h = try Harness.create(try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}}}", .{change[0]}), null);
-        defer h.destroy();
-        h.shared.dial = .{ .test_unchecked = true };
-        h.shared.test_any_resolved = true;
-        h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
-        var path_buf: [128]u8 = undefined;
-        const path = try testSocketPath(&path_buf, if (i == 0) "readscope" else "tunnelscope");
-        var l: HandoffListener = undefined;
-        try l.start(h.shared, path, .{});
-        defer l.stop();
-        const first = try handOffAndHold(path, net.Address.loopback(9), "new.example");
-        defer net.close(first);
-        try waitParked(h, 1);
-        const key = heldKey(h);
-        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        var r: ReadRig = undefined;
+        try r.start(change[0], false);
+        defer r.stop();
+        r.h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+        // What the program opens to a host that is read, or is not.
+        const Opened = union(enum) {
+            read: net.Stream,
+            unread: net.Fd,
+            fn open(rig: *ReadRig, reads: bool) !@This() {
+                if (!reads) return .{ .unread = try handOffAndHold(rig.path, net.Address.loopback(rig.host.port), "new.example") };
+                var s = try rig.tls.program(rig.path, rig.host.port);
+                errdefer s.end(false);
+                try s.writeAll(post_x, 3000);
+                return .{ .read = s };
+            }
+            fn close(o: *@This()) void {
+                switch (o.*) {
+                    .read => |*s| s.end(false),
+                    .unread => |fd| net.close(fd),
+                }
+            }
+        };
+        var first = try Opened.open(&r, i == 0);
+        defer first.close();
+        try waitParked(r.h, 1);
+        const key = try r.give(1, .once);
         var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
         try testing.expect(c.poll(&pfd, 1, 3000) == 1);
-        // Reading is turned on, or off, before the connection reached its host: it is cut, and
+        // Reading is turned on, or off, before the host was reached: the connection is cut, and
         // its yes comes back.
-        var next_buf: [256]u8 = undefined;
-        try h.apply(try std.fmt.bufPrint(&next_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}}}", .{change[1]}), 2000);
-        try testing.expect(!h.shared.holds.spentYes(key, 1));
+        var next: [1024]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, 0, change[1]), 2000);
+        try testing.expect(!r.h.shared.holds.spentYes(key, 1));
         // The program connects again: you are asked again.
-        const again = try handOffAndHold(path, net.Address.loopback(9), "new.example");
-        defer net.close(again);
-        try waitParked(h, 1);
-        try testing.expect(!std.mem.eql(u8, &key, &heldKey(h)));
-        h.shared.holds.endAll();
+        var again = try Opened.open(&r, i == 1);
+        defer again.close();
+        try waitParked(r.h, 1);
+        try testing.expect(!std.mem.eql(u8, &key, &heldKey(r.h)));
+        r.h.shared.holds.endAll();
     }
 }
 
@@ -5295,7 +5650,7 @@ test "a connection a yes let go whose lookup passes Ravine's limit gives the yes
             got.* = handOff(p, net.Address.loopback(port), "new.example", out) catch "";
         }
     };
-    const key = hold.Fingerprint.ofConnection("new.example", host.port, false).key;
+    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
     {
         var buf: [4096]u8 = undefined;
         var got: []const u8 = "";
@@ -5547,7 +5902,10 @@ const MockHost = struct {
     fd: net.Fd = -1,
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
+    connects: std.atomic.Value(u32) = .init(0),
     served: std.atomic.Value(u32) = .init(0),
+    /// Whether it speaks TLS, as `new.example`.
+    tls: ?*TlsRig = null,
     /// After its answer, it sends more for as long as the connection lasts.
     stream: bool = false,
     /// What the last connection sent, up to the end of its request.
@@ -5609,7 +5967,12 @@ const MockHost = struct {
                 error.Closed => return,
             };
             const fd = net.accept(m.fd) orelse continue;
+            _ = m.connects.fetchAdd(1, .acq_rel);
             var s: net.Stream = .{ .fd = fd, .cancel = m.cancel_pipe[0] };
+            if (m.tls) |rig| rig.asHost(&s, "new.example") catch {
+                s.end(false);
+                continue;
+            };
             var n: usize = 0;
             while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
                 const k = s.read(m.got[n..], 2000) catch break;
