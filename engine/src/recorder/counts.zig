@@ -268,7 +268,8 @@ pub const Reply = struct {
         ack: struct { count: u64, last: u64 },
         /// The count ended at `last`, durable.
         ended: struct { count: u64, last: u64 },
-        /// The count the source asked to take up is not open: it opens a new one.
+        /// The count the source asked to take up is not open, and did not end by its word: it opens
+        /// a new one.
         stale: struct { count: u64 },
     },
 };
@@ -306,6 +307,10 @@ const Slot = struct {
     welcome_owed: bool = false,
     stale_owed: ?u64 = null,
     ended_owed: ?struct { count: u64, last: u64 } = null,
+    /// The last count that ended by its source's own word, and the process whose it was: it can ask
+    /// again for an answer that was lost. A count the recorder closed itself is none: the source may
+    /// hold lines of it that nobody else has.
+    last_end: ?struct { count: u64, process: u64, last: u64 } = null,
 };
 
 /// Where a log stands: how often it was made durable, and how often it went back to what was.
@@ -365,7 +370,7 @@ pub fn Counts(comptime Log: type) type {
                 self.seen = at;
                 if (self.planted) |p| switch (p) {
                     .counts_stay => return,
-                    .answer_before_flush, .no_same_count, .silence_ends => {},
+                    .answer_before_flush, .no_same_count, .silence_ends, .end_forgotten => {},
                 };
                 self.slots = self.kept.slots;
                 self.next_count = self.kept.next_count;
@@ -418,6 +423,16 @@ pub fn Counts(comptime Log: type) type {
                     slot.welcome_owed = true;
                     return;
                 };
+                if (slot.last_end) |e| if (e.count == c and e.process == process) {
+                    const forgotten = if (self.planted) |p| switch (p) {
+                        .end_forgotten => true,
+                        .answer_before_flush, .no_same_count, .silence_ends, .counts_stay => false,
+                    } else false;
+                    if (!forgotten) {
+                        slot.ended_owed = .{ .count = c, .last = e.last };
+                        return;
+                    }
+                };
                 slot.stale_owed = c;
                 return;
             }
@@ -426,7 +441,7 @@ pub fn Counts(comptime Log: type) type {
                 // nothing: the same count, and no gap, for nothing was lost.
                 const same = if (self.planted) |p| switch (p) {
                     .no_same_count => false,
-                    .answer_before_flush, .silence_ends, .counts_stay => true,
+                    .answer_before_flush, .silence_ends, .counts_stay, .end_forgotten => true,
                 } else true;
                 if (same and o.process == process and o.held == 0) {
                     o.quiet_since_ns = now_ns;
@@ -501,6 +516,7 @@ pub fn Counts(comptime Log: type) type {
             try self.fillTo(o, last);
             try self.log.write(.{ .end = .{ .count = count, .last = last } });
             slot.ended_owed = .{ .count = count, .last = last };
+            slot.last_end = .{ .count = count, .process = o.process, .last = last };
             slot.open = null;
             slot.welcome_owed = false;
         }
@@ -523,7 +539,7 @@ pub fn Counts(comptime Log: type) type {
                 o.silent = true;
                 if (self.planted) |p| switch (p) {
                     .silence_ends => try self.close(s, .source_died),
-                    .answer_before_flush, .no_same_count, .counts_stay => {},
+                    .answer_before_flush, .no_same_count, .counts_stay, .end_forgotten => {},
                 };
             };
         }
@@ -535,7 +551,7 @@ pub fn Counts(comptime Log: type) type {
             self.follow(null);
             const skip = if (self.planted) |p| switch (p) {
                 .answer_before_flush => true,
-                .no_same_count, .silence_ends, .counts_stay => false,
+                .no_same_count, .silence_ends, .counts_stay, .end_forgotten => false,
             } else false;
             if (!skip) self.log.flush() catch |err| {
                 self.follow(null);
@@ -574,6 +590,10 @@ pub fn Counts(comptime Log: type) type {
                 .held => |h| if (self.slotOfCount(h.count)) |s| {
                     s.open.?.held = @max(s.open.?.held, h.last);
                     s.open.?.acked = s.open.?.held;
+                },
+                .ended => |x| if (self.slotOfCount(x.count)) |s| {
+                    s.last_end = .{ .count = x.count, .process = s.open.?.process, .last = x.last };
+                    s.open = null;
                 },
                 .closed => |c| if (self.slotOfCount(c)) |s| {
                     s.open = null;
@@ -653,6 +673,8 @@ pub const Planted = enum {
     /// The counts stay where they are when a failed flush takes their lines back
     /// (`NoSilentLoss`).
     counts_stay,
+    /// A source that asks for the count it ended is told that nobody knows it (`LinesOnce`).
+    end_forgotten,
 };
 
 /// For each count open when a checkpoint is taken, the number of its last line before the
@@ -664,6 +686,9 @@ pub const Recovered = union(enum) {
     open: struct { count: u64, origin: Origin, process: u64, version: u32 },
     /// Numbers up to `last` of the count are accounted for.
     held: struct { count: u64, last: u64 },
+    /// The count ended by its source's word, at `last`.
+    ended: struct { count: u64, last: u64 },
+    /// The recorder closed the count, with a gap of unknown size.
     closed: u64,
 };
 
@@ -886,7 +911,10 @@ fn recoveredOf(arena: std.mem.Allocator, bytes: []const u8) recorder.QueryError!
         const version = std.math.cast(u32, uintOf(o.get("source_version")) orelse return null) orelse return null;
         return .{ .open = .{ .count = id, .origin = origin, .process = process, .version = version } };
     }
-    if (std.mem.eql(u8, kind, "mark") and std.mem.eql(u8, mark, "count_end")) return .{ .closed = id };
+    if (std.mem.eql(u8, kind, "mark") and std.mem.eql(u8, mark, "count_end")) {
+        const last = uintOf(count_o.get("n")) orelse return .{ .closed = id };
+        return .{ .ended = .{ .count = id, .last = last } };
+    }
     if (std.mem.eql(u8, kind, "gap")) {
         const missing = o.get("missing") orelse return null;
         switch (missing) {
@@ -1029,13 +1057,15 @@ const ModelLog = struct {
         a: u64,
         /// gap: how many are missing; line: the process that sent it.
         b: u64 = 0,
+        /// line: which of that process's lines it is, whatever its number in its count.
+        id: u64 = 0,
     };
 
     pub fn write(self: *ModelLog, e: Entry) Error!void {
         if (self.len == entries_max) return error.LogFull;
         const m: MEntry = switch (e) {
             .open => |o| .{ .tag = .open, .count = o.count, .a = o.process },
-            .line => |l| .{ .tag = .line, .count = l.count, .a = l.n, .b = @intCast(l.fields.get("p").?.integer) },
+            .line => |l| .{ .tag = .line, .count = l.count, .a = l.n, .b = @intCast(l.fields.get("p").?.integer), .id = @intCast(l.fields.get("l").?.integer) },
             .gap => |g| .{ .tag = .gap, .count = g.count, .a = g.first, .b = g.missing },
             .lost => |l| .{ .tag = .lost, .count = l.count, .a = l.after },
             .silence => |s| .{ .tag = .silence, .count = s.count, .a = s.after },
@@ -1092,6 +1122,8 @@ const MFrame = struct {
     resume_count: u64 = 0,
     count: u64 = 0,
     n: u64 = 0,
+    /// Which of the process's lines it is.
+    id: u64 = 0,
 };
 
 fn Link(comptime T: type) type {
@@ -1141,16 +1173,22 @@ const Src = struct {
     /// A hello was sent, its welcome not taken.
     waiting: bool = false,
     produced: u64 = 0,
+    /// The lines let go of before this count, whose lines are numbered from 1 again.
+    before: u64 = 0,
     /// Numbers a flood dropped, a bit each.
     flooded: u8 = 0,
     sent: u64 = 0,
     acked: u64 = 0,
     ended: bool = false,
+    /// An end of the count was sent, on this link or one before.
+    end_sent: bool = false,
     done: bool = false,
     heartbeats: u8 = 0,
 };
 
 const lines_per_count = 2;
+/// More actions than any path of the bounds takes.
+const path_max = 320;
 
 const World = struct {
     log: ModelLog = .{},
@@ -1269,6 +1307,14 @@ const World = struct {
                 },
             }
         }
+        // LinesOnce: no line of a source is there twice, whatever count it is in, unless the link
+        // lost, repeated or swapped a frame: the recorder then ends the count at what it holds,
+        // and cannot tell the source of its lines.
+        if (w.faults == 0) for (log.entries[0..log.len], 0..) |e, i| {
+            // Only a line has a number of its own among its process's.
+            if (e.id == 0) continue;
+            for (log.entries[0..i]) |o| try testing.expect(o.b != e.b or o.id != e.id);
+        };
         // A number the source let go of is in the durable log for good: a line, or a gap that
         // shows it missing.
         if (w.src.count != 0) try testing.expect(log.accounted(w.src.count, log.durable).held >= w.src.acked);
@@ -1281,7 +1327,7 @@ const Explorer = struct {
     depth_max: usize = 0,
     fields: [4096]u8 = undefined,
     /// The actions taken to reach the state explored, printed when a property fails there.
-    path: [128]u8 = undefined,
+    path: [path_max]u8 = undefined,
     /// Whether a failure is printed: not for a planted fault, which must fail.
     quiet: bool = false,
 
@@ -1321,15 +1367,15 @@ const Explorer = struct {
             1 => {},
             2 => if (w.to_src.len == 0) return false,
             3 => if (!ws.alive or !ws.connected or ws.said_hello or ws.done) return false,
-            4 => if (!ws.alive or ws.count == 0 or ws.produced >= lines_per_count or ws.ended) return false,
+            4 => if (!ws.alive or ws.count == 0 or ws.before + ws.produced >= lines_per_count or ws.ended) return false,
             5 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.sent >= ws.produced) return false,
             6 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.sent != ws.produced or ws.heartbeats >= 1 or ws.ended) return false,
-            7 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.produced != lines_per_count or ws.sent != ws.produced or ws.ended) return false,
+            7 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.before + ws.produced != lines_per_count or ws.sent != ws.produced or ws.ended) return false,
             8 => if (w.ticks >= 1) return false,
             9, 10 => if (!w_fault_free or w.to_rec.len == 0) return false,
             11 => if (!w_fault_free or w.to_rec.len < 2) return false,
             12, 13 => if (!w_fault_free or w.to_src.len == 0) return false,
-            14 => if (!w_fault_free or !ws.alive or ws.count == 0 or ws.produced >= lines_per_count or ws.ended) return false,
+            14 => if (!w_fault_free or !ws.alive or ws.count == 0 or ws.before + ws.produced >= lines_per_count or ws.ended) return false,
             15 => if (!w_fault_free or !ws.alive) return false,
             16 => if (ws.alive) return false,
             17 => {
@@ -1404,7 +1450,7 @@ const Explorer = struct {
             5 => {
                 s.sent += 1;
                 if (s.flooded & (@as(u8, 1) << @intCast(s.sent)) != 0) return true;
-                n.to_rec.push(.{ .tag = .line, .count = s.count, .n = s.sent, .process = s.process });
+                n.to_rec.push(.{ .tag = .line, .count = s.count, .n = s.sent, .process = s.process, .id = s.before + s.sent });
             },
             // The source, with nothing new, sends its last number.
             6 => {
@@ -1414,6 +1460,7 @@ const Explorer = struct {
             // The source ends its count with its final number.
             7 => {
                 s.ended = true;
+                s.end_sent = true;
                 n.to_rec.push(.{ .tag = .end, .count = s.count, .n = s.produced });
             },
             // Awake time passes with nothing sent: a silence.
@@ -1520,8 +1567,8 @@ const Explorer = struct {
                 }
             },
             .line => {
-                var buf: [32]u8 = undefined;
-                const text = try std.fmt.bufPrint(&buf, "{{\"p\":{d}}}", .{f.process});
+                var buf: [48]u8 = undefined;
+                const text = try std.fmt.bufPrint(&buf, "{{\"p\":{d},\"l\":{d}}}", .{ f.process, f.id });
                 try n.counts.line(test_origin, f.count, f.n, "tool_call", text, n.now);
             },
             .heartbeat => try n.counts.heartbeat(test_origin, f.count, f.n, n.now),
@@ -1568,7 +1615,7 @@ const Explorer = struct {
         try x.checkWant(s.done, "the source is done");
         const acc = n.log.accounted(s.count, n.log.durable);
         try x.checkWant(acc.closed, "its count closed");
-        try x.checkWant(acc.lost or acc.held == lines_per_count, "every number accounted");
+        try x.checkWant(acc.lost or s.before + acc.held == lines_per_count, "every number accounted");
         // L3: no count of a process that ended is left open, and L2: no line of a count is
         // left after its last silence unsettled. A count left open is an empty one of the
         // running process, which a repeated hello opened: its next hello takes it up.
@@ -1628,15 +1675,24 @@ fn srcTake(s: *Src, r: MReply) void {
             s.acked = @max(s.acked, r.last);
         },
         .ended => if (s.count == r.count) {
+            // Every line of it is kept: the source has nothing more to ask.
             s.done = true;
+            s.waiting = false;
         },
         .stale => if (s.count == r.count) {
-            // A count that was ended and not acknowledged was closed either way, and accounted
-            // for; any other starts again in a new count.
-            if (s.ended) {
+            // As the helper does (`managed_record`): with no line kept, an end sent is enough; the
+            // lines kept, those not acknowledged, go in a new count, numbered from 1.
+            if (s.end_sent and s.acked == s.produced) {
                 s.done = true;
                 s.waiting = false;
-            } else s.* = .{ .process = s.process, .connected = s.connected, .heartbeats = s.heartbeats };
+            } else s.* = .{
+                .process = s.process,
+                .connected = s.connected,
+                .heartbeats = s.heartbeats,
+                .before = s.before + s.acked,
+                .produced = s.produced - s.acked,
+                .flooded = std.math.shr(u8, s.flooded, s.acked) & 0xfe,
+            };
         },
     }
 }
@@ -1647,7 +1703,8 @@ fn recoveredOfModel(e: ModelLog.MEntry) Recovered {
         .line => .{ .held = .{ .count = e.count, .last = e.a } },
         .gap => .{ .held = .{ .count = e.count, .last = e.a + e.b - 1 } },
         .silence => .{ .held = .{ .count = e.count, .last = e.a } },
-        .lost, .end => .{ .closed = e.count },
+        .end => .{ .ended = .{ .count = e.count, .last = e.a } },
+        .lost => .{ .closed = e.count },
     };
 }
 
@@ -1667,7 +1724,7 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
     const Seed = struct {
         w: World,
         depth: usize,
-        path: [128]u8 = undefined,
+        path: [path_max]u8 = undefined,
     };
 
     var shards: [shard_count]Shard = @splat(.{});
@@ -1790,7 +1847,7 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
             if (w.frames.len > 0) testing.allocator.free(w.frames);
         };
         for (workers) |*w| {
-            w.frames = try testing.allocator.alloc(World, 128);
+            w.frames = try testing.allocator.alloc(World, path_max);
         }
 
         var threads: [workers_max]std.Thread = undefined;
@@ -1982,6 +2039,7 @@ const ScopeRun = struct {
                         try testing.expectEqualStrings("report", v.object.get("is").?.string);
                     }
                 },
+                .ended => |e| ends[@intCast(e.count)] += 1,
                 .closed => |c| ends[@intCast(c)] += 1,
                 .open => {},
             }
@@ -2126,7 +2184,7 @@ test "counts on a scope: hostile frames never write a number twice, and every li
                 try testing.expect(h.last > before);
                 try held.put(testing.allocator, h.count, h.last);
             },
-            .closed => {},
+            .ended, .closed => {},
         }
     }
     try testing.expect(lines > 100);

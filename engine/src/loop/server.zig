@@ -6957,8 +6957,8 @@ fn expectEachOnce(e: *Engine, computer: u64, count: u64, n: u64) !void {
     _ = try scope.query(std.testing.allocator, .{}, &out);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "\"kind\":\"gap\""));
     for (1..n + 1) |k| {
-        var buf: [64]u8 = undefined;
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, try std.fmt.bufPrint(&buf, "\"count\":{{\"id\":{d},\"n\":{d}}}", .{ count, k })));
+        var buf: [96]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, try std.fmt.bufPrint(&buf, "\"kind\":\"host_reached\",\"count\":{{\"id\":{d},\"n\":{d}}}", .{ count, k })));
     }
 }
 
@@ -7036,6 +7036,67 @@ test "a flush of a record that fails closes the links of that computer's sources
             if (computer == 1) try expectEachOnce(e, 1, 2, 1);
         }
     };
+}
+
+test "a source that ended its count and lost the answer hears that it ended when it asks again, on another link or after a start" {
+    const gpa = std.testing.allocator;
+    var dir = try io.testdir.make();
+    defer dir.remove();
+    var path_buf: [sys.path_max]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/record.sock", .{dir.path()}, 0);
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.records = try record_server.Server.open(gpa, path, e.recordTarget(), 60_000, 60_000);
+    defer e.records.close();
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    {
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        _ = try l.hello(e, null);
+        for (1..4) |n| _ = try l.line(e, 1, n);
+        // The answer is on its way when the link goes.
+        try std.testing.expectEqual(@as(u64, 3), (try l.send(e, .{ .end = .{ .count = 1, .last = 3 } })).?.what.ended.last);
+    }
+    try TestLink.turn(e);
+    for ([_]bool{ false, true }) |start| {
+        if (start) {
+            sim.crash();
+            sim.restart();
+            e.dropIndexes();
+            e.rt.close(.crash);
+            try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+        }
+        const before = if (e.rt.recording.existingScope(1).?.head()) |head| head.seq else 0;
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        try std.testing.expectEqual(@as(u64, 3), (try l.hello(e, 1)).?.what.ended.last);
+        // Another process, and a count nobody ended, are told nothing of it.
+        try std.testing.expectEqual(@as(u64, 1), (try l.send(e, .{ .hello = .{ .process = 10, .version = 1, .resume_count = 1 } })).?.what.stale.count);
+        try std.testing.expectEqual(@as(u64, 7), (try l.hello(e, 7)).?.what.stale.count);
+        try std.testing.expectEqual(before, e.rt.recording.existingScope(1).?.head().?.seq);
+    }
+    try expectEachOnce(e, 1, 1, 3);
+
+    // A count the recorder closed itself is not one that ended: its source may hold more of it.
+    {
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        const count = (try l.hello(e, null)).?.what.welcome.count;
+        _ = try l.line(e, count, 1);
+        // A number it already holds.
+        _ = try l.line(e, count, 1);
+        try std.testing.expectEqual(count, (try l.hello(e, count)).?.what.stale.count);
+    }
 }
 
 test "the rows of a diff go with the client that reads it, whichever page it leaves at, and not with another" {
