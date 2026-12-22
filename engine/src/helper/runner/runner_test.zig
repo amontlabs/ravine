@@ -2824,17 +2824,63 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
         try testing.expectEqual(@as(usize, 0), TestRoot.said_len);
         try run.stop();
     }
-    // Roots that cannot be read: the file, and a line in the log.
-    try w.setLease(2, try limited(1, &.{"example.com"}));
-    var run: Running = undefined;
-    var opts = options(&w, 2);
-    opts.shipped_roots = TestRoot.refused;
-    opts.say = TestRoot.say;
-    try run.startWith(&w, opts);
-    defer run.end();
-    try testing.expectEqualStrings(opts.roots, run.r.net.roots);
-    try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &root, "example.com", "example.com")).?);
-    const said = TestRoot.said_buf[0..TestRoot.said_len];
-    try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
-    try run.stop();
+    // Roots that cannot be read: those the last good read of this Mac wrote, whichever computer's
+    // helper it was, and a line in the log. The file of OpenSSL's would bring back a root somebody
+    // marked as never trusted.
+    {
+        try w.setLease(2, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, 2);
+        opts.shipped_roots = TestRoot.refused;
+        opts.say = TestRoot.say;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, "read last") != null);
+        try run.stop();
+    }
+    // With no list ever read, or one that holds no certificate: the file, and the log says what
+    // that gives up.
+    var pb: sys.PathBuf = undefined;
+    const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
+    for ([_]?[]const u8{ null, "not a list" }, 3..) |left, generation| {
+        try sys.unlink(list);
+        if (left) |text| try sys.writeFileAtomic(w.data(), managed.roots_name, text);
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = TestRoot.refused;
+        opts.say = TestRoot.say;
+        TestRoot.said_len = 0;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqualStrings(opts.roots, run.r.net.roots);
+        try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &root, "example.com", "example.com")).?);
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
+        try testing.expect(std.mem.indexOf(u8, said, "never trusted") != null);
+        try run.stop();
+    }
+}
+
+test "the roots macOS ships here load whole in the boundary's own TLS context" {
+    if (!is_darwin) return testing.expectError(error.Unavailable, managed.mac_roots.read(gpa));
+    const tls = @import("boundary").tls;
+    const pem = try managed.mac_roots.read(gpa);
+    defer gpa.free(pem);
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var pb: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&pb, "{s}/{s}", .{ dir.path(), managed.roots_name });
+    try sys.writeFileAtomic(dir.path(), managed.roots_name, pem);
+    var err: [200]u8 = undefined;
+    const ctx = tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult;
+    tls.stls_ctx_free(ctx);
+    // One certificate that does not read refuses the whole list: a list that loads is taken whole.
+    const cut = std.mem.lastIndexOf(u8, pem, "-----END CERTIFICATE-----").? - 200;
+    const broken = try std.mem.concat(gpa, u8, &.{ pem[0..cut], "\n-----END CERTIFICATE-----\n" });
+    defer gpa.free(broken);
+    try sys.writeFileAtomic(dir.path(), managed.roots_name, broken);
+    try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
 }

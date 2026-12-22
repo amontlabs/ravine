@@ -62,8 +62,10 @@ pub const Fd = sys.Fd;
 pub const Gvproxy = net_mod.Gvproxy;
 pub const Net = net_mod.Net;
 
-/// The file of the roots macOS ships, in the computer's folder.
+/// The file of the roots macOS ships as a helper of this Mac read them last, in the data directory.
 pub const roots_name = "roots.pem";
+/// The largest list of roots read back: `mac_roots` gives less.
+const roots_file_max = 2 * mac_roots.roots_max * mac_roots.root_bytes_max;
 /// The report ring's size.
 pub const ring_bytes: usize = 2 * 1024 * 1024;
 /// The guest's root disk as its kernel names it (`new_encode_dev`): virtio-blk's major is given
@@ -356,22 +358,49 @@ pub const Runner = struct {
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
     }
 
-    /// Points the boundary at the roots macOS ships, written whole to `roots.pem` in the computer's
-    /// folder: the boundary reads its roots from a file, once. When they cannot be had, it keeps
-    /// the file of `opts.roots`, which may lack a root the Mac trusts, and the log says so.
+    /// Points the boundary at the roots macOS ships, kept in `roots.pem` in the data directory: the
+    /// boundary reads its roots from a file, once. When they cannot be had, that file still holds
+    /// what the last good read of this Mac gave, with what somebody marked as never trusted left
+    /// out. With no such list, the file of `opts.roots` stands, which knows nothing of those marks
+    /// and may lack a root the Mac trusts. The log says which.
     fn useShippedRoots(r: *Runner) void {
         if (r.opts.shipped_roots == null) return;
+        const path = sys.pathZ(&r.roots_buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return;
         const why: []const u8 = if (r.roots_load) |l| why: {
             r.roots_load = null;
             const pem = l.take(r.opts.shipped_roots_wait_ms) catch |err| break :why @errorName(err);
             defer r.gpa.free(pem);
-            sys.writeFileAtomic(r.dir(), roots_name, pem) catch |err| break :why @errorName(err);
-            r.net.roots = r.pathIn(&r.roots_buf, roots_name) catch |err| break :why @errorName(err);
+            r.keepRoots(path, pem) catch |err| break :why @errorName(err);
+            r.net.roots = path;
             return;
         } else "OutOfMemory";
-        var buf: [512]u8 = undefined;
+        const last = hasCertificate(r.gpa, path);
+        if (last) r.net.roots = path;
+        var buf: [256 + 2 * sys.path_max]u8 = undefined;
         const say = r.opts.say orelse return;
-        say(std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against {s}, which may lack some", .{ why, r.opts.roots }) catch return);
+        say((if (last)
+            std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
+        else
+            std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, r.opts.roots })) catch return);
+    }
+
+    /// Writes `pem` to `path`, unless that is what it holds: the list changes with macOS, and every
+    /// start of every computer reads it.
+    fn keepRoots(r: *Runner, path: [:0]const u8, pem: []const u8) !void {
+        // One that cannot be read is written again.
+        const kept: ?[]u8 = sys.readFileAlloc(r.gpa, path, roots_file_max) catch null;
+        defer if (kept) |k| r.gpa.free(k);
+        if (kept) |k| if (std.mem.eql(u8, k, pem)) return;
+        var dir_buf: sys.PathBuf = undefined;
+        try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}", .{r.opts.data}), roots_name, pem);
+    }
+
+    /// Whether the file at `path` is a list of roots: the boundary would not start on one that holds
+    /// none.
+    fn hasCertificate(gpa: std.mem.Allocator, path: [:0]const u8) bool {
+        const text = sys.readFileAlloc(gpa, path, roots_file_max) catch return false;
+        defer gpa.free(text);
+        return std.mem.indexOf(u8, text, "-----BEGIN CERTIFICATE-----") != null;
     }
 
     /// The link to the engine's recorder, which waits for the engine when it is not there, and

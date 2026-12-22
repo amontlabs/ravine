@@ -69,6 +69,13 @@ pub const registry = [_]Artifact{
         .purpose = "Outside facts and inside reports streamed from helper to engine recorder",
     },
     .{
+        .pattern = "roots.pem",
+        .kind = .internal_state,
+        .writer = "src/helper/runner/managed.zig (mac_roots), at a start on a Mac that read another list",
+        .consumer = "src/helper/boundary/relay.zig (the roots hosts' certificates are checked against)",
+        .purpose = "The roots macOS ships and trusts for TLS servers, as a helper of this Mac read them last",
+    },
+    .{
         .pattern = "ssh/config",
         .kind = .api_consumed,
         .writer = "src/ssh/config.zig via src/drivers/helper.zig",
@@ -193,13 +200,6 @@ pub const registry = [_]Artifact{
         .writer = "src/helper/runner/managed_net.zig",
         .consumer = "src/helper/runner/managed_net.zig",
         .purpose = "Seed of the boundary's authority, so the computer trusts one authority on every start",
-    },
-    .{
-        .pattern = "computers/<id>/roots.pem",
-        .kind = .internal_state,
-        .writer = "src/helper/runner/managed.zig (mac_roots), at each start on a Mac",
-        .consumer = "src/helper/boundary/relay.zig (the roots hosts' certificates are checked against)",
-        .purpose = "The roots macOS ships and trusts for TLS servers, as the helper read them at its start",
     },
     .{
         .pattern = "computers/<id>/opinions.jsonl",
