@@ -1344,32 +1344,32 @@ fn pointsInto(target: []const u8, dir: []const u8) bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Reads a session's lines through one buffer, so that a marker and the lines that came with it are
-/// each handed out. A line longer than the buffer is cut to it, and the rest of it is passed over
-/// before the next is read: its end is never taken for a line of its own.
+/// each handed out. A line longer than `line_max` is cut to it, and is handed out once the rest of it
+/// was read and passed over: the session is still saying it until then, and its end is never taken
+/// for a line of its own.
 const LineReader = struct {
-    buf: [4096]u8 = undefined,
+    /// A line and its end fit, and room is left to read what is passed over.
+    buf: [line_max + 512]u8 = undefined,
     pos: usize = 0,
     len: usize = 0,
-    passing_over: bool = false,
     eof: bool = false,
+
+    const line_max = 4096;
 
     /// The next line, without its end, until the next call; null at the end of the stream.
     fn nextLine(self: *LineReader, fd: sys.Fd) ?[]const u8 {
         while (true) {
             const held = self.buf[self.pos..self.len];
             const end = std.mem.indexOfScalar(u8, held, '\n');
-            const full = end == null and held.len == self.buf.len;
-            if (end != null or full or (self.eof and held.len > 0)) {
+            if (end != null or (self.eof and held.len > 0)) {
                 const line = held[0 .. end orelse held.len];
                 self.pos += line.len + @intFromBool(end != null);
-                const rest_of_line = self.passing_over;
-                self.passing_over = full;
-                if (rest_of_line) continue;
-                return std.mem.trimEnd(u8, line, "\r");
+                return std.mem.trimEnd(u8, line[0..@min(line.len, line_max)], "\r");
             }
             if (self.eof) return null;
-            std.mem.copyForwards(u8, &self.buf, held);
-            self.len = held.len;
+            const kept = held[0..@min(held.len, line_max)];
+            std.mem.copyForwards(u8, &self.buf, kept);
+            self.len = kept.len;
             self.pos = 0;
             const got = sys.readSome(fd, self.buf[self.len..]) catch |err| switch (err) {
                 // A stream that cannot be read says no more.
@@ -2166,6 +2166,48 @@ test "a push whose session takes no more stops at once, after a file as before t
         try testing.expect(push.send_failed);
         try testing.expectEqual(leaves[0] == .runtime, rig.runtime_reported);
     }
+}
+
+test "a push keeps its session's input open while an error line of any length still arrives" {
+    var td = try testdir.make();
+    defer td.remove();
+    var rig: PushRig = undefined;
+    try rig.make(&td, .service, 0);
+    defer rig.remove();
+    const Server = struct {
+        input_ended: bool = false,
+        failed: bool = false,
+
+        /// Says an error whose line does not end until no input came for a while, or it ended.
+        fn run(self: *@This(), fd: sys.Fd) void {
+            defer sys.close(fd);
+            self.say(fd) catch {
+                self.failed = true;
+            };
+        }
+
+        fn say(self: *@This(), fd: sys.Fd) !void {
+            try sys.writeAll(fd, "RAVINE_ERR " ++ @as([5000]u8, @splat('x')));
+            var buf: [4096]u8 = undefined;
+            while (try socket.pollReadable(fd, 200)) {
+                if (try sys.readSome(fd, &buf) > 0) continue;
+                self.input_ended = true;
+                break;
+            }
+            try sys.writeAll(fd, "\n");
+        }
+    };
+    var server: Server = .{};
+    const thread = try std.Thread.spawn(.{}, Server.run, .{ &server, rig.theirs });
+    rig.theirs = -1;
+    var push = rig.push();
+    defer push.deinit();
+    const ran = push.run();
+    thread.join();
+    try ran;
+    try testing.expect(!server.failed);
+    try testing.expect(!server.input_ended);
+    try testing.expectEqual(4096 - "RAVINE_ERR ".len, push.detail.?.len);
 }
 
 test "LineReader drains overlong line until newline so trailing text cannot spoof next marker" {
