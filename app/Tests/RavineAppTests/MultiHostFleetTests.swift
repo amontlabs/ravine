@@ -845,6 +845,37 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// What a computer of a server reaches, and what is copied into it, is of that server: History
+    /// and the notices name it, and this Mac only for this Mac's computers.
+    @Test func aServersHistoryAndNoticesNameTheServerNeverThisMac() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        for (host, engine, place) in [(HostID.local, h.localEngine, "this Mac"), (devbox, remote, "devbox")] {
+            try await h.settle(host, engine, "\(host) live")
+            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host, engine)
+            let id = try #require(engine.currentState.computers.first?.id)
+            try await h.run(.grantService(computer: id, port: 11434, name: "ollama"), on: host, engine)
+            try await h.run(
+                .addServiceRule(computer: id, rule: ServiceRuleText.allCallsRule(port: 11434)), on: host, engine)
+            try await h.run(.revokeService(computer: id, port: 11434), on: host, engine)
+            let store = h.store(host)
+            await store.historySettled()
+            let titles = store.historyEntries.map(\.title)
+            #expect(titles.contains("Let api reach port 11434 on \(place), as ollama"))
+            #expect(titles.contains("Added a rule that allows all calls of port 11434 on \(place) for api"))
+            #expect(titles.contains("Took back port 11434 of \(place) from api"))
+
+            _ = h.fleet.submit(.openPort(computer: id, guestPort: 3000, kind: .forward), on: host)
+            try await h.eventually("the port is being opened") { !engine.runningOps.isEmpty }
+            engine.finishAll(outcome: .failed(.portBusy))
+            try await h.eventually("the failure is said") { !store.toasts.items.isEmpty }
+            #expect(store.toasts.items.last?.message
+                == "This port is already in use on \(host == .local ? "your Mac" : "devbox"). Choose another port.")
+        }
+        await h.cleanUp()
+    }
+
     @Test func remoteWorkspaceCopiesAndDisplaysThisMacsSshCommandNeverTheRemoteHosts() async throws {
         let h = try FleetHarness()
         let remote = h.remote()

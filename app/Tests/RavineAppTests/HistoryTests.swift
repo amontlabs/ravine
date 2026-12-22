@@ -39,10 +39,12 @@ import Testing
         (.operationFinished, ["op": op, "outcome": ["kind": "done"], "computer": c])
     }
 
-    static func build(_ list: [(RavineEventKind, [String: Any])], projection: FakeState? = nil) -> [HistoryEntry] {
+    static func build(
+        _ list: [(RavineEventKind, [String: Any])], projection: FakeState? = nil, host: HostID = .local
+    ) -> [HistoryEntry] {
         let records = events(list)
         let p = projection ?? FakeState(history: h, seq: UInt64(records.count))
-        return HistoryBuilder.build(recordItems: [], liveEvents: records, projection: Wire.projection(p), names: [:]).reversed()
+        return HistoryBuilder.build(recordItems: [], liveEvents: records, projection: Wire.projection(p), names: [:], host: host).reversed()
     }
 
     /// A restore to a later checkpoint is a restore, not a checkpoint taken.

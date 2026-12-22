@@ -1154,9 +1154,9 @@ public final class RavineStore {
             }
         case .refused(let error):
             let notSent = error.code == .handleClosed || error.code == .historyChanged
-            toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
+            toasts.push(notSent ? .warning : .error, host.placed(ended.end.text ?? error.userMessage))
         case .failed(let code):
-            let fallback = ended.end.text ?? UserText.operationFailed(code)
+            let fallback = host.placed(ended.end.text ?? UserText.operationFailed(code))
             let setsUp = ended.kind == .setUpComputer || ended.kind == .setUpComputerWithCopyIn
             if setsUp, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
                 // The engine says there why it has no Linux image, before the setup fails for it.
@@ -1902,6 +1902,7 @@ public final class RavineStore {
 
     // History
     private struct HistoryInputs: Sendable {
+        let host: HostID
         let itemsByComputer: [UInt64: [HistoryBuilder.Item]]
         let engineItems: [HistoryBuilder.Item]
         let liveEvents: [EventRecord]
@@ -1924,6 +1925,7 @@ public final class RavineStore {
     private func startHistoryBuild() {
         let asked = historyAsked, generation = historyGeneration
         let inputs = HistoryInputs(
+            host: host,
             itemsByComputer: recordItemsByComputer, engineItems: engineRecordItems, liveEvents: liveEvents,
             projection: projection, names: observedComputerNames,
             engineRecordWhole: engineRecord.value.map { !$0.mayLackLines } ?? false,
@@ -1953,7 +1955,7 @@ public final class RavineStore {
         if inputs.engineRecordWhole { complete.formUnion(inputs.names.keys) }
         let entries = HistoryBuilder.build(
             recordItems: items, liveEvents: inputs.liveEvents, projection: inputs.projection, names: inputs.names,
-            completeComputers: complete)
+            completeComputers: complete, host: inputs.host)
         var named: [UInt64: String] = [:], secretsAdded = Set<UInt64>(), computersAdded = Set<UInt64>()
         for event in items.lazy.map(\.event) + inputs.liveEvents.lazy.map(\.event) {
             switch event {
