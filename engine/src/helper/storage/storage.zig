@@ -21,6 +21,7 @@ pub const image = @import("image.zig");
 pub const scrub = @import("scrub.zig");
 pub const scrub_files = @import("scrub_files.zig");
 pub const scrub_names = @import("scrub_names.zig");
+pub const scrub_pem = @import("scrub_pem.zig");
 pub const scrub_tokens = @import("scrub_tokens.zig");
 pub const fork = @import("fork.zig");
 pub const observer = @import("observer.zig");
@@ -61,6 +62,7 @@ test {
     _ = scrub;
     _ = scrub_files;
     _ = scrub_names;
+    _ = scrub_pem;
     _ = scrub_tokens;
     _ = fork;
     _ = observer;

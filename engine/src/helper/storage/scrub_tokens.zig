@@ -80,7 +80,7 @@ fn textIn(bytes: []const u8, from: usize, to: usize) usize {
 }
 
 /// The length of the character of two bytes or more that `bytes` starts with, or 0.
-fn wideChar(bytes: []const u8) usize {
+pub fn wideChar(bytes: []const u8) usize {
     if (bytes[0] < 0x80) return 0;
     const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
     return if (len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[0..len])) len else 0;

@@ -25,6 +25,7 @@ const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const names = @import("scrub_names.zig");
+const pem = @import("scrub_pem.zig");
 const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
 
 const StorageIo = io_mod.StorageIo;
@@ -1317,21 +1318,32 @@ fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry)
 /// body's first line.
 const pem_body_look = 128;
 
-/// Whether the `-----BEGIN ` at `i` starts a private key, as a PEM file writes one: on its own
-/// line, `-----BEGIN <label>PRIVATE KEY-----` with a label of capitals, digits, spaces and dashes,
-/// then the end of the line; after any lines of spaces only, a first line of printable ASCII and
+/// Whether the `-----BEGIN ` at `i` starts a private key, of a file whose lines end or on one line.
+pub fn pemStart(window: []const u8, i: usize) bool {
+    const at = headerEnd(window, i) orelse return false;
+    return linesAfter(window, at) or pem.bodyAfter(window, at) != null;
+}
+
+/// The end of the header at `i`, `-----BEGIN <label>PRIVATE KEY-----` with a label of capitals,
+/// digits, spaces and dashes, or null when it is another.
+fn headerEnd(window: []const u8, i: usize) ?usize {
+    const tail = "PRIVATE KEY-----";
+    const label = i + "-----BEGIN ".len;
+    const t = std.mem.indexOfPos(u8, window[0..@min(window.len, i + pem_line)], label, tail) orelse return null;
+    for (window[label..t]) |ch| {
+        if (!std.ascii.isUpper(ch) and !std.ascii.isDigit(ch) and ch != ' ' and ch != '-') return null;
+    }
+    return t + tail.len;
+}
+
+/// Whether the body of a private key follows the header that ends at `header_end`, as a PEM file
+/// writes one: the header has a line of its own; after any lines of spaces only, a first line of printable ASCII and
 /// spaces with something printed, ended by LF or CR LF: no tab, no lone CR, no other control.
 /// Programs and Python's compiled files hold the markers with no key after them: a NUL or a quote
 /// after the header, or binary bytes where the body would be. A key once started is wiped through
 /// its end line whatever its later lines hold.
-pub fn pemStart(window: []const u8, i: usize) bool {
-    const tail = "PRIVATE KEY-----";
-    const label = i + "-----BEGIN ".len;
-    const t = std.mem.indexOfPos(u8, window[0..@min(window.len, i + pem_line)], label, tail) orelse return false;
-    for (window[label..t]) |ch| {
-        if (!std.ascii.isUpper(ch) and !std.ascii.isDigit(ch) and ch != ' ' and ch != '-') return false;
-    }
-    var at = t + tail.len;
+fn linesAfter(window: []const u8, header_end: usize) bool {
+    var at = header_end;
     if (at < window.len and window[at] == '\r') at += 1;
     if (at >= window.len or window[at] != '\n') return false;
     at += 1;
@@ -1480,11 +1492,27 @@ fn wipePemsFrom(window: []u8, starts: usize, pem_at: usize, dirty: []bool, carry
     while (from < starts and !carry.active) {
         const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
         if (i >= starts) break;
-        if (!pemStart(window, i)) {
+        const at = headerEnd(window, i) orelse {
             from = i + begin.len;
             continue;
-        }
+        };
         carry.wiped = 0;
+        if (!linesAfter(window, at)) {
+            const body = pem.bodyAfter(window, at) orelse {
+                from = i + begin.len;
+                continue;
+            };
+            switch (pem.endOf(window, body)) {
+                .at => |end| {
+                    wipe(window, i, end, dirty);
+                    any = true;
+                    from = end;
+                    continue;
+                },
+                .past_window => {},
+                .lost => return error.Pem,
+            }
+        }
         from = try wipePem(window, i, final, dirty, carry);
         any = true;
     }
