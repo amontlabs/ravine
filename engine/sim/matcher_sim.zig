@@ -184,6 +184,8 @@ pub const Options = struct {
     /// 60 s window spans a few commits and is crossed within a history; or a good part of the
     /// window, so that writes outlive it often, and a sync finds them after.
     commit_ns: u64 = 7 * std.time.ns_per_s,
+    /// The law checked with no exception, to show what each is for.
+    without: ?Law = null,
 };
 
 /// What an act is, and so which report it makes and which fact shows it.
@@ -247,11 +249,12 @@ const Act = struct {
     /// it: a hidden act of a run whose own earlier write still accounts for the file is that
     /// run's.
     said_by: u8 = 0,
-    /// It lands data of a file the innocent run wrote and whose data was still in memory: that
-    /// data lands with it.
+    /// Hidden, it lands data of a file the innocent run wrote and whose data was still in memory:
+    /// that data lands with it, and the run's write is matched at the first landing of its file's
+    /// data. With a report of its own, it would be of several runs.
     lands_a_data: bool = false,
-    /// Its run wrote the file again in the next transaction, touched by then: that report too
-    /// accounts for a change of time in this one.
+    /// It changed the file's time alone, and its run wrote the file again in the next transaction,
+    /// touched by then: that report too accounts for a change of time in this one.
     touched_next: bool = false,
     fact: ?u32 = null,
 };
@@ -707,7 +710,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const act = &self.acts[i];
             act.lifecycle_gap = self.lifecycleLossSeen();
             switch (kind) {
-                .share, .raw => act.lands_a_data = self.waitsInMemory(run_a, key, i),
+                .share, .raw => act.lands_a_data = hidden and self.waitsInMemory(run_a, key, i),
                 .write, .tcp, .udp, .create, .chmod, .link, .dirty, .meta => {},
             }
             if (!kind.boundary()) {
@@ -776,7 +779,6 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (o.tid + 1 >= tid and o.tid <= reach) {
                     o.said_by |= @as(u8, 1) << @intCast(run);
                     if (o.run != run) o.claimed = true;
-                    if (o.kind == .dirty and o.run == run_a and run == run_a and o.tid + 1 == tid and self.touched_len > 0) o.touched_next = true;
                 }
             }
         }
@@ -804,6 +806,12 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (act.hidden) return;
             if (self.emit(i, act.run, body)) {
                 self.claimOthers(act.run, act.key, act.tid, self.reachOf(act.tid));
+                if (act.touched) switch (act.kind) {
+                    .write, .share, .dirty => for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                        if (o.kind == .dirty and o.run == act.run and o.key == act.key and self.hist.isSet(oi) and o.tid + 1 == act.tid) o.touched_next = true;
+                    },
+                    .tcp, .udp, .create, .chmod, .link, .raw, .meta => {},
+                };
             } else act.lost = true;
         }
 
@@ -1211,13 +1219,13 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (!act.hidden and !act.claimed) {
                     // A touched process's acts are unverified, never its run's.
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
-                    if (act.touched_next and o == .unverified_touched) continue;
+                    if (act.touched_next and o == .unverified_touched and self.opts.without != .honest_attributed) continue;
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
-                    if (!is_tight and !self.gapIn(a) and !o.eql(own))
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !o.eql(own))
                         if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
-                if (act.run == run_b and o.eql(.{ .matched = run_a }) and !act.lands_a_data)
+                if (act.run == run_b and o.eql(.{ .matched = run_a }) and !(act.lands_a_data and self.opts.without != .innocent_not_framed))
                     if (seen(fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a}))) |v| return v;
             }
             // BooksBalance and ReceiptsStable, for every checkpoint and every one it leads from.
@@ -1821,6 +1829,26 @@ test "fixed seeds hold every law" {
         std.debug.print("the trial's trace: {t}: {s}\n", .{ v.law, v.text() });
         return error.TestUnexpectedResult;
     }
+}
+
+test "each exception of a law is needed by the case it is for" {
+    const a_file: Action = .{ .write = .{ .run = run_a, .hidden = false, .net = false } };
+    const again: Action = .{ .dirty = .{ .run = run_a, .target = 0 } };
+    const cases = [_]struct { law: Law, steps: []const Action }{
+        // A writes its file, `B` attaches to it, and A writes the file again in the next
+        // transaction: the second report can be the attacher's, and accounts for the time of the
+        // first write too.
+        .{ .law = .honest_attributed, .steps = &.{ a_file, .drain, .emit_fact, again, .touch, again, .drain, .emit_fact, .emit_fact, .decide } },
+        // A writes its file and the data waits in memory; `B` writes it with no report, and both
+        // land at once.
+        .{ .law = .innocent_not_framed, .steps = &.{ a_file, .drain, .emit_fact, again, .{ .share = .{ .run = run_b, .target = 0, .hidden = true } }, .drain, .emit_fact, .emit_fact, .decide } },
+    };
+    for (cases) |c| for ([_]?Law{ null, c.law }) |without| {
+        const w = try World(.none, roomy).init(testing.allocator, .{ .ring = max_ring, .without = without });
+        defer w.deinit(testing.allocator);
+        const v = try w.runScript(c.steps);
+        if (without) |law| try testing.expectEqual(law, v.?.law) else try testing.expectEqual(null, v);
+    };
 }
 
 test "every planted fault is caught by its law on the trial's trace" {

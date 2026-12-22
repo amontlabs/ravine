@@ -432,6 +432,8 @@ const Forgotten = struct {
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
     blocks: bool = false,
+    /// There was no room for something of the count, whatever it was.
+    room: bool = false,
     /// The commits a fact was left out of, the first not settled and the last.
     left_out: ?struct { lo: Tid, hi: Tid } = null,
 
@@ -718,6 +720,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// The facts kept, those of a commit not marked yet left out.
         pub fn factsSlice(self: *const Self) []const KeptFact {
             return self.facts[0..self.fact_len];
+        }
+
+        /// Whether everything of count `c` had its room: none was refused, left out or let go for
+        /// want of it.
+        pub fn hadRoom(self: *const Self, c: Count) bool {
+            return !self.forgotten[c].room;
         }
 
         /// The opinion of the fact at `index` among all those given: null while it is not matched
@@ -1041,6 +1049,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (self.report_len == size.reports or (class == .raw and self.raw_len == size.raws)) {
                 // One nothing is held against is no loss.
                 if (class == .plain) return;
+                self.forgotten[r.count].room = true;
                 return error.TooMany;
             }
             const j = self.report_len;
@@ -1172,6 +1181,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Notes the line of a fact there is no room for. It joins the last row of the same source
         /// while no fact was kept between them.
         fn leaveOut(self: *Self, c: Count, line: u64, tid: Tid, disk: bool) void {
+            self.forgotten[c].room = true;
             if (tid > 0) self.leftOut(c, tid);
             if (line == 0) {
                 // No line of it is there to hold an opinion against.
@@ -1243,6 +1253,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const lo = if (was) |h| (if (h.hi > self.settled[c]) @min(h.lo, tid) else tid) else tid;
             const hi = if (was) |h| @max(h.hi, tid) else tid;
             self.forgotten[c].left_out = .{ .lo = lo, .hi = hi };
+            self.forgotten[c].room = true;
             self.files.clear();
             self.files.forgotten_to = hi;
         }
@@ -2870,6 +2881,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .connection or !flags.taken) continue;
                 self.forgotten[self.kept[j].count].socket = true;
+                self.forgotten[self.kept[j].count].room = true;
                 self.leave(j);
             }
             for (0..self.report_len) |jj| {
@@ -2878,6 +2890,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .write or !flags.taken or !self.isExpired(j, s, latest)) continue;
                 self.files.get(self.kept[j].count, self.kept[j].body.write.file).waiting = true;
+                self.forgotten[self.kept[j].count].room = true;
                 self.leave(j);
             }
             var open: u32 = 0;
@@ -2895,6 +2908,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 x.short = true;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
+                self.forgotten[r.count].room = true;
                 open += 1;
             }
             // Then the oldest: what they could have accounted for is a gap from now on.
@@ -2920,6 +2934,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 }
                 try self.settle(j, .{ .none = .kernel_gap });
                 self.flags[j].leaving = true;
+                self.forgotten[r.count].room = true;
                 open += 1;
             }
         }
