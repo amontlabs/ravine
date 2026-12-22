@@ -130,6 +130,11 @@ pub const Detector = struct {
         return d.un.pending() or d.det.pending();
     }
 
+    /// How many bytes of the view at its end could be.
+    pub fn waiting(d: *const Detector) u64 {
+        return d.det.waiting() + @intFromBool(d.un.pending());
+    }
+
     /// Whether anything was found in the view. A detector of hex passes over what no pair of digits
     /// is near, so it may leave out a value written as it is, which the search of the text finds.
     pub fn foundAny(d: *const Detector) bool {

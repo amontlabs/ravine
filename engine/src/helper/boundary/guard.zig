@@ -131,6 +131,27 @@ pub const SecretDetectors = struct {
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
+    /// Forgets what was found, and goes on.
+    pub fn forgetFound(d: *SecretDetectors) void {
+        d.det.found = .{};
+        d.raw.found = .{};
+        for ([_]*escaped.Detector{ &d.esc, &d.esc2, &d.hex, &d.hex_odd, &d.wide[0], &d.wide[1], &d.left }) |e| {
+            e.found_any = false;
+            e.found_escaped = false;
+        }
+    }
+
+    /// How many characters at the end of what was read could be the start of a value, as the
+    /// search that finds the most of them reads it.
+    pub fn waiting(d: *const SecretDetectors) u64 {
+        var most = @max(d.det.waiting(), d.raw.waiting());
+        for ([_]*const escaped.Detector{ &d.esc, &d.esc2, &d.hex, &d.hex_odd }) |e| most = @max(most, e.waiting());
+        if (d.wide_active) for (&d.wide) |*w| {
+            most = @max(most, w.waiting());
+        };
+        return if (d.left_active) @max(most, d.left.waiting()) else most;
+    }
+
     pub fn pending(d: *const SecretDetectors) bool {
         if (d.wide_active) for (&d.wide) |*w| if (w.pending()) return true;
         if (d.left_active and d.left.pending()) return true;
@@ -144,10 +165,10 @@ pub const Guard = struct {
     detectors: SecretDetectors,
     scratch: []u8,
     cut: Cut = .none,
-    /// Whether the reply is a stream of events. One that ended goes on at once, whatever the
-    /// next could make of its last bytes: its program would wait for the rest of it for as long
-    /// as the host sends nothing more. The search goes on over it: a value that ends in what
-    /// comes next still cuts the reply.
+    /// Whether the reply is a stream of events. One that ended goes on at once, unless more than
+    /// `redact.let_go_max` characters at its end could be the start of a value: its program would
+    /// wait for the rest of it for as long as the host sends nothing more. The search goes on over
+    /// it: a value that ends in what comes next still cuts the reply.
     events: bool = false,
     /// The last bytes decoded.
     end: [4]u8 = @splat(0),
@@ -213,7 +234,7 @@ pub const Guard = struct {
 
     pub fn verdict(g: *const Guard) Verdict {
         if (g.isCut()) return .cut;
-        if (g.events and redact.endsEventText(&g.end)) return .forward;
+        if (g.events and redact.endsEventText(&g.end) and g.detectors.waiting() <= redact.let_go_max) return .forward;
         return if (g.detectors.pending()) .hold else .forward;
     }
 

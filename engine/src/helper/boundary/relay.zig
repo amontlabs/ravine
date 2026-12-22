@@ -1879,7 +1879,7 @@ const Flow = struct {
                 },
                 .ending => {
                     if (w.frames) |f| {
-                        f.finish();
+                        try f.finish();
                         if (w.pending().len > 0) continue;
                     }
                     if (half_close) _ = c.shutdown(w.to.fd, c.SHUT.WR);
@@ -2009,6 +2009,15 @@ const HostFrames = struct {
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
     comp_detectors: ?guard.SecretDetectors = null,
+    /// `comp_held` holds whole messages, whose end could be the start of a value: they go on once
+    /// what comes next shows that it is none.
+    comp_waits: bool = false,
+    /// How the last message came. A value may be cut over messages of which only some are
+    /// compressed: the search of each kind is given what the other kind's messages held before it
+    /// goes on. `missed` is the end of that, of `missed_total` bytes.
+    last_kind: enum { none, as_it_is, compressed } = .none,
+    missed: [512]u8 = undefined,
+    missed_total: usize = 0,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
@@ -2016,6 +2025,7 @@ const HostFrames = struct {
         f: *HostFrames,
         pub fn plain(s: *CompSink, bytes: []const u8) void {
             if (s.f.comp_detectors) |*d| d.feedPlain(bytes);
+            s.f.noteText(bytes);
         }
     };
 
@@ -2034,7 +2044,63 @@ const HostFrames = struct {
         f.comp_dec = null;
         if (f.comp_detectors) |*d| d.deinit(f.gpa);
         f.comp_detectors = null;
+        std.crypto.secureZero(u8, &f.missed);
     }
+
+    /// Keeps what a message of the last kind held for the search of the other kind.
+    fn noteText(f: *HostFrames, bytes: []const u8) void {
+        if (f.set == null) return;
+        const room = &f.missed;
+        const take = @min(bytes.len, room.len);
+        const had = f.missedText().len;
+        const keep = @min(had, room.len - take);
+        std.mem.copyForwards(u8, room[0..keep], room[had - keep .. had]);
+        @memcpy(room[keep..][0..take], bytes[bytes.len - take ..]);
+        f.missed_total += bytes.len;
+    }
+
+    fn missedText(f: *const HostFrames) []const u8 {
+        return f.missed[0..@min(f.missed_total, f.missed.len)];
+    }
+
+    /// A message starts that is compressed.
+    fn turnToCompressed(f: *HostFrames) FeedError!void {
+        try f.ensureComp();
+        if (f.last_kind == .compressed) return;
+        f.last_kind = .compressed;
+        defer f.missed_total = 0;
+        const d = if (f.comp_detectors) |*d| d else return;
+        if (f.missed_total > f.missed.len) d.reset();
+        d.feedPlain(f.missedText());
+        // What those messages held was replaced in them.
+        d.forgetFound();
+    }
+
+    /// A message starts that came as it is.
+    fn turnToPlain(f: *HostFrames) FeedError!void {
+        if (f.last_kind == .as_it_is) return;
+        f.last_kind = .as_it_is;
+        defer f.missed_total = 0;
+        const r = f.r orelse return;
+        const text = f.missedText();
+        const wire = f.comp_held.items;
+        const waits = f.comp_waits;
+        if (waits) {
+            // It goes before what comes now, once that shows it holds no value. One larger than
+            // what is held here, or a value longer than what is kept of its text, is not.
+            if (f.comp_detectors) |*d| if (f.missed_total > text.len and d.waiting() > text.len) return error.HeldTooMuch;
+            if (r.buf.len - r.len < wire.len + after_apart) try f.drainIntoPlain(r);
+            if (r.buf.len - r.len < wire.len + after_apart) return error.HeldTooMuch;
+        }
+        if (f.missed_total > f.missed.len) r.restart();
+        if (waits) try r.framing(wire);
+        try r.apart(text, wire.len, waits);
+        if (waits) f.dropHeld();
+    }
+
+    /// How much of what follows a compressed message that waits is given to the search at first:
+    /// more than shows whether it holds a value. What waits is then sent, which makes room.
+    const after_apart = 2048;
 
     fn ensureComp(f: *HostFrames) (decode.Error || error{OutOfMemory})!void {
         if (f.comp_scratch == null) f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
@@ -2042,10 +2108,6 @@ const HostFrames = struct {
         if (f.set) |set| {
             if (f.comp_detectors == null) f.comp_detectors = try guard.SecretDetectors.init(f.gpa, set);
         }
-    }
-
-    fn resetCompDetectors(f: *HostFrames) void {
-        if (f.comp_detectors) |*d| d.reset();
     }
 
     /// Refuses the compressed message under way once a value was found in it: none of the bytes
@@ -2063,6 +2125,7 @@ const HostFrames = struct {
         if (f.comp_held.capacity > read_max) f.comp_held.clearAndFree(f.gpa) else f.comp_held.clearRetainingCapacity();
         f.comp_share.drop();
         f.comp_active = false;
+        f.comp_waits = false;
     }
 
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
@@ -2107,15 +2170,21 @@ const HostFrames = struct {
         if (f.comp_dec) |*d| {
             try d.endMessage(sc, &sink);
         }
-        if (f.comp_detectors) |*d| d.finish();
         try f.refuseFound();
-        try f.emitCompressed(f.comp_held.items);
-        f.dropHeld();
-        f.resetCompDetectors();
+        f.comp_active = false;
+        f.comp_waits = true;
+        if ((if (f.comp_detectors) |*d| d.waiting() else 0) <= redact.let_go_max) try f.passCompressed();
         if (f.server_no_context_takeover) {
             if (f.comp_dec) |*d| d.deinit();
             f.comp_dec = null;
         }
+    }
+
+    /// The whole compressed messages held go on, after what was held before them.
+    fn passCompressed(f: *HostFrames) FeedError!void {
+        if (f.r) |r| r.passOn();
+        try f.emitCompressed(f.comp_held.items);
+        f.dropHeld();
     }
 
     fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
@@ -2134,13 +2203,13 @@ const HostFrames = struct {
                         if (seg.end) try f.controlDone();
                     } else if (seg.compressed) {
                         if (!f.comp_active) {
-                            f.resetCompDetectors();
-                            try f.ensureComp();
+                            try f.turnToCompressed();
                             f.comp_active = true;
                         }
                         try f.holdBytes(h);
                         if (seg.message_end) try f.finishCompressed();
                     } else {
+                        try f.turnToPlain();
                         try f.emitFraming(h);
                         if (seg.message_end) f.messageDone();
                     }
@@ -2155,7 +2224,17 @@ const HostFrames = struct {
                         try f.refuseFound();
                         if (seg.message_end) try f.finishCompressed();
                     } else if (f.r) |r| {
-                        try r.content(b);
+                        f.noteText(b);
+                        var left = b;
+                        if (r.holdsApart()) {
+                            const n = @min(b.len, after_apart / 2);
+                            try r.content(b[0..n]);
+                            left = b[n..];
+                            // The value starts in a compressed message that waits: neither goes on.
+                            if (r.crossed) return error.ValueInCompressedFrame;
+                            if (left.len > 0) try f.drainIntoPlain(r);
+                        }
+                        try r.content(left);
                         if (seg.message_end) f.messageDone();
                     } else {
                         try f.plain_out.appendSlice(f.gpa, b);
@@ -2181,7 +2260,7 @@ const HostFrames = struct {
         if (f.set) |set| {
             try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});
         }
-        if (f.comp_active) {
+        if (f.comp_active or f.comp_waits) {
             try f.holdBytes(f.control[0..f.control_len]);
         } else {
             try f.emitFraming(f.control[0..f.control_len]);
@@ -2214,7 +2293,12 @@ const HostFrames = struct {
     }
 
     /// Nothing more comes from the host: what the search held back goes too.
-    fn finish(f: *HostFrames) void {
+    fn finish(f: *HostFrames) FeedError!void {
+        if (f.comp_waits) {
+            if (f.comp_detectors) |*d| d.finish();
+            try f.refuseFound();
+            try f.passCompressed();
+        }
         if (f.r) |r| r.finish();
     }
 };
@@ -7581,7 +7665,10 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
                     };
                     w.frames.wrote(ready.len, null);
                 }
-                w.frames.finish();
+                w.frames.finish() catch |e| {
+                    w.err = e;
+                    return;
+                };
             }
             _ = c.shutdown(w.client.fd, c.SHUT.WR);
         }
@@ -7976,10 +8063,10 @@ test "a WebSocket message and an event of a stream reach the program whole at on
             try expectNext(t.program, frame.items);
         }
         // The value cut over two messages: what is left of it in the second is replaced.
-        try t.host.write("\x81\x06VAL-k-");
-        try expectNext(t.program, "\x81\x06VAL-k-");
-        try t.host.write("\x81\x110123456789abcdef.");
-        try expectNext(t.program, "\x81\x11" ++ "****************.");
+        try t.host.write("\x81\x05VAL-k");
+        try expectNext(t.program, "\x81\x05VAL-k");
+        try t.host.write("\x81\x12-0123456789abcdef.");
+        try expectNext(t.program, "\x81\x12" ++ "*****************.");
     }
     {
         const t = try TestConn.open(h, "api.example.com");
@@ -7996,6 +8083,176 @@ test "a WebSocket message and an event of a stream reach the program whole at on
             try expectNext(t.program, chunk);
         }
     }
+}
+
+/// `reads_with_secret`, only a whole value being removed.
+const reads_with_secret_whole =
+    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","removal":"whole","secrets":[
+++ secret_k ++ "]}";
+
+test "more than a few characters of a value wait at the end of a message for what comes next" {
+    const Case = struct { first: []const u8, second: []const u8, both: []const u8 };
+    for ([_][]const u8{ reads_with_secret, reads_with_secret_whole }) |policy_text| for ([_]Case{
+        .{ .first = "VAL-k-01234", .second = "56789abcdef.", .both = "\x81\x0b***********" ++ "\x81\x0c***********." },
+        .{ .first = "VAL-k-0123456789abcde", .second = "f.", .both = "\x81\x15*********************" ++ "\x81\x02*." },
+        .{ .first = "see VAL-k-0", .second = "thing else", .both = "\x81\x0bsee VAL-k-0" ++ "\x81\x0athing else" },
+    }) |case| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(testing.allocator);
+        try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, case.first);
+        try t.host.write(frame.items);
+        // Its head, and what comes before the value, may be there already.
+        var buf: [256]u8 = undefined;
+        const before = std.mem.find(u8, case.both, "VAL") orelse 2;
+        try expectNext(t.program, case.both[0..before]);
+        var pfd = [1]c.pollfd{.{ .fd = t.program.fd, .events = c.POLL.IN, .revents = 0 }};
+        // What comes of the value meanwhile was replaced.
+        var n: usize = if (c.poll(&pfd, 1, 50) > 0) try t.program.readSome(&buf) else 0;
+        try testing.expect(std.mem.allEqual(u8, buf[0..n], '*'));
+        frame.clearRetainingCapacity();
+        try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, case.second);
+        try t.host.write(frame.items);
+        while (n < case.both.len - before) {
+            const k = try t.program.readSome(buf[n .. case.both.len - before]);
+            if (k == 0) break;
+            n += k;
+        }
+        try testing.expectEqualStrings(case.both[before..], buf[0..n]);
+    };
+}
+
+test "more than a few characters of a value wait at the end of an event for what comes next" {
+    for ([_][]const u8{ "identity", "gzip" }) |coding| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [4096]u8 = undefined;
+        try t.program.write(request_k);
+        _ = try t.host.message(&buf);
+        const coded = std.mem.eql(u8, coding, "gzip");
+        const head = try std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: {s}\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{ coding, if (coded) "a\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n" else "" });
+        try t.host.write(head);
+        try expectNext(t.program, head);
+        const texts = [_][]const u8{ "data: VAL-k-01234\n\n", "data: 56789abcdef\n\n" };
+        for (texts, 0..) |event, i| {
+            const chunk = if (coded)
+                try std.fmt.bufPrint(&buf, "{x}\r\n\x00{c}\x00{c}\xff{s}\r\n", .{ event.len + 5, @as(u8, @intCast(event.len)), ~@as(u8, @intCast(event.len)), event })
+            else
+                try std.fmt.bufPrint(&buf, "{x}\r\n{s}\r\n", .{ event.len, event });
+            try t.host.write(chunk);
+            if (i == 1) break;
+            var got: [256]u8 = undefined;
+            var pfd = [1]c.pollfd{.{ .fd = t.program.fd, .events = c.POLL.IN, .revents = 0 }};
+            const n = if (c.poll(&pfd, 1, 50) > 0) try t.program.readSome(&got) else 0;
+            try testing.expect(std.mem.find(u8, got[0..n], "V") == null);
+        }
+        if (coded) {
+            // It cannot be changed: the reply ends.
+            try testing.expect(try t.program.ended());
+        } else {
+            const rest = "***********\n\n\r\n13\r\n*****************\n\n\r\n";
+            var got: [256]u8 = undefined;
+            var n: usize = 0;
+            while (!std.mem.endsWith(u8, got[0..n], rest)) n += try t.program.readSome(got[n..]);
+        }
+    }
+}
+
+test "a value cut over messages, compressed and not, never reaches the program" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x8e55a6e);
+    const rnd = prng.random();
+    var cut_short: usize = 0;
+    var replaced: usize = 0;
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        var red = try redact.Redactor.init(gpa, &set, read_max);
+        defer red.deinit(gpa);
+        for (0..3000) |_| {
+            red.reset();
+            var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+            defer frames.deinit();
+            // The text of all messages, and where each byte of it is in what the host sends.
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            for (0..rnd.uintLessThan(usize, 30)) |_| try text.append(gpa, "VAL-k0123 xyz"[rnd.uintLessThan(usize, 13)]);
+            const at = text.items.len;
+            try text.appendSlice(gpa, value);
+            const planted = rnd.uintLessThan(u8, 4) != 0;
+            // Without its last characters it is no value, and all of it goes on.
+            if (!planted) text.shrinkRetainingCapacity(at + 11);
+            const after = rnd.uintLessThan(usize, 40);
+            for (0..after) |_| try text.append(gpa, "xyz .,\n"[rnd.uintLessThan(usize, 7)]);
+            const places = try gpa.alloc(usize, text.items.len);
+            defer gpa.free(places);
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(gpa);
+            var from: usize = 0;
+            var failed = false;
+            while (from < text.items.len) {
+                const n = @min(text.items.len - from, if (rnd.uintLessThan(u8, 9) == 0) 1 + rnd.uintLessThan(usize, 60) else 1 + rnd.uintLessThan(usize, 14));
+                const start = wire.items.len;
+                const compressed = rnd.boolean();
+                if (compressed) try compressedMessage(&wire, text.items[from..][0..n], .text, true, null) else try ws.writeFrame(&wire, gpa, .text, true, false, null, text.items[from..][0..n]);
+                const first = wire.items.len - n - @as(usize, @intFromBool(compressed));
+                for (0..n) |i| places[from + i] = first + i;
+                from += n;
+                if (rnd.uintLessThan(u8, 6) == 0) try ws.writeFrame(&wire, gpa, .ping, true, false, null, "p");
+                frames.feed(wire.items[start..]) catch |err| {
+                    try testing.expectEqual(error.ValueInCompressedFrame, err);
+                    failed = true;
+                    break;
+                };
+                while (frames.outgoing().len > 0) {
+                    const out = frames.outgoing();
+                    try got.appendSlice(gpa, out);
+                    frames.wrote(out.len, null);
+                }
+                // What the program has of the value at any moment: a few characters at most.
+                if (!planted) continue;
+                var known: usize = 0;
+                for (places[at..@max(at, @min(from, at + value.len))], 0..) |p, i| {
+                    if (p < got.items.len and got.items[p] == value[i]) known += 1;
+                }
+                try testing.expect(known <= 5);
+            }
+            if (!failed) {
+                frames.finish() catch |err| {
+                    try testing.expectEqual(error.ValueInCompressedFrame, err);
+                    failed = true;
+                };
+            }
+            if (failed) {
+                try testing.expect(planted);
+                cut_short += 1;
+                continue;
+            }
+            while (frames.outgoing().len > 0) {
+                const out = frames.outgoing();
+                try got.appendSlice(gpa, out);
+                frames.wrote(out.len, null);
+            }
+            try testing.expectEqual(wire.items.len, got.items.len);
+            if (planted) {
+                replaced += 1;
+                for (places[at..][0..value.len], value, 0..) |p, ch, i| try testing.expect(i < 5 or got.items[p] != ch);
+            } else {
+                try testing.expectEqualStrings(wire.items, got.items);
+            }
+        }
+    }
+    try testing.expect(cut_short > 500 and replaced > 100);
 }
 
 /// Reads exactly `want` from `p`, which has to come within 5 s, without more being sent.

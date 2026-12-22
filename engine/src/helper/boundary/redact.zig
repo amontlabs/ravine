@@ -9,8 +9,8 @@
 //! The `Redactor` holds back the bytes a match could still cover: those at the end that could
 //! start one, 11 at most when any 12 bytes in a row count, and the whole of a value being compared
 //! when only whole values count. Everything before is handed on at once. Where a host ends what a
-//! program acts on, a message or an event, nothing is held (`Redactor.letGo`): the program would
-//! wait for the rest of it for as long as the host sends nothing more.
+//! program acts on, a message or an event, a few such bytes go on too (`Redactor.letGo`): the
+//! program would wait for the rest of it for as long as the host sends nothing more.
 //!
 //! The `Detector` is the same search over bytes that are not forwarded themselves: the decoded
 //! copy of a compressed reply, or the body of a request, where placeholders are looked for.
@@ -93,7 +93,9 @@ pub const Removals = struct {
 };
 
 /// A run of held content bytes: where it starts in the content, and where it lies in the buffer.
-const Extent = struct { at: u64, off: u32, len: u32 };
+/// One that is `apart` is not in the buffer (`Redactor.apart`): what is there from `off` on waits
+/// for it.
+const Extent = struct { at: u64, off: u32, len: u32, apart: bool = false };
 
 /// What a search for `set` needs of a view of hex.
 pub fn nearOf(set: *const Set) unescape.Near {
@@ -140,6 +142,16 @@ fn mayStartAt(m: *const match.Matcher) u64 {
     return from;
 }
 
+/// How many characters that could be the start of a value go on with the message or the event they
+/// end. Nearly every one ends with fewer. A program that is given 11 of a value guesses the next
+/// one, and sees by what is replaced whether it did (`secret-values-v2`): it is never given so many.
+pub const let_go_max = 5;
+
+/// How many bytes at the end of what `m` was given a match not yet whole may cover.
+fn waitingOf(m: *const match.Matcher) u64 {
+    return m.total - mayStartAt(m);
+}
+
 /// Whether `text` ends with an empty line, which ends an event of a stream.
 pub fn endsEventText(text: []const u8) bool {
     return std.mem.endsWith(u8, text, "\n\n") or std.mem.endsWith(u8, text, "\r\n\r\n") or std.mem.endsWith(u8, text, "\r\r");
@@ -178,6 +190,8 @@ pub const Redactor = struct {
     removals: Removals = .{},
     /// Content before this position went on though a match could still cover it (`letGo`).
     let_go: u64 = 0,
+    /// A match covers content that waits and is not in `buf` (`apart`): it cannot be replaced.
+    crossed: bool = false,
     /// A byte the matcher named was no longer held, and was not let go. `release` keeps every
     /// byte a match can reach, so this does not happen; if it did, the reply is cut.
     lost: bool = false,
@@ -403,6 +417,7 @@ pub const Redactor = struct {
         r.finished = false;
         r.removals = .{};
         r.let_go = 0;
+        r.crossed = false;
         r.lost = false;
     }
 
@@ -421,13 +436,56 @@ pub const Redactor = struct {
         @memcpy(r.buf[r.len..][0..bytes.len], bytes);
         r.len += bytes.len;
         const at = r.m.total;
-        if (r.n_ext > 0 and r.extents[r.n_ext - 1].off + r.extents[r.n_ext - 1].len == off) {
+        const last: ?*const Extent = if (r.n_ext > 0) &r.extents[r.n_ext - 1] else null;
+        if (if (last) |e| !e.apart and e.off + e.len == off else false) {
             r.extents[r.n_ext - 1].len += @intCast(bytes.len);
         } else {
             if (r.n_ext == r.extents.len) return error.HeldTooMuch;
             r.extents[r.n_ext] = .{ .at = at, .off = off, .len = @intCast(bytes.len) };
             r.n_ext += 1;
         }
+        try r.search(bytes);
+    }
+
+    /// Takes content that reaches the program in another way, in the last `wire` bytes given to
+    /// `framing` when it `waits`: they are then held as long as a match may cover the content.
+    /// `crossed` says that one does. A match may start in it and end in what comes next.
+    pub fn apart(r: *Redactor, bytes: []const u8, wire: usize, waits: bool) Error!void {
+        if (bytes.len == 0) return;
+        r.let_go = r.m.total + bytes.len;
+        if (waits) {
+            if (r.n_ext == r.extents.len) return error.HeldTooMuch;
+            r.extents[r.n_ext] = .{ .at = r.m.total, .off = @intCast(r.len - wire), .len = @intCast(bytes.len), .apart = true };
+            r.n_ext += 1;
+        }
+        try r.search(bytes);
+    }
+
+    /// Forgets every match under way, and lets go of all that is held: what comes next does not
+    /// follow what came.
+    pub fn restart(r: *Redactor) void {
+        r.passOn();
+        breakOff(&r.m);
+        for (&r.views, 0..) |*v, vi| {
+            if (!r.isActive(vi)) continue;
+            var f: ViewFeed = .{ .r = r, .v = v };
+            v.un.finish(&f);
+            r.flushView(v);
+            breakOff(&v.vm);
+            v.un = .{ .opts = v.un.opts, .start = r.m.total };
+        }
+    }
+
+    /// Whether content that is not in `buf` waits.
+    pub fn holdsApart(r: *const Redactor) bool {
+        return for (r.extents[0..r.n_ext]) |e| {
+            if (e.apart) break true;
+        } else false;
+    }
+
+    /// Searches the next bytes of content.
+    fn search(r: *Redactor, bytes: []const u8) Error!void {
+        const at = r.m.total;
         // The search reads the bytes as they came; the changes go to the copy in `buf`.
         r.piece = bytes;
         r.piece_at = at;
@@ -471,10 +529,26 @@ pub const Redactor = struct {
         return r.recent[r.recent_len - @as(usize, @intCast(back))];
     }
 
+    /// How many characters at the end of the content could be the start of a value, as the search
+    /// that finds the most of them reads it.
+    pub fn waiting(r: *const Redactor) u64 {
+        var most = waitingOf(&r.m);
+        for (&r.views, 0..) |*v, vi| {
+            if (r.isActive(vi)) most = @max(most, waitingOf(&v.vm) + @intFromBool(v.un.pending()));
+        }
+        return most;
+    }
+
     /// The host ended what a program acts on, a message or an event: what is held of it goes on
-    /// now. The search goes on over it all the same: a match that started in what went and ends
-    /// in what comes next has the rest of it replaced.
+    /// now, unless more than `let_go_max` characters of it could be the start of a value. The
+    /// search goes on over it all the same: a match that started in what went and ends in what
+    /// comes next has the rest of it replaced.
     pub fn letGo(r: *Redactor) void {
+        if (r.waiting() <= let_go_max) r.passOn();
+    }
+
+    /// Lets go of all that is held.
+    pub fn passOn(r: *Redactor) void {
         r.let_go = r.m.total;
         r.n_ext = 0;
     }
@@ -540,7 +614,7 @@ pub const Redactor = struct {
                 if (e.at < from) {
                     const cut: u32 = @intCast(from - e.at);
                     e.at += cut;
-                    e.off += cut;
+                    if (!e.apart) e.off += cut;
                     e.len -= cut;
                 }
                 break;
@@ -581,6 +655,10 @@ pub const Redactor = struct {
         while (i > 0) {
             i -= 1;
             const e = r.extents[i];
+            if (e.apart) {
+                if (at >= e.at and at < e.at + e.len) r.crossed = true;
+                continue;
+            }
             if (at >= e.at and at < e.at + e.len) return &r.buf[e.off + @as(usize, @intCast(at - e.at))];
         }
         return null;
@@ -674,6 +752,11 @@ pub const Detector = struct {
     /// Whether what was read so far ends with what could be the start of a match.
     pub fn pending(d: *const Detector) bool {
         return d.m.pending();
+    }
+
+    /// How many bytes at its end could be.
+    pub fn waiting(d: *const Detector) u64 {
+        return waitingOf(&d.m);
     }
 
     pub fn mask(d: *Detector, at: u64, form: u32, offset: u32, len: u32) void {
