@@ -1181,25 +1181,55 @@ fn jwField(jw: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Wri
     try jw.write(value);
 }
 
-/// `jwField` for a name of the computer's: any bytes but `/` and zero, which JSON holds only when
-/// they are UTF-8. Each byte that is no part of a character is written as U+FFFD, as every writer
-/// of the record's text does, so the name is still a string its readers look for.
-fn jwName(jw: *std.json.Stringify, field: []const u8, value: []const u8) std.Io.Writer.Error!void {
+/// The most bytes of a line one name of the computer's takes, as JSON writes it: two of them, with
+/// everything else a line says, fit `line_max`, and so does the longest path the observer gives,
+/// unless many of its bytes take several each.
+const name_json_max = 7 * 1024;
+
+/// `jwField` for a name of the computer's: any bytes but zero, which JSON holds only when they are
+/// UTF-8 (`Text`). One too long is cut, and the line says so in `<field>_cut`, with its length in
+/// `<field>_bytes`, as the boundary's `request` line says it of a path.
+fn jwName(jw: *std.json.Stringify, comptime field: []const u8, value: []const u8) std.Io.Writer.Error!void {
     try jw.objectField(field);
-    try jwText(jw, value);
+    var room: usize = name_json_max;
+    if (try jwText(jw, value, &room)) return;
+    try jwField(jw, field ++ "_cut", true);
+    try jwField(jw, field ++ "_bytes", value.len);
 }
 
-fn jwText(jw: *std.json.Stringify, value: []const u8) std.Io.Writer.Error!void {
-    if (std.unicode.utf8ValidateSlice(value)) return jw.write(value);
+/// Writes `value` as a JSON string of at most `room` bytes between its quotes, which it takes from
+/// `room`; false when it was cut. A text that is not UTF-8 has each byte that is no part of a
+/// character written `\xNN`, and its backslashes `\\`, as the decoders write a program's text:
+/// two names that differ stay two names.
+fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Writer.Error!bool {
+    const whole = std.unicode.utf8ValidateSlice(value);
+    // No byte takes more than six.
+    if (whole and value.len * 6 <= room.*) {
+        // Every line is written in memory: what the string took is what the writer moved by.
+        const before = jw.writer.end;
+        try jw.write(value);
+        room.* -|= jw.writer.end - before;
+        return true;
+    }
     try jw.beginWriteRaw();
     defer jw.endWriteRaw();
     try jw.writer.writeByte('"');
     var it: io.printable.Iterator = .{ .bytes = value };
-    while (it.next()) |item| switch (item) {
-        .byte => try jw.writer.writeAll("\u{fffd}"),
-        .char => |ch| try std.json.Stringify.encodeJsonStringChars(ch.bytes, jw.options, jw.writer),
-    };
+    const fits = while (it.next()) |item| {
+        var buf: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        switch (item) {
+            .byte => |b| try w.print("\\\\x{x:0>2}", .{b}),
+            .char => |ch| if (!whole and ch.cp == '\\') {
+                try w.writeAll("\\\\\\\\");
+            } else try std.json.Stringify.encodeJsonStringChars(ch.bytes, jw.options, &w),
+        }
+        if (w.end > room.*) break false;
+        room.* -= w.end;
+        try jw.writer.writeAll(w.buffered());
+    } else true;
     try jw.writer.writeByte('"');
+    return fits;
 }
 
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8) std.Io.Writer.Error!void {
@@ -1295,8 +1325,18 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jw.objectField("argv");
                 try jw.beginArray();
                 var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
-                while (parts.next()) |a| try jwText(jw, a);
+                var room: usize = 2 * name_json_max;
+                const fits = while (parts.next()) |a| {
+                    // The quotes and the comma of each count too: a program may have thousands.
+                    if (room < 3) break false;
+                    room -= 3;
+                    if (!try jwText(jw, a, &room)) break false;
+                } else true;
                 try jw.endArray();
+                if (!fits) {
+                    try jwField(jw, "argv_cut", true);
+                    try jwField(jw, "argv_bytes", r.text.len);
+                }
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
             .ptrace, .memwrite => try jwField(jw, "target", r.tid),
@@ -1667,14 +1707,93 @@ test "the kernel's records read as process, file and connection reports" {
     try testing.expect(kernelLine(&out, &r) == null);
 }
 
-test "a kernel record too long for a line is a gap, never a line lost unsaid" {
+test "a name that is not UTF-8 is still a name, each byte that is no character written as \\xNN" {
+    var out: [1024]u8 = undefined;
+    const raw = "caf\xe9 \"\\\xe2\x82.txt";
+    var w: std.Io.Writer = .fixed(&out);
+    var jw: std.json.Stringify = .{ .writer = &w };
+    var p: [64]u8 = undefined;
+    try writeFileChange(&jw, 9, &.{ .op = .create }, false, try std.fmt.bufPrint(&p, "/{s}", .{raw}), null);
+    try testing.expectEqualStrings(
+        \\{"op":"create","path":"/caf\\xe9 \"\\\\\\xe2\\x82.txt","commit":9,"size":0,"mode":0,"metadata":false,"checksum_unchecked":false}
+    , w.buffered());
+    // A name that is UTF-8 is written as it is, a backslash in it too.
+    try testing.expectEqualStrings(
+        \\{"path":"/a\\xe9 é"}
+    , blk: {
+        w = .fixed(&out);
+        jw = .{ .writer = &w };
+        try jw.beginObject();
+        try jwName(&jw, "path", "/a\\xe9 \u{e9}");
+        try jw.endObject();
+        break :blk w.buffered();
+    });
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "rm\x00caf\xe9\x00", .text_whole = true, .passed_over_before = 0 };
+    var m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\\\\xe9\"]") != null);
+    r.kind = .unlink;
+    r.text = "caf\xe9";
+    m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\\\\xe9\"") != null);
+}
+
+test "a path or arguments no line can hold are cut and said to be, never a line lost" {
+    const out = try testing.allocator.alloc(u8, line_max);
+    defer testing.allocator.free(out);
+    // As long as the observer gives one, each byte the longest JSON makes of any: a rename's two.
+    var path: [observer.path_max + 256]u8 = undefined;
+    for ([_]u8{ 0x01, 0xff }) |b| {
+        @memset(&path, b);
+        path[0] = '/';
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        const fact: types.FileFact = .{ .op = .rename, .file = .{ .dev = 1, .ino = std.math.maxInt(u32), .gen = 1 }, .size = std.math.maxInt(u40), .range_count = 4 };
+        try writeFileChange(&jw, 7, &fact, false, &path, &path);
+        const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+        defer got.deinit();
+        const o = got.value.object;
+        for ([_][]const u8{ "path", "old_path" }, [_][]const u8{ "path_cut", "old_path_cut" }, [_][]const u8{ "path_bytes", "old_path_bytes" }) |name, cut, bytes| {
+            try testing.expect(o.get(name).?.string.len > 1000);
+            try testing.expect(o.get(cut).?.bool);
+            try testing.expectEqual(@as(i64, path.len), o.get(bytes).?.integer);
+        }
+    }
+    // The longest ordinary path is whole, and nothing is said of it.
+    @memset(&path, 'x');
+    {
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        try writeFileChange(&jw, 7, &.{ .op = .write }, false, &path, &path);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "_cut") == null);
+    }
+    const args = "sh\x00" ++ @as([3000]u8, @splat(1)) ++ "\x00last";
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = args, .text_whole = true, .passed_over_before = 0 };
+    const m = kernelLine(out, &r) orelse return error.TestUnexpectedResult;
+    const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, m.fields, .{});
+    defer got.deinit();
+    const argv = got.value.object.get("argv").?.array.items;
+    try testing.expectEqual(@as(usize, 2), argv.len);
+    try testing.expectEqualStrings("sh", argv[0].string);
+    try testing.expect(argv[1].string.len > 1000 and argv[1].string.len < 3000);
+    try testing.expect(got.value.object.get("argv_cut").?.bool);
+    try testing.expectEqual(@as(i64, args.len), got.value.object.get("argv_bytes").?.integer);
+    // Many short ones, each of them six times as long in the line.
+    const short: [2000][3]u8 = @splat("\x01\x01\x00".*);
+    r.text = std.mem.asBytes(&short);
+    const many = kernelLine(out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, many.fields, "\"argv_cut\":true") != null);
+}
+
+test "a kernel record that makes no line it should is a gap, never a line lost unsaid" {
     const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{});
     defer link.destroy();
     const tap = link.kernelTap();
-    // Each byte takes six in the line: 3,000 of them pass the longest one.
-    const args: [3000]u8 = @splat(1);
-    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = &args, .text_whole = true, .passed_over_before = 0 };
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "sh", .text_whole = true, .passed_over_before = 0 };
+    // No room for the fields.
+    const room = link.fields_buf;
+    link.fields_buf = room[0..16];
     tap.record(tap.ctx, &r);
+    link.fields_buf = room;
     var k = link.snapshot(.kernel_ring);
     try testing.expectEqual(@as(u64, 2), k.next_n);
     try testing.expectEqual(@as(u64, 1), k.dropped);
@@ -1683,28 +1802,6 @@ test "a kernel record too long for a line is a gap, never a line lost unsaid" {
     tap.record(tap.ctx, &r);
     k = link.snapshot(.kernel_ring);
     try testing.expectEqual(@as(u64, 2), k.next_n);
-}
-
-test "a name that is not UTF-8 is still a name, each byte that is no character written as U+FFFD" {
-    var out: [1024]u8 = undefined;
-    const raw = "caf\xe9 \"\xe2\x82.txt";
-    try testing.expectEqualStrings(
-        "{\"op\":\"create\",\"path\":\"/caf\u{fffd} \\\"\u{fffd}\u{fffd}.txt\",\"commit\":9,\"size\":0,\"mode\":0,\"metadata\":false,\"checksum_unchecked\":false}",
-        blk: {
-            var w: std.Io.Writer = .fixed(&out);
-            var jw: std.json.Stringify = .{ .writer = &w };
-            var p: [64]u8 = undefined;
-            try writeFileChange(&jw, 9, &.{ .op = .create }, false, try std.fmt.bufPrint(&p, "/{s}", .{raw}), null);
-            break :blk w.buffered();
-        },
-    );
-    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "rm\x00caf\xe9\x00", .text_whole = true, .passed_over_before = 0 };
-    var m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\u{fffd}\"]") != null);
-    r.kind = .unlink;
-    r.text = "caf\xe9";
-    m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\u{fffd}\"") != null);
 }
 
 test "a file fact names its path, or its inode, and a gap its reason" {
