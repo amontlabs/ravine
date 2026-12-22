@@ -198,12 +198,8 @@ fn dumpLogTail(gpa: std.mem.Allocator, label: []const u8, path: [:0]const u8) vo
     std.debug.print("acceptance: --- {s} (tail {d}/{d} bytes) ---\n{s}\n", .{ label, data.len - start, data.len, data[start..] });
 }
 
-fn fileContainsSecret(gpa: std.mem.Allocator, path: [:0]const u8, secret: []const u8) bool {
-    const data = sys.readFileAlloc(gpa, path, 4 * 1024 * 1024) catch return false;
-    defer gpa.free(data);
-    return std.mem.indexOf(u8, data, secret) != null;
-}
-
+/// Every fact of the computer's record. More than the pages asked for is an error: a check that a
+/// value is not in the record is worth nothing on a part of it.
 fn queryAllFacts(
     gpa: std.mem.Allocator,
     tio: std.Io,
@@ -243,7 +239,7 @@ fn queryAllFacts(
         }
         if (count < 500 or last_seq == after) break;
         after = last_seq;
-    }
+    } else return error.TooManyFacts;
     return try all.toOwnedSlice(gpa);
 }
 
@@ -1630,8 +1626,8 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         const console_path = try sys.pathZ(&console_buf, "{s}/computers/c-0000000000000001/console.log", .{data_dir});
         var bnd_buf: sys.PathBuf = undefined;
         const bnd_path = try sys.pathZ(&bnd_buf, "{s}/computers/c-0000000000000001/boundary.log", .{data_dir});
-        const no_secret_in_logs = !fileContainsSecret(gpa, console_path, synthetic_secret) and
-            !fileContainsSecret(gpa, bnd_path, synthetic_secret);
+        const no_secret_in_logs = !try harness.fileHolds(gpa, console_path, synthetic_secret) and
+            !try harness.fileHolds(gpa, bnd_path, synthetic_secret);
 
         const ok = reached_other_host and only_placeholder_sent and no_real_secret_sent and no_secret_in_record and no_secret_in_logs;
         if (!ok) {

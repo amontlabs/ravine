@@ -212,6 +212,14 @@ pub const Guard = struct {
     }
 };
 
+/// Whether the file at `path` holds `needle`. A file that is not there, cannot be read or is larger
+/// than this reads is an error and never a no: the callers check that a secret is not in a log.
+pub fn fileHolds(gpa: std.mem.Allocator, path: [:0]const u8, needle: []const u8) !bool {
+    const data = try sys.readFileAlloc(gpa, path, 256 * 1024 * 1024);
+    defer gpa.free(data);
+    return std.mem.indexOf(u8, data, needle) != null;
+}
+
 /// Real VM runtime asset paths required to execute real-stack macOS acceptance scenarios.
 pub const RealVmAssets = struct {
     base_disk: ?[:0]const u8 = null,
@@ -344,4 +352,31 @@ test "a guard whose runner is gone ends the processes of its data folder, remove
     // Still running, so this signal is the one that ends it, and not the guard's.
     _ = std.c.kill(other.id.?, .TERM);
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try other.wait(tio));
+}
+
+test "a file is said to hold no secret only once it was read whole" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "/tmp/rvh-{x:0>16}", .{std.mem.readInt(u64, &rnd, .little)});
+    try std.testing.expectError(error.NotFound, fileHolds(gpa, path, "the-secret"));
+
+    // The value ends a log of more than 4 MiB.
+    const log = try gpa.alloc(u8, 5 * 1024 * 1024);
+    defer gpa.free(log);
+    @memset(log, 'x');
+    {
+        const fd = try sys.open(path, .append_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, log);
+    }
+    defer sys.unlink(path) catch {};
+    try std.testing.expect(!try fileHolds(gpa, path, "the-secret"));
+    {
+        const fd = try sys.open(path, .append_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "the-secret");
+    }
+    try std.testing.expect(try fileHolds(gpa, path, "the-secret"));
 }
