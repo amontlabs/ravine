@@ -55,12 +55,10 @@ pub const Limits = struct {
     owners: u32 = 4096,
     /// Names known, for paths.
     names: u32 = 4096,
-    /// Facts and gaps said of one transaction. The largest that `journal_blocks` holds of an
-    /// ordinary filesystem, 16 inodes a block, says fewer when every one is a file just made: its
-    /// making, its blocks, and a file forgotten for it.
-    said: u32 = 65536,
-    /// Facts said of one change of a file's blocks, four runs each.
-    said_of_blocks: u32 = 64,
+    /// Facts and gaps said of one transaction: about twice what the largest that `journal_blocks`
+    /// holds says when it is an install, some 15,000 files made and named, each holding its blocks
+    /// and one forgotten for it. The rest is for files in many runs of blocks.
+    said: u32 = 1 << 17,
     /// Blocks of extent trees read for one transaction.
     tree_reads: u32 = 4096,
 };
@@ -92,8 +90,7 @@ pub const GapReason = enum {
     /// A write of zeroes or a discard larger than the write hook reads block by block: the
     /// blocks it changed are not read.
     zeroes_unread,
-    /// The facts and gaps of a transaction, or of one change of a file's blocks, past those one
-    /// says: `Gap.events` of them.
+    /// The facts and gaps of a transaction past those one says: `Gap.events` of them.
     left_out,
 };
 
@@ -491,7 +488,6 @@ pub const Observer = struct {
     created_count: usize = 0,
     /// The budgets of each transaction, and what the one being applied has used of them.
     said_max: u32,
-    said_of_blocks_max: u32,
     tree_reads_max: u32,
     applying: bool = false,
     said: u32 = 0,
@@ -534,7 +530,6 @@ pub const Observer = struct {
             .exts = &.{},
             .tree = &.{},
             .said_max = limits.said,
-            .said_of_blocks_max = limits.said_of_blocks,
             .tree_reads_max = limits.tree_reads,
         };
         errdefer self.deinitTables();
@@ -1245,20 +1240,17 @@ pub const Observer = struct {
     }
 
     /// A change of a file's blocks: the data blocks its extents now hold, as file data, in as
-    /// many facts as they need, up to `Limits.said_of_blocks`; one with none for a file that holds
-    /// no block.
+    /// many facts as they need; one with none for a file that holds no block.
     fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent) void {
         const per = types.limits.ranges_per_fact;
         const needed = @max(1, (exts.len + per - 1) / per);
-        const say_n = if (self.saidAll()) 0 else @min(needed, self.said_of_blocks_max);
-        for (0..say_n) |k| {
+        for (0..needed) |k| {
             var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .mode = n.mode, .size = n.size };
             const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
             for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
             f.range_count = @intCast(of.len);
             self.fact(seq, f);
         }
-        self.left_out += needed - say_n;
     }
 
     /// Learns where a file's data and a directory's entries lie, read through the transaction
