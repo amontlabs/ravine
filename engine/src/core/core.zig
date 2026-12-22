@@ -1879,53 +1879,9 @@ fn takeExtension(ctx: *Ctx, change: *const effects.ExtensionChange) Error!void {
 /// that allows, or one that holds where a deny is taken out; a tool no rule matches is denied.
 /// One rule taken out that widens makes the whole change a widening, in force once applied.
 pub fn disableNarrows(state: *const State, computer: ids.ComputerId, id: *const api.ExtensionId) bool {
-    var taken_rules: [limits.rules_per_computer]*const api.Rule = undefined;
-    var taken_len: usize = 0;
-    var left_rules: [limits.rules_per_computer]*const api.Rule = undefined;
-    var left_len: usize = 0;
     for (state.rules.constSlice()) |*row| {
-        if (row.computer != computer) continue;
-        const r = &row.rule;
-        if (r.extension.eql(id)) {
-            switch (r.action) {
-                .allow => continue,
-                .hold, .deny => {},
-            }
-            if (r.service == 0) switch (r.tool) {
-                .none => return false,
-                .any, .equals, .versioned_prefix => {},
-            };
-            if (taken_len < taken_rules.len) {
-                taken_rules[taken_len] = r;
-                taken_len += 1;
-            } else if (ruleOutWidens(state, computer, r, .{ .extension = id })) {
-                return false;
-            }
-        } else {
-            switch (r.action) {
-                .allow, .hold => {},
-                .deny => continue,
-            }
-            if (r.service == 0) switch (r.tool) {
-                .none => continue,
-                .any, .equals, .versioned_prefix => {},
-            };
-            if (left_len < left_rules.len) {
-                left_rules[left_len] = r;
-                left_len += 1;
-            } else {
-                for (state.rules.constSlice()) |*taken| {
-                    if (taken.computer != computer or !taken.rule.extension.eql(id)) continue;
-                    if (ruleOutWidens(state, computer, &taken.rule, .{ .extension = id })) return false;
-                }
-                return true;
-            }
-        }
-    }
-    for (taken_rules[0..taken_len]) |taken| {
-        for (left_rules[0..left_len]) |left| {
-            if (leftWidensTaken(left, taken)) return false;
-        }
+        if (row.computer != computer or !row.rule.extension.eql(id)) continue;
+        if (ruleOutWidens(state, computer, &row.rule, .{ .extension = id })) return false;
     }
     return true;
 }
