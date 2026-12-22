@@ -243,6 +243,23 @@ pub const Record = struct {
         return true;
     }
 
+    /// What a line holds of `text`, a text the computer or a host chose: at most its first `max`
+    /// bytes, as `esc` writes them in `buf`. The search of the line knows a value only whole, so a
+    /// text that is cut is searched before, whole, and the line shows no part of a value the cut
+    /// goes through. With no memory to search it in, nothing of it is shown.
+    pub fn shown(r: *Record, buf: []u8, text: []const u8, max: usize) []const u8 {
+        if (text.len <= max and escLen(text) <= buf.len) return esc(buf, text);
+        const whole = r.gpa.dupe(u8, text) catch return "";
+        defer {
+            std.crypto.secureZero(u8, whole);
+            r.gpa.free(whole);
+        }
+        _ = r.scrubAll(whole, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return "",
+        };
+        return esc(buf, whole[0..wholeUtf8(whole[0..@min(max, whole.len)])]);
+    }
+
     /// Replaces in `text` every value of the live policy and any lingering older policies, under
     /// `r.mutex` so sets cannot be freed concurrently and newly attached secrets are also scrubbed.
     pub fn scrubAll(r: *Record, text: []u8, opts: escaped.Options) error{OutOfMemory}!bool {
@@ -383,6 +400,16 @@ pub fn esc(buf: []u8, text: []const u8) []const u8 {
     return buf[0..n];
 }
 
+/// How many bytes `esc` writes `text` in.
+fn escLen(text: []const u8) usize {
+    var n: usize = text.len;
+    for (text) |ch| switch (ch) {
+        '"', '\\', '\n', '\r', '\t' => n += 1,
+        else => {},
+    };
+    return n;
+}
+
 /// The length of `bytes` without a UTF-8 sequence its end cuts short.
 fn wholeUtf8(bytes: []const u8) usize {
     // A sequence is at most four bytes: its lead is among the last four.
@@ -451,6 +478,33 @@ test "a string cut to its buffer is never cut inside a character" {
         const out = esc(buf[0..n], "é😀\\a€");
         try std.testing.expect(std.unicode.utf8ValidateSlice(out));
     }
+}
+
+test "a text cut to fit a line shows no part of a value the cut goes through, wherever it does" {
+    const value = "cut\"secret\\73";
+    var set = try redact.Set.init(std.testing.allocator, &.{.{ .value = value, .mask = "XXXXXXXXXXXXX" }}, .{ .mode = .runs });
+    defer set.deinit(std.testing.allocator);
+    var r: Record = .{ .fd = -1, .gpa = std.testing.allocator, .computer = "00aa" };
+    r.setValues(&set, &.{});
+    var buf: [40]u8 = undefined;
+    for (0..48) |before| {
+        var text: [100]u8 = @splat('a');
+        @memcpy(text[before..][0..value.len], value);
+        for ([_]usize{ 40, 24, 5 }) |max| {
+            const got = r.shown(&buf, text[0 .. before + value.len + 30], max);
+            const want = @min(max, before);
+            try std.testing.expectEqualStrings(text[0..@min(want, 40)], got[0..@min(want, 40)]);
+            // What follows is the value's place, and nothing of the value.
+            try std.testing.expect(std.mem.findNone(u8, got[@min(want, got.len)..], "Xa*") == null);
+        }
+    }
+    // One that fits whole is left to the search of its line.
+    try std.testing.expectEqualStrings("cut\\\"secret\\\\73", r.shown(&buf, value, 40));
+    // Never cut inside a character, and nothing shown with no memory to search it in.
+    try std.testing.expectEqualStrings("ab", r.shown(&buf, "ab\u{e9}c", 3));
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    r.gpa = failing.allocator();
+    try std.testing.expectEqualStrings("", r.shown(&buf, "ab" ++ value, 4));
 }
 
 test "a line reaches its hook only once the values of secrets are taken out" {

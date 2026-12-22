@@ -3135,7 +3135,7 @@ const Exchange = struct {
             // The path as the program wrote it. A value swapped into it is not in this copy.
             // Its length too: what is past the first 300 bytes is not in the record, and the
             // record says how much there was.
-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
+            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), shared.record.shown(&path_buf, path, path_buf.len), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", allowed.rule, allowed.version });
         }
         // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
         // decoded in place (`ending-the-encrypted-connection-v2`, B19).
@@ -3162,7 +3162,7 @@ const Exchange = struct {
             if (shared.decoders) |d| self.request_body.reader = d.open(r, .request, .json, self.sink.sink());
             if (r.model) |m| {
                 var model_buf: [300]u8 = undefined;
-                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{rec.esc(&model_buf, m)});
+                self.note("\"model\",\"side\":\"request\",\"model_asked\":\"{s}\"", .{shared.record.shown(&model_buf, m, model_buf.len)});
             }
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
@@ -3498,8 +3498,8 @@ const Exchange = struct {
         for (swapped.notes()) |s| {
             var name_buf: [80]u8 = undefined;
             self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"of\":\"{s}\",\"where\":\"{t}\",\"header\":\"{s}\",\"why\":\"{t}\"", .{
-                self.secrets[s.secret].name,                              self.secrets[s.secret].computer, s.where,
-                if (s.header) |h| rec.esc(&name_buf, h.of(head)) else "", s.why,
+                self.secrets[s.secret].name,                                                                  self.secrets[s.secret].computer, s.where,
+                if (s.header) |h| self.conn.shared.record.shown(&name_buf, h.of(head), name_buf.len) else "", s.why,
             });
         }
     }
@@ -4209,7 +4209,7 @@ const Exchange = struct {
                 if (lower(name, "anthropic-ratelimit-") or lower(name, "x-ratelimit-") or lower(name, "x-codex-") or lower(name, "retry-after") or lower(name, "request-id") or lower(name, "x-request-id")) {
                     var n_buf: [80]u8 = undefined;
                     var v_buf: [200]u8 = undefined;
-                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ rec.esc(&n_buf, name), rec.esc(&v_buf, h.value.of(head)) });
+                    self.note("\"model\",\"side\":\"reply\",\"header\":\"{s}\",\"value\":\"{s}\"", .{ shared.record.shown(&n_buf, name, n_buf.len), shared.record.shown(&v_buf, h.value.of(head), v_buf.len) });
                 }
             }
         }
@@ -5903,6 +5903,26 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
         h.shared.holds.endAll();
         _ = try t.program.message(&pb);
     }
+}
+
+/// The value `ruledPolicy`'s secret `k` has, and what is written in its place.
+const k_value = "VAL-k-0123456789abcdef";
+const k_cleared: [k_value.len]u8 = @splat('*');
+
+test "a request's line shows no part of a secret's value its cut goes through" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    // The line holds the first 300 bytes of a path: the value begins before and ends after.
+    const start = "/v1/models/" ++ comptime @as([280]u8, @splat('a'));
+    _ = try t.once("GET " ++ start ++ k_value ++ "/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &hb, &pb);
+    const lines = try h.lines();
+    var want_buf: [400]u8 = undefined;
+    try testing.expect(std.mem.find(u8, lines, try std.fmt.bufPrint(&want_buf, "\"path\":\"{s}{s}\",\"path_bytes\":{d},", .{ start, k_cleared[0 .. 300 - start.len], start.len + k_value.len + 2 })) != null);
+    try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
 }
 
 test "a held request's path keeps no value of a secret in the answers log: a late yes is written with it cleared" {

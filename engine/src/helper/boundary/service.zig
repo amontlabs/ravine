@@ -282,9 +282,9 @@ const Channel = struct {
         const override: []const u8 = if (!f.override.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{f.override.word()}) catch "";
         const line = "\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}";
         const args = .{
-            self.id,                        self.calls,                                           self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
-            rec.esc(&method_buf, f.method), rec.esc(&path_buf, f.path[0..@min(f.path.len, 300)]), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
-            f.rule,                         f.version,                                            field,      by,                                override,
+            self.id,                        self.calls,                                       self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
+            rec.esc(&method_buf, f.method), self.shared.record.shown(&path_buf, f.path, 300), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
+            f.rule,                         f.version,                                        field,      by,                                override,
         };
         switch (when) {
             .before_the_call => return self.shared.record.put(line, args),
@@ -506,7 +506,7 @@ const Channel = struct {
     fn recordEdits(self: *Channel, sent: *const Rewritten) bool {
         if (sent.host_was) |was| {
             var was_buf: [400]u8 = undefined;
-            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, rec.esc(&was_buf, was[0..@min(was.len, 200)]) })) return false;
+            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, self.shared.record.shown(&was_buf, was, 200) })) return false;
         }
         if (sent.origins == 0) return true;
         return self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, sent.origins });
