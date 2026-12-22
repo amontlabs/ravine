@@ -23,6 +23,7 @@ const storage = @import("storage");
 const ssh = @import("ssh");
 const seed_iso = @import("seed_iso.zig");
 const download = @import("download.zig");
+const peer = @import("peer.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -238,9 +239,23 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     // TLA+ `BeginAcquire`: always wipe stale prep.tmp from an earlier crashed prep boot.
     var prep_tmp_buf: sys.PathBuf = undefined;
     const prep_tmp = try pathIn(&prep_tmp_buf, base_dir, "prep.tmp");
+    endLeftBoot(gpa, prep_tmp);
     sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
-    const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp };
+    var said: StatusState = .downloading;
+    const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp, .said = &said };
+    prepare(&prep, disk_path) catch |err| {
+        prep.sayFailed(err);
+        return err;
+    };
+}
+
+/// Makes the prepared disk at `disk_path`, under `prep.lock`.
+fn prepare(prep: *const Prep, disk_path: [:0]const u8) Error!void {
+    const gpa = prep.gpa;
+    const cfg = prep.cfg;
+    const base_dir = prep.base_dir;
+    const prep_tmp = prep.tmp;
     var rootfs_buf: sys.PathBuf = undefined;
     const rootfs_path = try pathIn(&rootfs_buf, base_dir, "rootfs.raw");
     if (!nonEmptyRegularFile(rootfs_path)) {
@@ -278,12 +293,15 @@ const Prep = struct {
     base_dir: [:0]const u8,
     /// `{base_dir}/prep.tmp`: what the prep boot reads and writes, and what is then published.
     tmp: [:0]const u8,
+    /// The last state written to `status.json`.
+    said: *StatusState,
 
     const disk_name = "disk.raw";
     const seed_name = "seed.iso";
     const host_key_name = "ssh_host_ed25519_key.pub";
 
     fn status(p: *const Prep, state: StatusState, done: u64, total: u64, message: []const u8) void {
+        p.said.* = state;
         writeStatus(p.base_dir, state, done, total, p.spec.display_name, message);
     }
 
@@ -291,6 +309,25 @@ const Prep = struct {
     fn failed(p: *const Prep, err: Error, message: []const u8) Error {
         p.status(.failed, 0, p.spec.expected_bytes, message);
         return err;
+    }
+
+    /// Says that the preparation ended with `err`, unless what failed said why already: one that
+    /// ended is never shown as under way. A cancelled one goes on when the engine starts again.
+    fn sayFailed(p: *const Prep, err: Error) void {
+        switch (p.said.*) {
+            .failed, .offline, .ready => return,
+            .downloading, .converting, .preparing => {},
+        }
+        p.status(.failed, 0, p.spec.expected_bytes, switch (err) {
+            error.Cancelled => return,
+            error.NoSpace => "Not enough free disk space to prepare the Linux image.",
+            error.RuntimeMissing => "Ravine's helper or its Linux kernel was not found, so the Linux image cannot be prepared.",
+            error.ImageRefused => "The prepared Linux image did not pass its checks and was removed.",
+            error.PrepFailed => "The offline Linux setup could not be run.",
+            error.IoFailed => "The Linux image could not be written to Ravine's data folder.",
+            error.OutOfMemory => "Not enough memory to prepare the Linux image.",
+            error.Offline, error.ChecksumMismatch => "The Linux image could not be downloaded.",
+        });
     }
 
     /// Stage 1: the resumable pinned-SHA256 download into `{base_dir}/ubuntu.img`.
@@ -418,9 +455,11 @@ const Prep = struct {
         // Place transient Unix sockets in a short `/tmp/ravine-prep-<hex>/` dir so paths always fit
         // macOS's 104-byte sockaddr_un.sun_path limit even when `$HOME` is long.
         var sock_dir_buf: sys.PathBuf = undefined;
-        const sock_dir = sys.pathZ(&sock_dir_buf, "/tmp/ravine-prep-{s}", .{instance}) catch return error.IoFailed;
+        const sock_dir = sys.pathZ(&sock_dir_buf, sockets_prefix ++ "{s}", .{instance}) catch return error.IoFailed;
         sys.mkdirExclusive(sock_dir) catch return error.IoFailed;
         defer sys.removeTreeQuiet(p.gpa, sock_dir, 2);
+        // Where the helper is reached, for the next preparation should this process be killed.
+        sys.writeFileAtomic(p.tmp, sockets_name, sock_dir) catch return error.IoFailed;
 
         var ssh_sock_buf: sys.PathBuf = undefined;
         const ssh_sock = try pathIn(&ssh_sock_buf, sock_dir, "ssh.sock");
@@ -521,6 +560,29 @@ const Prep = struct {
         s.flushDir(p.base_dir) catch return error.IoFailed;
     }
 };
+
+/// The file of `prep.tmp/` that names the folder of the prep boot's sockets.
+const sockets_name = "sockets";
+const sockets_prefix = "/tmp/ravine-prep-";
+
+/// Ends the prep boot of a process that was killed under it: its computer would wait for a
+/// shutdown nobody sends, and keep its memory. The caller has `prep.lock`, so none that is under
+/// way is one of this folder. It is ended as the process that listens on its socket (`peer`).
+fn endLeftBoot(gpa: std.mem.Allocator, prep_tmp: [:0]const u8) void {
+    var buf: sys.PathBuf = undefined;
+    const noted = sys.readFileAlloc(gpa, pathIn(&buf, prep_tmp, sockets_name) catch return, 256) catch return;
+    defer gpa.free(noted);
+    if (!std.mem.startsWith(u8, noted, sockets_prefix)) return;
+    for (noted[sockets_prefix.len..]) |b| if (!std.ascii.isHex(b)) return;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = sys.pathZ(&dir_buf, "{s}", .{noted}) catch return;
+    if (peer.Peer.at(pathIn(&buf, dir, "ctl.sock") catch return, sys.geteuid())) |found| {
+        var helper = found;
+        helper.kill();
+        helper.close();
+    }
+    sys.removeTreeQuiet(gpa, dir, 2);
+}
 
 /// The `cidata` volume of prep boot `instance`, which lets in the machine's key and
 /// `client_keys` and trusts the user CA `ca_line`.
@@ -1622,4 +1684,155 @@ test "the pinned image is the host architecture's: amd64 on x86_64, arm64 on aar
         try testing.expectEqualStrings(host.sha256_hex, spec.sha256_hex);
         try testing.expectEqual(host.expected_bytes, spec.expected_bytes);
     }
+}
+
+/// A base folder whose image is downloaded and converted already: only its preparation is left.
+const Converted = struct {
+    dir_buf: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    disk_buf: sys.PathBuf = undefined,
+    disk_len: usize = 0,
+
+    fn make(self: *Converted, rootfs: []const u8) !void {
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const made = try sys.pathZ(&self.dir_buf, "/tmp/ravine-bi-conv-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        self.dir_len = made.len;
+        try sys.mkdirExclusive(made);
+        self.disk_len = (try sys.pathZ(&self.disk_buf, "{s}/disk.raw", .{made})).len;
+        try sys.writeFileAtomic(made, "rootfs.raw", rootfs);
+        writeStatus(made, .converting, 1, 2, "an image", converting_message);
+    }
+
+    fn dir(self: *const Converted) [:0]const u8 {
+        return self.dir_buf[0..self.dir_len :0];
+    }
+
+    fn config(self: *const Converted, runner: ?PrepRunner) Config {
+        return .{
+            .base_disk_path = self.disk_buf[0..self.disk_len],
+            .helper_bin = "/fake/ravine-helper",
+            .kernel_path = "/fake/Image",
+            .spec = .{ .prepared_disk_bytes = 0 },
+            .read_env_overrides = false,
+            .prep_timeout_ms = 5_000,
+            .shutdown_timeout_ms = 2_000,
+            .poll_ms = 2,
+            .prep_runner = runner,
+        };
+    }
+
+    fn remove(self: *const Converted) void {
+        sys.removeTreeQuiet(testing.allocator, self.dir(), 5);
+    }
+};
+
+test "a preparation that fails says so, whatever it failed at, and is not shown under way" {
+    const gpa = testing.allocator;
+    const NoStart = struct {
+        fn spawn(_: *anyopaque, _: PrepLaunch) Error!PrepChild {
+            return error.PrepFailed;
+        }
+    };
+    // The image as it is, with no mark of a setup that reached its end.
+    const plain = try gpa.alloc(u8, 48 * ext4_image.block_size);
+    defer gpa.free(plain);
+    try ext4_image.format(plain, true);
+    var fake: FakePrepHelper = .{ .gpa = gpa };
+    var unused: u8 = 0;
+    const Case = struct { err: Error, runner: ?PrepRunner, kernel: []const u8 };
+    for ([_]Case{
+        .{ .err = error.RuntimeMissing, .runner = null, .kernel = "" },
+        .{ .err = error.PrepFailed, .runner = .{ .ctx = &unused, .spawn_fn = NoStart.spawn }, .kernel = "/fake/Image" },
+        .{ .err = error.ImageRefused, .runner = fake.runner(), .kernel = "/fake/Image" },
+    }) |case| {
+        var base: Converted = .{};
+        try base.make(plain);
+        defer base.remove();
+        var cfg = base.config(case.runner);
+        cfg.kernel_path = case.kernel;
+        try testing.expectError(case.err, ensureReady(gpa, cfg));
+        var buf: sys.PathBuf = undefined;
+        const st = try sys.readFileAlloc(gpa, try pathIn(&buf, base.dir(), "status.json"), 4096);
+        defer gpa.free(st);
+        errdefer std.debug.print("detail: {s}\n", .{st});
+        try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"failed\"") != null);
+        try testing.expect(std.mem.indexOf(u8, st, "\"message\":\"\"") == null);
+    }
+}
+
+test "the computer of a preparation whose engine was killed is ended by the next one" {
+    const gpa = testing.allocator;
+    const ext4_bytes = try makeSyntheticExt4(gpa);
+    defer gpa.free(ext4_bytes);
+    var base: Converted = .{};
+    try base.make(ext4_bytes);
+    defer base.remove();
+
+    // The engine is killed once its helper listens: nothing it would do after is done. What the
+    // folder held then is put back.
+    const Killed = struct {
+        pid: proc.Pid = -1,
+        dir: [:0]const u8,
+        socks_buf: sys.PathBuf = undefined,
+        socks: []const u8 = "",
+        noted: ?[]u8 = null,
+
+        fn spawn(ctx: *anyopaque, launch: PrepLaunch) Error!PrepChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const script = "import socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(8)\ntime.sleep(60)\n";
+            const argv = [_:null]?[*:0]const u8{ "python3", "-I", "-c", script, launch.ctl_sock.ptr };
+            self.pid = proc.spawn(.{ .path = "/usr/bin/python3", .argv = &argv, .env = &proc.clean_env, .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null }) catch return error.PrepFailed;
+            for (0..10_000) |_| {
+                if (socket.connect(launch.ctl_sock)) |fd| {
+                    sys.close(fd);
+                    break;
+                } else |_| sys.sleepMs(1);
+            }
+            const socks = std.fs.path.dirname(launch.ctl_sock).?;
+            self.socks = std.fmt.bufPrint(&self.socks_buf, "{s}", .{socks}) catch return error.PrepFailed;
+            var buf: sys.PathBuf = undefined;
+            var kept: sys.PathBuf = undefined;
+            if (c.link(launch.ctl_sock.ptr, (pathIn(&kept, self.dir, "kept.sock") catch return error.PrepFailed).ptr) != 0) return error.PrepFailed;
+            self.noted = sys.readFileAlloc(testing.allocator, pathIn(&buf, self.dir, "prep.tmp/sockets") catch return error.PrepFailed, 4096) catch null;
+            return .{ .ctx = self, .poll_fn = gone, .kill_and_wait_fn = nothing };
+        }
+        fn gone(_: *anyopaque) ChildStatus {
+            return .exited_failed;
+        }
+        fn nothing(_: *anyopaque) void {}
+    };
+    var killed: Killed = .{ .dir = base.dir() };
+    defer if (killed.noted) |n| gpa.free(n);
+    try testing.expectError(error.PrepFailed, ensureReady(gpa, base.config(.{ .ctx = &killed, .spawn_fn = Killed.spawn })));
+    var reaped = false;
+    defer if (!reaped) {
+        _ = c.kill(killed.pid, c.SIG.KILL);
+        _ = proc.wait(killed.pid);
+    };
+    try testing.expect(proc.tryWait(killed.pid) == null);
+    var buf: sys.PathBuf = undefined;
+    const tmp = try pathIn(&buf, base.dir(), "prep.tmp");
+    try sys.mkdirPrivate(tmp);
+    try sys.writeFileAtomic(tmp, "sockets", killed.noted orelse return error.TestUnexpectedResult);
+    var socks_buf: sys.PathBuf = undefined;
+    const socks = try sys.pathZ(&socks_buf, "{s}", .{killed.socks});
+    try sys.mkdirExclusive(socks);
+    defer sys.removeTreeQuiet(gpa, socks, 2);
+    var kept_buf: sys.PathBuf = undefined;
+    var back_buf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.link((try pathIn(&kept_buf, base.dir(), "kept.sock")).ptr, (try pathIn(&back_buf, socks, "ctl.sock")).ptr));
+
+    var fake: FakePrepHelper = .{ .gpa = gpa };
+    try ensureReady(gpa, base.config(fake.runner()));
+    for (0..5_000) |_| {
+        if (proc.tryWait(killed.pid)) |how| {
+            reaped = true;
+            try testing.expectEqual(proc.Ended.signalled, how);
+            break;
+        }
+        sys.sleepMs(1);
+    }
+    try testing.expect(reaped);
+    try testing.expectError(error.NotFound, sys.stat(socks));
 }
