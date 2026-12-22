@@ -261,7 +261,7 @@ test "a token in an inode no file uses goes, and in one that is no longer whole"
 }
 
 test "a token or a key over what the kernel reads of the filesystem refuses the fork" {
-    const Case = enum { map, times, link_past_target, free_inode, list_of_groups, inode_bitmap, tree_block, key_in_list_of_groups, key_in_fields };
+    const Case = enum { map, times, link_past_target, free_inode, list_of_groups, tree_block, key_in_list_of_groups, key_in_fields };
     const pem = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
     for (std.enums.values(Case)) |case| {
         const d = try testImage();
@@ -284,7 +284,6 @@ test "a token or a key over what the kernel reads of the filesystem refuses the 
                 goes = true;
             },
             .list_of_groups => @memcpy(blockOf(d, image.gdt_block)[2000..][0..key.len], key),
-            .inode_bitmap => @memcpy(blockOf(d, image.ibitmap_block)[2000..][0..key.len], key),
             .tree_block => @memcpy(blockOf(d, 46)[2000..][0..key.len], key),
             .key_in_list_of_groups => @memcpy(blockOf(d, image.gdt_block)[2000..][0..pem.len], pem),
             .key_in_fields => @memcpy(image.inodeBytes(d, 14)[132..][0..pem.len], pem),
@@ -300,6 +299,15 @@ test "a token or a key over what the kernel reads of the filesystem refuses the 
         try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
         try image.expectSealed(out);
     }
+}
+
+test "a bitmap that spells a token is left as it is, and refuses no fork" {
+    const d = try testImage();
+    defer gpa.free(d);
+    // Files made and removed, and holes punched, set each bit as their owner likes.
+    for ([_]u64{ image.ibitmap_block, image.bbitmap_block }) |b| @memcpy(blockOf(d, b)[2000..][0..key.len], key);
+    image.sealAll(d);
+    try expectKept(d);
 }
 
 test "four bytes of a prefix among the filesystem's own numbers are left as they are" {

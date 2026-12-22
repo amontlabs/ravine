@@ -871,8 +871,10 @@ pub const Fs = struct {
                     if (self.geo.within(first + k, 1)) try self.keepBlock(first + k, tokens);
                 }
             }
-            if (g.flags & ext4.bg_block_uninit == 0) try self.keepBlock(g.bbitmap, tokens);
-            if (g.flags & ext4.bg_inode_uninit == 0) try self.keepBlock(g.ibitmap, tokens);
+            // A bit says whether a block or an inode is in use: what a user spells there by making
+            // and removing files is no login that a program stored.
+            if (g.flags & ext4.bg_block_uninit == 0) self.kept.set(@intCast(g.bbitmap));
+            if (g.flags & ext4.bg_inode_uninit == 0) self.kept.set(@intCast(g.ibitmap));
         }
         if (self.geo.journal_ino == 0) return;
         const journal = try ext4.readInode(self.geo, self.reader, self.geo.journal_ino);

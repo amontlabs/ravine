@@ -44,9 +44,11 @@ pub fn erase(bytes: []u8, tokens: []const []const u8) bool {
 }
 
 /// Refuses a token or a private key that starts in `bytes[0..starts]`, which the kernel reads as
-/// numbers and pointers of the filesystem: only root in the computer, writing on the disk past the
-/// filesystem, puts one there, and with zeros in its place the fork would be damaged and nothing
-/// would say so. A prefix alone is a number that looks like one.
+/// numbers and pointers of the filesystem: with zeros in its place the fork would be damaged and
+/// nothing would say so. In a superblock, a list of groups or a tree of extents, only root in the
+/// computer puts one there, writing on the disk past the filesystem. In an inode a user can, for
+/// their own file: its size and two of its times are what they say. A prefix alone is a number that
+/// looks like one.
 pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) Error!void {
     if (token_forms.holdsLong(bytes, starts, tokens)) return error.Overwritten;
     var at: usize = 0;
