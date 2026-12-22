@@ -54,6 +54,9 @@ pub const Timeouts = struct {
     slow_body_ms: i32 = 30_000,
     /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
     idle_ms: i32 = 120_000,
+    /// How long a host that answered a request whole and closes may take nothing of the body still
+    /// sent to it.
+    not_taken_ms: i32 = 1_000,
 };
 const read_max = 64 * 1024;
 /// What a request's body may decode to, for reading. Past it the body is forwarded unread.
@@ -2882,7 +2885,7 @@ const Exchange = struct {
     fn run(self: *Exchange) bool {
         while (true) {
             const more = self.one() catch |err| switch (err) {
-                error.Closed, error.TimedOut => return true,
+                error.Closed, error.TimedOut => return !self.cut_short,
                 error.Cut => return false,
             };
             if (!more) return !self.cut_short;
@@ -3124,7 +3127,7 @@ const Exchange = struct {
         if (early_reply) {
             // Never used again: a host that answers a request it has not read may take the rest
             // of it for another one.
-            if (keep) try self.sendRest(request.fields.expect_continue);
+            try self.sendRest(!keep, request.fields.expect_continue);
             if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
             return false;
         }
@@ -3574,20 +3577,41 @@ const Exchange = struct {
     }
 
     /// Sends what is left of the body once the host's reply ended, for as long as the host takes
-    /// it: it said nothing of closing, and may still read what it was told it would get. With
-    /// `waits_to_send`, a program that has sent none of it was told by the reply not to.
-    fn sendRest(self: *Exchange, waits_to_send: bool) OneError!void {
+    /// it: it may still read what it was told it would get. A reply that says close says only that
+    /// no further request is taken, and Node reads on after one: only then, a host that takes
+    /// nothing for `not_taken_ms` is done with the body. With `waits_to_send`, a program that has
+    /// sent none of it was told by the reply not to.
+    fn sendRest(self: *Exchange, closes: bool, waits_to_send: bool) OneError!void {
+        const client = &self.conn.client;
+        const upstream = &self.conn.upstream;
+        const not_taken_ms = self.conn.shared.timeouts.not_taken_ms;
         var limit: Limit = .idle(self);
+        // A host that ended its writing closed, or only finished sending: what it takes tells.
+        var ended = false;
+        var given_up_at = net.deadlineIn(not_taken_ms);
         while (self.upload) |*u| {
             if (u.refused or self.ulen > 0) return;
             if (waits_to_send and !u.was_held and u.content == 0 and u.rest.len == 0) return;
             if (u.isDone()) return self.endUpload(u);
-            switch (try self.conn.upstream.tryRead(self.ubuf)) {
+            if (!ended) switch (try upstream.tryRead(self.ubuf)) {
                 // A second reply answers nothing.
-                .moved, .ended => return,
+                .moved => return,
+                .ended => ended = true,
                 .want_read, .want_write => {},
-            }
-            try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
+            };
+            const waits = u.out.len > 0;
+            if (!waits and !ended) given_up_at = net.deadlineIn(not_taken_ms);
+            const short = ended or (closes and waits);
+            var next = limit;
+            if (short) next.at = @min(limit.at, given_up_at);
+            const before = .{ .sent = upstream.written_total, .came = client.read_total };
+            // The end of what a host sends would end every wait for more of it at once.
+            self.waitWith(upstream, if (ended) 0 else c.POLL.IN, &next) catch |err| switch (err) {
+                error.TimedOut => if (short) return else return err,
+                error.Closed, error.Cut => return err,
+            };
+            if (upstream.written_total != before.sent) given_up_at = net.deadlineIn(not_taken_ms);
+            if (upstream.written_total != before.sent or client.read_total != before.came) limit.moved();
         }
     }
 
@@ -8562,6 +8586,69 @@ test "a host whose whole reply came before the upload ended still gets the rest 
         }
         try testing.expectEqual(@as(usize, both_ways_total), got);
     }
+}
+
+test "a host that answers whole, says it closes and reads on gets the whole upload, as Node answers" {
+    const Case = struct { body: usize, reply: []const u8 };
+    const with_body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const without = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const until_close = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_]Case{
+        .{ .body = 1_000, .reply = with_body },
+        .{ .body = 3_000_000, .reply = with_body },
+        .{ .body = 1_000, .reply = without },
+        .{ .body = 3_000_000, .reply = without },
+        // The end of the reply is the end of what the host says: it only finished sending.
+        .{ .body = 1_000, .reply = until_close },
+        .{ .body = 3_000_000, .reply = until_close },
+    }) |case| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var head_buf: [128]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, "PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: {d}\r\n\r\n", .{case.body});
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        try t.host.write(case.reply);
+        if (case.reply.ptr == until_close.ptr) _ = c.shutdown(t.host.fd, c.SHUT.WR);
+        // The body comes in two parts, the first once the whole reply came.
+        try expectNext(t.program, case.reply);
+        var got: usize = 0;
+        for ([_]usize{ case.body / 2, case.body - case.body / 2 }) |part| {
+            const until = got + part;
+            const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = part }});
+            defer sender.join();
+            while (got < until) {
+                const n = try t.host.readSome(&buf);
+                if (n == 0) break;
+                got += n;
+            }
+            if (got < until) _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        }
+        try testing.expectEqual(case.body, got);
+        // No further request is taken on it.
+        try testing.expect(try t.program.ended());
+    };
+}
+
+test "an upload to a host that says it closes, and neither reads nor closes, is given up soon" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.not_taken_ms = 100;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const head = uploadHead(both_ways_total);
+    try t.program.write(head);
+    try expectNext(t.host, head);
+    const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
+    const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+    defer sender.join();
+    defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+    try testing.expect(try t.program.ended());
 }
 
 test "an upload ends when its host closes or its program leaves in the middle, and the other side is told" {
