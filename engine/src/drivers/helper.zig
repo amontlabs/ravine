@@ -148,6 +148,11 @@ pub const Config = struct {
     fork_timeout_ms: u32 = 120_000,
     /// How often a helper whose lifeline the engine does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
+    /// How long `launchctl` or `systemctl` may take before it is ended: longer than systemd gives
+    /// a unit to stop.
+    tool_timeout_ms: u32 = 100_000,
+    /// How long one under way may still take once the driver is let go.
+    tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
     /// Worker threads, from 1 to `workers_max`.
@@ -2556,13 +2561,32 @@ pub const HelperDriver = struct {
         return env;
     }
 
-    fn runControlTool(argv: *const Argv, env: [*:null]const ?[*:0]const u8) ?u8 {
+    /// Runs `launchctl` or `systemctl` to its end: its exit code; null when it did not run, or was
+    /// ended for taking too long. What it was asked is then taken for not done, and a helper's lock
+    /// still says whether the helper is gone.
+    fn runControlTool(self: *const HelperDriver, argv: *const Argv, env: [*:null]const ?[*:0]const u8) ?u8 {
         const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = env }) catch return null;
-        const ended = spawn.wait(pid) catch return null;
-        return switch (ended) {
-            .code => |code| code,
-            .signal => null,
-        };
+        const deadline = deadlineIn(self.config.tool_timeout_ms);
+        var letting_go: ?socket.Deadline = null;
+        while (true) {
+            const ended = (spawn.reap(pid) catch return null) orelse {
+                if (letting_go == null and self.stopped()) letting_go = deadlineIn(self.config.tool_stop_ms);
+                const late = passed(deadline) or if (letting_go) |d| d.expired() else false;
+                if (!late) {
+                    sys.sleepMs(2);
+                    continue;
+                }
+                spawn.killChild(pid) catch |err| switch (err) {
+                    error.KillFailed => {},
+                };
+                _ = spawn.wait(pid) catch return null;
+                return null;
+            };
+            return switch (ended) {
+                .code => |code| code,
+                .signal => null,
+            };
+        }
     }
 
     /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
@@ -2575,7 +2599,7 @@ pub const HelperDriver = struct {
         for (list[1..]) |a| argv.add(a) catch return null;
         var env_buf: [sys.path_max + 32]u8 = undefined;
         const env = self.systemdEnv(&env_buf) orelse return null;
-        return runControlTool(&argv, &env);
+        return self.runControlTool(&argv, &env);
     }
 
     /// Runs `launchctl` for computer `id`: its exit code, or null when it did not run.
@@ -2586,7 +2610,7 @@ pub const HelperDriver = struct {
         var argv: Argv = .{};
         argv.add(self.config.launchctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
-        return runControlTool(&argv, &spawn.clean_env);
+        return self.runControlTool(&argv, &spawn.clean_env);
     }
 
     /// Lets go of what started a helper proved gone: its launchd job is unloaded, its scope

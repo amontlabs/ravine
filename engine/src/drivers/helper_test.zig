@@ -3728,3 +3728,26 @@ test "a start asked again right after the engine started waits for the lifeline 
         try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 0));
     }
 }
+
+test "a launchctl that hangs is ended at its time, and does not keep the driver from being let go" {
+    for ([_]bool{ true, false }) |letting_go| {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = .launchd, .tool_timeout_ms = @as(u32, if (letting_go) 60_000 else 300), .tool_stop_ms = 200 });
+        defer b.deinit();
+        // It ends by itself after a while, so that a driver that waits it out fails and does not hang.
+        try writeTestFile(b.tmp.path(), "launchctl", "#!/bin/sh\nexec sleep 4\n", 0o700);
+        var buf: sys.PathBuf = undefined;
+        b.driver.config.launchctl_path = try b.tmp.sub(&buf, "launchctl");
+        try b.setUp(1, "main", .limited);
+        const row = rowOf(.{ .drop_computer = .{ .computer = cid(1) } });
+        const begun = try sys.tryAwakeNs();
+        b.driver.driver().issue(&row, b.sink);
+        if (letting_go) {
+            sys.sleepMs(100);
+            b.driver.driver().attach(null);
+            b.driver.driver().attach(b.sink);
+        } else try testing.expectEqual(ok, try outcomeOf(b.sink, &row, &b.seen));
+        try testing.expect((try sys.tryAwakeNs() - begun) / std.time.ns_per_ms < 2_500);
+        b.driver.config.launchctl_path = "/usr/bin/true";
+    }
+}
