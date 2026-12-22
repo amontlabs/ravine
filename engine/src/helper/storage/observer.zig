@@ -1386,10 +1386,11 @@ pub const Observer = struct {
         if (x.pos != 0 and self.startsAt(x)) {
             self.following = .{ .again = .{ .at = x } };
             if (self.sup) |sup| {
-                // With no commit seen, or from a tail that is where the last one ended, all of the
-                // log may be kept.
+                // With no commit seen, all of the log may be kept, as it may from the position where the
+                // last commit ended. Where that is the next transaction's own place, none is.
                 const len = if (self.head_known) dist(&sup, x.pos, self.head.pos) else 0;
-                self.kept_len = if (len == 0) sup.maxlen - sup.first else len;
+                const none_kept = self.head_known and x.eql(self.head);
+                self.kept_len = if (len == 0 and !none_kept) sup.maxlen - sup.first else len;
             }
             return;
         }
@@ -5601,6 +5602,53 @@ test "a journal superblock that names the transaction being committed, some of i
         r.feed(&obs, &.{});
         try testing.expectEqual(@as(usize, 0), r.rec.gaps());
         try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    }
+}
+
+test "a log followed again from where the last commit ended is known, as it holds nothing" {
+    // What landed of the next transaction as the superblock names it.
+    for (0..4) |landed| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        for ([_]u64{ 46, 47 }) |b| {
+            r.logical[b * block_size] = 1;
+            try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+            if (b == 47) break;
+            // A superblock that is not taken: the next commit is said by its number alone.
+            var bad = r.disk[image.journal_block * block_size ..][0..block_size].*;
+            bad[0x30] ^= 1;
+            r.write(&obs, image.journal_block, &bad);
+            r.disk[image.journal_block * block_size + 0x30] ^= 1;
+        }
+        try testing.expect(obs.isLost());
+        for ([_]u64{ 46, 47 }) |b| r.write(&obs, b, r.logical[b * block_size ..][0..block_size]);
+        const start = j.head;
+        const seq = j.seq;
+        try r.makeFile(11, "a", 40);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        try testing.expectEqual(@as(usize, 4), r.touched.items.len);
+        for (r.touched.items[0..landed]) |b| r.land(&obs, b);
+        var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+        std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
+        std.mem.writeInt(u32, js[0x1C..0x20], start, .big);
+        image.sealJournal(&js);
+        r.write(&obs, image.journal_block, &js);
+        try r.readNames(&obs);
+        try testing.expect(obs.known());
+        for (r.touched.items[landed..]) |b| r.land(&obs, b);
+        r.touched.clearRetainingCapacity();
+        // What the kernel commits next is told.
+        r.rec.events.clearRetainingCapacity();
+        try r.makeFile(12, "b", 41);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        try testing.expectEqual(@as(usize, 1), r.facts(.create));
     }
 }
 
