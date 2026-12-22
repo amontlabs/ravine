@@ -217,7 +217,7 @@ enum WorkbenchRecordFormatter {
         case .fileChange: return DesignCopy.KindLabel.fileChange
         case .hostReached: return DesignCopy.KindLabel.hostReached
         case .report: return DesignCopy.KindLabel.report
-        case .gap, .diskGap, .silence: return DesignCopy.KindLabel.gap
+        case .gap, .diskGap, .silence: return row.line.isLoss ? DesignCopy.KindLabel.gap : DesignCopy.KindLabel.control
         case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,

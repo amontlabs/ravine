@@ -696,6 +696,20 @@ test "a gap of the disk source is a disk gap of its commit, and the boundary's f
     try testing.expect(!other.m.counts.diskGapUpTo(0, 3));
 }
 
+test "a log the kernel found and wrote back whole leaves no commit of the run in doubt" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .written_back, .commit = 6 } });
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 50));
+    // Doubt about a block of a transaction reaches that one, and it still waits for its commit.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .names_unknown, .block = 9, .commit = 7 } });
+    try testing.expect(r.m.counts.diskGapUpTo(0, 7));
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 6));
+    r.b.flushFacts();
+    try testing.expect((try r.m.counts.infoConst(0)).delivered < 7);
+}
+
 test "facts past what the matcher holds are a gap at their lines, and delivered goes on" {
     var r: Rig = undefined;
     try r.init();

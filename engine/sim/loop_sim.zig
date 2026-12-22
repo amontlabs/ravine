@@ -38,7 +38,7 @@
 //! scope holds the lines of the run with no stop, but for their times. A line is made from its
 //! event alone, never from what the stopped process held.
 //!
-//! Each check has a fault planted for it (`plants`), and a test shows each caught by its own
+//! Each check has a fault planted for it (`caught_by`), and a test shows each caught by its own
 //! check (`check-must-catch-a-fault`).
 //!
 //! ```
@@ -73,6 +73,8 @@ pub const Property = enum {
     state_holds_its_invariants,
     acknowledged_inputs_survive,
     record_catches_up,
+    /// The record reads whole after every start, and none ever had to mend it: every line a head
+    /// names is on the disk before it.
     record_verifies,
     descriptors_closed,
     secret_never_written,
@@ -89,6 +91,10 @@ pub const Property = enum {
     /// Every line of a source's count the recorder acknowledged is in the record after every
     /// stop (`RavineRecordCounts`: `AckImpliesDurable`, `LinesDurableIfNoFault`).
     acked_lines_durable,
+    /// A failure of the disk under a source's line does not stop the engine: the source says hello
+    /// again, and every line acknowledged after it is in the record, which opens, after every
+    /// stop.
+    source_outlives_failure,
     /// Every checkpoint taken names as its parent the checkpoint its computer last took or went
     /// back to, and the receipt that ends at it, cut along those parents, is the same at every
     /// later start (`ReceiptLineage`: `CausalSpanExact`, `EndingAtExact`, `CrossForkMonotonic`).
@@ -127,6 +133,11 @@ pub const Planted = enum {
     input_not_recorded,
     /// After every start a byte of a line of the engine's first record segment is changed.
     record_damaged,
+    /// The engine's record writes its head with no flush of the lines it names. It is planted in the
+    /// scope the process opens.
+    head_unflushed,
+    /// The same, from the first call of the machine that fails.
+    head_unflushed_after_failure,
     /// Every start opens a file it never closes.
     descriptor_leaked,
     /// The vault is never told a secret's value, so nothing takes it out of what is written.
@@ -146,6 +157,9 @@ pub const Planted = enum {
     /// The recorder acknowledges a source's lines before they are durable. It is planted in the
     /// counts the process opens.
     ack_before_flush,
+    /// A flush of a source's lines that fails is forgotten: the record keeps them as if the next
+    /// flush covered them. It is planted in the scope the process opens.
+    failed_flush_forgotten,
     /// After every start a checkpoint's line is written to `main`'s record naming a parent that
     /// is not the checkpoint `main` stands on.
     parent_rewritten,
@@ -153,32 +167,35 @@ pub const Planted = enum {
     import_told_twice,
 };
 
-/// The fault planted for each property: every property has one, and each fault is planted for
-/// one property alone.
-pub const plants: std.EnumArray(Property, Planted) = .init(.{
-    .opens_after_every_stop = .layout_damaged,
-    .inputs_fail_only_by_fault = .write_refused,
-    .state_holds_its_invariants = .state_broken,
-    .acknowledged_inputs_survive = .nothing_flushed,
-    .record_catches_up = .input_not_recorded,
-    .record_verifies = .record_damaged,
-    .descriptors_closed = .descriptor_leaked,
-    .secret_never_written = .vault_not_told,
-    .record_independent_of_secret = .label_from_value,
-    .record_independent_of_stops = .unlabelled_catch_up,
-    .vault_refills = .memory_only_vault,
-    .value_is_its_own = .values_swapped,
-    .acked_lines_durable = .ack_before_flush,
-    .receipts_follow_lineage = .parent_rewritten,
-    .imports_recorded_once = .import_told_twice,
+/// The check that catches each planted fault. Every property has a fault planted for it.
+pub const caught_by: std.EnumArray(Planted, ?Property) = .init(.{
+    .none = null,
+    .layout_damaged = .opens_after_every_stop,
+    .write_refused = .inputs_fail_only_by_fault,
+    .state_broken = .state_holds_its_invariants,
+    .nothing_flushed = .acknowledged_inputs_survive,
+    .input_not_recorded = .record_catches_up,
+    .record_damaged = .record_verifies,
+    .head_unflushed = .record_verifies,
+    .head_unflushed_after_failure = .record_verifies,
+    .descriptor_leaked = .descriptors_closed,
+    .vault_not_told = .secret_never_written,
+    .label_from_value = .record_independent_of_secret,
+    .unlabelled_catch_up = .record_independent_of_stops,
+    .memory_only_vault = .vault_refills,
+    .values_swapped = .value_is_its_own,
+    .ack_before_flush = .acked_lines_durable,
+    .failed_flush_forgotten = .source_outlives_failure,
+    .parent_rewritten = .receipts_follow_lineage,
+    .import_told_twice = .imports_recorded_once,
 });
 
 comptime {
     @setEvalBranchQuota(10_000);
-    for (std.enums.values(Planted)) |p| {
-        var uses: usize = 0;
-        for (std.enums.values(Property)) |property| uses += @intFromBool(plants.get(property) == p);
-        if (uses != @intFromBool(p != .none)) @compileError("a planted fault must be planted for one property alone: " ++ @tagName(p));
+    for (std.enums.values(Property)) |property| {
+        for (std.enums.values(Planted)) |p| {
+            if (caught_by.get(p) == property) break;
+        } else @compileError("no fault is planted for a property: " ++ @tagName(property));
     }
 }
 
@@ -189,6 +206,8 @@ pub const Stats = struct {
     inputs_acked: u64 = 0,
     starts: u64 = 0,
     stops_by_fault: u64 = 0,
+    /// Times the engine went on after a failure under a source's line.
+    sources_went_on: u64 = 0,
     crashes: u64 = 0,
     warm_restarts: u64 = 0,
     calls_refused: u64 = 0,
@@ -961,6 +980,10 @@ pub const World = struct {
     src_sent: u64 = 0,
     src_acked: u64 = 0,
     src_hello_owed: bool = true,
+    /// A process went on after a failure under a source's line, since the data last opened.
+    went_on: bool = false,
+    /// A call of the machine failed since the history began.
+    call_failed: bool = false,
     /// A hash of each receipt the first time it was cut, by history, computer and checkpoint.
     receipts_seen: std.AutoHashMapUnmanaged(ReceiptKey, u64) = .empty,
     /// The driver's catalog of the history moved aside by `lose_engine`.
@@ -1004,7 +1027,7 @@ pub const World = struct {
                 w.lying.flushDir = noFlushDir;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
-            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
         }
         return w;
     }
@@ -1118,18 +1141,18 @@ pub const World = struct {
         errdefer w.gpa.destroy(p);
         const unlabelled = switch (w.opts.planted) {
             .unlabelled_catch_up => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => false,
         };
         w.kc_iface = w.kc.keychain();
         const kc: ?*const keychain.Keychain = switch (w.opts.planted) {
             .memory_only_vault => null,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => &w.kc_iface,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => &w.kc_iface,
         };
         // The values swapped under the secrets' names are taken only by an engine that trusts the
         // items' own digests alone: the core's keeps them out.
         const item_digest_only = switch (w.opts.planted) {
             .values_swapped => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten, .import_told_twice => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => false,
         };
         try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc, .buffers = w.opts.buffers });
         return p;
@@ -1167,10 +1190,11 @@ pub const World = struct {
             w.machine.struck = false;
             const p = w.openProcess() catch |err| {
                 if (!w.machine.struck) {
-                    w.fail(.opens_after_every_stop, "the start failed with {t}, and no fault struck", .{err});
+                    w.fail(if (w.went_on and err == error.Damaged) .source_outlives_failure else .opens_after_every_stop, "the start failed with {t}, and no fault struck", .{err});
                     return error.Stopped;
                 }
                 w.stats.stops_by_fault += 1;
+                w.call_failed = true;
                 w.afterStop();
                 continue;
             };
@@ -1178,6 +1202,7 @@ pub const World = struct {
             w.stats.starts += 1;
             w.plantAfterStart(p);
             w.checkStart(p);
+            w.went_on = false;
         }
         return w.proc.?;
     }
@@ -1476,7 +1501,7 @@ pub const World = struct {
         var n: u64 = 1;
         while (n <= w.src_acked) : (n += 1) {
             if (!held.isSet(n)) {
-                w.fail(.acked_lines_durable, "line {d} of count {d} was acknowledged and is not in the record", .{ n, count });
+                w.fail(if (w.went_on) .source_outlives_failure else .acked_lines_durable, "line {d} of count {d} was acknowledged and is not in the record", .{ n, count });
                 return;
             }
             w.stats.acked_lines_checked += 1;
@@ -1722,11 +1747,29 @@ pub const World = struct {
             };
             w.stats.scopes_verified += 1;
             w.stats.segments_rotated += report.segments -| 1;
+            if (w.wasMended(scope)) {
+                // The sources' lines are in the records of computers.
+                w.fail(if (w.went_on and scope.computer != 0) .source_outlives_failure else .record_verifies, "a start found lines missing from the record of {d}", .{scope.computer});
+                return;
+            }
             switch (report.outcome) {
                 .intact => if (cache_key) |ck| w.opts.scope_cache.?.storeVerify(ck, .{ .segments = report.segments }),
                 .damaged, .torn_tail, .version_unsupported => w.fail(.record_verifies, "the record of {d} is {t} at segment {?d}", .{ scope.computer, report.outcome, report.bad_segment }),
             }
         }
+    }
+
+    /// Whether a line of `scope`'s record says that a start found lines missing from it.
+    fn wasMended(w: *const World, scope: *const recorder.Scope) bool {
+        var n: u32 = 1;
+        while (n <= scope.segment) : (n += 1) {
+            var name_buf: [32]u8 = undefined;
+            var path_buf: sys.PathBuf = undefined;
+            const path = sys.pathZ(&path_buf, "{s}/{s}", .{ scope.dirZ(), recorder.segment.segmentName(&name_buf, n) }) catch @panic("a path too long");
+            const bytes = w.machine.contents(path) orelse continue;
+            if (std.mem.indexOf(u8, bytes, recorder.mended_mark) != null) return true;
+        }
+        return false;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1737,7 +1780,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "ravine-data 9\n"),
             .values_swapped => w.swapValues(),
-            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
         }
     }
 
@@ -1767,14 +1810,21 @@ pub const World = struct {
                 changed[at] ^= 0x01;
                 w.machine.writeDurable(path, changed);
             },
+            .head_unflushed, .head_unflushed_after_failure => w.plantFlushes(p),
             .descriptor_leaked => _ = w.ops.open(data_path ++ "/LAYOUT", .read) catch return,
             .parent_rewritten => w.writeWrongParent(p),
             .import_told_twice => {
                 w.writeImportLine(p);
                 w.writeImportLine(p);
             },
-            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush => {},
+            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten => {},
         }
+    }
+
+    /// The plants that leave out the flush of the engine's record.
+    fn plantFlushes(w: *const World, p: *Runtime) void {
+        p.recording.engine_scope.skips_flush = w.opts.planted == .head_unflushed or
+            (w.opts.planted == .head_unflushed_after_failure and w.call_failed);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1827,7 +1877,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             // The vault forgets every value an input gave it.
             .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
         }
         if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
         w.acked = p.state().last_input;
@@ -2072,7 +2122,8 @@ pub const World = struct {
         const sc = try p.recording.countsFor(@backingInt(main_id));
         switch (w.opts.planted) {
             .ack_before_flush => sc.counts.planted = .answer_before_flush,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => {},
+            .failed_flush_forgotten => p.recording.existingScope(@backingInt(main_id)).?.forgets_failed_flush = true,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => {},
         }
         const now = try w.ops.awakeNs();
         var replies_buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
@@ -2100,7 +2151,7 @@ pub const World = struct {
         for (replies) |r| switch (r.what) {
             .welcome => |wl| {
                 if (w.src_count == wl.count and wl.last_held < w.src_acked) {
-                    w.fail(.acked_lines_durable, "the recorder holds {d} of count {d}, and acknowledged {d}", .{ wl.last_held, wl.count, w.src_acked });
+                    w.fail(if (w.went_on) .source_outlives_failure else .acked_lines_durable, "the recorder holds {d} of count {d}, and acknowledged {d}", .{ wl.last_held, wl.count, w.src_acked });
                 }
                 if (w.src_count != wl.count) w.src_acked = 0;
                 w.src_count = wl.count;
@@ -2253,6 +2304,15 @@ pub const World = struct {
                     w.fail(.inputs_fail_only_by_fault, "{t} with no fault struck", .{err});
                     return error.Stopped;
                 }
+                w.call_failed = true;
+                if (goesOn(action) and !w.machine.crashed) {
+                    // The engine closes the source's link, and the source says hello again.
+                    w.stats.sources_went_on += 1;
+                    w.went_on = true;
+                    w.src_hello_owed = true;
+                    if (w.proc) |running| w.plantFlushes(running);
+                    continue;
+                }
                 w.stats.stops_by_fault += 1;
                 w.afterStopWithGate(pre_gate);
                 continue;
@@ -2263,6 +2323,15 @@ pub const World = struct {
         }
         w.fail(.opens_after_every_stop, "an action failed {d} times", .{tries});
         return error.Stopped;
+    }
+
+    /// Whether the engine goes on when a call of the machine fails under `action`: only a source's
+    /// line is refused alone. An input that fails stops it.
+    fn goesOn(action: Action) bool {
+        return switch (action) {
+            .source_line => true,
+            .call, .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe, .lose_engine, .put_back => false,
+        };
     }
 
     /// Whether `action` is stopped between its first slot and its lines, with
@@ -2519,7 +2588,7 @@ const script = struct {
                 const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
                 return checkpoint(w, &hex);
             },
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
         }
         return checkpoint(w, "first");
     }
@@ -3191,6 +3260,12 @@ const ScopeSnap = struct {
     head_file: ?recorder.Head,
     head_file_unsure: bool,
     cut_due: bool,
+    mark: recorder.Scope.Mark,
+    settled: bool,
+    flushes: u64,
+    backs: u64,
+    forgets_failed_flush: bool,
+    skips_flush: bool,
     blocks: []const recorder.Block,
     blocks_unreserved: u64,
 
@@ -3212,6 +3287,12 @@ const ScopeSnap = struct {
             .head_file = s.head_file,
             .head_file_unsure = s.head_file_unsure,
             .cut_due = s.cut_due,
+            .mark = s.mark,
+            .settled = s.settled,
+            .flushes = s.flushes,
+            .backs = s.backs,
+            .forgets_failed_flush = s.forgets_failed_flush,
+            .skips_flush = s.skips_flush,
             .blocks = try gpa.dupe(recorder.Block, s.blocks.items),
             .blocks_unreserved = s.blocks_unreserved,
         };
@@ -3248,6 +3329,12 @@ const ScopeSnap = struct {
             .head_file = self.head_file,
             .head_file_unsure = self.head_file_unsure,
             .cut_due = self.cut_due,
+            .mark = self.mark,
+            .settled = self.settled,
+            .flushes = self.flushes,
+            .backs = self.backs,
+            .forgets_failed_flush = self.forgets_failed_flush,
+            .skips_flush = self.skips_flush,
             .blocks = blocks,
             .scratch = scratch,
             .blocks_unreserved = self.blocks_unreserved,
@@ -3624,6 +3711,8 @@ const ActionSnapshot = struct {
     src_sent: u64,
     src_acked: u64,
     src_hello_owed: bool,
+    went_on: bool,
+    call_failed: bool,
     receipts_seen: std.AutoHashMapUnmanaged(ReceiptKey, u64),
     made_aside: std.AutoHashMapUnmanaged(u64, void),
     made: std.AutoHashMapUnmanaged(u64, void),
@@ -3672,6 +3761,8 @@ const ActionSnapshot = struct {
             .src_sent = w.src_sent,
             .src_acked = w.src_acked,
             .src_hello_owed = w.src_hello_owed,
+            .went_on = w.went_on,
+            .call_failed = w.call_failed,
             .receipts_seen = receipts_seen,
             .made_aside = made_aside,
             .made = made,
@@ -3878,6 +3969,8 @@ fn hashScopeCanonical(machine: *const SimSys, canon_map: []const u32, h: *sim_sy
     hashVal(h, s.head_file);
     hashVal(h, s.head_file_unsure);
     hashVal(h, s.cut_due);
+    hashVal(h, s.mark);
+    hashVal(h, s.settled);
     hashVal(h, s.blocks_unreserved);
     hashVal(h, s.blocks.items.len);
     for (s.blocks.items) |*blk| hashVal(h, blk.*);
@@ -3917,6 +4010,9 @@ fn hashWorldBody(
     hashVal(h, w.src_sent);
     hashVal(h, w.src_acked);
     hashVal(h, w.src_hello_owed);
+    hashVal(h, w.went_on);
+    // It changes what follows for one plant alone.
+    hashVal(h, w.opts.planted == .head_unflushed_after_failure and w.call_failed);
     hashVal(h, w.session);
     hashVal(h, w.next_number);
 
@@ -4092,6 +4188,11 @@ fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) e
                 hashVal(&ch, sc.log.guard != null);
                 hashVal(&ch, sc.counts.next_count);
                 hashVal(&ch, sc.counts.slots);
+                hashVal(&ch, sc.counts.kept.next_count);
+                hashVal(&ch, sc.counts.kept.slots);
+                // Where the counts are behind their scope, whatever either has counted so far.
+                hashVal(&ch, sc.log.scope.flushes - sc.counts.seen.flushes);
+                hashVal(&ch, sc.log.scope.backs - sc.counts.seen.backs);
                 hashVal(&ch, sc.counts.silence_after_ns);
                 hashVal(&ch, sc.counts.stale_frames);
                 hashVal(&ch, sc.counts.violations);
@@ -4140,6 +4241,8 @@ fn restoreWorldFromSnapshot(
         .src_sent = snap.src_sent,
         .src_acked = snap.src_acked,
         .src_hello_owed = snap.src_hello_owed,
+        .went_on = snap.went_on,
+        .call_failed = snap.call_failed,
         .forms = shared_forms.*,
         .owns_forms = false,
         .shared_matchers = shared_matchers,
@@ -4200,6 +4303,8 @@ fn takeWorldFromSnapshot(
         .src_sent = snap.src_sent,
         .src_acked = snap.src_acked,
         .src_hello_owed = snap.src_hello_owed,
+        .went_on = snap.went_on,
+        .call_failed = snap.call_failed,
         .receipts_seen = snap.receipts_seen,
         .made_aside = snap.made_aside,
         .made = snap.made,
@@ -5475,9 +5580,8 @@ fn add(total: *Stats, more: *const Stats) void {
     inline for (@typeInfo(Stats).@"struct".field_names) |name| @field(total, name) += @field(more, name);
 }
 
-/// Runs the history that shows the fault planted for `property` caught.
-fn runPlanted(gpa: Allocator, property: Property, buffers: loop.runtime.Buffers, scope_cache: *ScopeCheckCache, stats: *Stats) !?Violation {
-    const planted = plants.get(property);
+/// Runs the history that shows the fault `planted` caught.
+fn runPlanted(gpa: Allocator, planted: Planted, buffers: loop.runtime.Buffers, scope_cache: *ScopeCheckCache, stats: *Stats) !?Violation {
     const finish_dedup = try gpa.create(FinishDedup);
     finish_dedup.* = .init(gpa);
     defer {
@@ -5491,7 +5595,14 @@ fn runPlanted(gpa: Allocator, property: Property, buffers: loop.runtime.Buffers,
         .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, null, stats),
         // The machine stops right after the source's lines, before any input flushes them.
         .ack_before_flush => runActions(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, &source_scenario, null, .lose_all, stats),
-        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, .lose_all, stats),
+        // One flush fails, each in turn, and the machine stops at the end.
+        .failed_flush_forgotten => for (1..200) |at| {
+            const fault: sim_sys.Fault = .{ .at = at, .op = .flush, .effect = .fail_dropping };
+            if (try runActions(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, &source_scenario, fault, .lose_all, stats)) |v| break v;
+        } else null,
+        // One call fails, and the machine stops at the end.
+        .head_unflushed_after_failure => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, .{ .at = 100, .op = .flush, .effect = .fail }, .lose_all, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, .lose_all, stats),
     };
 }
 
@@ -5757,7 +5868,7 @@ pub fn main(init: std.process.Init) !void {
     if (leaked) return error.MemoryLeak;
     // A failure stops the workers wherever they are: the counts of such a run say nothing.
     if (failed) std.process.exit(1);
-    std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} import lines checked, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.imports_checked, stats.engines_lost, stats.engines_put_back });
+    std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} failures a source outlived, {d} receipts compared, {d} import lines checked, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.sources_went_on, stats.receipts_compared, stats.imports_checked, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
         stats.stops_by_fault,  stats.crashes,            stats.warm_restarts,         stats.saves,                    stats.segments_rotated,
@@ -5990,6 +6101,16 @@ test "a failure or a crash at every fifth call of the ports' history loses no ac
     try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
+test "a record whose head is written before its lines are on the disk is caught by the sweeps of both histories" {
+    for ([_]Planted{ .head_unflushed, .head_unflushed_after_failure }) |planted| {
+        var stats: Stats = .{};
+        const ports = try sweep(testing.allocator, .{ .seed = 5, .history = &ports_scenario, .planted = planted }, 5, &stats);
+        try testing.expectEqual(Property.record_verifies, (ports orelse return error.TestUnexpectedResult).property);
+        const scripted = try sweep(testing.allocator, .{ .seed = 3, .planted = planted }, 7, &stats);
+        try testing.expectEqual(Property.record_verifies, (scripted orelse return error.TestUnexpectedResult).property);
+    }
+}
+
 test "a failure or a crash at every call while a computer is paused for its disk and resumed loses nothing, and leaves the build before a directory it opens" {
     var stats: Stats = .{};
     try expectNone(try sweep(testing.allocator, .{ .seed = 6, .history = &paused_scenario }, 1, &stats));
@@ -6007,6 +6128,16 @@ test "the secrets' values differ in length, need JSON's escapes, and differ in b
         try testing.expectEqualStrings(v.first[v.first.len - v.overlap ..], v.second[0..v.overlap]);
     }
     try testing.expect(values_a.first.len != values_b.first.len and values_a.second.len != values_b.second.len);
+}
+
+/// A source that writes on: enough lines to begin segments of the record.
+const source_goes_on_scenario = source_scenario ++ [_]Action{ .source_line, .source_line, .source_line, .source_line, .source_line, .source_line };
+
+test "a failure at any call of the history of a source that writes on, and a stop after any line since, loses no line acknowledged" {
+    var stats: Stats = .{};
+    try expectNone(try sweep(testing.allocator, .{ .seed = 7, .history = &source_goes_on_scenario }, 1, &stats));
+    try testing.expect(stats.sources_went_on > 0 and stats.segments_rotated > 0 and stats.acked_lines_checked > 0);
+    try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
 test "a failure or a crash at every seventh call loses no acknowledged input, and the record reads" {
@@ -6175,16 +6306,17 @@ test "the run with stops stops before the lines of every kind of input, a tick t
 }
 
 test "every check catches the fault planted for it, and no other check does first" {
-    const props = comptime std.enums.values(Property);
+    // Every plant but `none`.
+    const planted = comptime std.enums.values(Planted)[1..];
     var stats: Stats = .{};
-    _ = try runParallelTestTasks(Property, props, struct {
-        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, property: Property, st: *Stats) !?Violation {
-            const v = try runPlanted(alloc, property, buffers, sc, st) orelse {
-                std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
+    _ = try runParallelTestTasks(Planted, planted, struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, p: Planted, st: *Stats) !?Violation {
+            const v = try runPlanted(alloc, p, buffers, sc, st) orelse {
+                std.debug.print("{t}: the fault was not caught\n", .{p});
                 return error.TestUnexpectedResult;
             };
-            if (v.property != property) {
-                std.debug.print("{t}: the fault planted for it was caught by {t}: {s}\n", .{ property, v.property, v.text() });
+            if (v.property != caught_by.get(p)) {
+                std.debug.print("{t}: the fault was caught by {t}: {s}\n", .{ p, v.property, v.text() });
                 return error.TestUnexpectedResult;
             }
             return null;
@@ -6541,18 +6673,19 @@ test "RuntimeSnap restores a vault grown past limits.secrets with holes without 
 }
 
 test "sweep exercises fast paths and catches every post-stop planted fault by its own property" {
-    const Case = struct { property: Property, history: []const Action, stride: u64 };
+    const Case = struct { planted: Planted, history: []const Action, stride: u64 };
     const cases = [_]Case{
-        .{ .property = .opens_after_every_stop, .history = &scenario, .stride = 19 },
-        .{ .property = .state_holds_its_invariants, .history = &scenario, .stride = 19 },
-        .{ .property = .acknowledged_inputs_survive, .history = &scenario, .stride = 19 },
-        .{ .property = .record_verifies, .history = &scenario, .stride = 19 },
-        .{ .property = .descriptors_closed, .history = &scenario, .stride = 19 },
-        .{ .property = .vault_refills, .history = &scenario, .stride = 19 },
-        .{ .property = .value_is_its_own, .history = &scenario, .stride = 19 },
-        .{ .property = .acked_lines_durable, .history = &source_scenario, .stride = 1 },
-        .{ .property = .receipts_follow_lineage, .history = &scenario, .stride = 19 },
-        .{ .property = .imports_recorded_once, .history = &scenario, .stride = 19 },
+        .{ .planted = .layout_damaged, .history = &scenario, .stride = 19 },
+        .{ .planted = .state_broken, .history = &scenario, .stride = 19 },
+        .{ .planted = .nothing_flushed, .history = &scenario, .stride = 19 },
+        .{ .planted = .record_damaged, .history = &scenario, .stride = 19 },
+        .{ .planted = .descriptor_leaked, .history = &scenario, .stride = 19 },
+        .{ .planted = .memory_only_vault, .history = &scenario, .stride = 19 },
+        .{ .planted = .values_swapped, .history = &scenario, .stride = 19 },
+        .{ .planted = .ack_before_flush, .history = &source_scenario, .stride = 1 },
+        .{ .planted = .failed_flush_forgotten, .history = &source_scenario, .stride = 1 },
+        .{ .planted = .parent_rewritten, .history = &scenario, .stride = 19 },
+        .{ .planted = .import_told_twice, .history = &scenario, .stride = 19 },
     };
     const n_workers = workerCount(cases.len);
     var next_idx: std.atomic.Value(usize) = .init(0);
@@ -6595,7 +6728,7 @@ test "sweep exercises fast paths and catches every post-stop planted fault by it
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= list.len) return;
                 const c = list[idx];
-                const job = SweepJob.create(backing, .{ .seed = 1, .planted = plants.get(c.property), .history = c.history }, c.stride) catch |err| {
+                const job = SweepJob.create(backing, .{ .seed = 1, .planted = c.planted, .history = c.history }, c.stride) catch |err| {
                     self.err = err;
                     abort.store(true, .release);
                     return;
@@ -6610,13 +6743,13 @@ test "sweep exercises fast paths and catches every post-stop planted fault by it
                     return;
                 };
                 const v = maybe_v orelse {
-                    std.debug.print("sweep {t}: the fault planted for it was not caught\n", .{c.property});
+                    std.debug.print("sweep: {t} was not caught\n", .{c.planted});
                     self.err = error.TestUnexpectedResult;
                     abort.store(true, .release);
                     return;
                 };
-                if (v.property != c.property) {
-                    std.debug.print("sweep {t}: caught by {t} instead: {s}\n", .{ c.property, v.property, v.text() });
+                if (v.property != caught_by.get(c.planted)) {
+                    std.debug.print("sweep: {t} was caught by {t}: {s}\n", .{ c.planted, v.property, v.text() });
                     self.err = error.TestUnexpectedResult;
                     abort.store(true, .release);
                     return;
@@ -6658,8 +6791,8 @@ test "a sweep runs the same histories and finds the same violation on one thread
             try testing.expectEqualDeep(alone, many);
         }
     }
-    for ([_]Property{ .record_verifies, .descriptors_closed, .receipts_follow_lineage }) |property| {
-        const opts: Options = .{ .seed = 2, .planted = plants.get(property) };
+    for ([_]Planted{ .record_damaged, .descriptor_leaked, .parent_rewritten }) |planted| {
+        const opts: Options = .{ .seed = 2, .planted = planted };
         var stats: Stats = .{};
         const alone = (try sweepWith(testing.allocator, opts, 41, 1, &stats)) orelse return error.TestUnexpectedResult;
         for (0..3) |_| {

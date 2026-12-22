@@ -626,7 +626,7 @@ pub const Bridge = struct {
             // The events the observer left out took their numbers.
             .gap => |g| switch (g.reason) {
                 .left_out => g.events,
-                .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .resync, .partial_block, .zeroes_unread => 1,
+                .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .resync, .partial_block, .zeroes_unread, .names_unknown, .taken_back, .written_back => 1,
             },
             .commit => 0,
         };
@@ -640,23 +640,26 @@ pub const Bridge = struct {
             },
             .commit => |t| self.applied(t),
             .gap => |g| {
+                // A transaction the observer gave up, or passed over to follow the log again, will
+                // never be said applied: it counts as delivered, a gap. Any other gap is of a
+                // block, a structure or a table, in a transaction still to come.
+                const abandoned = switch (g.reason) {
+                    // The log a kernel found is of transactions before this run, and none is missing.
+                    .written_back => return,
+                    .transaction, .replayed_transaction, .resync => g.commit != 0,
+                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out, .names_unknown, .taken_back => false,
+                };
                 self.stats.disk_gaps += 1;
                 const one_file = switch (g.reason) {
                     .evicted => true,
-                    // A file with more runs of blocks than the observer keeps, or its own tables.
-                    .table_full => g.ino != 0,
-                    .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .resync, .partial_block, .zeroes_unread, .left_out => false,
+                    // A file with more runs of blocks than the observer keeps, or its own tables; a directory,
+                    // or a block that says of none.
+                    .table_full, .names_unknown => g.ino != 0,
+                    .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .resync, .partial_block, .zeroes_unread, .left_out, .taken_back, .written_back => false,
                 };
                 if (one_file) return self.m.forgetBlocks(g.ino, g.commit);
                 // A gap of a transaction names it; one of a block written in place reaches the
                 // next commit, by which the disk holds it.
-                // A transaction the observer gave up, or passed over to follow the log again, will
-                // never be said applied: it counts as delivered, a gap. Any other gap is of a
-                // block, a structure or a table, in a transaction still to come.
-                const abandoned = g.commit != 0 and switch (g.reason) {
-                    .transaction, .replayed_transaction, .resync => true,
-                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out => false,
-                };
                 self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit(), abandoned);
             },
         }

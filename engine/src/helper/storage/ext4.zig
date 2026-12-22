@@ -6,6 +6,7 @@
 //! wave3-hardening`, O1 to O19).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 
 pub const block_size = 4096;
@@ -89,6 +90,8 @@ pub const bg_block_uninit = 0x2;
 pub const Reader = struct {
     ctx: *anyopaque,
     read: *const fn (*anyopaque, u64, *Block) Error!void,
+    /// Says that blocks from one on are read soon, for a disk that reads faster ahead.
+    ahead: ?*const fn (*anyopaque, u64, u32) void = null,
 
     pub fn get(self: Reader, b: u64, out: *Block) Error!void {
         return self.read(self.ctx, b, out);
@@ -126,8 +129,24 @@ pub const FdBlockReader = struct {
         if (got != block_size) return error.Unreadable;
     }
 
+    /// A hint and no more: what the system makes of it changes nothing that is read.
+    fn readAhead(ctx: *anyopaque, b: u64, n: u32) void {
+        const self: *FdBlockReader = @ptrCast(@alignCast(ctx));
+        const off = std.math.cast(i64, std.math.mul(u64, b, block_size) catch return) orelse return;
+        const len = std.math.cast(c_int, std.math.mul(u64, n, block_size) catch return) orelse return;
+        switch (builtin.os.tag) {
+            .macos => {
+                // `struct radvisory` of `fcntl(2)`.
+                const advice: extern struct { offset: i64, count: c_int } = .{ .offset = off, .count = len };
+                _ = std.c.fcntl(self.fd, std.c.F.RDADVISE, &advice);
+            },
+            .linux => _ = std.os.linux.fadvise(self.fd, off, len, std.os.linux.POSIX_FADV.WILLNEED),
+            else => {},
+        }
+    }
+
     pub fn reader(self: *FdBlockReader) Reader {
-        return .{ .ctx = self, .read = readBlock };
+        return .{ .ctx = self, .read = readBlock, .ahead = readAhead };
     }
 };
 

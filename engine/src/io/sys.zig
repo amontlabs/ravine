@@ -1472,6 +1472,13 @@ pub const Sys = struct {
     /// made with `O_EXCL` and `O_NOFOLLOW`, flushed, then renamed over it, then the directory
     /// flushed. A reader sees the old file or the new one, never a part.
     pub fn writeFileAtomic(s: *const Sys, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+        try s.replaceFile(dir, name, bytes);
+        try s.flushDir(dir);
+    }
+
+    /// `writeFileAtomic` up to the rename. After an error the old file is there as it was; after
+    /// none the new one is, and is surely on the disk under its name once `dir` is flushed.
+    pub fn replaceFile(s: *const Sys, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
@@ -1487,7 +1494,6 @@ pub const Sys = struct {
             try s.flush(new.fd);
         }
         try s.rename(new.path, dst);
-        try s.flushDir(dir);
     }
 
     /// `writeFileAtomic`, its bytes made by `write(ctx, writer)` and written as they are made,

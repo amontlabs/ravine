@@ -147,6 +147,9 @@ const Guest = struct {
         be32(js, 0x14, 1);
         be32(js, 0x18, 1);
         g.obs = try observer.Observer.init(gpa, .{ .ctx = g, .read = read }, .{ .ctx = g, .emit = emit }, 7, limits);
+        // The kernel says where its log starts before it writes its first transaction.
+        be32(js, 0x1C, 1);
+        g.obs.written(journal, js);
     }
 
     fn deinit(g: *Guest) void {
@@ -174,7 +177,7 @@ const Guest = struct {
                     g.left_out_gaps += 1;
                     g.last_cut = gap.commit;
                 },
-                .transaction, .resync => {
+                .transaction, .replayed_transaction, .resync => {
                     g.log_gaps += 1;
                     g.gaps += 1;
                 },
@@ -234,7 +237,15 @@ const Guest = struct {
         var at_byte: usize = 0;
         while (at_byte < bytes.len) {
             const n = @min(piece, bytes.len - at_byte);
-            g.obs.written(journal + pos + at_byte / bs, bytes[at_byte..][0..n]);
+            g.obs.beginCall();
+            defer g.obs.endCall();
+            // One block after another: a kernel writes nothing of a transaction before the one
+            // before it is on the disk.
+            for (0..n / bs) |i| {
+                const b = journal + @as(u32, @intCast(pos + at_byte / bs + i));
+                @memcpy(g.at(b), bytes[at_byte + i * bs ..][0..bs]);
+                g.obs.written(b, g.at(b));
+            }
             at_byte += n;
         }
     }
@@ -415,10 +426,11 @@ test "the largest transaction of root's own making says and reads no more than i
         const tree = if (hollow) hollowTree(&g) else wideTree(&g);
         try g.commit(Guest.tags_max, Files{ .tree = tree });
         try testing.expect(g.said() <= limits.said);
-        // The trees, one block of each tag as it was, and the inodes said once no name came.
-        try testing.expect(g.reads <= limits.tree_reads + Guest.tags_max + 64);
+        // The trees, and each block as it was: once for what the transaction does to its inodes, and
+        // once to say it.
+        try testing.expect(g.reads <= limits.tree_reads + 2 * Guest.tags_max + 64);
         // The observer goes on: the next transaction has a budget of its own.
-        try testing.expectEqual(@as(u32, 2), g.obs.next_seq);
+        try testing.expectEqual(@as(u32, 2), g.obs.next.seq);
     }
 }
 
@@ -454,9 +466,8 @@ test "the largest transaction an install makes, fifteen thousand files and their
     defer g.deinit();
     try g.commit(Install.tags, Install{});
     try testing.expectEqual(@as(u64, 0), g.left_out_gaps);
-    // Each file made, named and holding its block: what the first sixty-four are made and named by
-    // is one fact.
-    try testing.expectEqual(@as(u64, 3 * Install.files - 64), g.facts);
+    // Each file made, by its name, and holding its block.
+    try testing.expectEqual(@as(u64, 2 * Install.files), g.facts);
 }
 
 test "one write of many transactions says and reads no more than one, and each it cuts has a gap of its own" {
@@ -477,7 +488,7 @@ test "one write of many transactions says and reads no more than one, and each i
             try testing.expect(out.items.len <= Guest.piece);
             g.write(out.items);
             // Every one was applied, said or not.
-            try testing.expectEqual(@as(u32, txns + 1), g.obs.next_seq);
+            try testing.expectEqual(@as(u32, txns + 1), g.obs.next.seq);
             if (whole == 0) whole = g.said();
             try testing.expect(g.said() <= l.said);
             try testing.expectEqual(whole, g.said() + g.left_out);
@@ -512,8 +523,8 @@ test "past its budget a write still says each transaction given up and the log f
     try Guest.log(&out, 3, 1, files);
     g.write(out.items);
     try testing.expect(g.left_out > 0);
-    // That the second was given up, and that the log goes on at the third: the matcher waits for
-    // no commit that will not come.
-    try testing.expectEqual(@as(u64, 2), g.log_gaps);
-    try testing.expectEqual(@as(u32, 4), g.obs.next_seq);
+    // That the second was given up, that the log is looked up from then on, and that the third commits
+    // meanwhile: the matcher waits for no commit that will not come.
+    try testing.expectEqual(@as(u64, 3), g.log_gaps);
+    try testing.expectEqual(@as(u32, 4), g.obs.head.seq);
 }

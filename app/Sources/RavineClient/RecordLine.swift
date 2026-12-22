@@ -1,3 +1,4 @@
+internal import CRavineClient
 import Foundation
 
 /// Whether a record line is a fact Ravine saw from outside the computer, or a report a program
@@ -239,6 +240,25 @@ public enum RecordSource: Hashable, Sendable {
 
 /// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
 /// source is an engine event is a fact, and only such a line names an engine event's kind.
+extension RecordLine {
+    /// Whether the line says that something may be missing from the record: a gap of the disk is one
+    /// only when its reason is a loss, as the engine sorts it (`ravine_record_disk_gap_is_loss`). The log
+    /// a kernel found at its start and wrote in place is none.
+    public var isLoss: Bool {
+        switch kind {
+        case .gap, .silence: return true
+        case .diskGap:
+            guard let reason = fields["reason"]?.stringValue else { return true }
+            var loss = true
+            let status = withRavineStr(reason) { ravine_record_disk_gap_is_loss($0, &loss) }
+            var message = status.message
+            _ = consumeBuffer(&message)
+            return loss
+        default: return false
+        }
+    }
+}
+
 public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).

@@ -1058,6 +1058,9 @@ pub const StoredKind = enum {
     header_set,
     /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
     header_removed,
+    /// A `disk_gap` line whose reason is no loss (`diskGapIsLoss`): the log a kernel found at its start
+    /// and wrote back.
+    log_written_back,
     /// The name of an engine event (`Event`).
     event,
     /// Any other name, as a source wrote it.
@@ -1073,11 +1076,41 @@ pub const StoredKind = enum {
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
             .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => return k,
             .service, .service_call, .header_set, .header_removed => return k,
-            // These two name no stored kind: a line that writes them is read as any other name.
-            .event, .other => return .other,
+            // These name no stored kind: a line that writes them is read as any other name.
+            .log_written_back, .event, .other => return .other,
         };
         if (std.meta.stringToEnum(std.meta.Tag(Event), name) != null) return .event;
         return .other;
+    }
+
+    /// The kind of the stored line `line`, which names the kind `name`: a line of the disk's gaps is one
+    /// only when its reason is a loss.
+    pub fn ofLine(name: []const u8, line: []const u8) StoredKind {
+        const k = of(name);
+        if (!std.mem.eql(u8, name, "disk_gap")) return k;
+        const key = "\"reason\":\"";
+        const at = (std.mem.indexOf(u8, line, key) orelse return k) + key.len;
+        const end = std.mem.indexOfScalarPos(u8, line, at, '"') orelse return k;
+        return k.ofReason(line[at..end]);
+    }
+
+    /// The kind of a line of kind `k` whose field `reason` is `reason`.
+    pub fn ofReason(k: StoredKind, reason: ?[]const u8) StoredKind {
+        return switch (k) {
+            .disk_gap => if (diskGapIsLoss(reason orelse return k)) k else .log_written_back,
+            .model_call, .tool_call, .file_change, .host_reached, .control, .gap, .silence, .report => k,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back, .event, .other => k,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => k,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => k,
+            .service, .service_call, .header_set, .header_removed => k,
+        };
+    }
+
+    /// Whether a `disk_gap` line of `reason` says that changes of the disk may be missing. The helper's
+    /// observer names its reasons (`GapReason`), and a reason no reader knows is a loss.
+    pub fn diskGapIsLoss(reason: []const u8) bool {
+        return !std.mem.eql(u8, reason, "written_back");
     }
 
     /// The bit a query asks for this kind by. Reports are one kind whatever they name, and every
@@ -1092,6 +1125,7 @@ pub const StoredKind = enum {
             .host_reached => .host_reached,
             .gap, .disk_gap, .silence => .gap,
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
+            .log_written_back => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
             .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .control,
@@ -1107,7 +1141,7 @@ pub const StoredKind = enum {
         return switch (k) {
             .gap, .disk_gap, .silence => .gap,
             .model_call, .tool_call, .file_change, .host_reached, .control => .fact,
-            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
             .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .fact,

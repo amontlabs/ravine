@@ -142,6 +142,9 @@ pub const Options = struct {
     lock_poll_ms: u32 = 100,
     /// How often the supervisor looks at gvproxy and the store.
     tick_ms: u32 = 250,
+    /// How long the start waits for the names of the disk, which give the guest's first changes
+    /// their paths. A disk with more names than are read by then starts with the rest unread.
+    names_wait_ms: u32 = 1000,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
     /// What a `signin.sock` sender has to finish its frame.
@@ -242,6 +245,10 @@ pub const Runner = struct {
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
+    /// The names the disk held at the start are read, as far as they can be.
+    names_read: std.atomic.Value(bool) = .init(false),
+    /// The start no longer waits for them, and the guest may run.
+    guest_runs: std.atomic.Value(bool) = .init(false),
 
     // The record.
     link: ?*record_mod.Link = null,
@@ -308,7 +315,7 @@ pub const Runner = struct {
     /// `mutex`.
     unsure: bool = false,
     roots_buf: sys.PathBuf = undefined,
-    threads: [4]?std.Thread = @splat(null),
+    threads: [5]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
     pub fn create(gpa: std.mem.Allocator, lib: *krun.Lib, opts: Options) error{ OutOfMemory, NameTooLong }!*Runner {
@@ -378,6 +385,7 @@ pub const Runner = struct {
         r.dropHeldRoots();
         try r.buildMachine();
         try r.startControl();
+        r.awaitNames();
         {
             r.mutex.lock();
             defer r.mutex.unlock();
@@ -521,17 +529,35 @@ pub const Runner = struct {
             l.mutex.unlock();
         }
         r.bridge_ready = true;
-        // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
+        // The observer reads ext4's journal. A disk it cannot start on, or no memory to, leaves the file
+        // facts out: one gap says it for the whole run.
         const obs = try r.gpa.create(observer.Observer);
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{})) |o| {
+        // The key of the names' tables is drawn here: a guest that knew it could make them slow.
+        var key: [8]u8 = undefined;
+        try sys.randomBytes(&key);
+        const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
             obs.* = o;
             r.obs = obs;
-        } else |err| switch (err) {
-            else => r.gpa.destroy(obs),
+        } else |err| {
+            r.gpa.destroy(obs);
+            r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
+            onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
         r.hook_ready = true;
         r.block = r.hook.blockHook();
+        if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
+    }
+
+    /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
+    fn awaitNames(r: *Runner) void {
+        defer r.guest_runs.store(true, .release);
+        if (r.threads[4] == null) return;
+        for (0..r.opts.names_wait_ms) |_| {
+            if (r.names_read.load(.acquire)) return;
+            sys.sleepMs(1);
+        }
     }
 
     fn onDiskEvent(ctx: *anyopaque, ev: observer.Event) void {
@@ -845,6 +871,7 @@ pub const Runner = struct {
         r.dropHeldRoots();
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
+        if (r.hook_ready) r.hook.wakeNames();
         // A checkpoint that waits for a change of the guest's is not made: the disk's worker ended
         // with the machine, and may never say that the change is done. Under the hook's lock, so
         // that one about to wait hears it.
@@ -926,6 +953,34 @@ pub const Runner = struct {
         _ = io.socket.pollMany(&fds, @intCast(ms)) catch |err| switch (err) {
             error.PollFailed => sys.sleepMs(ms),
         };
+    }
+
+    /// Reads the names of the disk for the paths of its changes: all of them at the start, and
+    /// again each time the observer lost track of them. While the guest runs, this thread rests
+    /// nine times as long as it read, whatever is left to read: a guest that gives it more and more
+    /// takes a tenth of a core at most.
+    fn namesLoop(r: *Runner) void {
+        const rest = 9;
+        defer r.names_read.store(true, .release);
+        const obs = r.obs orelse return;
+        // With no memory for it, a path says what it lacks.
+        var reader = observer.NameReader.init(r.gpa, obs, r.hook.guard()) catch return;
+        defer reader.deinit();
+        // What it read for and has not rested for yet: a sleep is a millisecond at least.
+        var to_rest: u64 = 0;
+        while (!r.stopping.load(.acquire)) {
+            const began = sys.tryAwakeNs() catch return;
+            const more = reader.step();
+            if (r.guest_runs.load(.acquire)) to_rest +|= ((sys.tryAwakeNs() catch return) -| began) *| rest;
+            const ms = to_rest / std.time.ns_per_ms;
+            if (ms > 0) {
+                r.sleepOrWake(std.math.cast(u32, @min(ms, std.math.maxInt(i32))) orelse return);
+                to_rest -= ms * std.time.ns_per_ms;
+            }
+            if (more) continue;
+            r.names_read.store(true, .release);
+            r.hook.waitNames(&r.stopping);
+        }
     }
 
     /// gvproxy started again when it ended by itself, and the computer paused when the store

@@ -110,6 +110,26 @@ pub const Super = struct {
         return if (self.is64) 8 else 4;
     }
 
+    /// The position of the block after what `b`, at `pos`, stands before: a descriptor's copies, or
+    /// nothing for a revoke block. Null when `b` is neither.
+    pub fn after(self: *const Super, b: *const Block, pos: u32) ?u32 {
+        switch (be32(b, 4)) {
+            block_revoke => return self.next(pos),
+            block_descriptor => {},
+            else => return null,
+        }
+        const tail: usize = if (self.checksummed()) 4 else 0;
+        var at = self.next(pos);
+        var o: usize = 12;
+        while (o + self.tagBytes() <= block_size - tail) {
+            const flags = if (self.csum_v3) be32(b, o + 4) else std.mem.readInt(u16, b[o + 6 ..][0..2], .big);
+            o += self.tagBytes() + @as(usize, if (flags & flag_same_uuid == 0) 16 else 0);
+            at = self.next(at);
+            if (flags & flag_last != 0) break;
+        }
+        return at;
+    }
+
     /// The checksum at the end of a descriptor or a revoke block, taken with its field zero.
     fn tailCsum(self: *const Super, b: *const Block) u32 {
         return crc.raw(crc.raw(self.seed, b[0 .. block_size - 4]), &[_]u8{ 0, 0, 0, 0 });
@@ -224,7 +244,8 @@ pub const Parse = union(enum) {
     bad: Reason,
 };
 
-/// What gives the journal's block at a position, or null when it has none.
+/// What gives the journal's block at a position, or null when it has none. A block given is good
+/// until the next one is asked for.
 pub const Source = struct {
     ctx: *anyopaque,
     get: *const fn (*anyopaque, u32) ?*const Block,
@@ -239,11 +260,13 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag,
     const tail: usize = if (j.checksummed()) 4 else 0;
     var pos = start;
     var budget: u32 = j.maxlen - j.first;
+    // The descriptor read, kept while the copies it names are.
+    var desc: Block = undefined;
     // Every turn reads one block and spends one of the budget.
     while (true) {
         if (budget == 0) return .{ .bad = .loop };
         budget -= 1;
-        const b = src.get(src.ctx, pos) orelse return .{ .missing = pos };
+        var b = src.get(src.ctx, pos) orelse return .{ .missing = pos };
         if (be32(b, 0) != magic or be32(b, 8) != seq) {
             return if (pos == start) .not_here else .{ .missing = pos };
         }
@@ -251,6 +274,8 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag,
         switch (be32(b, 4)) {
             block_descriptor => {
                 if (!j.tailOk(b)) return .{ .bad = .descriptor_checksum };
+                desc = b.*;
+                b = &desc;
                 var o: usize = 12;
                 while (o + tag_bytes <= block_size - tail) {
                     var blk: u64 = be32(b, o);

@@ -1716,7 +1716,7 @@ test "planted: a receipt written with a name, a host or a line of the record as 
     try testing.expectError(error.JsonLineMeansOther, checkJsonLines(a, other, r.lines));
 }
 
-test "a head that names a line its segment does not hold is damage to the writer and to every reader" {
+test "a head that names a line its segment does not hold is damage to every reader, and the start says how many lines are missing" {
     var seg: std.ArrayList(u8) = .empty;
     defer seg.deinit(gpa);
     var head: std.ArrayList(u8) = .empty;
@@ -1734,5 +1734,13 @@ test "a head that names a line its segment does not hold is damage to the writer
     sim.writeDurable("/r/c1/head", wrong);
     const ops = sim.ops();
     try testing.expect((try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1)).outcome != .intact);
-    try testing.expectError(error.Damaged, recorder.Scope.openWithSys(gpa, &ops, "/r/c1", 1));
+    var scope = try recorder.Scope.openWithSys(gpa, &ops, "/r/c1", 1);
+    defer scope.close();
+    const report = try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1);
+    try testing.expectEqual(recorder.Outcome.intact, report.outcome);
+    try testing.expectEqual(@as(u64, 4), report.lines);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try recorder.queryWithSys(gpa, &ops, "/r/c1", 1, .{ .after_seq = 3 }, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"kind\":\"gap\",\"missing\":6,\"first_line\":4,\"cause\":\"not_on_disk\"") != null);
 }
