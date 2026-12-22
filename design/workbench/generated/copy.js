@@ -267,6 +267,8 @@ window.RAVINE_COPY = Object.freeze({
     "leftUnreadableOne": "unreadable",
     "leftUnreadableMany": "unreadable",
     "leftUnreadableWhy": "Your Mac could not read them",
+    "ignoredFolder": "Git ignores this folder",
+    "ignoredFolderWhy": "Copied because you chose it",
     "gitOne": "{n} Git repository",
     "gitMany": "{n} Git repositories",
     "gitWhy": "Its history (.git) is copied whole",

@@ -539,6 +539,8 @@ enum DesignCopy {
         static let leftUnreadableOne = "unreadable"
         static let leftUnreadableMany = "unreadable"
         static let leftUnreadableWhy = "Your Mac could not read them"
+        static let ignoredFolder = "Git ignores this folder"
+        static let ignoredFolderWhy = "Copied because you chose it"
         static let gitOne = "{n} Git repository"
         static let gitMany = "{n} Git repositories"
         static let gitWhy = "Its history (.git) is copied whole"

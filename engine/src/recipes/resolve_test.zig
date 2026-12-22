@@ -704,3 +704,16 @@ test "what a resolve that was killed left is removed by the next, and one under 
     try testing.expectEqual(@as(usize, 3), left.len);
     for (left) |name| try testing.expect(std.mem.startsWith(u8, name, "run-00000000feedf00d.") or std.mem.eql(u8, name, "run-notes.raw"));
 }
+
+test "a lock that builds with a Nix no build may use is not kept: the recipe is resolved anew" {
+    const recipe = try read(fixtures.packages_only);
+    defer gpa.destroy(recipe);
+    // No base system is there, so a resolve that needs its computer says so.
+    const cfg: builder.Config = .{ .data_dir = "/nonexistent", .base_disk_path = "/nonexistent/base.raw", .runner = undefined };
+    var report: resolve.Report = .{};
+    var previous = fixtures.packages_only_resolved;
+    var kept = try resolve.resolveInVm(gpa, &cfg, recipe, &previous, .add, .all, &report);
+    kept.deinit();
+    previous.nix_version = "2.24.9";
+    try testing.expectError(error.BaseMissing, resolve.resolveInVm(gpa, &cfg, recipe, &previous, .add, .all, &report));
+}

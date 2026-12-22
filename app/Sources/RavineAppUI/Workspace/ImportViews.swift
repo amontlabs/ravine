@@ -68,12 +68,14 @@ enum ImportWording {
         }
     }
 
-    /// What else the reader must not miss: Git repositories sent with their whole history, credentials
-    /// taken out of copied Git configs, SSH remotes rewritten or kept, and a try that was cut.
+    /// What else the reader must not miss: a folder Git ignores that was sent, Git repositories sent
+    /// with their whole history, credentials taken out of copied Git configs, SSH remotes rewritten or
+    /// kept, and a try that was cut.
     static func notes(_ report: ImportReport) -> [Chip] {
         typealias C = DesignCopy.Imports
-        guard let s = report.summary else { return [] }
         var notes: [Chip] = []
+        if report.ignoredFolder { notes.append(Chip(text: C.ignoredFolder, help: C.ignoredFolderWhy)) }
+        guard let s = report.summary else { return notes }
         if s.repositories > 0 {
             notes.append(Chip(text: filled(s.repositories == 1 ? C.gitOne : C.gitMany, s.repositories), help: C.gitWhy))
         }

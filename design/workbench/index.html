@@ -5376,6 +5376,7 @@ function impLineHTML(L) {
     return `${unk ? '<span class="mk unk" aria-hidden="true">?</span>' : `<span class="mk bad">${ic('x', 's12')}</span>`}<span class="msg">${impFailText(L.outcome, L.spec)}</span><span class="sp"></span>${hide}`;
   }
   const s = L.summary, left = impLeft(s), notes = [];
+  if (L.ignoredFolder) notes.push(`<span class="chip" title="${IMP.ignoredFolderWhy}">${IMP.ignoredFolder}</span>`);
   if (s.repositories > 0) notes.push(`<span class="chip" title="${IMP.gitWhy}">${impN(s.repositories === 1 ? IMP.gitOne : IMP.gitMany, s.repositories)}</span>`);
   if (s.credentials_removed > 0) notes.push(`<span class="chip" title="${IMP.credentialsWhy}">${impN(s.credentials_removed === 1 ? IMP.credentialsOne : IMP.credentialsMany, s.credentials_removed)}</span>`);
   if (s.remotes_rewritten > 0) notes.push(`<span class="chip" title="${IMP.rewrittenWhy}">${impN(s.remotes_rewritten === 1 ? IMP.rewrittenOne : IMP.rewrittenMany, s.remotes_rewritten)}</span>`);

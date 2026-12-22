@@ -1496,6 +1496,68 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     try r.stop(gpa);
 }
 
+test "a follow says which of the imports it tells copied a folder that Git ignores" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-ignored");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
+    try support.waitIdle(tmp.path());
+    try expectOk(ravine.ravine_computers_start(a, 1, &acc));
+    try support.waitIdle(tmp.path());
+
+    // What the driver leaves of an import, for whichever operation it turns out to be.
+    const imports = "/computers/c-0000000000000001/imports";
+    for ([_][]const u8{ "/computers", "/computers/c-0000000000000001", imports }) |sub| {
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
+    }
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
+    const cases = [_]Case{
+        .{ .kind = "why", .says = false },
+        .{ .kind = "ignored", .says = true },
+        // Nothing was copied.
+        .{ .kind = "ignored", .failed = true, .says = false },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for (0..16) |op| {
+            var dir_buf: sys.PathBuf = undefined;
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
+        }
+        mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
+        gpa.free(try snapshotOf(a));
+        const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app/build"), .dest = str("build"), .include_ignored = false, .include_env = false, .https_remotes = false };
+        try expectOk(ravine.ravine_computers_import(a, 1, &spec, &acc));
+        try support.waitIdle(tmp.path());
+        const told = for (0..100) |_| {
+            var f: ravine.RavineFollow = undefined;
+            try expectOk(ravine.ravine_engine_follow(a, 100, &f));
+            defer _ = ravine.ravine_buf_free(&f.events_json);
+            try testing.expect(f.kind != ravine.follow_resync);
+            if (f.kind != ravine.follow_events or std.mem.indexOf(u8, bufText(&f.events_json), "\"files_imported\"") == null) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
+            defer parsed.deinit();
+            const copied = parsed.value.object.get("ignored_folders_copied") orelse break false;
+            try testing.expectEqual(@as(usize, 1), copied.array.items.len);
+            try testing.expectEqual(@as(i64, @intCast(acc.op)), copied.array.items[0].integer);
+            break true;
+        } else return error.Timeout;
+        try testing.expectEqual(case.says, told);
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
 const BlockedFollow = struct {
     handle: ravine.RavineClient,
     status: ravine.RavineStatus = undefined,
