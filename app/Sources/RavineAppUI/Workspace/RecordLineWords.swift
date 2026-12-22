@@ -55,7 +55,8 @@ enum RecordLineWords {
         switch line.kind {
         case .event(let kind): return event(line, kind, on: host)
         case .gap, .diskGap, .silence, .mark, .caller, .keychainStore: return recorder(line)
-        case .modelCall, .toolCall: return line.fields["fact"]?.stringValue.map(ModelFactWords.text)
+        case .modelCall, .toolCall:
+            return line.fields["fact"]?.stringValue.map(ModelFactWords.text) ?? ModelFactWords.text(of: line.fields)
         case .fileChange:
             // Blocks no file is known to own have no path.
             guard let path = line.fields["path"]?.stringValue else { return "Blocks changed that no file is known to hold" }
@@ -238,6 +239,8 @@ enum RecordLineWords {
         switch line.kind {
         case .firstSeenHost: return host.map { "\($0) named for the first time" }
         case .lookup:
+            // A lookup that does not read has no name.
+            if text("answer") == "malformed" { return "A lookup that does not read" }
             guard let name = text("name") else { return nil }
             switch text("answer") {
             case "forwarded": return "Looked up \(name: name)"
@@ -246,7 +249,6 @@ enum RecordLineWords {
             case "not_found": return "Looked up \(name: name): no such name"
             case "empty": return "Looked up \(name: name): no address"
             case "failed": return "Lookup of \(name: name) failed"
-            case "malformed": return "A lookup that does not read"
             case "placeholder": return "Looked up \(name: name), which waits for your answer"
             default: return nil
             }
@@ -366,6 +368,28 @@ enum ModelFactWords {
         case _ where key.hasPrefix("tokens."): return "\(value) \(RecordLineWords.plain(String(key.dropFirst("tokens.".count)))) tokens"
         default: return "\(RecordLineWords.plain(key)): \(name: value)"
         }
+    }
+
+    /// What the boundary writes of a call beside its facts (`engine/src/helper/boundary/relay.zig`): the
+    /// model a path names, tools past its reach, what it could not read, and the provider's limits.
+    static func text(of f: [String: JSONValue]) -> RecordPhrase? {
+        if let model = f["model_asked"]?.stringValue { return "asks for \(name: model)" }
+        if f["tools"]?.stringValue == "run-at-the-provider" { return "offers tools the provider runs, past this computer's boundary" }
+        if f["not_read"]?.boolValue == true { return "not read: Ravine could not read this request" }
+        if let parts = f["not_read"]?.whole, parts > 0 {
+            return "not read in full: \(WorkbenchFormat.number(parts)) \(parts == 1 ? "part" : "parts") of the reply Ravine could not read"
+        }
+        if let halves = f["lone_utf16_halves"]?.whole, halves > 0 { return "holds text that two readers can read differently" }
+        if let header = f["header"]?.stringValue, let value = f["value"]?.stringValue { return "\(name: header): \(name: value)" }
+        return nil
+    }
+
+    /// Whether the line says that Ravine did not read all of a call, or that another reader can read
+    /// it differently.
+    static func saysNotRead(_ line: RecordLine) -> Bool {
+        guard line.is == .fact, line.kind == .modelCall else { return false }
+        let f = line.fields
+        return f["not_read"]?.boolValue == true || (f["not_read"]?.whole ?? 0) > 0 || (f["lone_utf16_halves"]?.whole ?? 0) > 0
     }
 
     /// `calls bash`, `the provider runs web_search`, or `offers bash`.

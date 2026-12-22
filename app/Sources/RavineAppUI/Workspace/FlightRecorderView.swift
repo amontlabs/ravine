@@ -170,7 +170,7 @@ enum WorkspaceRecordText {
                 return true
             }
         }
-        if line.fields["denied"]?.boolValue == true { return true }
+        if line.fields["denied"]?.boolValue == true || ModelFactWords.saysNotRead(line) { return true }
         if let status = line.fields["status"]?.stringValue?.lowercased(), ["denied", "failed", "refused", "error"].contains(status) {
             return true
         }
@@ -385,7 +385,7 @@ enum WorkbenchRecordFormatter {
         switch line.kind {
         case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
             return WorkspaceRecordText.summary(line, on: host)
-        case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
+        case .modelCall where RecordLineWords.phrase(of: line, on: host) != nil, .toolCall where f["fact"] != nil:
             return WorkspaceRecordText.summary(line, on: host) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
@@ -486,7 +486,7 @@ enum WorkbenchRecordFormatter {
         switch line.kind {
         case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
             appendWords(WorkspaceRecordText.summary(line, on: host))
-        case .modelCall where f["fact"] != nil:
+        case .modelCall where RecordLineWords.phrase(of: line, on: host) != nil:
             appendWords(WorkspaceRecordText.summary(line, on: host))
             if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
         case .toolCall where f["fact"] != nil:
@@ -601,7 +601,7 @@ enum WorkbenchRecordFormatter {
             break
         }
         switch line.kind {
-        case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
+        case .modelCall where RecordLineWords.phrase(of: line) != nil, .toolCall where f["fact"] != nil:
             return allFields(line)
         case .fileChange:
             var items: [InspectorField] = []

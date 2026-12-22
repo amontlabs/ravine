@@ -383,6 +383,8 @@ struct TrafficRequestEntry: Identifiable {
     var tokensIn: UInt64? = nil
     var tokensOut: UInt64? = nil
     var status: String? = nil
+    /// Ravine could not read all of the request or of the reply, or two readers can read it differently.
+    var notRead = false
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -465,6 +467,7 @@ struct TrafficConversation: Identifiable {
             if let p = TrafficFactParser.provider(in: f) { requests[at].provider = p }
             if let ti = TrafficFactParser.tokensIn(in: f) { requests[at].tokensIn = ti }
             if let to = TrafficFactParser.tokensOut(in: f) { requests[at].tokensOut = to }
+            if ModelFactWords.saysNotRead(line) { requests[at].notRead = true }
             if let st = f["status"] { requests[at].status = WorkspaceRecordText.scalar(st) }
             if side == "request" || (side.isEmpty && f["status"] == nil) {
                 // The first line of a side is where it begins.
@@ -645,6 +648,11 @@ private struct TrafficRequestRowView: View {
                         .font(RavineFonts.font(size: 12.5))
                         .foregroundStyle(palette.ink3)
                 }
+                if request.notRead {
+                    Text(" · not read in full")
+                        .font(RavineFonts.font(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.carmine)
+                }
                 Text(verbatim: " · \(request.toolRequestCount) tool call\(request.toolRequestCount == 1 ? "" : "s")")
                     .font(RavineFonts.font(size: 12.5))
                     .foregroundStyle(palette.ink3)
@@ -670,7 +678,7 @@ private struct TrafficRequestRowView: View {
         .onTapGesture(count: 1) { onSelect() }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls")
+        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls\(request.notRead ? ", not read in full" : "")")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

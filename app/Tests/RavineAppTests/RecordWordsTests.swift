@@ -92,6 +92,13 @@ import Testing
             ("reply", ["status": 200, "coding": "identity", "body": "length", "id": 1, "request": 1, "host": "a.example"]),
             ("reply_rewritten", ["why": "value-in-a-compressed-reply", "length_was": 10, "length_is": 9, "id": 1, "request": 1, "host": "a.example"]),
             ("websocket", ["sent_not_read": 0, "received_not_read": 2, "id": 1, "request": 1, "host": "a.example"]),
+            ("lookup", ["name": "", "type": 0, "answer": "malformed"]),
+            ("model_call", ["side": "request", "model_asked": "m", "id": 1, "request": 1, "host": "a.example"]),
+            ("model_call", ["side": "request", "not_read": true, "id": 1, "request": 1, "host": "a.example"]),
+            ("model_call", ["side": "request", "tools": "run-at-the-provider", "id": 1, "request": 1, "host": "a.example"]),
+            ("model_call", ["side": "request", "documents": 1, "lone_utf16_halves": 2, "id": 1, "request": 1, "host": "a.example"]),
+            ("model_call", ["side": "reply", "documents": 3, "not_read": 2, "lone_utf16_halves": 0, "id": 1, "request": 1, "host": "a.example"]),
+            ("model_call", ["side": "reply", "header": "retry-after", "value": "3", "id": 1, "request": 1, "host": "a.example"]),
             ("held", ["host": "a.example", "port": 0, "method": "GET", "path": "/a", "body_sha256": "aa", "fingerprint": "bb", "rule_version": 1]),
             ("held", ["host": "a.example", "port": 5432, "method": "", "path": "", "fingerprint": "bb", "rule_version": 1]),
             ("hold_ended", ["id": 1, "how": "limit", "fingerprint": "bb"]), ("yes_spent", ["fingerprint": "bb", "line": 1]),
@@ -314,6 +321,46 @@ import Testing
     }
 
     // MARK: What could not be read
+
+    @MainActor
+    @Test func aLineOfAModelCallWithNoFactIsSaidInWords() {
+        func call(_ side: String, _ fields: [String: Any]) -> RecordLine {
+            Self.line("model_call", ["id": 7, "request": 1, "side": side, "host": "a.example"].merging(fields) { _, new in new }, outside: "boundary")
+        }
+        let asked = call("request", ["model_asked": "gemini-4"])
+        #expect(Self.shown(asked) == "asks for gemini-4 · request 1")
+        #expect(Self.names(asked) == ["gemini-4"])
+        #expect(Self.shown(call("request", ["tools": "run-at-the-provider"])) == "offers tools the provider runs, past this computer's boundary · request 1")
+        let unread = call("request", ["not_read": true])
+        #expect(Self.shown(unread) == "not read: Ravine could not read this request · request 1")
+        let reply = call("reply", ["documents": 5, "not_read": 2, "lone_utf16_halves": 0])
+        #expect(Self.shown(reply) == "not read in full: 2 parts of the reply Ravine could not read · request 1")
+        #expect(Self.shown(call("reply", ["documents": 5, "not_read": 1, "lone_utf16_halves": 3]))
+            == "not read in full: 1 part of the reply Ravine could not read · request 1")
+        let halves = call("reply", ["documents": 5, "not_read": 0, "lone_utf16_halves": 3])
+        #expect(Self.shown(halves) == "holds text that two readers can read differently · request 1")
+        #expect(Self.shown(call("reply", ["header": "x-ratelimit-remaining", "value": "12"])) == "x-ratelimit-remaining: 12 · request 1")
+        // What was not read stands out among the ordinary lines.
+        #expect(WorkspaceRecordText.isAlert(unread) && WorkspaceRecordText.isAlert(reply) && WorkspaceRecordText.isAlert(halves))
+        #expect(!WorkspaceRecordText.isAlert(asked))
+    }
+
+    @MainActor
+    @Test func aReplyNotReadInFullIsMarkedInTraffic() throws {
+        let unread = Self.line("model_call", [
+            "id": 7, "request": 1, "side": "reply", "documents": 5, "not_read": 2, "lone_utf16_halves": 0,
+        ], seq: 2, outside: "boundary")
+        let requests = try #require(Self.conversations([Self.call("tokens.output=20", seq: 1), unread]).first).requests
+        #expect(requests.map(\.notRead) == [true])
+        #expect(Self.conversations([Self.call("tokens.output=20", seq: 1)]).first?.requests.map(\.notRead) == [false])
+    }
+
+    @Test func aLookupSaysOnlyWhatHappened() {
+        func lookup(_ name: String, _ answer: String) -> String {
+            Self.words("lookup", ["name": name, "type": 0, "answer": answer], outside: "boundary")
+        }
+        #expect(lookup("", "malformed") == "A lookup that does not read")
+    }
 
     /// The inspector shows the fact a line holds, not only the side it was read on.
     @Test func theInspectorShowsTheFactOfAModelCall() {
