@@ -2567,7 +2567,16 @@ const Exchange = struct {
         return false;
     }
 
-    /// `hostReached` before a request no rule holds is sent. One that cannot be is refused.
+    /// The network setting the request read now is held to: a connection a newer policy no longer
+    /// allows is cut here, and its request goes nowhere (`NoPostRevocationTraffic`).
+    fn modeNow(self: *Exchange) OneError!config.NetworkMode {
+        return self.conn.registry().gate(&self.conn.entry) orelse {
+            self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+            return error.Cut;
+        };
+    }
+
+    /// `hostReached` for a request no rule holds. One whose host cannot be is refused.
     fn hostReady(self: *Exchange) bool {
         if (self.hostReached()) return true;
         self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
@@ -2683,17 +2692,20 @@ const Exchange = struct {
             self.answer("400 Bad Request", http1.refusalName(err));
             return false;
         };
-        // Held to the policy in force now: a connection a newer policy no longer allows is cut
-        // here, and its request goes nowhere (`NoPostRevocationTraffic`).
-        const mode = self.conn.registry().gate(&self.conn.entry) orelse {
-            self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
-            return error.Cut;
-        };
+        var mode = try self.modeNow();
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
         const route: ?model.Route = self.routeOf(path);
         var rule_text: policy.RuleText = undefined;
-        const allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        var allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        // A request the rules let go now, whose host was never reached: reaching it takes as long as
+        // its resolver and the host do, so it is decided again after. One held is reached once your
+        // yes lets it go, and decided again there (`readyAfterHold`).
+        if (!allowed.held and self.conn.unreached) {
+            if (!self.hostReady()) return false;
+            mode = try self.modeNow();
+            allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        }
         const held_by_rule = allowed.held;
         var method_copy: [hold.method_max]u8 = undefined;
         const method_len = @min(request.method.of(head).len, method_copy.len);
@@ -2789,7 +2801,6 @@ const Exchange = struct {
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
         if (!whole) {
-            if (!self.hostReady()) return false;
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
@@ -2896,7 +2907,6 @@ const Exchange = struct {
                     .by_you => on_way.by_you = true,
                 }
             }
-            if (!self.hostReady()) return false;
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
@@ -5695,6 +5705,41 @@ test "a rule put in force stops the request it refuses or holds while its reply 
         var more: [512]u8 = undefined;
         try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, try std.fmt.bufPrint(&more, "{s},\"rules\":[{{\"id\":\"later\",\"action\":\"{s}\",\"host\":\"new.example\",\"method\":\"POST\",\"path_prefix\":\"{s}\"}}]", .{ listed, case.action, case.path })), 2000);
         try testing.expectEqual(case.goes, stillGoes(&p));
+    }
+}
+
+test "a request no rule holds is decided again once its host was reached for the first time" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = struct { rule: []const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .rule = listed ++ ",\"rules\":[{\"id\":\"no-secrets\",\"action\":\"deny\",\"host\":\"new.example\",\"path_prefix\":\"/secret\"}]", .says = "no-secrets" },
+        // Held then: refused at the limit, for nobody answers.
+        .{ .rule = listed ++ ",\"hold_limit_ms\":100,\"rules\":[{\"id\":\"ask-secrets\",\"action\":\"hold\",\"host\":\"new.example\",\"path_prefix\":\"/secret\"}]", .says = refusal.held_sentence },
+    }) |case| {
+        var r: ReadRig = undefined;
+        try r.start(read_new, true);
+        defer r.stop();
+        // Opened while its host is off the list, it says nothing until the host is on it.
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        var next: [1024]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000);
+        // The rule comes while the host is being reached.
+        const Meanwhile = struct {
+            r: *ReadRig,
+            rule: []const u8,
+            fn run(ctx: *anyopaque) void {
+                const m: *@This() = @ptrCast(@alignCast(ctx));
+                var buf: [1024]u8 = undefined;
+                m.r.h.apply(ReadRig.policyText(&buf, 3, m.r.host.port, m.rule) catch return, 2000) catch return;
+            }
+        };
+        var meanwhile: Meanwhile = .{ .r = &r, .rule = case.rule };
+        r.h.shared.test_resolved = .{ .ctx = &meanwhile, .f = Meanwhile.run };
+        try p.writeAll("GET /secret/x HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+        var buf: [4096]u8 = undefined;
+        try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), case.says) != null);
+        try testing.expectEqual(@as(usize, 0), r.host.got_len);
     }
 }
 
