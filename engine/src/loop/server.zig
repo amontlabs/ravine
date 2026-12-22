@@ -23,7 +23,8 @@ pub const secret_vault = @import("secret_vault.zig");
 pub const recording = @import("recording.zig");
 pub const inputs = @import("inputs.zig");
 pub const runtime = @import("runtime.zig");
-pub const receipt_index = @import("receipt_index.zig");
+pub const PreviewPorts = @import("preview_ports.zig").PreviewPorts;
+const receipt_index = @import("receipt_index.zig");
 pub const record_server = @import("record_server.zig");
 pub const panels_read = @import("panels_read.zig");
 
@@ -239,171 +240,8 @@ pub const Engine = struct {
     /// Why the store was not read at start, when it was not: the engine runs with the
     /// extensions it ships alone, and refuses imports and removals.
     store_refused: ?[]const u8 = null,
-    /// Tracks `.preview` port IDs (active and recently closed while in the ring) so protocol v8
-    /// followers never receive `.port_state` / `.port_closed` for a `.preview` port omitted from
-    /// v8 snapshots.
-    preview_ports: PreviewTracker = .{},
-
-    const PreviewTracker = struct {
-        const closed_cap = core.limits.ports * 2;
-
-        const Closed = struct {
-            port: api.PortId = @fromBackingInt(0),
-            seq: u64 = 0,
-        };
-
-        initialized: bool = false,
-        active: [core.limits.ports]api.PortId = @splat(@fromBackingInt(0)),
-        active_len: usize = 0,
-        closed: [closed_cap]Closed = @splat(.{}),
-        closed_len: usize = 0,
-        evicted_seq: u64 = 0,
-        synced_seq: u64 = 0,
-
-        fn isPreview(kind: api.PortKind) bool {
-            return switch (kind) {
-                .preview => true,
-                .forward, .oneshot_callback => false,
-            };
-        }
-
-        fn portExists(st: *const core.State, port: api.PortId) bool {
-            for (st.ports.constSlice()) |*p| {
-                if (p.id == port) return true;
-            }
-            return false;
-        }
-
-        fn isPreviewInState(st: *const core.State, port: api.PortId) bool {
-            for (st.ports.constSlice()) |*p| {
-                if (p.id == port) return isPreview(p.kind);
-            }
-            return false;
-        }
-
-        fn addActive(self: *PreviewTracker, port: api.PortId) void {
-            for (self.active[0..self.active_len]) |p| {
-                if (p == port) return;
-            }
-            if (self.active_len < self.active.len) {
-                self.active[self.active_len] = port;
-                self.active_len += 1;
-            }
-        }
-
-        fn removeActive(self: *PreviewTracker, port: api.PortId) bool {
-            for (self.active[0..self.active_len], 0..) |p, i| {
-                if (p == port) {
-                    self.active_len -= 1;
-                    self.active[i] = self.active[self.active_len];
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        fn pruneClosed(self: *PreviewTracker, oldest: u64) void {
-            var i: usize = 0;
-            while (i < self.closed_len) {
-                if (self.closed[i].seq < oldest) {
-                    self.closed_len -= 1;
-                    self.closed[i] = self.closed[self.closed_len];
-                } else {
-                    i += 1;
-                }
-            }
-        }
-
-        fn addClosed(self: *PreviewTracker, port: api.PortId, seq: u64, oldest: u64) void {
-            for (self.closed[0..self.closed_len]) |*entry| {
-                if (entry.port == port) {
-                    entry.seq = @max(entry.seq, seq);
-                    return;
-                }
-            }
-            if (self.closed_len == self.closed.len) self.pruneClosed(oldest);
-            if (self.closed_len == self.closed.len) {
-                var drop: usize = 0;
-                for (self.closed[1..self.closed_len], 1..) |entry, i| {
-                    if (entry.seq < self.closed[drop].seq) drop = i;
-                }
-                self.evicted_seq = @max(self.evicted_seq, self.closed[drop].seq);
-                self.closed[drop] = .{ .port = port, .seq = seq };
-                return;
-            }
-            self.closed[self.closed_len] = .{ .port = port, .seq = seq };
-            self.closed_len += 1;
-        }
-
-        fn syncFromState(self: *PreviewTracker, st: *const core.State) void {
-            self.active_len = 0;
-            self.closed_len = 0;
-            self.evicted_seq = 0;
-            if (st.ring.last > 0) {
-                const oldest = st.ring.oldest();
-                var seq = oldest;
-                while (seq <= st.ring.last) : (seq += 1) {
-                    const rec = st.ring.get(seq) orelse continue;
-                    switch (rec.event) {
-                        .port_opening => |*p| if (isPreview(p.kind)) self.addActive(p.id),
-                        .port_closed => |e| {
-                            if (self.removeActive(e.port)) {
-                                self.addClosed(e.port, seq, oldest);
-                            } else if (!portExists(st, e.port)) {
-                                self.evicted_seq = @max(self.evicted_seq, seq);
-                            }
-                        },
-                        else => {},
-                    }
-                }
-            }
-            for (st.ports.constSlice()) |*p| {
-                if (isPreview(p.kind)) self.addActive(p.id);
-            }
-            self.synced_seq = st.ring.last;
-            self.initialized = true;
-        }
-
-        fn sync(self: *PreviewTracker, st: *const core.State) void {
-            if (!self.initialized or st.ring.last < self.synced_seq) {
-                self.syncFromState(st);
-                return;
-            }
-            if (st.ring.last == self.synced_seq) {
-                for (st.ports.constSlice()) |*p| {
-                    if (isPreview(p.kind)) self.addActive(p.id);
-                }
-                return;
-            }
-            const oldest = st.ring.oldest();
-            if (self.synced_seq + 1 < oldest) {
-                self.syncFromState(st);
-                return;
-            }
-            var seq = self.synced_seq + 1;
-            while (seq <= st.ring.last) : (seq += 1) {
-                const rec = st.ring.get(seq) orelse continue;
-                switch (rec.event) {
-                    .port_opening => |*p| if (isPreview(p.kind)) self.addActive(p.id),
-                    .port_closed => |e| if (self.removeActive(e.port)) self.addClosed(e.port, seq, oldest),
-                    else => {},
-                }
-            }
-            self.pruneClosed(oldest);
-            self.synced_seq = st.ring.last;
-        }
-
-        fn hidesPort(self: *const PreviewTracker, st: *const core.State, port: api.PortId, seq: u64) bool {
-            if (isPreviewInState(st, port)) return true;
-            for (self.active[0..self.active_len]) |p| {
-                if (p == port) return true;
-            }
-            for (self.closed[0..self.closed_len]) |entry| {
-                if (entry.port == port) return true;
-            }
-            return seq <= self.evicted_seq;
-        }
-    };
+    /// The ports followers of protocol v8 are told nothing of.
+    preview_ports: PreviewPorts = .{},
 
     /// Opens the data directory, loads and replays the state, and listens on the socket.
     pub fn start(gpa: std.mem.Allocator, opts: Options) StartError!*Engine {
@@ -1660,8 +1498,8 @@ pub const Engine = struct {
     fn eventIsV8ForState(self: *const Engine, st: *const core.State, rec: *const api.EventRecord) bool {
         if (!api.eventIsV8(&rec.event)) return false;
         return switch (rec.event) {
-            .port_state => |e| !self.preview_ports.hidesPort(st, e.port, @backingInt(rec.seq)),
-            .port_closed => |e| !self.preview_ports.hidesPort(st, e.port, @backingInt(rec.seq)),
+            .port_state => |e| !self.preview_ports.hides(st, e.port, @backingInt(rec.seq)),
+            .port_closed => |e| !self.preview_ports.hides(st, e.port, @backingInt(rec.seq)),
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => true,
         };
     }
