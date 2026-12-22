@@ -269,8 +269,8 @@ enum ExtensionStatusWord {
     }
 }
 
-/// What the last import said: kept, refused with the engine's reason and the path to the part
-/// refused, or failed.
+/// What the last import said: kept, refused with the file, the line and what is wrong there, or
+/// failed.
 struct ExtensionImportNotice: View {
     let state: ExtensionImportState
 
@@ -310,9 +310,11 @@ struct ExtensionImportNotice: View {
         }
     }
 
-    /// `Refused: unknownTool at tools[0]`: the engine's reason, and where, as it names them.
+    /// `Refused: messages.rvn, line 12: ...`, or, for a refusal with no words, the engine's reason
+    /// and where, as it names them: `Refused: alreadyImported at id`.
     static func refusalText(_ r: ExtensionImportRefusal) -> String {
-        r.field.isEmpty ? "\(DesignCopy.Extensions.refused): \(r.reason)" : "\(DesignCopy.Extensions.refused): \(r.reason) at \(r.field)"
+        if let about = r.about { return "\(DesignCopy.Extensions.refused): \(about)" }
+        return r.field.isEmpty ? "\(DesignCopy.Extensions.refused): \(r.reason)" : "\(DesignCopy.Extensions.refused): \(r.reason) at \(r.field)"
     }
 }
 

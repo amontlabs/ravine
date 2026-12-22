@@ -1356,7 +1356,7 @@ public final class RavineStore {
 
     /// Imports a manifest's bytes. Importing changes no computer (`importing-changes-nothing`):
     /// the extension is kept, installed nowhere. A manifest the engine refuses comes back with
-    /// its reason and the path to the part refused. Once kept, the list and the panels are read
+    /// its reason, the path to the part refused and what is wrong there in words. Once kept, the list and the panels are read
     /// again.
     @discardableResult
     public func importExtension(manifest: Data) async -> ExtensionImportState {
@@ -1367,7 +1367,7 @@ public final class RavineStore {
         }
         guard extensionImport != .importing else { return extensionImport }
         extensionImport = .importing
-        return await performExtensionImport(manifest, on: c)
+        return await performExtensionImport(manifest, path: "", on: c)
     }
 
     /// Imports the manifest file at `url`, read off the main actor and never past the most the
@@ -1384,20 +1384,28 @@ public final class RavineStore {
                 toasts.push(.warning, UserText.notConnectedForAction)
                 return extensionImport
             }
-            return await performExtensionImport(data, on: c)
+            return await performExtensionImport(data, path: url.path, on: c)
         case .failure(.tooLarge):
-            extensionImport = .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "tooLarge", field: ""))
+            extensionImport = .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "tooLarge", field: "")
+                .explained(path: url.path, manifest: Data()))
         case .failure(.unreadable(let why)):
             extensionImport = .unreadable(why)
         }
         return extensionImport
     }
 
-    private func performExtensionImport(_ manifest: Data, on c: EngineConnection) async -> ExtensionImportState {
+    /// Imports `manifest`, picked at `path`, or empty for one that came from no file. The engine
+    /// never sees the files beside it, so a map or a panel it names is checked first, and one
+    /// that is refused keeps the manifest from being sent.
+    private func performExtensionImport(_ manifest: Data, path: String, on c: EngineConnection) async -> ExtensionImportState {
         let client = c.client
         let answer = await tracked {
             await c.calls.submit(.action) { () throws(RavineError) -> ExtensionImportResult in
-                try client.extensionsImport(manifest: manifest)
+                if let refused = refusedExtensionFile(path: path, manifest: manifest) { return .refused(refused) }
+                switch try client.extensionsImport(manifest: manifest) {
+                case .imported(let id, let digest): return .imported(id: id, digest: digest)
+                case .refused(let refusal): return .refused(refusal.explained(path: path, manifest: manifest))
+                }
             }
         }
         switch answer {

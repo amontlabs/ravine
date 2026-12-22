@@ -310,16 +310,19 @@ public enum ExtensionImportResult: Hashable, Sendable {
 
 /// An import refused: `code` names why; `reason` is the engine's word for what was wrong with the
 /// manifest (`badHost`), and `field` the path to it (`presets.hosts[1]`), empty for the manifest
-/// as a whole.
+/// as a whole. `about` names the file and the line and says what is wrong there, in words, when
+/// this build knows them.
 public struct ExtensionImportRefusal: Hashable, Sendable {
     public let code: RavineErrorCode
     public let reason: String
     public let field: String
+    public let about: String?
 
-    public init(code: RavineErrorCode, reason: String, field: String) {
+    public init(code: RavineErrorCode, reason: String, field: String, about: String? = nil) {
         self.code = code
         self.reason = reason
         self.field = field
+        self.about = about
     }
 
     /// The codes whose refusal carries `{"error":"<reason>","field":"<path>"}` as its message.
