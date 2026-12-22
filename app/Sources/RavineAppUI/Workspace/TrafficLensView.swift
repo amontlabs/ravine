@@ -300,7 +300,8 @@ enum TrafficFactParser {
     }
 
     static func model(in fields: [String: JSONValue]) -> String? {
-        if let m = fields["model"]?.stringValue { return m }
+        // A format whose requests name their model in the path has it as a field of the line.
+        if let m = (fields["model"] ?? fields["model_asked"])?.stringValue { return m }
         guard let fact = fields["fact"]?.stringValue else { return nil }
         return stringValue(prefix: "model_asked=", in: fact)
             ?? stringValue(prefix: "model_answered=", in: fact)

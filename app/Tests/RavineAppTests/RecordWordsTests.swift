@@ -355,6 +355,13 @@ import Testing
         #expect(Self.conversations([Self.call("tokens.output=20", seq: 1)]).first?.requests.map(\.notRead) == [false])
     }
 
+    /// Where a format names its model in the path, the boundary writes it as a field of the line.
+    @MainActor
+    @Test func aModelNamedInThePathIsTheCallsModel() throws {
+        let asked = Self.line("model_call", ["id": 7, "request": 1, "side": "request", "model_asked": "gemini-4", "host": "a.example"], outside: "boundary")
+        #expect(try #require(Self.conversations([asked]).first).requests.map(\.model) == ["gemini-4"])
+    }
+
     @Test func aLookupSaysOnlyWhatHappened() {
         func lookup(_ name: String, _ answer: String) -> String {
             Self.words("lookup", ["name": name, "type": 0, "answer": answer], outside: "boundary")
