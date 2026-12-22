@@ -7,7 +7,7 @@
 //!   holds parks that thread here, and every other connection of the computer goes on.
 //! - **A fingerprint names the exact request** (`ApprovalBindsExactBody`): its computer, host,
 //!   method, whole target (path and query) and the SHA-256 of its body as the program sent it; a
-//!   connection Ravine does not read is named by its host and port alone. Your answer, a held request and a late yes
+//!   connection held as a whole is named by its host, its port and whether Ravine reads it. Your answer, a held request and a late yes
 //!   match only by fingerprint. A client request id never joins copies with different bodies:
 //!   it is not part of the fingerprint at all.
 //! - **Every hold ends** (`EveryHoldEnds`): at Ravine's limit, when the program closes its
@@ -338,10 +338,12 @@ pub const Fingerprint = struct {
         }
     };
 
-    /// A connection Ravine does not read: its host and port make the key.
-    pub fn ofConnection(host_name: []const u8, port_number: u16) Fingerprint {
+    /// A connection held as a whole: its host, its port and whether Ravine reads the host make the
+    /// key. A yes for one it reads, whose requests the rules still decide, is no yes for a tunnel
+    /// that carries anything, nor the other way round.
+    pub fn ofConnection(host_name: []const u8, port_number: u16, reading: bool) Fingerprint {
         var h = Sha256.init(.{});
-        part(&h, "connection");
+        part(&h, if (reading) "connection-read" else "connection-unread");
         part(&h, host_name);
         var p: [2]u8 = undefined;
         std.mem.writeInt(u16, &p, port_number, .big);

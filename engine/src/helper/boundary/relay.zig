@@ -1066,6 +1066,8 @@ const Connection = struct {
     dialed: ?net.Address = null,
     /// The record the program's hello came in: the names `peekClientHello` returns lie in it.
     hello_buf: [5 + clienthello.record_max]u8 = undefined,
+    /// Whether it was held as a connection to a host Ravine reads: part of what your yes is for.
+    held_reading: bool = false,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
 
@@ -1219,6 +1221,7 @@ const Connection = struct {
         var yes: ?hold.Yes = null;
         const then: policy.Decision = switch (decision) {
             .hold => |after| then: {
+                self.held_reading = after == .read;
                 const released = self.holdConnection(&hello) orelse return;
                 yes = released;
                 if (released == null) {
@@ -1381,7 +1384,7 @@ const Connection = struct {
     /// (`YesNeverLost`).
     fn giveBack(self: *Connection, yes: ?hold.Yes) void {
         const y = yes orelse return;
-        const fp = hold.Fingerprint.ofConnection(self.host, self.port);
+        const fp = hold.Fingerprint.ofConnection(self.host, self.port, self.held_reading);
         self.shared.holds.giveBack(y, &fp);
     }
 
@@ -1398,7 +1401,7 @@ const Connection = struct {
                 return null;
             }
         }
-        var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port) };
+        var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port, self.held_reading) };
         const outcome = self.shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
                 self.refuse("hold-not-written", clienthello.alert_internal_error, hello);
@@ -5081,7 +5084,7 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     var got: []const u8 = "";
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, net.Address.loopback(host.port), &buf, &got });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+    const key = hold.Fingerprint.ofConnection("new.example", host.port, false).key;
     try testing.expectEqual(hold.Table.Applied.waiting, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .add, .version = 2 }));
     var second_buf: [512]u8 = undefined;
     const second = try std.fmt.bufPrint(&second_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"allow\":[\"new.example\"],\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
@@ -5172,7 +5175,7 @@ test "a held connection a yes let go is decided again once its address is found:
     var buf: [4096]u8 = undefined;
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    const key = hold.Fingerprint.ofConnection("new.example", 9, false).key;
     try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
     th.join();
     try meanwhile.join();
@@ -5209,7 +5212,7 @@ test "a deny put in force while a connection a yes let go waits on a silent reso
     var buf: [4096]u8 = undefined;
     const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    const key = hold.Fingerprint.ofConnection("new.example", 9, false).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     // The lookup has asked the resolver.
     var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
@@ -5223,6 +5226,50 @@ test "a deny put in force while a connection a yes let go waits on a silent reso
     // The deny used the yes up: it lets no later copy through.
     try testing.expect(h.shared.holds.spentYes(key, 1));
     try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") == null);
+}
+
+/// The key of the request held last.
+fn heldKey(h: *Harness) hold.Key {
+    const seen = h.shared.holds.seen.items;
+    return seen[seen.len - 1].key;
+}
+
+test "a yes given while a host was read lets no unread connection to it go, nor the other way round" {
+    const read = ",\"read\":[\"new.example\"]";
+    for ([_][2][]const u8{ .{ read, "" }, .{ "", read } }, 0..) |change, i| {
+        // A resolver that never answers: the connection a yes let go waits on it.
+        const silent = try net.listenUdp(net.Address.loopback(0));
+        defer net.close(silent);
+        var cfg_buf: [256]u8 = undefined;
+        const h = try Harness.create(try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}}}", .{change[0]}), null);
+        defer h.destroy();
+        h.shared.dial = .{ .test_unchecked = true };
+        h.shared.test_any_resolved = true;
+        h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, if (i == 0) "readscope" else "tunnelscope");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const first = try handOffAndHold(path, net.Address.loopback(9), "new.example");
+        defer net.close(first);
+        try waitParked(h, 1);
+        const key = heldKey(h);
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+        try testing.expect(c.poll(&pfd, 1, 3000) == 1);
+        // Reading is turned on, or off, before the connection reached its host: it is cut, and
+        // its yes comes back.
+        var next_buf: [256]u8 = undefined;
+        try h.apply(try std.fmt.bufPrint(&next_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}}}", .{change[1]}), 2000);
+        try testing.expect(!h.shared.holds.spentYes(key, 1));
+        // The program connects again: you are asked again.
+        const again = try handOffAndHold(path, net.Address.loopback(9), "new.example");
+        defer net.close(again);
+        try waitParked(h, 1);
+        try testing.expect(!std.mem.eql(u8, &key, &heldKey(h)));
+        h.shared.holds.endAll();
+    }
 }
 
 test "a connection a yes let go whose lookup passes Ravine's limit gives the yes back, and the next copy goes on with it once the host is reached" {
@@ -5248,7 +5295,7 @@ test "a connection a yes let go whose lookup passes Ravine's limit gives the yes
             got.* = handOff(p, net.Address.loopback(port), "new.example", out) catch "";
         }
     };
-    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+    const key = hold.Fingerprint.ofConnection("new.example", host.port, false).key;
     {
         var buf: [4096]u8 = undefined;
         var got: []const u8 = "";
