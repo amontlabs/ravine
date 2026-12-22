@@ -393,8 +393,9 @@ const report_buckets = 32768;
 const dir_buckets = 16384;
 const fact_buckets = 16384;
 
-/// The files whose blocks the disk source forgot, by a hash of their inode.
-const blind_bits = 1 << 19;
+/// The files whose blocks the disk source forgot, a bit for each inode of a disk of 64 GiB. On a
+/// larger one two inodes can share a bit, and a file is then in doubt with another.
+const blind_bits = 1 << 22;
 
 pub const Matcher = MatcherOf(.none);
 
@@ -462,7 +463,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// opinion, and no fact of one is still to come.
         settled: [limits.counts]Tid,
         forgotten: [limits.counts]Forgotten,
-        /// The files whose blocks the disk source forgot, by a hash of their inode.
+        /// The files whose blocks the disk source forgot in this count, once it forgot one.
         blind_inos: [blind_bits / 64]u64,
         /// The author of the report with the highest number, for the fault `smear_onto_latest_run`.
         latest: ?struct { count: Count, n: Number, author: Author },
@@ -514,7 +515,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.mark_len = 0;
             @memset(&self.settled, 0);
             @memset(&self.forgotten, .{});
-            @memset(&self.blind_inos, 0);
             self.latest = null;
             for (&self.folds) |*f| f.round = 0;
             self.round = 1;
@@ -841,22 +841,25 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.unsettled = true;
         }
 
-        /// The disk source forgot which blocks the file of inode `ino` holds: data written to them
-        /// in place is said of no file until the inode changes again.
+        /// The disk source forgot which blocks the file or directory of inode `ino` holds: until the
+        /// inode changes again, data written to them in place is said of no file, and names made in
+        /// them are not said. What is said of such a file, or of a block of no file, is a gap; that a
+        /// report of it does not show on the disk makes it no lie.
         pub fn forgetBlocks(self: *Self, ino: u64) void {
             const b = blindBit(ino);
+            if (!self.forgotten[self.current].blocks) @memset(&self.blind_inos, 0);
             self.forgotten[self.current].blocks = true;
+            self.unsettled = true;
             self.blind_inos[b / 64] |= @as(u64, 1) << @intCast(b % 64);
         }
 
         fn blindBit(ino: u64) usize {
-            const bits = comptime std.math.log2_int(usize, blind_bits);
-            return @intCast((ino *% 0x9e3779b97f4a7c15) >> @intCast(64 - @as(u7, bits)));
+            return @intCast(ino & (blind_bits - 1));
         }
 
-        fn isBlind(self: *const Self, c: Count, key: FileKey) bool {
+        fn isBlind(self: *const Self, c: Count, ino: u64) bool {
             if (!self.forgotten[c].blocks or c != self.current) return self.forgotten[c].blocks;
-            const b = blindBit(key.ino);
+            const b = blindBit(ino);
             return self.blind_inos[b / 64] & (@as(u64, 1) << @intCast(b % 64)) != 0;
         }
 
@@ -1166,7 +1169,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.current = try self.counts.open(to.count, to.kernel, to.commit);
             self.settled[self.current] = to.commit;
             if (!self.procs.restored(&self.counts, self.current)) try self.counts.lost(self.current, .lifecycle, to.kernel, 1);
-            @memset(&self.blind_inos, 0);
             return self.current;
         }
 
@@ -1359,6 +1361,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // A block of the filesystem's own changed by its journal: which act it served is
                 // not said.
                 if (h.is.own and !sum.any) sum.reason = .no_key;
+                // It may be a file's whose blocks the disk source forgot.
+                if (!h.is.own and !sum.any and self.forgotten[f.count].blocks) sum.gap = true;
                 return;
             };
             const data = h.is.content and !f.raw_only and !h.is.truncate;
@@ -1484,10 +1488,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
         }
 
-        /// Write report `j` accounts for the fact: a gap when a fact its data could have landed by
-        /// was left out.
+        /// Write report `j` accounts for the fact: a gap when its data could have landed before with
+        /// no fact that says so.
         fn accountWrite(self: *Self, sum: *Summary, j: u32) void {
             self.account(sum, j);
+            if (self.isBlind(self.kept[j].count, self.kept[j].body.write.file.ino)) sum.gap = true;
             const h = self.forgotten[self.kept[j].count].left_out orelse return;
             if (self.tids[j] <= h.hi) sum.gap = true;
         }
@@ -1835,9 +1840,18 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (tid > ready) return if (closed) .{ .none = .kernel_gap } else null;
             return switch (try self.fold(r.count, r.body.file().?, tid, seen.mark)) {
                 .matched => .matched,
-                .mismatch => .mismatch,
+                .mismatch => if (self.isNameHidden(r)) .{ .none = .disk_gap } else .mismatch,
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
+            };
+        }
+
+        /// Whether a name the report made or removed is in a directory whose blocks the disk source
+        /// forgot.
+        fn isNameHidden(self: *const Self, r: *const Kept) bool {
+            return switch (r.body) {
+                .name => |*nm| self.isBlind(r.count, nm.parent) or self.isBlind(r.count, nm.old_parent),
+                .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => false,
             };
         }
 
@@ -1897,7 +1911,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Why the content of a file could have changed since transaction `from` with no fact that
         /// says so; null when it could not.
         fn notAllSeen(self: *const Self, c: Count, key: FileKey, from: Tid) ?types.Silence {
-            if (self.isBlind(c, key)) return .disk_gap;
+            if (self.isBlind(c, key.ino)) return .disk_gap;
             // What the disk showed of it before is not remembered.
             const forgotten = self.files.forgotten_to;
             if (forgotten > 0 and from <= forgotten +| 1 and self.files.find(c, key) == null) return .nothing_to_compare;

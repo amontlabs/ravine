@@ -949,7 +949,7 @@ test "a transaction the observer gave up is delivered as a gap, and a restore at
     r.b.onDiskEvent(.{ .commit = 3 });
     r.b.flushFacts();
     // A block of a table, in a transaction still to come: delivered stays at 3.
-    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 4 } });
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 4, .block = 9 } });
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     // Transaction 4 refused and given up: no commit of it will come.
@@ -1273,4 +1273,53 @@ test "a computer paused for an hour does not end the account of what was written
     r.b.onDiskEvent(ev(24, fileFact(.write, 12, 31)));
     try databaseSyncs(&r, 24, 3790 * second);
     try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "a file the disk source forgot for room leaves the other files' opinions, and calls no one a liar" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // File 90's blocks are forgotten for a newer file's. Run A writes it and another, and syncs
+    // both: 90's data lands in place, said of no file.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 90, .gen = 1, .dev = 7, .tid = 5 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 91, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 5, .ino = 90 } });
+    r.b.onDiskEvent(ev(5, fileFact(.write, 91, 30)));
+    var lone = fileFact(.unowned, 0, 40);
+    lone.file = null;
+    r.b.onDiskEvent(ev(0, lone));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    for ([_]u64{ 90, 91 }) |ino| r.k.emit(file, .{ .kind = kind(.sync), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .aux32 = 5, .aux = 2 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+    // Whose block that is, is not known.
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
+    // Neither 90's write nor its sync is a lie: the disk source could not tell.
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(n - 2).?);
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(n - 4).?);
+    // A name made in a directory it forgot may not be said: no lie either.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 6, .ino = 60 } });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 92, .gen = 1, .dev = 7, .tid = 6, .aux = 60, .text = "here" });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 93, .gen = 1, .dev = 7, .tid = 6, .aux = 61, .text = "never" });
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(r.m.nextReport() - 2).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(r.m.nextReport() - 1).?);
+    // A block written in place that no file held is still a hidden act when nothing was forgotten.
+    var other: Rig = undefined;
+    try other.init();
+    defer other.deinit();
+    other.b.onDiskEvent(ev(0, lone));
+    other.b.onDiskEvent(.{ .commit = 5 });
+    other.b.flushFacts();
+    _ = try other.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, other.m.ofFact(0).?);
 }

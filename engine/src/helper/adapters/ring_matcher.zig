@@ -71,7 +71,9 @@
 //! behind it. A data block written in place (the observer's commit 0) joins the next commit the
 //! observer applies, the first by which the disk holds it, quiet or not. A gap of the observer is a
 //! disk gap of that commit (`Matcher.diskGap`): every file fact from it on is unattributed (`gap`)
-//! and no name report of it gets an opinion, while the boundary's facts are untouched.
+//! and no name report of it gets an opinion, while the boundary's facts are untouched. One that
+//! only says the observer forgot which blocks a file holds, to make room for a newer file's, leaves
+//! every other file as sure as before (`Matcher.forgetBlocks`).
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -614,6 +616,13 @@ pub const Bridge = struct {
             .commit => |t| self.applied(t),
             .gap => |g| {
                 self.stats.disk_gaps += 1;
+                const one_file = switch (g.reason) {
+                    .evicted => true,
+                    // A file with more runs of blocks than the observer keeps, or its own tables.
+                    .table_full => g.ino != 0,
+                    .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .resync, .partial_block, .zeroes_unread, .left_out => false,
+                };
+                if (one_file) return self.m.forgetBlocks(g.ino);
                 // A gap of a transaction names it; one of a block written in place reaches the
                 // next commit, by which the disk holds it.
                 // A transaction the observer gave up, or passed over to follow the log again, will
