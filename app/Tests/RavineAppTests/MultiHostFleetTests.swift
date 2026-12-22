@@ -1894,16 +1894,45 @@ final class FleetHarness {
             }
             #expect(installs() == 1 && checks() == 4)
         }
-        // One that needs root first cannot be updated at all.
-        let rootless = ServerCheckResult(
-            outcome: .rootNeeded, kvmOk: false, installedVersion: "0.1.0", installedProtocol: 7)
-        for checked in [[rootless], [older, rootless]] {
-            try await updating(checked, unsupported: true) { fleet, _, _, installs in
-                try await waitUntil("the failure is said") {
-                    fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0")
+    }
+
+    /// An older server that needs something done there first says what, with the command that does it
+    /// when there is one, and promises no retry that cannot help. It is updated once that is done.
+    @Test func anOlderServerSaysWhatItNeedsBeforeItIsUpdated() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        func rootless(kvm: String, command: String?) -> ServerCheckResult {
+            ServerCheckResult(
+                outcome: .rootNeeded, kvmOk: false, kvmDetail: kvm, lingerOk: false, lingerDetail: "User linger off",
+                installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command)
+        }
+        let command = "ssh -t me@devbox 'sudo loginctl enable-linger $USER'"
+        let denied = rootless(kvm: "/dev/kvm permission denied", command: command)
+        let missing = rootless(kvm: "/dev/kvm not found", command: nil)
+        let mac = ServerCheckResult(
+            outcome: .olderInstalled, platform: .mac, os: "Darwin", arch: "arm64", installedVersion: "0.1.0", installedProtocol: 7)
+        let begins = "Ravine on devbox needs an update (0.1.0 → 0.2.0). "
+        for (checked, note, shownCommand) in [
+            ([denied], "/dev/kvm permission denied. User linger off. Run this in a terminal, and Ravine updates it.", command),
+            ([older, denied], "/dev/kvm permission denied. User linger off. Run this in a terminal, and Ravine updates it.", command),
+            ([missing], "/dev/kvm not found. User linger off.", nil),
+            ([mac], "Ravine updates no Mac over ssh. Install Ravine 0.2.0 there.", nil),
+        ] as [([ServerCheckResult], String, String?)] {
+            try await updating(checked, unsupported: true) { fleet, _, checks, installs in
+                var needs: ServerNeed?
+                try await waitUntil("what it needs is said") {
+                    guard case .updateFailed("0.1.0", "0.2.0", let said?) = fleet.reachability(of: devbox) else { return false }
+                    needs = said
+                    return true
                 }
-                #expect(installs() == 0)
+                #expect(fleet.reachability(of: devbox).badge() == "Needs an update" && installs() == 0)
+                #expect(needs?.command == shownCommand)
+                #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: "0.1.0", to: "0.2.0", needs: needs)
+                    == begins + note + " ssh still works.")
             }
+        }
+        try await updating([older, denied, denied, older], unsupported: true) { fleet, _, _, installs in
+            try await waitUntil("devbox updated once root did its part") { fleet.reachability(of: devbox) == .live }
+            #expect(installs() == 1)
         }
     }
 

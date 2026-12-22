@@ -50,8 +50,14 @@ enum OnboardingCopy {
         return "Update Ravine on this Mac (\(localVersion) → newer). ssh still works."
     }
 
-    static func updateFailedNote(hostName: String, from: String?, to: String) -> String {
-        "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)). It is tried again when you open Ravine again. ssh still works."
+    static func updateFailedNote(hostName: String, from: String?, to: String, needs: ServerNeed? = nil) -> String {
+        if let needs {
+            let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
+            let missing = needs.missing.isEmpty ? "" : " \(needs.missing)."
+            let next = needs.command == nil ? "" : " Run this in a terminal, and Ravine updates it."
+            return versions + missing + next + " ssh still works."
+        }
+        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)). It is tried again when you open Ravine again. ssh still works."
     }
 
     @MainActor
@@ -59,7 +65,7 @@ enum OnboardingCopy {
         switch fleet.reachability(of: host.id) {
         case .updating(let from, let to):
             return (from.map { "\($0) → \(to)" } ?? to, true)
-        case .updateFailed(let from, let to):
+        case .updateFailed(let from, let to, _):
             return (from.map { "\($0) → \(to)" } ?? to, true)
         case .updateMacApp(let local, let remote):
             if let text = remote, !text.isEmpty, text != local {
@@ -672,10 +678,13 @@ struct ServerDetailView: View {
                                     hostName: host.name,
                                     localVersion: local,
                                     remoteVersion: remote))
-                        } else if case .updateFailed(let from, let to) = reach {
+                        } else if case .updateFailed(let from, let to, let needs) = reach {
                             OnboardingNoteBox(
                                 tone: .amber,
-                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to))
+                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to, needs: needs))
+                            if let command = needs?.command {
+                                OnboardingCmdBox(command: command, wrap: true)
+                            }
                         }
 
                         if let syncError = fleet.sshSyncErrors[host.id] {

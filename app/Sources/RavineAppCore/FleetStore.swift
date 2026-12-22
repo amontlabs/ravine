@@ -19,8 +19,9 @@ public enum HostReachability: Equatable, Sendable {
     case updating(from: String?, to: String)
     /// Server speaks a breaking newer protocol than this Mac app.
     case updateMacApp(localVersion: String, remoteVersion: String?)
-    /// Server is older than this Mac app, shares no protocol version with it, and could not be updated.
-    case updateFailed(from: String?, to: String)
+    /// Server is older than this Mac app, shares no protocol version with it, and could not be updated;
+    /// `needs` when it cannot be until something is done there.
+    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil)
     /// Not reached; `lastSeenNs` is when it last was, if ever.
     case offline(lastSeenNs: Int64?)
 
@@ -28,7 +29,7 @@ public enum HostReachability: Equatable, Sendable {
 
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
 
-    /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`, `Update failed`,
+    /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`, `Update failed`, `Needs an update`,
     /// or `Offline · last seen 14:32`.
     public func badge(timeZone: TimeZone = .current) -> String {
         switch self {
@@ -36,7 +37,8 @@ public enum HostReachability: Equatable, Sendable {
         case .connecting: return "Connecting"
         case .updating: return "Updating…"
         case .updateMacApp: return "Update Mac app"
-        case .updateFailed: return "Update failed"
+        case .updateFailed(_, _, nil): return "Update failed"
+        case .updateFailed: return "Needs an update"
         case .offline(nil): return "Offline"
         case .offline(let ns?):
             var calendar = Self.gregorianCalendar
@@ -65,8 +67,33 @@ public enum ServerVersionState: Equatable, Sendable {
     case newer(remoteVersion: String?)
     /// The server is older, and is updated once it answers.
     case older(remoteVersion: String?)
-    /// The server is older, and its last update did not succeed.
-    case updateFailed(from: String?, to: String)
+    /// The server is older, and its last update did not succeed, or none can before what it `needs`.
+    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil)
+}
+
+/// What an older server needs, there, before Ravine can update it.
+public struct ServerNeed: Equatable, Sendable {
+    /// What is missing, as the check says it.
+    public let missing: String
+    /// The command that gives it, run in this Mac's terminal; nil when none does.
+    public let command: String?
+
+    /// Nil for a server that needs nothing.
+    init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
+        if check.platform == .mac {
+            missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there"
+            command = nil
+        } else if check.outcome == .rootNeeded {
+            missing = [(check.kvmOk, check.kvmDetail), (check.cowOk, check.cowDetail), (check.lingerOk, check.lingerDetail)]
+                .filter { !$0.0 && !$0.1.isEmpty }.map(\.1).joined(separator: ". ")
+            command = check.rootCommand.flatMap { $0.isEmpty ? nil : $0 }
+        } else if !hasServerFiles {
+            missing = "This build of Ravine does not hold the files of a Linux server"
+            command = nil
+        } else {
+            return nil
+        }
+    }
 }
 
 /// Where the Add server flow stands (`server-set-up-from-add-server`).
@@ -549,8 +576,8 @@ public final class FleetStore {
         }
         guard let store = store(for: host) else { return .offline(lastSeenNs: nil) }
         if case .disconnected(let error) = store.connectionState {
-            if case .updateFailed(let from, let to) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
-                return .updateFailed(from: from, to: to)
+            if case .updateFailed(let from, let to, let needs) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
+                return .updateFailed(from: from, to: to, needs: needs)
             }
             // It is this Mac that is newer: the server is updated at a later try.
             if case .older = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) { return .connecting }
@@ -1151,6 +1178,8 @@ public final class FleetStore {
         check.outcome == .olderInstalled && check.platform == .linux && check.tellsRunningEngine
     }
 
+    private var hasServerFiles: Bool { hasCustomServerInstaller || bundleDirectoryProvider() != nil }
+
     /// Shows a server that is not updated, by what `check` said of it.
     private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
         let host = HostID.remote(hostName)
@@ -1160,9 +1189,11 @@ public final class FleetStore {
         } else if check.outcome == .newerInstalled {
             remoteVersions[host] = check.installedVersion
             serverUpdateState[host] = .newer(remoteVersion: check.installedVersion)
-        } else if check.platform == .linux, check.runsOlder(than: localVersion) {
+        } else if check.runsOlder(than: localVersion) {
             remoteVersions[host] = check.installedVersion
-            serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: localVersion)
+            serverUpdateState[host] = .updateFailed(
+                from: check.installedVersion, to: localVersion,
+                needs: ServerNeed(check, version: localVersion, hasServerFiles: hasServerFiles))
         }
     }
 
@@ -1190,7 +1221,7 @@ public final class FleetStore {
             }
             self.probedNewerVersionHosts.insert(hostName)
             if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
-               self.hasCustomServerInstaller || self.bundleDirectoryProvider() != nil {
+               self.hasServerFiles {
                 // It is this Mac that is newer: the server is updated as any older one.
                 self.remoteVersions[host] = check.installedVersion
                 await self.updateServer(hostName)
@@ -1277,6 +1308,8 @@ public final class FleetStore {
         }
         guard Self.isUpdatable(check) else {
             serverUpdateState[host] = .same
+            // No update was tried: one is once root has done its part.
+            if check.outcome == .rootNeeded { attemptedAutoUpdateVersions[hostName] = nil }
             showUnupdated(hostName, check)
             // Another Mac may have updated it to this release: it connects then.
             if serverUpdateState[host] == .same {
