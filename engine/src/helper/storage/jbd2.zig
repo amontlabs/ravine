@@ -103,43 +103,14 @@ pub const Super = struct {
         return 8 + @as(usize, if (self.csum_v2) 2 else 0) + @as(usize, if (self.is64) 4 else 0);
     }
 
-    fn tailOk(self: *const Super, b: *const Block) bool {
-        if (!self.checksummed()) return true;
-        const c = crc.raw(crc.raw(self.seed, b[0 .. block_size - 4]), &[_]u8{ 0, 0, 0, 0 });
-        return c == be32(b, block_size - 4);
+    /// The checksum at the end of a descriptor or a revoke block, taken with its field zero.
+    fn tailCsum(self: *const Super, b: *const Block) u32 {
+        return crc.raw(crc.raw(self.seed, b[0 .. block_size - 4]), &[_]u8{ 0, 0, 0, 0 });
     }
 
-    fn commitOk(self: *const Super, b: *const Block) bool {
-        if (!self.checksummed()) return true;
-        const c = crc.raw(crc.raw(crc.raw(self.seed, b[0..16]), &[_]u8{ 0, 0, 0, 0 }), b[20..]);
-        return c == be32(b, 16);
-    }
-
-    fn dataOk(self: *const Super, seq: u32, data: *const Block, want: u32) bool {
-        if (!self.checksummed()) return true;
-        var s: [4]u8 = undefined;
-        std.mem.writeInt(u32, &s, seq, .big);
-        const c = crc.raw(crc.raw(self.seed, &s), data);
-        return if (self.csum_v3) c == want else (c & 0xFFFF) == want;
-    }
-
-    /// Writes the checksums a journal block of `kind` carries, for the tests and the
-    /// simulator's guest.
-    pub fn seal(self: *const Super, kind: u32, b: *Block) void {
-        if (!self.checksummed()) return;
-        switch (kind) {
-            block_descriptor, block_revoke => {
-                std.mem.writeInt(u32, b[block_size - 4 ..][0..4], 0, .big);
-                const c = crc.raw(crc.raw(self.seed, b[0 .. block_size - 4]), &[_]u8{ 0, 0, 0, 0 });
-                std.mem.writeInt(u32, b[block_size - 4 ..][0..4], c, .big);
-            },
-            block_commit => {
-                std.mem.writeInt(u32, b[16..20], 0, .big);
-                const c = crc.raw(crc.raw(crc.raw(self.seed, b[0..16]), &[_]u8{ 0, 0, 0, 0 }), b[20..]);
-                std.mem.writeInt(u32, b[16..20], c, .big);
-            },
-            else => {},
-        }
+    /// The checksum at byte 16 of a commit block, taken with its field zero.
+    fn commitCsum(self: *const Super, b: *const Block) u32 {
+        return crc.raw(crc.raw(crc.raw(self.seed, b[0..16]), &[_]u8{ 0, 0, 0, 0 }), b[20..]);
     }
 
     /// The tag checksum of a data block.
@@ -148,6 +119,29 @@ pub const Super = struct {
         std.mem.writeInt(u32, &s, seq, .big);
         const c = crc.raw(crc.raw(self.seed, &s), data);
         return if (self.csum_v3) c else c & 0xFFFF;
+    }
+
+    fn tailOk(self: *const Super, b: *const Block) bool {
+        return !self.checksummed() or self.tailCsum(b) == be32(b, block_size - 4);
+    }
+
+    fn commitOk(self: *const Super, b: *const Block) bool {
+        return !self.checksummed() or self.commitCsum(b) == be32(b, 16);
+    }
+
+    fn dataOk(self: *const Super, seq: u32, data: *const Block, want: u32) bool {
+        return !self.checksummed() or self.dataCsum(seq, data) == want;
+    }
+
+    /// Writes the checksums a journal block of `kind` carries, for the tests and the
+    /// simulator's guest.
+    pub fn seal(self: *const Super, kind: u32, b: *Block) void {
+        if (!self.checksummed()) return;
+        switch (kind) {
+            block_descriptor, block_revoke => std.mem.writeInt(u32, b[block_size - 4 ..][0..4], self.tailCsum(b), .big),
+            block_commit => std.mem.writeInt(u32, b[16..20], self.commitCsum(b), .big),
+            else => {},
+        }
     }
 };
 
