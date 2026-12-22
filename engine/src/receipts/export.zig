@@ -2173,6 +2173,15 @@ const tap_cases = [_]TapCase{
         .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .state = "starting" },     .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2, .process = "8" } },
         .{ .moment = .{ .count = 2, .since = 2 } },
     }, .want = &.{ "a-", "" } },
+    .{ .what = "the computer known stopped before the last of what its helper sent is read, its count's end among it: nothing is missing", .rows = &.{
+        .{ .state = "running" }, .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } }, .{ .file = .{ .name = 'a', .since = 0 } },
+        .{ .state = "stopped" }, .{ .end = 1 },                .{ .ask = create },             .{ .taken = .{ .id = 1, .parent = null } },
+    }, .want = &.{"a"} },
+    .{ .what = "the computer known stopped before anything of its helper is read, its hello among it: no checkpoint waits for more", .rows = &.{
+        .{ .state = "running" },                   .{ .state = "stopped" },                 .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },
+        .{ .file = .{ .name = 'a', .since = 0 } }, .{ .gap = .{ .missing = null } },        .{ .ask = create },           .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .ask = create },                        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a!-", "" } },
     .{ .what = "a checkpoint of a helper not heard yet", .rows = &.{
         .{ .state = "running" }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
     }, .want = &.{"?"} },
@@ -2277,6 +2286,11 @@ const tap_cases = [_]TapCase{
         .{ .ask = create },      .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2 } },            .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
         .{ .ask = create },      .{ .moment = .{ .count = 2, .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 2 } }, .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 4 } }, .{ .taken = .{ .id = 4, .parent = 3 } },
     }, .want = &.{ "", "-", "b-", "" } },
+    .{ .what = "a count lost before the mark of a checkpoint taken was read, and that mark read once the next one is asked for: both may miss a file", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } }, .{ .ask = create },                         .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .gap = .{ .missing = null } },        .{ .open = .{ .count = 2 } }, .{ .ask = create },             .{ .moment = .{ .count = 2, .since = 1 } }, .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "-", "-" } },
     .{ .what = "a helper from before its lines named checkpoints: by their places, as they always were", .rows = &.{
         .{ .state = "running" },                      .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
         .{ .file = .{ .name = 'a', .since = null } }, .{ .gap = .{ .missing = 2 } },              .{ .ask = create }, .{ .taken = .{ .id = 2, .parent = 1 } },

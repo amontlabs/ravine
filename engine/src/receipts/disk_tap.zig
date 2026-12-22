@@ -512,7 +512,8 @@ pub const DiskTap = struct {
             // What a helper gone had on the wire may be read after the next one's lines: a mark
             // ends the gaps of helpers that began no later than its own.
             if (!g.open or g.from > helper.from) continue;
-            // The mark of a checkpoint under way is a new one; another may be one sent again.
+            // Of what another count lost, some may come after the mark of a checkpoint already taken;
+            // none after that of one under way, when it was asked for since.
             g.endAt(if (g.count == count and !late) since else if (since > t.lastTaken()) g.endOf(since) else since +| 1);
         };
         helper.newest = @max(helper.newest, since);
