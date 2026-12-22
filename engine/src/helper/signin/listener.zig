@@ -43,8 +43,9 @@ pub const Fd = c.fd_t;
 
 /// Connections held at once.
 pub const conn_max = 8;
-/// The longest request taken whole, head and body.
-pub const request_max = 8192;
+/// The longest request taken whole, head and body: the callback, and beside it the browser's
+/// cookies for `localhost`, a few KiB for each of the Mac's own services.
+pub const request_max = 32 * 1024;
 /// Bytes of a reply that are taken in all, the most the computer's side passes on.
 pub const reply_max = 1024 * 1024;
 /// The time a connection has to send its request, from the moment it was accepted.

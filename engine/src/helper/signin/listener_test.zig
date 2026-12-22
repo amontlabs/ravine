@@ -518,7 +518,7 @@ test "a POST is forwarded with its body, and a body too long is refused without 
     defer l.close();
     var buf: [1024]u8 = undefined;
     // A body too long for the one request taken whole.
-    const too_long = std.fmt.bufPrint(&buf, "POST /cb?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Length: 9000\r\n\r\n", .{port}) catch "";
+    const too_long = std.fmt.bufPrint(&buf, "POST /cb?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Length: 40000\r\n\r\n", .{port}) catch "";
     try testing.expectEqual(@as(u16, 413), (try roundTrip(&l, false, port, too_long)).status);
     const chunked = std.fmt.bufPrint(&buf, "POST /cb?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", .{port}) catch "";
     try testing.expectEqual(@as(u16, 400), (try roundTrip(&l, false, port, chunked)).status);
@@ -1279,4 +1279,16 @@ test "the Mac's cookies and passwords for localhost stay out of the computer" {
         g.request[0..g.request_len],
     );
     try testing.expect(!contains(std.mem.asBytes(&l), canary));
+}
+
+test "a callback with many cookies for localhost beside it is still the callback" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/cb", "st");
+    defer l.close();
+    const cookie = "Cookie: next-auth.session-token=" ++ @as([4000]u8, @splat('c')) ++ "\r\n";
+    var buf: [16 * 1024]u8 = undefined;
+    const request = try std.fmt.bufPrint(&buf, "GET /cb?code=1&state=st HTTP/1.1\r\nHost: localhost:{d}\r\n" ++ cookie ++ cookie ++ cookie ++ "\r\n", .{port});
+    try testing.expectEqualStrings(answers.received_page, (try roundTrip(&l, false, port, request)).text());
+    try testing.expectEqual(@as(usize, 1), g.forwards);
 }
