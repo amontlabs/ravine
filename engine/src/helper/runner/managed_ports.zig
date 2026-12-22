@@ -141,7 +141,8 @@ pub fn parseListing(bytes: []const u8, out: *[listeners_max]Listener) error{Malf
 pub const Boundary = struct {
     ctx: *anyopaque,
     /// Takes `fd`, whose `CONNECT` head is still unread, and serves it as the computer's own
-    /// connection; returns once it ended. `cancel` becomes readable when the preview closes.
+    /// connection; returns once it ended. `cancel` becomes readable when the preview closes or
+    /// the computer pauses, and stays so.
     connect_fn: *const fn (ctx: *anyopaque, fd: Fd, cancel: Fd) void,
     /// Records a request the preview proxy refused: its host and why.
     refuse_fn: *const fn (ctx: *anyopaque, host: []const u8, why: []const u8) void,
@@ -286,8 +287,6 @@ pub const Ports = struct {
         errdefer if (f.listen6) |fd| sys.close(fd);
         f.wake = sys.Wake.init() catch return error.ThreadFailed;
         errdefer f.wake.deinit();
-        f.cancel = sys.Wake.init() catch return error.ThreadFailed;
-        errdefer f.cancel.deinit();
         f.thread = std.Thread.spawn(.{}, Forward.acceptLoop, .{f}) catch return error.ThreadFailed;
         p.slots[at] = f;
     }
@@ -390,8 +389,7 @@ pub const Ports = struct {
         defer p.mutex.unlock();
         for (p.slots) |slot| {
             const s = slot orelse continue;
-            // Going on, a preview's connections through the boundary are no longer cancelled.
-            if (paused) s.endBridges() else s.cancel.drain();
+            if (paused) s.endBridges();
         }
     }
 
@@ -531,6 +529,10 @@ const Bridge = struct {
     done: std.atomic.Value(bool) = .init(false),
     mac: Fd = -1,
     guest: Fd = -1,
+    /// Readable once the bridge was ended, for a connection the boundary serves: its socket is the
+    /// boundary's. It is the connection's own, and stays readable: one that waits for nothing during
+    /// a short pause finds it after.
+    cancel: ?sys.Wake = null,
     thread: ?std.Thread = null,
 
     /// Shuts both sides, so the bridge's thread ends at once; under the forward's `mutex`.
@@ -539,6 +541,15 @@ const Bridge = struct {
         b.cut = true;
         if (b.mac >= 0) _ = c.shutdown(b.mac, c.SHUT.RDWR);
         if (b.guest >= 0) _ = c.shutdown(b.guest, c.SHUT.RDWR);
+        if (b.cancel) |*w| w.signal();
+    }
+
+    /// Closes what the bridge holds, its thread having ended, and frees its slot.
+    fn free(b: *Bridge) void {
+        closeIfOpen(&b.mac);
+        closeIfOpen(&b.guest);
+        if (b.cancel) |*w| w.deinit();
+        b.* = .{};
     }
 };
 
@@ -553,8 +564,6 @@ const Forward = struct {
     listen4: Fd = -1,
     listen6: ?Fd = null,
     wake: sys.Wake = undefined,
-    /// Readable once the forward closes: a connection the boundary serves ends with it.
-    cancel: sys.Wake = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     mutex: sys.Mutex = .{},
@@ -906,12 +915,15 @@ const Forward = struct {
         }
         // The boundary reads the `CONNECT` itself and owns the socket from here.
         const fd = b.mac;
+        const cancel = sys.Wake.init() catch return;
         {
             f.mutex.lock();
             defer f.mutex.unlock();
+            b.cancel = cancel;
+            if (b.cut or f.stopping.load(.acquire) or f.ports.paused.load(.acquire)) return;
             b.mac = -1;
         }
-        boundary.connect_fn(boundary.ctx, fd, f.cancel.read_fd);
+        boundary.connect_fn(boundary.ctx, fd, cancel.read_fd);
     }
 
     /// Joins the bridges that ended and frees their slots.
@@ -922,9 +934,7 @@ const Forward = struct {
                 defer f.mutex.unlock();
                 if (!b.used or !b.done.load(.acquire)) continue;
                 const t = b.thread;
-                closeIfOpen(&b.mac);
-                closeIfOpen(&b.guest);
-                b.* = .{};
+                b.free();
                 break :blk t;
             };
             if (thread) |t| t.join();
@@ -945,7 +955,6 @@ const Forward = struct {
         f.mutex.lock();
         defer f.mutex.unlock();
         for (&f.bridges) |*b| b.end();
-        f.cancel.signal();
     }
 
     fn end(f: *Forward) void {
@@ -962,12 +971,9 @@ const Forward = struct {
                 break :blk b.thread;
             };
             if (t) |thread| thread.join();
-            closeIfOpen(&b.mac);
-            closeIfOpen(&b.guest);
-            b.* = .{};
+            b.free();
         }
         f.wake.deinit();
-        f.cancel.deinit();
         if (f.key) |*key| std.crypto.secureZero(u8, key);
     }
 };
@@ -2560,6 +2566,55 @@ const FakeBoundary = struct {
         _ = b.refused.fetchAdd(1, .monotonic);
     }
 };
+
+/// A boundary in the middle of a step it does not wait in, such as a name's lookup: it looks at
+/// `cancel` only once it is let go on.
+const BusyBoundary = struct {
+    entered: sys.Wake,
+    go_on: sys.Wake,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    done: sys.Wake,
+
+    fn connect(ctx: *anyopaque, fd: Fd, cancel: Fd) void {
+        const b: *BusyBoundary = @ptrCast(@alignCast(ctx));
+        defer b.done.signal();
+        defer sys.close(fd);
+        b.entered.signal();
+        _ = io.socket.pollReadable(b.go_on.read_fd, 5000) catch return;
+        b.go_on.drain();
+        b.cancelled.store(io.socket.pollReadable(cancel, 0) catch false, .release);
+    }
+
+    fn refuse(_: *anyopaque, _: []const u8, _: []const u8) void {}
+
+    fn wait(w: *sys.Wake) !void {
+        try testing.expect(try io.socket.pollReadable(w.read_fd, 5000));
+        w.drain();
+    }
+};
+
+test "a preview's connection outside ends with a pause its boundary was busy through, and one made after it does not" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    var busy: BusyBoundary = .{ .entered = try .init(), .go_on = try .init(), .done = try .init() };
+    defer for ([_]*sys.Wake{ &busy.entered, &busy.go_on, &busy.done }) |w| w.deinit();
+    defer ports.closeAll();
+    ports.boundary = .{ .ctx = &busy, .connect_fn = BusyBoundary.connect, .refuse_fn = BusyBoundary.refuse };
+    var next_id: u64 = 1;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+    for ([_]bool{ true, false }) |paused_meanwhile| {
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        try sendAll(fd, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+        try BusyBoundary.wait(&busy.entered);
+        if (paused_meanwhile) for ([_]bool{ true, false }) |paused| ports.setPaused(paused);
+        busy.go_on.signal();
+        try BusyBoundary.wait(&busy.done);
+        try testing.expectEqual(paused_meanwhile, busy.cancelled.load(.acquire));
+    }
+}
 
 test "a head is sent to the guest as closingHead makes it, in as few writes as its kept runs" {
     const Case = struct { head: []const u8, writes: usize };
