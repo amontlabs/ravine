@@ -56,37 +56,26 @@ pub const Decision = union(enum) {
     /// passed or read.
     hold: Then,
 
+    /// Whether both do the same with a connection, whatever they say of a refusal.
     pub fn same(a: Decision, b: Decision) bool {
-        return switch (a) {
-            .refuse => switch (b) {
-                .refuse => true,
-                .pass, .read, .hold => false,
-            },
-            .pass => switch (b) {
-                .pass => true,
-                .refuse, .read, .hold => false,
-            },
-            .read => switch (b) {
-                .read => true,
-                .refuse, .pass, .hold => false,
-            },
-            .hold => |x| switch (b) {
-                .hold => |y| switch (x) {
-                    .pass => switch (y) {
-                        .pass => true,
-                        .read => false,
-                    },
-                    .read => switch (y) {
-                        .read => true,
-                        .pass => false,
-                    },
-                },
-                .refuse, .pass, .read => false,
+        return a.effect() == b.effect();
+    }
+
+    const Effect = enum { refused, passed, read, held_to_pass, held_to_read };
+
+    fn effect(d: Decision) Effect {
+        return switch (d) {
+            .refuse => .refused,
+            .pass => .passed,
+            .read => .read,
+            .hold => |then| switch (then) {
+                .pass => .held_to_pass,
+                .read => .held_to_read,
             },
         };
     }
 
-    /// Whether the decision lets the connection go on, now or once you allow it.
+    /// Whether the connection is refused: any other goes on, now or once you allow it.
     pub fn refused(d: Decision) bool {
         return switch (d) {
             .refuse => true,
@@ -591,22 +580,18 @@ pub const Registry = struct {
             },
             .refuse, .pass => false,
         };
-        if (reads) {
-            {
-                for (r.policy.secrets) |s| {
-                    if (!r.policy.holds(s) or !Config.inList(s.hosts, e.ask.host)) continue;
-                    if (e.held_len == held_max or s.name.len > e.held_names[0].len) {
-                        // More than a connection can follow: refused rather than held unseen.
-                        e.decision = .{ .refuse = "too-many-secrets" };
-                        break;
-                    }
-                    const name = e.held_names[e.held_len][0..s.name.len];
-                    @memcpy(name, s.name);
-                    e.held[e.held_len] = .{ .name = name, .digest = digestOf(s) };
-                    e.held_len += 1;
-                }
+        if (reads) for (r.policy.secrets) |s| {
+            if (!r.policy.holds(s) or !Config.inList(s.hosts, e.ask.host)) continue;
+            if (e.held_len == held_max or s.name.len > e.held_names[0].len) {
+                // More than a connection can follow: refused rather than held unseen.
+                e.decision = .{ .refuse = "too-many-secrets" };
+                break;
             }
-        }
+            const name = e.held_names[e.held_len][0..s.name.len];
+            @memcpy(name, s.name);
+            e.held[e.held_len] = .{ .name = name, .digest = digestOf(s) };
+            e.held_len += 1;
+        };
         switch (e.decision) {
             .refuse => {},
             .pass, .read, .hold => hold.take(r.policy, e.decision),
