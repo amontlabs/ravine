@@ -638,7 +638,10 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * "went_back" (the engine did not start and "found_version" runs there again) and "none_runs" (it did
  * not start and no other runs), both with "outcome" "service_start_failed", "still_starting" (its
  * engine runs and does not answer yet),
- * "unfinished" (the install may still be going on there; "outcome" is "failed"). */
+ * "unfinished" (the install may still be going on there; "outcome" is "failed").
+ *
+ * ravine_server_uninstall: when "outcome" is "failed", "detail" is the server's sentence of it or null,
+ * and "reason" is "busy", "no_flock" or null. */
 typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
 RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);
 RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr version, RavineStr bundle_dir,

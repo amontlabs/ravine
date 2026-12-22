@@ -474,6 +474,8 @@ pub const UninstallResult = struct {
     removed_lib: bool = false,
     /// Why it failed, in the server's own words; null when it said nothing of it.
     detail: ?[]u8 = null,
+    /// `busy` and `no_flock` alone have a name.
+    reason: ?Reason = null,
 
     pub fn deinit(self: *UninstallResult, gpa: std.mem.Allocator) void {
         if (self.detail) |s| gpa.free(s);
@@ -803,8 +805,11 @@ const script_head: []const u8 =
     \\  # and its link, `tried` and `tried-link`; those they replace, `unit` and `link`, when there are
     \\  # some; and `started`, once the new one was. It goes once an engine answers.
     \\  KEPT="$HOME_CLEAN/.local/lib/.ravine-before"
-    \\  # Removes what is left of such a mark under another name.
+    \\  # Removes what is left of such a mark under another name, and of what was to take its place.
     \\  clear_kept() {
+    \\    for left in "$HOME_CLEAN/.config/systemd/user/.ravine-engine.service.tmp."* "$HOME_CLEAN/.local/bin/.ravine.tmp."*; do
+    \\      if [ -f "$left" ] || [ -L "$left" ]; then rm -f "$left"; fi
+    \\    done
     \\    for left in "$KEPT".*; do
     \\      if [ ! -d "$left" ] || [ -L "$left" ]; then continue; fi
     \\      for file in tried tried-link unit link started; do rm -f "$left/$file" "$left/$file.new"; done
@@ -1103,8 +1108,9 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # does. The mark of a first one whose engine does not start stays, as nothing can go back.
     \\  settle() {
     \\    if same "$UNIT" "$KEPT/tried"; then
-    \\      # Its unit may have been cut before it was on the disk.
-    \\      flush "$UNIT" "$UNIT_DIR"
+    \\      # It may have been cut before its unit was on the disk, or its link was there.
+    \\      flush "$UNIT"
+    \\      place tried tried-link || stop "the link to the programs could not be written, so the install that was cut on this server could not be ended"
     \\      HOW=restart
     \\      if [ -e "$KEPT/started" ]; then HOW=look; fi
     \\      start_engine "$HOW"
@@ -1437,18 +1443,18 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  # Without that directory nothing is installed, and there is nowhere for the lock: an install that
     \\  # comes meanwhile makes it. It is looked for before the engine is stopped, and before each thing
     \\  # is removed.
-    \\  alone() { if [ "$LOCKED" -eq 0 ] && [ -d "$HOME_CLEAN/.local/lib" ]; then stop "$UNDER_WAY"; fi; }
+    \\  alone() { if [ "$LOCKED" -eq 0 ] && [ -d "$HOME_CLEAN/.local/lib" ]; then refuse busy "$UNDER_WAY"; fi; }
     \\  LOCKED=0
     \\  if [ -d "$HOME_CLEAN/.local/lib" ]; then
     \\    LOCKED=1
     \\    HELD=0
     \\    take_lock -n 2>/dev/null || HELD=$?
-    \\    case "$HELD" in 0) ;; 1) stop "$UNDER_WAY" ;; *) stop "$NO_FLOCK" ;; esac
+    \\    case "$HELD" in 0) ;; 1) refuse busy "$UNDER_WAY" ;; *) refuse no_flock "$NO_FLOCK" ;; esac
     \\    for left in "$LIB"/.staging-*; do
     \\      if is_under_way "${left##*/}" .staging-; then WAITING="$WAITING ${left##*/}"; fi
     \\    done
     \\    for left in "$LIB"/.ready-*; do
-    \\      if is_under_way "${left##*/}" .ready-; then stop "$UNDER_WAY"; fi
+    \\      if is_under_way "${left##*/}" .ready-; then refuse busy "$UNDER_WAY"; fi
     \\    done
     \\  fi
     \\  # An engine holds a lock on its data directory for as long as it runs, whoever started it. Leaves
@@ -1460,7 +1466,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\      stop "whether an engine runs with the data in $DATA_DIR could not be told, as this user cannot open it, so nothing was removed"
     \\    fi
     \\    flock -n -s "$DATA_DIR" true 2>/dev/null || HELD=$?
-    \\    if [ "$HELD" -gt 1 ]; then stop "$NO_FLOCK"; fi
+    \\    if [ "$HELD" -gt 1 ]; then refuse no_flock "$NO_FLOCK"; fi
     \\  }
     \\  # Looks among the processes for an engine of this user started from the programs' directory, and
     \\  # leaves its number in ENGINE, or nothing. Fails when they cannot all be seen. An engine keeps
@@ -1522,6 +1528,8 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    rm -f "$UNIT" || stop "$UNIT could not be removed"
     \\    REMOVED_SERVICE=1
     \\  fi
+    \\  # With the unit goes the mark of an install that was cut: there is none to end any more.
+    \\  if [ "$LOCKED" -eq 1 ]; then drop_kept; fi
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    service daemon-reload >/dev/null 2>&1 || true
     \\  fi
@@ -2271,8 +2279,11 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     })) orelse return .{ .outcome = .unreachable_host };
     defer ran.deinit(gpa);
     switch (ran.ended) {
-        .exited => |code| if (code == 255) return .{ .outcome = .unreachable_host } else if (code != 0) return failedUninstall(gpa, saidError(ran.stdout)),
-        .signalled, .gone => return failedUninstall(gpa, if (ran.timed_out) timed_out_detail else null),
+        .exited => |code| if (code == 255) return .{ .outcome = .unreachable_host } else if (code != 0) {
+            const reason = std.meta.stringToEnum(Reason, saidAfter(ran.stdout, "RAVINE_WHY ") orelse "");
+            return failedUninstall(gpa, saidAfter(ran.stdout, "RAVINE_ERR "), if (reason == .busy or reason == .no_flock) reason else null);
+        },
+        .signalled, .gone => return failedUninstall(gpa, if (ran.timed_out) timed_out_detail else null, null),
     }
 
     var res: UninstallResult = .{ .outcome = .failed };
@@ -2298,16 +2309,16 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     return .{ .outcome = .failed };
 }
 
-fn failedUninstall(gpa: std.mem.Allocator, why: ?[]const u8) error{OutOfMemory}!UninstallResult {
-    return .{ .outcome = .failed, .detail = if (why) |text| try gpa.dupe(u8, text) else null };
+fn failedUninstall(gpa: std.mem.Allocator, why: ?[]const u8, reason: ?Reason) error{OutOfMemory}!UninstallResult {
+    return .{ .outcome = .failed, .detail = if (why) |text| try gpa.dupe(u8, text) else null, .reason = reason };
 }
 
-/// The reason a script gave before it ended, when it gave one.
-fn saidError(stdout: []const u8) ?[]const u8 {
+/// What follows the word `prefix` in the first line of a script's output that begins with it.
+fn saidAfter(stdout: []const u8, prefix: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, stdout, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) return line["RAVINE_ERR ".len..];
+        if (std.mem.startsWith(u8, line, prefix)) return line[prefix.len..];
     }
     return null;
 }
@@ -2378,6 +2389,8 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         try sys.unlink(unit_z);
         res.removed_service = true;
     }
+    // With the unit goes the mark of an install that was cut: there is none to end any more.
+    if (lock.fd >= 0) try dropMark(arena.allocator(), home_clean);
 
     if (systemctl) |run| {
         var out: [64]u8 = undefined;
@@ -2400,6 +2413,48 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     if (lock.fd >= 0 and try kindAt(lib_z) == .directory and try removePrograms(gpa, lib_z, lib_real, &route)) res.removed_lib = true;
     res.kept_data_dir = kept_data;
     return res;
+}
+
+/// Removes the mark of an install that was cut, and what is left of one under another name, from the
+/// directory of the lock. What no install puts in one stays.
+fn dropMark(arena: std.mem.Allocator, home: []const u8) UninstallError!void {
+    const name = ".ravine-before";
+    const lib = try std.fmt.allocPrintSentinel(arena, "{s}/.local/lib", .{home}, 0);
+    const entries = sys.listDir(arena, lib) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NameTooLong => error.NameTooLong,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.WriteFailed,
+    };
+    // And what was to take the place of the unit and the link.
+    for ([_][2][]const u8{ .{ ".config/systemd/user", ".ravine-engine.service.tmp." }, .{ ".local/bin", ".ravine.tmp." } }) |at| {
+        const dir = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ home, at[0] }, 0);
+        const there = sys.listDir(arena, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Without the directory, or a way into it, no install left anything there to take.
+            error.NameTooLong, error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => continue,
+        };
+        for (there) |entry| {
+            if (!std.mem.startsWith(u8, entry, at[1])) continue;
+            const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, entry }, 0);
+            const kind = try kindAt(path) orelse continue;
+            if (kind != .directory) try sys.unlink(path);
+        }
+    }
+    for (entries) |entry| {
+        if (!std.mem.startsWith(u8, entry, name)) continue;
+        if (entry.len > name.len and entry[name.len] != '.') continue;
+        const mark = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ lib, entry }, 0);
+        if (try kindAt(mark) != .directory) continue;
+        // The unit it put in place goes last: a mark without the others says that there was none.
+        for ([_][]const u8{ "started", "link", "unit", "tried-link", "tried" }) |file| {
+            for ([_][]const u8{ "", ".new" }) |end| {
+                const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}{s}", .{ mark, file, end }, 0);
+                const kind = try kindAt(path) orelse continue;
+                if (kind != .directory) try sys.unlink(path);
+            }
+        }
+        _ = removedEmpty(mark);
+    }
 }
 
 /// Takes the lock of installs and uninstalls, unless an install that has all its files is still
@@ -3845,15 +3900,21 @@ test "an install cut at any step leaves an engine that starts, and the next one 
                 const whole = cut.outcome == .ok;
                 var named_buf: [64]u8 = undefined;
                 var dir_buf: [128]u8 = undefined;
-                // What the unit names is there, the new one or the one from before.
+                // What the unit names is there, the new one or the one from before. An install that finds
+                // this release running only ends the one that was cut.
+                const plain = !whole and start == .older and n % 2 == 0;
                 if (unitNames(&rig, &named_buf)) |name| {
                     try expectWhole(&rig, try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{name}), "before");
                 } else |err| if (start != .none or whole or err != error.NotFound) return err;
 
                 try cutAt(&rig, 0);
-                var next = try rig.reinstall(testing.allocator);
+                var next = if (plain) try rig.install(testing.allocator) else try rig.reinstall(testing.allocator);
                 defer next.deinit(testing.allocator);
                 try testing.expectEqual(InstallOutcome.ok, next.outcome);
+                var link_buf: [sys.path_max]u8 = undefined;
+                var name_buf: [64]u8 = undefined;
+                try rig.expectPath(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}/ravine", .{try unitNames(&rig, &name_buf)}), try rig.linkAt(bin_path, &link_buf));
+                try rig.shell("[ -z \"$(ls -A \"$HOME/.config/systemd/user\" \"$HOME/.local/bin\" | grep '^[.]')\" ]", .{});
                 try rig.expectBundled(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{try unitNames(&rig, &named_buf)}));
                 try rig.expectNone(kept_path);
                 var kept_buf: [256]u8 = undefined;
@@ -4096,6 +4157,40 @@ test "a service systemd did not read again is not told as started" {
     try testing.expectEqual(Reason.went_back, res.reason.?);
     var named_buf: [64]u8 = undefined;
     try testing.expectEqualStrings("0.1.4", try unitNames(&rig, &named_buf));
+}
+
+test "an uninstall after an install that was cut leaves none to end" {
+    const gpa = testing.allocator;
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        try rig.onSystemctl("if [ \"$2\" = restart ]; then kill -9 \"$(cat \"$T/script\")\" $PPID; exit 1; fi\n");
+        var cut = try rig.install(gpa);
+        defer cut.deinit(gpa);
+        try testing.expect(cut.outcome != .ok);
+        try rig.write(".local/lib/.ravine-before.77", "tried", "left");
+        try rig.write(".config/systemd/user", ".ravine-engine.service.tmp.77", "left");
+        try rig.write(".local/bin", ".ravine.tmp.77", "left");
+        try rig.write(".local/lib/.ravine-beforehand", "tried", "no install's");
+        try rig.onSystemctl("");
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        var before = try rig.check(gpa);
+        defer before.deinit(gpa);
+        try testing.expect(before.cut_install);
+        var res = if (over_ssh) try rig.uninstall(gpa) else try uninstallHere(gpa, rig.home, null);
+        defer res.deinit(gpa);
+        try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+        try rig.expectNone(kept_path);
+        try rig.expectNone(kept_path ++ ".77");
+        try rig.expectNone(".config/systemd/user/.ravine-engine.service.tmp.77");
+        try rig.expectNone(".local/bin/.ravine.tmp.77");
+        try rig.expectFile(".local/lib/.ravine-beforehand/tried", "no install's");
+        var after = try rig.check(gpa);
+        defer after.deinit(gpa);
+        try testing.expect(!after.cut_install and after.relation == null);
+    }
 }
 
 test "a first install that never ran is replaced by the next" {
@@ -4858,6 +4953,7 @@ test "an uninstall is refused while an install that was cut off still finishes, 
             defer res.deinit(testing.allocator);
             try testing.expectEqual(UninstallOutcome.failed, res.outcome);
             try testing.expectEqualStrings("An install is still finishing on this server, so nothing was removed. Try again in a few minutes.", res.detail.?);
+            try testing.expectEqual(Reason.busy, res.reason.?);
         } else try testing.expect(try uninstallOf(&rig, false, null) == null);
         if (held) |*lock| lock.release();
         held = null;

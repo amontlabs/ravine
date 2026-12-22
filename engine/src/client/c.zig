@@ -2647,6 +2647,7 @@ pub export fn ravine_server_uninstall(ssh_target: RavineStr, remote_data_dir: Ra
         .removed_bin = res.removed_bin,
         .removed_lib = res.removed_lib,
         .detail = res.detail,
+        .reason = if (res.reason) |reason| @tagName(reason) else null,
     });
 }
 
