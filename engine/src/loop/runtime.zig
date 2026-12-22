@@ -220,7 +220,7 @@ pub const Runtime = struct {
         // Every value comes back before any text is written or handed out: the record's
         // catch-up below writes text from the state's events through the vault.
         try rt.loadVault();
-        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up });
+        rt.recording = try recording_mod.Recording.openWithOptions(gpa, &rt.dir, &rt.vault, @backingInt(rt.store.state.history), .{ .segment_size_max = opts.segment_size_max, .unlabelled_catch_up = opts.unlabelled_catch_up, .name_key = datadir.nameKey(&rt.seal_key) });
         errdefer rt.recording.close();
         rt.refreshGate();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);

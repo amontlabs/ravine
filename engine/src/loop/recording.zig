@@ -59,6 +59,8 @@ pub const Recording = struct {
     /// While a secret of the state has no value in the vault, the lines of computers' sources
     /// are refused (`VaultGate`). The runtime sets it after every start and every input.
     gated: bool = false,
+    /// The key the digests of names are written with (`recorder.search.Guard.digestOf`).
+    name_key: ?[32]u8,
     /// The cutoffs of each computer's sources taken when an operation that takes a checkpoint
     /// started, for the checkpoint's line: its moment is then, not when its line is written.
     /// Held in place, so writing a line allocates nothing; kept across a catch-up for want of
@@ -74,6 +76,9 @@ pub const Recording = struct {
         /// the process held, which a stop took away, rather than from its event alone. Never set
         /// in the engine.
         unlabelled_catch_up: bool = false,
+        /// The key of this data directory the digests of names are written with; none is written
+        /// without it.
+        name_key: ?[32]u8 = null,
     };
 
     pub const OpenError = recorder.OpenError;
@@ -100,6 +105,7 @@ pub const Recording = struct {
             .scratch = undefined,
             .segment_size_max = opts.segment_size_max,
             .unlabelled_catch_up = opts.unlabelled_catch_up,
+            .name_key = opts.name_key,
         };
         const ops = dir.ops;
         var rel_buf: [48]u8 = undefined;
@@ -149,6 +155,7 @@ pub const Recording = struct {
     }
 
     pub fn close(self: *Recording) void {
+        if (self.name_key) |*key| std.crypto.secureZero(u8, key);
         self.closeScopes();
         self.scratch.deinit();
     }
@@ -317,6 +324,7 @@ pub const Recording = struct {
             .filter = .{ .ctx = self.vault, .filter_fn = withoutValues, .gpa = gpa },
             .empty_fn = holdsNone,
             .begun_fn = begunIn,
+            .name_key = if (self.name_key) |*key| key else null,
         };
     }
 

@@ -3478,6 +3478,7 @@ const RuntimeSnap = struct {
                 .tick = self.rec_tick,
                 .segment_size_max = self.rec_segment_size_max,
                 .unlabelled_catch_up = self.rec_unlabelled_catch_up,
+                .name_key = loop.datadir.nameKey(&self.seal_key),
                 .scratch = scratch,
                 .counts = .empty,
                 .gated = self.rec_gated,

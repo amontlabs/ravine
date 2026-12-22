@@ -41,6 +41,8 @@ pub const Guard = struct {
     /// The longest ending of a text, of `Begun.len` 4 or more, that begins a value and is not all
     /// of it.
     begun_fn: ?*const fn (ctx: *const anyopaque, text: []const u8) ?Begun = null,
+    /// The key the digests of names are written with (`digestOf`). Without one none is written.
+    name_key: ?*const [32]u8 = null,
 
     /// `text` with every value taken out of it, in each form it is searched in; null when it holds
     /// none. In memory of `filter.gpa`, which the caller wipes and frees.
@@ -197,6 +199,19 @@ pub const Guard = struct {
         const begun = (g.begun_fn orelse return null)(g.filter.ctx, text) orelse return null;
         const place = api.placeholder(begun.secret);
         return try std.mem.concat(g.filter.gpa, u8, &.{ text[0 .. text.len - begun.len], if (drop) "" else place.slice() });
+    }
+
+    /// The digest of a name as it is written: `given`, the one its helper made of the whole name,
+    /// under the key of this data directory. The plain one would let whoever reads a record or an
+    /// export try values against it. A name has one digest under one key, so two names stay two;
+    /// where the key was lost with `engine/` and made again, a name of before is another name. A
+    /// cut name with no digest, of a helper that gives none or a recorder that had no key, is known
+    /// by its text and its length (`named.keyOf`), and is never one with a name that has a digest.
+    pub fn digestOf(g: *const Guard, given: []const u8) ?[16]u8 {
+        const key = g.name_key orelse return null;
+        var mac: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, given, key);
+        return std.fmt.bytesToHex(mac[0..8].*, .lower);
     }
 };
 

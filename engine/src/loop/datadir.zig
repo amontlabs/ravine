@@ -232,6 +232,16 @@ fn checkLayout(dir: *const DataDir) StartError!void {
 
 pub const seal_key_size = 32;
 
+/// The key the digests of computers' names are written with (`recorder.search.Guard.digestOf`),
+/// made of the seal key, which only the engine reads and nothing hands out: random, made once for
+/// this data directory, and made again when `engine/` was lost. The digests of before are then
+/// those of other names, never the same by mistake.
+pub fn nameKey(seal_key: *const [seal_key_size]u8) [32]u8 {
+    var key: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&key, "ravine: digests of names", seal_key);
+    return key;
+}
+
 /// The key of `api.secretValueDigest`, made once and kept in `engine/seal.key`, so that a
 /// `secrets.add` sent again after a restart has the same digest and is the same call. It is
 /// written to a new file made with `O_EXCL` and `O_NOFOLLOW` that only its owner may read,

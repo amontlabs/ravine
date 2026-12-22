@@ -2,7 +2,8 @@
 //! taken out of them (`search.Guard`), and a stored line handed out the same way.
 //!
 //! A name held as the list of its bytes (`named`) that a value is taken out of is written as
-//! text, escaped, and the line says so.
+//! text, escaped, and the line says so. A digest of a name is never written as it was given
+//! (`Guard.digestOf`).
 
 const std = @import("std");
 const io = @import("io");
@@ -91,6 +92,7 @@ fn fields(jw: *json.Stringify, of: *const Fields, w: *Writing, depth: usize) Err
 
 fn field(jw: *json.Stringify, of: *const Fields, key: []const u8, v: Value, w: *Writing, depth: usize) Error!void {
     try writeKey(jw, key);
+    if (!w.stored and std.mem.endsWith(u8, key, "_digest")) return digest(jw, v, w);
     const how: search.How = .{ .escaped = says(of, key, "_escaped"), .cut = says(of, key, "_cut") };
     if (!try value(jw, v, how, w, depth + 1)) return;
     if (how.escaped) return;
@@ -112,6 +114,16 @@ fn says(of: *const Fields, key: []const u8, comptime what: []const u8) bool {
         };
     }
     return false;
+}
+
+/// A digest is written under the key of this data directory, or, where there is none to write it
+/// with, as nothing: a cut name is then known by its text and its length.
+fn digest(jw: *json.Stringify, v: Value, w: *Writing) Error!void {
+    const written = switch (v) {
+        .string => |s| w.guard.digestOf(s),
+        .null, .bool, .integer, .float, .number_string, .array, .object => null,
+    } orelse return jw.write(null);
+    _ = try text(jw, &written, .{}, w);
 }
 
 fn writeKey(jw: *json.Stringify, key: []const u8) json.Error!void {

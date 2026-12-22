@@ -2115,6 +2115,67 @@ test "counts on a scope: a secret's value is taken out of a name held as its byt
     }
 }
 
+test "counts on a scope: a digest of a name is written under the recorder's key alone, so names stay apart and no guess of a value can be tried" {
+    const Hide = struct {
+        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
+            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "PLACE");
+        }
+    };
+    const plain = struct {
+        fn of(name: []const u8) [16]u8 {
+            var h: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(name, &h, .{});
+            return std.fmt.bytesToHex(h[0..8].*, .lower);
+        }
+    }.of;
+    // A command whose last argument is not UTF-8, as its helper writes it: the digest is of all of
+    // it, and every byte but the value is in the line.
+    const argv = "curl\x00-u\x00admin:hunter2\x00caf\xe9";
+    const given = plain(argv);
+    const other = plain("/long/other");
+    const keys = [_]?[32]u8{ @splat(1), @splat(1), @splat(2), null };
+    var written: [keys.len][]const u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (&keys, &written) |*key, *digest| {
+        var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
+        defer b.sim.deinit();
+        b.sim.mkdirDurable("/rec");
+        try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator }, .name_key = if (key.*) |*k| k else null });
+        defer b.close();
+        const origin: Origin = .{ .outside_fact = .disk_tap };
+        try b.c.hello(origin, 1, 1, null, 0);
+        try b.c.line(origin, 1, 1, "process", try std.fmt.allocPrint(arena, "{{\"argv\":[\"curl\",\"-u\",\"admin:hunter2\",\"caf\\\\xe9\"],\"argv_escaped\":true,\"argv_digest\":\"{s}\"}}", .{&given}), 1);
+        // No value in this one: its digest is keyed all the same.
+        try b.c.line(origin, 1, 2, "file", try std.fmt.allocPrint(arena, "{{\"o\":{{\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":11,\"path_digest\":\"{s}\"}},\"old_path_digest\":\"{s}\",\"name_digest\":7}}", .{ &other, &given }), 1);
+        try b.scope.commit();
+        var out: std.ArrayList(u8) = .empty;
+        _ = try recorder.queryWithSys(arena, &b.ops, "/rec/c1", 1, .{}, &out);
+        for ([_][]const u8{ "hunter2", &given, &other }) |not| try testing.expect(std.mem.indexOf(u8, out.items, not) == null);
+        var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+        _ = it.next();
+        const one = (try std.json.parseFromSliceLeaky(std.json.Value, arena, it.next().?, .{})).object;
+        try testing.expectEqualStrings("admin:PLACE", one.get("argv").?.array.items[2].string);
+        const two = (try std.json.parseFromSliceLeaky(std.json.Value, arena, it.next().?, .{})).object;
+        try testing.expect(two.get("name_digest").? == .null);
+        if (key.* == null) {
+            try testing.expect(one.get("argv_digest").? == .null);
+            digest.* = "";
+            continue;
+        }
+        digest.* = one.get("argv_digest").?.string;
+        try testing.expectEqual(@as(usize, 16), digest.len);
+        // One name has one digest, in whichever field; another has another.
+        try testing.expectEqualStrings(digest.*, two.get("old_path_digest").?.string);
+        try testing.expect(!std.mem.eql(u8, digest.*, two.get("o").?.object.get("path_digest").?.string));
+    }
+    // The same key gives it again, another does not.
+    try testing.expectEqualStrings(written[0], written[1]);
+    try testing.expect(!std.mem.eql(u8, written[0], written[2]));
+}
+
 /// A scope of the simulated machine at `/rec/c1`, with its counts, the guard `guard` on every
 /// string a source sends.
 const Bench = struct {
