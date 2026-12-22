@@ -141,13 +141,18 @@ export function installNavigation({
   const savedScroll = new Map<string, number>();
 
   let current = initial;
-  let currentHref = `${win.location.pathname}${win.location.search}${win.location.hash}`;
+  // Where the shown page was last seen. A back or forward step changes the address, and the scroll with it, before
+  // the page: what is read then belongs to the page on its way, not to this one.
+  let seen = { href: `${win.location.pathname}${win.location.search}${win.location.hash}`, y: win.scrollY };
   let navSeq = 0;
   let activeTransition: ViewTransitionLike | null = null;
   let idleHandle: number | null = null;
   let idleViaTimeout = false;
 
   const historyKey = () => `${win.location.pathname}${win.location.search}${win.location.hash}`;
+  const remember = () => {
+    if (routeForPath(win.location.pathname) === current.page) seen = { href: historyKey(), y: win.scrollY };
+  };
 
   const loadRoute = (page: SitePage): Promise<RouteController> => {
     const ready = controllers.get(page);
@@ -183,7 +188,8 @@ export function installNavigation({
     if (!shell) return;
 
     closeThemeMenu(doc);
-    savedScroll.set(currentHref, win.scrollY);
+    if (mode === 'pop') savedScroll.set(seen.href, seen.y);
+    else savedScroll.set(historyKey(), win.scrollY);
 
     const nextHref = `${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`;
     if (mode !== 'pop') {
@@ -193,7 +199,6 @@ export function installNavigation({
         else win.history.pushState(null, '', nextHref);
       }
     }
-    currentHref = nextHref;
 
     const switchingPage = next !== current;
     if (switchingPage) {
@@ -222,6 +227,7 @@ export function installNavigation({
     } else {
       instantScroll(win, 0);
     }
+    seen = { href: nextHref, y: win.scrollY };
 
     syncChrome(doc);
   };
@@ -331,6 +337,7 @@ export function installNavigation({
   const onPopState = () => {
     const url = new URL(win.location.href);
     const targetPage = routeForPath(url.pathname);
+    if (targetPage === current.page) remember();
     if (!targetPage || targetPage === current.page) return;
     void navigateTo(url, 'pop');
   };
@@ -339,6 +346,7 @@ export function installNavigation({
   doc.addEventListener('pointerover', onPrewarmEvent, { passive: true });
   doc.addEventListener('focusin', onPrewarmEvent, { passive: true });
   win.addEventListener('popstate', onPopState);
+  win.addEventListener('scroll', remember, { passive: true });
 
   if (prewarmOnIdle) {
     const other: SitePage = initial.page === 'home' ? 'workshop' : 'home';
@@ -371,6 +379,7 @@ export function installNavigation({
       doc.removeEventListener('pointerover', onPrewarmEvent);
       doc.removeEventListener('focusin', onPrewarmEvent);
       win.removeEventListener('popstate', onPopState);
+      win.removeEventListener('scroll', remember);
       if (idleHandle !== null) {
         if (idleViaTimeout) win.clearTimeout(idleHandle);
         else (win as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleHandle);
