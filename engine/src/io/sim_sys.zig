@@ -902,11 +902,6 @@ pub const SimSys = struct {
         return n;
     }
 
-    /// Descriptors opened before a crash and not closed since.
-    pub fn deadFds(self: *const SimSys) usize {
-        return self.fds.count() - self.openFds();
-    }
-
     /// Fails unless every descriptor was closed once.
     pub fn expectNoLeaks(self: *const SimSys) error{ FdLeaked, BadClose }!void {
         if (self.fds.count() != 0) return error.FdLeaked;

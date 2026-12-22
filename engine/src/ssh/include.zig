@@ -211,29 +211,6 @@ pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const
     return stateIn(loaded.text, line);
 }
 
-/// Where Ravine's local and remote include lines stand in the user's SSH settings file `config`.
-pub const PairState = struct {
-    local: State,
-    remote: State,
-};
-
-/// Reads `config` once and reports where both `local_path` (`{data}/ssh/config`) and
-/// `remote_path` (`{data}/ssh/remote.conf`) stand. Both are `.first` when they appear at the top
-/// of the file in either order with only blank lines or comments before or between them.
-pub fn pairState(gpa: std.mem.Allocator, config: [:0]const u8, local_path: []const u8, remote_path: []const u8) Error!PairState {
-    var local_buf: [line_max]u8 = undefined;
-    const local_line = try lineOf(&local_buf, local_path);
-    var remote_buf: [line_max]u8 = undefined;
-    const remote_line = try lineOf(&remote_buf, remote_path);
-    const loaded = (try readConfig(gpa, config, .look)) orelse return .{ .local = .absent, .remote = .absent };
-    defer gpa.free(loaded.text);
-    const leading = [_][]const u8{ local_line, remote_line };
-    return .{
-        .local = stateAmong(loaded.text, local_line, &leading),
-        .remote = stateAmong(loaded.text, remote_line, &leading),
-    };
-}
-
 /// Unified Ravine SSH include status (`ravine.conf` or legacy `config` + `remote.conf`).
 pub const RavineState = struct {
     state: State,
@@ -823,7 +800,15 @@ test "the line is found first only when no other setting stands before it" {
     try testing.expectEqual(State.absent, stateIn("Include \"/other\"\n", inc_line));
 }
 
-test "pairState reports both local and remote includes as first when they lead the file" {
+/// The includes of the local and the remote entries of `data` stand so in the settings `file`.
+fn expectIncluded(file: [:0]const u8, data: []const u8, local: State, remote: State) !void {
+    var got = try ravineState(testing.allocator, file, data);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(local, got.local);
+    try testing.expectEqual(remote, got.remote);
+}
+
+test "ravineState reports both local and remote includes as first when they lead the file" {
     var td = try testdir.make();
     defer td.remove();
     var dir_buf: sys.PathBuf = undefined;
@@ -832,20 +817,21 @@ test "pairState reports both local and remote includes as first when they lead t
     var file_buf: sys.PathBuf = undefined;
     const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
 
-    const local = "/Users/me/Library/Application Support/Ravine/ssh/config";
-    const remote = "/Users/me/Library/Application Support/Ravine/ssh/remote.conf";
-    try testing.expectEqual(PairState{ .local = .absent, .remote = .absent }, try pairState(testing.allocator, file, local, remote));
+    const data = "/Users/me/Library/Application Support/Ravine";
+    const local = data ++ "/ssh/config";
+    const remote = data ++ "/ssh/remote.conf";
+    try expectIncluded(file, data, .absent, .absent);
 
     try testing.expect(try installAll(testing.allocator, dir, "config", &.{ local, remote }, &.{}));
-    try testing.expectEqual(PairState{ .local = .first, .remote = .first }, try pairState(testing.allocator, file, local, remote));
+    try expectIncluded(file, data, .first, .first);
 
     // Only the local include installed: remote is absent.
     try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n", 0o600);
-    try testing.expectEqual(PairState{ .local = .first, .remote = .absent }, try pairState(testing.allocator, file, local, remote));
+    try expectIncluded(file, data, .first, .absent);
 
     // Remote include placed inside a Host block is misplaced, not active.
     try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n  Include \"" ++ remote ++ "\"\n", 0o600);
-    try testing.expectEqual(PairState{ .local = .first, .remote = .misplaced }, try pairState(testing.allocator, file, local, remote));
+    try expectIncluded(file, data, .first, .misplaced);
 }
 
 test "the include line is put first and every other byte stays" {

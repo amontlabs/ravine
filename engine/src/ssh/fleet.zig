@@ -354,21 +354,6 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
     return .{ .entries = entries.items.len, .unread = unread };
 }
 
-/// Makes `{data}/ssh/remote.conf` with no entry when it is not there, so that the `Include` of
-/// it in the user's settings names a file. The data directory and `{data}/ssh` are made, private
-/// to the user, when they are not there; the data directory's parent must be. A file already
-/// there is kept.
-pub fn ensureConf(data: []const u8) error{ WriteFailed, NameTooLong }!void {
-    var data_buf: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(sys.pathZ(&data_buf, "{s}", .{data}) catch return error.NameTooLong);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = sys.pathZ(&dir_buf, "{s}/ssh", .{data}) catch return error.NameTooLong;
-    try sys.mkdirPrivate(dir);
-    switch (try sys.writeFileNew(dir, conf_name, config.header)) {
-        .written, .kept => {},
-    }
-}
-
 const testing = std.testing;
 const testdir = @import("io").testdir;
 const keygen = @import("keygen.zig");
@@ -580,26 +565,6 @@ test "the entries are not written over a Host line of the user's settings that n
     try testing.expectError(error.BadPath, writeConf(testing.allocator, data, &.{"devbox"}, "ravine", null));
     try testing.expectError(error.BadPath, writeConf(testing.allocator, "relative/data", &.{}, "/usr/local/bin/ravine", null));
     try testing.expectError(error.NotFound, sys.stat(conf));
-}
-
-test "a file of no entry is made once for the include to name, and one that is there is kept" {
-    var td = try testdir.make();
-    defer td.remove();
-    var data_buf: sys.PathBuf = undefined;
-    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
-    try ensureConf(data);
-    var ssh_buf: sys.PathBuf = undefined;
-    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
-    {
-        const conf = try readAll(ssh_dir, conf_name);
-        defer testing.allocator.free(conf);
-        try testing.expectEqualStrings(config.header, conf);
-    }
-    try sys.writeFileAtomic(ssh_dir, conf_name, "Host api.devbox\n");
-    try ensureConf(data);
-    const conf = try readAll(ssh_dir, conf_name);
-    defer testing.allocator.free(conf);
-    try testing.expectEqualStrings("Host api.devbox\n", conf);
 }
 
 test "saveCert stores 0600 per-server cert, writeConf emits CertificateFile, and forget cleans it up" {

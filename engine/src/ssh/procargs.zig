@@ -172,13 +172,9 @@ pub fn parentPid(pid: c.pid_t) FetchError!c.pid_t {
     return std.fmt.parseInt(c.pid_t, field, 10) catch error.Unreadable;
 }
 
-/// The arguments of the process that started this one, read into `buf` and `storage`.
 pub const Failure = FetchError || ParseError;
 
-pub fn ofParent(buf: []u8, storage: *[args_max][]const u8) Failure!Parsed {
-    return ofPid(c.getppid(), buf, storage);
-}
-
+/// The program and the arguments of the process `pid`, read into `buf` and `storage`.
 pub fn ofPid(pid: c.pid_t, buf: []u8, storage: *[args_max][]const u8) Failure!Parsed {
     return ofPidWithExe(pid, buf, storage, null);
 }
@@ -285,7 +281,7 @@ test "the arguments of this very process are read from the system" {
     try testing.expect(p.exec_path.len > 0);
     try testing.expectEqualStrings(baseName(p.exec_path), baseName(p.args[0]));
     // The parent, which is the build's runner or a shell, is readable too.
-    _ = try ofParent(buf, &storage);
+    _ = try ofPid(c.getppid(), buf, &storage);
 }
 
 test "a process that is not there, or a buffer too small for it, is refused" {

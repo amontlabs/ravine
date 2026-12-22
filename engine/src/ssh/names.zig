@@ -36,11 +36,7 @@ pub fn validAlias(s: []const u8) bool {
 /// the host's half the name the host is registered under, itself an alias and never `local`, so
 /// the whole holds one dot and still no wildcard, negation, space, quote or option. A name of
 /// this machine has no dot, and one of another always has: the two never collide.
-pub fn validRemoteAlias(s: []const u8) bool {
-    return remoteParts(s) != null;
-}
-
-/// The two halves of a remote alias, or null when it is none.
+/// Its two halves, or null when `s` is no such word.
 pub fn remoteParts(s: []const u8) ?struct { computer: []const u8, host: []const u8 } {
     const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
     const computer = s[0..dot];
@@ -139,7 +135,7 @@ test "an alias is a computer's name, lowercase, and never an option, a pattern o
 
 test "a remote alias is a computer and a host, one dot between, each half an alias" {
     for ([_][]const u8{ "api.devbox", "a.b", "try-bun.mac-mini", "c1.h2" }) |ok| {
-        try testing.expect(validRemoteAlias(ok));
+        try testing.expect(remoteParts(ok) != null);
         // It is never a name of this machine, and a name of this machine is never one of another.
         try testing.expect(!validAlias(ok));
     }
@@ -180,8 +176,8 @@ test "a remote alias is a computer and a host, one dot between, each half an ali
         &(@as([too_long]u8, @splat('a')) ++ ".devbox".*),
         &("api.".* ++ @as([too_long]u8, @splat('a'))),
     };
-    for (bad) |s| try testing.expect(!validRemoteAlias(s));
-    for ([_][]const u8{ "main", "try-bun" }) |local| try testing.expect(!validRemoteAlias(local));
+    for (bad) |s| try testing.expect(remoteParts(s) == null);
+    for ([_][]const u8{ "main", "try-bun" }) |local| try testing.expect(remoteParts(local) == null);
 }
 
 test "a user is a login name" {
