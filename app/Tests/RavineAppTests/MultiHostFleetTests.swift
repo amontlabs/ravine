@@ -1655,6 +1655,7 @@ final class FleetHarness {
     /// runs on after one that succeeded.
     private func updating(
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
+        detail: String? = nil,
         recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
@@ -1694,7 +1695,8 @@ final class FleetHarness {
                     if end == .ok, !stays { c.installed = true }
                     return end
                 }
-                return ServerInstallResult(outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil)
+                return ServerInstallResult(
+                    outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail)
             },
             localVersion: "0.2.0", recheckAfter: recheckAfter)
         fleet.start()
@@ -1964,7 +1966,8 @@ final class FleetHarness {
         }
         try await updating([older], unsupported: true, ends: [.unreachable], sending: true) { fleet, _, checks, installs in
             try await waitUntil("the failure is said") {
-                fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0")
+                fleet.reachability(of: devbox)
+                    == .updateFailed(from: "0.1.0", to: "0.2.0", why: ServerInstallResult(outcome: .unreachable))
             }
             let asked = checks()
             try await waitUntil("it is asked again") { checks() >= asked + 3 }
@@ -1977,7 +1980,7 @@ final class FleetHarness {
     @Test func anOlderServerThatCouldNotBeUpdatedSaysSo() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
         try await updating([older], unsupported: true, ends: [.failed]) { fleet, _, checks, installs in
-            let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0")
+            let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0", why: ServerInstallResult(outcome: .failed))
             try await waitUntil("the failure is said") { fleet.reachability(of: devbox) == failed }
             #expect(fleet.reachability(of: devbox).badge() == "Update failed" && !fleet.canAct(on: devbox))
             // It is asked again, and not updated again.
@@ -1988,6 +1991,20 @@ final class FleetHarness {
             }
             #expect(installs() == 1)
         }
+        // It says why, in the words Add server has for it, and goes on saying so after later checks.
+        try await updating([older], unsupported: true, ends: [.failed], detail: "file_in_way") { fleet, _, checks, _ in
+            try await waitUntil("it is asked again since it failed") { checks() >= 6 }
+            guard case .updateFailed(let from, let to, nil, let why) = fleet.reachability(of: devbox) else {
+                Issue.record("\(fleet.reachability(of: devbox))")
+                return
+            }
+            #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: from, to: to, why: why)
+                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). An existing file is in the way on devbox. "
+                + "Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again. "
+                + "It is tried again when you open Ravine again. ssh still works.")
+        }
+        #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "no space left"), hostName: "devbox")
+            == "No space left.")
         // Someone else updated it since, past what this Mac speaks.
         let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 10)
         try await updating([older, older, older, newer], unsupported: true, ends: [.failed]) { fleet, _, checks, installs in
@@ -2033,7 +2050,7 @@ final class FleetHarness {
             try await updating(checked, unsupported: true) { fleet, _, checks, installs in
                 var needs: ServerNeed?
                 try await waitUntil("what it needs is said") {
-                    guard case .updateFailed("0.1.0", "0.2.0", let said?) = fleet.reachability(of: devbox) else { return false }
+                    guard case .updateFailed("0.1.0", "0.2.0", let said?, _) = fleet.reachability(of: devbox) else { return false }
                     needs = said
                     return true
                 }

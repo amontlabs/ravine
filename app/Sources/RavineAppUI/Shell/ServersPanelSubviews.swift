@@ -60,14 +60,33 @@ enum OnboardingCopy {
             + "This Mac connects once the one of \(version) runs in its place. ssh still works."
     }
 
-    static func updateFailedNote(hostName: String, from: String?, to: String, needs: ServerNeed? = nil) -> String {
+    /// Why an install failed, as Add server says it; nil when the server gave no reason.
+    static func installFailure(_ result: ServerInstallResult, hostName: String) -> String? {
+        switch result.outcome {
+        case .hashMismatch:
+            CopyTemplate.fill(DesignCopy.Onboarding.failHashDetail, ["file": result.failedFile ?? "unknown", "host": hostName])
+        case .serviceStartFailed: "\(DesignCopy.Onboarding.failStartTitle)."
+        case .failed: result.detail.flatMap { detail in
+            // Some reasons are the script's own words, written to follow others.
+            let said = FleetStore.installFailureCopy(hostName: hostName, detail: detail).detail
+            guard let first = said.first, let last = said.last else { return nil }
+            return first.uppercased() + said.dropFirst() + (last == "." ? "" : ".")
+        }
+        case .ok, .unreachable: nil
+        }
+    }
+
+    static func updateFailedNote(
+        hostName: String, from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil
+    ) -> String {
         if let needs {
             let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
             let missing = needs.missing.isEmpty ? "" : " \(needs.missing)"
             let next = needs.command == nil ? "" : " Run this in a terminal, and Ravine updates it."
             return versions + missing + next + " ssh still works."
         }
-        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)). It is tried again when you open Ravine again. ssh still works."
+        let reason = why.flatMap { installFailure($0, hostName: hostName) }.map { " \($0)" } ?? ""
+        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)).\(reason) It is tried again when you open Ravine again. ssh still works."
     }
 
     @MainActor
@@ -75,7 +94,7 @@ enum OnboardingCopy {
         switch fleet.reachability(of: host.id) {
         case .updating(let from, let to):
             return (from.map { "\($0) → \(to)" } ?? to, true)
-        case .updateFailed(let from, let to, _):
+        case .updateFailed(let from, let to, _, _):
             return (from.map { "\($0) → \(to)" } ?? to, true)
         case .noSharedProtocol: return nil
         case .updateMacApp(let local, let remote):
@@ -695,11 +714,11 @@ struct ServerDetailView: View {
                         } else if case .otherEngine(let version) = reach {
                             OnboardingNoteBox(
                                 tone: .amber, text: OnboardingCopy.otherEngineNote(hostName: host.name, version: version))
-                        } else if case .updateFailed(let from, let to, let needs) = reach {
+                        } else if case .updateFailed(let from, let to, let needs, let why) = reach {
                             OnboardingNoteBox(
                                 tone: .amber,
-                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to, needs: needs))
-                            if let command = needs?.command {
+                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to, needs: needs, why: why))
+                            if let command = needs?.command ?? why?.journalCommand {
                                 OnboardingCmdBox(command: command, wrap: true)
                             }
                         }

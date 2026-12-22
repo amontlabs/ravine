@@ -25,8 +25,8 @@ public enum HostReachability: Equatable, Sendable {
     /// Server is known to be newer than this Mac app, and shares no protocol version with it.
     case updateMacApp(localVersion: String, remoteVersion: String?)
     /// Server is older than this Mac app, shares no protocol version with it, and could not be updated;
-    /// `needs` when it cannot be until something is done there.
-    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil)
+    /// `needs` when it cannot be until something is done there, `why` as the install said it.
+    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil)
     /// Not reached; `lastSeenNs` is when it last was, if ever.
     case offline(lastSeenNs: Int64?)
 
@@ -44,7 +44,7 @@ public enum HostReachability: Equatable, Sendable {
         case .noSharedProtocol: return "Different version"
         case .otherEngine: return "Other engine"
         case .updateMacApp: return "Update Mac app"
-        case .updateFailed(_, _, nil): return "Update failed"
+        case .updateFailed(_, _, nil, _): return "Update failed"
         case .updateFailed: return "Needs an update"
         case .offline(nil): return "Offline"
         case .offline(let ns?):
@@ -78,8 +78,9 @@ public enum ServerVersionState: Equatable, Sendable {
     case otherEngine
     /// The server is older, and is updated once it answers.
     case older(remoteVersion: String?)
-    /// The server is older, and its last update did not succeed, or none can before what it `needs`.
-    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil)
+    /// The server is older, and its last update did not succeed, or none can before what it `needs`;
+    /// `why` is what the install answered.
+    case updateFailed(from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil)
 }
 
 /// What an older server needs, there, before Ravine can update it.
@@ -610,8 +611,8 @@ public final class FleetStore {
         }
         guard let store = store(for: host) else { return .offline(lastSeenNs: nil) }
         if case .disconnected(let error) = store.connectionState {
-            if case .updateFailed(let from, let to, let needs) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
-                return .updateFailed(from: from, to: to, needs: needs)
+            if case .updateFailed(let from, let to, let needs, let why) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
+                return .updateFailed(from: from, to: to, needs: needs, why: why)
             }
             // It is this Mac that is newer: the server is updated at a later try.
             if case .older = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) { return .connecting }
@@ -943,7 +944,7 @@ public final class FleetStore {
         return (8...9).contains(installedProtocol)
     }
 
-    private static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
+    public nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
         switch detail {
         case "file_in_way": ("File in the way on \(hostName)", "An existing file is in the way on \(hostName). Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again.")
         case "tar_failed": ("Could not unpack files on \(hostName)", "Unpacking the server files failed on \(hostName). Check free disk space and permissions in ~/.local.")
@@ -1251,9 +1252,11 @@ public final class FleetStore {
             serverUpdateState[host] = .newer(remoteVersion: check.installedVersion)
         } else if check.runsOlder(than: localVersion) {
             remoteVersions[host] = check.installedVersion
+            // A later check of a server whose update failed says no more of why it did.
+            let why: ServerInstallResult? = if case .updateFailed(_, _, _, let said) = serverUpdateState[host] { said } else { nil }
             serverUpdateState[host] = .updateFailed(
                 from: check.installedVersion, to: localVersion,
-                needs: ServerNeed(check, version: localVersion, hasServerFiles: hasServerFiles))
+                needs: ServerNeed(check, version: localVersion, hasServerFiles: hasServerFiles), why: why)
         } else if !check.tellsRunningEngine {
             remoteVersions[host] = nil
             serverUpdateState[host] = .unread
@@ -1423,7 +1426,7 @@ public final class FleetStore {
             scheduleSshSync(for: hostName)
         } else {
             checkVersionLater(hostName)
-            serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion)
+            serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion, why: result)
         }
     }
 
