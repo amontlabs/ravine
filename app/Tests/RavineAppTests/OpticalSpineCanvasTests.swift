@@ -51,6 +51,7 @@ import Testing
                 computerId: 1,
                 lineage: [OpticalSpineSegment(computerId: 1, name: "agent-1", startNs: start, endNs: nil, isOwn: true)],
                 marks: [OpticalSpineMark(id: 1, computerId: 1, createdAtNs: start + 600 * second, trigger: .asked, isOwn: true, name: nil)],
+                way: ReceiptWay(.init(id: 1, forkedAt: nil, checkpoints: []), ancestors: []),
                 ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: isLive,
                 sources: [GrainBenchSource(series: series, fromNs: start)], grainVersion: seq, gapTimesNs: [],
                 activeLens: lens, activeSpan: nil,
@@ -405,6 +406,128 @@ import Testing
             let past = times.filter { $0 > end + series.binWidthNs }.count
             #expect(columns.own[1].last! >= UInt64(past), "round \(round)")
         }
+    }
+
+    // MARK: The receipts the pointer opens
+
+    /// A spine 1000 points wide whose checkpoints stand each at its place, and what the pointer opens
+    /// and shows on it.
+    @MainActor
+    private final class Rail {
+        let view = OpticalSpineCanvasNSView()
+        let model: OpticalSpineModel
+        private(set) var shown: [String] = []
+
+        /// `own` and `came` are the checkpoints of the computer and of the one it was forked from at
+        /// `forkedAt`, each with the checkpoint it came from and the minute it was taken.
+        init(own: [(id: UInt64, parent: UInt64?, minute: Int64)], came: [(id: UInt64, parent: UInt64?, minute: Int64)] = [],
+             forkedAt: UInt64? = nil, receipt: ReceiptSpan? = nil) {
+            func rows(_ list: [(id: UInt64, parent: UInt64?, minute: Int64)]) -> [CheckpointRow] {
+                list.map {
+                    Wire.decode(CheckpointRow.self, [
+                        "id": $0.id, "created_at_ns": start + $0.minute * 60 * second, "trigger": "asked", "label": NSNull(), "parent": Wire.null($0.parent),
+                    ])
+                }
+            }
+            let way = ReceiptWay(
+                .init(id: 2, forkedAt: forkedAt, checkpoints: rows(own)), ancestors: [.init(id: 1, forkedAt: nil, checkpoints: rows(came))])
+            let marks = (rows(came).map { ($0, false) } + rows(own).map { ($0, true) })
+                .sorted { ($0.0.createdAtNs, $0.0.id) < ($1.0.createdAtNs, $1.0.id) }
+                .map { OpticalSpineMark(id: $0.0.id, computerId: $0.1 ? 2 : 1, createdAtNs: $0.0.createdAtNs, trigger: .asked, isOwn: $0.1, name: nil) }
+            model = OpticalSpineModel(
+                computerId: 2, lineage: [OpticalSpineSegment(computerId: 2, name: "b", startNs: start, endNs: nil, isOwn: true)],
+                marks: marks, way: way, ownStartNs: start, t0Ns: start, t1Ns: start + 3600 * second, isLive: false, sources: [], grainVersion: 0,
+                gapTimesNs: [], activeLens: .record, activeSpan: receipt, verifyFailTimeNs: nil, verifyFailSeq: nil,
+                recorderBehind: false, recorderBehindFromNs: nil)
+            view.frame = CGRect(x: 0, y: 0, width: 1000, height: DesignTokens.Layout.spineHeight)
+            view.onReadoutChange = { [unowned self] in if let readout = $0, readout.title == "Receipt" { shown.append(readout.value) } }
+            view.apply(model)
+        }
+
+        func x(_ minute: Double) -> CGFloat {
+            SpineAxis(t0: model.t0Ns, t1: model.t1Ns, width: 1000).x(for: start + Int64(minute * 60) * second)
+        }
+
+        private func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, shift: Bool) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: view.bounds.height - y), modifierFlags: shift ? .shift : [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+
+        private func opened(_ act: () -> Void) -> ReceiptSpan? {
+            var opened: ReceiptSpan?
+            view.onOpenReceipt = { opened = $0 }
+            act()
+            return opened
+        }
+
+        func click(_ minute: Double, shift: Bool = false) -> ReceiptSpan? {
+            opened {
+                view.mouseDown(with: event(.leftMouseDown, x: x(minute), y: 4, shift: shift))
+                view.mouseUp(with: event(.leftMouseUp, x: x(minute), y: 4, shift: shift))
+            }
+        }
+
+        /// What a drag opens. What it showed last is that.
+        func drag(_ from: Double, _ to: Double, sourceLocation: SourceLocation = #_sourceLocation) -> ReceiptSpan? {
+            let y = DesignGeometry.GrainBench.strataTop + 4
+            shown = []
+            let opened = opened {
+                view.mouseDown(with: event(.leftMouseDown, x: x(from), y: y, shift: false))
+                view.mouseDragged(with: event(.leftMouseDragged, x: x(to), y: y, shift: false))
+                view.mouseUp(with: event(.leftMouseUp, x: x(to), y: y, shift: false))
+            }
+            #expect(shown.last == opened.map { "\($0.from.map { "#\($0)" } ?? "start") → #\($0.to)" }, sourceLocation: sourceLocation)
+            return opened
+        }
+    }
+
+    /// #1, #2, #3, then a restore to #1, #4 and #5.
+    private static func restored(_ receipt: ReceiptSpan? = nil) -> Rail {
+        Rail(own: [(1, nil, 10), (2, 1, 20), (3, 2, 30), (4, 1, 40), (5, 4, 50)], receipt: receipt)
+    }
+
+    /// A drag shows the receipt it opens, and both begin at a checkpoint the disk went through: never
+    /// on the branch a restore left.
+    @Test func aDragShowsTheReceiptItOpens() {
+        // A sweep: the start nearest to where it began, of those on the way to its end.
+        #expect(Self.restored().drag(31, 50) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored().drag(22, 41) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored().drag(22, 31) == ReceiptSpan(from: 2, to: 3))
+        #expect(Self.restored().drag(2, 11) == ReceiptSpan(endingAt: 1))
+        // The start: over the branch left behind it stays on the way.
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(40, 23) == ReceiptSpan(from: 1, to: 5))
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(40, 32) == ReceiptSpan(from: 4, to: 5))
+        // The end: past the restore, the start goes back to where the two branches part.
+        #expect(Self.restored(ReceiptSpan(from: 2, to: 3)).drag(30, 40) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 4)).drag(40, 49) == ReceiptSpan(from: 1, to: 5))
+        // The whole receipt: as many checkpoints long as it was, counted along the way.
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 4)).drag(25, 35) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(45, 35) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 5)).drag(30, 20) == ReceiptSpan(from: 1, to: 5), "#4 has no two before it")
+    }
+
+    @Test func aClickOpensFromWhereTheEngineBegins() {
+        #expect(Self.restored().click(40) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored().click(50) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored().click(10) == ReceiptSpan(endingAt: 1))
+        // With Shift the end nearer to the click moves.
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).click(30, shift: true) == ReceiptSpan(from: 1, to: 5), "from the last before #3")
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 3)).click(40, shift: true) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 2)).click(30, shift: true) == ReceiptSpan(from: 1, to: 3))
+        // Computer 2, forked at #2 of a computer that was restored to #1 before.
+        let fork = Rail(own: [(5, 4, 50), (6, 5, 55)], came: [(1, nil, 10), (2, 1, 20), (3, 2, 30), (4, 1, 40)], forkedAt: 4)
+        #expect(fork.click(10) == ReceiptSpan(from: 1, to: 5))
+        #expect(fork.click(30) == ReceiptSpan(from: 1, to: 5))
+        #expect(fork.click(55) == ReceiptSpan(from: 5, to: 6))
+    }
+
+    /// The Mac's clock went back an hour between #2 and #3: the parent stands after its child.
+    @Test func aClockSetBackLosesNoReceipt() {
+        func rail(_ receipt: ReceiptSpan? = nil) -> Rail { Rail(own: [(1, nil, 10), (2, 1, 50), (3, 2, 18), (4, 3, 30)], receipt: receipt) }
+        #expect(rail().click(18) == ReceiptSpan(from: 2, to: 3))
+        #expect(rail(ReceiptSpan(from: 3, to: 4)).drag(18, 49) == ReceiptSpan(from: 2, to: 4))
+        #expect(rail(ReceiptSpan(from: 1, to: 4)).click(18, shift: true) == ReceiptSpan(from: 3, to: 4))
     }
 
     private static func line(_ kind: String, at timeNs: Int64) -> RecordLine {

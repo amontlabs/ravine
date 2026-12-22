@@ -78,11 +78,7 @@ struct CheckpointSpineView: View {
             OpticalSpineCanvasView(
                 model: spineModel,
                 onReadoutChange: { readoutBox.readout = $0 },
-                onOpenReceipt: { span in
-                    // The spine draws every checkpoint by its time, those of a branch left by a restore too.
-                    let way = ReceiptWay(store: store, computer: computer.id)
-                    store.openReceipt(computer: computer.id, span: way.opened(span))
-                },
+                onOpenReceipt: { store.openReceipt(computer: computer.id, span: $0) },
                 onJumpToStratumTime: { stratum, timeNs in
                     jumpToNearestLine(stratum: stratum, timeNs: timeNs, model: spineModel)
                 })
@@ -310,10 +306,9 @@ struct CheckpointSpineView: View {
         if scope.isLive && found.computerId != computer.id {
             // A receipt across the fork holds the line when a checkpoint on the way was taken before
             // it; the computer it is of shows it otherwise.
-            let way = ReceiptWay(store: store, computer: computer.id)
             let times = Dictionary(model.marks.map { ($0.id, $0.createdAtNs) }, uniquingKeysWith: { a, _ in a })
             guard let firstOwn = model.marks.first(where: \.isOwn),
-                  let start = way.way(to: firstOwn.id).first(where: { times[$0].map { $0 < found.line.timeNs } ?? false })
+                  let start = model.way.way(to: firstOwn.id).first(where: { times[$0].map { $0 < found.line.timeNs } ?? false })
             else {
                 shell?.requestRecordNavigation(computer: found.computerId, action: .jump(found.line.seq))
                 store.openComputer(found.computerId)
@@ -842,9 +837,10 @@ private enum SpineModelBuilder {
         }
 
         // With its start named, the spine draws the receipt from where the engine begins it.
+        let way = ReceiptWay(store: store, computer: computer.id)
         let activeSpan: ReceiptSpan? = if case .receipt(let span) = scope {
             span.from == nil
-                ? ReceiptWay(store: store, computer: computer.id).start(of: span.to).map { ReceiptSpan(from: $0, to: span.to) } ?? span
+                ? way.start(of: span.to).map { ReceiptSpan(from: $0, to: span.to) } ?? span
                 : span
         } else {
             nil
@@ -854,6 +850,7 @@ private enum SpineModelBuilder {
             computerId: computer.id,
             lineage: segments,
             marks: marks,
+            way: way,
             ownStartNs: ownStartNs,
             t0Ns: t0Ns,
             t1Ns: t1Ns,
@@ -1023,9 +1020,8 @@ private struct SpineEndpointsPopover: View {
     }
 
     var body: some View {
-        let way = ReceiptWay(store: store, computer: computer.id)
-        let groups = startGroups(on: Set(way.way(to: span.to)))
-        let ends = Set(way.ends(from: effectiveFrom))
+        let groups = startGroups(on: Set(model.way.way(to: span.to)))
+        let ends = Set(model.way.ends(from: effectiveFrom))
         let endCandidates = model.marks.filter { $0.isOwn && ends.contains($0.id) }
 
         MachinedMenuSurface(minWidth: 270) {

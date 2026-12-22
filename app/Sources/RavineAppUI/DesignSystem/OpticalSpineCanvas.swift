@@ -27,6 +27,9 @@ struct OpticalSpineMark: Equatable, Sendable {
 
     /// Drawn as a ring: taken before something that could not be undone.
     var isRing: Bool { trigger == .beforeRestore || trigger == .beforeDrop }
+
+    /// Whether it stands before `other` on the spine.
+    func isBefore(_ other: OpticalSpineMark) -> Bool { (createdAtNs, id) < (other.createdAtNs, other.id) }
 }
 
 /// Hover or drag-preview readout displayed in the Spine's left cap.
@@ -41,6 +44,9 @@ struct OpticalSpineModel {
     let computerId: UInt64
     let lineage: [OpticalSpineSegment]
     let marks: [OpticalSpineMark]
+    /// Where a receipt to each mark can begin: the marks stand by their time, those of a branch a
+    /// restore left too.
+    let way: ReceiptWay
     let ownStartNs: Int64
     let t0Ns: Int64
     let t1Ns: Int64
@@ -105,23 +111,28 @@ struct SpineAxis: Equatable, Sendable {
 }
 
 extension OpticalSpineModel {
-    /// Where the two ends of the receipt `span` stand, and the checkpoint it starts from: the
-    /// one it names, or the one before its end when it names none. Nil when its end is not shown.
+    /// Where the two ends of the receipt `span` stand, and the checkpoint it starts from: the one it
+    /// names, or the one the engine begins it at when it names none. Nil when its end is not shown.
     func calipers(of span: ReceiptSpan?, on axis: SpineAxis) -> (xa: CGFloat, xb: CGFloat, from: UInt64?)? {
         guard let span, let end = marks.first(where: { $0.id == span.to }) else { return nil }
-        let from: UInt64?
-        let fromNs: Int64
-        if let named = span.from {
-            from = named
-            fromNs = marks.first { $0.id == named }?.createdAtNs ?? ownStartNs
-        } else {
-            let own = marks.filter(\.isOwn)
-            let before = own.firstIndex { $0.id == span.to }.flatMap { $0 > 0 ? own[$0 - 1] : nil }
-                ?? marks.last { !$0.isOwn && $0.createdAtNs < end.createdAtNs }
-            from = before?.id
-            fromNs = before?.createdAtNs ?? ownStartNs
-        }
+        let from = span.from ?? way.start(of: span.to)
+        let fromNs = marks.first { $0.id == from }?.createdAtNs ?? ownStartNs
         return (axis.x(for: fromNs), axis.x(for: end.createdAtNs), from)
+    }
+
+    /// The receipt of `end` from the checkpoint `start` asked for, or from the one before it that the
+    /// engine can begin at. Nil for a start taken after the end that is not on the way to it.
+    func receipt(from start: UInt64, to end: UInt64) -> ReceiptSpan? {
+        guard let endMark = marks.first(where: { $0.id == end && $0.isOwn }) else { return nil }
+        if let startMark = marks.first(where: { $0.id == start }), !startMark.isBefore(endMark), !way.way(to: end).contains(start) {
+            return nil
+        }
+        return way.opened(ReceiptSpan(from: start, to: end))
+    }
+
+    /// The receipt that ends at `end`, from the nearest checkpoint on the way to it.
+    func receipt(endingAt end: UInt64) -> ReceiptSpan {
+        way.start(of: end).map { ReceiptSpan(from: $0, to: end) } ?? ReceiptSpan(endingAt: end)
     }
 }
 
@@ -1050,9 +1061,7 @@ final class OpticalSpineCanvasNSView: NSView {
         let inside = bounds.contains(p)
 
         if drag.moved {
-            if let span = pending, let m = model, isValidSpan(span, in: m) {
-                onOpenReceipt?(span)
-            }
+            open(pending)
             if inside, let m = model {
                 hoverPoint = p
                 let axis = axis(for: m)
@@ -1079,80 +1088,65 @@ final class OpticalSpineCanvasNSView: NSView {
         refreshOverlaysOnly()
     }
 
+    private func open(_ receipt: ReceiptSpan?) {
+        if let receipt { onOpenReceipt?(receipt) }
+    }
+
+    /// The receipt a drag opens when it ends here: always one the engine can make, so what shows
+    /// during the drag is what opens.
     private func computeDragPreview(_ drag: ActiveDrag, in m: OpticalSpineModel, on axis: SpineAxis) -> ReceiptSpan? {
         let own = m.marks.filter(\.isOwn)
-        let marks = m.marks
         let cur = m.activeSpan
+        /// The checkpoint nearest to `x` among those a receipt of `end` can begin at.
+        func start(near x: CGFloat, of end: UInt64) -> UInt64? {
+            let way = Set(m.way.way(to: end))
+            return nearestMarkUnbounded(at: x, in: m.marks.filter { way.contains($0.id) }, on: axis)?.id
+        }
         switch drag.mode {
         case .a:
-            guard let cur, let toM = marks.first(where: { $0.id == cur.to }) else { return cur }
-            let candidates = marks.filter { ($0.createdAtNs, $0.id) < (toM.createdAtNs, toM.id) }
-            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, on: axis) else { return cur }
-            return ReceiptSpan(from: mk.id, to: cur.to)
+            guard let cur, let from = start(near: drag.x, of: cur.to) else { return cur }
+            return ReceiptSpan(from: from, to: cur.to)
         case .b:
             guard let cur else { return nil }
-            let fromMark = cur.from.flatMap { id in marks.first(where: { $0.id == id }) }
-            let candidates = own.filter { mk in
-                guard let fromMark else { return true }
-                return (mk.createdAtNs, mk.id) > (fromMark.createdAtNs, fromMark.id)
+            // An end the start is not on the way to brings the start back with it.
+            let receipts = own.compactMap { mark in
+                (cur.from.map { m.receipt(from: $0, to: mark.id) } ?? m.receipt(endingAt: mark.id)).map { (mark, $0) }
             }
-            guard let mk = nearestMarkUnbounded(at: drag.x, in: candidates, on: axis) else { return cur }
-            return cur.from.map { ReceiptSpan(from: $0, to: mk.id) } ?? ReceiptSpan(endingAt: mk.id)
+            guard let end = nearestMarkUnbounded(at: drag.x, in: receipts.map(\.0), on: axis) else { return cur }
+            return receipts.first { $0.0.id == end.id }?.1 ?? cur
         case .slide:
-            guard let cur, let xs = m.calipers(of: cur, on: axis) else { return cur }
-            guard let tgt = nearestMarkUnbounded(at: xs.xb + (drag.x - drag.x0), in: own, on: axis),
-                  let ib = marks.firstIndex(where: { $0.id == cur.to }),
-                  let it = marks.firstIndex(where: { $0.id == tgt.id })
+            guard let cur, let xs = m.calipers(of: cur, on: axis),
+                  let end = nearestMarkUnbounded(at: xs.xb + (drag.x - drag.x0), in: own, on: axis),
+                  let ib = own.firstIndex(where: { $0.id == cur.to }),
+                  let it = own.firstIndex(where: { $0.id == end.id })
             else { return cur }
-            let ia = cur.from.flatMap { id in marks.firstIndex(where: { $0.id == id }) } ?? -1
-            let delta = it - ib
-            let na = ia < 0 ? -1 : ia + delta
-            if ia >= 0 && (na < 0 || na >= it) { return cur }
-            return na < 0 ? ReceiptSpan(endingAt: tgt.id) : ReceiptSpan(from: marks[na].id, to: tgt.id)
+            // As long as it was, in checkpoints on the way.
+            guard it != ib, let moved = m.way.nudged(cur, .both, by: it - ib) else { return cur }
+            return moved.from == nil ? m.receipt(endingAt: moved.to) : moved
         case .sweep:
-            let lo = min(drag.x0, drag.x)
-            let hi = max(drag.x0, drag.x)
-            guard let to = nearestMarkUnbounded(at: hi, in: own, on: axis) else { return nil }
-            let candidates = marks.filter { ($0.createdAtNs, $0.id) < (to.createdAtNs, to.id) }
-            let fm = nearestMarkUnbounded(at: lo, in: candidates, on: axis)
-            return fm.map { ReceiptSpan(from: $0.id, to: to.id) } ?? ReceiptSpan(endingAt: to.id)
+            guard let end = nearestMarkUnbounded(at: max(drag.x0, drag.x), in: own, on: axis) else { return nil }
+            return start(near: min(drag.x0, drag.x), of: end.id).map { ReceiptSpan(from: $0, to: end.id) }
+                ?? ReceiptSpan(endingAt: end.id)
         case nil:
             return cur
         }
     }
 
     private func handleClick(x: CGFloat, y: CGFloat, shift: Bool, in m: OpticalSpineModel, on axis: SpineAxis) {
-        let own = m.marks.filter(\.isOwn)
-        let ownIds = Set(own.map(\.id))
         if y < Self.strataTop {
             guard let mk = nearestMark(at: x, in: m.marks, maxDist: 5, on: axis) else { return }
             if shift, let cur = m.activeSpan, let xs = m.calipers(of: cur, on: axis) {
-                let toA = abs(x - xs.xa) < abs(x - xs.xb)
-                if toA {
-                    if let toM = m.marks.first(where: { $0.id == cur.to }), toM.createdAtNs > mk.createdAtNs {
-                        onOpenReceipt?(ReceiptSpan(from: mk.id, to: cur.to))
-                    }
-                } else if ownIds.contains(mk.id) {
-                    let next = cur.from.map { ReceiptSpan(from: $0, to: mk.id) } ?? ReceiptSpan(endingAt: mk.id)
-                    if isValidSpan(next, in: m) { onOpenReceipt?(next) }
+                if abs(x - xs.xa) < abs(x - xs.xb) {
+                    open(m.receipt(from: mk.id, to: cur.to))
+                } else if mk.isOwn {
+                    open(cur.from.map { m.receipt(from: $0, to: mk.id) } ?? m.receipt(endingAt: mk.id))
                 }
                 return
             }
-            if ownIds.contains(mk.id) {
-                if let idx = m.marks.firstIndex(where: { $0.id == mk.id }), idx > 0 {
-                    onOpenReceipt?(ReceiptSpan(from: m.marks[idx - 1].id, to: mk.id))
-                } else {
-                    onOpenReceipt?(ReceiptSpan(endingAt: mk.id))
-                }
-                return
-            }
-            // Clicked an ancestor mark
-            if let cur = m.activeSpan {
-                let next = ReceiptSpan(from: mk.id, to: cur.to)
-                if isValidSpan(next, in: m) { onOpenReceipt?(next) }
-            } else if let firstOwn = own.first {
-                let next = ReceiptSpan(from: mk.id, to: firstOwn.id)
-                if isValidSpan(next, in: m) { onOpenReceipt?(next) }
+            if mk.isOwn {
+                open(m.receipt(endingAt: mk.id))
+            } else if let end = m.activeSpan?.to ?? m.marks.first(where: \.isOwn)?.id {
+                open(m.receipt(from: mk.id, to: end))
             }
             return
         }
@@ -1161,13 +1155,6 @@ final class OpticalSpineCanvasNSView: NSView {
             let t = axis.shownTime(at: x)
             onJumpToStratumTime?(st, t)
         }
-    }
-
-    private func isValidSpan(_ span: ReceiptSpan, in m: OpticalSpineModel) -> Bool {
-        guard let toM = m.marks.first(where: { $0.id == span.to && $0.isOwn }) else { return false }
-        guard let fromId = span.from else { return true }
-        guard let fromM = m.marks.first(where: { $0.id == fromId }) else { return false }
-        return (fromM.createdAtNs, fromM.id) < (toM.createdAtNs, toM.id)
     }
 
     private func cancelActiveDrag() {
