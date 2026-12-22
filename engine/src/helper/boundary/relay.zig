@@ -3373,6 +3373,9 @@ const Exchange = struct {
     fn forwardInterim(self: *Exchange, head_len: usize, response: *const http1.Response) OneError!void {
         try self.searchHead(self.ubuf[0..head_len], response);
         try self.sendProgram(self.ubuf[0..head_len]);
+        if (response.status == 100) if (self.upload) |*u| {
+            u.told = true;
+        };
         std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - head_len], self.ubuf[head_len..self.ulen]);
         self.ulen -= head_len;
     }
@@ -3451,6 +3454,8 @@ const Exchange = struct {
         was_held: bool = false,
         /// The host takes no more of it.
         refused: bool = false,
+        /// The program was told to send it (`100 Continue`).
+        told: bool = false,
         /// What a step that could not go on waits for.
         waits: enum { program_in, program_out, host_in, host_out } = .host_out,
         /// The last of the body, of a program that is gone (`takeLast`). `rest` lies in it then.
@@ -3632,7 +3637,8 @@ const Exchange = struct {
     /// it: it may still read what it was told it would get, slowly, also after a reply that says
     /// close, which says only that no further request is taken. It ends once the host refuses
     /// bytes, or once the body can never be whole, its program gone. With `waits_to_send`, a
-    /// program that has sent none of it was told by the reply not to.
+    /// program that has sent none of it was told by the reply not to, unless it was told to send
+    /// it before: a host may say both at once.
     fn sendRest(self: *Exchange, waits_to_send: bool) OneError!void {
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
@@ -3643,7 +3649,7 @@ const Exchange = struct {
             // What is left of a reply no one takes goes nowhere.
             if (self.program_lost) self.ulen = 0;
             if (u.refused or self.ulen > 0) return;
-            if (waits_to_send and !u.was_held and u.content == 0 and u.rest.len == 0) return;
+            if (waits_to_send and !u.told and !u.was_held and u.content == 0 and u.rest.len == 0) return;
             if (u.isDone()) return self.endUpload(u);
             if (!self.host_ended) switch (try upstream.tryRead(self.ubuf)) {
                 // A second reply answers nothing.
@@ -9288,6 +9294,35 @@ test "an upload ends when its host closes or its program leaves in the middle, a
             }
         }
     }
+}
+
+test "a program told to send its body sends the whole of it, though the reply came with the word to go on" {
+    // As a plain Node server answers: both in one write, before it reads.
+    const go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+    const size = 3_000_000;
+    const head = std.fmt.comptimePrint("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: {d}\r\n\r\n", .{size});
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_][]const u8{ "", "Connection: close\r\n" }) |line| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        var buf: [64 * 1024]u8 = undefined;
+        const answer = try std.fmt.bufPrint(&buf, "{s}HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{s}\r\nok", .{ go_on, line });
+        try t.host.write(answer);
+        try expectNext(t.program, answer);
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = size }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        var got: usize = 0;
+        while (got < size) {
+            const n = try t.host.readSome(&buf);
+            if (n == 0) break;
+            got += n;
+        }
+        try testing.expectEqual(size, got);
+    };
 }
 
 test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
