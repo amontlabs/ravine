@@ -6,9 +6,11 @@
 //! the search runs over the content alone, and what it finds is replaced in place, in the bytes
 //! as they came. Framing bytes pass as they are and stay where they were.
 //!
-//! The `Redactor` holds back the bytes a match could still cover: the last 12 content bytes when
-//! any 12 bytes in a row count, and the whole of a value being compared when only whole values
-//! count. Everything before is handed on at once.
+//! The `Redactor` holds back the bytes a match could still cover: those at the end that could
+//! start one, 11 at most when any 12 bytes in a row count, and the whole of a value being compared
+//! when only whole values count. Everything before is handed on at once. Where a host ends what a
+//! program acts on, a message or an event, nothing is held (`Redactor.letGo`): the program would
+//! wait for the rest of it for as long as the host sends nothing more.
 //!
 //! The `Detector` is the same search over bytes that are not forwarded themselves: the decoded
 //! copy of a compressed reply, or the body of a request, where placeholders are looked for.
@@ -93,6 +95,33 @@ pub fn breakOff(m: *match.Matcher) void {
     }
 }
 
+/// The first position of the stream that a match not yet whole may cover: what `m` was given
+/// last could start one from there. `m.total` when it could not.
+fn mayStartAt(m: *const match.Matcher) u64 {
+    const set = m.set;
+    var from = m.total;
+    if (match.isWhole(set.mode)) {
+        for (m.verifiers) |v| {
+            if (v.active) from = @min(from, v.start);
+        }
+    }
+    const tail = m.tail[0..m.tail_len];
+    if (tail.len == 0 or !set.pending_bytes.isSet(tail[tail.len - 1])) return from;
+    const w: usize = set.w;
+    // The longest end of the tail that lies in a form with room for the rest of a window after it.
+    for (0..tail.len) |i| {
+        const end = tail[i..];
+        for (set.forms) |f| {
+            const starts = if (match.isWhole(set.mode))
+                std.mem.startsWith(u8, f.text, end)
+            else
+                std.mem.find(u8, f.text[0 .. f.text.len - (w - end.len)], end) != null;
+            if (starts) return @min(from, m.total - end.len);
+        }
+    }
+    return from;
+}
+
 pub const Redactor = struct {
     set: *const Set,
     m: match.Matcher,
@@ -117,8 +146,10 @@ pub const Redactor = struct {
     n_ext: usize = 0,
     finished: bool = false,
     removals: Removals = .{},
-    /// A byte the matcher named was no longer held. `holdFrom` holds every byte a match can
-    /// reach, so this does not happen; if it did, the reply is cut.
+    /// Content before this position went on though a match could still cover it (`letGo`).
+    let_go: u64 = 0,
+    /// A byte the matcher named was no longer held, and was not let go. `release` keeps every
+    /// byte a match can reach, so this does not happen; if it did, the reply is cut.
     lost: bool = false,
 
     pub const Error = error{
@@ -323,6 +354,7 @@ pub const Redactor = struct {
         r.n_ext = 0;
         r.finished = false;
         r.removals = .{};
+        r.let_go = 0;
         r.lost = false;
     }
 
@@ -383,6 +415,20 @@ pub const Redactor = struct {
         return r.recent[r.recent_len - @as(usize, @intCast(back))];
     }
 
+    /// The host ended what a program acts on, a message or an event: what is held of it goes on
+    /// now. The search goes on over it all the same: a match that started in what went and ends
+    /// in what comes next has the rest of it replaced.
+    pub fn letGo(r: *Redactor) void {
+        r.let_go = r.m.total;
+        r.n_ext = 0;
+    }
+
+    /// Whether the content so far ends with an empty line, which ends an event of a stream.
+    pub fn endsEvent(r: *const Redactor) bool {
+        const end = r.recent[0..r.recent_len];
+        return std.mem.endsWith(u8, end, "\n\n") or std.mem.endsWith(u8, end, "\r\n\r\n") or std.mem.endsWith(u8, end, "\r\r");
+    }
+
     /// Nothing more comes: everything held is final.
     pub fn finish(r: *Redactor) void {
         for (&r.views, 0..) |*v, vi| {
@@ -411,15 +457,27 @@ pub const Redactor = struct {
         for (&r.views, 0..) |*v, vi| {
             if (vi == 1 and !r.nest_active) continue;
             if (v.un.pending()) floor = @min(floor, v.un.start);
-            const vh = v.vm.holdFrom();
+            const vh = mayStartAt(&v.vm);
             if (vh < v.total) floor = @min(floor, @as(u64, v.map[@intCast(vh & (v.map.len - 1))].from));
         }
         return floor;
     }
 
+    /// The first content byte the search of the bytes as they are may still name: the base64
+    /// character before a core holds bits of the value too, so it waits with what follows it.
+    fn plainFloor(r: *const Redactor) u64 {
+        const from = mayStartAt(&r.m);
+        if (from == 0) return 0;
+        const before = r.byteAt(from - 1) orelse return from - 1;
+        for (r.set.forms) |*f| {
+            if (f.lead_bits != 0 and forms.sextet(before, f.kind.isUrl()) != null) return from - 1;
+        }
+        return from;
+    }
+
     /// Forgets the extents before the first position that can still change.
     fn release(r: *Redactor) void {
-        const from = @min(r.m.holdFrom(), r.viewFloor());
+        const from = @min(r.plainFloor(), r.viewFloor());
         var drop: usize = 0;
         while (drop < r.n_ext) : (drop += 1) {
             const e = &r.extents[drop];
@@ -457,6 +515,11 @@ pub const Redactor = struct {
         for (r.extents[0..r.n_ext]) |*e| e.off -= @intCast(n);
     }
 
+    /// A match names the content byte at `at`, which is not held.
+    fn notHeld(r: *Redactor, at: u64) void {
+        if (at >= r.let_go) r.lost = true;
+    }
+
     /// Where the content byte at `at` lies in `buf`, when it is still held.
     fn locate(r: *Redactor, at: u64) ?*u8 {
         var i = r.n_ext;
@@ -473,9 +536,8 @@ pub const Redactor = struct {
     pub fn mask(r: *Redactor, at: u64, form: u32, offset: u32, len: u32) void {
         const f = &r.set.forms[form];
         for (0..len) |i| {
-            // A byte the matcher names is always held: `holdFrom` said so before it was let go.
             const p = r.locate(at + i) orelse {
-                r.lost = true;
+                r.notHeld(at + i);
                 continue;
             };
             p.* = f.mask[offset + i];
@@ -516,9 +578,8 @@ pub const Redactor = struct {
             const to: u64 = map[@intCast((at + len - 1) & m)].to();
             var c = from;
             while (c < to) : (c += 1) {
-                // Held: `viewFloor` kept every byte from the first the view could still name.
                 const p = r.locate(c) orelse {
-                    r.lost = true;
+                    r.notHeld(c);
                     continue;
                 };
                 if (p.* != '\r' and p.* != '\n') p.* = '*';

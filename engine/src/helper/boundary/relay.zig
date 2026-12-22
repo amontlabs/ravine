@@ -2025,6 +2025,7 @@ const HostFrames = struct {
                         if (seg.message_end) try f.finishCompressed();
                     } else {
                         try f.emitFraming(h);
+                        if (seg.message_end) f.messageDone();
                     }
                 },
                 .data => {
@@ -2038,6 +2039,7 @@ const HostFrames = struct {
                         if (seg.message_end) try f.finishCompressed();
                     } else if (f.r) |r| {
                         try r.content(b);
+                        if (seg.message_end) f.messageDone();
                     } else {
                         try f.plain_out.appendSlice(f.gpa, b);
                     }
@@ -2049,6 +2051,11 @@ const HostFrames = struct {
                 },
             }
         }
+    }
+
+    /// A message that came as it is ended: the program gets the whole of it now.
+    fn messageDone(f: *HostFrames) void {
+        if (f.r) |r| r.letGo();
     }
 
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
@@ -3478,7 +3485,7 @@ const Exchange = struct {
         const reader = &self.reply_body;
         if (route) |r| {
             const content_type = if (response.fields.content_type) |s| s.of(head) else "";
-            const framing: model.Framing = if (std.ascii.startsWithIgnoreCase(content_type, "text/event-stream")) .events else .json;
+            const framing: model.Framing = if (isEventStream(content_type)) .events else .json;
             if (shared.decoders) |d| self.reply_body.reader = d.open(r, .reply, framing, self.sink.sink());
             // What the provider says of its limits travels in headers, under each provider's own
             // names: they are recorded as they are.
@@ -3528,7 +3535,8 @@ const Exchange = struct {
 
         if (coding.isIdentity()) {
             try self.sendProgram(head);
-            try self.relayIdentity(kind, &rest, reader);
+            const content_type = if (response.fields.content_type) |s| s.of(head) else "";
+            try self.relayIdentity(kind, isEventStream(content_type), &rest, reader);
             return keep;
         }
         switch (coding) {
@@ -3597,8 +3605,13 @@ const Exchange = struct {
         }
     }
 
+    fn isEventStream(content_type: []const u8) bool {
+        return std.ascii.startsWithIgnoreCase(content_type, "text/event-stream");
+    }
+
     /// Forwards the body of a reply in no coding, every value of a secret in it replaced.
-    fn relayIdentity(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+    /// `events`: it is a stream of events, each of which goes on once it is whole.
+    fn relayIdentity(self: *Exchange, kind: http1.BodyKind, events: bool, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const r = if (self.redactor) |*red| red else return self.cut("not-searched");
         r.reset();
         var body = http1.Body.init(kind);
@@ -3624,6 +3637,7 @@ const Exchange = struct {
                 }
                 rest.* = rest.*[seg.len..];
             }
+            if (events and r.endsEvent()) r.letGo();
             try self.sendReady(r, as_sent);
         }
         r.finish();
@@ -7273,7 +7287,7 @@ fn openWebSocket(t: *TestConn, comptime extensions: []const u8) !void {
 }
 
 test "both sides sending a lot at once never stand still on a WebSocket" {
-    for ([_][]const u8{reads_without_secret}) |policy_text| {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
         const h = try Harness.create(policy_text, null);
         defer h.destroy();
         h.shared.timeouts.idle_ms = 1000;
@@ -7282,4 +7296,56 @@ test "both sides sending a lot at once never stand still on a WebSocket" {
         try openWebSocket(t, "");
         try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, true, both_ways_total));
     }
+}
+
+test "a WebSocket message and an event of a stream reach the program whole at once, whatever comes next" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    var buf: [4096]u8 = undefined;
+    // Each ends with letters of the value, which could be its start.
+    const texts = [_][]const u8{ "{\"type\":\"done\"}", "all good so far VAL-", "0123" };
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        for (texts) |text| {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(testing.allocator);
+            try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, text);
+            try t.host.write(frame.items);
+            try expectNext(t.program, frame.items);
+        }
+        // The value cut over two messages: what is left of it in the second is replaced.
+        try t.host.write("\x81\x06VAL-k-");
+        try expectNext(t.program, "\x81\x06VAL-k-");
+        try t.host.write("\x81\x110123456789abcdef.");
+        try expectNext(t.program, "\x81\x11" ++ "****************.");
+    }
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(request_k);
+        _ = try t.host.message(&buf);
+        const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        try t.host.write(head);
+        try expectNext(t.program, head);
+        for (texts) |text| {
+            var chunk_buf: [128]u8 = undefined;
+            const chunk = try std.fmt.bufPrint(&chunk_buf, "{x}\r\ndata: {s}\n\n\r\n", .{ text.len + 8, text });
+            try t.host.write(chunk);
+            try expectNext(t.program, chunk);
+        }
+    }
+}
+
+/// Reads exactly `want` from `p`, which has to come within 5 s, without more being sent.
+fn expectNext(p: Peer, want: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    while (n < want.len) {
+        const k = p.readSome(buf[n..want.len]) catch break;
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings(want, buf[0..n]);
 }
