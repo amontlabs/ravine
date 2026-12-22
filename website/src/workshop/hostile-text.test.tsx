@@ -5,14 +5,32 @@ import { describe, expect, it } from 'vitest';
 import { Markdown } from './Markdown';
 import { inline, RichText, safeHref } from './RichText';
 
-// One line of 80,000 characters, far longer than any text in the plan. Work linear in its length takes milliseconds;
-// work quadratic in it takes seconds.
-const LINE = 80_000;
-function timed(make: (size: number) => string): number {
-  const line = make(LINE);
-  const started = performance.now();
-  inline(line, 'line');
-  return performance.now() - started;
+// Lines far longer than any text in the plan, one sixteen times the other. Work linear in a line's length grows about
+// sixteenfold between them and quadratic work about 256-fold, on a slow machine as on a fast one.
+const SHORT = 5_000;
+const LONG = 16 * SHORT;
+const LIMIT = 64;
+
+/** The processor time of this thread that `work` uses: waiting for a core is not counted. */
+function spent(work: () => void): number {
+  const before = process.threadCpuUsage();
+  work();
+  const used = process.threadCpuUsage(before);
+  return (used.user + used.system) / 1000;
+}
+
+/** How many times more `work` costs on the long line than on the short one, the best of up to five runs of each. */
+function growth(make: (size: number) => string, work: (line: string) => void): number {
+  let short = Infinity;
+  let long = Infinity;
+  for (let run = 0; run < 5; run++) {
+    const [a, b] = [make(SHORT), make(LONG)];
+    short = Math.min(short, spent(() => work(a)));
+    long = Math.min(long, spent(() => work(b)));
+    // Under a millisecond is noise, and a line this long read in 64 ms is no hang.
+    if (long / Math.max(short, 1) < LIMIT) break;
+  }
+  return long / Math.max(short, 1);
 }
 
 const fill = (unit: string) => (size: number) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
@@ -30,10 +48,20 @@ describe('hostile text', () => {
   ];
   for (const [name, make] of shapes) {
     it(`reads ${name} in linear time`, () => {
-      const elapsed = timed(make);
-      expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(500);
-    });
+      const times = growth(make, (line) => inline(line, 'line'));
+      expect(times, `${times.toFixed(0)} times the cost for 16 times the length`).toBeLessThan(LIMIT);
+    }, 60_000);
   }
+
+  it('would catch work that walks the rest of the line from place after place', () => {
+    // From every sixteenth character to the end: quadratic, at a sixteenth of the cost of from every one.
+    let odd = 0;
+    const walk = (line: string) => {
+      for (let i = 0; i < line.length; i += 16) for (let j = i; j < line.length; j++) odd += line.charCodeAt(j) & 1;
+    };
+    expect(growth(fill('['), walk)).toBeGreaterThan(LIMIT);
+    expect(odd).toBeGreaterThan(0);
+  }, 60_000);
 
   it('reads blockquotes nested 5,000 deep, one per line, in the notes without running out of stack', () => {
     const text = Array.from({ length: 5000 }, (_, i) => `${'>'.repeat(i + 1)} x`).join('\n');
