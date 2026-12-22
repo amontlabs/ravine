@@ -82,11 +82,15 @@ pub fn parseSemver(text: []const u8) ?Semver {
 }
 
 fn parseUnsignedDecimal(s: []const u8) ?u32 {
-    if (s.len == 0) return null;
-    for (s) |ch| {
-        if (!std.ascii.isDigit(ch)) return null;
-    }
+    if (!isDigits(s)) return null;
     return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+fn isDigits(s: []const u8) bool {
+    for (s) |ch| {
+        if (!std.ascii.isDigit(ch)) return false;
+    }
+    return s.len > 0;
 }
 
 /// Compares two semantic version strings numerically. Returns null if either is not valid semver.
@@ -108,14 +112,18 @@ pub fn compareSemver(a_text: []const u8, b_text: []const u8) ?std.math.Order {
         if (ap == null and bp == null) return .eq;
         if (ap == null) return .lt;
         if (bp == null) return .gt;
-        const an = parseUnsignedDecimal(ap.?);
-        const bn = parseUnsignedDecimal(bp.?);
-        if (an != null and bn != null) {
-            const ord = std.math.order(an.?, bn.?);
+        const a_number = isDigits(ap.?);
+        const b_number = isDigits(bp.?);
+        if (a_number and b_number) {
+            // A number of any size: the longer is the larger, and of one length the text tells.
+            const an = std.mem.trimStart(u8, ap.?, "0");
+            const bn = std.mem.trimStart(u8, bp.?, "0");
+            if (an.len != bn.len) return std.math.order(an.len, bn.len);
+            const ord = std.mem.order(u8, an, bn);
             if (ord != .eq) return ord;
-        } else if (an != null and bn == null) {
+        } else if (a_number) {
             return .lt;
-        } else if (an == null and bn != null) {
+        } else if (b_number) {
             return .gt;
         } else {
             const ord = std.mem.order(u8, ap.?, bp.?);
@@ -1724,6 +1732,9 @@ test "version validation, semver comparison, and version line parsing" {
     try testing.expectEqual(@as(?std.math.Order, .gt), compareSemver("0.10.0", "0.2.0"));
     try testing.expectEqual(@as(?std.math.Order, .lt), compareSemver("0.2.0-rc.1", "0.2.0"));
     try testing.expectEqual(@as(?std.math.Order, .lt), compareSemver("0.2.0-rc.2", "0.2.0-rc.10"));
+    // A build's date and time, one digit longer than the other's and past 32 bits.
+    try testing.expectEqual(@as(?std.math.Order, .lt), compareSemver("0.2.0-dev.9999999999", "0.2.0-dev.10000000000"));
+    try testing.expectEqual(@as(?std.math.Order, .lt), compareSemver("0.2.0-dev.20261222105359", "0.2.0-dev.x"));
     try testing.expectEqual(@as(?std.math.Order, null), compareSemver("not-a-ver", "0.2.0"));
 
     const pv1 = parseVersionLine("ravine 0.2.0, protocol 9\n").?;
