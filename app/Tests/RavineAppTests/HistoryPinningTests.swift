@@ -13,18 +13,9 @@ import Testing
 
 @MainActor
 @Suite struct HistoryPinningTests {
-    /// Sets up one stopped computer through the store.
-    func computer(_ h: Harness, _ name: String) async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        h.engine.autoFinish = false
-        try await h.converge("setup of \(name)")
-        return try #require(h.store.projection?.computers.first { $0.name == name }?.id)
-    }
-
     /// The store, shown a new history whose computer has the number of the one before.
     func rebuilt(_ h: Harness) async throws -> (before: String, now: String, computer: UInt64) {
-        let c = try await computer(h, "dev-box")
+        let c = try await h.setUpComputer("dev-box")
         let before = try #require(h.store.projection?.history)
         h.engine.rebuild()
         try await h.converge("new history")

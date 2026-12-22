@@ -53,7 +53,7 @@ import Testing
     @Test func escapeUnwindsOnlyTheCurrentHostsDockBetweenOverlayAndReceipt() async throws {
         let harness = Harness()
         try await harness.start()
-        let id = try await StoreStateMachineTests().computer(harness)
+        let id = try await harness.setUpComputer()
         let store = harness.store
         let shell = ShellState()
         shell.toggleSecrets(for: shell.currentDockHost(for: store))
@@ -85,7 +85,7 @@ import Testing
     @Test func escapeUnwindsInlineDockModeBeforeReturningToBoundaryClosingAndLive() async throws {
         let harness = Harness()
         try await harness.start()
-        let id = try await StoreStateMachineTests().computer(harness)
+        let id = try await harness.setUpComputer()
         let store = harness.store
         let shell = ShellState()
         #expect(store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4)))
@@ -214,8 +214,8 @@ import Testing
     @Test func aPeersRecordChangesNeitherTheFleetNorTheActiveApertureUntilAnAlertChanges() async throws {
         let harness = Harness()
         try await harness.start()
-        let active = try await StoreStateMachineTests().computer(harness, "active")
-        let peer = try await StoreStateMachineTests().computer(harness, "peer")
+        let active = try await harness.setUpComputer("active")
+        let peer = try await harness.setUpComputer("peer")
         let store = harness.store
         store.openComputer(active)
         let changes = Mutex(0)
@@ -391,7 +391,7 @@ import Testing
 
         let harness = Harness()
         try await harness.start()
-        let id = try await StoreStateMachineTests().computer(harness, "worker")
+        let id = try await harness.setUpComputer("worker")
         harness.engine.autoFinish = true
         await harness.store.submitAnswered(.start(computer: id))
         try await harness.eventually("running") {

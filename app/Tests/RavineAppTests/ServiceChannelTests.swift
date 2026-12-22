@@ -490,11 +490,7 @@ import Testing
     func setup(mode: NetworkMode = .closed) async throws -> Setup {
         let h = Harness()
         try await h.start()
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: mode))
-        h.engine.autoFinish = false
-        try await h.converge("set up")
-        return Setup(h: h, computer: try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id))
+        return Setup(h: h, computer: try await h.setUpComputer(mode: mode))
     }
 
     func row(_ s: Setup) throws -> ComputerRow { try #require(s.h.store.projection?.computer(s.computer)) }

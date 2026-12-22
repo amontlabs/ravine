@@ -213,8 +213,8 @@ import Testing
     @MainActor
     @Test func aRecordArrivalOnlyNotifiesItsFeedUntilFleetAlertsChange() async throws {
         try await withHarness { h in
-            let a = try await StoreStateMachineTests().computer(h, "first")
-            let b = try await StoreStateMachineTests().computer(h, "second")
+            let a = try await h.setUpComputer("first")
+            let b = try await h.setUpComputer("second")
             #expect(await h.store.loadRecords(computer: a))
             #expect(await h.store.loadRecords(computer: b))
             let feed = h.store.feed(a)
@@ -271,7 +271,7 @@ import Testing
     @MainActor
     @Test func pagesOfAFailedRecordReadDoNotReachTheFeed() async throws {
         try await withHarness { h in
-            let c = try await StoreStateMachineTests().computer(h)
+            let c = try await h.setUpComputer()
             #expect(await h.store.loadRecords(computer: c))
             let feed = h.store.feed(c)
             let originalLog = feed.log
@@ -325,8 +325,7 @@ import Testing
     @MainActor
     @Test func verifyErrorSurvivesRecordReadsUntilVerifySucceedsOrComputerDrops() async throws {
         try await withHarness { h in
-            let helpers = StoreStateMachineTests()
-            let c = try await helpers.computer(h)
+            let c = try await h.setUpComputer()
             let feed = h.store.feed(c)
             let error = RavineError.failed(.logDamaged, message: "log_damaged")
             h.engine.locked { h.engine.failNextRead["verify:\(c)"] = error }
@@ -354,7 +353,7 @@ import Testing
     @MainActor
     @Test func historyWipeClearsPinsFromHeldFeedsAndReusedNumbers() async throws {
         try await withHarness { h in
-            let c = try await StoreStateMachineTests().computer(h)
+            let c = try await h.setUpComputer()
             h.engine.locked { h.engine.failNextRead["verify:\(c)"] = .failed(.logDamaged, message: "") }
             #expect(await h.store.verifyRecord(computer: c))
             let old = h.store.feed(c)
@@ -370,9 +369,8 @@ import Testing
     @MainActor
     @Test func fleetPollingTailsRunningComputersAndCanIncludeStoppedComputers() async throws {
         try await withHarness { h in
-            let helpers = StoreStateMachineTests()
-            let a = try await helpers.computer(h, "running")
-            let b = try await helpers.computer(h, "stopped")
+            let a = try await h.setUpComputer("running")
+            let b = try await h.setUpComputer("stopped")
             h.engine.locked { h.engine.autoFinish = true }
             _ = await h.store.submitAnswered(.start(computer: a))
             try await h.converge("running computer")
@@ -402,7 +400,7 @@ import Testing
     @MainActor
     @Test func submittedGhostIntentsHoldMetadataAndLeaveTheProjectionAlone() async throws {
         try await withHarness { h in
-            let c = try await StoreStateMachineTests().computer(h)
+            let c = try await h.setUpComputer()
             let projection = h.store.projection
             let secretFixture = "wave-one-submitted-secret-fixture"
             let actions: [(UserAction, GhostIntent)] = [
@@ -496,7 +494,7 @@ import Testing
     @MainActor
     @Test func fleetSummaryTracksSecretCountAndIdleRecordPollDoesNotChurnHistory() async throws {
         try await withHarness { h in
-            let c = try await StoreStateMachineTests().computer(h, "worker")
+            let c = try await h.setUpComputer("worker")
             #expect(await h.store.loadRecords(computer: c))
             #expect(await h.store.loadEngineRecord())
             #expect(!h.store.historyIsPartial)

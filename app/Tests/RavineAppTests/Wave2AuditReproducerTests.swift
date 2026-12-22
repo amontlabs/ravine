@@ -11,18 +11,6 @@ import Testing
 
 @MainActor
 @Suite struct Wave2AuditReproducerTests {
-    /// Sets up one stopped computer through the store.
-    func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        h.engine.autoFinish = false
-        try await h.converge("setup of \(name)")
-        guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
-            throw TimedOut(description: "no computer \(name)")
-        }
-        return c
-    }
-
     /// Runs `action` and waits until the store shows the state it leads to.
     func run(_ h: Harness, _ action: UserAction, _ what: String) async throws {
         h.engine.autoFinish = true
@@ -39,7 +27,7 @@ import Testing
     @Test func wave2E_aHostListReadBeforeTheStateWasReadAgainIsReadAgain() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let host = "api.example.com"
         try await run(h, .allowHost(computer: c, host: host), "allow \(host)")
         #expect(await h.store.loadHosts(computer: c))
@@ -120,7 +108,7 @@ import Testing
     @Test func wave2H_aRecordWithAnUnreadableLineShowsItApartBetweenTheLinesAroundIt() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecords(computer: c))
         let held = h.store.recordsByComputer[c]?.value?.lines.map(\.seq) ?? []
         let next = h.engine.locked { h.engine.state.seq + 1 }
@@ -217,7 +205,7 @@ import Testing
 
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecords(computer: c))
         let recordsBefore = h.store.recordsByComputer[c]?.value
         h.engine.locked { h.engine.opinionsByComputer[c] = decoded }

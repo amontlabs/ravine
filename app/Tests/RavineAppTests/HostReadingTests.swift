@@ -407,11 +407,7 @@ import Testing
     func setup() async throws -> (Harness, UInt64, any RavineClientProtocol) {
         let h = Harness()
         try await h.start()
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .limited))
-        h.engine.autoFinish = false
-        try await h.converge("set up")
-        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        let c = try await h.setUpComputer(mode: .limited)
         return (h, c, try h.engine.connect())
     }
 

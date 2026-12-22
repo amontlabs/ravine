@@ -12,24 +12,12 @@ import Testing
 
 @MainActor
 @Suite struct AuditReproducerTests {
-    /// Sets up one stopped computer through the store.
-    func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        h.engine.autoFinish = false
-        try await h.converge("setup of \(name)")
-        guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
-            throw TimedOut(description: "no computer \(name)")
-        }
-        return c
-    }
-
     /// AUDIT-B. An answer the app cannot decode is the read's own failure, shown as one: it is
     /// not a failure of the connection, which a new connection would mend.
     @Test func auditB_anAnswerThatCannotBeDecodedShowsAsTheReadsFailure() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.locked { h.engine.unreadableCheckpoints = true }
         let kept = await h.store.loadCheckpoints(computer: c)
         let state = h.store.checkpointsByComputer[c]

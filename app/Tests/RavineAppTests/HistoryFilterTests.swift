@@ -9,20 +9,10 @@ import Testing
 /// computer dropped before the app started.
 @MainActor
 @Suite struct HistoryFilterTests {
-    func setUp(_ h: Harness, _ name: String) async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        try await h.converge("setup of \(name)")
-        guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
-            throw TimedOut(description: "no computer \(name)")
-        }
-        return c
-    }
-
     @Test func filtersStayWhileAComputerIsOpenAndGoWithTheirHistory() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await setUp(h, "dev-box")
+        let c = try await h.setUpComputer("dev-box")
         h.store.overviewMode = .history
         h.store.historyCategories = [.lifecycle]
         h.store.historyComputers = [c]
@@ -43,8 +33,9 @@ import Testing
     @Test func aComputerDroppedBeforeTheAppStartedCanBePicked() async throws {
         let first = Harness()
         try await first.start()
-        let gone = try await setUp(first, "old-box")
-        let kept = try await setUp(first, "dev-box")
+        let gone = try await first.setUpComputer("old-box")
+        let kept = try await first.setUpComputer("dev-box")
+        first.engine.autoFinish = true
         await first.store.submitAnswered(.drop(computer: gone))
         try await first.eventually("dropped") { first.store.projection?.computer(gone) == nil }
         await first.stop()

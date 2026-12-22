@@ -110,6 +110,19 @@ final class Harness {
         }
     }
 
+    /// Sets up a computer through the store and returns its number: stopped, with the engine's
+    /// operations left for the test to end again.
+    func setUpComputer(_ name: String = "dev-box", mode: NetworkMode = .open) async throws -> UInt64 {
+        engine.autoFinish = true
+        await store.submitAnswered(.setUpComputer(name: name, networkMode: mode))
+        engine.autoFinish = false
+        try await converge("setup of \(name)")
+        guard let c = store.projection?.computers.first(where: { $0.name == name })?.id else {
+            throw TimedOut(description: "no computer \(name)")
+        }
+        return c
+    }
+
     var disconnected: Bool {
         if case .disconnected = store.connectionState { return true }
         return false
@@ -196,18 +209,6 @@ final class Harness {
 
 @MainActor
 @Suite(.serialized) struct StoreStateMachineTests {
-    /// Sets up one stopped computer through the store.
-    func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
-        h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        h.engine.autoFinish = false
-        try await h.converge("setup of \(name)")
-        guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
-            throw TimedOut(description: "no computer \(name)")
-        }
-        return c
-    }
-
     func checkpoint(_ h: Harness, _ c: UInt64) async throws -> UInt64 {
         h.engine.autoFinish = true
         await h.store.submitAnswered(.createCheckpoint(computer: c))
@@ -263,7 +264,7 @@ final class Harness {
     @Test func anActionNeverChangesTheShownState() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let before = h.store.projection
         let id = await h.store.submitAnswered(.start(computer: c))
         guard let id, let op = h.store.actions.underWay.first(where: { $0.id == id })?.waitingOp else {
@@ -287,7 +288,7 @@ final class Harness {
     @Test func anOperationFinishedBeforeItsCallReturnedResolvesAtOnce() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.locked { h.engine.armFollowBeatsAccepted = true }
         await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed))
         #expect(h.store.actions.isEmpty)
@@ -394,7 +395,7 @@ final class Harness {
     @Test func anAcceptanceWithNoOperationEndsDoneOnlyOnceTheStateShowsIt() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let toastsBefore = h.store.toasts.items.count
         h.engine.locked { h.engine.holdFollow = true }
         let value = SecretBytes(copying: Array("value".utf8))
@@ -435,7 +436,7 @@ final class Harness {
     @Test func anAcceptanceWithNoOperationWhoseStateCameFirstEndsDoneAtItsAnswer() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let link = try #require(h.engine.requestLink(c))
         try await h.converge("link asked")
         h.engine.locked {
@@ -463,7 +464,7 @@ final class Harness {
     @Test func anAttachedSecretIsReadyOnlyOnceItsOperationEndedDone() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: SecretBytes(copying: [1])))
         try await h.converge("secret added")
         let s = try #require(h.store.projection?.secrets.first?.id)
@@ -499,7 +500,7 @@ final class Harness {
     @Test func aRefusedCallResolvesAtOnceAndChangesNothing() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         _ = try h.engine.mutate(nil) { e throws(RavineError) in try e.lifecycle(c, .start) }
         try await h.converge("the other client's start")
         let shown = h.store.projection
@@ -520,7 +521,7 @@ final class Harness {
     @Test func aLostCallIsUnknownUntilANewConnectionIsLive() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let before = h.store.session.activeConnectionId
         h.engine.locked { h.engine.armOutcomeUnknown = true }
         let id = await h.store.submitAnswered(.createCheckpoint(computer: c))
@@ -543,7 +544,7 @@ final class Harness {
     @Test func anOutcomeUnknownDuringReconnectionResolvesOnTheNewConnection() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         // The answer, that the outcome is unknown, comes back only after the replacement is live.
         h.engine.locked {
             h.engine.holdActions = true
@@ -589,7 +590,7 @@ final class Harness {
     @Test func anOperationAcceptedAcrossAResyncWaitsAndShowsItsFailure() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.locked { h.engine.holdActions = true }
         let store = h.store
         let call = Task { @MainActor in await store.submitAnswered(.start(computer: c)) }
@@ -620,7 +621,7 @@ final class Harness {
     @Test func anOperationThatEndedInsideAWholeStateShownBeforeItsAnswerEndsUnknown() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.locked {
             h.engine.holdFollow = true
             h.engine.holdActions = true
@@ -655,7 +656,7 @@ final class Harness {
     @Test func twoSubmitsOfOneKeyInOneTurnStartOneCall() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let callsBefore = h.engine.locked { h.engine.clientCalls }
         let first = h.store.submit(.start(computer: c))
         let second = h.store.submit(.drop(computer: c))
@@ -684,7 +685,7 @@ final class Harness {
     @Test func aSubmitThatStartsNothingSendsNothingAndSaysWhy() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let calls = { h.engine.locked { h.engine.clientCalls } }
         let before = calls()
 
@@ -725,7 +726,7 @@ final class Harness {
     @Test func anActionIsUnderWayUntilItsEndAndItsEndIsFinal() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         final class Tracked {
             var ids: [ActionID] = []
             var gaps: [String] = []
@@ -774,7 +775,7 @@ final class Harness {
     @Test func everyEndSaysWhatHappened() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let refused = try started(h.store.submit(.start(computer: 999)))
         try await h.eventually("refused") { endOf(h, refused) != nil }
         #expect(endOf(h, refused)?.refusedCode == .unknownComputer)
@@ -1102,7 +1103,7 @@ final class Harness {
     @Test func aLastEndGoesOnceTheStateChangesWhatItsKeyNames() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         // Another client's allow of a host runs: the app's allow of another host is refused.
         _ = try h.engine.mutate(nil) { e throws(RavineError) in try e.allowHost(c, "a.example") }
         try await h.converge("the other allow running")
@@ -1161,7 +1162,7 @@ final class Harness {
     @Test func aSecretGoneBeforeTheStateShowedItIsNeverSaidReady() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let ready = { (name: String?) in h.store.toasts.items.filter { $0.message == UserText.placeholderReady(name: name) }.count }
 
         h.engine.locked { h.engine.holdFollow = true }
@@ -1207,7 +1208,7 @@ final class Harness {
     @Test func aWholeStateOneEventShortOfTheAcceptanceEndsNothing() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let link = try #require(h.engine.requestLink(c))
         try await h.converge("link asked")
         h.engine.locked { h.engine.holdFollow = true }
@@ -1233,7 +1234,7 @@ final class Harness {
     @Test func aCrashedEngineIsFollowedAgainOnceItIsBack() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         await h.store.submitAnswered(.start(computer: c))
         #expect(h.store.actions.underWay.first?.waitingOp != nil)
         h.engine.crash()
@@ -1260,7 +1261,7 @@ final class Harness {
     @Test func aNewHistoryWipesEveryReadOfTheOldOne() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         _ = try await checkpoint(h, c)
         #expect(await h.store.loadEngineStatus())
         try await h.eventually("auto-loaded") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
@@ -1291,8 +1292,8 @@ final class Harness {
     @Test func anActionOfTheOldHistoryNeverActsOnTheNewOne() async throws {
         let h = Harness()
         try await h.start()
-        _ = try await computer(h, "a")
-        let b = try await computer(h, "b")
+        _ = try await h.setUpComputer("a")
+        let b = try await h.setUpComputer("b")
         // Drain background auto-reads from setup so none can observe the rebuild before `.drop`.
         try await drainReads(h)
         let oldHistory = h.store.projection?.history
@@ -1377,8 +1378,8 @@ final class Harness {
     /// the main actor until the drop reached the engine, so the store has not closed the handle
     /// yet: the drop meets the library exactly as the planted fault's trace has it.
     func queuedActionsAcrossARebuild(_ h: Harness) async throws -> QueuedRace {
-        let a = try await computer(h, "a")
-        let b = try await computer(h, "b")
+        let a = try await h.setUpComputer("a")
+        let b = try await h.setUpComputer("b")
         try await drainReads(h)
         let oldHistory = h.store.projection?.history
         let (callsBefore, reachedBefore) = h.engine.locked { (h.engine.carriedOut.count, h.engine.clientCalls) }
@@ -1411,7 +1412,7 @@ final class Harness {
     @Test func aReadThatFindsANewHistoryIsDroppedAndReconnects() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecordHead(computer: c))
         try await drainReads(h)
         let oldHistory = h.store.projection?.history ?? ""
@@ -1466,7 +1467,7 @@ final class Harness {
     @Test func anActionQueuedBehindAClosedHandleLeavesTheReplacementAlone() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked {
             h.engine.holdActions = true
@@ -1523,7 +1524,7 @@ final class Harness {
         let h = Harness()
         h.engine.inputsPerFollow = 1
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.autoFinish = true
         for host in ["a.example", "b.example", "c.example"] {
             await h.store.submitAnswered(.allowHost(computer: c, host: host))
@@ -1551,7 +1552,7 @@ final class Harness {
     @Test func aSlowReadAcrossANewHistoryIsDropped() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         _ = try await checkpoint(h, c)
         try await h.eventually("auto reads done") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
         try await drainReads(h)
@@ -1595,7 +1596,7 @@ final class Harness {
     @Test func staleStatesAreRejected() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         _ = c
         guard let shown = h.store.projection, let id = h.store.session.activeConnectionId else {
             throw TimedOut(description: "not live")
@@ -1649,8 +1650,8 @@ final class Harness {
     @Test func actionsQueuedBehindALostOneNeverReachTheNewHistory() async throws {
         let h = Harness()
         try await h.start()
-        let a = try await computer(h, "a")
-        let b = try await computer(h, "b")
+        let a = try await h.setUpComputer("a")
+        let b = try await h.setUpComputer("b")
         try await drainReads(h)
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
@@ -1686,7 +1687,7 @@ final class Harness {
     @Test func unsupportedReadsShowAsUnsupported() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         await h.store.loadSshInfo(computer: c)
         let key = DiffKey(computer: c, from: 1, to: 2)
         await h.store.loadDiff(key)
@@ -1799,9 +1800,9 @@ final class Harness {
         defer { defaults.removePersistentDomain(forName: suite) }
         let h = Harness(defaults: defaults)
         try await h.start()
-        let a = try await computer(h, "a")
-        let b = try await computer(h, "b")
-        let c = try await computer(h, "c")
+        let a = try await h.setUpComputer("a")
+        let b = try await h.setUpComputer("b")
+        let c = try await h.setUpComputer("c")
         #expect(h.store.peerTabOrder == [a, b, c])
         h.store.movePeerTab(id: c, before: a)
         #expect(h.store.peerTabOrder == [c, a, b])
@@ -1831,7 +1832,7 @@ final class Harness {
     @Test func aForkNamesTheComputerItWasForkedFrom() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let cp = try await checkpoint(h, c)
         h.engine.autoFinish = true
         await h.store.submitAnswered(.fork(computer: c, checkpoint: cp, name: "try-bun"))
@@ -1857,7 +1858,7 @@ final class Harness {
     @Test func aDroppedAncestorsRecordIsKeptForReceiptsAcrossIt() async throws {
         let h = Harness()
         try await h.start()
-        let base = try await computer(h, "base")
+        let base = try await h.setUpComputer("base")
         let cp0 = try await checkpoint(h, base)
         let cp1 = try await checkpoint(h, base)
         h.engine.autoFinish = true
@@ -1895,7 +1896,7 @@ final class Harness {
     @Test func aReadAnsweredAfterItsComputerIsDroppedKeepsNothing() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let cp = try await checkpoint(h, c)
         let store = h.store
         // The reads the checkpoint started have landed: none is left to answer once reads are held.
@@ -1950,7 +1951,7 @@ final class Harness {
     @Test func theRecordVersionFollowsTheLinesHeld() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         let store = h.store
         func settled() -> Bool {
             let records = store.recordsByComputer[c]
@@ -2004,7 +2005,7 @@ final class Harness {
         try await h.converge("dropped")
         #expect(store.recordVersion(of: c) == 0 && store.recordVersionByComputer[c] == nil, "the version goes with the record")
 
-        let other = try await computer(h, "other")
+        let other = try await h.setUpComputer("other")
         try await h.eventually("the other record read") {
             store.recordsByComputer[other]?.value?.lines.isEmpty == false
         }
@@ -2017,7 +2018,7 @@ final class Harness {
     @Test func historyComesFromRealEventsWithRealReverts() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         h.engine.autoFinish = true
         await h.store.submitAnswered(.allowHost(computer: c, host: "api.github.com"))
         await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .limited))
@@ -2175,7 +2176,7 @@ final class Harness {
     @Test func aRecordReadPageByPageStaysInItsBoundsAndAFailedOneKeepsWhatWasHeld() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecords(computer: c))
         let mib = 1024 * 1024
         // 14 lines of 5 MiB: 70 MiB, past the bound, one a page.
@@ -2314,7 +2315,7 @@ final class Harness {
     @Test func overlappingReadsStayLoadingUntilTheLastEnds() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked { h.engine.gateReads = true }
         let store = h.store
@@ -2354,7 +2355,7 @@ final class Harness {
     @Test func aRecordReadGoesOnAfterTheLastLineHeldWhateverItsTime() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         let store = h.store
         let key = "records:\(c)"
@@ -2390,7 +2391,7 @@ final class Harness {
     @Test func aWholeRecordReadIsNeverUndoneByAPartOne() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         let key = "records:\(c)"
         let readsBefore = h.engine.reads(of: key).count
@@ -2425,7 +2426,7 @@ final class Harness {
         let tracer = Self.readTracer()
         let h = Harness(tracer: tracer)
         try await h.start()
-        _ = try await computer(h)
+        _ = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked {
             h.engine.gateReads = true
@@ -2469,7 +2470,7 @@ final class Harness {
     @Test func droppedReadsTellEveryWaiterAtOnce() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked {
             h.engine.gateReads = true
@@ -2516,7 +2517,7 @@ final class Harness {
         let tracer = Self.readTracer()
         let h = Harness(tracer: tracer)
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked {
             h.engine.gateReads = true
@@ -2578,7 +2579,7 @@ final class Harness {
     @Test func aResyncOnTheSameConnectionKeepsItsReads() async throws {
         let h = Harness(followTimeoutMs: 200)
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked { h.engine.gateReads = true }
         let store = h.store
@@ -2612,7 +2613,7 @@ final class Harness {
     @Test func aLiveReadErrorIsShownNotDropped() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecordHead(computer: c))
         let before = try #require(h.store.recordHeadByComputer[c]?.value)
         let connection = h.store.session.activeConnectionId
@@ -2636,7 +2637,7 @@ final class Harness {
     @Test func aReadThatCouldNotConnectAgainReplacesTheConnection() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         #expect(await h.store.loadRecordHead(computer: c))
         for code: RavineErrorCode in [.versionUnsupported, .unauthenticated, .socketPathTooLong] {
             try await h.converge("live before \(code)")
@@ -2655,7 +2656,7 @@ final class Harness {
     @Test func anActionGoesBeforeTheReadsWaiting() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
         try await drainReads(h)
         h.engine.locked { h.engine.gateReads = true }
         let store = h.store
@@ -2687,7 +2688,7 @@ final class Harness {
     @Test func everyActionsOutcomeIsKnownByItsId() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await computer(h)
+        let c = try await h.setUpComputer()
 
         h.engine.autoFinish = true
         let allowed = try #require(await h.store.submitAnswered(.allowHost(computer: c, host: "a.example")))

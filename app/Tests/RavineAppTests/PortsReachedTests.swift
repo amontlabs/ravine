@@ -219,13 +219,10 @@ import WebKit
 
 @MainActor
 @Suite struct PortsReachedStoreTests {
-    func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
+    /// A stopped computer of an engine that goes on ending every operation at once.
+    func computer(_ h: Harness) async throws -> UInt64 {
+        let c = try await h.setUpComputer()
         h.engine.autoFinish = true
-        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))
-        try await h.converge("setup of \(name)")
-        guard let c = h.store.projection?.computers.first(where: { $0.name == name })?.id else {
-            throw TimedOut(description: "no computer \(name)")
-        }
         return c
     }
 

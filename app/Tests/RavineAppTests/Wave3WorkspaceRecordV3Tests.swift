@@ -392,7 +392,7 @@ import Testing
     @Test func lensCountsFollowTheRecord() async throws {
         let h = Harness()
         try await h.start()
-        let c = try await StoreStateMachineTests().computer(h)
+        let c = try await h.setUpComputer()
         func line(_ seq: UInt64, kind: String, _ fields: [String: Any]) -> RecordLine {
             Wire.recordLine(
                 seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
