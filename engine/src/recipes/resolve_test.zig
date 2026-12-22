@@ -468,3 +468,55 @@ test "what a resolve computer says reaches a person as printable text, cut where
         for (report.detail()) |b| try testing.expect(b >= 0x20 and b < 0x7f);
     }
 }
+
+const codex_dir = "https://github.com/openai/codex/releases/download/rust-v0.177.4/";
+
+fn packageJson(name: []const u8, facts: []const u8) ![]u8 {
+    return std.mem.concat(gpa, u8, &.{ "{" ++ head_a_json ++ ",\"packages\":[{\"name\":\"", name, "\",", facts, "}]}" });
+}
+
+test "a line of an edited recipe that asks for other facts is resolved again, and the rest keep theirs" {
+    const Case = struct { was: []const u8, is: []const u8, was_facts: []const u8, is_facts: []const u8, version: []const u8, moves: bool };
+    const musl = "\"status\":\"ok\",\"version\":\"0.177.4\",\"arm64\":{\"url\":\"" ++ codex_dir ++ "codex-aarch64-linux-musl.tar.gz\",\"sha256\":\"" ++ fixtures.sha_a ++ "\",\"hosts\":[\"github.com\"]}";
+    const gnu = "\"status\":\"ok\",\"version\":\"0.177.4\",\"arm64\":{\"url\":\"" ++ codex_dir ++ "codex-aarch64-linux-gnu.tar.gz\",\"sha256\":\"" ++ fixtures.sha_b ++ "\",\"hosts\":[\"github.com\"]}";
+    const cases = [_]Case{
+        // Another file of the same release.
+        .{ .was = "tool = { from = \"github:openai/codex\", asset = \"*musl*\" }", .is = "tool = { from = \"github:openai/codex\", asset = \"*gnu*\" }", .was_facts = musl, .is_facts = gnu, .version = "0.177.4", .moves = true },
+        // A pin taken off.
+        .{ .was = "tool = \"1.0\"", .is = "tool = \"latest\"", .was_facts = "\"status\":\"ok\",\"version\":\"1.0\",\"arm64\":{\"prebuilt\":true}", .is_facts = "\"status\":\"ok\",\"version\":\"2.0\",\"arm64\":{\"prebuilt\":true}", .version = "2.0", .moves = true },
+        // A pin put on the version the lock holds: nothing to look for, wherever nixpkgs is now.
+        .{ .was = "tool = \"latest\"", .is = "tool = \"1.0\"", .was_facts = "\"status\":\"ok\",\"version\":\"1.0\",\"arm64\":{\"prebuilt\":true}", .is_facts = "\"status\":\"ok\",\"version\":\"2.0\",\"arm64\":{\"prebuilt\":true}", .version = "1.0", .moves = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("facts: {s} -> {s}\n", .{ case.was, case.is });
+        const was_src = try std.mem.concat(gpa, u8, &.{ fixtures.bare, "[packages]\n", case.was, "\n" });
+        defer gpa.free(was_src);
+        const is_src = try std.mem.concat(gpa, u8, &.{ fixtures.bare, "[packages]\n", case.is, "\n" });
+        defer gpa.free(is_src);
+        const was = try read(was_src);
+        defer gpa.destroy(was);
+        const is = try read(is_src);
+        defer gpa.destroy(is);
+        var report: resolve.Report = .{};
+        const was_json = try packageJson("tool", case.was_facts);
+        defer gpa.free(was_json);
+        var first = try resolve.parseAndMerge(gpa, was, null, .add, .all, was_json, &report);
+        defer first.deinit();
+        // The lock as the registry reads it back, which is what an add starts from.
+        var lock = try nix.lockAlloc(gpa, was, &first.value);
+        defer lock.deinit(gpa);
+        var held = try nix.verifyLock(gpa, was, lock.text);
+        defer held.deinit();
+
+        const is_json = try packageJson("tool", case.is_facts);
+        defer gpa.free(is_json);
+        var second = resolve.parseAndMerge(gpa, is, &held.resolved.value, .add, .all, is_json, &report) catch |err| {
+            std.debug.print("detail: {s}\n", .{report.detail()});
+            return err;
+        };
+        defer second.deinit();
+        try testing.expectEqualStrings(case.version, second.value.packages[0].version);
+        const asked = resolve.shouldKeepPrevious(&is.packages()[0], &held.resolved.value, .add, .all) == null;
+        try testing.expectEqual(case.moves, asked);
+    }
+}

@@ -260,6 +260,15 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
     if (rp.asks.len != 0 and !rp.isLatest()) {
         if (!std.mem.eql(u8, prev_pkg.version, rp.asks)) return false;
     }
+    // A pin taken off the line asks for the newest again.
+    if (prev_pkg.asked) |asked| {
+        if (asked.exact and rp.isLatest()) return false;
+        const rev = switch (rp.origin) {
+            .nixpkgs => |n| n.rev != null,
+            .github, .url => false,
+        };
+        if (asked.rev and !rev) return false;
+    }
     return switch (rp.origin) {
         .nixpkgs => |n| switch (prev_pkg.kind) {
             .nixpkgs => |pn| {
@@ -272,16 +281,19 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
             .direct => false,
         },
         .github => |gh| switch (prev_pkg.kind) {
-            .direct => |pd| {
+            .direct => {
                 var prefix_buf: [catalog.repo_max + 32]u8 = undefined;
                 const want_prefix = std.fmt.bufPrint(&prefix_buf, "/{s}/releases/download/", .{gh.repo}) catch return false;
                 var any = false;
-                for ([_]?nix.DirectArch{ pd.arm64, pd.x86_64 }) |maybe| {
-                    const da = maybe orelse continue;
+                for (std.enums.values(Arch)) |arch| {
+                    const da = prev_pkg.directArch(arch) orelse continue;
                     any = true;
                     const parsed = catalog.parseHttpsUrl(da.url) orelse return false;
                     if (!std.mem.eql(u8, parsed.host, "github.com")) return false;
                     if (!std.mem.startsWith(u8, parsed.path, want_prefix)) return false;
+                    if (gh.asset) |pat| {
+                        if (!catalog.assetMatch(pat, arch, catalog.binBasename(parsed.path))) return false;
+                    }
                 }
                 return any;
             },

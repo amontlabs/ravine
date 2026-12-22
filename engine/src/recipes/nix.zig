@@ -141,6 +141,17 @@ pub const ResolvedPackage = struct {
     /// Exact resolved version (or `"direct"` for an unversioned direct URL).
     version: []const u8,
     kind: Kind,
+    /// What the recipe's line asked when these facts were locked, as `verifyLock` reads it from
+    /// the recipe it holds the lock to; null for facts just resolved. The lock itself holds it in
+    /// the recipe beside it.
+    asked: ?Asked = null,
+
+    pub const Asked = struct {
+        /// The line named one exact version.
+        exact: bool,
+        /// The line named the nixpkgs commit itself.
+        rev: bool,
+    };
 
     pub const Kind = union(enum) {
         nixpkgs: struct {
@@ -238,6 +249,7 @@ pub const OwnedResolved = struct {
         for (src.packages, pkgs) |sp, *dp| {
             dp.name = try a.dupe(u8, sp.name);
             dp.version = try a.dupe(u8, sp.version);
+            dp.asked = sp.asked;
             dp.kind = switch (sp.kind) {
                 .nixpkgs => |n| .{ .nixpkgs = .{
                     .nixpkgs_index = n.nixpkgs_index,
@@ -998,6 +1010,13 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
         if (!std.mem.eql(u8, pj.asks, rp.asks)) return error.LockMismatch;
         dst.name = try a.dupe(u8, pj.name);
         dst.version = try a.dupe(u8, pj.version);
+        dst.asked = .{
+            .exact = rp.asks.len != 0 and !rp.isLatest(),
+            .rev = switch (rp.origin) {
+                .nixpkgs => |n| n.rev != null,
+                .github, .url => false,
+            },
+        };
 
         switch (rp.origin) {
             .nixpkgs => {
