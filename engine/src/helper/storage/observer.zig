@@ -2710,8 +2710,9 @@ pub const NameReader = struct {
         const next: Place = .{ .pos = t.end, .seq = at.seq +% 1 };
         switch (obs.following) {
             .found => |*f| f.at = next,
-            // Root's log may go round the journal, and over its own start.
-            .again => |*a| a.* = .{ .at = next, .len = @min(sup.maxlen - sup.first, a.len + t.blocks_read) },
+            // Root's log may go round the journal, and over its own start: it is longer than the journal
+            // then, and what is left of it once its tail moves counts from there.
+            .again => |*a| a.* = .{ .at = next, .len = a.len +| t.blocks_read },
             .off, .whole, .lost => {},
         }
     }
@@ -4779,6 +4780,41 @@ test "a log that goes round the journal and over its own start is all of it" {
     const forged: Block = @splat(9);
     r.write(&obs, image.journal_block + 9, &forged);
     try testing.expect(std.mem.eql(u8, &logGives(r.disk, 45).?, &forged));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
+test "what is left of a log over its own start, once its tail moves, goes to its end" {
+    const r = try Rig.init(64, false);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // As above: the third transaction goes on from position 12 to 3, over the first one's start.
+    var planted: image.Journal = .{ .head = 1, .start = 1 };
+    try planted.commit(r.logical, r.disk, &.{ 40, 41, 42, 43, 44 }, &r.touched, testing.allocator);
+    const first = r.disk[(image.journal_block + 1) * block_size ..][0..block_size].*;
+    const second = planted.head;
+    try planted.commit(r.logical, r.disk, &.{ 45, 46 }, &r.touched, testing.allocator);
+    planted.start = planted.head;
+    try planted.commit(r.logical, r.disk, &.{ 40, 41, 42, 43, 44 }, &r.touched, testing.allocator);
+    try testing.expectEqual(@as(u32, 4), planted.head);
+    r.disk[(image.journal_block + 1) * block_size ..][0..block_size].* = first;
+    r.feed(&obs, &.{});
+    var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, second } }) |x| {
+        std.mem.writeInt(u32, js[0x18..0x1C], x[0], .big);
+        std.mem.writeInt(u32, js[0x1C..0x20], x[1], .big);
+        r.rec.events.clearRetainingCapacity();
+        r.write(&obs, image.journal_block, &js);
+        try r.readNames(&obs);
+        try testing.expect(obs.following == .whole);
+    }
+    // The first was done with, as the third gives each of its blocks.
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // The third one's last copy.
+    const forged: Block = @splat(9);
+    r.write(&obs, image.journal_block + 2, &forged);
+    try testing.expect(std.mem.eql(u8, &logGives(r.disk, 44).?, &forged));
     try testing.expectEqual(@as(usize, 1), r.rec.gaps());
 }
 
