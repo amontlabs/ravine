@@ -250,8 +250,19 @@ const Channel = struct {
         }
     }
 
-    /// Writes a call's fact. Returns whether it is in the record.
+    /// Writes the fact of a call that is about to go on. Returns whether it is in the record: one
+    /// that is not goes nowhere.
     fn fact(self: *Channel, f: Fact) bool {
+        return self.writeFact(.before_the_call, f);
+    }
+
+    /// Writes the fact of a call that goes no further. Nothing waits on it, so it is held to what
+    /// the record may grow by: a program refused without end does not fill the disk.
+    fn told(self: *Channel, f: Fact) void {
+        _ = self.writeFact(.of_a_refusal, f);
+    }
+
+    fn writeFact(self: *Channel, comptime when: enum { before_the_call, of_a_refusal }, f: Fact) bool {
         var label_buf: [200]u8 = undefined;
         var path_buf: [600]u8 = undefined;
         var method_buf: [200]u8 = undefined;
@@ -269,16 +280,24 @@ const Channel = struct {
         const by: []const u8 = if (f.by.len == 0) "" else std.fmt.bufPrint(&by_buf, ",\"by\":\"{s}\"", .{f.by}) catch "";
         var override_buf: [40]u8 = undefined;
         const override: []const u8 = if (!f.override.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{f.override.word()}) catch "";
-        return self.shared.record.put("\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}", .{
+        const line = "\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}";
+        const args = .{
             self.id,                        self.calls,                                           self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
             rec.esc(&method_buf, f.method), rec.esc(&path_buf, f.path[0..@min(f.path.len, 300)]), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
             f.rule,                         f.version,                                            field,      by,                                override,
-        });
+        };
+        switch (when) {
+            .before_the_call => return self.shared.record.put(line, args),
+            .of_a_refusal => {
+                self.shared.record.write(line, args);
+                return true;
+            },
+        }
     }
 
     /// Refuses the call, says why in the record, answers the program in plain words and ends.
     fn refuse(self: *Channel, f: Fact, status: []const u8, words: []const u8) void {
-        _ = self.fact(f);
+        self.told(f);
         self.answer(status, words);
     }
 
@@ -509,7 +528,7 @@ const Channel = struct {
 
     /// Records a call a newer policy cut before it went on, and ends the connection.
     fn cutCall(self: *Channel, method: []const u8, path: []const u8) OneError {
-        _ = self.fact(.{ .verdict = "cut", .why = self.cutWhy(), .method = method, .path = path });
+        self.told(.{ .verdict = "cut", .why = self.cutWhy(), .method = method, .path = path });
         self.endUpstream();
         self.endClient();
         return error.Cut;
@@ -584,7 +603,7 @@ const Channel = struct {
                 switch (why) {
                     // Nobody listens, or a newer policy cut the connection.
                     .closed => {
-                        _ = self.fact(f);
+                        self.told(f);
                         return if (self.entry.isCut()) error.Cut else error.Closed;
                     },
                     .rule => {
@@ -820,7 +839,7 @@ const Channel = struct {
                         // Its side shut down by a newer policy's cut, not closed by the service.
                         if (self.entry.isCut()) return error.Closed;
                         if (reply.status == null) {
-                            _ = self.fact(.{ .verdict = "refused", .why = "service-closed-before-reply" });
+                            self.told(.{ .verdict = "refused", .why = "service-closed-before-reply" });
                             self.answer("502 Bad Gateway", "Ravine forwarded this call, and the service on this Mac closed before it replied.");
                             return .{ .keep = false, .whole = false };
                         }
