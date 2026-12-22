@@ -31,42 +31,49 @@ private final class OverviewInteractionBox {
     }
 }
 
-/// Caches decoded restore arcs per computer feed & log version so `OverviewWorkbenchModel.build`
-/// never re-decodes `engineEvent()` across the full log on unrelated updates.
+/// The restores each computer's record holds, read from its lines once per `logVersion`, so
+/// `OverviewWorkbenchModel.build` decodes no line on unrelated updates.
 @MainActor
 final class OverviewRestoreArcCache {
-    private struct Key: Equatable {
-        let feed: ObjectIdentifier
-        let logVersion: UInt64
-        let checkpointSignature: Int
+    private struct Restore {
+        let timeNs: Int64
+        let checkpoint: UInt64
     }
 
-    private var cache: [UInt64: (key: Key, arcs: [OverviewWorkbenchModel.RestoreArc])] = [:]
+    private var cache: [UInt64: (feed: ComputerFeed, logVersion: UInt64, restores: [Restore])] = [:]
 
+    /// The restores of `computerId`, each to its checkpoint; one to a checkpoint not known is left out.
     func arcs(
         for computerId: UInt64,
         feed: ComputerFeed,
         allCheckpointsById: [UInt64: CheckpointRow]
     ) -> [OverviewWorkbenchModel.RestoreArc] {
-        var hasher = Hasher()
-        hasher.combine(allCheckpointsById.count)
-        let key = Key(feed: ObjectIdentifier(feed), logVersion: feed.logVersion, checkpointSignature: hasher.finalize())
-        if let hit = cache[computerId], hit.key == key {
-            return hit.arcs
+        restores(of: computerId, feed: feed).compactMap { restore in
+            allCheckpointsById[restore.checkpoint].map {
+                .init(restoreNs: restore.timeNs, targetCheckpointId: $0.id, targetNs: $0.createdAtNs)
+            }
         }
-        var arcs: [OverviewWorkbenchModel.RestoreArc] = []
-        for line in feed.log.lines {
+    }
+
+    /// Forgets every computer but `computers`.
+    func keep(only computers: Set<UInt64>) {
+        if cache.keys.contains(where: { !computers.contains($0) }) {
+            cache = cache.filter { computers.contains($0.key) }
+        }
+    }
+
+    private func restores(of computerId: UInt64, feed: ComputerFeed) -> [Restore] {
+        if let hit = cache[computerId], hit.feed === feed, hit.logVersion == feed.logVersion { return hit.restores }
+        let restores = feed.log.lines.compactMap { line -> Restore? in
             guard case .engineEvent = line.source,
                   line.kind == .event(.computerCheckpoint),
-                  let event = try? line.engineEvent(),
-                  case .computerCheckpoint(let cpEvent) = event,
-                  !cpEvent.taken,
-                  let target = allCheckpointsById[cpEvent.checkpoint]
-            else { continue }
-            arcs.append(.init(restoreNs: line.timeNs, targetCheckpointId: target.id, targetNs: target.createdAtNs))
+                  case .computerCheckpoint(let event) = try? line.engineEvent(),
+                  !event.taken
+            else { return nil }
+            return Restore(timeNs: line.timeNs, checkpoint: event.checkpoint)
         }
-        cache[computerId] = (key, arcs)
-        return arcs
+        cache[computerId] = (feed, feed.logVersion, restores)
+        return restores
     }
 }
 
@@ -625,7 +632,7 @@ struct OverviewWorkbenchModel: Equatable {
     @MainActor
     static func build(
         store: RavineStore, nowNs: Int64, onlyFlagged: Bool = false, flags: OverviewFlags? = nil,
-        restoreArcCache: OverviewRestoreArcCache? = nil
+        restoreArcCache: OverviewRestoreArcCache = OverviewRestoreArcCache()
     ) -> OverviewWorkbenchModel {
         guard let projection = store.projection else {
             return OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange.fit(earliestNs: nil, latestNs: nil, nowNs: nowNs))
@@ -637,6 +644,7 @@ struct OverviewWorkbenchModel: Equatable {
             !onlyFlagged || flags?.reason(row.id) != nil
         }
         let presentIds = Set(orderedRows.map(\.id))
+        restoreArcCache.keep(only: presentIds)
 
         // Gather checkpoints & timestamps per computer first so we can sort tree siblings by start time.
         var checkpointsByComputer: [UInt64: [CheckpointRow]] = [:]
@@ -727,24 +735,7 @@ struct OverviewWorkbenchModel: Equatable {
             }
             let endNs = max(startNs, endByComputer[id] ?? nowNs)
 
-            // Restore arcs cached per (feed, logVersion) so hover/render never re-decodes the log.
-            let arcs: [RestoreArc]
-            if let restoreArcCache {
-                arcs = restoreArcCache.arcs(for: id, feed: feed, allCheckpointsById: allCheckpointsById)
-            } else {
-                var built: [RestoreArc] = []
-                for line in feed.log.lines {
-                    guard case .engineEvent = line.source,
-                          line.kind == .event(.computerCheckpoint),
-                          let event = try? line.engineEvent(),
-                          case .computerCheckpoint(let cpEvent) = event,
-                          !cpEvent.taken,
-                          let target = allCheckpointsById[cpEvent.checkpoint]
-                    else { continue }
-                    built.append(RestoreArc(restoreNs: line.timeNs, targetCheckpointId: target.id, targetNs: target.createdAtNs))
-                }
-                arcs = built
-            }
+            let arcs = restoreArcCache.arcs(for: id, feed: feed, allCheckpointsById: allCheckpointsById)
 
             earliestNs = earliestNs.map { min($0, startNs) } ?? startNs
             latestNs = latestNs.map { max($0, endNs) } ?? endNs

@@ -54,6 +54,33 @@ import Testing
             sources: [GrainBenchSource(series: series())], grainVersion: version, axis: axis, style: .spine)
     }
 
+    // MARK: Restore arcs
+
+    /// A restore is drawn to the checkpoint it names as that checkpoint is now, though the record
+    /// has not changed: once its row lands, at its time, and no more once it is gone.
+    @Test func aRestoreArcFollowsItsCheckpoint() throws {
+        let feed = ComputerFeed(id: 1)
+        var record = ReceiptCutTests.Builder(1)
+        record.taken(7)
+        record.wentBack(7)
+        let restoreNs = try #require(record.lines.last?.timeNs)
+        feed.settle(log: RecordLog(lines: record.lines), changed: true, update: RecordFeedRead(before: nil, base: nil, observedAt: 0), nowNs: 0)
+        let cache = OverviewRestoreArcCache()
+        func arcs(_ row: CheckpointRow) -> [OverviewWorkbenchModel.RestoreArc] {
+            cache.arcs(for: 1, feed: feed, allCheckpointsById: [row.id: row])
+        }
+        func row(_ id: UInt64, at seconds: Int64) -> CheckpointRow {
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": seconds * Self.second, "trigger": "asked",
+                "label": NSNull(), "parent": NSNull(),
+            ])
+        }
+        #expect(arcs(row(8, at: 20)).isEmpty)
+        #expect(arcs(row(7, at: 10)) == [.init(restoreNs: restoreNs, targetCheckpointId: 7, targetNs: 10 * Self.second)])
+        #expect(arcs(row(7, at: 11)).map(\.targetNs) == [11 * Self.second])
+        #expect(arcs(row(8, at: 20)).isEmpty)
+    }
+
     // MARK: Grain bench
 
     @Test func theBenchDrawsFiveStrataEachOnALayerOfItsOwn() {
