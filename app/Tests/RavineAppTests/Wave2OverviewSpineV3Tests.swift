@@ -851,6 +851,49 @@ import Testing
         #expect(view.staticRasterCount == rastersAfterInit)
     }
 
+    /// Every lane in view holds a strip wherever the timeline is scrolled to, by a point or by lanes,
+    /// and after lanes came and went under a clip that did not move.
+    @Test func everyLaneInViewHoldsAStripWhileScrolling() throws {
+        let store = Harness().store
+        let laneH = TimelineLayout.laneHeight
+        func model(_ count: Int) -> OverviewWorkbenchModel {
+            let lanes = (0..<count).map { i in
+                OverviewWorkbenchModel.Lane(
+                    id: "c-\(i)", computerId: UInt64(i + 1), name: "c\(i)", state: .running, isGhost: false,
+                    ghostSubtitle: nil, startNs: 0, endNs: 100 * Self.second, parentComputerId: nil,
+                    parentCheckpointId: nil, waitingLinkCount: 0, checkpoints: [], restoreArcs: [], grainVersion: 1)
+            }
+            return OverviewWorkbenchModel(lanes: lanes, range: OverviewTimeRange(t0Ns: 0, t1Ns: 100 * Self.second))
+        }
+        let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 600, height: 4 * laneH))
+        let canvas = OverviewTimelineCanvasNSView()
+        func show(_ count: Int) {
+            canvas.frame = CGRect(x: 0, y: 0, width: 600, height: CGFloat(count) * laneH)
+            canvas.apply(
+                store: store, model: model(count), externalHoverLane: nil, shiftAnchor: nil,
+                crosshairNs: nil, crosshairComputer: nil, palette: Palette(scheme: .dark))
+        }
+        scroll.documentView = canvas
+        show(40)
+        func expectStripsInView() throws {
+            let visible = canvas.convert(scroll.contentView.bounds, from: scroll.contentView)
+            let top = canvas.bounds.height - visible.maxY
+            let first = max(0, Int((top / laneH).rounded(.down)))
+            let last = min(Int(canvas.bounds.height / laneH), Int(((top + visible.height) / laneH).rounded(.up)))
+            let strips = try #require(canvas.rasteredLanes)
+            #expect(strips.lowerBound <= first && strips.upperBound >= last)
+            #expect(canvas.laneStripCount == strips.count)
+        }
+        for y in [0, 1, laneH - 1, laneH, 7.5 * laneH, 7.5 * laneH + 1, 30 * laneH, 36 * laneH, 2 * laneH] {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
+            try expectStripsInView()
+        }
+        show(6)
+        try expectStripsInView()
+        show(40)
+        try expectStripsInView()
+    }
+
     @Test func historyDisplayKindsAndQueryFilterMatchWorkbenchCategories() {
         let entries = [
             HistoryEntry(id: "h:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #18 of dev-box", kind: .fact, source: .record(lineSeq: 1), revert: nil),

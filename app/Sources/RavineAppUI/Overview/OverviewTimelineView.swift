@@ -1333,6 +1333,8 @@ final class OverviewTimelineCanvasNSView: NSView {
     private let lanesContainerLayer = CALayer()
     private var laneLayers: [Int: CALayer] = [:]
     private var laneKeys: [Int: LaneStaticKey] = [:]
+    /// The lanes that held a strip after the last pass.
+    private(set) var rasteredLanes: Range<Int>?
     private let nowRuleLayer = CALayer()
     private let hoverRingLayer = CAShapeLayer()
     private let shiftAnchorLayer = CAShapeLayer()
@@ -1396,6 +1398,7 @@ final class OverviewTimelineCanvasNSView: NSView {
     }
 
     private(set) var staticRasterCount = 0
+    var laneStripCount: Int { laneLayers.values.count { $0.contents != nil } }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1466,8 +1469,10 @@ final class OverviewTimelineCanvasNSView: NSView {
         }
     }
 
+    /// Between two lanes a scroll moves only the clip: the strips change when a lane comes into view
+    /// or leaves it.
     @objc private func clipBoundsDidChange(_ note: Notification) {
-        rasterStaticIfNeeded()
+        if visibleLaneRange(laneCount: model.lanes.count) != rasteredLanes { rasterStaticIfNeeded() }
     }
 
     func apply(
@@ -1528,6 +1533,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         let sc = scale
         let intW = Int(W.rounded())
         let visible = visibleLaneRange(laneCount: laneCount)
+        rasteredLanes = visible
         let forkPlan = ForkPlan.build(model: model, width: W)
         let monoFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
 
