@@ -52,6 +52,10 @@
 //! act behind one of its facts may be unread. What the kernel dropped by then and no record said
 //! yet stands in the ring's head, and is told lost at that moment, once.
 //!
+//! A commit's time is the computer's own as the kernel's records tell it, for the bound on how long
+//! after a write its data can land. A pause of the computer moves its clock on at once, with
+//! nothing written meanwhile: a step from one record to the next counts for at most `step_max_ns`.
+//!
 //! A record reserved before the last restore or fork (`stale`) is not fed to the new count; the
 //! drops it carries are counted lost in it, since nothing says which count they belonged to.
 //!
@@ -180,6 +184,9 @@ const Seqs = struct {
     }
 };
 
+/// The most the time moves from one record to the next.
+pub const step_max_ns: u64 = 10 * std.time.ns_per_s;
+
 /// A place of each ring, the drops its head counted there, and the last commit applied by then.
 const Goal = struct { at: [ring_drain.rings]u64, drops: [ring_drain.rings]u64, through: Tid };
 
@@ -246,6 +253,9 @@ pub const Bridge = struct {
     rings: ?struct { reader: *ring_drain.Reader, region: ring_drain.Region } = null,
     /// A drain read them once: the reports of a commit may be in them.
     has_rings: bool = false,
+    /// The last record's time, and the time the computer ran as they tell it; null before any.
+    last_ts: u64 = 0,
+    clock: ?u64 = null,
     /// By ring, drops told lost from its head that the next record will say again.
     told: [ring_drain.rings]u64 = @splat(0),
     /// The record line the next event of the disk takes: a fact and a gap take one each, a commit
@@ -331,6 +341,8 @@ pub const Bridge = struct {
             }
             return;
         }
+        self.clock = if (self.clock) |c| c + @min(r.ts -| self.last_ts, step_max_ns) else 0;
+        self.last_ts = @max(self.last_ts, r.ts);
         self.stats.dropped += r.gap_before;
         if (r.gap_more) self.stats.dropped_more += 1;
         self.stats.passed_over += r.passed_over_before;
@@ -661,7 +673,7 @@ pub const Bridge = struct {
         const ready = if (self.has_rings) self.read_through else applied_to;
         if (ready > self.flushed_through) {
             self.flushed_through = ready;
-            self.m.flush(self.count, self.next, null, ready) catch |err| switch (err) {
+            self.m.flush(self.count, self.next, self.clock, ready) catch |err| switch (err) {
                 error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
             };
         }
@@ -790,6 +802,8 @@ pub const Bridge = struct {
         self.read_through = to.commit;
         self.goal = null;
         self.told = @splat(0);
+        self.last_ts = 0;
+        self.clock = null;
         return c;
     }
 };

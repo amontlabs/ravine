@@ -1228,3 +1228,49 @@ test "reports the full ring dropped are a gap before any later record says so, a
     r.drain();
     try testing.expectEqual(before + 2 + 1, r.b.kernelNext());
 }
+
+/// Run B's database, syncing: a write of its own and a commit, at `ts` on the guest's clock.
+fn databaseSyncs(r: *Rig, tid: types.Tid, ts: u64) !void {
+    r.k.emit(file, .{ .kind = kind(.write), .ts = ts, .pser = 1, .ino = 700, .gen = 1, .dev = 7, .tid = tid });
+    r.b.onDiskEvent(ev(tid, fileFact(.write, 700, 7000 + tid)));
+    r.b.onDiskEvent(.{ .commit = tid });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+}
+
+test "a write's data that lands 20 s later is the writer's, however many commits another program makes meanwhile" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    var tid: types.Tid = 5;
+    while (tid < 405) : (tid += 1) try databaseSyncs(&r, tid, 100 * second + @as(u64, tid - 5) * second / 20);
+    r.b.onDiskEvent(ev(405, fileFact(.write, 11, 30)));
+    try databaseSyncs(&r, 405, 120 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "a computer paused for an hour does not end the account of what was written before" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    try databaseSyncs(&r, 5, 101 * second);
+    // Its clock goes on an hour later; the data lands with the first commits after.
+    try databaseSyncs(&r, 6, 3700 * second);
+    r.b.onDiskEvent(ev(7, fileFact(.write, 11, 30)));
+    try databaseSyncs(&r, 7, 3705 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+    // A minute of the computer's own time later, a landing is no longer its writer's.
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 3706 * second, .pser = 100, .ino = 12, .gen = 1, .dev = 7, .tid = 8 });
+    var tid: types.Tid = 8;
+    while (tid < 24) : (tid += 1) try databaseSyncs(&r, tid, (3706 + 5 * @as(u64, tid - 8)) * second);
+    r.b.onDiskEvent(ev(24, fileFact(.write, 12, 31)));
+    try databaseSyncs(&r, 24, 3790 * second);
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
