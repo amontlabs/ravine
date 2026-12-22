@@ -893,7 +893,7 @@ fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
     const cl = try s.calls();
     if (unsent(cl, c)) |failed| return .{ .failed = failed };
     switch (try cl.call(c)) {
-        .refused => |code| return .{ .failed = try refusal(s, c, code) },
+        .refused => |code| return .{ .failed = refusal(s, c, code) },
         .accepted => |a| {
             try showAccepted(s, &a);
             return .{ .accepted = a };
@@ -904,7 +904,7 @@ fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
 /// The failure of a call the engine refused with `code`: with what is in the way of it, when the
 /// engine's state shows it. The state is read after the refusal, and may have moved on: then the
 /// code is said as it is.
-fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) RunError!Failure {
+fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure {
     const plain: Failure = .{ .refused = code };
     switch (code) {
         .invalid_input => {},
@@ -929,7 +929,9 @@ fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) RunErro
         .computers, .network, .checkpoints, .links, .ports, .extensions => null,
     };
     if (name == null and attach == null) return plain;
-    const view = switch (try (try s.reads()).snapshot()) {
+    // The engine refused the call, whatever becomes of the look at its state.
+    const reads = s.reads() catch return plain;
+    const view = switch (reads.snapshot() catch return plain) {
         .ok => |v| v,
         .refused => return plain,
     };
@@ -1965,7 +1967,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
         return err;
     };
     const made: api.ComputerAccepted = switch (reply) {
-        .refused => |code| return try refusal(s, &setup, code),
+        .refused => |code| return refusal(s, &setup, code),
         .accepted => |*a| blk: {
             try showAccepted(s, a);
             break :blk switch (a.*) {

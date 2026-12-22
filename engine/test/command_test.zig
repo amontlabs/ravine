@@ -1218,6 +1218,22 @@ test "a path too long once it is absolute is said by the name it was given under
     }
 }
 
+/// Answers a read of the whole state with the answer to another read, which no client takes.
+fn answerAside(_: *const api.ReadCall, out: *api.ReplyBody) bool {
+    out.* = .{ .read = .{ .record_verify = .{ .ok = true, .checked_lines = 0, .first_bad_seq = null } } };
+    return true;
+}
+
+test "a refusal is said even when what is in the way of the call cannot be read" {
+    var tmp = try support.TmpDir.make("cmd-refusal-kept");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerAside;
+    fake.answerRequests(&.{.{ .reply = .{ .refused = .invalid_input } }});
+    try refusedSaying(tmp.path(), &.{ "computers", "setup", "api", "open" }, .invalid_input, "A computer already has this name", "protocol");
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();
