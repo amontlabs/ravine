@@ -548,26 +548,31 @@ node_suite() {
   )
 }
 
+# node_suite_receipt SCOPE KEY_BEFORE PREFIX RUNS DIR [ARG...]: runs node_suite and, when it passes,
+# records its verdict after PREFIX as the receipt of SCOPE.
+node_suite_receipt() {
+  local scope=$1 key_before=$2 prefix=$3 verdict_file line status=0
+  shift 3
+  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-node-verdict.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$verdict_file")
+  if RAVINE_NODE_VERDICT_FILE=$verdict_file node_suite "$@"; then
+    line=$(cat "$verdict_file")
+    cache_put "$scope" "$prefix${line#*$'\t'}" "${line%%$'\t'*}" "$key_before"
+  else
+    status=1
+  fi
+  rm -f "$verdict_file"
+  return "$status"
+}
+
 # cached_node_suite SCOPE RUNS DIR [ARG...]: cache-aware wrapper around node_suite.
 cached_node_suite() {
-  local scope=$1 runs=$2 dir=$3 key_before="" verdict_file line count verdict
-  shift 3
+  local scope=$1
+  shift
   if cache_get "$scope"; then
     return 0
   fi
-  key_before=$RAVINE_CACHE_KEY
-  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-node-verdict.XXXXXX") || return 1
-  RAVINE_TEMP_DIRS+=("$verdict_file")
-  if RAVINE_NODE_VERDICT_FILE=$verdict_file node_suite "$runs" "$dir" "$@"; then
-    line=$(cat "$verdict_file")
-    rm -f "$verdict_file"
-    count=${line%%$'\t'*}
-    verdict=${line#*$'\t'}
-    cache_put "$scope" "$verdict" "$count" "$key_before"
-  else
-    rm -f "$verdict_file"
-    return 1
-  fi
+  node_suite_receipt "$scope" "$RAVINE_CACHE_KEY" "" "$@"
 }
 
 build_check() {
@@ -666,13 +671,12 @@ engine_plan_inspect() {
     const fs = require("node:fs");
     const files = process.argv.slice(1);
     if (!files.length) process.exit(1);
-    let hits = 0, misses = 0, total = 0, preTotal = 0, preMiss = 0, prodTotal = 0, tinyTotal = 0, simsTotal = 0, uncacheable = 0;
+    let hits = 0, misses = 0, total = 0, preTotal = 0, preMiss = 0, prodTotal = 0, tinyTotal = 0, simsTotal = 0;
     const prodMiss = [], tinyMiss = [], simsMiss = [];
     for (const file of files) {
       const p = JSON.parse(fs.readFileSync(file, "utf8"));
       if (!p || typeof p !== "object" || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0) process.exit(1);
       if (!Array.isArray(p.hits) || !Array.isArray(p.misses) || p.hits.length + p.misses.length !== p.total) process.exit(1);
-      if (p.uncacheable) uncacheable = 1;
       hits += p.hits.length; misses += p.misses.length; total += p.total;
       for (const h of p.hits) {
         if (!h || typeof h !== "object") process.exit(1);
@@ -697,7 +701,6 @@ engine_plan_inspect() {
       `prod_total=${prodTotal}`, `prod_miss_count=${prodMiss.length}`, `prod_miss_csv=${prodMiss.join(",")}`,
       `tiny_total=${tinyTotal}`, `tiny_miss_count=${tinyMiss.length}`, `tiny_miss_csv=${tinyMiss.join(",")}`,
       `sims_total=${simsTotal}`, `sims_miss_count=${simsMiss.length}`, `sims_miss_csv=${simsMiss.join(",")}`,
-      `uncacheable=${uncacheable}`,
     ].join("\n") + "\n");
   ' "$@"
 }
@@ -709,7 +712,6 @@ load_engine_plan_vars() {
   EP_prod_total=0; EP_prod_miss_count=0; EP_prod_miss_csv=""
   EP_tiny_total=0; EP_tiny_miss_count=0; EP_tiny_miss_csv=""
   EP_sims_total=0; EP_sims_miss_count=0; EP_sims_miss_csv=""
-  EP_uncacheable=0
   local out k v
   out=$(engine_plan_inspect "$@" 2>/dev/null) || return 1
   while IFS='=' read -r k v; do
@@ -728,7 +730,6 @@ load_engine_plan_vars() {
       sims_total) EP_sims_total=$v ;;
       sims_miss_count) EP_sims_miss_count=$v ;;
       sims_miss_csv) EP_sims_miss_csv=$v ;;
-      uncacheable) EP_uncacheable=$v ;;
     esac
   done <<< "$out"
 }
@@ -832,6 +833,20 @@ zig_engine_tests_chain() {
   fi
 }
 
+# zig_engine_profiles_parallel WORK_DIR then the zig_engine_tests_chain arguments: runs the missed
+# prod and tiny tests side by side, buffering each one's output until it ends.
+zig_engine_profiles_parallel() {
+  local work_dir=$1 zig=$2 prod_total=$3 prod_miss_count=$4 prod_miss_csv=$5 prod_counts=$6
+  local tiny_total=$7 tiny_miss_count=$8 tiny_miss_csv=$9 tiny_counts=${10} p1 p2 status=0
+  run_step_bg engine-prod "$work_dir/prod.log" zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"
+  p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
+  run_step_bg engine-tiny "$work_dir/tiny.log" zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
+  p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
+  wait_job_group 0 engine-prod "$p1" "$work_dir/prod.log" engine-tiny "$p2" "$work_dir/tiny.log" || status=1
+  RAVINE_BG_PIDS=()
+  return "$status"
+}
+
 # zig_engine_tests: C header, build, source check, bitrot check, prod tests, and tiny tests
 # (`test_c_api` runs in `.debug` inside `zig build test`), using granular per-module receipts
 # shared with `zig_engine` (`engine-preflight`, `engine-test-prod:*`, `engine-test-tiny:*`).
@@ -840,7 +855,7 @@ zig_engine_tests() {
   local use_plan=0 hits_count=0 total_count=0 preflight_miss=1
   local prod_total=0 prod_miss_count=0 prod_miss_csv=""
   local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
-  local prod_counts tiny_counts p1 p2
+  local prod_counts tiny_counts
   prefer_direct_git
   zig_present "$zig" || return 1
   expected_prod=$(tested_roots prod) || return 1
@@ -909,24 +924,13 @@ zig_engine_tests() {
         return 1
       fi
     fi
-  elif [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ]; then
-    run_step_bg engine-prod "$work_dir/prod.log" zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"
-    p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
-    run_step_bg engine-tiny "$work_dir/tiny.log" zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
-    p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
-    if ! wait_job_group 0 engine-prod "$p1" "$work_dir/prod.log" engine-tiny "$p2" "$work_dir/tiny.log"; then
-      RAVINE_BG_PIDS=()
-      rm -rf "$work_dir"
-      return 1
+  else
+    local run_profiles=(zig_engine_tests_chain)
+    if [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ]; then
+      run_profiles=(zig_engine_profiles_parallel "$work_dir")
     fi
-    RAVINE_BG_PIDS=()
-  elif [ "$prod_miss_count" -gt 0 ]; then
-    if ! zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"; then
-      rm -rf "$work_dir"
-      return 1
-    fi
-  elif [ "$tiny_miss_count" -gt 0 ]; then
-    if ! zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
+    if ! "${run_profiles[@]}" "$zig" "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" \
+      "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
       rm -rf "$work_dir"
       return 1
     fi
@@ -1142,19 +1146,12 @@ zig_engine() {
         rm -rf "$work_dir"
         return 1
       fi
-    elif [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ] && [ -z "${CI:-}" ]; then
-      run_step_bg engine-prod "$work_dir/prod.log" zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"
-      p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
-      run_step_bg engine-tiny "$work_dir/tiny.log" zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
-      p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
-      if ! wait_job_group 0 engine-prod "$p1" "$work_dir/prod.log" engine-tiny "$p2" "$work_dir/tiny.log"; then
-        RAVINE_BG_PIDS=()
-        rm -rf "$work_dir"
-        return 1
-      fi
-      RAVINE_BG_PIDS=()
     else
-      if ! zig_engine_tests_chain "$zig" "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" \
+      local run_profiles=(zig_engine_tests_chain)
+      if [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ] && [ -z "${CI:-}" ]; then
+        run_profiles=(zig_engine_profiles_parallel "$work_dir")
+      fi
+      if ! "${run_profiles[@]}" "$zig" "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" \
         "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
         rm -rf "$work_dir"
         return 1
@@ -1669,24 +1666,13 @@ acceptance() { step acceptance acceptance_check; }
 
 # Shared design definitions: generated HTML workbench and Swift files must match design/*.json.
 design_check() {
-  local key_before="" verdict_file line count verdict
+  local key_before=""
   if cache_get design; then
     return 0
   fi
   key_before=$RAVINE_CACHE_KEY
   node "$ROOT/tools/design/sync.mjs" --check || return 1
-  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-design-verdict.XXXXXX") || return 1
-  RAVINE_TEMP_DIRS+=("$verdict_file")
-  if RAVINE_NODE_VERDICT_FILE=$verdict_file node_suite 1 "$ROOT/tools/design"; then
-    line=$(cat "$verdict_file")
-    rm -f "$verdict_file"
-    count=${line%%$'\t'*}
-    verdict=${line#*$'\t'}
-    cache_put design "design sync: ok; $verdict" "$count" "$key_before"
-  else
-    rm -f "$verdict_file"
-    return 1
-  fi
+  node_suite_receipt design "$key_before" "design sync: ok; " 1 "$ROOT/tools/design"
 }
 
 design() { step design-check design_check; }
