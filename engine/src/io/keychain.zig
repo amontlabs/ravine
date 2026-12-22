@@ -333,7 +333,7 @@ pub const File = struct {
         pub fn text(p: Problem) []const u8 {
             return switch (p) {
                 .none => "no problem",
-                .key_missing => "the vault's key file is not there, and the engine makes no key but secrets.key in its data directory",
+                .key_missing => "the vault's key file is not there: put it back; the engine makes one only as secrets.key in its data directory, before there is a vault",
                 .key_not_private => "the vault's key file must belong to the engine's user, with no access for anyone else (chmod 600)",
                 .key_wrong_size => "the vault's key file must hold exactly 32 bytes",
                 .key_unreadable => "the vault's key file could not be read",
@@ -422,7 +422,17 @@ pub const File = struct {
         if (!found) {
             switch (f.key_source) {
                 .key_file, .credential => return f.fail(.key_missing),
-                .data_dir => {},
+                // A vault already there is of a key that is gone: a new one would not open it.
+                .data_dir => {
+                    var vault_buf: sys.PathBuf = undefined;
+                    const vault = sys.pathZ(&vault_buf, "{s}/{s}", .{ f.dir(), vault_name }) catch |err| switch (err) {
+                        error.NameTooLong => return f.fail(.vault_unreadable),
+                    };
+                    if (sys.stat(vault)) |_| return f.fail(.key_missing) else |err| switch (err) {
+                        error.NotFound => {},
+                        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return f.fail(.vault_unreadable),
+                    }
+                },
             }
             var made: [key_len]u8 = undefined;
             defer std.crypto.secureZero(u8, &made);
@@ -1300,4 +1310,32 @@ test "OOM mid-way through Memory.list frees full slice without allocator length 
             try testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test "a vault whose secrets.key is gone is said to miss it, and no other key takes its place" {
+    var dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try f.keychain().put("a", "value");
+    }
+    var key_buf: sys.PathBuf = undefined;
+    const key_path = try dir.file(&key_buf, File.key_name);
+    const key = try dir.read(File.key_name);
+    defer testing.allocator.free(key);
+    try sys.unlink(key_path);
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try testing.expectError(error.Unavailable, f.keychain().put("b", "new"));
+        try testing.expectEqual(File.Problem.key_missing, f.problem);
+        try testing.expectError(error.NotFound, sys.stat(key_path));
+    }
+    // Put back, it opens the vault again.
+    try testing.expectEqual(sys.Created.written, try sys.writeFileNew(dir.path(), File.key_name, key));
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    try f.keychain().put("b", "new");
 }
