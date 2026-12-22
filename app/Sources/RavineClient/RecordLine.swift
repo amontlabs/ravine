@@ -205,7 +205,7 @@ public struct RecordLine: Hashable, Sendable {
     /// fork recorded by protocol v1, which names `parent_checkpoint` and no `parent_computer`, is
     /// read, with no parent computer.
     public func engineEvent() throws(RavineError) -> RavineEvent? {
-        try engineEvent(encoder: JSONEncoder(), decoder: Self.makeEventDecoder())
+        try engineEvent(decoder: Self.makeEventDecoder())
     }
 
     static func makeEventDecoder() -> JSONDecoder {
@@ -214,7 +214,7 @@ public struct RecordLine: Hashable, Sendable {
         return decoder
     }
 
-    func engineEvent(encoder: JSONEncoder, decoder: JSONDecoder) throws(RavineError) -> RavineEvent? {
+    func engineEvent(decoder: JSONDecoder) throws(RavineError) -> RavineEvent? {
         guard self.is == .fact, case .engineEvent = source, case .event(let kind) = kind else { return nil }
         var data: [String: JSONValue] = [:]
         data.reserveCapacity(fields.count + 1)
@@ -236,8 +236,7 @@ public struct RecordLine: Hashable, Sendable {
         }
         let wrapped: JSONValue = .object(["kind": .string(kind.rawValue), "data": .object(data)])
         do {
-            let bytes = try encoder.encode(wrapped)
-            return try decoder.decode(RavineEvent.self, from: bytes)
+            return try decoder.decode(RavineEvent.self, from: wrapped.json())
         } catch {
             throw .decodingFailed("RecordLine \(seq) event: \(RavineJSON.describe(error))")
         }
@@ -270,15 +269,14 @@ public struct RecordLine: Hashable, Sendable {
     }
 }
 
-/// Reuses one `JSONEncoder` and `JSONDecoder` across a batch of `RecordLine.engineEvent` calls.
+/// Reuses one `JSONDecoder` across a batch of `RecordLine.engineEvent` calls.
 public struct RecordEventDecoder {
-    private let encoder = JSONEncoder()
     private let decoder = RecordLine.makeEventDecoder()
 
     public init() {}
 
     public func decode(_ line: RecordLine) throws(RavineError) -> RavineEvent? {
-        try line.engineEvent(encoder: encoder, decoder: decoder)
+        try line.engineEvent(decoder: decoder)
     }
 }
 

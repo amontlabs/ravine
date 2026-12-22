@@ -293,4 +293,20 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect(binary.shownText == "{\\xff" && binary.raw == "{\u{FFFD}" && binary.byteCount == 4)
         #expect(broken.after == 1 && broken.ordinal == 1 && broken.raw == "{" + good)
     }
+
+    /// The JSON text of a value reads back as `JSONEncoder`'s text of it does, whatever it holds.
+    @Test func aValueWrittenAsJSONReadsBackAsItself() throws {
+        let every = String(String.UnicodeScalarView((0..<0x2100).compactMap(Unicode.Scalar.init)))
+        let values: [JSONValue] = [
+            .null, .bool(true), .bool(false), .int(.min), .int(0), .int(.max), .uint(.max),
+            .double(1.5), .double(-0.0), .double(1e300), .double(5e-324), .double(3),
+            .string(""), .string("\"\\/\u{8}\u{c}\n\r\t\0😀"), .string(every), .array([]), .object([:]),
+            .array([.array([]), .object([:]), .null, .int(1)]),
+            .object(["": .null, "a\"\\\n": .array([.string("é")]), "b": .object(["c": .bool(false)])]),
+        ]
+        for value in values + [.array(values)] {
+            let expected = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(value))
+            #expect(try JSONDecoder().decode(JSONValue.self, from: value.json()) == expected)
+        }
+    }
 }

@@ -47,6 +47,55 @@ public enum JSONValue: Hashable, Sendable, Codable {
         }
     }
 
+    /// The value as JSON text. Written by hand: `JSONEncoder` builds a tree of its own for each
+    /// value, and History reads thousands of record lines through this text.
+    func json() -> Data {
+        var out: [UInt8] = []
+        write(to: &out)
+        return Data(out)
+    }
+
+    private func write(to out: inout [UInt8]) {
+        switch self {
+        case .null: out += "null".utf8
+        case .bool(let b): out += (b ? "true" : "false").utf8
+        case .int(let i): out += String(i).utf8
+        case .uint(let u): out += String(u).utf8
+        case .double(let d): out += "\(d)".utf8
+        case .string(let s): Self.write(s, to: &out)
+        case .array(let items):
+            var separator = UInt8(ascii: "[")
+            for item in items {
+                out.append(separator)
+                item.write(to: &out)
+                separator = UInt8(ascii: ",")
+            }
+            out += (items.isEmpty ? "[]" : "]").utf8
+        case .object(let members):
+            var separator = UInt8(ascii: "{")
+            for (key, value) in members {
+                out.append(separator)
+                Self.write(key, to: &out)
+                out.append(UInt8(ascii: ":"))
+                value.write(to: &out)
+                separator = UInt8(ascii: ",")
+            }
+            out += (members.isEmpty ? "{}" : "}").utf8
+        }
+    }
+
+    private static func write(_ text: String, to out: inout [UInt8]) {
+        out.append(0x22)
+        for byte in text.utf8 {
+            switch byte {
+            case 0x22, 0x5C: out += [0x5C, byte]
+            case ..<0x20: out += String(format: "\\u%04x", byte).utf8
+            default: out.append(byte)
+            }
+        }
+        out.append(0x22)
+    }
+
     public var stringValue: String? {
         if case .string(let s) = self { return s }
         return nil
