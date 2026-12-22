@@ -175,6 +175,7 @@ pub const Counts = struct {
     /// Whether a gap of the act ring of `c` lies in [lo, hi). Lifecycle gaps are read by
     /// `lifecycleGapBefore`.
     pub fn gapIn(self: *const Counts, c: Count, lo: Number, hi: Number) bool {
+        if (lo >= hi) return false;
         for (self.gaps[0..self.gap_len]) |g| {
             if (g.count == c and g.from < hi and lo < g.end) return true;
         }
@@ -286,6 +287,8 @@ test "a gap reaches a window only when it lies in it, in the same count" {
     try testing.expect(c.gapIn(boot, 0, 4));
     try testing.expect(c.gapIn(boot, 4, 9));
     try testing.expect(!c.gapIn(boot, 5, 9));
+    // Nothing is numbered in a window that ends where it starts.
+    try testing.expect(!c.gapIn(boot, 4, 4));
     try testing.expect(!c.gapIn(boot, 0, 3));
     try testing.expect(!c.gapIn(other, 0, 9));
 }
