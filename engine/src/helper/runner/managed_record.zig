@@ -1176,17 +1176,38 @@ fn jwField(jw: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Wri
     try jw.write(value);
 }
 
+/// `jwField` for a name of the computer's: any bytes but `/` and zero, which JSON holds only when
+/// they are UTF-8. Each byte that is no part of a character is written as U+FFFD, as every writer
+/// of the record's text does, so the name is still a string its readers look for.
+fn jwName(jw: *std.json.Stringify, field: []const u8, value: []const u8) std.Io.Writer.Error!void {
+    try jw.objectField(field);
+    try jwText(jw, value);
+}
+
+fn jwText(jw: *std.json.Stringify, value: []const u8) std.Io.Writer.Error!void {
+    if (std.unicode.utf8ValidateSlice(value)) return jw.write(value);
+    try jw.beginWriteRaw();
+    defer jw.endWriteRaw();
+    try jw.writer.writeByte('"');
+    var it: io.printable.Iterator = .{ .bytes = value };
+    while (it.next()) |item| switch (item) {
+        .byte => try jw.writer.writeAll("\u{fffd}"),
+        .char => |ch| try std.json.Stringify.encodeJsonStringChars(ch.bytes, jw.options, jw.writer),
+    };
+    try jw.writer.writeByte('"');
+}
+
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jwField(jw, "op", @tagName(fact.op));
     if (path) |p| {
-        try jwField(jw, "path", p);
+        try jwName(jw, "path", p);
     } else if (fact.file) |f| {
         // A file the observer cannot name: its inode stands for its path.
         var b: [32]u8 = undefined;
         try jwField(jw, "path", std.fmt.bufPrint(&b, "<inode {d}>", .{f.ino}) catch "<inode>");
     }
-    if (old_path) |p| try jwField(jw, "old_path", p);
+    if (old_path) |p| try jwName(jw, "old_path", p);
     if (fact.file) |f| {
         try jwField(jw, "ino", f.ino);
         try jwField(jw, "gen", f.gen);
@@ -1262,7 +1283,7 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jw.objectField("argv");
                 try jw.beginArray();
                 var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
-                while (parts.next()) |a| try jw.write(a);
+                while (parts.next()) |a| try jwText(jw, a);
                 try jw.endArray();
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
@@ -1277,11 +1298,11 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
         try jwField(jw, "aux", r.aux);
         switch (r.kind) {
             .rename => if (ring_matcher.renameOf(r.text, r.text_whole)) |parts| {
-                try jwField(jw, "name", parts.new.slice());
-                try jwField(jw, "old_name", parts.old.slice());
+                try jwName(jw, "name", parts.new.slice());
+                try jwName(jw, "old_name", parts.old.slice());
                 try jwField(jw, "old_dir", parts.old_dir);
             },
-            else => if (r.text.len > 0) try jwField(jw, "name", r.text),
+            else => if (r.text.len > 0) try jwName(jw, "name", r.text),
         }
     } else {
         var b: [64]u8 = undefined;
@@ -1632,6 +1653,28 @@ test "the kernel's records read as process, file and connection reports" {
     try testing.expect(std.mem.indexOf(u8, m.fields, "\"dst\":\"127.0.0.1\",\"dport\":443") != null);
     r.kind = .cgroup;
     try testing.expect(kernelLine(&out, &r) == null);
+}
+
+test "a name that is not UTF-8 is still a name, each byte that is no character written as U+FFFD" {
+    var out: [1024]u8 = undefined;
+    const raw = "caf\xe9 \"\xe2\x82.txt";
+    try testing.expectEqualStrings(
+        "{\"op\":\"create\",\"path\":\"/caf\u{fffd} \\\"\u{fffd}\u{fffd}.txt\",\"commit\":9,\"size\":0,\"mode\":0,\"metadata\":false,\"checksum_unchecked\":false}",
+        blk: {
+            var w: std.Io.Writer = .fixed(&out);
+            var jw: std.json.Stringify = .{ .writer = &w };
+            var p: [64]u8 = undefined;
+            try writeFileChange(&jw, 9, &.{ .op = .create }, false, try std.fmt.bufPrint(&p, "/{s}", .{raw}), null);
+            break :blk w.buffered();
+        },
+    );
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "rm\x00caf\xe9\x00", .text_whole = true, .passed_over_before = 0 };
+    var m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\u{fffd}\"]") != null);
+    r.kind = .unlink;
+    r.text = "caf\xe9";
+    m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\u{fffd}\"") != null);
 }
 
 test "a file fact names its path, or its inode, and a gap its reason" {
