@@ -10,7 +10,7 @@
 //!   let a later program share the port and take the callback). If either bind fails, the other
 //!   is closed and the open fails. A `127.0.0.1` or `[::1]` redirect binds that address only.
 //! - **`Match`:** only a `GET` or `POST` to the redirect's exact path that carries the link's
-//!   `state`, and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
+//!   `state`, in its query or in the body of a posted form (`response_mode=form_post`), and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
 //!   prefetch, a probe, a wrong path or a wrong `state` gets 404 and takes nothing.
 //! - **The Mac's own cookies stay here.** A browser sends its cookies for `localhost` to every port,
 //!   so the callback comes with those of the Mac's other services: it is forwarded without them.
@@ -447,10 +447,14 @@ pub const Listener = struct {
             self.respond(slot, response_400);
             return true;
         }
-        if (!self.matches(head)) {
-            self.respond(slot, response_404);
-            return true;
-        }
+        const by_body = switch (self.matches(head)) {
+            .yes => false,
+            .by_body => true,
+            .no => {
+                self.respond(slot, response_404);
+                return true;
+            },
+        };
         if (head.chunked) {
             self.respond(slot, response_400);
             return true;
@@ -461,6 +465,10 @@ pub const Listener = struct {
         }
         const total = head_len + head.content_length;
         if (conn.len < total) return false;
+        if (by_body and !self.stateOk(conn.buf[head_len..total])) {
+            self.respond(slot, response_404);
+            return true;
+        }
         self.forward(slot, total);
         return true;
     }
@@ -501,13 +509,21 @@ pub const Listener = struct {
         self.dropConn(slot);
     }
 
+    const Match = enum {
+        no,
+        yes,
+        /// A posted form whose query has no `state`: its body tells.
+        by_body,
+    };
+
     /// Whether a request is the callback: its method, its exact path, its `state` and its host.
-    fn matches(self: *const Listener, head: Head) bool {
-        if (!head.method_ok) return false;
-        if (!std.mem.eql(u8, head.path, self.path_buf[0..self.path_len])) return false;
-        if (!self.hostOk(head.host)) return false;
-        if (self.state_len == 0) return true;
-        return self.stateOk(head.query);
+    fn matches(self: *const Listener, head: Head) Match {
+        if (!head.method_ok) return .no;
+        if (!std.mem.eql(u8, head.path, self.path_buf[0..self.path_len])) return .no;
+        if (!self.hostOk(head.host)) return .no;
+        if (self.state_len == 0) return .yes;
+        if (head.posted_form and self.statesIn(head.query).found == 0) return .by_body;
+        return if (self.stateOk(head.query)) .yes else .no;
     }
 
     /// A `Host` that names this port on a loopback name; no `Host` is an HTTP/1.0 request.
@@ -522,9 +538,15 @@ pub const Listener = struct {
         return false;
     }
 
-    /// Whether the query carries exactly one `state`, and it is the link's, compared in constant
-    /// time.
+    /// Whether a query, or a form's body, carries exactly one `state`, and it is the link's.
     fn stateOk(self: *const Listener, query: []const u8) bool {
+        const states = self.statesIn(query);
+        return states.found == 1 and states.same;
+    }
+
+    /// How many times `query` gives a `state`, and whether the last is the link's, compared in
+    /// constant time.
+    fn statesIn(self: *const Listener, query: []const u8) struct { found: usize, same: bool } {
         var found: usize = 0;
         var same = false;
         var key_buf: [16]u8 = undefined;
@@ -544,7 +566,7 @@ pub const Listener = struct {
             };
             same = constantTimeEql(value, self.state_buf[0..self.state_len]);
         }
-        return found == 1 and same;
+        return .{ .found = found, .same = same };
     }
 };
 
@@ -580,6 +602,8 @@ const Sink = struct {
 
 const Head = struct {
     method_ok: bool,
+    /// A `POST` whose body is a form's fields.
+    posted_form: bool,
     http11: bool,
     path: []const u8,
     query: []const u8,
@@ -651,6 +675,7 @@ fn parseHead(head: []const u8) ?Head {
     const q = std.mem.indexOfScalar(u8, target, '?');
     var out: Head = .{
         .method_ok = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "POST"),
+        .posted_form = false,
         .http11 = http11,
         .path = if (q) |at| target[0..at] else target,
         .query = if (q) |at| target[at + 1 ..] else target[target.len..],
@@ -669,6 +694,9 @@ fn parseHead(head: []const u8) ?Head {
             length_seen = true;
         } else if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
             out.chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            const kind = h.value[0 .. std.mem.indexOfAny(u8, h.value, "; \t") orelse h.value.len];
+            out.posted_form = std.mem.eql(u8, method, "POST") and std.ascii.eqlIgnoreCase(kind, "application/x-www-form-urlencoded");
         } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             if (host_seen) return null;
             host_seen = true;

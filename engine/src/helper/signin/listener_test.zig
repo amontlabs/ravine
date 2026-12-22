@@ -1292,3 +1292,45 @@ test "a callback with many cookies for localhost beside it is still the callback
     try testing.expectEqualStrings(answers.received_page, (try roundTrip(&l, false, port, request)).text());
     try testing.expectEqual(@as(usize, 1), g.forwards);
 }
+
+test "a callback a form posts carries its state in its body" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/", "a b/c");
+    defer l.close();
+    const form = "application/x-www-form-urlencoded";
+    var buf: [512]u8 = undefined;
+    // Forms that are not the callback, and bodies that are not forms.
+    for ([_][2][]const u8{
+        .{ form, "code=1&state=other" },
+        .{ form, "code=1" },
+        .{ form, "" },
+        .{ form, "code=1&state=a+b%2Fc&state=a+b%2Fc" },
+        .{ form ++ "x", "code=1&state=a+b%2Fc" },
+        .{ "text/plain", "code=1&state=a+b%2Fc" },
+        .{ "application/json", "{\"state\":\"a b/c\"}" },
+    }) |case| {
+        const answer = try roundTrip(&l, false, port, posted(&buf, port, "/", case[0], case[1]));
+        try testing.expectEqual(@as(u16, 404), answer.status);
+    }
+    // A query's own state is the one that counts.
+    try testing.expectEqual(@as(u16, 404), (try roundTrip(&l, false, port, posted(&buf, port, "/?state=other", form, "code=1&state=a+b%2Fc"))).status);
+    try testing.expect(!l.isSpent());
+    try testing.expectEqual(@as(usize, 0), g.forwards);
+    // The callback, its body after its head.
+    const request = posted(&buf, port, "/", "Application/x-www-form-urlencoded; charset=UTF-8", "code=1&state=a+b%2Fc");
+    const fd = try clientSocket(false, port);
+    defer _ = c.close(fd);
+    try sendAllFd(fd, request[0 .. request.len - 5]);
+    try l.pump(20);
+    try testing.expectEqual(@as(usize, 0), g.forwards);
+    try sendAllFd(fd, request[request.len - 5 ..]);
+    try driveUntilReadable(&l, &.{fd});
+    var bytes: [2048]u8 = undefined;
+    try testing.expectEqualStrings(answers.received_page, bytes[0..readAllFd(fd, &bytes)]);
+    try testing.expectEqualStrings(request, g.request[0..g.request_len]);
+}
+
+fn posted(buf: []u8, port: u16, target: []const u8, content_type: []const u8, body: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "POST {s} HTTP/1.1\r\nHost: localhost:{d}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ target, port, content_type, body.len, body }) catch "";
+}
