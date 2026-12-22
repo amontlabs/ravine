@@ -12,6 +12,8 @@
 //! - **`Match`:** only a `GET` or `POST` to the redirect's exact path that carries the link's
 //!   `state`, and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
 //!   prefetch, a probe, a wrong path or a wrong `state` gets 404 and takes nothing.
+//! - **The Mac's own cookies stay here.** A browser sends its cookies for `localhost` to every port,
+//!   so the callback comes with those of the Mac's other services: it is forwarded without them.
 //! - **`AtomicTake`:** the check that the one forward is still free and the mark that it is
 //!   taken are one step, in the one thread that serves the port: two requests that arrive
 //!   together are served one after the other, and the second finds it taken.
@@ -82,7 +84,8 @@ pub const Reply = struct {
 /// What the listener calls out to: the transport to the computer, and the end of the port.
 pub const Hooks = struct {
     ctx: *anyopaque,
-    /// Sends one request, bytes as the browser sent them, to the same port in the computer, and
+    /// Sends one request, as the browser sent it but for what the Mac's browser holds for
+    /// `localhost` (`withoutCredentials`), to the same port in the computer, and
     /// writes the reply to `reply` as it comes. It returns when the reply is complete, in a
     /// time of its own: the listener serves nothing else meanwhile. The browser is answered as
     /// soon as the reply's status is known. The rest is still taken, up to `reply_max`: a program
@@ -474,8 +477,9 @@ pub const Listener = struct {
         var sink: Sink = .{ .fd = conn.fd, .timeout_ms = self.write_timeout_ms };
         defer sink.reader.wipe();
         const reply: Reply = .{ .ctx = &sink, .write_fn = Sink.write };
+        const request = withoutCredentials(conn.buf[0..total]);
         // An exchange that fails is answered by what came of the reply before.
-        self.hooks.exchange(self.hooks.ctx, conn.buf[0..total], reply) catch |err| switch (err) {
+        self.hooks.exchange(self.hooks.ctx, request, reply) catch |err| switch (err) {
             error.UpstreamFailed => {},
         };
         if (!sink.answered) sink.send(sink.reader.end());
@@ -672,6 +676,29 @@ fn parseHead(head: []const u8) ?Head {
     }
     if (out.chunked and length_seen) return null;
     return out;
+}
+
+/// Takes out of a whole request that `parseHead` read the headers by which a browser is known to a
+/// service at `localhost`, in place, and returns what is left. The program in the computer has no
+/// use of them: nothing it answered ever reached the browser.
+fn withoutCredentials(request: []u8) []u8 {
+    const head_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return request;
+    var kept: usize = 0;
+    var at: usize = 0;
+    // The last line of the head ends by the first half of the head's end.
+    while (std.mem.indexOfPos(u8, request[0 .. head_end + 2], at, "\r\n")) |line_end| {
+        const next = line_end + 2;
+        const line = request[at..next];
+        const name = line[0 .. std.mem.indexOfScalar(u8, line, ':') orelse 0];
+        if (!std.ascii.eqlIgnoreCase(name, "cookie") and !std.ascii.eqlIgnoreCase(name, "authorization")) {
+            std.mem.copyForwards(u8, request[kept..], line);
+            kept += line.len;
+        }
+        at = next;
+    }
+    const rest = request[at..];
+    std.mem.copyForwards(u8, request[kept..], rest);
+    return request[0 .. kept + rest.len];
 }
 
 /// Whether `data` is the start of `method ++ path`, or goes on from it at a `?`, a space or a `#`.

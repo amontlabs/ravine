@@ -1264,3 +1264,19 @@ test "no answer of the listener is kept by a browser" {
         try testing.expect(contains(answer.text(), "\r\nCache-Control: no-store\r\n"));
     }
 }
+
+test "the Mac's cookies and passwords for localhost stay out of the computer" {
+    var l: Listener = .{};
+    var g: Guest = .{};
+    const port = try openFree(&l, &g, .both_localhost, "/cb", "st");
+    defer l.close();
+    var buf: [1024]u8 = undefined;
+    const request = try std.fmt.bufPrint(&buf, "POST /cb?state=st HTTP/1.1\r\nCookie: session={s}\r\nHost: localhost:{d}\r\ncOOKIE:b={s}\r\nAuthorization: Basic {s}\r\nX-Cookie: kept\r\nContent-Length: 14\r\nCookie: last={s}\r\n\r\nCookie: a=b\r\n1", .{ canary, port, canary, canary, canary });
+    try testing.expectEqualStrings(answers.received_page, (try roundTrip(&l, false, port, request)).text());
+    var want: [512]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&want, "POST /cb?state=st HTTP/1.1\r\nHost: localhost:{d}\r\nX-Cookie: kept\r\nContent-Length: 14\r\n\r\nCookie: a=b\r\n1", .{port}),
+        g.request[0..g.request_len],
+    );
+    try testing.expect(!contains(std.mem.asBytes(&l), canary));
+}
