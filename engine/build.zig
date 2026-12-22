@@ -112,7 +112,7 @@ const modules = [_]Mod{
     .{ .name = "acceptance_linux", .root = "test/acceptance/linux_acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness", "helper_runner" }, .tested = false },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .tested = false, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
-    .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
+    .{ .name = "bench", .root = "test/read_bench.zig", .imports = &(suite_imports ++ [_][]const u8{"storage"}), .tested = false },
     // Grouped fast test roots for `zig build test` (preserving every standalone `test-*` step above).
     .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers" } },
     .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes" } },
@@ -482,11 +482,11 @@ pub fn build(b: *std.Build) void {
     const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
     const run_bench = b.addRunArtifact(bench_exe);
-    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup or vault (default reads)") orelse "reads";
-    const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, or secrets `zig build bench` measures with (default 20000)") orelse 20000;
+    const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup, vault, secrets, export or first-touch (default reads)") orelse "reads";
+    const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, secrets, or blocks of a disk `zig build bench` measures with (default 20000)") orelse 20000;
     run_bench.addArgs(&.{ bench_mode, b.fmt("{d}", .{bench_n}) });
     run_bench.has_side_effects = true;
-    b.step("bench", "Measure what reads of a large record cost the engine: -Dbench=reads|startup|vault -Dbench_n=<lines|scopes|secrets>").dependOn(&run_bench.step);
+    b.step("bench", "Measure what reads of a large record cost the engine, and what a checkpoint costs the writes after it: -Dbench=reads|startup|vault|secrets|export|first-touch -Dbench_n=<lines|scopes|secrets|blocks>").dependOn(&run_bench.step);
 
     // Compile-check the non-tested harness executables so they never bitrot. `zig build test`
     // depends on this under `prod` when `-Droots` is omitted; `tiny` runs only tests that depend

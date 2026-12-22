@@ -14,6 +14,8 @@
 //!   by the engine: what the check of each page for a value adds.
 //! - `export <lines>`: a receipt of `lines` facts, each of another host, rendered as Markdown and
 //!   as JSON lines.
+//! - `first-touch <blocks>`: what the first write to each block after a checkpoint costs a computer
+//!   (`first_touch_bench.zig`).
 //!
 //! On the machine's own disk, with the engine built as it ships (runtime safety checks on). It
 //! measures; it checks nothing, and no test runs it.
@@ -28,6 +30,7 @@ const client = @import("client");
 const support = @import("support");
 
 const receipts = @import("receipts");
+const first_touch = @import("first_touch_bench.zig");
 
 const api = engine.api;
 const sys = io.sys;
@@ -200,7 +203,7 @@ const Prober = struct {
 };
 
 fn usage() noreturn {
-    std.debug.print("usage: bench reads <lines> | startup <scopes> | vault <secrets> | secrets <secrets> | export <lines>\n", .{});
+    std.debug.print("usage: bench reads <lines> | startup <scopes> | vault <secrets> | secrets <secrets> | export <lines> | first-touch <blocks>\n", .{});
     std.process.exit(2);
 }
 
@@ -213,6 +216,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "vault")) return benchVault(n);
     if (std.mem.eql(u8, args[1], "secrets")) return benchSecrets(n);
     if (std.mem.eql(u8, args[1], "export")) return benchExport(n);
+    if (std.mem.eql(u8, args[1], "first-touch")) return first_touch.run(n);
     usage();
 }
 
