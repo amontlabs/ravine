@@ -246,9 +246,20 @@ const Key = struct {
 
 fn nextMarker(window: []const u8, from: usize, starts: usize) ?usize {
     var at = from;
-    while (std.mem.indexOfPos(u8, window, at, "-----")) |i| : (at = i + 1) {
+    while (nextDashes(window, at)) |i| : (at = i + 1) {
         if (i >= starts) return null;
         if (isMarker(window[i..])) return i;
+    }
+    return null;
+}
+
+/// The next place from `from` on where a marker may start: five dashes and no sixth, so a run of
+/// dashes, of which a guest may write a file, is one place.
+fn nextDashes(window: []const u8, from: usize) ?usize {
+    var at = from;
+    while (std.mem.indexOfScalarPos(u8, window, at, '-')) |i| {
+        at = std.mem.indexOfNonePos(u8, window, i, "-") orelse window.len;
+        if (at - i >= 5) return at - 5;
     }
     return null;
 }
@@ -488,4 +499,22 @@ fn nextOf(mark: *[]const u8, side: Side) ?u8 {
         }
     }
     return null;
+}
+
+test "a run of dashes is one place where a header or an end line may start" {
+    var text: [4096]u8 = @splat('-');
+    text[100] = 'a';
+    @memcpy(text[2000..][0..4], "b--c");
+    const end = "END PRIVATE KEY-----\n";
+    @memcpy(text[3000..][0..end.len], end);
+    var places: [8]usize = undefined;
+    var n: usize = 0;
+    var at: usize = 0;
+    while (nextDashes(&text, at)) |i| : (at = i + 1) {
+        try std.testing.expect(n < places.len);
+        places[n] = i;
+        n += 1;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 95, 1995, 2995, 3000 + end.len - 6, text.len - 5 }, places[0..n]);
+    try std.testing.expectEqual(2995, nextMarker(&text, 0, text.len));
 }
