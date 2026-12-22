@@ -479,6 +479,36 @@ pub const Scope = struct {
         return openSegmentForRead(self.ops, self.dirZ(), n);
     }
 
+    /// What reading a scope's segments in order found, at its start.
+    const Recovery = struct {
+        chain: Chain,
+        /// The line the head names, 0 when there is no head, and the segment and hash of that
+        /// line as read.
+        committed: u64,
+        committed_segment: u32 = 0,
+        committed_hash: ?[32]u8 = null,
+        last_time_ns: ?i64 = null,
+        last_line_segment: u32 = 0,
+        arena: std.heap.ArenaAllocator,
+        stream_buf: std.ArrayList(u8) = .empty,
+
+        fn deinit(r: *Recovery) void {
+            r.stream_buf.deinit(r.arena.child_allocator);
+            r.arena.deinit();
+        }
+    };
+
+    /// How a segment read at the start ends.
+    const SegmentEnd = union(enum) {
+        /// Begun and not finished: its header never made it to disk whole, so no line of it was
+        /// ever committed.
+        header_torn,
+        /// After its last whole line, where the file ends too.
+        whole: u64,
+        /// After its last whole line, with bytes past it that hold none.
+        cut: u64,
+    };
+
     fn recover(self: *Scope, segments: []const u32) OpenError!void {
         const ops = self.ops;
         const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
@@ -493,118 +523,49 @@ pub const Scope = struct {
         for (segments, 1..) |n, expected| {
             if (n != expected) return error.Damaged;
         }
-        const committed: u64 = if (head_file) |h| h.seq else 0;
-        var chain = Chain.init(self.computer);
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        var stream_buf: std.ArrayList(u8) = .empty;
-        defer stream_buf.deinit(self.gpa);
-        var last_time_ns: ?i64 = null;
-        // Where the segment read last ends: a segment begun after it and never finished is
-        // removed, and the next line goes on at this end, never over its header.
-        var prev_end: u64 = 0;
-        var last_line_segment: u32 = 0;
-        // The segment and hash of the line the head names, 0/null when there is no head.
-        var committed_segment: u32 = 0;
-        var committed_hash: ?[32]u8 = null;
-        for (segments, 0..) |n, i| {
-            const is_last = i + 1 == segments.len;
-            var pbuf: sys.PathBuf = undefined;
-            const p = try self.segmentPath(&pbuf, n);
-            var header_torn = false;
-            var good_end: u64 = segment.header_size;
-            var cut_at: ?u64 = null;
-            {
-                const fd = ops.open(p, .read) catch |err| switch (err) {
-                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-                    error.NameTooLong => return error.NameTooLong,
-                };
+        var r: Recovery = .{
+            .chain = .init(self.computer),
+            .committed = if (head_file) |h| h.seq else 0,
+            .arena = .init(self.gpa),
+        };
+        defer r.deinit();
+        const chain = &r.chain;
+        // Only the last segment can end in a write cut short, and only after the head.
+        for (segments) |n| switch (try self.recoverSegment(&r, n)) {
+            .whole => |end| {
+                self.segment = n;
+                self.size = end;
+            },
+            .cut => |end| {
+                if (n != segments.len or chain.lines < r.committed) return error.Damaged;
+                const fd = try self.openSegmentToWrite(n);
                 defer ops.close(fd);
-                var stream = SegmentStream.begin(self.gpa, ops, fd, &stream_buf) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ReadFailed => return error.ReadFailed,
-                };
-                // A segment begun and not finished: its header never made it to disk whole, so no
-                // line of it was ever committed.
-                const hbytes = stream.headerBytes();
-                header_torn = stream.filled < segment.header_size or (stream.eof and stream.filled == segment.header_size and headerDamaged(hbytes));
-                if (!header_torn) {
-                    chain.header(n, hbytes) catch |err| switch (err) {
-                        error.Damaged => return error.Damaged,
-                        error.VersionUnsupported => return error.VersionUnsupported,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                    cut_at = walk: while (true) {
-                        _ = arena.reset(.retain_capacity);
-                        const next = stream.next(self.gpa) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.ReadFailed => return error.ReadFailed,
-                        };
-                        switch (next) {
-                            .line => |l| {
-                                const prev = chain.prev;
-                                try self.blocks.ensureUnusedCapacity(self.gpa, 1);
-                                const line = chain.line(arena.allocator(), n, l.offset, l.bytes) catch |err| switch (err) {
-                                    // A whole frame whose checksum holds was written whole: a wrong
-                                    // number or link in it is damage, never a write cut short.
-                                    error.Damaged => return error.Damaged,
-                                    error.VersionUnsupported => return error.VersionUnsupported,
-                                    error.OutOfMemory => return error.OutOfMemory,
-                                };
-                                last_time_ns = line.time_ns;
-                                self.noteLine(&line, prev);
-                                good_end = l.offset + segment.frame_header_size + l.bytes.len;
-                                last_line_segment = n;
-                                if (chain.lines == committed) {
-                                    committed_segment = n;
-                                    committed_hash = chain.prev;
-                                }
-                            },
-                            .end => break :walk null,
-                            // A frame that does not read is where the cut goes, whatever bytes follow it:
-                            // nothing was flushed between the lines written after the head, so a stop
-                            // can leave any part of them, in any order. At or before the head it is
-                            // damage, below.
-                            .torn, .damaged => |at| break :walk at,
-                        }
-                    };
-                }
-            }
-            if (header_torn) {
-                if (!is_last or chain.lines < committed) return error.Damaged;
-                try ops.unlink(p);
-                var dbuf: sys.PathBuf = undefined;
-                try ops.flushDir(try sys.pathZ(&dbuf, "{s}", .{self.dirZ()}));
-                self.segment = n - 1;
-                self.size = prev_end;
-                break;
-            }
-            if (cut_at) |at| {
-                // Only the last segment can end in a write cut short, and only after the head.
-                if (!is_last or chain.lines < committed) return error.Damaged;
-                const fd = ops.open(p, .read_write_create) catch |err| switch (err) {
-                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
-                };
-                defer ops.close(fd);
-                std.debug.assert(at >= good_end);
-                try ops.truncate(fd, good_end);
+                try ops.truncate(fd, end);
                 try ops.flush(fd);
-            }
-            prev_end = good_end;
-            self.segment = n;
-            self.size = good_end;
-        }
+                self.segment = n;
+                self.size = end;
+            },
+            // The segment is removed, and the next line goes on at the end of the one before,
+            // never over its header.
+            .header_torn => {
+                if (n != segments.len or chain.lines < r.committed) return error.Damaged;
+                var pbuf: sys.PathBuf = undefined;
+                try ops.unlink(try self.segmentPath(&pbuf, n));
+                try ops.flushDir(self.dirZ());
+                self.segment = n - 1;
+            },
+        };
         // The head names a line the segments must hold, with the same hash.
-        if (chain.lines < committed) return error.Damaged;
+        if (chain.lines < r.committed) return error.Damaged;
         if (head_file) |h| {
-            const ch = committed_hash orelse return error.Damaged;
+            const ch = r.committed_hash orelse return error.Damaged;
             if (!std.mem.eql(u8, &ch, &h.hash)) return error.Damaged;
         }
         self.next_seq = chain.next_seq;
         self.prev = chain.prev;
-        self.head_segment = last_line_segment;
+        self.head_segment = r.last_line_segment;
         self.last_engine_event = chain.last_engine_event;
-        self.last_time_ns = last_time_ns;
+        self.last_time_ns = r.last_time_ns;
         // Lines past the head, or a segment begun after the head's, were written by a run that
         // stopped before its next head: a flush of theirs may have failed and dropped them, the
         // segment's bytes or its entry (`fail_dropping`), while the system's cache still shows
@@ -612,19 +573,16 @@ pub const Scope = struct {
         // whole, under a new entry, and flushed with the scope's directory before a head names a
         // line of it. Segments before it were flushed whole, with their entries, before the next
         // one was begun.
-        if (self.segment > 0 and (chain.lines > committed or self.segment > committed_segment)) {
+        if (self.segment > 0 and (chain.lines > r.committed or self.segment > r.committed_segment)) {
             try self.rewriteSegment(self.segment);
         }
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
-        if (chain.lines > committed) {
+        if (chain.lines > r.committed) {
             if (self.head_segment > 0 and self.head_segment != self.segment) {
-                var hbuf: sys.PathBuf = undefined;
-                const hfd = ops.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch |err| switch (err) {
-                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
-                };
-                defer ops.close(hfd);
-                try ops.flush(hfd);
+                const fd = try self.openSegmentToWrite(self.head_segment);
+                defer ops.close(fd);
+                try ops.flush(fd);
             }
             self.dirty = true;
             try self.openSegment();
@@ -632,6 +590,45 @@ pub const Scope = struct {
                 error.WriteFailed, error.LineTooLong => return error.WriteFailed,
                 error.OutOfMemory => return error.OutOfMemory,
             };
+        }
+    }
+
+    /// Reads segment `n`, the next one of the chain, and notes each of its lines.
+    fn recoverSegment(self: *Scope, r: *Recovery, n: u32) OpenError!SegmentEnd {
+        const fd = try self.openReadSegment(n);
+        defer self.ops.close(fd);
+        var stream = try SegmentStream.begin(self.gpa, self.ops, fd, &r.stream_buf);
+        const header = stream.headerBytes();
+        if (header.len < segment.header_size or (stream.eof and stream.filled == segment.header_size and headerDamaged(header))) return .header_torn;
+        try r.chain.header(n, header);
+        var end: u64 = segment.header_size;
+        while (true) {
+            _ = r.arena.reset(.retain_capacity);
+            switch (try stream.next(self.gpa)) {
+                .line => |l| {
+                    const prev = r.chain.prev;
+                    try self.blocks.ensureUnusedCapacity(self.gpa, 1);
+                    // A whole frame whose checksum holds was written whole: a wrong number or
+                    // link in it is damage, never a write cut short.
+                    const line = try r.chain.line(r.arena.allocator(), n, l.offset, l.bytes);
+                    self.noteLine(&line, prev);
+                    end = l.offset + segment.frame_header_size + l.bytes.len;
+                    r.last_time_ns = line.time_ns;
+                    r.last_line_segment = n;
+                    if (r.chain.lines == r.committed) {
+                        r.committed_segment = n;
+                        r.committed_hash = r.chain.prev;
+                    }
+                },
+                .end => return .{ .whole = end },
+                // A frame that does not read is where the cut goes, whatever bytes follow it:
+                // nothing was flushed between the lines written after the head, so a stop can
+                // leave any part of them, in any order. At or before the head it is damage.
+                .torn, .damaged => |at| {
+                    std.debug.assert(at >= end);
+                    return .{ .cut = end };
+                },
+            }
         }
     }
 
@@ -657,8 +654,12 @@ pub const Scope = struct {
 
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
         if (self.fd >= 0 or self.segment == 0) return;
+        self.fd = try self.openSegmentToWrite(self.segment);
+    }
+
+    fn openSegmentToWrite(self: *const Scope, n: u32) error{ WriteFailed, NameTooLong }!sys.Fd {
         var pbuf: sys.PathBuf = undefined;
-        self.fd = self.ops.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch |err| switch (err) {
+        return self.ops.open(try self.segmentPath(&pbuf, n), .read_write_create) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
         };
     }
