@@ -63,7 +63,8 @@ pub const Gvproxy = net_mod.Gvproxy;
 pub const Net = net_mod.Net;
 
 /// The file of the roots macOS ships as a helper of this Mac read them last, in the data directory.
-pub const roots_name = "roots.pem";
+pub const roots_name = roots_folder ++ "/shipped.pem";
+const roots_folder = "roots";
 /// The largest list of roots read back: `mac_roots` gives less.
 const roots_file_max = 2 * mac_roots.roots_max * mac_roots.root_bytes_max;
 /// The report ring's size.
@@ -279,6 +280,9 @@ pub const Runner = struct {
     reached_ready: bool = false,
     /// The shipped roots, being read from the start on.
     roots_load: ?*mac_roots.Load = null,
+    /// The list the boundary reads as it starts, when it is in no file.
+    roots_held: ?[]u8 = null,
+    roots_memory: mac_roots.InMemory = undefined,
     /// The last of the hook's faults told to the engine and the record. Under `mutex`.
     faults_told: u32 = 0,
     roots_buf: sys.PathBuf = undefined,
@@ -347,6 +351,7 @@ pub const Runner = struct {
         r.net_started = true;
         r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
         try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
+        r.dropHeldRoots();
         try r.buildMachine();
         try r.startControl();
         {
@@ -360,49 +365,90 @@ pub const Runner = struct {
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
     }
 
-    /// Points the boundary at the roots macOS ships, kept in `roots.pem` in the data directory: the
+    /// Points the boundary at the roots macOS ships, kept in `roots_name` in the data directory: the
     /// boundary reads its roots from a file, once. When they cannot be had, that file still holds
     /// what the last good read of this Mac gave, with what somebody marked as never trusted left
     /// out. With no such list, the file of `opts.roots` stands, which knows nothing of those marks
     /// and may lack a root the Mac trusts. The log says which.
+    ///
+    /// The boundary does not start on a list it cannot load, so each is loaded once here before it is
+    /// pointed at, and one that does not load is passed over for the next.
     fn useShippedRoots(r: *Runner) void {
         if (r.opts.shipped_roots == null) return;
         const path = sys.pathZ(&r.roots_buf, "{s}/{s}", .{ r.opts.data, roots_name }) catch return;
         const why: []const u8 = if (r.roots_load) |l| why: {
             r.roots_load = null;
             const pem = l.take(r.opts.shipped_roots_wait_ms) catch |err| break :why @errorName(err);
-            defer r.gpa.free(pem);
-            r.keepRoots(path, pem) catch |err| break :why @errorName(err);
-            r.net.roots = path;
+            r.useList(path, pem) catch |err| break :why @errorName(err);
             return;
         } else "OutOfMemory";
-        const last = hasCertificate(r.gpa, path);
+        const there = if (sys.stat(path)) |_| true else |_| false;
+        const last = there and loads(path);
         if (last) r.net.roots = path;
-        var buf: [256 + 2 * sys.path_max]u8 = undefined;
-        const say = r.opts.say orelse return;
-        say((if (last)
-            std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
+        const passed: []const u8 = if (there and !last) "; the list read last does not load and is passed over" else "";
+        if (last)
+            r.sayRoots("the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
         else
-            std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, r.opts.roots })) catch return);
+            r.sayRoots("the roots macOS ships could not be read ({s}){s}: hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, passed, r.opts.roots });
+    }
+
+    /// Keeps `pem`, a list just read, for later starts and points the boundary at it: at the file, or,
+    /// when that cannot be written, at the list as it is in memory. Takes `pem` over.
+    fn useList(r: *Runner, path: [:0]const u8, pem: []u8) !void {
+        var in_memory = false;
+        defer if (!in_memory) r.gpa.free(pem);
+        {
+            var once: mac_roots.InMemory = undefined;
+            try once.open(pem);
+            defer once.close();
+            if (!loads(once.path())) return error.NotAList;
+        }
+        if (r.keepRoots(path, pem)) {
+            r.net.roots = path;
+            return;
+        } else |err| {
+            try r.roots_memory.open(pem);
+            in_memory = true;
+            r.roots_held = pem;
+            r.net.roots = r.roots_memory.path();
+            r.sayRoots("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
+        }
+    }
+
+    /// Lets go of a list the boundary read from memory.
+    fn dropHeldRoots(r: *Runner) void {
+        const pem = r.roots_held orelse return;
+        r.roots_memory.close();
+        r.gpa.free(pem);
+        r.roots_held = null;
+    }
+
+    fn sayRoots(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+        const say = r.opts.say orelse return;
+        var buf: [512 + 2 * sys.path_max]u8 = undefined;
+        say(std.fmt.bufPrint(&buf, fmt, args) catch return);
     }
 
     /// Writes `pem` to `path`, unless that is what it holds: the list changes with macOS, and every
-    /// start of every computer reads it.
+    /// start of every computer reads it. The file has a folder of its own: an engine that starts
+    /// removes the new files it finds in the data directory, where it is the only one to write.
     fn keepRoots(r: *Runner, path: [:0]const u8, pem: []const u8) !void {
         // One that cannot be read is written again.
         const kept: ?[]u8 = sys.readFileAlloc(r.gpa, path, roots_file_max) catch null;
         defer if (kept) |k| r.gpa.free(k);
         if (kept) |k| if (std.mem.eql(u8, k, pem)) return;
         var dir_buf: sys.PathBuf = undefined;
-        try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}", .{r.opts.data}), roots_name, pem);
+        const folder = try sys.pathZ(&dir_buf, "{s}/{s}", .{ r.opts.data, roots_folder });
+        try sys.mkdirPrivate(folder);
+        try sys.writeFileAtomic(folder, roots_name[roots_folder.len + 1 ..], pem);
     }
 
-    /// Whether the file at `path` is a list of roots: the boundary would not start on one that holds
-    /// none.
-    fn hasCertificate(gpa: std.mem.Allocator, path: [:0]const u8) bool {
-        const text = sys.readFileAlloc(gpa, path, roots_file_max) catch return false;
-        defer gpa.free(text);
-        return std.mem.indexOf(u8, text, "-----BEGIN CERTIFICATE-----") != null;
+    /// Whether the boundary's TLS would take the list of roots at `path`.
+    fn loads(path: [:0]const u8) bool {
+        var why: [200]u8 = undefined;
+        const ctx = boundary.tls.stls_ctx_new(0, path.ptr, 0, &why, why.len) orelse return false;
+        boundary.tls.stls_ctx_free(ctx);
+        return true;
     }
 
     /// The link to the engine's recorder, which waits for the engine when it is not there, and
@@ -725,6 +771,7 @@ pub const Runner = struct {
             r.gpa.free(pem);
         }
         r.roots_load = null;
+        r.dropHeldRoots();
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
         // The links and the ports send events through the server: they end first.

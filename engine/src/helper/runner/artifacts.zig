@@ -69,7 +69,7 @@ pub const registry = [_]Artifact{
         .purpose = "Outside facts and inside reports streamed from helper to engine recorder",
     },
     .{
-        .pattern = "roots.pem",
+        .pattern = "roots/shipped.pem",
         .kind = .internal_state,
         .writer = "src/helper/runner/managed.zig (mac_roots), at a start on a Mac that read another list",
         .consumer = "src/helper/boundary/relay.zig (the roots hosts' certificates are checked against)",

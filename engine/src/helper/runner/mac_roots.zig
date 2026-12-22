@@ -259,7 +259,69 @@ pub const Load = struct {
     }
 };
 
+/// A list held in memory, at a path that gives it to whoever opens and reads it, once: OpenSSL takes
+/// roots from a file only, and there may be no room for one. It stays where it is while open.
+pub const InMemory = struct {
+    pem: []const u8,
+    read_fd: sys.Fd,
+    write_fd: sys.Fd,
+    thread: std.Thread,
+    path_buf: [32]u8,
+    path_len: usize,
+
+    pub fn open(m: *InMemory, pem: []const u8) error{ OpenFailed, ThreadFailed }!void {
+        const ends = try sys.pipe();
+        errdefer for (ends) |fd| sys.close(fd);
+        m.* = .{ .pem = pem, .read_fd = ends[0], .write_fd = ends[1], .thread = undefined, .path_buf = undefined, .path_len = 0 };
+        const text = std.fmt.bufPrintSentinel(&m.path_buf, "/dev/fd/{d}", .{m.read_fd}, 0) catch return error.OpenFailed;
+        m.path_len = text.len;
+        m.thread = std.Thread.spawn(.{}, give, .{m}) catch return error.ThreadFailed;
+    }
+
+    pub fn path(m: *const InMemory) [:0]const u8 {
+        return m.path_buf[0..m.path_len :0];
+    }
+
+    fn give(m: *InMemory) void {
+        // The reading end stays open until this ends: the pipe never breaks.
+        sys.writeAll(m.write_fd, m.pem) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        sys.close(m.write_fd);
+    }
+
+    pub fn close(m: *InMemory) void {
+        // What nobody read is taken here, or the writer would wait for ever.
+        var rest: [4096]u8 = undefined;
+        while (true) {
+            const n = io.socket.recvSome(m.read_fd, &rest) catch break;
+            if ((n orelse 0) == 0) break;
+        }
+        m.thread.join();
+        sys.close(m.read_fd);
+    }
+};
+
 const testing = std.testing;
+
+test "a list in memory reads as a file does, and is let go unread, or read in part" {
+    const pem = try testing.allocator.alloc(u8, 300_000);
+    defer testing.allocator.free(pem);
+    for (pem, 0..) |*b, i| b.* = @truncate(i *% 7);
+    for ([_]usize{ pem.len, 10, 0 }) |much| {
+        var m: InMemory = undefined;
+        try m.open(pem);
+        defer m.close();
+        if (much == 0) continue;
+        const fd = std.c.open(m.path().ptr, .{ .ACCMODE = .RDONLY });
+        try testing.expect(fd >= 0);
+        defer sys.close(fd);
+        const got = try testing.allocator.alloc(u8, much);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(much, try sys.readFull(fd, got));
+        try testing.expectEqualSlices(u8, pem[0..much], got);
+    }
+}
 
 test "a root serves a TLS server only when macOS trusts it for one and nobody denies it" {
     const all: Setting = .{ .tls = true };

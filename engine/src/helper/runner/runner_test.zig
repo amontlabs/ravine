@@ -2999,6 +2999,10 @@ const TestRoot = struct {
         return mint.pem(allocator, "CERTIFICATE", root.cert);
     }
 
+    fn unloadable(allocator: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        return allocator.dupe(u8, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    }
+
     fn refused(_: std.mem.Allocator) managed.mac_roots.Error![]u8 {
         return error.Unavailable;
     }
@@ -3085,13 +3089,22 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
         try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, "read last") != null);
         try run.stop();
     }
-    // With no list ever read, or one that holds no certificate: the file, and the log says what
-    // that gives up.
+    // With no list ever read, one that holds no certificate, or one with a certificate that does not
+    // read, which the boundary would refuse to start on: the file, and the log says what that gives
+    // up.
     var pb: sys.PathBuf = undefined;
     const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
-    for ([_]?[]const u8{ null, "not a list" }, 3..) |left, generation| {
+    const good = try sys.readFileAlloc(gpa, list, 1 << 20);
+    defer gpa.free(good);
+    const cut = std.mem.lastIndexOf(u8, good, "-----END CERTIFICATE-----") orelse return error.TestUnexpectedResult;
+    const broken = try std.mem.concat(gpa, u8, &.{ good, good[0 .. cut - 200], "\n-----END CERTIFICATE-----\n" });
+    defer gpa.free(broken);
+    for ([_]?[]const u8{ null, "not a list", broken }, 3..) |left, generation| {
         try sys.unlink(list);
-        if (left) |text| try sys.writeFileAtomic(w.data(), managed.roots_name, text);
+        if (left) |text| {
+            var db: sys.PathBuf = undefined;
+            try sys.writeFileAtomic(try sys.pathZ(&db, "{s}/roots", .{w.data()}), "shipped.pem", text);
+        }
         try w.setLease(generation, try limited(1, &.{"example.com"}));
         var run: Running = undefined;
         var opts = options(&w, generation);
@@ -3105,6 +3118,34 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
         const said = TestRoot.said_buf[0..TestRoot.said_len];
         try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
         try testing.expect(std.mem.indexOf(u8, said, "never trusted") != null);
+        try testing.expectEqual(left != null, std.mem.indexOf(u8, said, "does not load") != null);
+        try run.stop();
+    }
+    // A list that was read and cannot be written is used all the same, and so is one the Mac gives
+    // that does not load passed over.
+    try sys.unlink(list);
+    var fb: sys.PathBuf = undefined;
+    const folder = try sys.pathZ(&fb, "{s}/roots", .{w.data()});
+    try testing.expectEqual(@as(c_int, 0), c.chmod(folder, 0o500));
+    defer _ = c.chmod(folder, 0o700);
+    for ([_]managed.mac_roots.ReadFn{ TestRoot.shipped, TestRoot.unloadable }, 6..) |read, generation| {
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = read;
+        opts.say = TestRoot.say;
+        TestRoot.said_len = 0;
+        try run.startWith(&w, opts);
+        defer run.end();
+        const why = try TestRoot.whyRefused(run.r, &root, "example.com", "example.com");
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        if (read == &TestRoot.shipped) {
+            try testing.expectEqual(@as(?[]const u8, null), why);
+            try testing.expect(std.mem.indexOf(u8, said, "could not be kept") != null);
+        } else {
+            try testing.expectEqualStrings("certificate-from-an-unknown-authority", why.?);
+            try testing.expect(std.mem.indexOf(u8, said, "NotAList") != null);
+        }
         try run.stop();
     }
 }
@@ -3117,8 +3158,8 @@ test "the roots macOS ships here load whole in the boundary's own TLS context" {
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var pb: sys.PathBuf = undefined;
-    const path = try sys.pathZ(&pb, "{s}/{s}", .{ dir.path(), managed.roots_name });
-    try sys.writeFileAtomic(dir.path(), managed.roots_name, pem);
+    const path = try sys.pathZ(&pb, "{s}/{s}", .{ dir.path(), "shipped.pem" });
+    try sys.writeFileAtomic(dir.path(), "shipped.pem", pem);
     var err: [200]u8 = undefined;
     const ctx = tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult;
     tls.stls_ctx_free(ctx);
@@ -3126,6 +3167,6 @@ test "the roots macOS ships here load whole in the boundary's own TLS context" {
     const cut = std.mem.lastIndexOf(u8, pem, "-----END CERTIFICATE-----").? - 200;
     const broken = try std.mem.concat(gpa, u8, &.{ pem[0..cut], "\n-----END CERTIFICATE-----\n" });
     defer gpa.free(broken);
-    try sys.writeFileAtomic(dir.path(), managed.roots_name, broken);
+    try sys.writeFileAtomic(dir.path(), "shipped.pem", broken);
     try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
 }
