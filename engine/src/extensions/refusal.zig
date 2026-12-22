@@ -343,7 +343,10 @@ fn sayManifest(r: *Refused, err: manifest.Error) void {
         error.BadVersion => r.say("\"v\" has to be {d}, the only version of a manifest this Ravine reads", .{manifest.version}),
         error.UnsupportedKind => r.say("\"kind\" has to be \"declarative\": this Ravine imports no other kind of extension", .{}),
         error.BadId => r.say("this has to be 1 to {d} small letters, digits and dashes, with no dash at either end", .{l.id_bytes}),
-        error.BadText => r.say("this text is empty, is longer than {d} bytes, or holds a character that can't be seen", .{textMost(r.field())}),
+        error.BadText => r.say("this text is empty, is longer than {d} bytes, or holds a character that can't be seen{s}", .{
+            textMost(r.field()),
+            if (std.mem.eql(u8, lastName(r.field()).name, "ask")) ", a double quote or a backslash" else "",
+        }),
         error.BadHost => r.say("a host is the public name of a server in small letters, such as api.acme.dev: no address, no single word, no * and no port", .{}),
         error.BadPort => r.say("a port is a whole number from {d} to {d}", .{ l.port_min, l.port_max }),
         error.ServiceNotListed => r.say("the rule is on a port that no service of presets.services has", .{}),

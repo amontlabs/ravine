@@ -1189,6 +1189,25 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
         _ = try live.one("extensions", "remove", &.{"maps"});
     }
 
+    {
+        // A question or a tool's kind no rule of a computer can hold is refused here, not
+        // imported and then refused at every install.
+        const start = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"asks\",\"name\":\"Asks\",\"presets\":{\"hosts\":[\"api.acme.dev\"]},\n\"rules\":[{\"id\":\"a\",\"action\":\"hold\",\n";
+        const cases = [_]struct { []const u8, []const u8 }{
+            .{ start ++ "\"ask\":\"Run \\\"rm\\\"?\",\n\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", "asks.json, line 3 (badText at rules[0].ask): " },
+            .{ start ++ "\"ask\":\"Run it?\",\n\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"" ++ @as([65]u8, @splat('k')) ++ "\"}}}]}", "asks.json, line 4 (badRule at rules[0].when.kind.equals): " },
+        };
+        for (cases) |case| {
+            try sys.writeFileAtomic(dir, "asks.json", case[0]);
+            var asks_buf: sys.PathBuf = undefined;
+            const asks = try sys.pathZ(&asks_buf, "{s}/asks.json", .{d});
+            const ran = try runIn(d, &.{ "extensions", "import", asks }, .{});
+            defer ran.deinit();
+            try ran.expectCode(1);
+            try expectHolds(ran.err, case[1]);
+        }
+    }
+
     // inspect shows the grants, line for line, and what an install would add.
     const inspected = try live.text("extensions", "inspect", &.{ "acme", "--computer", m });
     try expectHolds(inspected, "Acme API (acme): data only, makes no computer\n");

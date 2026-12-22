@@ -1413,3 +1413,24 @@ test "no text of a manifest holds a character that is not seen" {
     kept.deinit();
     try testing.expectError(error.BadText, manifest.parseKept(testing.allocator, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Ac\u{200b}me\"}"));
 }
+
+test "a rule no computer could hold is refused when it is imported, and one imported before still loads" {
+    const start = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme\",\"presets\":{\"hosts\":[\"api.acme.dev\"]},\"rules\":[{\"id\":\"a\",\"action\":\"hold\",\"ask\":";
+    const longest: [64]u8 = @splat('k');
+    const cases = [_]struct { []const u8, ?manifest.Error }{
+        .{ start ++ "\"Run 'rm'?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"" ++ longest ++ "\"}}}]}", null },
+        .{ start ++ "\"Run \\\"rm\\\"?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", error.BadText },
+        .{ start ++ "\"C:\\\\?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", error.BadText },
+        .{ start ++ "\"Run?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"versioned_prefix\":\"" ++ longest ++ "k\"}}}]}", error.BadRule },
+    };
+    for (cases) |case| {
+        if (case[1]) |err| {
+            try testing.expectError(err, manifest.parseAndValidate(testing.allocator, case[0], null));
+        } else {
+            var m = try manifest.parseAndValidate(testing.allocator, case[0], null);
+            m.deinit();
+        }
+        var kept = try manifest.parseKept(testing.allocator, case[0]);
+        kept.deinit();
+    }
+}

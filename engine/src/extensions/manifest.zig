@@ -47,7 +47,10 @@ pub const limits = struct {
     pub const field_bytes = 64;
     pub const ask_bytes = 200;
     pub const fact_bytes = 64;
-    pub const match_bytes = 128;
+    /// The longest kind of a tool a rule names (`api.ToolKind`).
+    pub const match_bytes = 64;
+    /// The longest one of a manifest already in the store.
+    const match_bytes_kept = 128;
     pub const decoders = 16;
     pub const panels = 16;
     pub const file_bytes = 64;
@@ -890,7 +893,8 @@ fn ruleDigest(r: Rule) [32]u8 {
 /// keeps the path of the part it reads, such as `rules[3].when.`, for a refusal to name.
 const Reader = struct {
     diag: ?*Diagnostic,
-    /// Whether the manifest comes from the store (`invisibleWhenKept`).
+    /// Whether the manifest comes from the store: it is held to what an import was held to when
+    /// it was made, since one the store refuses would keep every import out.
     kept: bool = false,
     a: std.mem.Allocator = undefined,
     path: [48]u8 = undefined,
@@ -1120,6 +1124,12 @@ const Reader = struct {
             const action_text = try self.string(try self.need(r, "action"), "action");
             const action = std.meta.stringToEnum(Action, action_text) orelse return self.fail(error.BadAction, "action", .{});
             const ask: ?[]const u8 = if (r.get("ask")) |x| try self.text(x, limits.ask_bytes, "ask") else null;
+            // A computer's rule holds its question as it is in the frames and the record, with no
+            // quote and no backslash (`core.input.validRuleText`): with one, no computer could
+            // ever have the rule.
+            if (ask) |question| {
+                if (!self.kept and std.mem.findAny(u8, question, "\"\\") != null) return self.fail(error.BadText, "ask", .{});
+            }
             const holds = switch (action) {
                 .hold => true,
                 .allow, .deny => false,
@@ -1178,7 +1188,7 @@ const Reader = struct {
                     .string => |given| given,
                     else => return self.fail(error.WrongType, "{s}", .{key}),
                 };
-                if (!validMatch(value)) return self.fail(error.BadRule, "{s}", .{key});
+                if (!validMatch(value, if (self.kept) limits.match_bytes_kept else limits.match_bytes)) return self.fail(error.BadRule, "{s}", .{key});
                 self.leave(kind_mark);
                 const copy = try self.a.dupe(u8, value);
                 match = if (std.mem.eql(u8, key, "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
@@ -1451,8 +1461,8 @@ fn validFact(s: []const u8) bool {
     return true;
 }
 
-fn validMatch(s: []const u8) bool {
-    if (s.len == 0 or s.len > limits.match_bytes) return false;
+fn validMatch(s: []const u8, max: usize) bool {
+    if (s.len == 0 or s.len > max) return false;
     for (s) |c| {
         const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == ':' or c == '/';
         if (!ok) return false;
