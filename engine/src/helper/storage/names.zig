@@ -610,6 +610,12 @@ pub const Names = struct {
         }
     }
 
+    /// The directory block `b` is of.
+    pub fn holder(self: *const Names, b: u64) ?u32 {
+        const at = self.blks.find(std.math.cast(u32, b) orelse return null) orelse return null;
+        return self.dirs.items[self.blks.items[at].dir].ino;
+    }
+
     /// The entry that names inode `ino`, or null when none known does. Of several, the newest.
     pub fn of(self: *const Names, ino: u32) ?Found {
         const b = &self.blks.items[self.pairs.items[self.pairs.find(ino) orelse return null].blk];

@@ -393,9 +393,20 @@ const Logged = struct {
         return l.at.pos;
     }
 };
-/// The inodes of a block of an inode table, a bit each: those a transaction's facts were said of
-/// already, and those that are a directory or were one.
-const Marks = struct { said: u32 = 0, dirs: u32 = 0 };
+/// What a transaction does to the inodes of a block of an inode table, a bit each.
+const Marks = struct {
+    changed: u32 = 0,
+    /// Lost its last name.
+    removed: u32 = 0,
+    /// Taken into use, and of those: another file's inode until now, and named already.
+    made: u32 = 0,
+    replaced: u32 = 0,
+    named: u32 = 0,
+    /// Is a directory, or was one.
+    dirs: u32 = 0,
+};
+/// Some of the entries of a directory's block, by their order in it.
+const EntrySet = std.StaticBitSet(block_size / 8);
 /// A place in the log: a position, and the transaction that starts there.
 const Place = struct { pos: u32, seq: u32 };
 /// How far the names of the disk are read.
@@ -534,11 +545,10 @@ pub const Observer = struct {
     txn_at: Table(u64, u32),
     /// The marks of each tag of an inode table's block.
     txn_inodes: []Marks = &.{},
+    /// Some inode of the transaction is of another file than before.
+    any_replaced: bool = false,
     exts: []ext4.Extent,
     tree: []u64,
-    /// Inodes taken into use by the transaction being applied, not yet named.
-    created: [64]u32 = undefined,
-    created_count: usize = 0,
 
     pub const Error = ext4.Error || error{OutOfMemory};
 
@@ -1203,59 +1213,73 @@ pub const Observer = struct {
     // --- Transactions.
 
     fn apply(self: *Observer, sup: *const jbd2.Super, t: *const jbd2.Txn) void {
-        self.created_count = 0;
-        // A block revoked was freed: its committed copy is no longer the filesystem's.
+        const seq = t.seq;
+        const tags = t.tagSlice();
+        const marks = self.txn_inodes[0..tags.len];
         self.version +%= 1;
-        self.namesFollow(t.seq);
+        self.namesFollow(seq);
+        // A block revoked was freed: its committed copy is no longer the filesystem's.
         var revokes = t.revokes(sup, self.source());
         while (revokes.next()) |r| {
             self.dropShadow(r);
-            self.followedBlock(r, t.seq);
+            self.followedBlock(r, seq);
         }
         self.txn_at.clear();
         defer self.txn_at.clear();
-        for (t.tagSlice(), 0..) |tag, i| {
-            _ = self.txn_at.put(tag.fs_block, @intCast(i));
-            self.followedBlock(tag.fs_block, t.seq);
+        for (tags, 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
+        self.any_replaced = false;
+        for (tags, marks) |tag, *m| {
+            m.* = .{};
+            if (self.firstInodeOf(tag.fs_block)) |first| self.markInodes(tag.fs_block, first, m);
         }
-        // A path is what it was when the change was made: a file that lost its last name is said by
-        // the names before the transaction, and everything else by those after it.
-        for (t.tagSlice(), self.txn_inodes[0..t.tag_count]) |tag, *marks| {
-            marks.* = .{};
-            if (self.firstInodeOf(tag.fs_block)) |first| self.inodesRemoved(t.seq, tag.fs_block, first, marks);
+        // A path is what it was when the change was made: what lost its last name is said by the
+        // names before the transaction, and everything else by those after it.
+        for (tags, marks) |tag, m| {
+            if (m.removed != 0) self.inodeBlock(seq, tag.fs_block, m.removed, m.made);
         }
-        self.nameTxn(t);
+        self.nameTxn(tags, marks);
         // Inodes first: a directory's inode names the blocks its entries are in.
-        for ([_]bool{ true, false }) |inodes| {
-            for (t.tagSlice(), self.txn_inodes[0..t.tag_count]) |tag, marks| self.applyTag(t.seq, tag, inodes, marks.said);
+        for (tags, marks) |tag, m| {
+            if (!self.geo.within(tag.fs_block, 1)) {
+                self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
+            } else if (self.firstInodeOf(tag.fs_block) != null) self.inodeBlock(seq, tag.fs_block, ~m.removed, m.made);
+        }
+        // Each name that goes before any that comes: a file saved over another has its name last.
+        for ([_]Way{ .goes, .comes }) |way| {
+            for (tags) |tag| {
+                if (!self.geo.within(tag.fs_block, 1) or self.firstInodeOf(tag.fs_block) != null) continue;
+                if (self.directoryOf(tag.fs_block)) |dir| {
+                    self.dirBlock(seq, tag.fs_block, dir, way);
+                } else switch (way) {
+                    .goes => {},
+                    .comes => self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true })),
+                }
+            }
         }
         // An inode taken into use that no name in the transaction named.
-        for (self.created[0..self.created_count]) |ino| {
-            const n = self.inode(ino) catch continue;
-            self.fact(t.seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .metadata = true });
+        for (tags, marks) |tag, m| {
+            const first = self.firstInodeOf(tag.fs_block) orelse continue;
+            for (0..32) |i| {
+                if ((m.made & ~m.named) >> @intCast(i) & 1 == 0) continue;
+                const ino = first + @as(u32, @intCast(i));
+                const n = self.inode(ino) catch continue;
+                self.fact(seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .metadata = true });
+            }
+        }
+        // The copies before the transaction were what it was compared with: they go last.
+        for (tags) |tag| {
+            const copy = get(self, tag.pos) orelse continue;
+            if (!self.geo.within(tag.fs_block, 1)) continue;
+            var data: Block = undefined;
+            jbd2.Txn.dataOf(tag, copy, &data);
+            self.followedBlock(tag.fs_block, seq);
+            self.remember(seq, tag, &data);
         }
     }
 
-    fn applyTag(self: *Observer, seq: u32, tag: jbd2.Tag, inodes: bool, said: u32) void {
-        const copy = get(self, tag.pos) orelse return;
-        if (!self.geo.within(tag.fs_block, 1)) {
-            if (inodes) self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
-            return;
-        }
-        const first_ino = self.firstInodeOf(tag.fs_block);
-        if ((first_ino != null) != inodes) return;
-        var data: Block = undefined;
-        jbd2.Txn.dataOf(tag, copy, &data);
-        var old: Block = undefined;
-        const had = self.previous(tag.fs_block, &old);
-        if (first_ino) |ino| {
-            if (had) self.inodeBlock(seq, tag.fs_block, ino, &old, &data, said) else self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
-        } else if (self.dirs.lookup(tag.fs_block)) |dir| {
-            if (had) self.dirBlock(seq, tag.fs_block, dir.ino, &old, &data) else self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
-        } else {
-            self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true }));
-        }
-        self.remember(seq, tag, &data);
+    fn directoryOf(self: *Observer, b: u64) ?u32 {
+        if (self.dirs.lookup(b)) |d| return d.ino;
+        return self.names.holder(b);
     }
 
     /// Inode `ino` as the transaction being applied leaves it.
@@ -1286,40 +1310,88 @@ pub const Observer = struct {
         }
     };
 
-    /// Says each inode the block changes, but those of `said`, a bit an inode.
-    fn inodeBlock(self: *Observer, seq: u32, b: u64, first: u32, old: *const Block, new: *const Block, said: u32) void {
-        var it: Changed = .{ .size = self.geo.inode_size, .old = old, .new = new };
-        while (it.next()) |c| {
-            if (said & @as(u32, 1) << c.index == 0) self.inodeChanged(seq, b, first + c.index, &c.o, &c.n);
-        }
+    /// The blocks of an inode table before and after the transaction, or null when the one before
+    /// cannot be read.
+    fn changesOf(self: *Observer, b: u64, old: *Block, new: *Block) ?Changed {
+        if (!self.previous(b, old)) return null;
+        self.layered().get(b, new) catch return null;
+        return .{ .size = self.geo.inode_size, .old = old, .new = new };
     }
 
-    /// Says each inode of block `b` that lost its last name, and marks it said; marks those that
-    /// are a directory, or were. A directory the names hold is looked at whatever the old copy
-    /// says: after changes missed, that copy may be older than they are.
-    fn inodesRemoved(self: *Observer, seq: u32, b: u64, first: u32, marks: *Marks) void {
+    /// Marks what the transaction does to each inode of block `b`, whose first is `first`.
+    fn markInodes(self: *Observer, b: u64, first: u32, m: *Marks) void {
         var old: Block = undefined;
         var new: Block = undefined;
         // An old copy that cannot be read says nothing of what changed: every inode may have.
-        if (!self.previous(b, &old)) {
-            marks.dirs = std.math.maxInt(u32);
+        var it = self.changesOf(b, &old, &new) orelse {
+            m.dirs = std.math.maxInt(u32);
             return;
-        }
-        self.layered().get(b, &new) catch return;
+        };
         const size = self.geo.inode_size;
+        // A directory the names hold is looked at whatever the old copy says: after changes
+        // missed, that copy may be older than they are.
         for (0..block_size / size) |i| {
             if (!self.names.isDir(first + @as(u32, @intCast(i)))) continue;
             const n = ext4.Inode.parse(new[i * size ..][0..size]) catch continue;
-            if (!isDirectory(&n) or n.links == 0) marks.dirs |= @as(u32, 1) << @intCast(i);
+            if (!isDirectory(&n) or n.links == 0) m.dirs |= @as(u32, 1) << @intCast(i);
         }
-        var it: Changed = .{ .size = self.geo.inode_size, .old = &old, .new = &new };
         while (it.next()) |c| {
             const bit = @as(u32, 1) << c.index;
-            if (isDirectory(&c.o) or isDirectory(&c.n)) marks.dirs |= bit;
-            if (c.o.mode == 0 or c.o.links == 0 or c.n.links != 0 or c.o.generation != c.n.generation) continue;
-            marks.said |= bit;
-            self.inodeChanged(seq, b, first + c.index, &c.o, &c.n);
+            const at = @as(usize, c.index) * size;
+            // The root is one directory for as long as the filesystem is.
+            const other = first + c.index != root_ino and !sameFile(old[at..][0..size], new[at..][0..size]);
+            m.changed |= bit;
+            if (c.n.inUse() and (!c.o.inUse() or other)) m.made |= bit;
+            if (c.n.inUse() and c.o.inUse() and other) {
+                m.replaced |= bit;
+                self.any_replaced = true;
+            }
+            const was_named = c.o.mode != 0 and c.o.links != 0;
+            if (was_named and c.n.links == 0 and !other) m.removed |= bit;
+            if (isDirectory(&c.o) or isDirectory(&c.n)) m.dirs |= bit;
         }
+    }
+
+    /// Whether an inode's bytes before and after are of one file. ext4 draws a new generation each
+    /// time it gives an inode to a file; the time the file was made, where the inode keeps it,
+    /// tells one whose generation its owner set by hand (`chattr -v`).
+    fn sameFile(old: []const u8, new: []const u8) bool {
+        if (ext4.le32(old, 100) == ext4.le32(new, 100)) return true;
+        const made_at = 0x90;
+        const len = 8;
+        if (old.len < made_at + len) return false;
+        for ([_][]const u8{ old, new }) |b| {
+            if (128 + @as(usize, ext4.le16(b, 128)) < made_at + len) return false;
+        }
+        const was = old[made_at..][0..len];
+        return !std.mem.allEqual(u8, was, 0) and std.mem.eql(u8, was, new[made_at..][0..len]);
+    }
+
+    /// Says each inode of `which` that the transaction changes in block `b`; those of `made` it
+    /// took into use.
+    fn inodeBlock(self: *Observer, seq: u32, b: u64, which: u32, made: u32) void {
+        const first = self.firstInodeOf(b) orelse return;
+        var old: Block = undefined;
+        var new: Block = undefined;
+        var it = self.changesOf(b, &old, &new) orelse return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
+        while (it.next()) |c| {
+            const bit = @as(u32, 1) << c.index;
+            if (which & bit != 0) self.inodeChanged(seq, b, first + c.index, &c.o, &c.n, made & bit != 0);
+        }
+    }
+
+    const Mark = struct { of: *Marks, bit: u32 };
+
+    /// The marks of inode `ino`, when the transaction writes its block.
+    fn markOf(self: *Observer, ino: u32) ?Mark {
+        const loc = self.geo.inodeLoc(ino) catch return null;
+        const i = self.txn_at.get(loc.block) orelse return null;
+        return .{ .of = &self.txn_inodes[i], .bit = @as(u32, 1) << @intCast(loc.off / self.geo.inode_size) };
+    }
+
+    fn isMarked(self: *Observer, ino: u32, comptime what: []const u8) bool {
+        const m = self.markOf(ino) orelse return false;
+        return @field(m.of, what) & m.bit != 0;
     }
 
     fn isDirectory(n: *const ext4.Inode) bool {
@@ -1329,16 +1401,12 @@ pub const Observer = struct {
         };
     }
 
-    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode) void {
+    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, made: bool) void {
         const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
         const exts = self.learn(seq, ino, n);
-        const blocks_moved = !std.mem.eql(u8, &o.iblock, &n.iblock) and n.inUse();
-        if (!o.inUse() and n.inUse()) {
-            if (self.created_count < self.created.len) {
-                self.created[self.created_count] = ino;
-                self.created_count += 1;
-            } else self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .metadata = true });
-        } else {
+        const blocks_moved = (made or !std.mem.eql(u8, &o.iblock, &n.iblock)) and n.inUse();
+        // One taken into use is said by its name, once the names are.
+        if (!made) {
             const what: types.What = .{
                 .size = o.size != n.size,
                 .mode = o.mode != n.mode,
@@ -1425,62 +1493,114 @@ pub const Observer = struct {
         return .{ head, tail };
     }
 
-    fn dirBlock(self: *Observer, seq: u32, b: u64, dir: u32, old: *const Block, new: *const Block) void {
+    const Way = enum { goes, comes };
+
+    fn readPrevious(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
+        const self: *Observer = @ptrCast(@alignCast(ctx));
+        if (!self.previous(b, out)) return error.Unreadable;
+    }
+
+    /// Says the names that go from block `b` of directory `dir`, or those that come to it.
+    fn dirBlock(self: *Observer, seq: u32, b: u64, dir: u32, way: Way) void {
+        var old: Block = undefined;
+        var new: Block = undefined;
         var ob: [block_size / 8]Name = undefined;
         var nb: [block_size / 8]Name = undefined;
         // A block that held no entries before is one the directory just took: its old bytes are
         // whatever the block held, and none of its entries were there.
-        const on = entries(old, &ob) catch 0;
-        const nn = entries(new, &nb) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
-        const olds = ob[0..on];
-        const news = nb[0..nn];
+        const on: ?usize = if (self.previous(b, &old)) entries(&old, &ob) catch 0 else null;
+        const nn = if (self.layered().get(b, &new)) entries(&new, &nb) else |err| err;
+        const olds = ob[0 .. on orelse return self.refused(seq, b, way)];
+        const news = nb[0 .. nn catch return self.refused(seq, b, way)];
         const head, const tail = sharedEnds(olds, news);
-        // A file saved over another takes its name: what goes is said before what comes.
-        self.namesRemoved(seq, b, dir, olds, news, olds[head .. on - tail]);
-        self.namesAdded(seq, b, dir, olds, news, news[head .. nn - tail]);
-    }
-
-    /// Says each entry of `changed`, a part of `news`, that `olds` does not hold.
-    fn namesAdded(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
-        for (changed) |e| {
-            if (has(olds, e)) continue;
-            const entry = self.entryOf(seq, b, dir, e.name) orelse continue;
-            // The same inode named before under another name in this block: a rename.
-            const moved = for (olds) |o| {
-                if (o.ino == e.ino and !has(news, o)) break o;
-            } else null;
-            const n = self.inode(e.ino) catch {
-                self.gap(.{ .reason = .structure, .block = b, .commit = seq });
-                continue;
-            };
-            const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
-            var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
-            if (moved) |m| {
-                f.op = .rename;
-                f.old = self.entryOf(seq, b, dir, m.name) orelse continue;
-            } else if (self.takeCreated(e.ino)) {
-                f.op = .create;
-            }
-            self.fact(seq, f);
+        var went: EntrySet = .empty;
+        var came: EntrySet = .empty;
+        for (olds, 0..) |o, i| {
+            if (self.staysAt(o, i, olds.len, head, tail) or (!self.isReplaced(o.ino) and has(news, o))) continue;
+            went.set(i);
+        }
+        for (news, 0..) |e, i| {
+            if (self.staysAt(e, i, news.len, head, tail) or (!self.isReplaced(e.ino) and has(olds, e))) continue;
+            came.set(i);
+        }
+        switch (way) {
+            .goes => {
+                var it = went.iterator(.{});
+                while (it.next()) |i| {
+                    if (self.pairOf(olds, &went, i, news, &came) == null) self.nameGoes(seq, b, dir, olds[i]);
+                }
+            },
+            .comes => {
+                var it = came.iterator(.{});
+                while (it.next()) |i| self.nameComes(seq, b, dir, news[i], self.pairOf(news, &came, i, olds, &went));
+            },
         }
     }
 
-    /// Says each entry of `changed`, a part of `olds`, that `news` does not hold.
-    fn namesRemoved(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
-        for (changed) |o| {
-            if (has(news, o)) continue;
-            // A name moved within the block was said as a rename.
-            const renamed = for (news) |e| {
-                if (e.ino == o.ino and !has(olds, e)) break true;
-            } else false;
-            if (renamed) continue;
-            const entry = self.entryOf(seq, b, dir, o.name) orelse continue;
-            const n = self.inode(o.ino) catch {
-                self.gap(.{ .reason = .structure, .block = b, .commit = seq });
-                continue;
-            };
-            self.fact(seq, ofBlock(b, .{ .op = .unlink, .file = .{ .dev = self.dev, .ino = o.ino, .gen = n.generation }, .entry = entry, .metadata = true }));
+    /// Block `b` or its old copy cannot be read as a directory's.
+    fn refused(self: *Observer, seq: u32, b: u64, way: Way) void {
+        switch (way) {
+            .goes => self.gap(.{ .reason = .structure, .block = b, .commit = seq }),
+            .comes => {},
         }
+    }
+
+    /// Whether entry `i` of `len` lies where the lists before and after are the same, and is of
+    /// the same file in both.
+    fn staysAt(self: *Observer, e: Name, i: usize, len: usize, head: usize, tail: usize) bool {
+        return (i < head or i >= len - tail) and !self.isReplaced(e.ino);
+    }
+
+    fn isReplaced(self: *Observer, ino: u32) bool {
+        return self.any_replaced and self.isMarked(ino, "replaced");
+    }
+
+    /// The name of `other` that goes with name `i` of `mine` in a rename within the block: an
+    /// inode's first name that went is its first that came, and so on. `these` and `those` are the
+    /// names of each that went, or came.
+    fn pairOf(self: *Observer, mine: []const Name, these: *const EntrySet, i: usize, other: []const Name, those: *const EntrySet) ?Name {
+        const ino = mine[i].ino;
+        // What was made had no name before, and what an inode named before was another file.
+        if (self.isMarked(ino, "made")) return null;
+        var n: usize = 0;
+        var it = these.iterator(.{});
+        while (it.next()) |k| {
+            if (k == i) break;
+            if (mine[k].ino == ino) n += 1;
+        }
+        var at = those.iterator(.{});
+        while (at.next()) |k| {
+            if (other[k].ino != ino) continue;
+            if (n == 0) return other[k];
+            n -= 1;
+        }
+        return null;
+    }
+
+    /// Says that name `o` of directory `dir` went. The file is the one it named: its inode may be
+    /// another's by now.
+    fn nameGoes(self: *Observer, seq: u32, b: u64, dir: u32, o: Name) void {
+        const entry = self.entryOf(seq, b, dir, o.name) orelse return;
+        const was = ext4.readInode(&self.geo, .{ .ctx = self, .read = readPrevious }, o.ino) catch
+            return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
+        self.fact(seq, ofBlock(b, .{ .op = .unlink, .file = .{ .dev = self.dev, .ino = o.ino, .gen = was.generation }, .entry = entry, .metadata = true }));
+    }
+
+    /// Says that name `e` of directory `dir` came, in the place of `from` in a rename.
+    fn nameComes(self: *Observer, seq: u32, b: u64, dir: u32, e: Name, from: ?Name) void {
+        const entry = self.entryOf(seq, b, dir, e.name) orelse return;
+        const n = self.inode(e.ino) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
+        const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
+        var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
+        if (from) |o| {
+            f.op = .rename;
+            f.old = self.entryOf(seq, b, dir, o.name) orelse return;
+        } else if (self.markOf(e.ino)) |m| {
+            // The first name of a file that was made is its making; any other is a link to it.
+            if (m.of.made & ~m.of.named & m.bit != 0) f.op = .create;
+            m.of.named |= m.bit;
+        }
+        self.fact(seq, f);
     }
 
     fn entryOf(self: *Observer, seq: u32, b: u64, dir: u32, name: []const u8) ?types.Entry {
@@ -1489,16 +1609,6 @@ pub const Observer = struct {
             return null;
         };
         return .{ .parent = dir, .name = n };
-    }
-
-    fn takeCreated(self: *Observer, ino: u32) bool {
-        for (self.created[0..self.created_count], 0..) |c, i| {
-            if (c != ino) continue;
-            self.created[i] = self.created[self.created_count - 1];
-            self.created_count -= 1;
-            return true;
-        }
-        return false;
     }
 
     // --- Names and paths.
@@ -1653,22 +1763,24 @@ pub const Observer = struct {
 
     /// Brings the names to what the transaction leaves: the blocks of each directory it changes,
     /// then the entries of each block of one.
-    fn nameTxn(self: *Observer, t: *const jbd2.Txn) void {
+    fn nameTxn(self: *Observer, tags: []const jbd2.Tag, marks: []const Marks) void {
         switch (self.reading) {
             .off => return,
             .adrift, .in_place, .log, .names => {},
         }
         const r = self.layered();
-        for (t.tagSlice(), self.txn_inodes[0..t.tag_count]) |tag, marks| {
+        for (tags, marks) |tag, m| {
             const first = self.firstInodeOf(tag.fs_block) orelse continue;
             for (0..block_size / self.geo.inode_size) |i| {
-                if (marks.dirs & @as(u32, 1) << @intCast(i) == 0) continue;
+                const bit = @as(u32, 1) << @intCast(i);
+                if (m.dirs & bit == 0) continue;
                 const ino = first + @as(u32, @intCast(i));
+                if (m.replaced & bit != 0) self.names.take(ino, .no_directory);
                 self.names.take(ino, readDir(&self.geo, r, ino, self.exts, self.tree));
             }
         }
         var data: Block = undefined;
-        for (t.tagSlice()) |tag| {
+        for (tags) |tag| {
             if (!self.names.holds(tag.fs_block)) continue;
             r.get(tag.fs_block, &data) catch {
                 self.names.refuseBlock(tag.fs_block);
@@ -2174,6 +2286,29 @@ const Rig = struct {
     mr: MemReader,
     rec: Recorder,
     touched: std.ArrayList(u64) = .empty,
+    /// The path of each name removed, taken as its fact is said.
+    unlinked: std.ArrayList([]u8) = .empty,
+    obs: ?*Observer = null,
+
+    fn emit(ctx: *anyopaque, e: Event) void {
+        const r: *Rig = @ptrCast(@alignCast(ctx));
+        r.rec.events.append(r.rec.gpa, e) catch return;
+        const obs = r.obs orelse return;
+        switch (e) {
+            .fact => |f| switch (f.fact.op) {
+                .unlink => {
+                    var buf: [path_max]u8 = undefined;
+                    const entry = f.fact.entry orelse return;
+                    const dir = obs.path(@intCast(entry.parent), &buf);
+                    const sep = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
+                    const p = std.fmt.allocPrint(r.rec.gpa, "{s}{s}{s}", .{ dir, sep, entry.name.slice() }) catch return;
+                    r.unlinked.append(r.rec.gpa, p) catch r.rec.gpa.free(p);
+                },
+                .create, .write, .change, .unowned, .link, .rename => {},
+            },
+            .gap, .commit => {},
+        }
+    }
 
     fn init(blocks: usize, csum: bool) !*Rig {
         const gpa = testing.allocator;
@@ -2196,11 +2331,13 @@ const Rig = struct {
         gpa.free(r.logical);
         r.rec.events.deinit(gpa);
         r.touched.deinit(gpa);
+        for (r.unlinked.items) |p| gpa.free(p);
+        r.unlinked.deinit(gpa);
         gpa.destroy(r);
     }
 
     fn observer(r: *Rig, limits: Limits) !Observer {
-        return Observer.init(testing.allocator, r.mr.reader(), r.rec.sink(), 7, limits);
+        return Observer.init(testing.allocator, r.mr.reader(), .{ .ctx = r, .emit = emit }, 7, limits);
     }
 
     /// Feeds every block touched since the last feed, but those in `skip`.
@@ -2213,7 +2350,8 @@ const Rig = struct {
     }
 
     /// Reads the names of the disk, with nothing written meanwhile.
-    fn readNames(_: *Rig, obs: *Observer) !void {
+    fn readNames(r: *Rig, obs: *Observer) !void {
+        r.obs = obs;
         var reader = try NameReader.init(testing.allocator, obs, .alone);
         defer reader.deinit();
         while (reader.step()) {}
@@ -2588,6 +2726,41 @@ fn told(r: *const Rig, obs: *const Observer, out: *std.ArrayList(u8)) ![]const u
         .gap, .commit => {},
     };
     return out.items;
+}
+
+/// The guest removes file `ino` named `name` from directory block `dir`, and its inode is freed.
+fn removeFile(r: *Rig, ino: u32, dir: u64, name: []const u8) void {
+    image.removeEntry(r.logical, dir, name);
+    const at = r.logical[image.inodeBlock(ino) * block_size + (ino - 1) % 16 * image.inode_size ..][0..image.inode_size];
+    std.mem.writeInt(u16, at[26..28], 0, .little);
+    std.mem.writeInt(u32, at[20..24], 77, .little);
+}
+
+test "a file removed and another made in one commit with its inode are told as two files" {
+    for ([_][]const u8{ "b", "a" }) |name| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        image.removeEntry(r.logical, image.root_block, "a");
+        image.writeInode(r.logical, 11, 0x8180, 3, 1, 41, 1, 2);
+        try image.addEntry(r.logical, image.root_block, 11, name, 1);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        const want = if (name[0] == 'b') "unlink /a gen 1\ncreate /b gen 2\n" else "unlink /a gen 1\ncreate /a gen 2\n";
+        try testing.expectEqualStrings(want, try told(r, &obs, &out));
+        // Of a file just made, its blocks are said and no change.
+        for (r.rec.events.items) |e| switch (e) {
+            .fact => |f| if (f.fact.metadata) try testing.expect(f.fact.entry != null),
+            .gap, .commit => {},
+        };
+    }
 }
 
 test "a file saved over another is told after the one it replaced is gone" {
