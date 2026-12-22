@@ -92,6 +92,9 @@ public protocol RavineClientProtocol: Sendable {
     /// A forward of `guestPort`, or with kind `preview` and guest port 0 the computer's preview proxy.
     func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult
+    /// What the open preview `port` asks for before it serves anyone. An engine of before keys
+    /// refuses it with `invalidInput`.
+    func portsPreviewKey(port: UInt64) throws(RavineError) -> PreviewKey
     /// Pre-grants ports `first` through `last` of `computer`: a listener on one of them opens with no click.
     func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult
     /// Removes the pre-grant of exactly `first` through `last`.

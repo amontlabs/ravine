@@ -10,7 +10,7 @@ import WebKit
 /// Its main frame loads only that computer's `<port>.c<id>.localhost` addresses; it opens no
 /// window, shows no dialog of the page, uploads no file of the Mac and downloads nothing.
 @MainActor
-final class PreviewWindows {
+final class PreviewWindows: PreviewShowing {
     static let shared = PreviewWindows()
 
     /// The web data stores of the app: their ids, and the removal of one, whose reply comes also
@@ -41,7 +41,7 @@ final class PreviewWindows {
         let computer: UInt64
     }
 
-    private var open: [Key: PreviewWindowController] = [:]
+    private var open: [Key: any PreviewWindow] = [:]
     /// Web data is being listed or removed. What a web view still held is removed again at the
     /// next sync.
     private var sweeping = false
@@ -51,31 +51,48 @@ final class PreviewWindows {
     /// then does not show that the others are in the list, so no web data is removed.
     private var listWasUnreadable = false
     private let webData: WebDataStores
+    private let makeWindow: MakeWindow
 
-    init(webData: WebDataStores = .webKit) { self.webData = webData }
+    /// Makes a preview's window: what it shows, the key of its proxy, its title, and what runs once
+    /// the person closes it.
+    typealias MakeWindow = @MainActor (PortPreview.Target, PreviewKeyText?, String, @escaping () -> Void) -> any PreviewWindow
 
-    /// Shows `target` in its computer's preview window, opening the window when there is none.
-    /// When the window closes, the computer's preview proxy is closed through `store`.
-    func show(_ target: PortPreview.Target, computerName: String, store: RavineStore) {
-        let key = Key(storeId: ObjectIdentifier(store), history: target.history, computer: target.computer)
-        if let controller = open[key], controller.proxyPort == target.proxyPort {
-            controller.allow(target.addresses)
-            controller.load(target.url, title: computerName)
-            controller.bringForward()
-            return
-        }
+    init(
+        webData: WebDataStores = .webKit,
+        makeWindow: @escaping MakeWindow = { PreviewWindowController(target: $0, key: $1, title: $2, onClose: $3) }
+    ) {
+        self.webData = webData
+        self.makeWindow = makeWindow
+    }
+
+    private func key(_ target: PortPreview.Target, _ store: RavineStore) -> Key {
+        Key(storeId: ObjectIdentifier(store), history: target.history, computer: target.computer)
+    }
+
+    func showAgain(_ target: PortPreview.Target, computerName: String, store: RavineStore) -> Bool {
+        guard let window = open[key(target, store)], window.proxy == target.proxy else { return false }
+        window.allow(target.addresses)
+        window.load(target.url, title: computerName)
+        window.bringForward()
+        return true
+    }
+
+    /// Closes the window of another opening of the computer's preview, when there is one. When the
+    /// new window closes, the computer's preview proxy is closed through `store`.
+    func show(_ target: PortPreview.Target, key proxyKey: PreviewKeyText?, computerName: String, store: RavineStore) {
+        let key = key(target, store)
         open[key]?.closeWindow()
-        let controller = PreviewWindowController(target: target, title: computerName) { [weak self, weak store] in
+        let window = makeWindow(target, proxyKey, computerName) { [weak self, weak store] in
             self?.open[key] = nil
             // A proxy nobody previews through is closed: no program of the Mac keeps a way into
             // the computer's ports and rules.
             guard let store, let p = store.projection, p.history == key.history,
-                  let row = p.previewPort(of: key.computer), row.state == .open, row.hostPort == target.proxyPort
+                  let row = p.previewPort(of: key.computer), row.state == .open, row.id == target.proxy
             else { return }
             store.submit(.closePort(port: row.id), history: key.history)
         }
-        open[key] = controller
-        controller.start()
+        open[key] = window
+        window.start()
     }
 
     /// Follows every host's state in `fleet`: a window whose host, history, computer or preview
@@ -91,7 +108,7 @@ final class PreviewWindows {
                 continue
             }
             let proxy = key.history == p.history ? p.previewPort(of: key.computer) : nil
-            if proxy == nil || proxy?.state != .open || proxy?.hostPort != controller.proxyPort {
+            if proxy == nil || proxy?.state != .open || proxy?.id != controller.proxy {
                 controller.closeWindow()
                 open[key] = nil
             } else {
@@ -158,11 +175,26 @@ final class PreviewWindows {
     }
 }
 
-/// One computer's preview window.
+/// What `PreviewWindows` does with one computer's preview window.
 @MainActor
-final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+protocol PreviewWindow: AnyObject {
+    /// The port row of the preview proxy it was made for.
+    var proxy: UInt64 { get }
+    /// Shows the window and loads its first address.
+    func start()
+    /// Lets the page load `addresses` and nothing else of the Mac's loopback.
+    func allow(_ addresses: Set<PortPreview.Address>)
+    func load(_ url: URL, title: String)
+    func bringForward()
+    /// Closes it as the app does, which closes no proxy.
+    func closeWindow()
+}
+
+/// One computer's preview window. It has the key of its proxy only to give it to its web view.
+@MainActor
+final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let computer: UInt64
-    let proxyPort: UInt16
+    let proxy: UInt64
     private let rulesID: String
     private let window: NSWindow
     private let webView: WKWebView
@@ -175,18 +207,19 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
     /// The content rules last asked for; a compile that ends after a newer one began is dropped.
     private var rulesAsked = 0
     private var closed = false
-    /// This WebKit has no switch for WebRTC or for DNS prefetching: the window says so.
-    private let unguarded: Bool
+    /// What the window says after its address: that this WebKit has no switch for WebRTC or for DNS
+    /// prefetching, and that its proxy asks for no key.
+    private let notices: [String]
 
-    init(target: PortPreview.Target, title: String, onClose: @escaping () -> Void) {
+    init(target: PortPreview.Target, key: PreviewKeyText?, title: String, onClose: @escaping () -> Void) {
         computer = target.computer
-        proxyPort = target.proxyPort
+        proxy = target.proxy
         addresses = target.addresses
         rulesID = "ravine.preview.\(PortPreview.dataStoreID(history: target.history, computer: target.computer).uuidString)"
         pending = target.url
         self.onClose = onClose
-        let config = PreviewWebConfiguration.make(history: target.history, computer: target.computer, proxyPort: target.proxyPort)
-        unguarded = !PreviewWebConfiguration.isGuarded(config.preferences)
+        let config = PreviewWebConfiguration.make(history: target.history, computer: target.computer, proxyPort: target.proxyPort, key: key)
+        notices = Self.notices(guarded: PreviewWebConfiguration.isGuarded(config.preferences), keyed: key != nil)
         webView = WKWebView(frame: .zero, configuration: config)
         webView.setAccessibilityIdentifier("ravine.preview.webView")
 
@@ -269,7 +302,11 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
     private func setTitle(_ name: String, url: URL) {
         window.title = "\(name) · \(DesignCopy.Ports.preview)"
         let host = url.host(percentEncoded: false) ?? ""
-        window.subtitle = unguarded ? "\(host) · \(DesignCopy.Ports.previewUnguarded)" : host
+        window.subtitle = ([host] + notices).joined(separator: " · ")
+    }
+
+    static func notices(guarded: Bool, keyed: Bool) -> [String] {
+        (keyed ? [] : [DesignCopy.Ports.previewShared]) + (guarded ? [] : [DesignCopy.Ports.previewUnguarded])
     }
 
     // MARK: NSWindowDelegate
@@ -381,12 +418,18 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
 /// computer's preview proxy, and nothing of the page that reaches the network around it.
 @MainActor
 enum PreviewWebConfiguration {
-    static func make(history: String, computer: UInt64, proxyPort: UInt16) -> WKWebViewConfiguration {
+    /// WebKit gives `key` to the proxy, and to nothing else, when the proxy asks for it: the page
+    /// never sees it, and no code of the app is asked for it again. Nil for a proxy that asks for none:
+    /// one that asks all the same, as another preview's at the same port, serves it nothing.
+    static func make(history: String, computer: UInt64, proxyPort: UInt16, key: PreviewKeyText?) -> WKWebViewConfiguration {
         let data = WKWebsiteDataStore(forIdentifier: PortPreview.dataStoreID(history: history, computer: computer))
         var proxy = ProxyConfiguration(
             httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: proxyPort) ?? .any))
         // Never around the proxy: a request it cannot carry fails.
         proxy.allowFailover = false
+        // With no credential, or an empty one, a proxy that asks for one has macOS ask the person for
+        // its password, and the load waits for that answer. A text that is no key is refused at once.
+        proxy.applyCredential(username: PreviewKeyText.user, password: key?.text ?? "none")
         data.proxyConfigurations = [proxy]
 
         let config = WKWebViewConfiguration()

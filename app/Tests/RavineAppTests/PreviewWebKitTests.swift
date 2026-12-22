@@ -247,7 +247,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     /// A web view set up as the preview's, with the content rules of `addresses`, on web data of
     /// its own that the caller removes.
     func previewView(proxyPort: UInt16, addresses: Set<PortPreview.Address>, history: String) async throws -> (WKWebView, String) {
-        let config = PreviewWebConfiguration.make(history: history, computer: Self.computer, proxyPort: proxyPort)
+        let config = PreviewWebConfiguration.make(history: history, computer: Self.computer, proxyPort: proxyPort, key: nil)
         let store = try #require(WKContentRuleListStore.default())
         let id = "ravine.preview.test.\(UUID().uuidString)"
         let list = try #require(try await store.compileContentRuleList(
@@ -284,7 +284,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     /// WebKit's own switches for WebRTC's peer connections and for DNS prefetching are there on
     /// this Mac, and the preview turns both off.
     @Test func theWebViewSwitchesOffPeerConnectionsAndDNSPrefetching() {
-        let config = PreviewWebConfiguration.make(history: Self.history(), computer: Self.computer, proxyPort: 1)
+        let config = PreviewWebConfiguration.make(history: Self.history(), computer: Self.computer, proxyPort: 1, key: nil)
         let state = PreviewWebConfiguration.aroundProxy(config.preferences)
         #expect(state.peerConnections == false)
         #expect(state.dnsPrefetching == false)
