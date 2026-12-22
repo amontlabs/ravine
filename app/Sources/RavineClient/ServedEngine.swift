@@ -6,8 +6,10 @@ import Foundation
 struct ServedEngine: Equatable, Sendable {
     let version: String
     let protocolVersion: UInt16?
+    /// That `ravine`, when its path is one a connection can name.
+    let ravinePath: String?
 
-    /// Prints the version between two markers, or nothing between them when no service is set up or
+    /// Prints the version and the path between two markers, or nothing between them when no service is set up or
     /// it does not say which engine it starts. The engine is the one program named `ravine-engine`
     /// of `ExecStart`: `nice`, `env`, `systemd-run` and the like stand before it, and a `ravine`
     /// beside one of them is of no engine. A program of another name can start any.
@@ -39,6 +41,7 @@ struct ServedEngine: Equatable, Sendable {
               case "${real:-$engine}" in
                 /*/ravine-engine)
                   real=${real:-$engine}
+                  printf 'ravine=%s\\n' "${real%/*}/ravine"
                   printf 'version=%s\\n' "$("${real%/*}/ravine" --version 2>/dev/null </dev/null | head -n 1)"
                   ;;
               esac
@@ -63,11 +66,8 @@ struct ServedEngine: Equatable, Sendable {
         else { return nil }
         version = String(match.1)
         protocolVersion = match.2.flatMap { UInt16($0) }
-    }
-
-    init(version: String, protocolVersion: UInt16?) {
-        self.version = version
-        self.protocolVersion = protocolVersion
+        ravinePath = lines[begin..<end].first { $0.hasPrefix("ravine=") }
+            .map { String($0.dropFirst("ravine=".count)) }.flatMap { SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
     }
 
     /// Asks `sshTarget` over one `ssh`. Nil when no service there names a version; throws when the

@@ -292,6 +292,15 @@ import Testing
             let found = try check(inPath: older, service: service)
             #expect(found.outcome == outcome && found.installedVersion == version && found.tellsRunningEngine, "\(service)")
         }
+        // A service whose `ravine` is not in the path is seen all the same.
+        for (service, outcome, version) in [
+            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled, "0.3.0"),
+            (same, .installed, "0.2.0"), (older, .olderInstalled, "0.1.4"),
+        ] {
+            let found = try check(inPath: "", service: service)
+            #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesRunningEngine, "\(service)")
+        }
+        #expect(try check(inPath: "", service: nil).hidesRunningEngine)
         // The release in the path is replaced as well: none of the two is ever set back.
         #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
         #expect(try check(inPath: same, service: older).outcome == .olderInstalled)

@@ -1731,6 +1731,17 @@ final class FleetHarness {
             }
         }
 
+        // A service that does not say its release is not installed over, whether or not a `ravine` is
+        // in the path.
+        for outcome in [ServerCheckOutcome.ready, .olderInstalled] {
+            let hidden = ServerCheckResult(outcome: outcome, serviceActive: true, tellsRunningEngine: false)
+            try await updating([hidden]) { fleet, _, _, installs in
+                let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: hidden)
+                guard case .failInstall = stage else { Issue.record("\(outcome): \(stage)"); return }
+                #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
+            }
+        }
+
         // The plan of Add server, shown for as long as the person reads it.
         try await updating([newer]) { fleet, _, _, installs in
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)

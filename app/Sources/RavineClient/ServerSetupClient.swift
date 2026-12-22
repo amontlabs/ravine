@@ -100,6 +100,10 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         self.tellsRunningEngine = tellsRunningEngine
     }
 
+    /// Whether an engine runs there as a service and nothing tells its release. The service can be the
+    /// person's own and its engine a newer one: nothing is installed over it.
+    public var hidesRunningEngine: Bool { serviceActive && !tellsRunningEngine }
+
     /// How a release and its protocol stand to those of `mine`; nil when the version does not read.
     static func relation(_ version: String, protocol spoken: UInt16?, to mine: RavineVersionInfo) -> ComparisonResult? {
         if let spoken, spoken > mine.protocolVersion { return .orderedDescending }
@@ -124,27 +128,30 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     /// newer as soon as one of the two is: an install would replace both.
     func served(by engine: ServedEngine?, mine: RavineVersionInfo) -> ServerCheckResult {
         guard let engine, let relation = Self.relation(engine.version, protocol: engine.protocolVersion, to: mine) else {
-            return with(outcome, installedVersion, installedProtocol, tellsRunningEngine: false)
+            return with(outcome, installedVersion, installedProtocol, installedRavinePath, tellsRunningEngine: false)
         }
         if outcome == .newerInstalled { return self }
         let ready = kvmOk && cowOk && lingerOk
         let shown: ServerCheckOutcome = switch (outcome, relation) {
         case (_, .orderedDescending): .newerInstalled
-        case (.olderInstalled, .orderedSame): .installed
+        case (.olderInstalled, .orderedSame), (.ready, .orderedSame): .installed
+        case (.rootNeeded, .orderedSame) where serviceActive: .installed
         case (.installed, .orderedAscending) where ready: .olderInstalled
+        case (.ready, .orderedAscending): .olderInstalled
         default: outcome
         }
-        return with(shown, engine.version, engine.protocolVersion, tellsRunningEngine: true)
+        return with(
+            shown, engine.version, engine.protocolVersion, installedRavinePath ?? engine.ravinePath, tellsRunningEngine: true)
     }
 
     private func with(
-        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, tellsRunningEngine: Bool
+        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, _ ravinePath: String?, tellsRunningEngine: Bool
     ) -> ServerCheckResult {
         ServerCheckResult(
             outcome: outcome, platform: platform, os: os, arch: arch, distro: distro, homeDir: homeDir, dataDir: dataDir,
             kvmOk: kvmOk, kvmDetail: kvmDetail, cowOk: cowOk, cowDetail: cowDetail, lingerOk: lingerOk,
             lingerDetail: lingerDetail, installedVersion: version, installedProtocol: spoken,
-            installedRavinePath: installedRavinePath, serviceActive: serviceActive, libDirExists: libDirExists,
+            installedRavinePath: ravinePath, serviceActive: serviceActive, libDirExists: libDirExists,
             rootCommand: rootCommand, installPaths: installPaths, tellsRunningEngine: tellsRunningEngine)
     }
 }
@@ -190,7 +197,8 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
 }
 
 /// Probes a remote server over SSH without changing anything on it (`ravine_server_check`), then asks
-/// a Linux server with a Ravine which release its service runs.
+/// a Linux server that has a `ravine`, or runs its service without one in its path, which release that
+/// service starts.
 public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVersion: String? = nil, sshPath: String? = nil) throws(RavineError) -> ServerCheckResult {
     var out = emptyBuf
     let status = withRavineStr(sshTarget) { t in
@@ -199,7 +207,7 @@ public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVe
         }
     }
     let check = try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
-    guard check.platform == .linux, check.installedVersion != nil else { return check }
+    guard check.platform == .linux, check.installedVersion != nil || check.serviceActive else { return check }
     let built = try readRavineVersionInfo()
     let mine = RavineVersionInfo(
         version: localVersion ?? built.version, protocolVersion: built.protocolVersion,

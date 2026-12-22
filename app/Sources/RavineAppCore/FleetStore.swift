@@ -1026,7 +1026,7 @@ public final class FleetStore {
         case .newerInstalled:
             addServerStage = .serverNewer(now)
             return addServerStage
-        case .olderInstalled where now.serviceActive && !now.tellsRunningEngine:
+        case .ready where now.hidesRunningEngine, .olderInstalled where now.hidesRunningEngine:
             let detail = "Ravine runs on \(resolvedName), and which release could not be read. Update it there, then check again."
             addServerError = detail
             addServerStage = .failInstall(title: "Ravine on \(resolvedName) was left as it is", detail: detail)
