@@ -6,6 +6,7 @@ const std = @import("std");
 const engine = @import("engine");
 const client_mod = @import("client");
 const extensions = @import("extensions");
+const printable = @import("io").printable;
 const parse = @import("parse.zig");
 const table = @import("table.zig");
 
@@ -34,6 +35,8 @@ pub const ManifestRefused = struct {
 pub const Failure = union(enum) {
     /// The engine refused, with its named error.
     refused: api.ErrorCode,
+    /// The engine refused, and the command saw what is in the way.
+    in_the_way: InTheWay,
     engine_unreachable,
     version_unsupported,
     unauthenticated,
@@ -233,6 +236,7 @@ pub fn fromClient(err: client_mod.Error) Failure {
 pub fn nameOf(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| @tagName(code),
+        .in_the_way => @tagName(api.ErrorCode.invalid_input),
         .usage => |*u| if (u.refusal()) |code| @tagName(code) else "usage",
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => @tagName(f),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => @tagName(f),
@@ -268,6 +272,7 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
 pub fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => |code| exitOfCode(code),
+        .in_the_way => exitOfCode(.invalid_input),
         .usage => |*u| if (u.refusal()) |code| exitOfCode(code) else .failed,
         .engine_unreachable => .engine_unreachable,
         .check_failed => .refused,
@@ -284,6 +289,40 @@ pub fn exitOf(f: Failure) Exit {
         .recipe => |r| r.exit(),
     };
 }
+
+/// What the engine holds that a call it refused as `invalid_input` cannot be beside.
+pub const InTheWay = union(enum) {
+    /// A computer has the name asked for.
+    name: struct { computer: api.ComputerId, state: api.ComputerState, name: api.ComputerName },
+    /// The secret is attached to the computer already, under this variable.
+    attached: api.AttachmentRow,
+    /// Another secret is under the variable asked for on the computer.
+    variable: api.AttachmentRow,
+
+    pub fn write(self: *const InTheWay, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.*) {
+            .name => |*n| {
+                try w.print("Computer {d}, which is {s}, already has the name ", .{ @backingInt(n.computer), switch (n.state) {
+                    .setting_up => "being set up",
+                    .not_observed => "not observed",
+                    .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring => @tagName(n.state),
+                } });
+                try printable.writeEscaped(w, n.name.slice());
+                try w.writeAll(": give another.");
+            },
+            .attached => |*a| {
+                try w.print("The secret is attached to computer {d} already, under ", .{@backingInt(a.computer)});
+                try printable.writeEscaped(w, a.env_var.slice());
+                try w.writeAll(".");
+            },
+            .variable => |*a| {
+                try w.print("Secret {d} is under ", .{@backingInt(a.secret)});
+                try printable.writeEscaped(w, a.env_var.slice());
+                try w.print(" on computer {d} already: give another variable, or detach that secret first.", .{@backingInt(a.computer)});
+            },
+        }
+    }
+};
 
 /// What a refusal of the engine means for the call it refused, in a sentence, and what to do
 /// next where there is something to do. Several calls share a code: each case here is what the
@@ -401,6 +440,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
 pub fn about(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| aboutCode(code),
+        .in_the_way => aboutCode(.invalid_input),
         .engine_unreachable => "No engine answers on the data directory's socket. Start ravine-engine, or give --data.",
         .version_unsupported => "The engine speaks no protocol version this command speaks.",
         .unauthenticated => "The socket's other end is not an engine of your user: nothing was sent to it.",

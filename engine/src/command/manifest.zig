@@ -729,7 +729,8 @@ pub fn writeSchemas(w: *Writer, scope: parse.Scope) Error!void {
 fn writeErrors(jw: *Stringify) Error!void {
     try jw.beginArray();
     inline for (comptime std.meta.fieldNames(failure.Failure)) |name| {
-        const f: ?failure.Failure = comptime if (std.mem.eql(u8, name, "refused"))
+        // Both are named by the engine's codes, listed below.
+        const f: ?failure.Failure = comptime if (std.mem.eql(u8, name, "refused") or std.mem.eql(u8, name, "in_the_way"))
             null
         else if (std.mem.eql(u8, name, "usage"))
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }

@@ -893,12 +893,59 @@ fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
     const cl = try s.calls();
     if (unsent(cl, c)) |failed| return .{ .failed = failed };
     switch (try cl.call(c)) {
-        .refused => |code| return .{ .failed = .{ .refused = code } },
+        .refused => |code| return .{ .failed = try refusal(s, c, code) },
         .accepted => |a| {
             try showAccepted(s, &a);
             return .{ .accepted = a };
         },
     }
+}
+
+/// The failure of a call the engine refused with `code`: with what is in the way of it, when the
+/// engine's state shows it. The state is read after the refusal, and may have moved on: then the
+/// code is said as it is.
+fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) RunError!Failure {
+    const plain: Failure = .{ .refused = code };
+    switch (code) {
+        .invalid_input => {},
+        else => return plain,
+    }
+    const name: ?*const api.ComputerName = switch (c.*) {
+        .computers => |*cc| switch (cc.*) {
+            .setup => |*x| &x.name,
+            .start, .stop, .pause, .@"resume", .drop, .import => null,
+        },
+        .checkpoints => |*cc| switch (cc.*) {
+            .fork => |*x| &x.name,
+            .create, .restore => null,
+        },
+        .network, .secrets, .links, .ports, .extensions => null,
+    };
+    const attach: ?*const api.Attach = switch (c.*) {
+        .secrets => |*cc| switch (cc.*) {
+            .attach => |*x| x,
+            .add, .detach, .delete => null,
+        },
+        .computers, .network, .checkpoints, .links, .ports, .extensions => null,
+    };
+    if (name == null and attach == null) return plain;
+    const view = switch (try (try s.reads()).snapshot()) {
+        .ok => |v| v,
+        .refused => return plain,
+    };
+    defer s.world.gpa.destroy(view);
+    if (name) |n| for (view.computers.constSlice()) |*row| {
+        if (row.name.eql(n)) return .{ .in_the_way = .{ .name = .{ .computer = row.id, .state = row.state, .name = row.name } } };
+    };
+    if (attach) |a| {
+        for (view.attachments.constSlice()) |*row| {
+            if (row.computer == a.computer and row.secret == a.secret) return .{ .in_the_way = .{ .attached = row.* } };
+        }
+        for (view.attachments.constSlice()) |*row| {
+            if (row.computer == a.computer and row.env_var.eql(&a.env_var)) return .{ .in_the_way = .{ .variable = row.* } };
+        }
+    }
+    return plain;
 }
 
 /// The refusal the engine's validation gives `c` whatever its state, or null.
@@ -1918,7 +1965,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
         return err;
     };
     const made: api.ComputerAccepted = switch (reply) {
-        .refused => |code| return .{ .refused = code },
+        .refused => |code| return try refusal(s, &setup, code),
         .accepted => |*a| blk: {
             try showAccepted(s, a);
             break :blk switch (a.*) {

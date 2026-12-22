@@ -1059,8 +1059,23 @@ test "a refusal several calls share is said in the words of the call it refused"
     }
     try refusedSaying(data, &.{ "receipts", "get", "--computer", "api", "--from", "98", "--to", "99" }, .unknown_checkpoint, "a receipt ends at", "ravine checkpoints restore");
     // `invalid_input`: what the engine found wrong with this call, once it looked at its state.
-    try refusedSaying(data, &.{ "computers", "setup", "api", "open" }, .invalid_input, "already has this name", "as it is");
-    try refusedSaying(data, &.{ "secrets", "attach", secret, "api", "OTHER" }, .invalid_input, "attached to this computer already", "as it is");
+    // The computer, or the secret, that is in the way is named: the command can see it.
+    try refusedSaying(data, &.{ "computers", "setup", "api", "open" }, .invalid_input, "Computer 1, which is stopped, already has the name api: give another.", "as it is");
+    {
+        const made = try runIn(data, &.{ "checkpoints", "create", "api" }, .{});
+        defer made.deinit();
+        try made.expectCode(0);
+        try support.waitIdle(data);
+    }
+    try refusedSaying(data, &.{ "checkpoints", "fork", "api", "1", "web" }, .invalid_input, "Computer 2, which is stopped, already has the name web: give another.", "as it is");
+    try refusedSaying(data, &.{ "secrets", "attach", secret, "api", "OTHER" }, .invalid_input, "The secret is attached to computer 1 already, under TOK.", "as it is");
+    {
+        const added = try runProgram(&.{ "--data", data, "secrets", "add", "second", "--host", "api.example.com", "--value-stdin" }, "cafe-4712-value");
+        defer added.deinit();
+        try added.expectCode(0);
+        try support.waitIdle(data);
+    }
+    try refusedSaying(data, &.{ "secrets", "attach", "2", "api", "TOK" }, .invalid_input, "Secret 1 is under TOK on computer 1 already: give another variable, or detach that secret first.", "as it is");
     try refusedSaying(data, &.{ "secrets", "detach", secret, "web" }, .invalid_input, "not attached to this computer", "as it is");
     // A name is looked up: it is no id.
     try refusedSaying(data, &.{ "computers", "get", "nope" }, .unknown_computer, "id or this name", "driver");

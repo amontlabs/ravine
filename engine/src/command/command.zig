@@ -174,6 +174,10 @@ fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Err
     switch (f.*) {
         .usage => |*u| try help.writeProblem(w, u),
         .refused => |code| try w.print("The engine refused the call: {s}. {s}", .{ @tagName(code), if (action) |a| failure.aboutRefusal(code, a) else failure.aboutCode(code) }),
+        .in_the_way => |*held| {
+            try w.print("The engine refused the call: {s}. ", .{failure.nameOf(f.*)});
+            try held.write(w);
+        },
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => try w.writeAll(failure.about(f.*)),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => try w.writeAll(failure.about(f.*)),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => try w.writeAll(failure.about(f.*)),
@@ -222,7 +226,7 @@ fn report(world: *const World, json: bool, action: ?table.Action, f: Failure) Wr
         } else if (u.scope.group) |g| {
             try w.print("Run ravine {s} --help for its actions.\n", .{@tagName(g)});
         } else try w.writeAll("Run ravine --help for the groups.\n"),
-        .refused, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => {},
+        .refused, .in_the_way, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => {},
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
         .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed => {},
