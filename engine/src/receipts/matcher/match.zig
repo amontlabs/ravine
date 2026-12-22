@@ -143,6 +143,11 @@ pub const Planted = enum {
     last_fact_waits,
     /// Every fact is a gap.
     nothing_is_sure,
+    /// The inode of a file made and removed within one transaction is taken for one whose removal was
+    /// let go.
+    slot_is_a_gap,
+    /// An inode freed is its last remover's, whatever names of it are left or could be.
+    names_left_ignored,
 };
 
 /// The tables whose size a history can reach: `matcher-sim` runs the matcher with small ones too.
@@ -1215,6 +1220,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 } else if (self.commitSeen(k.count, tid) == null) {
                     // How long ago it was is not known: its commit was let go.
                     k.author.of = .{ .none = .gap };
+                    self.forgotten[k.count].room = true;
                 }
             }
             switch (class) {
@@ -2278,13 +2284,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// inode that was not in use before is held against the reports of that transaction.
         fn accountsFreeing(self: *Self, i: u32, l: *List, sum: *Summary) Error!void {
             const f = &self.facts[i];
-            if (f.body.file.is.unused) {
+            if (f.body.file.is.unused and planted != .slot_is_a_gap) {
                 for (self.within(l.names, f.commit, f.commit)) |j| {
                     if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
                 }
                 return;
             }
-            switch (self.leftUpTo(l, f.commit)) {
+            if (planted != .names_left_ignored) switch (self.leftUpTo(l, f.commit)) {
                 // A name of it is still there by what the disk showed: who removed that one was not said.
                 .known => |n| if (n > 0) return,
                 .before => {},
@@ -2292,7 +2298,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     sum.gap = true;
                     return;
                 },
-            }
+            };
             const known = self.files.find(f.count, l.key);
             const names = if (self.lists.upTo(l, f.commit)) |x| x.known else if (known) |x| x.names else files_mod.Names{};
             var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
@@ -2311,7 +2317,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             // Of a file from before anything was seen, a name could have been in a directory not seen,
             // and removed since: unless the freeing began with the removal.
-            if (!names.whole and removed < names.freed_at and self.anyBlind(f.count, f.commit)) {
+            if (planted != .names_left_ignored and !names.whole and removed < names.freed_at and self.anyBlind(f.count, f.commit)) {
                 sum.gap = true;
                 return;
             }
