@@ -7357,6 +7357,59 @@ test "a file made by an older helper and removed by a newer one is gone from a d
     try std.testing.expectEqual(@as(usize, 0), e.reply.read.checkpoints_diff.rows.len);
 }
 
+test "an export stays JSON where a value is taken out of a text longer than what is searched at once" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.out_queue_max = 16 << 20;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // Backslashes, two letters each as JSON writes them, then a text that spells the value only as
+    // Markdown writes it, `\u003c5tok-secret`: with every number of letters after it, so that what is
+    // held is written out up to each place in the pairs.
+    const pairs: [26_000]u8 = @splat('\\');
+    for (0..24) |i| {
+        const fields = try std.fmt.allocPrint(arena, "op=\"create\";path=\"/{s}/{s}<5tok-secret{s}\";size=1", .{ "abc"[0 .. i % 4], &pairs, "xyz"[0 .. i / 4 % 4] });
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = fields });
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try e.rt.vault.putSearched(@fromBackingInt(91), "c5tok-secret");
+    const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "c5tok-secret") == null);
+    var blocks: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var in_block = false;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_block = !in_block;
+            continue;
+        }
+        if (!in_block) continue;
+        blocks += 1;
+        _ = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| {
+            std.debug.print("line {d} of the blocks is no JSON\n", .{blocks});
+            return err;
+        };
+    }
+    try std.testing.expect(blocks > 24);
+    try std.testing.expect(std.mem.count(u8, bytes, "ravine-secret-") >= 3 * 24);
+}
+
 test "a name cut to fit is cut between its escapes, never in one" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();

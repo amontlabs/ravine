@@ -350,7 +350,7 @@ pub const LastSearch = struct {
         var left = searched;
         var round: usize = 0;
         while (try s.takeOut(&left, round >= rounds_max)) round += 1;
-        const done = if (all) left else left -| form_max;
+        const done = if (all) left else s.between(left -| form_max);
         try s.out.writeAll(s.held.items[0..done]);
         const rest = s.held.items.len - done;
         std.mem.copyForwards(u8, s.held.items[0..rest], s.held.items[done..]);
@@ -364,6 +364,20 @@ pub const LastSearch = struct {
             kept += 1;
         }
         s.texts.shrinkRetainingCapacity(kept);
+    }
+
+    /// The last place up to `place` that is in no escape of a text: what is held from there on is
+    /// read again by its escapes, from the first.
+    fn between(s: *const LastSearch, place: usize) usize {
+        for (s.texts.items) |t| {
+            if (t.end <= place) continue;
+            if (t.start >= place) break;
+            const text = s.held.items[0..t.end];
+            var at = t.start;
+            while (at + Unit.json.len(text, at) <= place) at += Unit.json.len(text, at);
+            return at;
+        }
+        return place;
     }
 
     const Cut = struct { start: usize, end: usize, place: api.Placeholder };
