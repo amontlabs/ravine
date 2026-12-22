@@ -838,7 +838,24 @@ pub const install_script: []const u8 = script_head ++
     \\  check_data
     \\  DEST="$LIB/$VER"
     \\  OLD=""
-    \\  if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+    \\  # The copies of this version that installs before kept. One keeps what it replaces until the new
+    \\  # one runs, so with one there, the copy in place never ran, unless its service came up since.
+    \\  each_kept() {
+    \\    for left in "$LIB/.old-$VER-"*; do
+    \\      if is_left "${left##*/}" .old- && [ "$LEFT" = "$VER" ] && [ -f "$left/ravine-engine" ]; then "$@" "$left" || return 0; fi
+    \\    done
+    \\    return 1
+    \\  }
+    \\  drop_kept() { if only_files "$1"; then take_files "$1" || true; fi; }
+    \\  in_use() {
+    \\    [ "$(readlink "$BIN" 2>/dev/null)" = "$DEST/ravine" ] && systemctl --user is-active --quiet ravine-engine.service
+    \\  }
+    \\  RAN=1
+    \\  if each_kept false && ! in_use; then RAN=0; fi
+    \\  if [ "$RAN" -eq 0 ] && [ -d "$DEST" ] && [ ! -L "$DEST" ] && only_files "$DEST"; then
+    \\    take_files "$DEST" || true
+    \\    if [ -e "$DEST" ]; then stop "$DEST could not be removed"; fi
+    \\  elif [ -e "$DEST" ] || [ -L "$DEST" ]; then
     \\    OLD="$LIB/.old-$VER-$$"
     \\    if [ -e "$OLD" ] || [ -L "$OLD" ]; then stop "$OLD is in the way"; fi
     \\    mv "$DEST" "$OLD" || { cleanup_stage; exit 1; }
@@ -848,6 +865,8 @@ pub const install_script: []const u8 = script_head ++
     \\    cleanup_stage
     \\    exit 1
     \\  fi
+    \\  # What was just replaced is now the last copy that ran.
+    \\  if [ -n "$OLD" ] && [ "$RAN" -eq 1 ]; then each_kept drop_kept || true; fi
     \\  step
     \\  mkdir -p "$HOME_CLEAN/.local/bin" || exit 1
     \\  if [ -d "$BIN" ] && [ ! -L "$BIN" ]; then
@@ -3057,6 +3076,52 @@ test "the version an install moved away and never replaced is put back, and kept
     defer ran.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, ran.outcome);
     try rig.expectNone(kept_file[0 .. kept_file.len - "/vmlinux".len]);
+}
+
+/// What `vmlinux` holds in each copy of 0.2.0 an install kept, one line each.
+fn keptCopies(rig: *const Rig, out: []u8) ![]const u8 {
+    var lib_buf: sys.PathBuf = undefined;
+    const names = try sys.listDir(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path, .{rig.home}));
+    defer sys.freeNames(testing.allocator, names);
+    var w: std.Io.Writer = .fixed(out);
+    for (names) |name| {
+        if (!std.mem.startsWith(u8, name, ".old-0.2.0-")) continue;
+        const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path ++ "/{s}/vmlinux", .{ rig.home, name }), 64);
+        defer testing.allocator.free(text);
+        try w.print("{s}\n", .{text});
+    }
+    return w.buffered();
+}
+
+test "reinstalls whose service does not start keep the last copy that ran, and no other" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    // The service is up while the file `up` is there, and a restart brings it up when `starts` is.
+    try rig.program("systemctl", "cd '{s}' || exit 1\ncase \"$*\" in *restart*) rm -f up; if [ -e starts ]; then : > up; fi ;; *is-active*) [ -e up ] ;; esac\n", .{rig.td.path()});
+    var starts_buf: sys.PathBuf = undefined;
+    const starts = try sys.pathZ(&starts_buf, "{s}/starts", .{rig.td.path()});
+    const Step = struct { file: []const u8, starts: bool = false, recovers: bool = false, kept: []const u8 };
+    for ([_]Step{
+        .{ .file = "one", .starts = true, .kept = "" },
+        .{ .file = "two", .kept = "one\n" },
+        .{ .file = "three", .kept = "one\n" },
+        .{ .file = "four", .kept = "one\n", .recovers = true },
+        // The one before came up by itself after its install gave up on it: it is the last that ran.
+        .{ .file = "five", .kept = "four\n" },
+        .{ .file = "six", .kept = "four\n" },
+        .{ .file = "seven", .starts = true, .kept = "" },
+    }) |step| {
+        try testdir.writeFile(rig.bundle, "vmlinux", step.file);
+        if (step.starts) try testdir.writeFile(rig.td.path(), "starts", "") else try sys.unlink(starts);
+        var res = try rig.install(testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(if (step.starts) InstallOutcome.ok else .service_start_failed, res.outcome);
+        try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", step.file);
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(step.kept, try keptCopies(&rig, &out));
+        if (step.recovers) try testdir.writeFile(rig.td.path(), "up", "");
+    }
 }
 
 test "of two installs that end together, the second waits, and each file is there once" {
