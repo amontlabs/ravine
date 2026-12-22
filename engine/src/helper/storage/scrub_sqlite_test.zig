@@ -620,7 +620,7 @@ pub const Log = struct {
         return l;
     }
 
-    fn sumOf(before: [2]u32, bytes: []const u8, big: bool) [2]u32 {
+    pub fn sumOf(before: [2]u32, bytes: []const u8, big: bool) [2]u32 {
         var s = before;
         for (0..bytes.len / 4) |i| {
             const word = bytes[4 * i ..][0..4];

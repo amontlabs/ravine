@@ -208,6 +208,35 @@ fn lay(file: []u8, data: []const u8, knob: u64) void {
     }
 }
 
+/// Writes the checksums that a guest would, which knows them: SQLite and the scrub read on past what
+/// was laid.
+fn seal(file: []u8, is_log: bool) void {
+    const page: usize = make.get32(file, if (is_log) 8 else 24);
+    if (page < 512 or page > 65536) return;
+    if (is_log) {
+        const big = file[3] & 1 != 0;
+        var sum = make.Log.sumOf(.{ 0, 0 }, file[0..24], big);
+        for (sum, 0..) |v, i| make.put32(file, 24 + 4 * i, v);
+        var at: usize = 32;
+        while (at + 24 + page <= file.len) : (at += 24 + page) {
+            @memcpy(file[at + 8 ..][0..8], file[16..24]);
+            sum = make.Log.sumOf(sum, file[at..][0..8], big);
+            sum = make.Log.sumOf(sum, file[at + 24 ..][0..page], big);
+            for (sum, 0..) |v, i| make.put32(file, at + 16 + 4 * i, v);
+        }
+        return;
+    }
+    const sector: usize = make.get32(file, 20);
+    if (sector < 32 or sector > 65536) return;
+    var at = sector;
+    while (at + 8 + page <= file.len) : (at += 8 + page) {
+        var sum = make.get32(file, 12);
+        var k = page - 200;
+        while (k > 0) : (k -|= 200) sum +%= file[at + 4 + k];
+        make.put32(file, at + 4 + page, sum);
+    }
+}
+
 fn fuzzDatabase(_: void, smith: *Smith) anyerror!void {
     var buf: [2048]u8 = undefined;
     const in = take(smith, &buf);
@@ -215,7 +244,7 @@ fn fuzzDatabase(_: void, smith: *Smith) anyerror!void {
 }
 
 /// The two lowest bits of the knob pick the file the bytes land in, and whether the log or the journal
-/// is there.
+/// is there, and the fourth gives that one checksums that hold.
 fn scrubLaid(data: []const u8, knob: u64) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -224,6 +253,7 @@ fn scrubLaid(data: []const u8, knob: u64) !void {
     const beside = if (knob & 1 == 0) from.log else from.journal;
     const laid = [2][]u8{ try a.dupe(u8, from.database), try a.dupe(u8, beside) };
     lay(laid[@intCast(knob >> 1 & 1)], data, knob);
+    if (knob & 8 != 0) seal(laid[1], knob & 1 == 0);
     var held = [2]make.Memory{ try .of(a, laid[0]), try .of(a, laid[1]) };
     try scrubPair(&held, knob & 1 == 0);
     // The checksums are in the log's frames and at the end of each of the journal's pages.
@@ -287,6 +317,9 @@ test "fuzz the scrub of a database, its log and its journal" {
     try entry(&corpus, from.journal[512..1024], (512 + 520 * 2) << 8 | 3);
     try entry(&corpus, &@as([24]u8, @splat(0xFF)), 28 << 8 | 1);
     try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 4);
+    // The same bytes in a log and a journal whose checksums hold.
+    try entry(&corpus, from.database[512..1536], (32 + 536 * 3) << 8 | 10);
+    try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 15);
     // A file that leaves 8 bytes of each page free, below a log that leaves none.
     try entry(&corpus, &.{8}, 20 << 8);
     try testing.fuzz({}, fuzzDatabase, .{ .corpus = corpus.items });
