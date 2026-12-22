@@ -1547,9 +1547,32 @@ pub const Opinions = struct {
     pub fn open(dir: []const u8, process: u64) error{ NameTooLong, OpenFailed }!Opinions {
         var buf: sys.PathBuf = undefined;
         const p = sys.pathZ(&buf, "{s}/opinions.jsonl", .{dir}) catch return error.NameTooLong;
-        const fd = c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        const fd = c.open(p.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
         if (fd < 0) return error.OpenFailed;
+        cutTornLine(fd);
         return .{ .fd = fd, .process = process };
+    }
+
+    /// Takes off what follows the last whole line: a helper before this one ended, or the Mac lost
+    /// power, while it wrote. The next line would start inside it, and neither could be read.
+    fn cutTornLine(fd: Fd) void {
+        var end: u64 = @intCast(@max(c.lseek(fd, 0, c.SEEK.END), 0));
+        const size = end;
+        var buf: [4096]u8 = undefined;
+        while (end > 0) {
+            const from = end -| buf.len;
+            const n = sys.preadFull(fd, buf[0..@intCast(end - from)], from) catch return;
+            if (n != end - from) return;
+            if (std.mem.findScalarLast(u8, buf[0..n], '\n')) |nl| {
+                end = from + nl + 1;
+                break;
+            }
+            end = from;
+        }
+        if (end < size) sys.truncate(fd, end) catch |err| switch (err) {
+            // It stays as it was: a line the engine cannot read.
+            error.WriteFailed => {},
+        };
     }
 
     pub fn close(o: *Opinions) void {
@@ -2423,4 +2446,25 @@ test "opinions of a session longer than the matcher's tables are all written, on
     try testing.expectEqual(@as(u64, steps), facts);
     try testing.expectEqual(@as(u64, 1 + 2 * steps), reports);
     try testing.expect(m.report_live < 1000);
+}
+
+test "a line of the opinions cut short, as by a Mac that lost power, is taken off before the next is written" {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/opinions.jsonl", .{td.path()});
+    const whole = "{\"classifier\":\"matcher\",\"fact_index\":0}\n";
+    // A line cut, one longer than a buffer cut, a file with no whole line, and one with no cut.
+    const long: [9000]u8 = @splat('x');
+    for ([_][]const u8{ whole ++ "{\"classifier\":\"mat", whole ++ long, "{\"cl", whole, "" }, [_][]const u8{ whole, whole, "", whole, "" }) |was, kept| {
+        try sys.writeFileAtomic(td.path(), "opinions.jsonl", was);
+        var op = try Opinions.open(td.path(), 77);
+        defer op.close();
+        try testing.expect(appendLine(op.fd, whole));
+        const text = try sys.readFileAlloc(testing.allocator, path, 16384);
+        defer testing.allocator.free(text);
+        try testing.expectEqual(kept.len + whole.len, text.len);
+        try testing.expect(std.mem.startsWith(u8, text, kept));
+        try testing.expect(std.mem.endsWith(u8, text, whole));
+    }
 }
