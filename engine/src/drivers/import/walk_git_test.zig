@@ -1034,6 +1034,78 @@ test "files imported: a repository whose config places its files higher up ends 
     }
 }
 
+test "files imported: a repository's files are where Git takes its configs to say last" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const outer = try tmp.mkdir("outer");
+    try fixture.expectRun(&.{ "git", "init", "-q", outer });
+    _ = try tmp.writeFile("outer/.gitignore", "outside.txt\n");
+    const own = "[extensions]\n\tworktreeConfig = true\n";
+    const here = "[core]\n\tworktree = ..\n";
+    const above = "[core]\n\tworktree = ../..\n";
+    const T = struct {
+        config: []const u8,
+        worktree: []const u8 = "",
+        /// What the import ends at, when Git takes the files to start above.
+        line: ?struct { file: []const u8, line: usize } = null,
+    };
+    const cases = [_]T{
+        .{ .config = above ++ here },
+        .{ .config = here ++ above, .line = .{ .file = "config", .line = 4 } },
+        .{ .config = own ++ above, .worktree = here },
+        .{ .config = own ++ here, .worktree = above, .line = .{ .file = "config.worktree", .line = 2 } },
+        .{ .config = own ++ above, .worktree = "[x]\n\ty = z\n", .line = .{ .file = "config", .line = 4 } },
+        .{ .config = here, .worktree = above },
+        // Git takes it from no include, whatever the condition.
+        .{ .config = here ++ "[include]\n\tpath = above.cfg\n[includeIf \"hasconfig:remote.*.url:**\"]\n\tpath = above.cfg\n" },
+        .{ .config = above ++ "[include]\n\tpath = here.cfg\n", .line = .{ .file = "config", .line = 2 } },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "outer/r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("case {d}\n", .{i});
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        for ([_][2][]const u8{
+            .{ ".git/config", try std.mem.concat(a, u8, &.{ had, case.config }) },
+            .{ ".git/config.worktree", case.worktree },
+            .{ ".git/above.cfg", above },
+            .{ ".git/here.cfg", here },
+            .{ ".gitignore", "hidden.txt\n" },
+            .{ "hidden.txt", "ID-1." },
+            .{ "outside.txt", "ID-2." },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        try testing.expectEqual(case.line != null, try gitIgnoresFor(home, repo, "outside.txt"));
+        if (case.line) |ends| {
+            const before = if (std.mem.eql(u8, ends.file, "config")) std.mem.count(u8, had, "\n") else 0;
+            try expectStopped(repo, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{before + ends.line}), try std.fmt.allocPrint(a, "{s}/.git/{s} says", .{ rel, ends.file }), "start at " });
+            continue;
+        }
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
+    }
+    // A linked worktree goes by its repository's config only where each may have one of its own.
+    const main = try tmp.mkdir("main");
+    try fixture.expectRun(&.{ "git", "init", "-q", main });
+    try fixture.expectRun(&.{ "git", "-C", main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i" });
+    const linked = try tmp.path("main/linked");
+    try fixture.expectRun(&.{ "git", "-C", main, "worktree", "add", "-q", linked });
+    _ = try tmp.writeFile("main/.gitignore", "outside.txt\n");
+    _ = try tmp.writeFile("main/linked/outside.txt", "ID-2.");
+    try fixture.expectRun(&.{ "git", "-C", main, "config", "core.worktree", main });
+    try testing.expect(!try gitIgnoresFor(home, linked, "outside.txt"));
+    var walked = try walkTo(linked, &.{ .home = home });
+    defer walked.deinit();
+    try testing.expect(walked.holds("ID-2."));
+    try fixture.expectRun(&.{ "git", "-C", main, "config", "extensions.worktreeConfig", "true" });
+    try testing.expect(try gitIgnoresFor(home, linked, "outside.txt"));
+    try expectStopped(linked, home, &.{ "main/.git/config says", "start at " });
+}
+
 test "files imported: a condition on where a repository is may hold through a link" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();

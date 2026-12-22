@@ -1018,7 +1018,11 @@ const Settings = struct {
             var dir_buf: [sys.path_max]u8 = undefined;
             const shared = realPathOf(r.shared(), &dir_buf) orelse return stop(opts, "The path of the .git of {s} cannot be read.", .{where.top.?});
             try own.read(sys.pathZ(&buf, "{s}/config", .{shared}) catch return error.SourceUnreadable, null);
-            if (own.worktree_config) try own.read(sys.pathZ(&buf, "{s}/config.worktree", .{where.gitdir.?}) catch return error.SourceUnreadable, null);
+            const each_its_own = own.worktree_config;
+            if (each_its_own) try own.read(sys.pathZ(&buf, "{s}/config.worktree", .{where.gitdir.?}) catch return error.SourceUnreadable, null);
+            // The config a linked worktree shares says where the repository's own files are, and
+            // Git goes by it in the linked one only where each may have a config of its own.
+            if (r.common == null or each_its_own) try own.checkWorktree();
         }
 
         for ([_]*const Config{ &user, &own }) |config| {
@@ -1212,6 +1216,9 @@ const Config = struct {
     folded: bool = false,
     /// `extensions.worktreeConfig`, set in the file itself: Git follows no include for it.
     worktree_config: bool = false,
+    /// `core.worktree`, the last one set in the files themselves: Git follows no include for it
+    /// either. Its `path` is as it is written.
+    worktree: ?Named = null,
 
     /// The repository the config is read for, which conditions ask about; nothing in none.
     const Where = struct {
@@ -1223,11 +1230,17 @@ const Config = struct {
         gitdir_buf: [sys.path_max]u8 = undefined,
     };
 
-    /// A file a config names, and the line that does.
+    /// A path a config names, and the line that does.
     const Named = struct {
         path: []u8,
         config: []u8,
         line: usize,
+
+        /// `path`, which it owns from here on, named at `by`.
+        fn at(gpa: std.mem.Allocator, path: []u8, by: Asked) error{OutOfMemory}!Named {
+            errdefer gpa.free(path);
+            return .{ .path = path, .config = try gpa.dupe(u8, by.config), .line = by.line };
+        }
 
         fn asked(n: *const Named) Asked {
             return .{ .config = n.config, .line = n.line };
@@ -1240,6 +1253,7 @@ const Config = struct {
     };
 
     fn deinit(g: *Config) void {
+        if (g.worktree) |w| w.free(g.gpa);
         for (g.excludes.items) |e| e.free(g.gpa);
         g.excludes.deinit(g.gpa);
         g.known.deinit(g.gpa);
@@ -1305,20 +1319,21 @@ const Config = struct {
             } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
                 g.worktree_config = boolean(e.value) orelse true;
             } else if (is(section, "core") and is(e.key, "worktree") and g.depth == 1) {
-                try g.checkWorktree(e.value orelse continue, by);
+                const named: Named = try .at(g.gpa, try g.gpa.dupe(u8, e.value orelse continue), by);
+                if (g.worktree) |before| before.free(g.gpa);
+                g.worktree = named;
             }
         }
     }
 
-    /// Ends the walk when `core.worktree` puts the repository's files in a folder above the one that
-    /// holds its `.git`: Git then reads its patterns from there, and those between the two. The
-    /// repository a linked worktree belongs to says it for itself alone.
-    fn checkWorktree(g: *const Config, value: []const u8, by: Asked) Error!void {
+    /// Ends the walk when the `core.worktree` in force puts the repository's files in a folder above
+    /// the one that holds its `.git`: Git then reads its patterns from there, and those between the
+    /// two.
+    fn checkWorktree(g: *const Config) Error!void {
+        const by = g.worktree orelse return;
         const gitdir = g.where.gitdir orelse return;
-        const folder = std.fs.path.dirnamePosix(by.config) orelse return;
-        if (g.reach == null or !std.mem.eql(u8, folder, gitdir)) return;
         var path_buf: sys.PathBuf = undefined;
-        const path = if (value.len > 0 and value[0] == '/') value else sys.pathZ(&path_buf, "{s}/{s}", .{ gitdir, value }) catch return;
+        const path = if (by.path.len > 0 and by.path[0] == '/') by.path else sys.pathZ(&path_buf, "{s}/{s}", .{ gitdir, by.path }) catch return;
         var real_buf: [sys.path_max]u8 = undefined;
         const at = realPath(path, &real_buf) orelse return;
         const top = g.where.top orelse return;
@@ -1349,10 +1364,7 @@ const Config = struct {
     fn setExcludes(g: *Config, value: []const u8, by: Asked) Error!void {
         const optional = ":(optional)";
         const path = (try g.resolve(if (std.mem.startsWith(u8, value, optional)) value[optional.len..] else value, g.where.top, by)) orelse return;
-        const named: Named = named: {
-            errdefer g.gpa.free(path);
-            break :named .{ .path = path, .config = try g.gpa.dupe(u8, by.config), .line = by.line };
-        };
+        const named: Named = try .at(g.gpa, path, by);
         var kept = false;
         defer if (!kept) named.free(g.gpa);
         if (g.reach == null and !g.doubted) {
