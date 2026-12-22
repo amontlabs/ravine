@@ -2,6 +2,7 @@
 //! which escapes, and why the boundary searches this view).
 
 const std = @import("std");
+const scan = @import("scan.zig");
 
 pub const Options = struct {
     /// Whether line breaks, and the `data:` of an event stream's next line, are dropped. Not for
@@ -18,6 +19,53 @@ pub const Options = struct {
     /// With `hex`: each run read from its second digit, its first a byte as it is, so a value
     /// whose hex starts an odd number of digits into the run is read too.
     hex_odd: bool = false,
+    /// With `hex`, for a sink that takes `skipped()`: only the text near a pair a match may hold
+    /// is read (`Near`).
+    near: ?Near = null,
+};
+
+/// What of the view of hex a search needs. A match that counts holds a byte read from a pair of
+/// digits, and that byte and one beside it stand in a row in what is searched for. Text further
+/// than a match spans from every such byte gives no match, and the view leaves it out: the sink
+/// is told where, by `skipped()`, and no match crosses that place. Most text holds many pairs of
+/// digits (`de`, `ad`, `10`) and very few that could be part of a value.
+pub const Near = struct {
+    /// Every two bytes in a row of what is searched for.
+    pairs: *const scan.Pairs,
+    /// The most bytes of the view a match spans.
+    span: usize,
+
+    /// Where the first two digits at `from` or after it that may be part of a match start, or the
+    /// end of `text`.
+    pub fn next(near: *const Near, text: []const u8, from: usize) usize {
+        var i = from;
+        while (i + 17 <= text.len) : (i += 16) {
+            const both = Unescaper.hexLanes(text[i..][0..16].*) & Unescaper.hexLanes(text[i + 1 ..][0..16].*);
+            var hits: u16 = @bitCast(both);
+            while (hits != 0) : (hits &= hits - 1) {
+                const at = i + @ctz(hits);
+                if (near.mayMatch(text, at)) return at;
+            }
+        }
+        while (i + 1 < text.len) : (i += 1) {
+            if (near.mayMatch(text, i)) return i;
+        }
+        return text.len;
+    }
+
+    /// Whether `text[at..][0..2]` are digits whose byte, with the byte of the view before it or
+    /// after it, stands in what is searched for. Which digit of a run starts its pairs is not
+    /// known here, nor what the next piece holds: each way to read them counts.
+    fn mayMatch(near: *const Near, text: []const u8, at: usize) bool {
+        const hexByte = Unescaper.hexByte;
+        const byte = hexByte(text[at], text[at + 1]) orelse return false;
+        if (at < 2 or at + 4 > text.len) return true;
+        if (scan.hasPair(near.pairs, text[at - 1], byte)) return true;
+        if (scan.hasPair(near.pairs, byte, text[at + 2])) return true;
+        if (hexByte(text[at - 2], text[at - 1])) |before| if (scan.hasPair(near.pairs, before, byte)) return true;
+        if (hexByte(text[at + 2], text[at + 3])) |after| if (scan.hasPair(near.pairs, byte, after)) return true;
+        return false;
+    }
 };
 
 /// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
@@ -49,7 +97,12 @@ pub const Unescaper = struct {
     pub const text_per_byte = buf_len + dropped_max;
 
     pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
-        if (u.opts.hex) return u.feedHex(bytes, out);
+        if (u.opts.hex) {
+            if (@hasDecl(std.meta.Child(@TypeOf(out)), "skipped")) {
+                if (u.opts.near) |*near| return u.feedNear(near, bytes, out);
+            }
+            return u.feedHex(bytes, out);
+        }
         var i: usize = 0;
         while (i < bytes.len) {
             if (u.len == 0 and !u.line_start) {
@@ -112,19 +165,51 @@ pub const Unescaper = struct {
         u.resolve(out, true);
     }
 
+    /// Which of 16 bytes are ASCII hex digits.
+    fn hexLanes(v: @Vector(16, u8)) @Vector(16, bool) {
+        const V = @Vector(16, u8);
+        const digit = (v -% @as(V, @splat('0'))) < @as(V, @splat(10));
+        const letter = ((v | @as(V, @splat(0x20))) -% @as(V, @splat('a'))) < @as(V, @splat(6));
+        return digit | letter;
+    }
+
     /// How many bytes at the start of `b` are not ASCII hex digits.
     fn nonHexRun(b: []const u8) usize {
-        const V = @Vector(16, u8);
         var i: usize = 0;
         while (i + 16 <= b.len) : (i += 16) {
-            const v: V = b[i..][0..16].*;
-            const lower = v | @as(V, @splat(0x20));
-            const is_digit = @intFromBool(v >= @as(V, @splat('0'))) & @intFromBool(v <= @as(V, @splat('9')));
-            const is_af = @intFromBool(lower >= @as(V, @splat('a'))) & @intFromBool(lower <= @as(V, @splat('f')));
-            if (@reduce(.Or, is_digit | is_af) != 0) break;
+            if (@reduce(.Or, hexLanes(b[i..][0..16].*))) break;
         }
         while (i < b.len and !std.ascii.isHex(b[i])) : (i += 1) {}
         return i;
+    }
+
+    /// `feedHex`, of the text near a pair `near` wants alone.
+    fn feedNear(u: *Unescaper, near: *const Near, bytes: []const u8, out: anytype) void {
+        // The text that holds as many bytes of the view as a match spans, whichever digit its
+        // pairs start at. As much is read at the start and at the end of each piece: a pair cut
+        // by the pieces, or in the next one, is near both.
+        const reach = 2 * (near.span + 1);
+        if (bytes.len <= 2 * reach) return u.feedHex(bytes, out);
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const pair = near.next(bytes, at);
+            const to = @min(pair + 2, bytes.len);
+            // The view starts again after a byte that is no digit: the run a pair is in is read
+            // from its first digit.
+            var again = pair -| reach;
+            while (again > at + reach and std.ascii.isHex(bytes[again - 1])) again -= 1;
+            if (again > at + reach) {
+                u.feedHex(bytes[at..][0..reach], out);
+                out.skipped();
+                // A digit that waits for the next one is left out with what follows it.
+                u.start += u.len + (again - at - reach);
+                u.len = 0;
+                u.in_run = false;
+                at = again;
+            }
+            u.feedHex(bytes[at..to], out);
+            at = to;
+        }
     }
 
     /// `feed` for the view of hex. `buf[0]` holds a digit waiting for the one after it.

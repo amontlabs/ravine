@@ -78,6 +78,21 @@ pub const Removals = struct {
 /// A run of held content bytes: where it starts in the content, and where it lies in the buffer.
 const Extent = struct { at: u64, off: u32, len: u32 };
 
+/// What a search for `set` needs of a view of hex.
+pub fn nearOf(set: *const Set) unescape.Near {
+    return .{ .pairs = &set.table.pattern_bigrams, .span = set.holdMax() };
+}
+
+/// Forgets what `m` has under way: the bytes it is given next do not follow the last ones, and
+/// no match crosses that place.
+pub fn breakOff(m: *match.Matcher) void {
+    m.tail_len = 0;
+    m.trail_len = 0;
+    if (match.isWhole(m.set.mode)) {
+        for (m.verifiers) |*v| v.active = false;
+    }
+}
+
 pub const Redactor = struct {
     set: *const Set,
     m: match.Matcher,
@@ -196,22 +211,18 @@ pub const Redactor = struct {
             // `holdMax` boundary margins when a plain run exceeds both margins.
             const margin = f.r.set.holdMax();
             if (run.len > 2 * margin + 1) {
-                const v = f.v;
                 f.emitSlice(run[0..margin], from, dropped);
-                f.r.flushView(v);
-                const skip = run.len - (2 * margin + 1);
-                v.total += skip;
-                v.vm.total += skip;
-                v.vm.tail_len = 0;
-                v.vm.trail_len = 0;
-                if (match.isWhole(f.r.set.mode)) {
-                    for (v.vm.verifiers) |*ver| ver.active = false;
-                }
+                f.skipped();
                 const tail_off = run.len - (margin + 1);
                 f.emitSlice(run[tail_off..], from + tail_off, false);
                 return;
             }
             f.emitSlice(run, from, dropped);
+        }
+        /// The view goes on further in the content: no match holds what is left out.
+        pub fn skipped(f: *ViewFeed) void {
+            f.r.flushView(f.v);
+            breakOff(&f.v.vm);
         }
     };
 
@@ -268,8 +279,12 @@ pub const Redactor = struct {
         errdefer gpa.free(verifiers);
         const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + View.batch_len + 64);
         const maps = try gpa.alloc(ViewByte, view_count * map_len);
+        const near = nearOf(set);
         var views: [view_count]View = undefined;
-        for (&views, view_options, 0..) |*v, opts, k| v.* = View.init(set, verifiers[(1 + k) * n ..][0..n], maps[k * map_len ..][0..map_len], opts);
+        for (&views, view_options, 0..) |*v, opts, k| {
+            v.* = View.init(set, verifiers[(1 + k) * n ..][0..n], maps[k * map_len ..][0..map_len], opts);
+            if (opts.hex) v.un.opts.near = near;
+        }
         return .{
             .set = set,
             .m = match.Matcher.init(set, verifiers[0..n]),
@@ -298,9 +313,9 @@ pub const Redactor = struct {
     pub fn reset(r: *Redactor) void {
         std.crypto.secureZero(u8, r.buf[0..r.len]);
         r.m = match.Matcher.init(r.set, r.m.verifiers);
-        for (&r.views, view_options) |*v, opts| {
+        for (&r.views) |*v| {
             v.wipe();
-            v.* = View.init(r.set, v.vm.verifiers, v.map, opts);
+            v.* = View.init(r.set, v.vm.verifiers, v.map, v.un.opts);
         }
         r.nest_active = false;
         r.recent_len = 0;
@@ -781,4 +796,74 @@ test "framing made to hold content back without end is refused" {
         };
     }
     try testing.expect(failed);
+}
+
+/// Calls `check(set, text, rnd)` with texts full of hex digits, some of them a value or a part of
+/// one with some of its bytes in hex, in both modes.
+pub fn eachHexText(check: anytype) !void {
+    const value = "sk-ant-api03-R3alV4lue-9fKq27LmZx0pQwErTyUiOpAsDf";
+    const mask_: [value.len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x4e6561);
+    const rnd = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try Set.init(testing.allocator, &.{.{ .value = value, .mask = &mask_ }}, .{ .mode = mode });
+        defer set.deinit(testing.allocator);
+        for (0..400) |_| {
+            text.clearRetainingCapacity();
+            while (text.items.len < 6000) switch (rnd.uintLessThan(u8, 6)) {
+                0 => try text.appendNTimes(testing.allocator, 'z', rnd.uintLessThan(usize, 900)),
+                1 => try text.appendSlice(testing.allocator, " the added face of 1234, "),
+                2 => for (0..rnd.uintLessThan(usize, 12)) |_| try text.append(testing.allocator, "0123456789abcdefABCDEF"[rnd.uintLessThan(usize, 22)]),
+                3 => for (0..rnd.uintLessThan(usize, 300)) |_| try text.append(testing.allocator, "0123456789abcdef"[rnd.uintLessThan(usize, 16)]),
+                else => {
+                    const whole = rnd.boolean();
+                    const from = if (whole) 0 else rnd.uintLessThan(usize, value.len);
+                    const to = if (whole) value.len else from + rnd.uintAtMost(usize, value.len - from);
+                    const in_hex = rnd.uintLessThan(u8, 5);
+                    for (value[from..to]) |b| {
+                        if (rnd.uintLessThan(u8, 4) < in_hex) {
+                            try text.print(testing.allocator, "{x:0>2}", .{b});
+                        } else try text.append(testing.allocator, b);
+                    }
+                },
+            };
+            try check(&set, text.items, rnd);
+        }
+    }
+}
+
+test "the hex views remove what they remove when every byte is read" {
+    try eachHexText(struct {
+        fn check(set: *const Set, text: []const u8, rnd: std.Random) !void {
+            var outs: [2]std.ArrayList(u8) = @splat(.empty);
+            defer for (&outs) |*o| o.deinit(testing.allocator);
+            var near = try Redactor.init(testing.allocator, set, 4096);
+            defer near.deinit(testing.allocator);
+            var all = try Redactor.init(testing.allocator, set, 4096);
+            defer all.deinit(testing.allocator);
+            for (&all.views) |*v| v.un.opts.near = null;
+            var at: usize = 0;
+            while (at < text.len) {
+                const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
+                for ([_]*Redactor{ &near, &all }, &outs) |r, *out| {
+                    try r.content(text[at..][0..n]);
+                    try out.appendSlice(testing.allocator, r.ready());
+                    r.consume(r.ready().len);
+                }
+                at += n;
+                // What is held back is the same too: no byte goes on sooner or later.
+                try testing.expectEqualStrings(outs[1].items, outs[0].items);
+            }
+            for ([_]*Redactor{ &near, &all }, &outs) |r, *out| {
+                r.finish();
+                try out.appendSlice(testing.allocator, r.ready());
+                r.consume(r.ready().len);
+            }
+            try testing.expectEqualStrings(outs[1].items, outs[0].items);
+            try testing.expectEqualDeep(all.removals.slice(), near.removals.slice());
+            try testing.expectEqual(all.removals.more, near.removals.more);
+        }
+    }.check);
 }

@@ -58,7 +58,9 @@ pub const Detector = struct {
     found_any: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, set: *const match.Set, opts: Options) error{OutOfMemory}!Detector {
-        return .{ .un = .{ .opts = opts }, .det = try redact.Detector.init(gpa, set) };
+        var all = opts;
+        if (opts.hex) all.near = redact.nearOf(set);
+        return .{ .un = .{ .opts = all }, .det = try redact.Detector.init(gpa, set) };
     }
 
     pub fn deinit(d: *Detector, gpa: std.mem.Allocator) void {
@@ -130,6 +132,12 @@ pub const Detector = struct {
             rest = rest[n..];
             if (d.batch_len == d.batch.len) d.flush();
         }
+    }
+
+    /// The view goes on further in the text: no match holds what is left out.
+    pub fn skipped(d: *Detector) void {
+        d.flush();
+        redact.breakOff(&d.det.m);
     }
 
     fn flush(d: *Detector) void {
@@ -326,30 +334,16 @@ const InPlace = struct {
 };
 
 /// The searches of text held whole, in the order that keeps it readable: the escape and hex views
-/// first (skipped when a single-pass trigger pre-check shows they cannot decode anything), then
-/// the bytes as they are.
+/// first, each only when the text holds something it could decode, then the bytes as they are.
 pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
     if (text.len == 0) return;
-    var has_esc = false;
-    var has_hex_pair = false;
-    var prev_hex = false;
-    for (text) |ch| {
+    const has_esc = for (text) |ch| {
         switch (ch) {
-            '%', '\\', '&', 0 => {
-                has_esc = true;
-                prev_hex = false;
-            },
-            '\r', '\n' => {
-                if (opts.lines) has_esc = true;
-                prev_hex = false;
-            },
-            '0'...'9', 'a'...'f', 'A'...'F' => {
-                if (prev_hex) has_hex_pair = true;
-                prev_hex = true;
-            },
-            else => prev_hex = false,
+            '%', '\\', '&', 0 => break true,
+            '\r', '\n' => if (opts.lines) break true,
+            else => {},
         }
-    }
+    } else false;
     if (has_esc) {
         var one = opts;
         one.nest = false;
@@ -360,7 +354,7 @@ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, remo
             _ = try redactWholeRun(gpa, set, text, removals, two);
         }
     }
-    if (has_hex_pair) {
+    if (redact.nearOf(set).next(text, 0) < text.len) {
         var hex = opts;
         hex.hex = true;
         _ = try redactWholeRun(gpa, set, text, removals, hex);
@@ -474,3 +468,45 @@ const Collect = struct {
         };
     }
 };
+
+test "the hex detectors find what they find when every byte is read" {
+    try redact.eachHexText(struct {
+        fn check(set: *const match.Set, text: []const u8, rnd: std.Random) !void {
+            for ([_]bool{ false, true }) |odd| {
+                var near = try Detector.init(testing.allocator, set, .{ .hex = true, .hex_odd = odd });
+                defer near.deinit(testing.allocator);
+                var all = try Detector.init(testing.allocator, set, .{ .hex = true, .hex_odd = odd });
+                defer all.deinit(testing.allocator);
+                all.un.opts.near = null;
+                var at: usize = 0;
+                while (at < text.len) {
+                    const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
+                    near.feed(text[at..][0..n]);
+                    all.feed(text[at..][0..n]);
+                    at += n;
+                    try testing.expectEqual(all.pending(), near.pending());
+                    try testing.expectEqual(all.found_escaped, near.found_escaped);
+                }
+                near.finish();
+                all.finish();
+                try testing.expectEqual(all.found_escaped, near.found_escaped);
+            }
+        }
+    }.check);
+}
+
+test "text held whole is left out of the hex views only when they find nothing in it" {
+    try redact.eachHexText(struct {
+        fn check(set: *const match.Set, text: []const u8, rnd: std.Random) !void {
+            const at = rnd.uintLessThan(usize, text.len);
+            const some = text[at..][0..@min(text.len - at, 1 + rnd.uintLessThan(usize, 600))];
+            if (redact.nearOf(set).next(some, 0) < some.len) return;
+            const copy = try testing.allocator.dupe(u8, some);
+            defer testing.allocator.free(copy);
+            var removals: redact.Removals = .{};
+            _ = try redactWholeRun(testing.allocator, set, copy, &removals, .{ .hex = true });
+            _ = try redactWholeRun(testing.allocator, set, copy, &removals, .{ .hex = true, .hex_odd = true });
+            try testing.expectEqualStrings(some, copy);
+        }
+    }.check);
+}

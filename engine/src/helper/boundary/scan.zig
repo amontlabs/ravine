@@ -1,8 +1,10 @@
 //! Finds, in a stream of bytes, every window of `w` bytes that is one of a set of windows.
 //!
-//! The set is cut from patterns: every window of each pattern, or only its first. Each position
-//! of the haystack costs one multiply and one bit test, on the window's last four bytes. A set
-//! bit is checked against the windows themselves, so a wrong hit costs time and is never reported.
+//! The set is cut from patterns: every window of each pattern, or only its first. Two bytes in a
+//! row that stand in no window rule out every window over them, so most of the haystack is
+//! stepped over. A window whose last two bytes stand in one is held against a filter over its
+//! last eight, and then against the windows themselves: a wrong hit costs time and is never
+//! reported.
 //! The table is built once, when the secrets of a host are known, and is read-only afterwards.
 
 const std = @import("std");
@@ -26,15 +28,31 @@ pub const Which = enum {
     first_window,
 };
 
+/// A set of two bytes in a row: bit `b0 | (b1 << 8)` for `b0` then `b1`.
+pub const Pairs = [1024]u64;
+
+pub fn hasPair(pairs: *const Pairs, b0: u8, b1: u8) bool {
+    const bg = @as(u16, b0) | (@as(u16, b1) << 8);
+    return (pairs[bg >> 6] >> @intCast(bg & 63)) & 1 != 0;
+}
+
+fn addPairs(pairs: *Pairs, text: []const u8) void {
+    for (text[0 .. text.len - 1], text[1..]) |b0, b1| {
+        const bg = @as(u16, b0) | (@as(u16, b1) << 8);
+        pairs[bg >> 6] |= @as(u64, 1) << @intCast(bg & 63);
+    }
+}
+
 pub const Table = struct {
     w: u8,
     grams: []Gram,
     /// Open addressing over the hash of a window: gram index + 1, or 0.
     slots: []u32,
-    /// L1-resident 8 KiB bigram bitset: bit `(b0 | (b1 << 8))` is set iff `(b0, b1)` appears
-    /// at any adjacent position inside any indexed window. A missing bigram at `(i - 1, i)` lets
-    /// `scan` skip `w - 1` bytes losslessly.
-    bigrams: [1024]u64,
+    /// Every two bytes in a row of any indexed window. Two that are not in it lie in no window,
+    /// which lets `scan` skip `w - 1` bytes.
+    bigrams: Pairs,
+    /// The same for every pattern whole: in `first_window`, `bigrams` holds their starts alone.
+    pattern_bigrams: Pairs,
     /// Two-bit bloom filter over the last 8 bytes of each window.
     filter: []u64,
     filter_shift: u6,
@@ -70,11 +88,13 @@ pub const Table = struct {
             .grams = grams,
             .slots = slots,
             .bigrams = @splat(0),
+            .pattern_bigrams = @splat(0),
             .filter = filter,
             .filter_shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, filter_bits)),
         };
         var n: u32 = 0;
         for (patterns, 0..) |p, pi| {
+            addPairs(&t.pattern_bigrams, p);
             const last = switch (which) {
                 .every_window => p.len - w,
                 .first_window => 0,
@@ -94,6 +114,7 @@ pub const Table = struct {
     pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
         std.crypto.secureZero(Gram, t.grams);
         std.crypto.secureZero(u64, &t.bigrams);
+        std.crypto.secureZero(u64, &t.pattern_bigrams);
         std.crypto.secureZero(u64, t.filter);
         gpa.free(t.grams);
         gpa.free(t.slots);
@@ -116,11 +137,7 @@ pub const Table = struct {
     fn insert(t: *Table, index: u32) void {
         const g = &t.grams[index];
         const window = g.bytes[0..t.w];
-        var k: usize = 0;
-        while (k + 1 < t.w) : (k += 1) {
-            const bg = std.mem.readInt(u16, window[k..][0..2], .little);
-            t.bigrams[bg >> 6] |= @as(u64, 1) << @intCast(bg & 63);
-        }
+        addPairs(&t.bigrams, window);
         const f1, const f2 = t.filterHashes(std.mem.readInt(u64, window[t.w - 8 ..][0..8], .little));
         t.filter[f1 >> 6] |= @as(u64, 1) << @intCast(f1 & 63);
         t.filter[f2 >> 6] |= @as(u64, 1) << @intCast(f2 & 63);
