@@ -474,6 +474,27 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('closes the chapter menu when the keyboard leaves it, and not for a press that only drops focus', () => {
+    const { controller } = setup();
+    const q = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    controller.play();
+    const button = q('[data-stage-chapter-btn]');
+    const menu = q('[data-stage-chapter-menu]');
+    button.click();
+    // Shift+Tab goes back to the menu's own button.
+    button.focus();
+    expect(menu.hidden).toBe(false);
+    // Safari drops focus on a press on a button, the menu's own included, before the click arrives.
+    button.blur();
+    expect(menu.hidden).toBe(false);
+    q('.stage-chapter-item').focus();
+    q('[data-stage-transcript-btn]').focus();
+    expect(menu.hidden).toBe(true);
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(q('[data-stage-transcript-btn]'));
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

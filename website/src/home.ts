@@ -1387,6 +1387,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   });
 
+  // Tab leaves the menu: it closes behind the keyboard. A press is for onDocPointerDown and the button: Safari
+  // takes focus from the menu without giving it to what was pressed.
+  chapterWrap?.addEventListener('focusout', (event) => {
+    if (event.relatedTarget && !chapterWrap.contains(event.relatedTarget as Node)) closeChapterMenu();
+  });
+
   const onDocPointerDown = (event: PointerEvent) => {
     if (chapterMenuOpen && chapterWrap && !chapterWrap.contains(event.target as Node)) {
       closeChapterMenu();
