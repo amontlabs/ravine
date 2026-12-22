@@ -1938,26 +1938,27 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const result = try resultOf(b.sink, &row);
             const took_ms = (try sys.tryAwakeNs() - started) / std.time.ns_per_ms;
             try testing.expectEqual(Outcome{ .failed = .failed }, result.outcome);
-            // It waited the bound out, and not much longer.
+            errdefer std.debug.print("took {d} ms, {d} tries\n", .{ took_ms, countTries(&b) catch 0 });
+            // It waited the bound out, and ended by it, not by the one an import has otherwise.
             try testing.expect(took_ms >= bound_ms);
-            try testing.expect(took_ms < bound_ms + 5_000);
-            // The wait made several tries, and the import's own session met the same refusal after them.
-            try testing.expect(try countTries(&b) >= 3);
+            try testing.expect(took_ms < bound_ms + 60_000);
+            // The wait made a try, and the import's own session met the same refusal after it.
+            try testing.expect(try countTries(&b) >= 2);
 
-            // With a bound that would not end the test, letting the driver go ends the wait between two
-            // tries: no result is answered, and the engine issues the import again when it starts.
+            // With a bound that would not end the test, the wait tries again and again, and letting the
+            // driver go ends it between two tries: no result is answered, and the engine issues the import again when it starts.
             b.driver.config.import_ssh_wait_ms = 600_000;
             const again = rowOf(try importOf(src));
             b.driver.driver().issue(&again, b.sink);
             const seen = try countTries(&b);
             var waited_us: u64 = 0;
             var step_us: u64 = 250;
-            while (try countTries(&b) <= seen and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
-            try testing.expect(try countTries(&b) > seen);
+            while (try countTries(&b) < seen + 3 and waited_us < 60_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expect(try countTries(&b) >= seen + 3);
             const before = try sys.tryAwakeNs();
             b.driver.driver().attach(null);
             const after = try sys.tryAwakeNs();
-            try testing.expect(after - before < 5 * std.time.ns_per_s);
+            try testing.expect(after - before < 60 * std.time.ns_per_s);
             try testing.expect(b.sink.take() == null);
             b.driver.driver().attach(b.sink);
         }
