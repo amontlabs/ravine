@@ -3723,6 +3723,70 @@ test "a file removed and another made in one commit with its inode are told as t
     }
 }
 
+test "each of two files of one inode, one removed and one made in one commit, is held against its own reports" {
+    // `rm a; touch b` and an editor's save over `a`; then the same with the making hidden.
+    for ([_][]const u8{ "b", "a" }) |name| for ([_]bool{ false, true }) |hidden| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        image.removeEntry(r.logical, image.root_block, "a");
+        image.writeInode(r.logical, 11, 0x8180, 3, 1, 41, 1, 2);
+        try image.addEntry(r.logical, image.root_block, 11, name, 1);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+
+        const m = try testing.allocator.create(matcher.Matcher);
+        defer testing.allocator.destroy(m);
+        try m.init(obs.dev, 0, 7);
+        try m.procs.launch(1, "A", "value");
+        const old: types.FileKey = .{ .dev = obs.dev, .ino = 11, .gen = 1 };
+        const new: types.FileKey = .{ .dev = obs.dev, .ino = 11, .gen = 2 };
+        const tid = for (r.rec.events.items) |e| switch (e) {
+            .commit => |t| break t,
+            .fact, .gap => {},
+        } else return error.NoCommit;
+        const said = [_]types.Body{
+            .{ .fork = .{ .child = 100 } },
+            .{ .exec = .{ .argv = try .of("/x/ravine-run\x00--token\x00value\x00A\x00") } },
+            .{ .name = .{ .op = .unlink, .file = old, .tid = tid, .entry = .{ .parent = 2, .name = try .of("a") } } },
+            .{ .name = .{ .op = .create, .file = new, .tid = tid, .entry = .{ .parent = 2, .name = try .of(name) } } },
+            .{ .write = .{ .file = new, .tid = tid } },
+        };
+        const reports: []const types.Body = if (hidden) said[0..3] else &said;
+        for (reports, 0..) |body, n| try m.report(.{ .count = 0, .n = n, .pser = if (n == 0) 1 else 100, .body = body });
+        try m.drained(0, reports.len);
+        var facts: std.ArrayList(types.FileFact) = .empty;
+        defer facts.deinit(testing.allocator);
+        for (r.rec.events.items) |e| switch (e) {
+            .fact => |f| {
+                try facts.append(testing.allocator, f.fact);
+                try m.fact(0, f.commit, facts.items.len, &f.fact);
+            },
+            .commit => |t| try m.applied(0, t),
+            .gap => return error.Gap,
+        };
+        try m.flush(0, reports.len, null, tid);
+        try m.delivered(0, tid);
+        _ = try m.decide();
+        var makings: u32 = 0;
+        for (facts.items, 0..) |*f, i| {
+            const file = f.file orelse continue;
+            if (file.ino != 11) continue;
+            const of_new = file.gen == 2;
+            if (of_new) makings += 1;
+            const want: types.FactOpinion = if (of_new and hidden) .{ .unattributed = .no_report } else .{ .matched = 1 };
+            try testing.expectEqual(want, m.ofFact(i).?);
+        }
+        try testing.expect(makings >= 2);
+        for (2..reports.len) |k| try testing.expectEqual(types.ReportOpinion.matched, m.ofReport(k).?);
+    };
+}
+
 test "a file that is made is told as made before what it holds" {
     const r = try Rig.init(64, true);
     defer r.deinit();
