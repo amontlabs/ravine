@@ -1308,7 +1308,7 @@ private struct HeldRequestRow: View {
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(DesignCopy.Asks.title): \(heldHost) from \(name)")
-        .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
+        .help(AskAnswers.whole(row, from: heldHost) + (row.isServiceCall ? "\n\(DesignCopy.Asks.serviceOnceOnly)" : ""))
     }
 
     private func amberTag(_ text: String) -> some View {
@@ -1340,6 +1340,12 @@ private struct HeldRequestRow: View {
 /// when the tool's kind is masked or one no rule can name, it refuses every tool on the host, and
 /// says so (`AskDenyScope`).
 enum AskAnswers {
+    /// The whole of what is held on `host`, to read before it is allowed: the row cuts what does not
+    /// fit its width.
+    static func whole(_ row: AskLineRow, from host: String) -> String {
+        row.port != 0 ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(row.path)"
+    }
+
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
         // A held call to a service is answered once: Allow once or Deny, never a rule.
         if row.isServiceCall {

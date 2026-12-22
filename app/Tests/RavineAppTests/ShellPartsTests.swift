@@ -85,4 +85,19 @@ import Testing
         #expect(PeerSwitcherLayer.othersWaiting(in: h.store, excluding: shown) == 1)
         await h.stop()
     }
+
+    /// The row cuts a long path to the width it has: the whole request is there to read before it
+    /// is allowed.
+    @Test func aHeldRequestCanBeReadWhole() async throws {
+        let h = Harness()
+        try await h.start()
+        let id = try await h.setUpComputer("api", mode: .limited)
+        let path = "/v1/" + String(repeating: "a", count: 400) + "?delete=all"
+        _ = h.engine.holdRequest(id, host: "api.example.com", method: "DELETE", path: path)
+        _ = h.engine.holdRequest(id, host: "db.example.com", port: 5432)
+        try await h.eventually("two held") { h.store.heldRequests == [id: 2] }
+        let rows = try #require(h.store.projection?.askLines)
+        #expect(rows.map { AskAnswers.whole($0, from: $0.host) } == ["DELETE api.example.com\(path)", "db.example.com, connection :5432"])
+        await h.stop()
+    }
 }
