@@ -7,15 +7,44 @@ struct ServedEngine: Equatable, Sendable {
     let version: String
     let protocolVersion: UInt16?
 
-    /// Prints the version between two markers, or nothing between them when no service is set up.
+    /// Prints the version between two markers, or nothing between them when no service is set up or
+    /// it does not say which engine it starts. The engine is the one program named `ravine-engine`
+    /// of `ExecStart`: `nice`, `env`, `systemd-run` and the like stand before it, and a `ravine`
+    /// beside one of them is of no engine. A program of another name can start any.
     static let script = """
         {
-          exe=$(systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null | sed -n 's/^{ path=\\([^;]*[^; ]\\) ;.*/\\1/p' | head -n 1)
-          printf 'RAVINE_SERVED_BEGIN\\n'
-          case "$exe" in
-            /*) printf 'version=%s\\n' "$("${exe%/*}/ravine" --version 2>/dev/null </dev/null | head -n 1)" ;;
-          esac
-          printf 'RAVINE_SERVED_END\\n'
+          set -f
+          systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null | {
+            engine=""
+            several=""
+            named() {
+              if [ -z "$engine" ]; then engine="$1"; elif [ "$engine" != "$1" ]; then several=1; fi
+            }
+            while IFS= read -r line; do
+              program=${line#*path=}
+              program=${program%% ;*}
+              case "$program" in
+                /*/ravine-engine) named "$program"; continue ;;
+              esac
+              words=${line#*argv\\[\\]=}
+              for word in ${words%% ; ignore_errors=*}; do
+                case "$word" in
+                  /*/ravine-engine) named "$word" ;;
+                esac
+              done
+            done
+            printf 'RAVINE_SERVED_BEGIN\\n'
+            if [ -n "$engine" ] && [ -z "$several" ]; then
+              real=$(readlink -f "$engine" 2>/dev/null || true)
+              case "${real:-$engine}" in
+                /*/ravine-engine)
+                  real=${real:-$engine}
+                  printf 'version=%s\\n' "$("${real%/*}/ravine" --version 2>/dev/null </dev/null | head -n 1)"
+                  ;;
+              esac
+            fi
+            printf 'RAVINE_SERVED_END\\n'
+          }
           exit 0
         }
 
