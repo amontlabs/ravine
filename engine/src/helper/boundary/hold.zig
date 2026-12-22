@@ -835,15 +835,16 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         const late = t.lateFor(w.fp.key);
+        // A late yes is spent by a rule that decides its request: an allow lets this copy through
+        // anyway, and a deny uses the yes up (`hold-sentence`).
         if (action) |a| switch (a) {
-            .allow, .deny => {
-                // An allow lets this copy through and a deny uses any late yes up (`hold-sentence`).
+            .allow => {
                 if (late) |i| try t.spendLateAt(i);
-                return switch (a) {
-                    .allow => .{ .go = null },
-                    .deny => .{ .refuse = .rule },
-                    .hold => .{ .go = null },
-                };
+                return .{ .go = null };
+            },
+            .deny => {
+                if (late) |i| try t.spendLateAt(i);
+                return .{ .refuse = .rule };
             },
             .hold => {},
         };
@@ -1027,12 +1028,9 @@ pub const Table = struct {
         t.dropGoing(y);
     }
 
+    /// Takes `y` out of `going`, unless a deny spent it or it was given back already.
     fn dropGoing(t: *Table, y: Yes) void {
-        if (t.findGoing(y.key, y.gen)) |i| {
-            _ = t.going.orderedRemove(i);
-        } else {
-            // Spent by a deny, or given back already.
-        }
+        if (t.findGoing(y.key, y.gen)) |i| _ = t.going.orderedRemove(i);
     }
 
     // --- your answers, and the rules
