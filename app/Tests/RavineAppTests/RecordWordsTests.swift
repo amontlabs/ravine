@@ -351,8 +351,18 @@ import Testing
             "id": 7, "request": 1, "side": "reply", "documents": 5, "not_read": 2, "lone_utf16_halves": 0,
         ], seq: 2, outside: "boundary")
         let requests = try #require(Self.conversations([Self.call("tokens.output=20", seq: 1), unread]).first).requests
-        #expect(requests.map(\.notRead) == [true])
-        #expect(Self.conversations([Self.call("tokens.output=20", seq: 1)]).first?.requests.map(\.notRead) == [false])
+        #expect(requests.map(\.unread) == ["not read in full"])
+        #expect(Self.conversations([Self.call("tokens.output=20", seq: 1)]).first?.requests.map(\.unread) == [nil])
+        // One read whole, that two readers can read differently, says that, in the Record lens's words.
+        func halves(_ notRead: Int, seq: UInt64) -> RecordLine {
+            Self.line("model_call", [
+                "id": 7, "request": 1, "side": "reply", "documents": 5, "not_read": notRead, "lone_utf16_halves": 1,
+            ], seq: seq, outside: "boundary")
+        }
+        let whole = halves(0, seq: 2)
+        #expect(Self.conversations([whole]).first?.requests.map(\.unread) == ["holds text that two readers can read differently"])
+        #expect(Self.shown(whole).hasPrefix("holds text that two readers can read differently"))
+        #expect(Self.conversations([halves(2, seq: 1), whole]).first?.requests.map(\.unread) == ["not read in full"], "the worse of the two stays")
     }
 
     /// Where a format names its model in the path, the boundary writes it as a field of the line.

@@ -434,8 +434,9 @@ struct TrafficRequestEntry: Identifiable {
     var tokensIn: UInt64? = nil
     var tokensOut: UInt64? = nil
     var status: String? = nil
-    /// Ravine could not read all of the request or of the reply, or two readers can read it differently.
-    var notRead = false
+    /// What stands out of how the request or the reply was read, in the words of the Record lens: that
+    /// Ravine could not read all of it, before that two readers can read it differently.
+    var unread: String? = nil
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -519,7 +520,9 @@ struct TrafficConversation: Identifiable {
             if let p = TrafficFactParser.provider(in: f) { requests[at].provider = p }
             if let ti = TrafficFactParser.tokensIn(in: f) { requests[at].tokensIn = ti }
             if let to = TrafficFactParser.tokensOut(in: f) { requests[at].tokensOut = to }
-            if ModelFactWords.saysNotRead(line) { requests[at].notRead = true }
+            if let unread = ModelFactWords.unread(line), requests[at].unread != ModelFactWords.notReadInFull {
+                requests[at].unread = unread
+            }
             if let st = f["status"] { requests[at].status = WorkspaceRecordText.scalar(st) }
             if side == "request" || (side.isEmpty && f["status"] == nil) {
                 // The first line of a side is where it begins.
@@ -700,8 +703,8 @@ private struct TrafficRequestRowView: View {
                         .font(RavineFonts.font(size: 12.5))
                         .foregroundStyle(palette.ink3)
                 }
-                if request.notRead {
-                    Text(" · not read in full")
+                if let unread = request.unread {
+                    Text(verbatim: " · \(unread)")
                         .font(RavineFonts.font(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.carmine)
                 }
@@ -730,7 +733,7 @@ private struct TrafficRequestRowView: View {
         .onTapGesture(count: 1) { onSelect() }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls\(request.notRead ? ", not read in full" : "")")
+        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls\(request.unread.map { ", \($0)" } ?? "")")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

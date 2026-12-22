@@ -170,7 +170,7 @@ enum WorkspaceRecordText {
                 return true
             }
         }
-        if line.fields["denied"]?.boolValue == true || ModelFactWords.saysNotRead(line) { return true }
+        if line.fields["denied"]?.boolValue == true || ModelFactWords.unread(line) != nil { return true }
         if let status = line.fields["status"]?.stringValue?.lowercased(), ["denied", "failed", "refused", "error"].contains(status) {
             return true
         }

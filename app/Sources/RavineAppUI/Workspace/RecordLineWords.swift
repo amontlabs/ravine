@@ -379,17 +379,21 @@ enum ModelFactWords {
         if let parts = f["not_read"]?.whole, parts > 0 {
             return "not read in full: \(WorkbenchFormat.number(parts)) \(parts == 1 ? "part" : "parts") of the reply Ravine could not read"
         }
-        if let halves = f["lone_utf16_halves"]?.whole, halves > 0 { return "holds text that two readers can read differently" }
+        if let halves = f["lone_utf16_halves"]?.whole, halves > 0 { return "\(twoReaders)" }
         if let header = f["header"]?.stringValue, let value = f["value"]?.stringValue { return "\(name: header): \(name: value)" }
         return nil
     }
 
-    /// Whether the line says that Ravine did not read all of a call, or that another reader can read
-    /// it differently.
-    static func saysNotRead(_ line: RecordLine) -> Bool {
-        guard line.is == .fact, line.kind == .modelCall else { return false }
+    static let notReadInFull = "not read in full"
+    static let twoReaders = "holds text that two readers can read differently"
+
+    /// What stands out of how a call was read: that Ravine did not read all of it, or that another
+    /// reader can read it differently. Nil for every other line.
+    static func unread(_ line: RecordLine) -> String? {
+        guard line.is == .fact, line.kind == .modelCall else { return nil }
         let f = line.fields
-        return f["not_read"]?.boolValue == true || (f["not_read"]?.whole ?? 0) > 0 || (f["lone_utf16_halves"]?.whole ?? 0) > 0
+        if f["not_read"]?.boolValue == true || (f["not_read"]?.whole ?? 0) > 0 { return notReadInFull }
+        return (f["lone_utf16_halves"]?.whole ?? 0) > 0 ? twoReaders : nil
     }
 
     /// `calls bash`, `the provider runs web_search`, or `offers bash`.
