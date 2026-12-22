@@ -428,10 +428,13 @@ const Missing = struct {
     }
 };
 
+/// What only a line that says lines are missing (`Missing`) holds, as JSON.
+pub const mended_mark = "\"named\":{";
+
 /// What `line` says of a record mended before it, if it is a line that says lines are missing
 /// (`Missing`): the first of them, and the hash of the line the head named then.
 fn mendedFrom(arena: std.mem.Allocator, line: *const Line) error{OutOfMemory}!?struct { first: u64, hash: [32]u8 } {
-    if (line.is_report or !std.mem.eql(u8, line.kind_name, "gap") or std.mem.indexOf(u8, line.bytes, "\"named\":{") == null) return null;
+    if (line.is_report or !std.mem.eql(u8, line.kind_name, "gap") or std.mem.indexOf(u8, line.bytes, mended_mark) == null) return null;
     const Said = struct { first_line: u64, named: struct { hash: []const u8 } };
     const said = std.json.parseFromSliceLeaky(Said, arena, line.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -509,6 +512,8 @@ pub const Scope = struct {
     /// A fault planted for the loop's simulator, to show it catches it: a failed flush is
     /// forgotten, its lines kept as if the next one covered them. Never set in the engine.
     forgets_failed_flush: bool = false,
+    /// Another: the head is written with no flush of the lines it names. Never set in the engine.
+    skips_flush: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
     /// The buffers a line is made in. With them a line's write allocates nothing: the engine
@@ -1286,7 +1291,7 @@ pub const Scope = struct {
         self.openSegment() catch |err| switch (err) {
             error.WriteFailed, error.NameTooLong => return error.WriteFailed,
         };
-        try self.ops.flush(self.fd);
+        if (!self.skips_flush) try self.ops.flush(self.fd);
         self.flushes += 1;
         self.settled = true;
         self.setMark();
