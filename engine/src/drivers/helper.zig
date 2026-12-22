@@ -2284,6 +2284,8 @@ pub const HelperDriver = struct {
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
                 .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.deliverUnasked(id, null, r),
+                // The answer to a command that is not asked here.
+                .preview_opened => return .lost,
             }
         }
     }
@@ -2314,7 +2316,7 @@ pub const HelperDriver = struct {
                 if (locked_w) |w| w.listeners = seen else self.keepListeners(&seen);
                 break :blk .{ .listeners_seen = seen };
             },
-            .ok, .err, .status => return,
+            .ok, .err, .status, .preview_opened => return,
         };
         sink.observe(observation) catch |err| switch (err) {
             error.Full => self.dropEvent(),
@@ -3141,7 +3143,7 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
             .fingerprint = control.keyOf(e.fingerprint) orelse return null,
             .how = std.meta.stringToEnum(core.input.HoldEnd, e.how) orelse return null,
         } },
-        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault, .listeners => return null,
+        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault, .listeners, .preview_opened => return null,
     }
 }
 

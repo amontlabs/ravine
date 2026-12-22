@@ -25,7 +25,7 @@ fn replyKind(r: control.Reply) ?Want {
             .failed => .failed,
             .frame_too_long => null,
         },
-        .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => null,
+        .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners, .preview_opened => null,
     };
 }
 
@@ -37,6 +37,45 @@ pub fn expectAnswer(path: []const u8, cmd: control.Command, want: Want) !void {
     try cl.send(cmd);
     const got = replyKind(try cl.next()) orelse return error.UnexpectedReply;
     if (got != want) return error.ContractAnswerWrong;
+}
+
+/// Asks for keyed preview `id` on a connection of its own, and returns the key it is answered
+/// with; null when it is refused.
+fn openKeyed(path: []const u8, id: u64, host_port: u16, gen: u64) !?[64]u8 {
+    var cl: control.Client = undefined;
+    try cl.open(path, sys.geteuid(), 5000);
+    defer cl.close();
+    try cl.send(.{ .open_keyed_preview = .{ .port_id = id, .host_port = host_port, .helper_gen = gen } });
+    switch (try cl.next()) {
+        .preview_opened => |p| {
+            if (control.keyOf(p.key) == null) return error.ContractAnswerWrong;
+            return p.key[0..64].*;
+        },
+        .err => |e| switch (e.code) {
+            .refused => return null,
+            .bad_command, .failed, .frame_too_long => return error.ContractAnswerWrong,
+        },
+        .ok, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => return error.ContractAnswerWrong,
+    }
+}
+
+const Keyed = struct { id: u64, host_port: u16, key: [64]u8 };
+
+/// Opens a keyed preview at a port of the Mac nobody holds, under the first of the ids from `id`
+/// that is not refused: another program may take a port first.
+fn openKeyedSomewhere(path: []const u8, id: u64, gen: u64) !Keyed {
+    for (0..8) |n| {
+        const port = try anyPort();
+        const key = try openKeyed(path, id + n, port, gen) orelse continue;
+        return .{ .id = id + n, .host_port = port, .key = key };
+    }
+    return error.ContractAnswerWrong;
+}
+
+fn anyPort() !u16 {
+    var rnd: [2]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    return 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
 }
 
 /// Sends the raw `frame` on a connection of its own and fails unless the helper answers
@@ -110,9 +149,7 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .apply_policy = .{ .epoch = 50, .mode = .limited } }, .failed);
     if (try policyEpoch(path) != 50) return error.ContractAnswerWrong;
     // A sign-in port opens once, on a link that parses, on a port of its own.
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
     try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .ok);
@@ -129,6 +166,21 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .close_port = .{ .port_id = 46 } }, .ok);
     try expectAnswer(path, .{ .open_forward = .{ .port_id = 46, .guest_port = 3000, .host_port = 49152, .helper_gen = gen } }, .refused);
     try expectAnswer(path, .{ .open_preview = .{ .port_id = 46, .host_port = 49152, .helper_gen = gen } }, .refused);
+    try expectAnswer(path, .{ .open_keyed_preview = .{ .port_id = 44, .host_port = 0, .helper_gen = gen } }, .bad_command);
+    try expectAnswer(path, .{ .open_keyed_preview = .{ .port_id = 47, .host_port = 49152, .helper_gen = gen + 1 } }, .refused);
+    try expectAnswer(path, .{ .open_keyed_preview = .{ .port_id = 46, .host_port = 49152, .helper_gen = gen } }, .refused);
+    // A keyed preview is answered with its key: the same one each time it is asked while it is
+    // open, never as a preview with no key, and another one once it was closed and one is opened
+    // again.
+    const preview = try openKeyedSomewhere(path, 50, gen);
+    const same = try openKeyed(path, preview.id, preview.host_port, gen) orelse return error.ContractAnswerWrong;
+    if (!std.mem.eql(u8, &preview.key, &same)) return error.ContractAnswerWrong;
+    try expectAnswer(path, .{ .open_preview = .{ .port_id = preview.id, .host_port = preview.host_port, .helper_gen = gen } }, .refused);
+    try expectAnswer(path, .{ .close_port = .{ .port_id = preview.id } }, .ok);
+    if (try openKeyed(path, preview.id, preview.host_port, gen) != null) return error.ContractAnswerWrong;
+    const next = try openKeyedSomewhere(path, 60, gen);
+    if (std.mem.eql(u8, &preview.key, &next.key)) return error.ContractAnswerWrong;
+    try expectAnswer(path, .{ .close_port = .{ .port_id = next.id } }, .ok);
     // A fork of a checkpoint never taken forks nothing.
     try expectAnswer(path, .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/c-00000000000f0e09" } }, .refused);
 }
@@ -137,9 +189,7 @@ pub fn probe(path: []const u8) !void {
 /// opens and closes a sign-in port, which it takes before it looks at its state, and refuses to
 /// pause a machine that is gone.
 pub fn probeStopped(path: []const u8) !void {
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
     try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .ok);
