@@ -409,6 +409,8 @@ const Fake = struct {
     /// It keeps its answer to the monitor's next `status`, as it is then, or to the next resume,
     /// which it carries out, until `sendHeld`.
     holds_status: bool = false,
+    /// It is from before `status_why`: it refuses it, and its `status` says nothing of a fault.
+    says_no_why: bool = false,
     holds_resume: bool = false,
     held_fd: ?sys.Fd = null,
     held_line: [256]u8 = undefined,
@@ -757,6 +759,17 @@ const Fake = struct {
         };
     }
 
+    /// Its answer to `status`, with `fault` as why it is paused. The mutex is held.
+    fn where(f: *Fake, fault: []const u8) control.Reply {
+        const gen = leasedGeneration(f.data, f.id) orelse return .{ .err = .{ .code = .failed } };
+        const phase = phase: {
+            if (f.waiting_statuses == 0) break :phase f.phase;
+            f.waiting_statuses -= 1;
+            break :phase .waiting;
+        };
+        return .{ .status = .{ .generation = gen, .phase = phase, .policy_epoch = if (f.policy) |p| p.epoch else 1, .fault = fault } };
+    }
+
     /// Records `cmd` and answers it; true when the helper then exits.
     fn handle(f: *Fake, fd: sys.Fd, cmd: control.Command) bool {
         f.mutex.lock();
@@ -768,17 +781,12 @@ const Fake = struct {
                 e.* = fd;
                 break;
             },
-            .status => r = if (leasedGeneration(f.data, f.id)) |gen|
-                .{ .status = .{ .generation = gen, .phase = phase: {
-                    if (f.waiting_statuses == 0) break :phase f.phase;
-                    f.waiting_statuses -= 1;
-                    break :phase .waiting;
-                }, .policy_epoch = if (f.policy) |p| p.epoch else 1, .fault = switch (f.phase) {
-                    .paused => f.fault,
-                    .waiting, .holding, .booted, .exited => "",
-                } } }
-            else
-                .{ .err = .{ .code = .failed } },
+            .status => r = f.where(""),
+            // A helper from before `status_why` does not know it.
+            .status_why => r = if (f.says_no_why) .{ .err = .{ .code = .bad_command } } else f.where(switch (f.phase) {
+                .paused => f.fault,
+                .waiting, .holding, .booted, .exited => "",
+            }),
             .apply_policy => |a| {
                 r = f.apply_reply;
                 switch (r) {
@@ -865,7 +873,7 @@ const Fake = struct {
             },
         };
         const keeps = switch (cmd) {
-            .status => f.holds_status and f.isEventsLocked(fd),
+            .status, .status_why => f.holds_status and f.isEventsLocked(fd),
             .@"resume" => f.holds_resume,
             else => false,
         };
@@ -882,7 +890,7 @@ const Fake = struct {
         };
         return switch (cmd) {
             .stop => !f.ignores_stop,
-            .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
+            .ping, .status, .status_why, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
             .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again, .numbered, .taken => false,
             .open_forward, .open_preview, .open_keyed_preview => false,
         };
@@ -4782,27 +4790,32 @@ fn waitFor(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
 }
 
 fn statusAsked(f: *Fake) bool {
-    return f.asked(.status) >= 1;
+    return f.asked(.status_why) >= 1;
 }
 
 const resume_1: core.Effect = .{ .resume_computer = .{ .computer = @fromBackingInt(1) } };
 
 test "a computer its helper paused for a full disk is seen paused, with why" {
-    for ([_]struct { []const u8, ?api.PauseCause }{
-        .{ "no_space", .disk_full },
-        .{ "failed", .disk_failed },
+    for ([_]struct { []const u8, ?api.PauseCause, bool }{
+        .{ "no_space", .disk_full, false },
+        .{ "failed", .disk_failed, false },
         // A newer helper's word for it.
-        .{ "worn_out", .disk_failed },
-        // An older helper names none.
-        .{ "", null },
+        .{ "worn_out", .disk_failed, false },
+        // An older helper names none, and is asked `status` once it refused to say why.
+        .{ "no_space", null, true },
     }) |case| {
-        const fault, const cause = case;
+        const fault, const cause, const older = case;
         var b: Bench = undefined;
         try b.make(.{});
         defer b.deinit();
         var f: Fake = undefined;
         try runFake(&b, &f, 1, "main");
         defer f.stop();
+        {
+            f.mutex.lock();
+            defer f.mutex.unlock();
+            f.says_no_why = older;
+        }
         b.sink.setLive(&.{cid(1)});
         try waitFor(&f, statusAsked);
         try testing.expect(b.seen.pausedOf(1) == null);
@@ -4810,6 +4823,7 @@ test "a computer its helper paused for a full disk is seen paused, with why" {
         try waitSeen(b.sink, &b.seen, isPaused);
         const p = b.seen.pausedOf(1) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(core.input.ComputerPaused{ .computer = cid(1), .helper_gen = 1, .cause = cause }, p);
+        if (older) try testing.expect(f.asked(.status) > 0);
     }
 }
 
@@ -4868,14 +4882,14 @@ test "a status older than a resume changes nothing, and is asked again" {
     }
     f.pauseForFault("no_space");
     try waitFor(&f, Fake.holdsAnswer);
-    const before = f.asked(.status);
+    const before = f.asked(.status_why);
     try testing.expectEqual(ok, try b.run(resume_1));
-    try testing.expectEqual(before, f.asked(.status));
+    try testing.expectEqual(before, f.asked(.status_why));
     try f.sendHeld();
     const Again = struct { f: *Fake, before: usize };
     try waitFor(Again{ .f = &f, .before = before }, struct {
         fn done(a: Again) bool {
-            return a.f.asked(.status) > a.before;
+            return a.f.asked(.status_why) > a.before;
         }
     }.done);
     try testing.expectEqual(ok, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
@@ -4904,7 +4918,7 @@ test "no status is asked while a resume is out, and one is asked once it is answ
         defer f.mutex.unlock();
         f.holds_resume = true;
     }
-    const before = f.asked(.status);
+    const before = f.asked(.status_why);
     const row = rowOf(resume_1);
     b.driver.driver().issue(&row, b.sink);
     try waitFor(&f, Fake.holdsAnswer);
@@ -4941,7 +4955,7 @@ test "no status is asked while a resume is out, and one is asked once it is answ
         };
         try if (n == 0) waitSeen(b.sink, &b.seen, Port.seen50) else waitSeen(b.sink, &b.seen, Port.seen51);
     }
-    try testing.expectEqual(before, f.asked(.status));
+    try testing.expectEqual(before, f.asked(.status_why));
     try testing.expect(b.seen.pausedOf(1) == null);
     try f.sendHeld();
     try waitSeen(b.sink, &b.seen, isPaused);

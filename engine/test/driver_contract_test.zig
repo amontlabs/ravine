@@ -366,7 +366,7 @@ const HelperModel = struct {
         switch (m.phase) {
             .exited => return switch (cmd.*) {
                 .stop => ok,
-                .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
+                .status, .status_why => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
                 else => refused,
             },
             .waiting, .holding, .booted, .paused => {},
@@ -377,7 +377,7 @@ const HelperModel = struct {
                 m.launches += 1;
                 break :blk ok;
             },
-            .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
+            .status, .status_why => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
             .apply_policy => |a| blk: {
                 const policy = a.policy() orelse break :blk bad;
                 if (policy.epoch < m.applied.epoch) break :blk if (a.narrowing) ok else failed;

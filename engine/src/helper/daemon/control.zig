@@ -314,7 +314,12 @@ pub const Command = union(enum) {
     /// again.
     taken: struct { n: u64 },
     stop: void,
+    /// Where the helper is. The line that answers it never changes: an older engine, which may start
+    /// a newer helper, reads no field it does not know.
     status: void,
+    /// `status`, and with it why the helper itself paused the computer (`fault`). A helper that does
+    /// not know the command answers `bad_command`: `status` is asked then.
+    status_why: void,
     ping: void,
     /// Answered with a descriptor, not a reply (`connect_fn`).
     connect: struct { port: u16 },
@@ -340,7 +345,7 @@ pub const Command = union(enum) {
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .answer => |a| a.key() != null and a.line != 0,
             .taken => |t| t.n != 0,
-            .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again, .numbered => true,
+            .pause, .@"resume", .stop, .status, .status_why, .ping, .lifeline, .ask_again, .numbered => true,
         };
     }
 };
@@ -390,9 +395,9 @@ pub const Phase = enum { waiting, holding, booted, paused, exited };
 pub const Reply = union(enum) {
     ok: void,
     err: struct { code: ErrCode },
-    /// `fault` says why the helper itself paused the computer: `no_space` when the Mac's disk was
-    /// full, `failed` for another failure of the disk. Empty, and left out of the line, when it did
-    /// not.
+    /// `fault` says why the helper itself paused the computer, in the answer to `status_why` alone:
+    /// `no_space` when the Mac's disk was full, `failed` for another failure of the disk. Empty, and
+    /// left out of the line, when it did not.
     status: struct { generation: u64, phase: Phase, policy_epoch: u64, fault: []const u8 = "" },
     /// A computer asked to open a sign-in link: the engine shows it. `n` is the number `taken`
     /// answers it by; 0, and left out of the line, on a connection that sent no `numbered`.

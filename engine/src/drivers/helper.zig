@@ -206,6 +206,7 @@ const hello = "{\"numbered\":{}}\n" ++ ping_line ++ "{\"ask_again\":{}}\n";
 /// The lines of `hello`, each of which the helper answers.
 const hello_lines = 3;
 const status_line = "{\"status\":{}}\n";
+const status_why_line = "{\"status_why\":{}}\n";
 /// The longest line the monitor reads from a helper: a sign-in link with its escapes.
 const line_max = 16 * 1024;
 const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.len;
@@ -497,6 +498,8 @@ const Watched = struct {
     look: bool = false,
     /// Its `status` was asked on the connection that stands, and is not answered yet.
     asked: bool = false,
+    /// It refused `status_why`: a helper from before it, which is asked `status` and names no cause.
+    says_no_why: bool = false,
     /// A resume was sent, or is about to be, and is neither answered nor given up: nothing is asked
     /// meanwhile.
     resume_out: bool = false,
@@ -2939,14 +2942,15 @@ pub const HelperDriver = struct {
         self.wakeMonitor();
     }
 
-    /// Asks the helper of `w` its `status`, when it is to be asked and can be: once it answered all
+    /// Asks the helper of `w` its `status`, with why it paused the computer, when it is to be asked and can be: once it answered all
     /// it was asked before, so that a refusal is known for the answer to this. The caller holds
     /// `watch_mutex`.
     fn askStatus(self: *HelperDriver, w: *Watched) void {
         if (!w.look or w.asked or w.resume_out or w.silent or w.unanswered > 0) return;
         const fd = w.fd orelse return;
-        const sent = socket.sendSome(fd, status_line) catch 0;
-        if (sent != status_line.len) return self.closeWatched(w);
+        const line: []const u8 = if (w.says_no_why) status_line else status_why_line;
+        const sent = socket.sendSome(fd, line) catch 0;
+        if (sent != line.len) return self.closeWatched(w);
         w.look = false;
         w.asked = true;
         w.resume_since = false;
@@ -3788,10 +3792,18 @@ pub const HelperDriver = struct {
             defer used.wipe(&self.scratch);
             if (control_json.parseTracked(control.Reply, buf[0..nl], &self.scratch, &used)) |r| {
                 switch (r) {
-                    // The answer to `status`, when it was asked: what was asked before it is
-                    // answered, and what is asked after it is a `ping`, which none refuses.
-                    .err => if (w.asked) {
+                    // The answer to `status_why`, when it was asked: what was asked before it is
+                    // answered, and what is asked after it is a `ping` or a `taken`, which none
+                    // refuses. An older helper is asked `status` from then on.
+                    .err => |e| if (w.asked) {
                         w.asked = false;
+                        switch (e.code) {
+                            .bad_command => if (!w.says_no_why) {
+                                w.says_no_why = true;
+                                w.look = true;
+                            },
+                            .frame_too_long, .refused, .failed => {},
+                        }
                     } else self.answered(w),
                     .ok, .preview_opened => self.answered(w),
                     // Not one of `unanswered`: no other question waits for it.

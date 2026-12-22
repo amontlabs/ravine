@@ -1291,7 +1291,7 @@ pub const Runner = struct {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
             .apply_policy => |a| !a.narrowing,
             .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
-            .wipe_secret, .stop, .status, .ping => false,
+            .wipe_secret, .stop, .status, .status_why, .ping => false,
             // Decided before any lock.
             .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .connect, .lifeline => false,
         };
@@ -1317,7 +1317,8 @@ pub const Runner = struct {
     fn decide(r: *Runner, cmd: *const control.Command) control.Reply {
         return switch (cmd.*) {
             .ping => .ok,
-            .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch, .fault = r.pausedFor() } },
+            .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch } },
+            .status_why => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch, .fault = r.pausedFor() } },
             .apply_policy => |a| r.applyPolicy(&a),
             .attach_secret => |a| r.attachSecret(&a),
             .detach_secret => |d| r.detachSecret(d.id),
@@ -1332,7 +1333,7 @@ pub const Runner = struct {
         };
     }
 
-    /// The disk fault the computer is paused for, as `status` names it; empty when it is not
+    /// The disk fault the computer is paused for, as `status_why` names it; empty when it is not
     /// paused, or for none.
     pub fn pausedFor(r: *const Runner) []const u8 {
         return switch (r.phase) {

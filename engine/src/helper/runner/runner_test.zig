@@ -2778,15 +2778,30 @@ fn caseResumeAfterFault(slot: usize) !void {
 fn expectFault(r: *managed.Runner, want: []const u8) !void {
     const cl = try client(r);
     defer closeClient(cl);
-    try cl.send(.status);
+    try cl.send(.status_why);
     switch (try cl.next()) {
         .status => |s| try testing.expectEqualStrings(want, s.fault),
         else => return error.TestUnexpectedResult,
     }
 }
 
-/// `status` says why a computer is paused for as long as it is paused for a disk fault, and for
-/// nothing else.
+/// `status_why` says why a computer is paused for as long as it is paused for a disk fault, and for
+/// nothing else. `status` never does.
+/// Asks `status` as any engine does, and compares the line that comes back.
+fn expectStatusLine(r: *managed.Runner, want: []const u8) !void {
+    const cl = try client(r);
+    defer closeClient(cl);
+    try io.socket.sendAll(cl.fd, "{\"status\":{}}\n");
+    var line: [512]u8 = undefined;
+    var n: usize = 0;
+    while (n == 0 or line[n - 1] != '\n') {
+        const got = (try io.socket.recvSome(cl.fd, line[n..])) orelse return error.TestUnexpectedResult;
+        if (got == 0) return error.TestUnexpectedResult;
+        n += got;
+    }
+    try testing.expectEqualStrings(want, line[0..n]);
+}
+
 fn caseStatusSaysWhy(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -2808,7 +2823,8 @@ fn caseStatusSaysWhy(slot: usize) !void {
             try testing.expectEqualStrings("", run.r.pausedFor());
             run.r.pauseOnFault();
         }
-        try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+        // Every byte an engine from before this reads: its reader takes no name it does not know.
+        try expectStatusLine(run.r, "{\"status\":{\"generation\":1,\"phase\":\"paused\",\"policy_epoch\":1}}\n");
         try expectFault(run.r, if (full) "no_space" else "failed");
         try expectOk(try ask(run.r, .@"resume"));
         try expectFault(run.r, "");
