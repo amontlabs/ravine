@@ -469,7 +469,10 @@ const Channel = struct {
         f.verdict = "allow";
         if (!self.fact(f) or !self.recordEdits(&rewritten)) {
             self.keepYes(yes, &held);
-            self.answer("503 Service Unavailable", "Ravine did not forward this call: it could not be written in the record first.");
+            // The computer's record may hold the call as one that goes on: it says now that it did not.
+            f.verdict = "refused";
+            f.why = "not-recorded";
+            self.refuse(f, "503 Service Unavailable", "Ravine did not forward this call: it could not be written in the record first.");
             return false;
         }
         if (yes) |y| {
@@ -2074,6 +2077,41 @@ test "a call whose fact cannot be written is refused and never reaches the servi
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
     // With the record back, the same call goes on.
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf)));
+}
+
+test "the computer's record says a call went nowhere when boundary.log did not take its line" {
+    const Kept = struct {
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+        fn take(ctx: *anyopaque, line: []const u8) void {
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(line.len, k.buf.len - k.len);
+            @memcpy(k.buf[k.len..][0..n], line[0..n]);
+            k.len += n;
+        }
+    };
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    const unwritable = c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    try testing.expect(unwritable >= 0);
+    defer _ = c.close(unwritable);
+    const kept_fd = b.h.record.fd;
+    var kept: Kept = .{};
+    b.h.record.fd = unwritable;
+    b.h.record.on_line = .{ .ctx = &kept, .line_fn = Kept.take };
+    var buf: [4096]u8 = undefined;
+    const reply = try b.call(service.port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    b.h.record.fd = kept_fd;
+    b.h.record.on_line = null;
+    try testing.expectEqualStrings("HTTP/1.1 503", statusOf(reply));
+    const lines = kept.buf[0..kept.len];
+    const last = lines[std.mem.findLast(u8, lines, "\"kind\":\"service-call\"").?..];
+    try testing.expect(std.mem.find(u8, last, "\"path\":\"/api/tags\"") != null);
+    try testing.expect(std.mem.find(u8, last, "\"verdict\":\"refused\",\"why\":\"not-recorded\"") != null);
 }
 
 test "the list of granted ports is the policy's in force, one per line" {
