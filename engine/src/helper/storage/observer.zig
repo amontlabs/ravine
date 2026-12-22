@@ -20,8 +20,8 @@
 //!
 //! The log is followed from the journal's superblock: a rewrite of it says where the kernel goes
 //! on, and a clean mount starts one sequence past it. A transaction that cannot be read, or that
-//! the cache cannot hold, is given up and the log followed again from the first descriptor of a
-//! later one.
+//! the cache cannot hold, is given up and the log followed again from the start of a later
+//! one.
 //!
 //! What it cannot follow is an explicit gap, never a silence: a journal block of a transaction
 //! already applied, a metadata block written outside the journal that no commit accounts for, a
@@ -526,7 +526,7 @@ pub const Observer = struct {
     stalled: bool = false,
     failed: u32 = 0,
     /// The cache overflowed: blocks of transactions up to `skip_until` are dropped until a
-    /// descriptor of a later one comes.
+    /// later one starts.
     skipping: bool = false,
     skip_until: u32 = 0,
     last_desc_seq: u32 = 0,
@@ -852,7 +852,7 @@ pub const Observer = struct {
                     self.goes_on = seq +% 1;
                     self.followed(seq +% 1);
                 }
-                if (kind != jbd2.block_descriptor or !seqBefore(self.skip_until, seq)) return false;
+                if (!starts(kind) or !seqBefore(self.skip_until, seq)) return false;
                 self.skipping = false;
                 self.resyncAt(pos, seq);
             }
@@ -870,7 +870,7 @@ pub const Observer = struct {
 
     /// The cache slot for position `pos`, of a transaction of sequence `seq`. When the cache is
     /// full the transactions in flight do not fit in it: they are given up as a gap, and blocks
-    /// up to `seq` are dropped until a descriptor of a later transaction comes.
+    /// up to `seq` are dropped until a later transaction starts.
     fn slotFor(self: *Observer, pos: u32, seq: u32) ?u32 {
         if (self.jslot[pos] != none) return self.jslot[pos];
         const s = self.jfree.pop() orelse blk: {
@@ -1069,15 +1069,21 @@ pub const Observer = struct {
         self.fresh = false;
     }
 
-    /// After a transaction given up, follows the log again from the first descriptor kept of the
-    /// oldest later transaction, and says so.
+    /// Whether a transaction may start with a block of jbd2's of this kind: its revokes come
+    /// before its descriptors.
+    fn starts(kind: u32) bool {
+        return kind == jbd2.block_descriptor or kind == jbd2.block_revoke;
+    }
+
+    /// After a transaction given up, follows the log again from the first block kept of the oldest
+    /// later transaction, and says so.
     fn resync(self: *Observer) bool {
         const sup = self.sup orelse return false;
         var best: ?struct { pos: u32, seq: u32 } = null;
         for (self.jcache) |*s| {
             if (!s.live) continue;
             const d = &s.data;
-            if (ext4.be32(d, 0) != jbd2.magic or ext4.be32(d, 4) != jbd2.block_descriptor) continue;
+            if (ext4.be32(d, 0) != jbd2.magic or !starts(ext4.be32(d, 4))) continue;
             const seq = ext4.be32(d, 8);
             if (!seqBefore(self.failed, seq)) continue;
             if (best) |b| {
@@ -3084,6 +3090,32 @@ test "a block of a directory the disk came with, written outside the journal, is
     obs.written(40, r.disk[40 * block_size ..][0..block_size]);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
     try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
+}
+
+test "the log is followed again from the revokes a transaction starts with" {
+    for ([_]bool{ true, false }) |torn| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{ .journal_blocks = 6 });
+        defer obs.deinit();
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{45}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        // A transaction is missed: torn, or of more blocks than are kept.
+        const many = [_]u64{ 50, 51, 52, 53, 54 };
+        try j.commit(r.logical, r.disk, many[0..if (torn) 1 else many.len], &r.touched, testing.allocator);
+        if (torn) r.disk[(image.journal_block + j.head - 2) * block_size + 9] ^= 0xFF;
+        r.feed(&obs, &.{});
+        // The next one frees block 45, which holds a file's data after.
+        try j.revoke(r.disk, &.{45}, &r.touched, testing.allocator);
+        try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
+        const data: Block = @splat(1);
+        obs.written(45, &data);
+        try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
+        try testing.expectEqual(@as(usize, 6), obs.jfree.items.len);
+    }
 }
 
 test "a write in place says the size and the mode of the file it is of" {
