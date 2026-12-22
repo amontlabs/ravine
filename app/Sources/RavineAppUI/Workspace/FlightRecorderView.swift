@@ -980,7 +980,7 @@ struct FlightRecorderView: View {
             let mid = (low + high) >> 1
             let line = log.lines[mid]
             if line.seq == seq {
-                guard line.is == .fact, line.kind == .event(.computerCheckpoint), line.taken == true else { return nil }
+                guard line.is == .fact, line.kind == .event(.computerCheckpoint) else { return nil }
                 return line.fields["checkpoint"]?.uint64Value
             } else if line.seq < seq {
                 low = mid + 1
@@ -1158,8 +1158,19 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     static func of(
         _ cut: [ReceiptCut.Segment], name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
     ) -> [RecorderSegmentMeta] {
-        cut.enumerated().map { at, segment in
-            let start = if let after = segment.afterSeq, let cp = checkpoint(segment.computer, after) {
+        var stretches: [ReceiptCut.Segment] = []
+        for segment in cut {
+            // A restore cuts a computer's lines in stretches that follow one another.
+            if let last = stretches.last, last.computer == segment.computer {
+                stretches[stretches.count - 1] = .init(computer: last.computer, afterSeq: last.afterSeq, throughSeq: segment.throughSeq)
+            } else {
+                stretches.append(segment)
+            }
+        }
+        return stretches.enumerated().map { at, segment in
+            // A stretch begins after a checkpoint, or at the line that says one was restored.
+            let start = if let after = segment.afterSeq,
+                let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1) {
                 "after #\(cp)"
             } else if let fork = forkedAt(segment.computer) {
                 "from fork at #\(fork)"
@@ -1168,7 +1179,7 @@ struct RecorderSegmentMeta: Hashable, Sendable {
             }
             let end = checkpoint(segment.computer, segment.throughSeq).map { "#\($0)" }
                 ?? (segment.throughSeq > 0 ? "seq \(WorkbenchFormat.number(segment.throughSeq))" : "now")
-            let next = at + 1 < cut.count ? " · forked to \(name(cut[at + 1].computer))" : ""
+            let next = at + 1 < stretches.count ? " · forked to \(name(stretches[at + 1].computer))" : ""
             return RecorderSegmentMeta(
                 scope: .computer(segment.computer), computerName: name(segment.computer), spanDetail: "\(start) → \(end)\(next)")
         }

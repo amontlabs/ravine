@@ -65,4 +65,29 @@ import Testing
         #expect(model.line(from: older, by: 1) == nil)
         #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
     }
+
+    // MARK: Headers
+
+    static func headers(_ cut: [ReceiptCut.Segment], checkpoints: [UInt64: [UInt64: UInt64]], forkedAt: [UInt64: UInt64] = [:]) -> [RecorderSegmentMeta] {
+        RecorderSegmentMeta.of(cut, name: { "c\($0)" }, checkpoint: { checkpoints[$0]?[$1] }, forkedAt: { forkedAt[$0] })
+    }
+
+    /// A restore cuts the way through one computer in two stretches: they are one computer under
+    /// one header, never forked to itself.
+    @Test func stretchesOfOneComputerShareAHeader() {
+        // Computer 2, forked at #2 of computer 1: #4 at line 5, a restore to #4 at line 9, #6 at line 12.
+        let cut: [ReceiptCut.Segment] = [
+            .init(computer: 1, afterSeq: 3, throughSeq: 6), .init(computer: 2, afterSeq: nil, throughSeq: 5),
+            .init(computer: 2, afterSeq: 8, throughSeq: 12),
+        ]
+        let headers = Self.headers(cut, checkpoints: [1: [3: 1, 6: 2], 2: [5: 4, 9: 4, 12: 6]], forkedAt: [2: 2])
+        #expect(headers.map(\.computerName) == ["c1", "c2"])
+        #expect(headers.map(\.spanDetail) == ["after #1 → #2 · forked to c2", "from fork at #2 → #6"])
+    }
+
+    /// A receipt that begins at a restore begins after the checkpoint restored.
+    @Test func aStretchThatBeginsAtARestoreNamesItsCheckpoint() {
+        let cut: [ReceiptCut.Segment] = [.init(computer: 1, afterSeq: 8, throughSeq: 12)]
+        #expect(Self.headers(cut, checkpoints: [1: [9: 4, 12: 6]], forkedAt: [1: 2]).map(\.spanDetail) == ["after #4 → #6"])
+    }
 }
