@@ -908,6 +908,20 @@ public final class FleetStore {
         }
     }
 
+    /// Where Add server stops for a server that runs an engine whose release nothing tells: neither
+    /// an install nor root would change that. One whose `ravine` is this Mac's release is added.
+    private func leftAsItIs(_ check: ServerCheckResult, name: String) -> AddServerStage? {
+        switch check.outcome {
+        case .ready, .olderInstalled, .rootNeeded: break
+        case .installed, .newerInstalled, .unreachable, .unsupportedPlatform: return nil
+        }
+        guard check.hidesRunningEngine else { return nil }
+        return .failInstall(
+            title: "Ravine on \(name) is left as it is",
+            detail: "ravine-engine.service runs there, and which release it starts could not be read. "
+                + "Update Ravine there to \(localVersion), with ravine in ~/.local/bin, then check again.")
+    }
+
     /// Probes a remote server over SSH without changing anything on it.
     @discardableResult
     public func checkServerForAdd(target: String, name: String?, remoteDataDir: String?) async -> AddServerStage {
@@ -936,6 +950,11 @@ public final class FleetStore {
         }
 
         guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+        if let left = leftAsItIs(result, name: candidate.name) {
+            addServerLastCheck = result
+            addServerStage = left
+            return left
+        }
         let stage: AddServerStage
         switch result.outcome {
         case .ready: addServerLastCheck = result; stage = .planReady(result)
@@ -1022,14 +1041,13 @@ public final class FleetStore {
             return addServerStage
         }
         addServerLastCheck = now
+        if let left = leftAsItIs(now, name: resolvedName) {
+            addServerStage = left
+            return left
+        }
         switch now.outcome {
         case .newerInstalled:
             addServerStage = .serverNewer(now)
-            return addServerStage
-        case .ready where now.hidesRunningEngine, .olderInstalled where now.hidesRunningEngine:
-            let detail = "Ravine runs on \(resolvedName), and which release could not be read. Update it there, then check again."
-            addServerError = detail
-            addServerStage = .failInstall(title: "Ravine on \(resolvedName) was left as it is", detail: detail)
             return addServerStage
         case .installed:
             do {
