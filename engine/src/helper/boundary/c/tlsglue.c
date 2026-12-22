@@ -317,8 +317,19 @@ int stls_handshake(stls_conn *c) {
 
 int stls_read(stls_conn *c, void *buf, int len) {
     ERR_clear_error();
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    // A peer that ends its sending side without a goodbye may still read: the library would else
+    // take that for the end of both ways. Set past the handshake, in which it is a failure.
+    SSL_set_options(c->ssl, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
     int rc = SSL_read(c->ssl, buf, len);
     if (rc > 0) return rc;
+    if (SSL_get_error(c->ssl, rc) == SSL_ERROR_ZERO_RETURN && c->alert_received != SSL_AD_CLOSE_NOTIFY) {
+        // The end, and no goodbye came before it.
+        c->last_error = SSL_ERROR_ZERO_RETURN;
+        c->eof = 1;
+        return STLS_IO_FAILED;
+    }
     return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED, 1);
 }
 

@@ -3656,7 +3656,8 @@ const Exchange = struct {
             if (!self.host_ended) switch (try upstream.tryRead(self.ubuf)) {
                 // A second reply answers nothing.
                 .moved => if (self.program_lost) continue else return,
-                // It closed, or only finished sending: what it takes tells.
+                // It closed, or only finished sending, with a goodbye in TLS or without: what it
+                // takes tells.
                 .ended => self.host_ended = true,
                 .want_read, .want_write => {},
             };
@@ -9359,6 +9360,37 @@ test "a request sent ahead reaches its host though the program then ends its sid
         try b.host.writeAll(reply, 5000);
         try testing.expectEqualStrings(reply ++ reply, try TlsConn.read(&b.program, &buf, 2 * reply.len));
     }
+}
+
+test "a host that ends its sending side without a goodbye in TLS, and reads on, gets the whole upload" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    const size = 1_000_000;
+    var buf: [16 * 1024]u8 = undefined;
+    try b.program.writeAll(comptime uploadHead(size), 5000);
+    _ = try TlsConn.read(&b.host, &buf, comptime uploadHead(size).len);
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    try b.host.writeAll(reply, 5000);
+    _ = c.shutdown(b.host.fd, c.SHUT.WR);
+    try testing.expectEqualStrings(reply, try TlsConn.read(&b.program, &buf, reply.len));
+    const Upload = struct {
+        fn run(s: *net.Stream) void {
+            const piece: [10_000]u8 = @splat('x');
+            for (0..size / piece.len) |_| s.writeAll(&piece, 5000) catch return;
+        }
+    };
+    const sender = try std.Thread.spawn(.{}, Upload.run, .{&b.program});
+    defer sender.join();
+    defer _ = c.shutdown(b.t.program.fd, c.SHUT.RDWR);
+    var got: usize = 0;
+    while (got < size) {
+        const n = b.host.read(&buf, 5000) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    try testing.expectEqual(size, got);
 }
 
 test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
