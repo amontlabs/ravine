@@ -1056,29 +1056,11 @@ pub const BorrowedAnswer = union(enum) {
     }
 };
 
-fn snapshotOn(gpa: std.mem.Allocator, version: u16, got: Answer) Error!Result(*Projection) {
-    defer switch (got) {
-        .reply => |r| gpa.destroy(r),
-        .bytes => {},
-    };
-    return snapshotFromBorrowed(gpa, version, switch (got) {
-        .reply => |r| .{ .reply = r },
-        .bytes => |b| .{ .bytes = b },
-    });
-}
-
 fn snapshotFromBorrowed(gpa: std.mem.Allocator, version: u16, got: BorrowedAnswer) Error!Result(*Projection) {
     defer got.deinit(gpa);
     switch (got) {
-        .reply => |r| return switch (api.tagOf(api.ReadReply, r)) {
-            .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
-            // The whole state comes in `state` messages, never as the answer to another read.
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
-            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
-            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
-            .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
-            .panels_list, .panels_show => error.ProtocolViolation,
-        },
+        // The whole state comes in `state` messages, never as the answer to another read.
+        .reply => |r| return .{ .refused = refusalOf(r) orelse return error.ProtocolViolation },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
             errdefer gpa.destroy(out);
@@ -1468,6 +1450,17 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .extensions_list, .extensions_inspect, .extensions_import => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .panels_list, .panels_show => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+    };
+}
+
+/// The engine's refusal in the reply `r`, or null when it is an answer.
+pub fn refusalOf(r: *api.ReadReply) ?api.ErrorCode {
+    return switch (api.tagOf(api.ReadReply, r)) {
+        .refused => api.caseOf(api.ReadReply, "refused", r).*,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify => null,
+        .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import => null,
+        .panels_list, .panels_show => null,
     };
 }
 
@@ -2004,23 +1997,25 @@ test "a whole state that does not read, or does not hold together, is not taken"
     const buf = try gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
     defer gpa.free(buf);
 
-    const good = try snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) });
+    const good = try snapshotFromBorrowed(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) });
     try testing.expectEqualSlices(u8, &core.projection.digest(whole), &core.projection.digest(good.ok));
     gpa.destroy(good.ok);
 
     // Cut short.
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, buf[0..40]) }));
+    try testing.expectError(error.ProtocolViolation, snapshotFromBorrowed(gpa, api.version, .{ .bytes = try gpa.dupe(u8, buf[0..40]) }));
     // Two computers under one id: it reads, and is no state the engine was in.
     whole.computers.items[2].id = whole.computers.items[1].id;
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) }));
+    try testing.expectError(error.ProtocolViolation, snapshotFromBorrowed(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) }));
 
     // The engine's refusal comes back as it is; any other reply is no answer to a snapshot.
     const refused = try gpa.create(api.ReadReply);
+    defer gpa.destroy(refused);
     refused.* = .{ .refused = .session_evicted };
-    try testing.expectEqual(Result(*Projection){ .refused = .session_evicted }, try snapshotOn(gpa, api.version, .{ .reply = refused }));
+    try testing.expectEqual(Result(*Projection){ .refused = .session_evicted }, try snapshotFromBorrowed(gpa, api.version, .{ .reply = refused }));
     const other = try gpa.create(api.ReadReply);
+    defer gpa.destroy(other);
     other.* = .{ .record_verify = .{ .ok = true, .checked_lines = 0, .first_bad_seq = null } };
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .reply = other }));
+    try testing.expectError(error.ProtocolViolation, snapshotFromBorrowed(gpa, api.version, .{ .reply = other }));
 }
 
 test "a paged read's position is the number of its id, or itself" {
