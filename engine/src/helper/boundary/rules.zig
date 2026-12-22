@@ -130,8 +130,8 @@ pub const Rule = struct {
     method: ?[]const u8 = null,
     /// When set, the path the request's path is, or is under (`prefixMatch`).
     path_prefix: ?[]const u8 = null,
-    /// Pre-normalized `path_prefix` under `.segments`, filled by `config.parse`; null falls back to
-    /// normalizing `path_prefix` on the fly.
+    /// `path_prefix` normalized (`normalizePath`), which `config.parse` keeps so that no request
+    /// normalizes it again. Null: not kept, or it does not normalize.
     normalized_prefix: ?[]const u8 = null,
     /// What a refusal by this rule says it refused, in plain words. Empty: the refusal says the
     /// rule's id and the host.
@@ -341,18 +341,28 @@ pub const Verdict = struct {
 };
 
 /// How a rule's narrower facts compare with what is known, from the least to the most sure.
-const Match = enum(u2) { no, maybe, yes };
+const Match = enum(u2) {
+    no,
+    maybe,
+    yes,
 
-/// The path of a request in every way a host may read it (`Reading`), each null when it is not a
-/// path, or not known.
-const Paths = struct {
-    /// One per reading that can differ for this path: `len` of them.
-    each: [readings_max]?[]const u8,
-    len: usize,
+    fn least(a: Match, b: Match) Match {
+        return if (@backingInt(a) < @backingInt(b)) a else b;
+    }
+
+    fn most(a: Match, b: Match) Match {
+        return if (@backingInt(a) > @backingInt(b)) a else b;
+    }
 };
 
-/// What the rules know of a request, its path read every way a host may read it.
-const Known = struct { host: []const u8, method: ?[]const u8, paths: ?Paths };
+/// What the rules know of a request.
+const Known = struct {
+    host: []const u8,
+    method: ?[]const u8,
+    /// Its path in every way a host may read it (`Reading`), each null when it is not a path.
+    /// Null when the path is not known.
+    paths: ?[]const ?[]const u8,
+};
 
 fn matchOf(r: *const Rule, f: *const Known) Match {
     if (!std.ascii.eqlIgnoreCase(r.host, f.host)) return .no;
@@ -370,91 +380,61 @@ fn narrowMatchOf(r: *const Rule, f: *const Known) Match {
     }
     if (r.path_prefix) |p| {
         // The prefix is read as the path is, so that `/a//b` names what `/a/b` does: a valid one
-        // reads the same every way (`oneReading`). One that does not normalize may match any
-        // path: it counts only when it refuses or holds.
-        var prefix_buf: [path_max + 1]u8 = undefined;
-        const want = r.normalized_prefix orelse (normalizePath(p, &prefix_buf, .segments) orelse return .maybe);
+        // reads the same every way (`oneReading`).
+        const want = r.normalized_prefix orelse return normalizingMatchOf(r, p, f);
         const paths = f.paths orelse return .maybe;
         // An allow holds only where every reading falls under it; a refusal or a hold wherever
         // any does.
         const allows = r.action.allows();
-        var path_match: Match = if (allows) .yes else .no;
-        for (paths.each[0..paths.len]) |path| {
+        var under: Match = if (allows) .yes else .no;
+        for (paths) |path| {
             const m = prefixMatch(want, path, allows);
-            if (allows) {
-                path_match = @fromBackingInt(@intCast(@min(@backingInt(path_match), @backingInt(m))));
-                switch (path_match) {
-                    .no => return .no,
-                    .maybe, .yes => {},
-                }
-            } else {
-                path_match = @fromBackingInt(@intCast(@max(@backingInt(path_match), @backingInt(m))));
-                switch (path_match) {
-                    .yes => break,
-                    .no, .maybe => {},
-                }
-            }
+            under = if (allows) under.least(m) else under.most(m);
         }
-        switch (path_match) {
-            .no => return .no,
-            .maybe => out = .maybe,
-            .yes => {},
-        }
+        out = out.least(under);
     }
     return out;
 }
 
-const PathBufs = [readings_max][request_path_max]u8;
+/// `narrowMatchOf` for a rule whose prefix `p` is not kept normalized. One that does not
+/// normalize may match any path: it counts only when it refuses or holds.
+fn normalizingMatchOf(r: *const Rule, p: []const u8, f: *const Known) Match {
+    var buf: [path_max + 1]u8 = undefined;
+    var kept = r.*;
+    kept.normalized_prefix = normalizePath(p, &buf, .segments) orelse return .maybe;
+    return narrowMatchOf(&kept, f);
+}
 
-/// Runs `run(ctx, &known)` with stack sized to what `f.path` needs: 0 bytes when there is no
-/// path, 4 KiB for a single-reading path (`present == 0`), and 128 KiB (`PathBufs`) only when
-/// separator/dot ambiguity triggers multiple readings.
-fn withKnown(f: Facts, ctx: anytype, comptime Ret: type, comptime run: fn (@TypeOf(ctx), *const Known) Ret) Ret {
-    const method = if (f.overridden.method) null else f.method;
-    if (f.overridden.path) {
-        const k: Known = .{ .host = f.host, .method = method, .paths = null };
-        return run(ctx, &k);
-    }
-    const p = f.path orelse {
-        const k: Known = .{ .host = f.host, .method = method, .paths = null };
-        return run(ctx, &k);
+/// Gives `run` its `ctx` and what the rules know of `f`. The readings of the path are on this
+/// call's stack, in buffers for as many as the path has: one for nearly every path.
+fn withKnown(f: Facts, ctx: anytype, comptime run: anytype) Returned(run) {
+    var known: Known = .{ .host = f.host, .method = if (f.overridden.method) null else f.method, .paths = null };
+    const path = (if (f.overridden.path) null else f.path) orelse return run(ctx, &known);
+    const differing: u5 = @bitCast(Reading.triggeredBy(path));
+    return switch (@popCount(differing)) {
+        inline 0...4 => |flags| @call(.never_inline, withReadings, .{ @as(usize, 1) << flags, &known, path, differing, ctx, run }),
+        else => @call(.never_inline, withReadings, .{ readings_max, &known, path, differing, ctx, run }),
     };
-    const present: u5 = @bitCast(Reading.triggeredBy(p));
-    if (present == 0) return @call(.never_inline, withKnownSingle, .{ f.host, method, p, ctx, Ret, run });
-    return @call(.never_inline, withKnownMulti, .{ f.host, method, p, present, ctx, Ret, run });
 }
 
-fn withKnownSingle(host: []const u8, method: ?[]const u8, p: []const u8, ctx: anytype, comptime Ret: type, comptime run: fn (@TypeOf(ctx), *const Known) Ret) Ret {
-    var one: [request_path_max]u8 = undefined;
-    var paths: Paths = .{ .each = undefined, .len = 1 };
-    paths.each[0] = normalizePath(p, &one, .segments);
-    const k: Known = .{ .host = host, .method = method, .paths = paths };
-    return run(ctx, &k);
-}
-
-fn withKnownMulti(host: []const u8, method: ?[]const u8, p: []const u8, present: u5, ctx: anytype, comptime Ret: type, comptime run: fn (@TypeOf(ctx), *const Known) Ret) Ret {
-    var bufs: PathBufs = undefined;
-    const k: Known = .{ .host = host, .method = method, .paths = pathsFor(p, present, &bufs) };
-    return run(ctx, &k);
-}
-
-fn pathsFor(p: []const u8, present: u5, bufs: *PathBufs) Paths {
-    var paths: Paths = .{ .each = undefined, .len = 0 };
-    var mask: u6 = 0;
-    while (mask < readings_max) : (mask += 1) {
-        const flags: u5 = @intCast(mask);
-        if (flags & ~present != 0) continue;
-        paths.each[paths.len] = normalizePath(p, &bufs[paths.len], @bitCast(flags));
-        paths.len += 1;
+/// `withKnown` for a path with `count` readings: one for each combination of the flags
+/// `differing`. A flag whose byte is not in the path reads it as the flag cleared does.
+fn withReadings(comptime count: usize, known: *Known, path: []const u8, differing: u5, ctx: anytype, comptime run: anytype) Returned(run) {
+    var bufs: [count][request_path_max]u8 = undefined;
+    var readings: [count]?[]const u8 = undefined;
+    var n: usize = 0;
+    for (0..readings_max) |i| {
+        const flags: u5 = @intCast(i);
+        if (flags & ~differing != 0) continue;
+        readings[n] = normalizePath(path, &bufs[n], @bitCast(flags));
+        n += 1;
     }
-    return paths;
+    known.paths = readings[0..n];
+    return run(ctx, known);
 }
 
-fn knownOf(f: Facts, bufs: *PathBufs) Known {
-    const method = if (f.overridden.method) null else f.method;
-    if (f.overridden.path) return .{ .host = f.host, .method = method, .paths = null };
-    const p = f.path orelse return .{ .host = f.host, .method = method, .paths = null };
-    return .{ .host = f.host, .method = method, .paths = pathsFor(p, @bitCast(Reading.triggeredBy(p)), bufs) };
+fn Returned(comptime run: anytype) type {
+    return @typeInfo(@TypeOf(run)).@"fn".return_type orelse @compileError("a function whose result type is not known until it is called");
 }
 
 /// How a rule's prefix `want` compares with one reading of a path, both normalized. An allow
@@ -563,12 +543,6 @@ pub const Reading = packed struct(u5) {
     keep_empty_for_dots: bool = false,
 
     pub const segments: Reading = .{};
-    pub const separators: Reading = .{
-        .backslash_as_slash = true,
-        .pct2f_as_slash = true,
-        .pct5c_as_slash = true,
-        .strip_semicolon_params = true,
-    };
 
     fn rewritesSeparators(r: Reading) bool {
         return r.backslash_as_slash or r.pct2f_as_slash or r.pct5c_as_slash or r.strip_semicolon_params;
@@ -742,55 +716,52 @@ pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: [
     return decideFiltered(mode, list, ask_unlisted, rules, raw, false);
 }
 
-/// Like `decide`, skipping narrow rules (those naming a method or path) when `skip_narrow` is set,
-/// while preserving each rule's original index in `rules`.
+/// `decide`, with the rules that name a method or a path left out when `skip_narrow` is set.
 pub fn decideFiltered(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, raw: Facts, skip_narrow: bool) Verdict {
-    const Ctx = struct { mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, skip_narrow: bool };
-    const eval = struct {
-        fn run(c: Ctx, f: *const Known) Verdict {
-            var best: Verdict = .{ .action = null, .by = .none };
-            const consider = struct {
-                fn take(b: *Verdict, list_rules: []const Rule, a: Action, by: By) void {
-                    const cur = if (b.action) |x| x.rank() else 0;
-                    if (a.rank() > cur) {
-                        b.* = .{ .action = a, .by = by };
-                        return;
-                    }
-                    if (a.rank() == cur) {
-                        switch (b.by) {
-                            .rule => |old_i| switch (by) {
-                                .rule => |new_i| switch (std.mem.order(u8, list_rules[new_i].id, list_rules[old_i].id)) {
-                                    .lt => b.by = by,
-                                    .eq, .gt => {},
-                                },
-                                .list, .open, .ask_unlisted, .closed, .none => {},
-                            },
-                            .list, .open, .ask_unlisted, .closed, .none => {},
-                        }
-                    }
-                }
-            }.take;
-            // Each of the three settings is an allow, or a deny, of its own.
-            const asks = switch (c.mode) {
-                .closed => return .{ .action = .deny, .by = .closed },
-                .open => blk: {
-                    consider(&best, c.rules, .allow, .open);
-                    break :blk false;
-                },
-                .limited => blk: {
-                    if (listed(c.list, &.{}, f.host)) consider(&best, c.rules, .allow, .list);
-                    break :blk c.ask_unlisted;
-                },
-            };
-            for (c.rules, 0..) |*r, i| {
-                if (c.skip_narrow and r.narrow()) continue;
-                if (counts(r, f)) consider(&best, c.rules, r.action, .{ .rule = i });
-            }
-            if (asks and !listed(c.list, c.rules, f.host)) consider(&best, c.rules, .hold, .ask_unlisted);
-            return best;
+    const d: Decider = .{ .mode = mode, .list = list, .ask_unlisted = ask_unlisted, .rules = rules, .skip_narrow = skip_narrow };
+    return withKnown(raw, d, Decider.verdict);
+}
+
+/// What decides a request on the network, besides what is known of it.
+const Decider = struct {
+    mode: Mode,
+    list: []const []const u8,
+    ask_unlisted: bool,
+    rules: []const Rule,
+    skip_narrow: bool,
+
+    fn verdict(d: Decider, f: *const Known) Verdict {
+        // Each of the three settings is an allow, or a deny, of its own.
+        const allowed_by: ?By, const asks: bool = switch (d.mode) {
+            .closed => return .{ .action = .deny, .by = .closed },
+            .open => .{ .open, false },
+            .limited => .{ if (listed(d.list, &.{}, f.host)) .list else null, d.ask_unlisted and !listed(d.list, d.rules, f.host) },
+        };
+        var strictest_rule: ?usize = null;
+        for (d.rules, 0..) |*r, i| {
+            if (d.skip_narrow and r.narrow()) continue;
+            if (counts(r, f) and namedOver(d.rules, i, strictest_rule)) strictest_rule = i;
         }
-    }.run;
-    return withKnown(raw, Ctx{ .mode = mode, .list = list, .ask_unlisted = ask_unlisted, .rules = rules, .skip_narrow = skip_narrow }, Verdict, eval);
+        // Of two as strict, a rule's hold is named over the ask's, and a setting's allow over a
+        // rule's.
+        if (strictest_rule) |i| if (!d.rules[i].action.allows()) return .{ .action = d.rules[i].action, .by = .{ .rule = i } };
+        if (asks) return .{ .action = .hold, .by = .ask_unlisted };
+        if (allowed_by) |by| return .{ .action = .allow, .by = by };
+        if (strictest_rule) |i| return .{ .action = .allow, .by = .{ .rule = i } };
+        return .{ .action = null, .by = .none };
+    }
+};
+
+/// Whether rule `i` is the one named rather than `named`: the stricter, and of two as strict the
+/// one with the smaller id, so that the record and the refusal name the same rule whatever the
+/// order of `rules`.
+fn namedOver(rules: []const Rule, i: usize, named: ?usize) bool {
+    const other = &rules[named orelse return true];
+    return switch (std.math.order(rules[i].action.rank(), other.action.rank())) {
+        .gt => true,
+        .lt => false,
+        .eq => std.mem.lessThan(u8, rules[i].id, other.id),
+    };
 }
 
 /// A tool a model call turns on that may run past the computer's boundary, as the rules see it.
@@ -960,12 +931,9 @@ fn fieldCompares(op: FieldOp, v: []const u8, want: []const u8, fold: bool) bool 
 /// each yes, maybe or no, all three needed.
 fn serviceMatchOf(r: *const Rule, port: u16, f: *const Known, facts: *const ServiceFacts) Match {
     if (port == 0 or r.service != port) return .no;
-    var out = narrowMatchOf(r, f);
-    if (r.field) |fm| {
-        const m = fieldMatchOf(fm, facts.fieldOf(fm.key));
-        out = @fromBackingInt(@intCast(@min(@backingInt(out), @backingInt(m))));
-    }
-    return out;
+    const narrow = narrowMatchOf(r, f);
+    const fm = r.field orelse return narrow;
+    return narrow.least(fieldMatchOf(fm, facts.fieldOf(fm.key)));
 }
 
 /// Whether service rule `r` takes part in the verdict on a call: one that surely matches, and
@@ -986,98 +954,74 @@ fn countsService(r: *const Rule, port: u16, f: *const Known, facts: *const Servi
 /// lets more through. Of several rules of the strictest action, the one named is the one with
 /// the smallest id, whatever the order (`StrictestWinsOrderFree`).
 pub fn decideService(rules: []const Rule, port: u16, raw: ServiceFacts) ServiceVerdict {
-    const Ctx = struct { rules: []const Rule, port: u16, raw: *const ServiceFacts };
-    const eval = struct {
-        fn run(c: Ctx, known: *const Known) ServiceVerdict {
-            var pick: ?usize = null;
-            for (c.rules, 0..) |*r, i| {
-                if (!countsService(r, c.port, known, c.raw)) continue;
-                const better = if (pick) |p| switch (std.math.order(r.action.rank(), c.rules[p].action.rank())) {
-                    .gt => true,
-                    .lt => false,
-                    .eq => switch (std.mem.order(u8, r.id, c.rules[p].id)) {
-                        .lt => true,
-                        .eq, .gt => false,
-                    },
-                } else true;
-                if (better) pick = i;
-            }
-            const p = pick orelse return .{ .action = .deny, .rule = null };
-            return .{ .action = c.rules[p].action, .rule = p };
-        }
-    }.run;
-    return withKnown(.{ .host = "", .method = raw.method, .path = raw.path, .overridden = raw.overridden }, Ctx{ .rules = rules, .port = port, .raw = &raw }, ServiceVerdict, eval);
+    const d: ServiceDecider = .{ .rules = rules, .port = port, .facts = &raw };
+    return withKnown(.{ .host = "", .method = raw.method, .path = raw.path, .overridden = raw.overridden }, d, ServiceDecider.verdict);
 }
 
-pub const ServiceHeadInfo = struct {
+/// What a call's method and path alone say of it.
+pub const ServiceHead = struct {
+    /// Its verdict when its body cannot change it; null when it can. That is a deny: by a rule
+    /// that names no field and may match, the one with the smallest id named, or by none, when no
+    /// allow surely matches the method and path and no hold may. `decideService` gives a deny on
+    /// that call whatever its body.
     verdict: ?ServiceVerdict,
+    /// Whether its body is read before it is decided: a rule that may match it names a field of
+    /// the body, or holds it, and a held call's yes is given for its exact body. Otherwise the
+    /// rules decide it by its method and path alone, whatever its body.
     reads_body: bool,
 };
 
-/// Single-pass evaluation of both `decideServiceHead` and `serviceReadsBody`.
-pub fn decideServiceHeadInfo(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) ServiceHeadInfo {
-    const Ctx = struct { rules: []const Rule, port: u16 };
-    const eval = struct {
-        fn run(c: Ctx, known: *const Known) ServiceHeadInfo {
-            var deny: ?usize = null;
-            var may_go = false;
-            var reads_body = false;
-            for (c.rules, 0..) |*r, i| {
-                if (r.service != c.port) continue;
-                const may, const sure = switch (narrowMatchOf(r, known)) {
-                    .no => .{ false, false },
-                    .maybe => .{ true, false },
-                    .yes => .{ true, true },
-                };
-                switch (r.action) {
-                    .deny => {
-                        if (r.field == null and may) {
-                            const smaller = if (deny) |d| switch (std.mem.order(u8, r.id, c.rules[d].id)) {
-                                .lt => true,
-                                .eq, .gt => false,
-                            } else true;
-                            if (smaller) deny = i;
-                        } else if (r.field != null and may) {
-                            reads_body = true;
-                        }
-                    },
-                    .hold => if (may) {
-                        may_go = true;
-                        reads_body = true;
-                    },
-                    .allow => {
-                        if (sure) may_go = true;
-                        if (r.field != null and may) reads_body = true;
-                    },
-                }
-            }
-            const verdict: ?ServiceVerdict = if (deny) |d|
-                .{ .action = .deny, .rule = d }
-            else if (!may_go)
-                .{ .action = .deny, .rule = null }
-            else
-                null;
-            return .{ .verdict = verdict, .reads_body = reads_body };
+/// What the service rules say of a call to the service on `port` before its body is read.
+pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) ServiceHead {
+    const d: ServiceDecider = .{ .rules = rules, .port = port, .facts = &.{} };
+    return withKnown(.{ .host = "", .method = method, .path = path, .overridden = overridden }, d, ServiceDecider.head);
+}
+
+/// What decides a call to a service, besides its method and path.
+const ServiceDecider = struct {
+    rules: []const Rule,
+    port: u16,
+    /// What was read of its body.
+    facts: *const ServiceFacts,
+
+    fn verdict(d: ServiceDecider, f: *const Known) ServiceVerdict {
+        var strictest_rule: ?usize = null;
+        for (d.rules, 0..) |*r, i| {
+            if (countsService(r, d.port, f, d.facts) and namedOver(d.rules, i, strictest_rule)) strictest_rule = i;
         }
-    }.run;
-    return withKnown(.{ .host = "", .method = method, .path = path, .overridden = overridden }, Ctx{ .rules = rules, .port = port }, ServiceHeadInfo, eval);
-}
+        const i = strictest_rule orelse return .{ .action = .deny, .rule = null };
+        return .{ .action = d.rules[i].action, .rule = i };
+    }
 
-/// The verdict on a call to the service on `port` from its method and path alone, when its body
-/// cannot change it; null when it can. That is a deny: by a rule that names no field and may
-/// match, the one with the smallest id named, or by none, when no allow surely matches the method
-/// and path and no hold may. `decideService` gives a deny on that call whatever its body.
-pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) ?ServiceVerdict {
-    return decideServiceHeadInfo(rules, port, method, path, overridden).verdict;
-}
-
-/// Whether the body of a call to the service on `port` with this method and path is read before
-/// it is decided: a rule that may match it names a field of the body, or holds it, and a held
-/// call's yes is given for its exact body. Otherwise the rules decide it by its method and path
-/// alone, whatever its body.
-pub fn serviceReadsBody(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) bool {
-    return decideServiceHeadInfo(rules, port, method, path, overridden).reads_body;
-}
+    fn head(d: ServiceDecider, f: *const Known) ServiceHead {
+        var denied_by: ?usize = null;
+        var may_go = false;
+        var reads_body = false;
+        for (d.rules, 0..) |*r, i| {
+            if (r.service != d.port) continue;
+            const surely = switch (narrowMatchOf(r, f)) {
+                .no => continue,
+                .maybe => false,
+                .yes => true,
+            };
+            if (r.field != null) reads_body = true;
+            switch (r.action) {
+                .deny => if (r.field == null and namedOver(d.rules, i, denied_by)) {
+                    denied_by = i;
+                },
+                .hold => {
+                    may_go = true;
+                    reads_body = true;
+                },
+                .allow => if (surely) {
+                    may_go = true;
+                },
+            }
+        }
+        const denied = denied_by != null or !may_go;
+        return .{ .verdict = if (denied) .{ .action = .deny, .rule = denied_by } else null, .reads_body = reads_body };
+    }
+};
 
 // Tests.
 
@@ -1156,8 +1100,8 @@ test "a request that asks the server to take another method or path is matched a
     try testing.expectEqual(@as(?usize, null), decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .method = true } }).rule);
     try testing.expect(!decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .method = true } }).allows());
     try testing.expectEqual(@as(?usize, 1), decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .path = true } }).rule);
-    try testing.expectEqual(@as(?usize, 1), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{ .path = true }).?.rule);
-    try testing.expectEqual(@as(?ServiceVerdict, null), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{}));
+    try testing.expectEqual(@as(?usize, 1), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{ .path = true }).verdict.?.rule);
+    try testing.expectEqual(@as(?ServiceVerdict, null), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{}).verdict);
 }
 
 test "ask on unlisted hosts holds every host no allow names, and loses to a deny" {
@@ -1184,30 +1128,32 @@ test "ask on unlisted hosts holds every host no allow names, and loses to a deny
 /// The specification of `decide`, stated rule by rule as `which-rule-wins` says it: each rule
 /// that matches gives its action, and the strictest of them wins.
 fn strictest(mode: Mode, list: []const []const u8, ask: bool, rules: []const Rule, f: Facts) ?Action {
-    var bufs: PathBufs = undefined;
-    const known = knownOf(f, &bufs);
+    return withKnown(f, Decider{ .mode = mode, .list = list, .ask_unlisted = ask, .rules = rules, .skip_narrow = false }, strictestOf);
+}
+
+fn strictestOf(d: Decider, f: *const Known) ?Action {
     var verdicts: [4]bool = @splat(false);
-    const asks = switch (mode) {
+    const asks = switch (d.mode) {
         .closed => return .deny,
         .open => blk: {
             verdicts[1] = true;
             break :blk false;
         },
-        .limited => ask,
+        .limited => d.ask_unlisted,
     };
-    for (list) |h| if (std.ascii.eqlIgnoreCase(h, f.host)) {
+    for (d.list) |h| if (std.ascii.eqlIgnoreCase(h, f.host)) {
         verdicts[1] = true;
     };
-    for (rules) |*r| {
+    for (d.rules) |*r| {
         if (r.isTool()) continue;
-        const matches = switch (matchOf(r, &known)) {
+        const matches = switch (matchOf(r, f)) {
             .yes => true,
             .maybe => !r.action.allows(),
             .no => false,
         };
         if (matches) verdicts[r.action.rank()] = true;
     }
-    if (asks and !listed(list, rules, f.host)) verdicts[2] = true;
+    if (asks and !listed(d.list, d.rules, f.host)) verdicts[2] = true;
     var k: u8 = 3;
     while (k > 0) : (k -= 1) if (verdicts[k]) return Action.ofRank(k);
     return null;
@@ -1676,7 +1622,7 @@ test "normalizing a path" {
         .{ .in = "relative", .out = null },
     };
     for (cases) |cs| {
-        const got = normalizePath(cs.in, &buf, .separators);
+        const got = normalizePath(cs.in, &buf, .{ .backslash_as_slash = true, .pct2f_as_slash = true, .pct5c_as_slash = true, .strip_semicolon_params = true });
         if (cs.out) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
     }
 }
@@ -1776,24 +1722,16 @@ test "an empty segment before .. is read both collapsed and kept, as RFC 3986 an
         "/v1/public/x",
     }) |p| {
         var all_bufs: [readings_max][request_path_max]u8 = undefined;
-        var all_paths: Paths = .{ .each = undefined, .len = 0 };
-        const Mask = @typeInfo(Reading).@"struct".backing_integer.?;
-        var m: usize = 0;
-        while (m < readings_max) : (m += 1) {
-            all_paths.each[m] = normalizePath(p, &all_bufs[m], @bitCast(@as(Mask, @intCast(m))));
-            all_paths.len += 1;
-        }
-        var fast_bufs: PathBufs = undefined;
-        const fast_known = knownOf(.{ .host = "x.com", .method = "GET", .path = p }, &fast_bufs);
-        const all_known: Known = .{ .host = "x.com", .method = "GET", .paths = all_paths };
-        for (&deny_rules) |*r| {
-            try testing.expectEqual(counts(r, &all_known), counts(r, &fast_known));
-        }
-        const fast_z = knownOf(.{ .host = "z.com", .method = "GET", .path = p }, &fast_bufs);
-        const all_z: Known = .{ .host = "z.com", .method = "GET", .paths = all_paths };
-        for (&allow_rules) |*r| {
-            try testing.expectEqual(counts(r, &all_z), counts(r, &fast_z));
-        }
+        var all: [readings_max]?[]const u8 = undefined;
+        for (&all, &all_bufs, 0..) |*reading, *buf, flags| reading.* = normalizePath(p, buf, @bitCast(@as(u5, @intCast(flags))));
+        const same = struct {
+            fn check(readings: []const ?[]const u8, f: *const Known) !void {
+                const by_all: Known = .{ .host = f.host, .method = f.method, .paths = readings };
+                for (&deny_rules) |*r| try testing.expectEqual(counts(r, &by_all), counts(r, f));
+                for (&allow_rules) |*r| try testing.expectEqual(counts(r, &by_all), counts(r, f));
+            }
+        }.check;
+        for ([_][]const u8{ "x.com", "z.com" }) |host| try withKnown(.{ .host = host, .method = "GET", .path = p }, @as([]const ?[]const u8, &all), same);
     }
 }
 
@@ -2178,7 +2116,8 @@ fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
         // field; and a call whose body is not read gets the verdict it gets with no field read.
         const method = f.method orelse continue;
         const path = f.path orelse continue;
-        if (decideServiceHead(set[0..len], 11434, method, path, f.overridden)) |early| {
+        const head = decideServiceHead(set[0..len], 11434, method, path, f.overridden);
+        if (head.verdict) |early| {
             head_denied += 1;
             try testing.expectEqual(Action.deny, early.action);
             try testing.expectEqual(Action.deny, got.action);
@@ -2188,7 +2127,7 @@ fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
                 try testing.expectEqual(Action.deny, serviceSpec(set[i .. i + 1], 11434, .{ .method = method, .path = path, .overridden = f.overridden }).action);
             }
         }
-        if (!serviceReadsBody(set[0..len], 11434, method, path, f.overridden)) {
+        if (!head.reads_body) {
             body_unread += 1;
             const bare = decideFn(set[0..len], 11434, .{ .method = method, .path = path, .overridden = f.overridden });
             try testing.expectEqual(bare.action, got.action);

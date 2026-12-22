@@ -715,28 +715,23 @@ pub const Registry = struct {
         return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) };
     }
 
-    pub const ServiceHeadDenied = struct { version: u64, rule: []const u8 };
     pub const ServiceHeadCheck = struct {
-        denied: ?ServiceHeadDenied,
+        denied: ?struct { version: u64, rule: []const u8 },
         reads_body: bool,
     };
 
-    /// What the method and path alone say of a call to the service on `port`, both under one
-    /// policy: the deny they give it whatever its body, with the rule that gave it copied into
-    /// `text`, and whether the rules read its body (`rules.decideServiceHeadInfo`).
+    /// What the service rules in force say of a call to the service on `port` by its method and
+    /// path alone (`rules.decideServiceHead`): the deny they give it whatever its body, with the
+    /// rule version and the id of the rule that gave it, copied with its reason into `text`, and
+    /// whether they read its body.
     pub fn serviceHeadCheck(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ServiceHeadCheck {
         r.lock();
         defer r.unlock();
-        const info = rules.decideServiceHeadInfo(r.policy.rules, port, method, path, overridden);
+        const head = rules.decideServiceHead(r.policy.rules, port, method, path, overridden);
         return .{
-            .denied = if (info.verdict) |v| .{ .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) } else null,
-            .reads_body = info.reads_body,
+            .denied = if (head.verdict) |v| .{ .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) } else null,
+            .reads_body = head.reads_body,
         };
-    }
-
-    /// The deny of `serviceHeadCheck` alone.
-    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ?ServiceHeadDenied {
-        return r.serviceHeadCheck(port, method, path, overridden, text).denied;
     }
 
     /// Copies the text of rule `which` of the policy in force into `text`. Returns its id, empty

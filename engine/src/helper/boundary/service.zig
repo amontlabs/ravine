@@ -349,7 +349,7 @@ const Channel = struct {
             // The override is why when the call is not refused so without it.
             if (overridden.any()) {
                 var plain_text: policy.RuleText = undefined;
-                if (self.registry().serviceHeadVerdict(self.port, method, path, .{}, &plain_text) == null) f.override = overridden;
+                if (self.registry().serviceHeadCheck(self.port, method, path, .{}, &plain_text).denied == null) f.override = overridden;
             }
             self.refuseByRules(f, early.rule, &text);
             return false;
