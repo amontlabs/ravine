@@ -8394,6 +8394,40 @@ test "a value cut over messages, compressed and not, never reaches the program" 
     try testing.expect(cut_short > 500 and replaced > 100);
 }
 
+test "a long value cut between a compressed message and a plain one never goes on, wherever it is cut" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x10a6);
+    const rnd = prng.random();
+    var value: [3000]u8 = undefined;
+    for (&value) |*b| b.* = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rnd.uintLessThan(usize, 62)];
+    const mask: [value.len]u8 = @splat('*');
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try match.Set.init(gpa, &.{.{ .value = &value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        var red = try redact.Redactor.init(gpa, &set, read_max);
+        defer red.deinit(gpa);
+        // With runs, more of it in the first message would refuse that one by itself.
+        const cuts: []const usize = switch (mode) {
+            .runs => &.{ 1, 5, 11 },
+            .whole => &.{ 5, 100, 400, 1500, 2990 },
+        };
+        for (cuts) |cut| {
+            red.reset();
+            var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+            defer frames.deinit();
+            var first: std.ArrayList(u8) = .empty;
+            defer first.deinit(gpa);
+            var second: std.ArrayList(u8) = .empty;
+            defer second.deinit(gpa);
+            try compressedMessage(&first, value[0..cut], .text, true, null);
+            try ws.writeFrame(&second, gpa, .text, true, false, null, value[cut..]);
+            try frames.feed(first.items, 1000);
+            try testing.expectEqual(@as(usize, 0), frames.outgoing().len);
+            try testing.expectError(error.ValueInCompressedFrame, frames.feed(second.items, 1000));
+        }
+    }
+}
+
 /// Reads exactly `want` from `p`, which has to come within 5 s, without more being sent.
 fn expectNext(p: Peer, want: []const u8) !void {
     var buf: [4096]u8 = undefined;
