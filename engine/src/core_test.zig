@@ -1146,6 +1146,46 @@ test "a log of this build replays to its state when a bind the clock left waitin
     try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
 }
 
+// The slots after the log are those of the saves before. A state built again has a history of its
+// own and counts its operations and effects from the start, so a slot from before it can hold an
+// answer to the very effect a bind of this one waits with.
+test "an answer the slot of an older save or another history holds is none of this log" {
+    for ([_]bool{ false, true }) |other_history| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const back = try testing.allocator.create(State);
+        defer testing.allocator.destroy(back);
+        const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+        defer testing.allocator.free(saved_buf);
+
+        try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+        const links = h.state.links.constSlice();
+        const approved = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = links[links.len - 1].id } } }));
+        const bind = h.lastEffect();
+        try h.run(.{ .driver = .{ .effect = bind.id, .op = bind.op, .outcome = .gave_up } });
+        const waits = operationOf(&h, bind.op).?.*;
+
+        // The bind's port is done, and the clock passes the bind's wait and ends it.
+        const save = try codec.encodeState(h.state, 2, saved_buf);
+        var log: Log = .{};
+        try log.write(&h, 2, .{ .observation = .{ .port_finished = .{ .port = approved.link_callback.port } } });
+        try log.write(&h, 2, .{ .clock = .{ .awake_ns = waits.waitingUntil().? } });
+        try testing.expect(operationOf(&h, bind.op) == null);
+
+        // The slot after them, from before the save.
+        const history = if (other_history) ids.make(ids.HistoryId, ids.raw(h.state.history) + 1) else h.state.history;
+        const raw: input.Raw = .{ .driver = .{ .effect = waits.effect, .op = waits.id, .outcome = .ok } };
+        const answer = try input.validate(&raw);
+        const old = try codec.encodeSlot(.{ .input = 1, .save = if (other_history) 2 else 1, .history = history, .wall_ns = 0, .awake_ns = 0 }, &answer.body, &log.slots[2]);
+
+        const r = try codec.replay(.none, back, save, &.{ log.used[0], log.used[1], old });
+        try testing.expectEqual(@as(usize, 2), r.applied);
+        try testing.expectEqual(h.state.ring.last, back.ring.last);
+        try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+    }
+}
+
 test "a slot or a state of another format is refused by name, and damage is never read as one" {
     var h = try Harness.init();
     defer h.deinit();
