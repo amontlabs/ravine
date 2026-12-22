@@ -261,6 +261,8 @@ pub fn apply(
     return written;
 }
 
+/// Lays one delta over the sink: each entry that reads whole and whose block no earlier entry
+/// gave. Returns the blocks written.
 pub fn applyOne(
     s: StorageIo,
     idx: io_mod.Handle,
@@ -274,48 +276,69 @@ pub fn applyOne(
     skip_batch: ?u32,
 ) ChainError!u64 {
     const idx_len = try s.size(idx);
-    const data_len = try s.size(data);
     const count = idx_len / index.entry_size;
     if (count > disk_blocks * entries_per_block_max + 64) return error.Damaged;
+    var ahead: Ahead = .{ .data = data, .data_len = try s.size(data) };
     var written: u64 = 0;
     var chunk: [index.entry_size * 128]u8 = undefined;
-    var block: [block_size]u8 = undefined;
     var at: u64 = 0;
     while (at < count) {
         const n: usize = @intCast(@min(128, count - at));
-        try s.preadExact(idx, chunk[0 .. n * index.entry_size], at * index.entry_size);
+        const entries = chunk[0 .. n * index.entry_size];
+        try s.preadExact(idx, entries, at * index.entry_size);
         for (0..n) |i| {
-            const raw = chunk[i * index.entry_size ..][0..index.entry_size];
-            const e = index.Entry.decode(raw, trust) orelse continue;
+            const e = index.Entry.decode(entries[i * index.entry_size ..][0..index.entry_size], trust) orelse continue;
             if (skip_batch) |sb| {
                 if (e.batch == sb) continue;
             }
             if (e.block >= disk_blocks) continue;
             if (done.isSet(@intCast(e.block))) continue;
-            if (e.off == index.zero) {
-                @memset(&block, 0);
-                if (!trust and e.data_crc != index.zero_crc) continue;
-            } else {
-                if (!e.offsetFits(data_len)) {
-                    if (!trust) continue;
-                    @memset(&block, 0);
-                } else {
-                    try s.preadExact(data, &block, e.off);
-                }
-                if (!trust and crc.of(&block) != e.data_crc) continue;
-            }
-            try sink.put(s, e.block, &block);
+            const block = if (e.off == index.zero or (trust and !e.offsetFits(ahead.data_len)))
+                &index.zero_block
+            else if (e.offsetFits(ahead.data_len))
+                try ahead.get(s, e.off, entries[(i + 1) * index.entry_size ..])
+            else
+                continue;
+            if (!trust and e.data_crc != if (e.off == index.zero) index.zero_crc else crc.of(block)) continue;
+            try sink.put(s, e.block, block);
             done.set(@intCast(e.block));
             written += 1;
         }
         at += n;
     }
-    switch (sink) {
-        .append => |a| try a.finish(s),
-        .file, .buffer, .none => {},
-    }
     return written;
 }
+
+/// Reads a delta's data blocks, those the next entries name with them when they follow one
+/// another, as the copies of a run of blocks do.
+const Ahead = struct {
+    data: io_mod.Handle,
+    data_len: u64,
+    /// `buf` holds `len` bytes of the data from `off`.
+    off: u64 = 0,
+    len: usize = 0,
+    buf: [32 * block_size]u8 = undefined,
+
+    /// The block at `off`, which lies in the file. `next` holds the entries after its own.
+    fn get(self: *Ahead, s: StorageIo, off: u64, next: []const u8) Error!*const [block_size]u8 {
+        if (off < self.off or off - self.off >= self.len) {
+            self.len = 0;
+            var end = off + block_size;
+            var at: usize = 0;
+            while (at < next.len) : (at += index.entry_size) {
+                const o = index.Entry.offsetOf(next[at..][0..index.entry_size]);
+                if (o == index.zero) continue;
+                if (o != end or end - off == self.buf.len or self.data_len - end < block_size) break;
+                end += block_size;
+            }
+            const len: usize = @intCast(end - off);
+            try s.preadExact(self.data, self.buf[0..len], off);
+            self.off = off;
+            self.len = len;
+        }
+        return self.buf[@intCast(off - self.off)..][0..block_size];
+    }
+};
 
 /// The checkpoint's whole image, into a caller-supplied buffer and bitset (`image.len ==
 /// disk_blocks * block_size`, `done.bit_length >= disk_blocks`).

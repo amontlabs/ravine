@@ -25,7 +25,7 @@ pub const magic: u32 = 0x3158_4453; // "SDX1"
 /// The data offset of a block that held only zeros: nothing is stored for it.
 pub const zero: u64 = std.math.maxInt(u64);
 
-const zero_block: [block_size]u8 = @splat(0);
+pub const zero_block: [block_size]u8 = @splat(0);
 /// The CRC32C of a block of zeros.
 pub const zero_crc: u32 = blk: {
     @setEvalBranchQuota(200_000);
@@ -59,9 +59,14 @@ pub const Entry = struct {
         return .{
             .batch = std.mem.readInt(u32, bytes[4..8], .little),
             .block = std.mem.readInt(u64, bytes[8..16], .little),
-            .off = std.mem.readInt(u64, bytes[16..24], .little),
+            .off = offsetOf(bytes),
             .data_crc = std.mem.readInt(u32, bytes[24..28], .little),
         };
+    }
+
+    /// The data offset an entry's bytes hold, unchecked: what to read ahead, never what to trust.
+    pub fn offsetOf(bytes: *const [entry_size]u8) u64 {
+        return std.mem.readInt(u64, bytes[16..24], .little);
     }
 
     /// Whether the entry's offset can hold its data in a file of `data_len` bytes.
