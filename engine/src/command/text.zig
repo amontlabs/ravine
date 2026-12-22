@@ -567,10 +567,16 @@ pub const Mark = enum {
 /// a kind no reader knows, or names an engine event while its source is not the engine, is never
 /// shown as a fact.
 pub fn markOf(is: ?[]const u8, kind: ?[]const u8, from_engine: bool) Mark {
+    return markOfReason(is, kind, null, from_engine);
+}
+
+/// As `markOf`, for a line whose field `reason` is `reason`: a gap of the disk is one only when its
+/// reason is a loss (`api.StoredKind.diskGapIsLoss`).
+fn markOfReason(is: ?[]const u8, kind: ?[]const u8, reason: ?[]const u8, from_engine: bool) Mark {
     const said = is orelse return .report;
     if (!std.mem.eql(u8, said, "fact")) return .report;
     const k = kind orelse return .report;
-    return switch (api.StoredKind.of(k).shown(false, from_engine)) {
+    return switch (api.StoredKind.of(k).ofReason(reason).shown(false, from_engine)) {
         .fact => .fact,
         .report => .report,
         .gap => .gap,
@@ -698,7 +704,7 @@ fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Erro
         try w.writeAll(" ");
         try writeJsonValue(arena, w, entry.value_ptr.*);
     }
-    return markOf(is, kind, json.isEngineSource(obj));
+    return markOfReason(is, kind, stringOf(obj.get("reason")), json.isEngineSource(obj));
 }
 
 fn writeUnread(w: *Writer, raw: []const u8) Error!void {
@@ -1422,6 +1428,17 @@ test "a row stays within its width where a terminal shows every character past A
             std.debug.print("a row of {d} columns: {s}\n", .{ cols, row });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "a log the kernel wrote back at its start is printed as a fact, and any other loss of the disk's as a gap" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "written_back", "journal" }, [_]Mark{ .fact, .gap }) |reason, want| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const raw = try std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{{\"outside\":\"disk_tap\"}},\"is\":\"fact\",\"kind\":\"disk_gap\",\"reason\":\"{s}\",\"commit\":7}}", .{reason});
+        try testing.expectEqual(want, try writeLineContent(arena, &out.writer, raw));
     }
 }
 

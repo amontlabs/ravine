@@ -110,6 +110,7 @@ import Testing
             ("gap", ["count": ["id": 5], "first": 3, "missing": 12]), ("gap", ["count": ["id": 5], "after": 3, "missing": NSNull(), "cause": "source_died"]),
             ("silence", ["count": ["id": 5], "after": 3]),
             ("disk_gap", ["reason": "table_full", "block": 0, "commit": 0, "ino": 0]),
+            ("disk_gap", ["reason": "written_back", "block": 0, "commit": 7, "ino": 0]),
             ("caller", ["session": 2, "caller_known": true, "pid": 3, "path": "/usr/local/bin/ravine", "signing": "adhoc", "identifier": NSNull(), "team_id": NSNull(), "signature_valid": true]),
             ("keychain_store", ["store": "memory", "why": "the engine's memory alone, lost when it stops"]),
         ]
@@ -118,6 +119,15 @@ import Testing
             let text = Self.words(kind, fields, outside: outside)
             #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  ") && !text.contains("RecordPhrase"), "\(kind): \(text)")
         }
+    }
+
+    /// The log a kernel found at its start and wrote in place says nothing of missing changes.
+    @MainActor
+    @Test func aLogWrittenBackSaysWhatHappened() {
+        let line = Self.line("disk_gap", ["reason": "written_back", "commit": 7], outside: "disk_tap")
+        #expect(Self.shown(line) == "The computer's disk was left with changes in its log; they were written in place at its start")
+        let lost = Self.line("disk_gap", ["reason": "taken_back", "commit": 7], outside: "disk_tap")
+        #expect(Self.shown(lost) == "Changes on the disk may be missing: taken back")
     }
 
     @Test func aMissingStretchIsCounted() {

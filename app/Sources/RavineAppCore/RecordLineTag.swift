@@ -12,7 +12,12 @@ public enum RecordLineTag {
         case .fileChange: "File"
         case .hostReached: "Host"
         case .control: "Control"
-        case .gap, .diskGap, .silence: EpistemicClassifier.classify(recordLine: line) == .gap ? "Gap" : "Report"
+        case .gap, .diskGap, .silence:
+            switch EpistemicClassifier.classify(recordLine: line) {
+            case .gap: "Gap"
+            case .fact: "Control"
+            default: "Report"
+            }
         case .report: "Report"
         case .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,

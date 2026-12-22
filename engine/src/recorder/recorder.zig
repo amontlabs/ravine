@@ -114,7 +114,7 @@ fn sectionOf(k: api.StoredKind, is_report: bool, from_engine: bool) Section {
             .host_reached => .hosts,
             .gap, .disk_gap, .silence => .gaps,
             .report, .other => .reports,
-            .control, .event, .mark, .caller, .keychain_store => .engine,
+            .control, .event, .mark, .caller, .keychain_store, .log_written_back => .engine,
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
@@ -176,7 +176,7 @@ const Chain = struct {
         c.lines += 1;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
         const is_report = std.mem.eql(u8, lh.is, "report");
-        const kind = api.StoredKind.of(lh.kind);
+        const kind = api.StoredKind.ofLine(lh.kind, bytes);
         return .{
             .at = .{ .seq = lh.seq, .segment = n, .offset = offset, .len = @intCast(bytes.len), .hash = c.prev },
             .time_ns = time_ns,
@@ -785,7 +785,7 @@ pub const Scope = struct {
             },
         };
         const is_report = isReport(source.is());
-        const kind = api.StoredKind.of(kind_name);
+        const kind = api.StoredKind.ofLine(kind_name, bytes);
         const line: Line = .{
             .at = .{ .seq = self.next_seq, .segment = self.segment, .offset = self.size, .len = @intCast(bytes.len), .hash = segment.lineHash(bytes) },
             .time_ns = time_ns,
@@ -2892,6 +2892,18 @@ test "a query's kind bits keep their numbers, and every other name is control" {
         try testing.expectEqual(KindIndex.control, kindIndex(false, name));
         try testing.expectEqual(KindIndex.report, kindIndex(true, name));
     }
+}
+
+test "a log the kernel wrote back at its start is asked for with control, and any loss of the disk's with the gaps" {
+    for ([_][]const u8{ "written_back", "journal", "paused_by_fault" }, [_]KindIndex{ .control, .gap, .gap }) |reason, want| {
+        var buf: [160]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{{\"is\":\"fact\",\"kind\":\"disk_gap\",\"reason\":\"{s}\",\"block\":0,\"commit\":7}}", .{reason});
+        try testing.expectEqual(want, api.StoredKind.ofLine("disk_gap", line).queryKind(false));
+        try testing.expectEqual(KindIndex.report, api.StoredKind.ofLine("disk_gap", line).queryKind(true));
+        // Only a gap of the disk is sorted by its reason.
+        try testing.expectEqual(KindIndex.gap, api.StoredKind.ofLine("gap", line).queryKind(false));
+    }
+    try testing.expectEqual(KindIndex.gap, api.StoredKind.ofLine("disk_gap", "{\"kind\":\"disk_gap\"}").queryKind(false));
 }
 
 /// The reference of how a stored line is sorted, written out name by name: what

@@ -1982,6 +1982,14 @@ pub export fn ravine_extension_files_check(manifest_path: RavineStr, manifest_js
     });
 }
 
+pub export fn ravine_record_disk_gap_is_loss(reason: RavineStr, out_loss: ?*bool) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_loss orelse return looseArg(gpa, "out_loss is NULL");
+    o.* = true;
+    o.* = api.StoredKind.diskGapIsLoss(strOf(reason) orelse return looseArg(gpa, "reason"));
+    return ok();
+}
+
 pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_text orelse return looseArg(gpa, "out_text is NULL");

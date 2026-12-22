@@ -388,12 +388,17 @@ pub fn sectionBit(s: Section) u8 {
     return @as(u8, 1) << @backingInt(s);
 }
 
+/// The kind of `l`: a gap of the disk only when its reason is a loss.
+pub fn kindOf(l: *const Line) api.StoredKind {
+    return api.StoredKind.of(l.kind).ofReason(strField(l.object, "reason"));
+}
+
 /// The section of `l`, as `api.StoredKind.shown` sorts it, as the command and the app show the
 /// same line. A line shown as a report goes with the reports whatever it says it is: a fact of a
 /// kind no reader knows, or of an engine event's name from a source that is not the engine, is
 /// never a fact of the receipt, nor a change made by Ravine (`never-shown-as-a-fact`).
 pub fn sectionOf(l: *const Line) Section {
-    const k = api.StoredKind.of(l.kind);
+    const k = kindOf(l);
     return switch (k.shown(!l.is_fact, fromEngine(l))) {
         .report => .reports,
         .gap => .gaps,
@@ -404,7 +409,7 @@ pub fn sectionOf(l: *const Line) Section {
             .host_reached => .hosts,
             .gap, .disk_gap, .silence => .gaps,
             .report, .other => .reports,
-            .control, .event, .mark, .caller, .keychain_store => .engine,
+            .control, .event, .mark, .caller, .keychain_store, .log_written_back => .engine,
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
@@ -2024,6 +2029,19 @@ test "B9: receipt export places gap, disk_gap, and silence in gaps section" {
     }
 }
 
+test "a log the kernel wrote back at its start is no gap of a receipt, and every other reason is one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "written_back", "journal", "taken_back", "paused_by_fault", "written", "" }, 0..) |reason, i| {
+        const fields = try std.fmt.allocPrint(arena, ",\"reason\":\"{s}\",\"block\":0,\"commit\":7,\"ino\":0", .{reason});
+        const said = try testLine(arena, 1, "2026-11-28T10:01:00.000000000Z", "fact", "disk_gap", fields);
+        try std.testing.expectEqual(@as(Section, if (i == 0) .engine else .gaps), sectionOf(try oneLine(arena, said)));
+        const reported = try testLine(arena, 1, "2026-11-28T10:01:00.000000000Z", "report", "disk_gap", fields);
+        try std.testing.expectEqual(Section.reports, sectionOf(try oneLine(arena, reported)));
+    }
+}
+
 /// The reference of where a line goes in a receipt: what is shown as a report is a report, a gap
 /// is a gap, and only what is shown as a fact is one of the receipt's facts.
 const SectionModel = struct {
@@ -2135,7 +2153,7 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
                 .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
                 .service, .service_call, .header_set, .header_removed => .boundary,
-                .control, .event, .mark, .caller, .keychain_store, .report, .other => .engine,
+                .control, .event, .mark, .caller, .keychain_store, .log_written_back, .report, .other => .engine,
             };
         }
     };

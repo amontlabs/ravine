@@ -152,6 +152,13 @@ fn fileFact(ino: u64, size: u64) storage.observer.Event {
 
 const all_streams = [_]rec.Stream{ .boundary, .disk_tap, .kernel_ring, .program_account };
 
+test "of the reasons the helper's observer gives, the log written back alone is no loss to who reads the record" {
+    const observer = @import("storage").observer;
+    for (std.enums.values(observer.GapReason)) |reason| {
+        try testing.expectEqual(reason != .written_back, @import("engine").api.StoredKind.diskGapIsLoss(@tagName(reason)));
+    }
+}
+
 test "a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts" {
     var b: Bench = .{ .tmp = undefined };
     try b.start("record-stream", null);

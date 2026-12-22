@@ -277,6 +277,8 @@ typedef enum RavineRecordIs {
 #define RAVINE_RECORD_KIND_FILE_CHANGE (1ull << 2)
 #define RAVINE_RECORD_KIND_HOST_REACHED (1ull << 3)
 #define RAVINE_RECORD_KIND_CONTROL (1ull << 4)
+/* Lines that say something may be missing. A disk_gap line whose reason is no loss
+ * (ravine_record_disk_gap_is_loss) is one of RAVINE_RECORD_KIND_CONTROL. */
 #define RAVINE_RECORD_KIND_GAP (1ull << 5)
 #define RAVINE_RECORD_KIND_REPORT (1ull << 6)
 
@@ -476,6 +478,11 @@ RavineStatus ravine_record_query_pages(RavineClient client, uint64_t computer, R
                                    RavineOptU64 kinds, int32_t is, RavineOptU32 limit, RavineOptU64 after_seq,
                                    RavineRecordPageFn on_page, void *ctx);
 RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBuf *out_json);
+/* Whether a line of kind "disk_gap" with this reason says that changes of the disk may be missing,
+ * as the engine, its receipts and the command read it. It is false for "written_back", the log a
+ * kernel found at its start and wrote in place, and true for a reason this build does not know. It
+ * asks no engine. */
+RavineStatus ravine_record_disk_gap_is_loss(RavineStr reason, bool *out_loss);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
  * object per line. An opinion is never a fact. after_line is 1-based. */

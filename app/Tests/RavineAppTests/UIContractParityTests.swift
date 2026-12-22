@@ -93,8 +93,26 @@ import Testing
         #expect(EpistemicClassifier.classify(recordLine: reportDiskGap) == .report)
     }
 
+    /// The log a kernel found at its start and wrote in place is a line of kind `disk_gap`, and no gap.
+    @Test func aLogWrittenBackIsNoGap() {
+        func line(_ reason: String, is epistemic: String) -> RecordLine {
+            Wire.recordLine(
+                seq: 1, history: Wire.historyHex(7), eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001,
+                kind: "disk_gap", is: epistemic, fields: ["reason": reason, "commit": 7], outside: "disk_tap")
+        }
+        let writtenBack = line("written_back", is: "fact")
+        #expect(!writtenBack.isLoss)
+        #expect(EpistemicClassifier.classify(recordLine: writtenBack) == .fact)
+        #expect(RecordLineTag.of(writtenBack) == "Control")
+        #expect(EpistemicClassifier.classify(recordLine: line("written_back", is: "report")) == .report)
+        for reason in ["journal", "taken_back", "paused_by_fault", "a reason of a later build"] {
+            #expect(line(reason, is: "fact").isLoss)
+            #expect(RecordLineTag.of(line(reason, is: "fact")) == "Gap")
+        }
+    }
+
     /// The kinds a stored line names, as the engine's `api.StoredKind` lists them, read from
-    /// its source: every name but `event` and `other`.
+    /// its source: every name but those the engine gives a line and no line writes.
     static func engineStoredKinds(_ source: String) -> [String]? {
         guard let start = source.range(of: "pub const StoredKind = enum {") else { return nil }
         let body = source[start.upperBound...]
@@ -105,7 +123,7 @@ import Testing
             guard line.hasSuffix(","), !line.hasPrefix("//") else { continue }
             let name = String(line.dropLast())
             guard name.allSatisfy({ $0.isLetter || $0 == "_" }) else { continue }
-            if name != "event" && name != "other" { names.append(name) }
+            if !["event", "other", "log_written_back"].contains(name) { names.append(name) }
         }
         return names
     }
