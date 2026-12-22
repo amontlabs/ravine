@@ -698,6 +698,34 @@ test "a Google call or result whose id or name was cut says so" {
     try testing.expect(std.mem.find(u8, out.items, "cut=") == null);
 }
 
+test "a Google request in snake case gives what it gives in camel case" {
+    const camel = "{\"contents\":[{\"parts\":[{\"functionResponse\":{\"id\":\"i\",\"name\":\"f\",\"response\":{\"a\":1}}},{\"functionResponse\":{\"name\":\"g\",\"response\":{}}}]}]," ++
+        "\"generationConfig\":{\"maxOutputTokens\":64,\"thinkingConfig\":{\"thinkingBudget\":32,\"thinkingLevel\":\"low\"}}}";
+    const snake = "{\"contents\":[{\"parts\":[{\"function_response\":{\"id\":\"i\",\"name\":\"f\",\"response\":{\"a\":1}}},{\"function_response\":{\"name\":\"g\",\"response\":{}}}]}]," ++
+        "\"generation_config\":{\"max_output_tokens\":64,\"thinking_config\":{\"thinking_budget\":32,\"thinking_level\":\"low\"}}}";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for ([_][]const u8{ camel, snake, "{\"request\":" ++ snake ++ "}" }) |body| {
+        _ = try request(.gemini, body, &out);
+        try testing.expectEqualStrings(
+            \\program.tool_result id=i bytes=7
+            \\program.tool_result id=g bytes=2
+            \\max_output=64
+            \\thinking_budget=32
+            \\effort=low
+            \\program.messages=1
+            \\tools=0
+            \\
+        , out.items);
+    }
+    // A name written twice is said, however it is spelled.
+    _ = try request(.gemini, "{\"generation_config\":{\"max_output_tokens\":1},\"generation_config\":{\"thinking_config\":{},\"thinking_config\":{\"thinking_budget\":1,\"thinking_budget\":2,\"thinking_level\":\"a\",\"thinking_level\":\"b\"}}}", &out);
+    for ([_][]const u8{ "generation_config", "thinking_config", "thinking_budget", "thinking_level" }) |key| {
+        var buf: [40]u8 = undefined;
+        try testing.expect(std.mem.find(u8, out.items, try std.fmt.bufPrint(&buf, "twice={s}\n", .{key})) != null);
+    }
+}
+
 test "a shell call of a Responses reply is not told as the program's" {
     const doc = "{\"output\":[{\"type\":\"shell_call\",\"call_id\":\"c1\",\"action\":{}},{\"type\":\"local_shell_call\",\"call_id\":\"c2\"}]}";
     var out: std.ArrayList(u8) = .empty;
