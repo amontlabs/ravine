@@ -58,7 +58,8 @@ fn isPlainStruct(comptime T: type) bool {
 
 /// Writes `v` as `json.write` does, with each time's text beside it.
 fn writeValue(jw: *json.Stringify, comptime T: type, v: *const T) Error!void {
-    if (T == []const u8) return writeString(jw, v.*);
+    // Valid UTF-8, with nothing a terminal reads as a command, and never an array of numbers.
+    if (T == []const u8) return json.writeString(jw, v.*, null);
     if (comptime text_mod.isList(T)) {
         try jw.beginArray();
         for (v.constSlice()) |*item| try writeValue(jw, T.Item, item);
@@ -121,8 +122,9 @@ fn writeUnionFields(jw: *json.Stringify, comptime T: type, v: *const T) Error!vo
     }
 }
 
-/// A line of a union whose case is `kind`, holding what `writeData` writes as its `data`.
-fn caseLine(w: *Writer, kind: []const u8, comptime writeData: anytype, data: anytype) Error!void {
+/// A line of a union whose case is `kind`, with `data`: as `line` writes the union, without a
+/// copy of a large case into one.
+fn caseLine(w: *Writer, kind: []const u8, comptime T: type, data: *const T) Error!void {
     var jw: json.Stringify = .{ .writer = w };
     try jw.beginObject();
     try jw.objectField("v");
@@ -130,51 +132,33 @@ fn caseLine(w: *Writer, kind: []const u8, comptime writeData: anytype, data: any
     try jw.objectField("kind");
     try jw.write(kind);
     try jw.objectField("data");
-    try writeData(&jw, data);
+    try writeValue(&jw, T, data);
     try jw.endObject();
     try w.writeAll("\n");
-}
-
-fn writeState(jw: *json.Stringify, p: *const Projection) Error!void {
-    try writeValue(jw, Projection, p);
-}
-
-fn writeEvent(jw: *json.Stringify, r: *const api.EventRecord) Error!void {
-    try writeValue(jw, api.EventRecord, r);
-}
-
-fn writeResync(jw: *json.Stringify, rs: *const api.Resync) Error!void {
-    try writeValue(jw, api.Resync, rs);
-}
-
-/// A string, as `json.writeString` writes every string of the C interface's answers: valid
-/// UTF-8, with nothing a terminal reads as a command, and never an array of numbers.
-fn writeString(jw: *json.Stringify, s: []const u8) Error!void {
-    try json.writeString(jw, s, null);
 }
 
 // The lines of `engine follow`, each a case of `table.FollowLine`.
 
 pub fn followState(w: *Writer, p: *const Projection) Error!void {
-    try caseLine(w, "state", writeState, p);
+    try caseLine(w, "state", Projection, p);
 }
 
 pub fn followEvent(w: *Writer, r: *const api.EventRecord) Error!void {
-    try caseLine(w, "event", writeEvent, r);
+    try caseLine(w, "event", api.EventRecord, r);
 }
 
 pub fn followResync(w: *Writer, rs: *const api.Resync) Error!void {
-    try caseLine(w, "resync", writeResync, rs);
+    try caseLine(w, "resync", api.Resync, rs);
 }
 
 // The line of `receipts export --json`, a case of `table.ExportLine`.
 
 pub fn exportText(w: *Writer, text: []const u8) Error!void {
-    try caseLine(w, "text", writeString, text);
+    try caseLine(w, "text", []const u8, &text);
 }
 
 pub fn exportWritten(w: *Writer, path: []const u8) Error!void {
-    try caseLine(w, "written", writeString, path);
+    try caseLine(w, "written", []const u8, &path);
 }
 
 /// The line of `panels show --json`: the engine's JSON of the panel, the form's `"v"` first and
@@ -189,56 +173,25 @@ pub fn panelLine(w: *Writer, panel_json: []const u8) Error!void {
     try w.writeAll("\n");
 }
 
-/// The line an error prints on standard error: `table.ErrorLine`.
+/// The line an error prints on standard error.
 pub fn errorLine(w: *Writer, name: []const u8, exit: table.Exit, message: []const u8) Error!void {
-    var jw: json.Stringify = .{ .writer = w };
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("error");
-    try writeString(&jw, name);
-    try jw.objectField("exit");
-    try jw.write(@backingInt(exit));
-    try jw.objectField("message");
-    try writeString(&jw, message);
-    try jw.endObject();
-    try w.writeAll("\n");
+    try line(w, table.ErrorLine, &.{ .@"error" = name, .exit = @backingInt(exit), .message = message });
 }
+
+const HostWarning = struct { warning: []const u8, host: []const u8, message: []const u8 };
 
 /// A line `computers list --json` prints on standard error for a registered host that did not
 /// answer: its computers are not among the lines.
 pub fn hostWarningLine(w: *Writer, warning: []const u8, host: []const u8, message: []const u8) Error!void {
-    var jw: json.Stringify = .{ .writer = w };
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("warning");
-    try writeString(&jw, warning);
-    try jw.objectField("host");
-    try writeString(&jw, host);
-    try jw.objectField("message");
-    try writeString(&jw, message);
-    try jw.endObject();
-    try w.writeAll("\n");
+    try line(w, HostWarning, &.{ .warning = warning, .host = host, .message = message });
 }
+
+const Warning = struct { warning: []const u8, computer: u64, host: ?[]const u8, message: []const u8 };
 
 /// A line `secrets attach --json` prints on standard error: what a secret's host still needs.
 /// `host` is null for what is said of the whole computer.
 pub fn warningLine(w: *Writer, warning: []const u8, computer: u64, host: ?[]const u8, message: []const u8) Error!void {
-    var jw: json.Stringify = .{ .writer = w };
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("warning");
-    try writeString(&jw, warning);
-    try jw.objectField("computer");
-    try jw.write(computer);
-    try jw.objectField("host");
-    if (host) |h| try writeString(&jw, h) else try jw.write(null);
-    try jw.objectField("message");
-    try writeString(&jw, message);
-    try jw.endObject();
-    try w.writeAll("\n");
+    try line(w, Warning, &.{ .warning = warning, .computer = computer, .host = host, .message = message });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -258,6 +211,9 @@ test "every line is one JSON object with its version first" {
     try exportWritten(&aw.writer, "/Users/a/receipt");
     try followResync(&aw.writer, &.{ .history = @fromBackingInt(1), .last_event = @fromBackingInt(9) });
     try errorLine(&aw.writer, "unknown_computer", .refused, "No computer has this id.");
+    try hostWarningLine(&aw.writer, "host_unreachable", "devbox", "it did not \x1b answer");
+    try warningLine(&aw.writer, "host_not_read", 3, "pypi.org", "it is not read");
+    try warningLine(&aw.writer, "network_closed", 3, null, "it is closed");
     try testing.expectEqualStrings(
         \\{"v":9,"version":2,"history":"00000000000000000000000000000abc","event_seq":4,"recorder_acked_seq":4,"recorder_state":"running","computers_count":1}
         \\{"v":9,"kind":"op","data":7}
@@ -265,6 +221,9 @@ test "every line is one JSON object with its version first" {
         \\{"v":9,"kind":"written","data":"/Users/a/receipt"}
         \\{"v":9,"kind":"resync","data":{"history":"00000000000000000000000000000001","last_event":9}}
         \\{"v":9,"error":"unknown_computer","exit":1,"message":"No computer has this id."}
+        \\{"v":9,"warning":"host_unreachable","host":"devbox","message":"it did not \u001b answer"}
+        \\{"v":9,"warning":"host_not_read","computer":3,"host":"pypi.org","message":"it is not read"}
+        \\{"v":9,"warning":"network_closed","computer":3,"host":null,"message":"it is closed"}
         \\
     , aw.written());
 }
