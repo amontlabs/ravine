@@ -188,8 +188,16 @@ fn waitForHostIn(
     return false;
 }
 
+/// Prints the end of the log at `path`; of the boundary's, first the end of what was moved aside
+/// when the file was full.
 fn dumpLogTail(gpa: std.mem.Allocator, label: []const u8, path: [:0]const u8) void {
-    const data = sys.readFileAlloc(gpa, path, 4 * 1024 * 1024) catch |err| {
+    var older_buf: sys.PathBuf = undefined;
+    if (std.mem.endsWith(u8, path, "/boundary.log")) {
+        if (sys.pathZ(&older_buf, "{s}.1", .{path})) |older| {
+            if (sys.stat(older)) |_| dumpLogTail(gpa, "boundary.log.1", older) else |_| {}
+        } else |_| {}
+    }
+    const data = sys.readFileAlloc(gpa, path, 256 * 1024 * 1024) catch |err| {
         std.debug.print("acceptance: {s}: unreadable ({t})\n", .{ label, err });
         return;
     };
@@ -717,7 +725,7 @@ const FakeService = struct {
 
     /// The allowed `service-call` facts for `path` that the helper's record holds now.
     fn allowedFacts(f: *FakeService, path: []const u8) usize {
-        const text = sys.readFileAlloc(alloc, f.record_path, 64 * 1024 * 1024) catch return 0;
+        const text = harness.readBoundaryLog(alloc, f.record_path) catch return 0;
         defer alloc.free(text);
         var needle_buf: [160]u8 = undefined;
         const needle = std.fmt.bufPrint(&needle_buf, "\"path\":\"{s}\"", .{path}) catch return 0;
@@ -949,7 +957,7 @@ fn runServiceScenarios(
     var tags = try runSsh(gpa, tio, ssh_config, ssh_alias, half_close_client_cmd);
     defer tags.deinit(gpa);
     sys.sleepMs(500);
-    const helper_log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+    const helper_log = try harness.readBoundaryLog(gpa, record_path);
     defer gpa.free(helper_log);
     const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
     defer gpa.free(facts_jsonl);
@@ -1043,7 +1051,7 @@ fn runServiceScenarios(
         var delete = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-X DELETE -d '" ++ admin_body ++ "' " ++ service_url ++ "/api/delete");
         defer delete.deinit(gpa);
         sys.sleepMs(300);
-        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        const log = try harness.readBoundaryLog(gpa, record_path);
         defer gpa.free(log);
         const facts = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
         defer gpa.free(facts);
@@ -1067,7 +1075,7 @@ fn runServiceScenarios(
         var cloud = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ chat_cloud_body ++ "' " ++ service_url ++ "/api/chat");
         defer cloud.deinit(gpa);
         sys.sleepMs(300);
-        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        const log = try harness.readBoundaryLog(gpa, record_path);
         defer gpa.free(log);
         const refused = curlStatus(cloud.stdout) == 403;
         const unforwarded = fake.count() == reached_before;
@@ -1087,7 +1095,7 @@ fn runServiceScenarios(
         var ambiguous = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ chat_ambiguous_body ++ "' " ++ service_url ++ "/api/chat");
         defer ambiguous.deinit(gpa);
         sys.sleepMs(300);
-        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        const log = try harness.readBoundaryLog(gpa, record_path);
         defer gpa.free(log);
         const refused = curlStatus(ambiguous.stdout) == 403;
         const unforwarded = fake.count() == reached_before;
@@ -1151,7 +1159,7 @@ fn runServiceScenarios(
         sys.sleepMs(300);
         var fork_log_buf: sys.PathBuf = undefined;
         const fork_log_path = try sys.pathZ(&fork_log_buf, "{s}/computers/c-{x:0>16}/boundary.log", .{ data_dir, fork_id });
-        const fork_log = sys.readFileAlloc(gpa, fork_log_path, 64 * 1024 * 1024) catch try gpa.dupe(u8, "");
+        const fork_log = harness.readBoundaryLog(gpa, fork_log_path) catch try gpa.dupe(u8, "");
         defer gpa.free(fork_log);
 
         const forwarder_runs = std.mem.indexOf(u8, looked.stdout, "FORWARDER:active") != null;
@@ -1619,8 +1627,10 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         const console_path = try sys.pathZ(&console_buf, "{s}/computers/c-0000000000000001/console.log", .{data_dir});
         var bnd_buf: sys.PathBuf = undefined;
         const bnd_path = try sys.pathZ(&bnd_buf, "{s}/computers/c-0000000000000001/boundary.log", .{data_dir});
+        const bnd_log = try harness.readBoundaryLog(gpa, bnd_path);
+        defer gpa.free(bnd_log);
         const no_secret_in_logs = !try harness.fileHolds(gpa, console_path, synthetic_secret) and
-            !try harness.fileHolds(gpa, bnd_path, synthetic_secret);
+            std.mem.indexOf(u8, bnd_log, synthetic_secret) == null;
 
         const ok = reached_other_host and only_placeholder_sent and no_real_secret_sent and no_secret_in_record and no_secret_in_logs;
         if (!ok) {

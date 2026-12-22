@@ -2861,7 +2861,13 @@ fn caseBoundaryLogLastCount(slot: usize) !void {
     out.budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 1, .lines_ns = 1 };
     _ = c.pthread_mutex_unlock(&out.mutex);
     for (0..3) |_| out.write("\"kind\":\"lookup\"", .{});
+    // Then calls that are written whatever the budget holds, past what one file does.
+    out.file_max = 2048;
+    for (0..40) |n| try testing.expect(out.put("\"kind\":\"service-call\",\"call\":{d}", .{n}));
+    var older_buf: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&older_buf, "{s}/boundary.log.1", .{w.dir()}));
     try run.stop();
+    try expectRegistered(w.data(), computer_id);
     var pb: sys.PathBuf = undefined;
     const text = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/boundary.log", .{w.dir()}), 1 << 20);
     defer gpa.free(text);
