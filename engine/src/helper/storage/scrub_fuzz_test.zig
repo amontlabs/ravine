@@ -33,12 +33,16 @@ fn entry(list: *std.ArrayList([]const u8), data: []const u8, knob: u64) error{Ou
     try list.append(gpa, out);
 }
 
-/// A formatted disk holding a token in a file, and committed transactions that go round the end
+/// A formatted disk holding a token in a file, which links lead to, and committed transactions that go round the end
 /// of the journal and wait for their replay.
 fn seed() ![]u8 {
     const disk = try gpa.alloc(u8, blocks * bs);
     try image.format(disk, true);
     try image.makeFile(disk, 11, 30, image.root_block, "login.json", token ++ "v1abc");
+    // The scrub looks for logins under `/root`, through a link held in its inode and one in a block.
+    try image.makeDir(disk, 12, 37, image.root_ino, image.root_block, "root");
+    try image.makeLink(disk, 13, 37, ".codex", ".", 0);
+    try image.makeLink(disk, 14, 37, "auth.json", "/root/.codex/.codex/.codex/.codex/.codex/.codex/.codex/../login.json", 38);
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
     var touched: std.ArrayList(u64) = .empty;
@@ -93,6 +97,9 @@ test "fuzz the fork's scrub" {
     defer gpa.free(sb);
     std.mem.writeInt(u32, sb[1024 + 0xE8 ..][0..4], 11, .little);
     try entry(&corpus, sb, 0);
+    // The folder that holds the links, and the target held in a block, which leads to itself.
+    try entry(&corpus, disk[37 * bs ..][0..bs], 37);
+    try entry(&corpus, "/root/auth.json/../auth.json", 38);
     try testing.fuzz({}, fuzzScrub, .{ .corpus = corpus.items });
 }
 

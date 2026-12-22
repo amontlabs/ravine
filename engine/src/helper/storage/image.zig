@@ -267,6 +267,26 @@ pub fn makeFile(img: []u8, ino: u32, b: u64, dir: u64, name: []const u8, content
     try addEntry(img, dir, ino, name, 1);
 }
 
+/// Makes inode `ino` a symbolic link to `target`, named `name` in directory block `dir`. A target
+/// of 60 bytes or more lies in block `held`; a shorter one in the inode itself.
+pub fn makeLink(img: []u8, ino: u32, dir: u64, name: []const u8, target: []const u8, held: u64) Error!void {
+    const in_block = target.len >= 60;
+    writeInode(img, ino, 0xA1FF, target.len, 1, held, if (in_block) 1 else 0, 1);
+    const b = img[itable_block * block_size + (ino - 1) * inode_size ..][0..inode_size];
+    if (in_block) {
+        put32(b, 28, block_size / 512);
+        @memset(block(img, held), 0);
+        @memcpy(block(img, held)[0..target.len], target);
+        setBlockUsed(img, held, true);
+    } else {
+        put32(b, 32, 0);
+        @memset(b[40..100], 0);
+        @memcpy(b[40..][0..target.len], target);
+    }
+    setInodeUsed(img, ino, true);
+    try addEntry(img, dir, ino, name, 7);
+}
+
 /// Turns on `metadata_csum` and writes the superblock's and the journal superblock's
 /// checksums.
 pub fn sealChecksums(img: []u8) void {

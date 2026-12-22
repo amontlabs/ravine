@@ -1,0 +1,510 @@
+//! The fork's scrub follows symbolic links to the logins and the host keys it removes, as the
+//! computer's kernel would (`login-handling`): what a link leads to goes, and a link that leads to
+//! nothing leaves nothing to remove. The last test holds the scrub to a plain model of the kernel's
+//! path lookup, on random folders, files and links.
+
+const std = @import("std");
+const io_mod = @import("io.zig");
+const ext4 = @import("ext4.zig");
+const image = @import("image.zig");
+const meta_csum = @import("csum.zig");
+const scrub = @import("scrub.zig");
+const testing = std.testing;
+const gpa = testing.allocator;
+const block_size = ext4.block_size;
+
+const secret = "{\"refresh_token\":\"rt_codexsecret\"}";
+const host_key = "a host key";
+
+/// `text` written `n` times.
+fn times(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 {
+    return @ptrCast(&@as([n][text.len]u8, @splat(text[0..text.len].*)));
+}
+
+fn inodeBytes(d: []u8, ino: u32) []u8 {
+    return d[image.itable_block * block_size + (ino - 1) * image.inode_size ..][0..image.inode_size];
+}
+
+/// A disk scrubbed on a simulated machine.
+const Scrubbed = struct {
+    sim: io_mod.SimStorageIo,
+
+    fn run(d: []const u8) !Scrubbed {
+        var out: Scrubbed = .{ .sim = .init(gpa, 1) };
+        errdefer out.sim.deinit();
+        const s = out.sim.storage();
+        const h = try s.create("fork.tmp", true);
+        defer s.close(h);
+        try s.pwrite(h, d, 0);
+        try scrub.scrub(gpa, s, h, &.{"RAVINETOK-"});
+        return out;
+    }
+
+    fn holds(self: *const Scrubbed, text: []const u8) bool {
+        return std.mem.indexOf(u8, self.sim.contents("fork.tmp") orelse text, text) != null;
+    }
+};
+
+fn refused(want: anyerror, d: []const u8) !void {
+    if (Scrubbed.run(d)) |ok| {
+        var made = ok;
+        made.sim.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(want, err);
+}
+
+fn testImage(blocks: usize) ![]u8 {
+    const d = try gpa.alloc(u8, blocks * block_size);
+    errdefer gpa.free(d);
+    try image.format(d, true);
+    return d;
+}
+
+/// `/srv` (inode 13, block 40), `/srv/.codex/auth.json` (inode 15) and a host key in `/srv`.
+fn makeSrv(d: []u8) !void {
+    try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "srv");
+    try image.makeDir(d, 14, 41, 13, 40, ".codex");
+    try image.makeFile(d, 15, 42, 41, "auth.json", secret);
+    try image.makeFile(d, 16, 43, 40, "ssh_host_ed25519_key", host_key);
+}
+
+test "a login or a host key goes when any part of the path to it is a symbolic link" {
+    const Case = enum { login_folder, login_file, a_home, root_home, homes, etc, ssh, key_file };
+    const root = image.root_block;
+    for (std.enums.values(Case)) |case| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try makeSrv(d);
+        var gone: []const u8 = secret;
+        switch (case) {
+            .login_folder => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+                try image.makeLink(d, 18, 44, ".codex", "/srv/.codex", 0);
+            },
+            .login_file => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+                try image.makeDir(d, 19, 45, 17, 44, ".codex");
+                try image.makeLink(d, 18, 45, "auth.json", "../../srv/.codex/auth.json", 0);
+            },
+            .a_home => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "home");
+                try image.makeLink(d, 18, 44, "ana", "/srv", 0);
+            },
+            .root_home => try image.makeLink(d, 18, root, "root", "srv", 0),
+            // `/home` is `/`: `/srv` is one of the homes.
+            .homes => try image.makeLink(d, 18, root, "home", "/", 0),
+            .etc => {
+                try image.makeDir(d, 17, 44, 13, 40, "ssh");
+                try image.makeFile(d, 19, 45, 44, "ssh_host_rsa_key", "another host key");
+                try image.makeLink(d, 18, root, "etc", "/srv", 0);
+                gone = "another host key";
+            },
+            .ssh => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "etc");
+                try image.makeLink(d, 18, 44, "ssh", "../srv", 0);
+                gone = host_key;
+            },
+            .key_file => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "etc");
+                try image.makeDir(d, 19, 45, 17, 44, "ssh");
+                try image.makeLink(d, 18, 45, "ssh_host_rsa_key", "/srv/ssh_host_ed25519_key", 0);
+                gone = host_key;
+            },
+        }
+        var out = Scrubbed.run(d) catch |err| {
+            std.debug.print("refused: {t}\n", .{case});
+            return err;
+        };
+        defer out.sim.deinit();
+        if (out.holds(gone)) {
+            std.debug.print("still there: {t}\n", .{case});
+            return error.TestUnexpectedResult;
+        }
+        // The one the path does not lead to stays.
+        try testing.expect(out.holds(if (gone.ptr == secret.ptr) host_key else secret));
+    }
+}
+
+test "a link that leads nowhere, or round in a loop, leaves the fork as it is" {
+    const Case = struct { target: []const u8, second: []const u8 = "/srv" };
+    const long: [300]u8 = @splat('n');
+    const cases = [_]Case{
+        .{ .target = "/nowhere/.codex" },
+        .{ .target = "/srv/.codex/auth.json/more" },
+        // A file with a slash after it is no file to the kernel.
+        .{ .target = "/srv/.codex/auth.json/" },
+        .{ .target = "/srv/.codex/auth.json/." },
+        .{ .target = "/srv/.codex" },
+        .{ .target = "auth.json" },
+        .{ .target = "second", .second = "auth.json" },
+        .{ .target = "/dev/null" },
+        .{ .target = "/dev/null/auth.json" },
+        .{ .target = "/" ++ long ++ "/.codex/auth.json" },
+    };
+    const root = image.root_block;
+    for (cases) |c| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try makeSrv(d);
+        try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+        try image.makeDir(d, 19, 45, 17, 44, ".codex");
+        try image.makeLink(d, 18, 45, "auth.json", c.target, 50);
+        try image.makeLink(d, 20, 45, "second", c.second, 51);
+        try image.makeDir(d, 21, 46, image.root_ino, root, "dev");
+        try image.makeFile(d, 22, 47, 46, "null", "");
+        std.mem.writeInt(u16, inodeBytes(d, 22)[0..2], 0x21B6, .little);
+        var out = Scrubbed.run(d) catch |err| {
+            std.debug.print("refused: {s}\n", .{c.target});
+            return err;
+        };
+        defer out.sim.deinit();
+        if (!out.holds(secret)) {
+            std.debug.print("removed: {s}\n", .{c.target});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a path of forty links is followed, and one of forty-one leads nowhere" {
+    for ([_]u32{ 40, 41 }) |links| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try makeSrv(d);
+        try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+        // `/root/.codex` is the first link, each names the next, and the last names the folder.
+        for (0..links) |i| {
+            var name: [8]u8 = undefined;
+            var target: [8]u8 = undefined;
+            const n = if (i == 0) ".codex" else try std.fmt.bufPrint(&name, "l{d}", .{i});
+            const t = if (i + 1 == links) "/srv/.codex" else try std.fmt.bufPrint(&target, "l{d}", .{i + 1});
+            try image.makeLink(d, @intCast(18 + i), 44, n, t, 0);
+        }
+        var out = try Scrubbed.run(d);
+        defer out.sim.deinit();
+        try testing.expectEqual(links == 41, out.holds(secret));
+    }
+}
+
+test "a target held in a block is read, by extents or by ext2's block map" {
+    for ([_]bool{ true, false }) |mapped_by_extents| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try makeSrv(d);
+        try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+        const target = "/srv" ++ times("/../srv", 12) ++ "/.codex";
+        try image.makeLink(d, 18, 44, ".codex", target, 50);
+        if (!mapped_by_extents) {
+            const inode = inodeBytes(d, 18);
+            std.mem.writeInt(u32, inode[32..36], 0, .little);
+            @memset(inode[40..100], 0);
+            std.mem.writeInt(u32, inode[40..44], 50, .little);
+        }
+        var out = try Scrubbed.run(d);
+        defer out.sim.deinit();
+        try testing.expect(!out.holds(secret));
+    }
+}
+
+test "a link the scrub cannot read refuses the fork" {
+    const Case = enum { long_in_inode, long_in_block, hole, past_disk, map_past_disk, no_inode, broken_folder };
+    for (std.enums.values(Case)) |case| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try makeSrv(d);
+        try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+        const in_block = "/srv" ++ times("/../srv", 12) ++ "/.codex";
+        try image.makeLink(d, 18, 44, ".codex", if (case == .long_in_inode or case == .broken_folder) "/srv/.codex" else in_block, 50);
+        const inode = inodeBytes(d, 18);
+        var want: anyerror = error.Dirent;
+        switch (case) {
+            .long_in_inode => std.mem.writeInt(u32, inode[4..8], 60, .little),
+            .long_in_block => std.mem.writeInt(u32, inode[4..8], block_size, .little),
+            .hole => std.mem.writeInt(u16, inode[42..44], 0, .little),
+            .past_disk => {
+                std.mem.writeInt(u32, inode[60..64], 9999, .little);
+                want = error.Extent;
+            },
+            .map_past_disk => {
+                std.mem.writeInt(u32, inode[32..36], 0, .little);
+                @memset(inode[40..100], 0);
+                std.mem.writeInt(u32, inode[40..44], 9999, .little);
+                want = error.Extent;
+            },
+            .no_inode => {
+                std.mem.writeInt(u32, d[44 * block_size + 24 ..][0..4], 9999, .little);
+                want = error.Inode;
+            },
+            // The folder the link leads to has no mode: no kind of file at all.
+            .broken_folder => std.mem.writeInt(u16, inodeBytes(d, 14)[0..2], 0, .little),
+        }
+        refused(want, d) catch |err| {
+            std.debug.print("not refused: {t}\n", .{case});
+            return err;
+        };
+    }
+}
+
+test "the scrub refuses a disk with a pipe where it looks for a folder" {
+    const d = try testImage(64);
+    defer gpa.free(d);
+    try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+    try image.makeFile(d, 18, 45, 44, ".codex", "");
+    std.mem.writeInt(u16, inodeBytes(d, 18)[0..2], 0x1180, .little);
+    try refused(error.Dirent, d);
+}
+
+test "links that make the scrub read folders without end refuse the fork" {
+    const d = try testImage(64 + 4096);
+    defer gpa.free(d);
+    const root = image.root_block;
+    // `/w` holds 4096 blocks, and its one name in the last: every lookup in it reads them all.
+    try image.makeDir(d, 13, 64, image.root_ino, root, "w");
+    image.writeInode(d, 13, 0x41ED, 4096 * block_size, 2, 64, 4096, 1);
+    for (64..64 + 4096) |b| {
+        const raw = d[b * block_size ..][0..block_size];
+        @memset(raw, 0);
+        std.mem.writeInt(u16, raw[4..6], block_size, .little);
+        image.setBlockUsed(d, b, true);
+    }
+    try image.makeDir(d, 14, 40, 13, 64 + 4095, "a");
+    try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+    const target = "/w" ++ times("/a/..", 800);
+    try image.makeLink(d, 18, 44, ".codex", target, 50);
+    try refused(error.Links, d);
+}
+
+test "one file reached by two paths is removed once, and every checksum holds" {
+    const d = try testImage(64);
+    defer gpa.free(d);
+    const root = image.root_block;
+    // `/srv/auth.json` is what root's login and ana's are links to; `/root/.claude.json` is a link
+    // to `/root/.gemini/oauth_creds.json`, a login file itself.
+    try image.makeDir(d, 13, 40, image.root_ino, root, "srv");
+    try image.makeFile(d, 15, 42, 40, "auth.json", secret);
+    try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+    try image.makeDir(d, 18, 45, 17, 44, ".codex");
+    try image.makeLink(d, 19, 45, "auth.json", "/srv/auth.json", 0);
+    try image.makeDir(d, 20, 46, image.root_ino, root, "home");
+    try image.makeDir(d, 21, 47, 20, 46, "ana");
+    try image.makeLink(d, 22, 47, ".codex", "/root/.codex", 0);
+    try image.makeDir(d, 23, 48, 17, 44, ".gemini");
+    try image.makeFile(d, 24, 49, 48, "oauth_creds.json", "geminisecret");
+    try image.makeLink(d, 25, 44, ".claude.json", ".gemini/oauth_creds.json", 0);
+    image.sealChecksums(d);
+    const seed = meta_csum.seed(d[1024..2048]);
+    const dirs = [_]struct { b: u64, ino: u32 }{ .{ .b = 40, .ino = 13 }, .{ .b = 48, .ino = 23 } };
+    for (dirs) |x| {
+        const blk = d[@intCast(x.b * block_size)..][0..block_size];
+        addDirTail(blk);
+        meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, x.ino, 1), blk);
+    }
+    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
+    meta_csum.sealSuper(d[1024..2048]);
+    var made = try Scrubbed.run(d);
+    defer made.sim.deinit();
+    try testing.expect(!made.holds("codexsecret") and !made.holds("geminisecret"));
+    const out = try gpa.dupe(u8, made.sim.contents("fork.tmp") orelse return error.TestUnexpectedResult);
+    defer gpa.free(out);
+    try testing.expect(meta_csum.superOk(out[1024..2048]));
+    for (dirs) |x| try testing.expect(meta_csum.dirBlockOk(meta_csum.inodeSeed(seed, x.ino, 1), out[@intCast(x.b * block_size)..][0..block_size]));
+    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    // Both files are on the orphan list, each once, with no link left; the links are as they were.
+    const first = ext4.le32(out[1024..2048], 0xE8);
+    const second = ext4.le32(inodeBytes(out, first), 20);
+    try testing.expectEqual(@as(u32, 15 + 24), first + second);
+    try testing.expectEqual(@as(u32, 0), ext4.le32(inodeBytes(out, second), 20));
+    for ([_]u32{ 15, 24 }) |ino| try testing.expectEqual(@as(u16, 0), ext4.le16(inodeBytes(out, ino), 26));
+    for ([_]u32{ 19, 22, 25 }) |ino| try testing.expectEqualSlices(u8, inodeBytes(d, ino), inodeBytes(out, ino));
+}
+
+/// Gives a directory block the tail that holds its checksum: its last record gives up 12 bytes.
+fn addDirTail(blk: []u8) void {
+    var at: usize = 0;
+    for (0..block_size / 8) |_| {
+        const rec = ext4.le16(blk, at + 4);
+        if (at + rec == block_size) {
+            std.mem.writeInt(u16, blk[at + 4 ..][0..2], rec - 12, .little);
+            break;
+        }
+        at += rec;
+    }
+    const t = blk[block_size - 12 ..];
+    @memset(t, 0);
+    std.mem.writeInt(u16, t[4..6], 12, .little);
+    t[7] = 0xDE;
+}
+
+/// A tree of folders, files and links as the kernel sees it, by whole paths, and its lookup written
+/// the plainest way: a link's target takes its place in the text of the path, which is read again
+/// from the start.
+const Model = struct {
+    const Node = struct {
+        /// Neither is a file.
+        dir: bool = false,
+        link: bool = false,
+        parent: usize,
+        name: []const u8,
+        target: []const u8 = "",
+        there: bool = true,
+    };
+    nodes: std.ArrayList(Node) = .empty,
+    a: std.mem.Allocator,
+    /// The links the last lookup followed, and the files removed past one or more.
+    links: usize = 0,
+    past_links: usize = 0,
+
+    fn child(m: *const Model, dir: usize, name: []const u8) ?usize {
+        for (m.nodes.items, 0..) |n, i| {
+            if (i != 0 and n.there and n.parent == dir and std.mem.eql(u8, n.name, name)) return i;
+        }
+        return null;
+    }
+
+    /// The node at `path`, a file or a folder, or null.
+    fn lookup(m: *Model, whole: []const u8) !?usize {
+        var path = whole;
+        var links: usize = 0;
+        defer m.links = links;
+        again: while (true) {
+            const must_be_dir = std.mem.endsWith(u8, path, "/") or std.mem.endsWith(u8, path, "/.") or std.mem.endsWith(u8, path, "/..");
+            var at: usize = 0;
+            var done: std.ArrayList(u8) = .empty;
+            var parts = std.mem.tokenizeScalar(u8, path, '/');
+            while (parts.next()) |part| {
+                if (!m.nodes.items[at].dir) return null;
+                if (std.mem.eql(u8, part, ".")) continue;
+                if (std.mem.eql(u8, part, "..")) {
+                    at = m.nodes.items[at].parent;
+                    try done.appendSlice(m.a, "/..");
+                    continue;
+                }
+                const next = m.child(at, part) orelse return null;
+                const n = m.nodes.items[next];
+                if (n.link) {
+                    links += 1;
+                    if (links > 40) return null;
+                    const before = if (std.mem.startsWith(u8, n.target, "/")) "" else done.items;
+                    path = try std.fmt.allocPrint(m.a, "{s}/{s}{s}", .{ before, n.target, path[parts.index..] });
+                    continue :again;
+                }
+                at = next;
+                try done.appendSlice(m.a, try std.fmt.allocPrint(m.a, "/{s}", .{part}));
+            }
+            if (must_be_dir and !m.nodes.items[at].dir) return null;
+            return at;
+        }
+    }
+
+    fn remove(m: *Model, path: []const u8) !void {
+        const at = try m.lookup(path) orelse return;
+        if (m.nodes.items[at].dir) return;
+        m.nodes.items[at].there = false;
+        m.past_links += @intFromBool(m.links > 0);
+    }
+};
+
+test "the scrub removes the files a plain lookup of each login path finds, whatever the links" {
+    const names = [_][]const u8{ "etc", "ssh", "root", "home", ".codex", ".claude", "auth.json", ".credentials.json", ".claude.json", ".gemini", "oauth_creds.json", "ssh_host_a_key", "ssh_host_b_key", "ana", "x" };
+    const logins = [_][]const u8{ ".codex/auth.json", ".claude/.credentials.json", ".claude.json", ".gemini/oauth_creds.json" };
+    var prng = std.Random.DefaultPrng.init(0x11d5);
+    const r = prng.random();
+    var gone: usize = 0;
+    var through_links: usize = 0;
+    for (0..1200) |round| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const d = try testImage(160);
+        defer gpa.free(d);
+        var m: Model = .{ .a = a };
+        try m.nodes.append(a, .{ .dir = true, .parent = 0, .name = "" });
+        // Node i is inode 10 + i, and what it holds lies in block 100 + i.
+        const count = 6 + r.uintLessThan(usize, 44);
+        for (1..count) |i| {
+            const parent = for (0..64) |_| {
+                const p = r.uintLessThan(usize, i);
+                if (m.nodes.items[p].dir) break p;
+            } else 0;
+            // The names the scrub looks for come where it looks for them more often than not.
+            const usual: []const []const u8 = if (parent == 0)
+                names[0..4]
+            else if (std.mem.eql(u8, m.nodes.items[parent].name, "etc"))
+                names[1..2]
+            else if (std.mem.eql(u8, m.nodes.items[parent].name, "ssh"))
+                names[11..13]
+            else if (std.mem.eql(u8, m.nodes.items[parent].name, "home"))
+                names[13..15]
+            else
+                names[4..11];
+            const name = if (r.uintLessThan(u8, 4) != 0) usual[r.uintLessThan(usize, usual.len)] else names[r.uintLessThan(usize, names.len)];
+            if (m.child(parent, name) != null) {
+                try m.nodes.append(a, .{ .parent = 0, .name = "", .there = false });
+                continue;
+            }
+            const ino: u32 = @intCast(10 + i);
+            const pino: u32 = if (parent == 0) image.root_ino else @intCast(10 + parent);
+            const pblock: u64 = if (parent == 0) image.root_block else 100 + parent;
+            const looks_like_file = std.mem.endsWith(u8, name, ".json") or std.mem.endsWith(u8, name, "_key");
+            const kind = r.uintLessThan(u8, 10);
+            if (kind < 4) {
+                var target: std.ArrayList(u8) = .empty;
+                if (r.boolean()) try target.append(a, '/');
+                for (0..1 + r.uintLessThan(usize, 4)) |k| {
+                    if (k > 0) try target.appendSlice(a, if (r.uintLessThan(u8, 8) == 0) "//" else "/");
+                    try target.appendSlice(a, switch (r.uintLessThan(u8, 8)) {
+                        0 => ".",
+                        1, 2 => "..",
+                        else => names[r.uintLessThan(usize, names.len)],
+                    });
+                }
+                if (r.uintLessThan(u8, 8) == 0) try target.append(a, '/');
+                // A target of 60 bytes and more lies in a block of its own.
+                if (r.uintLessThan(u8, 4) == 0) try target.insertSlice(a, 0, times("./", 30));
+                try image.makeLink(d, ino, pblock, name, target.items, 100 + i);
+                try m.nodes.append(a, .{ .link = true, .parent = parent, .name = name, .target = target.items });
+            } else if (looks_like_file == (kind != 9)) {
+                try image.makeFile(d, ino, 100 + i, pblock, name, try std.fmt.allocPrint(a, "content of node {d}.", .{i}));
+                try m.nodes.append(a, .{ .parent = parent, .name = name });
+            } else {
+                try image.makeDir(d, ino, 100 + i, pino, pblock, name);
+                try m.nodes.append(a, .{ .dir = true, .parent = parent, .name = name });
+            }
+        }
+        const was = m.nodes.items.len;
+        if (try m.lookup("/etc/ssh/")) |ssh| {
+            for (m.nodes.items) |n| {
+                if (n.parent != ssh or !n.there) continue;
+                if (std.mem.startsWith(u8, n.name, "ssh_host_") and std.mem.endsWith(u8, n.name, "_key"))
+                    try m.remove(try std.fmt.allocPrint(a, "/etc/ssh/{s}", .{n.name}));
+            }
+        }
+        for (logins) |l| try m.remove(try std.fmt.allocPrint(a, "/root/{s}", .{l}));
+        if (try m.lookup("/home/")) |homes| {
+            for (m.nodes.items, 0..) |n, i| {
+                if (i == 0 or n.parent != homes) continue;
+                for (logins) |l| try m.remove(try std.fmt.allocPrint(a, "/home/{s}/{s}", .{ n.name, l }));
+            }
+        }
+        try testing.expectEqual(was, m.nodes.items.len);
+        var out = Scrubbed.run(d) catch |err| {
+            std.debug.print("round {d}: refused\n", .{round});
+            return err;
+        };
+        defer out.sim.deinit();
+        for (m.nodes.items, 0..) |n, i| {
+            if (n.dir or n.link or n.name.len == 0) continue;
+            const text = try std.fmt.allocPrint(a, "content of node {d}.", .{i});
+            if (out.holds(text) != n.there) {
+                std.debug.print("round {d}: node {d} {s} expected {s}\n", .{ round, i, n.name, if (n.there) "kept" else "removed" });
+                return error.TestUnexpectedResult;
+            }
+            if (n.there) continue;
+            gone += 1;
+        }
+        through_links += m.past_links;
+    }
+    // Files went, and some of them past a link.
+    errdefer std.debug.print("{d} files went, {d} past links\n", .{ gone, through_links });
+    try testing.expect(gone > 300);
+    try testing.expect(through_links > 50);
+}

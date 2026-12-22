@@ -436,6 +436,7 @@ const testing = std.testing;
 
 test {
     _ = @import("scrub_fuzz_test.zig");
+    _ = @import("scrub_links_test.zig");
 }
 const image = @import("image.zig");
 
@@ -574,57 +575,6 @@ test "the scrub passes over a file where it looks for a directory" {
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     for ([_][]const u8{ "claudejsonsecret", "anasecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
     for ([_][]const u8{ "no directory", "no folder", "the homes" }) |kept| try testing.expect(std.mem.indexOf(u8, out, kept) != null);
-}
-
-/// Makes inode `ino` a symbolic link to `target`, named `name` in directory block `dir`.
-fn makeLink(d: []u8, ino: u32, dir: u64, name: []const u8, target: []const u8) !void {
-    image.writeInode(d, ino, 0xA1FF, target.len, 1, 0, 0, 1);
-    const inode = inodeBytes(d, ino);
-    // A short target lies in the inode itself, which then has no extents.
-    std.mem.writeInt(u32, inode[32..36], 0, .little);
-    @memset(inode[40..100], 0);
-    @memcpy(inode[40..][0..target.len], target);
-    image.setInodeUsed(d, ino, true);
-    try image.addEntry(d, dir, ino, name, 7);
-}
-
-test "the scrub refuses a disk with a link, or anything but a file, where it looks for a directory" {
-    const Case = enum { login_folder, a_home, root_home, homes, etc, ssh, pipe };
-    for (std.enums.values(Case)) |case| {
-        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
-        defer sim.deinit();
-        const d = try testImage();
-        defer testing.allocator.free(d);
-        const root = image.root_block;
-        // What the link leads to: a login file, whose token has no prefix the scrub knows, and a
-        // host key.
-        try image.makeDir(d, 13, 40, image.root_ino, root, "srv");
-        try image.makeDir(d, 14, 41, 13, 40, ".codex");
-        try image.makeFile(d, 15, 42, 41, "auth.json", "{\"refresh_token\":\"rt_codexsecret\"}");
-        try image.makeFile(d, 16, 43, 40, "ssh_host_ed25519_key", "a host key");
-        switch (case) {
-            .login_folder, .pipe => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "root");
-                try makeLink(d, 18, 44, ".codex", "/srv/.codex");
-                if (case == .pipe) std.mem.writeInt(u16, inodeBytes(d, 18)[0..2], 0x1180, .little);
-            },
-            .a_home => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "home");
-                try makeLink(d, 18, 44, "ana", "/srv");
-            },
-            .root_home => try makeLink(d, 18, root, "root", "/srv"),
-            .homes => try makeLink(d, 18, root, "home", "/"),
-            .etc => try makeLink(d, 18, root, "etc", "/srv"),
-            .ssh => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "etc");
-                try makeLink(d, 18, 44, "ssh", "/srv");
-            },
-        }
-        testing.expectError(error.Dirent, scrubbed(&sim, d, &.{"RAVINETOK-"})) catch |err| {
-            std.debug.print("not refused: {t}\n", .{case});
-            return err;
-        };
-    }
 }
 
 /// Gives directory block `b` its one record, of no inode, and marks the block in use.

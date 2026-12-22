@@ -5,7 +5,9 @@
 //!   blocks punched, their name dropped, one link fewer, no size, and the inode on the orphan
 //!   list, every checksum written again. The fork's kernel deletes them at mount, or empties a
 //!   file another hard link still names. The fork makes its own host keys and signs in on its
-//!   own (`fork-identity`, `RavineLoginIsolation`'s `RemoveFile`);
+//!   own (`fork-identity`, `RavineLoginIsolation`'s `RemoveFile`). A symbolic link anywhere on the
+//!   path to one is followed as the computer's kernel follows it, inside the image, and the file it
+//!   leads to is removed where it lies; the link stays (`login-handling`);
 //! - the files on the orphan list or in the orphan file, open after their last name went, have
 //!   their blocks punched; a file being truncated has those past its end punched. The list stays:
 //!   the fork's kernel finishes the deletions at mount and frees the blocks;
@@ -28,12 +30,30 @@ const Block = ext4.Block;
 const dir_blocks_max = 4096;
 /// The most extents of one file read.
 const file_extents_max = 4096;
+/// The most symbolic links followed on one path: past them the kernel says the path loops.
+const links_max = 40;
+/// The longest target of a link kept in its inode, and of one kept in a block: the kernel keeps a
+/// byte of each for the end of the text.
+const target_in_inode_max = 59;
+const target_in_block_max = block_size - 1;
+/// The most turns of one path's lookup: each reads a name or follows a link, and a name takes a
+/// byte of the path or of a target at least.
+const lookup_steps_max = (links_max + 2) * block_size;
+/// The most directory blocks read past the first link of a path, over all the paths of a disk:
+/// links can send each lookup through the longest directories again and again.
+const linked_blocks_max = 1 << 18;
 /// The most homes under `/home` scrubbed; a disk with more fails the scrub.
 const homes_max = 1024;
 /// The most inodes followed on the orphan list and named by the orphan file, together.
 const orphans_max = 65536;
 /// The most blocks of the orphan file read; mke2fs makes it a few hundred at most.
 const orphan_blocks_max = 4096;
+/// The most host keys removed; a disk with more fails the scrub.
+const host_keys_max = 64;
+/// The longest name of a file.
+const name_max = 255;
+/// The flag of an inode that counts its blocks in blocks of the filesystem, not of 512 bytes.
+const huge_file_flag = 0x40000;
 pub const root_ino = 2;
 
 pub const Error = io_mod.Error || ext4.Error || error{
@@ -42,6 +62,9 @@ pub const Error = io_mod.Error || ext4.Error || error{
     /// The orphan list loops, names no inode, or is longer than any filesystem's; or the orphan
     /// file is not a file, has a block with no magic, or names an inode past the filesystem.
     Orphans,
+    /// The links on the paths of logins and host keys make the scrub read more than
+    /// `linked_blocks_max` blocks.
+    Links,
     /// A private key with no end runs past `pem_cap`.
     Pem,
     /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
@@ -50,11 +73,11 @@ pub const Error = io_mod.Error || ext4.Error || error{
 };
 
 /// The login files of the agents Ravine knows, under a home.
-const login_files = [_][]const []const u8{
-    &.{ ".codex", "auth.json" },
-    &.{ ".claude", ".credentials.json" },
-    &.{".claude.json"},
-    &.{ ".gemini", "oauth_creds.json" },
+const login_files = [_][]const u8{
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    ".claude.json",
+    ".gemini/oauth_creds.json",
 };
 
 pub const Fs = struct {
@@ -73,6 +96,9 @@ pub const Fs = struct {
     orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The orphan file, once `checkOrphanFile` found it whole; 0 before, or when there is none.
     orphan_file: u32 = 0,
+    /// The directory blocks read, and those of them read past a link.
+    dir_blocks: u64 = 0,
+    linked_blocks: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8) Error!Fs {
         return .{
@@ -133,17 +159,14 @@ pub const Fs = struct {
         return self.exts[0..got.extents];
     }
 
-    /// Calls `visit` with each live entry of directory `dir`, and the block that holds it,
-    /// until it returns true. A plain file has no entry: nothing lies under it. Anything else
-    /// that is no directory fails the scrub: a symbolic link may lead to the secrets it looks
-    /// for, and links are not followed.
+    /// Calls `visit` with each live entry of directory `dir`, and the block that holds it, until
+    /// it returns true.
     fn entries(self: *Fs, dir: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, ext4.Dirent) Error!bool) Error!void {
         var raw: Block = undefined;
         const d = try self.load(dir, &raw);
         switch (d.inode.kind()) {
             .dir => {},
-            .file => return,
-            .link, .other => return error.Dirent,
+            .file, .link, .other => return error.Dirent,
         }
         var tree: [ext4.extents_max]u64 = undefined;
         var exts: [ext4.extents_max]ext4.Extent = undefined;
@@ -154,6 +177,7 @@ pub const Fs = struct {
             for (0..e.len) |k| {
                 seen += 1;
                 if (seen > dir_blocks_max) return error.TooMany;
+                self.dir_blocks += 1;
                 try self.reader.get(e.pblk + k, &block);
                 var it: ext4.Dirents = .{ .block = &block };
                 while (try it.next()) |entry| {
@@ -166,7 +190,7 @@ pub const Fs = struct {
     const Found = struct { ino: u32, block: u64 };
 
     /// The entry named `name` in directory `dir`, of inode `ino` when that is given, and the block
-    /// that holds it. Null when there is none, or when `dir` is a plain file.
+    /// that holds it. Null when there is none.
     fn find(self: *Fs, dir: u32, name: []const u8, ino: ?u32) Error!?Found {
         const Find = struct {
             name: []const u8,
@@ -187,16 +211,120 @@ pub const Fs = struct {
         return f.found;
     }
 
-    /// The inode named `name` in directory `dir`, or null.
-    pub fn lookup(self: *Fs, dir: u32, name: []const u8) Error!?u32 {
-        return if (try self.find(dir, name, null)) |f| f.ino else null;
+    /// Where a path leads: inode `ino`, and the directory and the name it lies under there. The
+    /// root, and a path that ends with a slash or a dot, has no name.
+    const Place = struct {
+        ino: u32,
+        dir: u32,
+        name_buf: [name_max]u8 = undefined,
+        name_len: usize = 0,
+
+        fn name(p: *const Place) []const u8 {
+            return p.name_buf[0..p.name_len];
+        }
+    };
+
+    /// Where `path` leads in the image, from its root, as the computer's kernel looks it up: a
+    /// link's target takes the link's place in the path, from the root when it starts with a slash
+    /// and from the link's own directory otherwise; `..` goes back to the directory before, and at
+    /// the root stays there. Null when the path leads nowhere: a part is missing or too long to
+    /// name a file, a file has a part or a slash after it, or more than `links_max` links lie on
+    /// it. What cannot be read is an error, and so is anything on the path itself, no link
+    /// followed yet, that is neither a directory, a file nor a link where a directory should be.
+    fn resolve(self: *Fs, path: []const u8) Error!?Place {
+        // What is left of the path to look up, and the directories it went through, the root first.
+        var rest = try self.gpa.dupe(u8, path);
+        defer self.gpa.free(rest);
+        var dirs: std.ArrayList(u32) = .empty;
+        defer dirs.deinit(self.gpa);
+        try dirs.append(self.gpa, root_ino);
+        var at: usize = 0;
+        var links: u32 = 0;
+        for (0..lookup_steps_max) |_| {
+            while (at < rest.len and rest[at] == '/') at += 1;
+            const dir = dirs.items[dirs.items.len - 1];
+            if (at == rest.len) return .{ .ino = dir, .dir = dir };
+            const end = std.mem.indexOfScalarPos(u8, rest, at, '/') orelse rest.len;
+            const part = rest[at..end];
+            if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+                if (part.len == 2 and dirs.items.len > 1) _ = dirs.pop();
+                at = end;
+                continue;
+            }
+            if (part.len > name_max) return null;
+            const before = self.dir_blocks;
+            const found = try self.find(dir, part, null);
+            if (links > 0) {
+                self.linked_blocks += 1 + self.dir_blocks - before;
+                if (self.linked_blocks > linked_blocks_max) return error.Links;
+            }
+            const ino = (found orelse return null).ino;
+            var raw: Block = undefined;
+            const f = try self.load(ino, &raw);
+            switch (f.inode.kind()) {
+                .dir => {
+                    try dirs.append(self.gpa, ino);
+                    at = end;
+                },
+                .link => {
+                    links += 1;
+                    if (links > links_max) return null;
+                    var held: Block = undefined;
+                    const target = try self.linkTarget(&f.inode, raw[f.off..][0..self.geo.inode_size], &held);
+                    if (target[0] == '/') dirs.shrinkRetainingCapacity(1);
+                    const joined = try std.mem.concat(self.gpa, u8, &.{ target, rest[end..] });
+                    self.gpa.free(rest);
+                    rest = joined;
+                    at = 0;
+                },
+                .file, .other => {
+                    if (!known(f.inode.mode)) return error.Dirent;
+                    if (end != rest.len) return switch (f.inode.kind()) {
+                        .other => if (links == 0) error.Dirent else null,
+                        .file, .dir, .link => null,
+                    };
+                    var place: Place = .{ .ino = ino, .dir = dir, .name_len = part.len };
+                    @memcpy(place.name_buf[0..part.len], part);
+                    return place;
+                },
+            }
+        }
+        return error.Links;
     }
 
-    /// The inode at `path` under `dir`, or null when a part is missing.
-    fn walk(self: *Fs, dir: u32, path: []const []const u8) Error!?u32 {
-        var at = dir;
-        for (path) |part| at = (try self.lookup(at, part)) orelse return null;
-        return at;
+    /// Whether `mode` is one of a file, a device, a pipe or a socket: an inode of no kind at all is
+    /// a broken one.
+    fn known(mode: u16) bool {
+        return switch (mode & 0xF000) {
+            0x1000, 0x2000, 0x6000, 0x8000, 0xC000 => true,
+            else => false,
+        };
+    }
+
+    /// The target of link `inode`, whose bytes are `bytes`: in the inode when the link holds no
+    /// block but that of its extended attributes, else at the start of its first block, read into
+    /// `held`.
+    fn linkTarget(self: *Fs, inode: *const ext4.Inode, bytes: []const u8, held: *Block) Error![]const u8 {
+        const sectors = ext4.le32(bytes, 28) | @as(u64, ext4.le16(bytes, 116)) << 32;
+        const attributes = ext4.le32(bytes, 104) | @as(u64, ext4.le16(bytes, 118)) << 32;
+        const own = sectors * @as(u64, if (inode.flags & huge_file_flag != 0) block_size / 512 else 1);
+        const in_inode = own == @as(u64, if (attributes != 0) block_size / 512 else 0);
+        if (inode.size == 0 or inode.size > @as(u64, if (in_inode) target_in_inode_max else target_in_block_max)) return error.Dirent;
+        if (inode.flags & ext4.inline_flag != 0) return error.Dirent;
+        const size: usize = @intCast(inode.size);
+        const target = if (in_inode) inode.iblock[0..size] else held: {
+            const b: u64 = if (inode.flags & ext4.extents_flag != 0) mapped: {
+                const exts = try self.extentsOf(inode);
+                if (exts.len == 0 or exts[0].lblk != 0) return error.Dirent;
+                break :mapped exts[0].pblk;
+            } else ext4.le32(&inode.iblock, 0);
+            if (b == 0) return error.Dirent;
+            if (!self.geo.within(b, 1)) return error.Extent;
+            try self.reader.get(b, held);
+            break :held held[0..size];
+        };
+        if (std.mem.indexOfScalar(u8, target, 0) != null) return error.Dirent;
+        return target;
     }
 
     /// Punches every block of `inode` from logical block `from` on.
@@ -277,54 +405,73 @@ pub const Fs = struct {
         try self.s.pwrite(self.h, &block, b * block_size);
     }
 
-    /// Removes main's private host keys and its agents' login files.
+    /// Removes main's private host keys and its agents' login files, wherever their paths lead.
     pub fn removeSecrets(self: *Fs) Error!void {
-        if (try self.walk(root_ino, &.{ "etc", "ssh" })) |ssh| try self.removeHostKeys(ssh);
-        if (try self.lookup(root_ino, "root")) |home| try self.removeLogins(home);
-        const homes = (try self.lookup(root_ino, "home")) orelse return;
-        var list: std.ArrayList(u32) = .empty;
-        defer list.deinit(self.gpa);
-        const Homes = struct {
-            fs: *Fs,
-            list: *std.ArrayList(u32),
-            fn visit(h: *@This(), _: u64, e: ext4.Dirent) Error!bool {
-                if (h.list.items.len == homes_max) return error.TooMany;
-                try h.list.append(h.fs.gpa, e.ino);
-                return false;
-            }
-        };
-        var hv: Homes = .{ .fs = self, .list = &list };
-        try self.entries(homes, &hv, Homes.visit);
-        for (list.items) |home| try self.removeLogins(home);
-    }
-
-    fn removeHostKeys(self: *Fs, ssh: u32) Error!void {
         // Names first, then the removals: a removal rewrites the block being read.
-        var found: [64]struct { ino: u32, name: [256]u8, len: usize } = undefined;
-        const Keys = struct {
-            found: @TypeOf(&found),
-            n: usize = 0,
-            fn visit(k: *@This(), _: u64, e: ext4.Dirent) Error!bool {
-                if (!std.mem.startsWith(u8, e.name, "ssh_host_") or !std.mem.endsWith(u8, e.name, "_key")) return false;
-                if (k.n == k.found.len) return error.TooMany;
-                k.found[k.n] = .{ .ino = e.ino, .name = undefined, .len = e.name.len };
-                @memcpy(k.found[k.n].name[0..e.name.len], e.name);
-                k.n += 1;
-                return false;
-            }
-        };
-        var keys: Keys = .{ .found = &found };
-        try self.entries(ssh, &keys, Keys.visit);
-        for (found[0..keys.n]) |*k| try self.remove(ssh, k.ino, k.name[0..k.len]);
+        var keys: NameList = .{ .gpa = self.gpa, .max = host_keys_max, .wanted = isHostKey };
+        defer keys.deinit();
+        try self.list("/etc/ssh/", &keys);
+        for (keys.names.items) |*key| try self.removeAt(&.{ "/etc/ssh/", key.slice() });
+        for (login_files) |login| try self.removeAt(&.{ "/root/", login });
+        var homes: NameList = .{ .gpa = self.gpa, .max = homes_max };
+        defer homes.deinit();
+        try self.list("/home/", &homes);
+        for (homes.names.items) |*home| {
+            for (login_files) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login });
+        }
     }
 
-    fn removeLogins(self: *Fs, home: u32) Error!void {
-        for (login_files) |path| {
-            const dir = (try self.walk(home, path[0 .. path.len - 1])) orelse continue;
-            const name = path[path.len - 1];
-            const ino = (try self.lookup(dir, name)) orelse continue;
-            try self.remove(dir, ino, name);
+    fn isHostKey(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "ssh_host_") and std.mem.endsWith(u8, name, "_key");
+    }
+
+    /// Names of a directory, those `wanted` says yes to.
+    const NameList = struct {
+        const Name = struct {
+            buf: [name_max]u8,
+            len: u8,
+
+            fn slice(n: *const Name) []const u8 {
+                return n.buf[0..n.len];
+            }
+        };
+
+        gpa: std.mem.Allocator,
+        max: usize,
+        wanted: *const fn ([]const u8) bool = any,
+        names: std.ArrayList(Name) = .empty,
+
+        fn any(_: []const u8) bool {
+            return true;
         }
+
+        fn deinit(l: *NameList) void {
+            l.names.deinit(l.gpa);
+        }
+
+        fn visit(l: *NameList, _: u64, e: ext4.Dirent) Error!bool {
+            if (!l.wanted(e.name)) return false;
+            if (l.names.items.len == l.max) return error.TooMany;
+            const n = try l.names.addOne(l.gpa);
+            n.len = @intCast(e.name.len);
+            @memcpy(n.buf[0..e.name.len], e.name);
+            return false;
+        }
+    };
+
+    /// The names in the directory `path`, which ends with a slash, leads to: none when it leads to
+    /// none.
+    fn list(self: *Fs, path: []const u8, out: *NameList) Error!void {
+        const place = try self.resolve(path) orelse return;
+        try self.entries(place.ino, out, NameList.visit);
+    }
+
+    /// Removes the file the path of `parts` leads to, if it leads to one.
+    fn removeAt(self: *Fs, parts: []const []const u8) Error!void {
+        const path = try std.mem.concat(self.gpa, u8, parts);
+        defer self.gpa.free(path);
+        const place = try self.resolve(path) orelse return;
+        if (place.name_len > 0) try self.remove(place.dir, place.ino, place.name());
     }
 
     /// Punches every block of an orphan with no name left, and of one being truncated those past
