@@ -1481,7 +1481,8 @@ pub const Runner = struct {
                 r.reached.setPaused(true);
                 return failed;
             },
-            .done, .late => {},
+            .done => {},
+            .late => r.sayLine("the computer runs again, late: {s} (the resume took {d} ms in all)", .{ diag.message(), took_ms }),
             .unknown => r.sayLine("the resume failed after {d} ms, and nothing says whether the computer runs: it counts as running ({s})", .{ took_ms, diag.message() }),
         }
         if (r.hook_ready) r.hook.unpause();
@@ -1491,10 +1492,7 @@ pub const Runner = struct {
             .done, .late, .refused => false,
         };
         r.reached.setPaused(false);
-        return switch (how) {
-            .done => .ok,
-            .late, .unknown, .refused => failed,
-        };
+        return if (r.unsure) failed else .ok;
     }
 
     /// How a resume ended.

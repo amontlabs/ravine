@@ -2650,18 +2650,34 @@ fn caseResumeRefusedAfterFault(slot: usize) !void {
     try run.stop();
 }
 
+/// The lines one scenario's helper wrote in its log.
+const Said = struct {
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    fn say(line: []const u8) void {
+        len = @min(line.len, buf.len);
+        @memcpy(buf[0..len], line[0..len]);
+    }
+};
+
 fn caseResumeLateAfterFault(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.startIn(slot, &w, 1);
+    var opts = options(&w, 1);
+    opts.say = Said.say;
+    try run.startSlot(slot, &w, opts);
     defer run.end();
     copyFailed(run.r);
     // Some vCPUs run, and the others as each answers.
     fake.resume_says = "resume: vcpu 1 did not resume within 1s; the VM runs again as each vCPU asked to resume answers";
     fake.write_on_resume = 301;
-    try expectErr(.failed, try ask(run.r, .@"resume"));
+    // It is done, and the log has what took so long.
+    Said.len = 0;
+    try expectOk(try ask(run.r, .@"resume"));
+    try testing.expect(std.mem.indexOf(u8, Said.buf[0..Said.len], "vcpu 1 did not resume within 1s") != null);
+    try testing.expect(std.mem.indexOf(u8, Said.buf[0..Said.len], " ms ") != null);
     try (fake.resume_write orelse return error.TestUnexpectedResult);
     // It runs, and the helper says so: a fault from here on pauses it again.
     try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
