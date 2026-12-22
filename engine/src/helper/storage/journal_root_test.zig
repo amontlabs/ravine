@@ -1,16 +1,18 @@
 //! The observer against root in the guest, who writes any block at any time: the journal's copies,
-//! its own blocks and its superblock among them, sealed as the kernel seals them. The kernel beside
-//! it is honest: it commits, writes in place, moves the journal's tail, and after a reset writes
-//! back the log it finds. The names are read between any two of these writes, and between a write's
-//! landing and its telling.
+//! its own blocks and its superblock among them, sealed as the kernel seals them or not, parts of
+//! blocks, several blocks in one write, and transactions that revoke. The kernel beside it is honest:
+//! it commits, writes in place, moves the journal's tail, and after a reset writes back the log it
+//! finds. The names are read between any two of these writes, and between a write's landing and its
+//! telling; root also waits for the reader to be at a step of its choice.
 //!
 //! Each write is judged by the rule of the protocol's model (`JournalTrust`): what a disk is worth
 //! is what it holds once its log is written back. A write that changes what a block is worth, or
-//! puts in its place what the log does not, is said, as a fact of the block or as a gap, unless what
-//! was said last of the block is what it holds now. A name believed is one that the log, the
+//! puts in its place what the log does not, is said as it is told, as a fact of the block or as a gap,
+//! unless what was said last of the block is what it holds now. A name believed is one that the log, the
 //! block's place or the kernel's memory has. And once root is done, every name is known again.
 
 const std = @import("std");
+const csum = @import("csum.zig");
 const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
 const jbd2 = @import("jbd2.zig");
@@ -97,7 +99,11 @@ const Disk = struct {
     }
 };
 
-const Write = struct { b: u64, data: Block };
+/// Block `b` written: `joined` when it lands and is told with the one before it, which lies before it
+/// on the disk, and `part` when only the first 512 bytes are.
+const Write = struct { b: u64, data: Block, joined: bool = false, part: bool = false };
+/// What landed and is not told yet: `n` blocks from `b` on.
+const Landed = struct { b: u64, n: u64 = 1, part: bool = false };
 const Txn = struct { start: u32, seq: u32 };
 
 const World = struct {
@@ -121,24 +127,18 @@ const World = struct {
     /// The versions of blocks seen so far: what root writes again.
     past: std.ArrayList(Write) = .empty,
     queue: std.ArrayList(Write) = .empty,
-    landed: ?Write = null,
+    landed: ?Landed = null,
     was: [blocks]u64 = undefined,
     is: [blocks]u64 = undefined,
     /// What was said last of each block, or 0 when a gap was.
     told: [blocks]u64 = undefined,
-    /// Blocks whose worth a block of the journal changed before the commit block that says so: root
-    /// may have written that one ahead. They are said once it lands, or a superblock does, if they
-    /// are worth something else by then than they were `before`.
-    owed: [blocks]bool = @splat(false),
-    before: [blocks]u64 = undefined,
-    /// What each was worth as the last gap was said meanwhile, or 0: that gap stands for it, and for
-    /// nothing written after it.
-    covered: [blocks]u64 = @splat(0),
     obs: observer.Observer = undefined,
     reader: observer.NameReader = undefined,
     live: bool = false,
     held: bool = false,
     busy: bool = false,
+    /// How many of the reader's calls are left before all that waits lands and is told.
+    aim: ?u32 = null,
     tears: bool = false,
     gap: bool = false,
     said: [blocks]bool = @splat(false),
@@ -189,7 +189,19 @@ const World = struct {
 
     /// Between two of the reader's calls a write may land, or the one that landed be told.
     fn between(w: *World) void {
-        if (!w.busy or w.held or w.rand.uintLessThan(u8, 3) > 0) return;
+        if (!w.busy or w.held) return;
+        if (w.aim) |left| {
+            w.aim = if (left > 0) left - 1 else null;
+            if (left > 0) return;
+            w.held = true;
+            defer w.held = false;
+            // What landed may still wait to be told as the reader goes on.
+            const all = w.rand.boolean();
+            while (w.queue.items.len > 0) w.move();
+            if (all) while (w.landed != null) w.move();
+            return;
+        }
+        if (w.rand.uintLessThan(u8, 3) > 0) return;
         w.held = true;
         defer w.held = false;
         w.move();
@@ -210,17 +222,24 @@ const World = struct {
 
     fn land(w: *World) void {
         if (w.queue.items.len == 0) return;
-        var x = w.queue.orderedRemove(0);
-        // A copy of the journal's torn, as a crash of the Mac leaves one: its checksum tells.
-        const copy = x.b > journal and x.b < journal + journal_len and ext4.be32(&x.data, 0) != jbd2.magic;
-        if (w.tears and copy and w.rand.uintLessThan(u8, 24) == 0) x.data[bs / 2] ^= 0xFF;
         w.was = w.is;
-        w.disk.of(x.b).* = x.data;
+        var l: Landed = .{ .b = w.queue.items[0].b, .n = 0 };
+        while (w.queue.items.len > 0 and (l.n == 0 or w.queue.items[0].joined)) {
+            var x = w.queue.orderedRemove(0);
+            // A copy of the journal's torn, as a crash of the Mac leaves one: its checksum tells.
+            const copy = x.b > journal and x.b < journal + journal_len and ext4.be32(&x.data, 0) != jbd2.magic;
+            if (w.tears and copy and w.rand.uintLessThan(u8, 24) == 0) x.data[bs / 2] ^= 0xFF;
+            const bytes: usize = if (x.part) 512 else bs;
+            @memcpy(w.disk.of(x.b)[0..bytes], x.data[0..bytes]);
+            x.data = w.disk.of(x.b).*;
+            l.n += 1;
+            l.part = x.part;
+            w.past.append(gpa, x) catch {
+                w.failed = error.OutOfMemory;
+            };
+        }
         w.value();
-        w.landed = x;
-        w.past.append(gpa, x) catch {
-            w.failed = error.OutOfMemory;
-        };
+        w.landed = l;
     }
 
     fn tell(w: *World) void {
@@ -228,39 +247,21 @@ const World = struct {
         w.landed = null;
         w.gap = false;
         w.said = @splat(false);
-        w.obs.written(x.b, w.disk.of(x.b));
-        const logged = x.b > journal and x.b < journal + journal_len and
-            !(ext4.be32(&x.data, 0) == jbd2.magic and ext4.be32(&x.data, 4) == jbd2.block_commit);
+        const from: usize = @intCast(x.b * bs);
+        w.obs.written(x.b, w.disk.img[from..][0..if (x.part) 512 else @as(usize, @intCast(x.n * bs))]);
         for (0..blocks) |b| {
             if (b >= journal and b < journal + journal_len) continue;
-            const now = if (b == x.b) meaning(b, &x.data) else if (w.said[b]) w.given(b) else w.is[b];
-            if (!w.owed[b]) w.before[b] = w.was[b];
-            if (logged) {
-                w.owed[b] = w.before[b] != w.is[b];
-                if (w.gap) w.covered[b] = w.is[b];
-                continue;
-            }
-            // What the journal owes is for its next commit block or superblock to say, not for a
-            // write in place.
-            const placed = x.b < journal or x.b >= journal + journal_len;
-            const from = if (placed) w.was[b] else w.before[b];
-            // Bytes written in place that are what the log gave before the part still owed are its own.
-            const own = w.owed[b] and now == w.before[b];
-            const needs = from != w.is[b] or (b == x.b and now != w.is[b] and !(placed and own));
-            const gap = w.gap or (!placed and w.covered[b] == w.is[b]);
-            if (!placed) {
-                w.owed[b] = false;
-                w.covered[b] = 0;
-            }
-            if (placed and w.owed[b] and (w.gap or w.said[b])) w.covered[b] = w.is[b];
-            if (gap) {
+            const placed = b >= x.b and b < x.b + x.n;
+            const now = if (w.said[b]) (if (placed) meaning(b, w.disk.of(b)) else w.given(b)) else if (placed) meaning(b, w.disk.of(b)) else w.is[b];
+            const needs = w.was[b] != w.is[b] or (placed and now != w.is[b]);
+            if (w.gap) {
                 w.told[b] = if (needs) 0 else if (w.said[b]) now else w.told[b];
                 continue;
             }
             if (needs and !w.said[b] and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
             if (w.said[b]) w.told[b] = now;
         }
-        if (w.gap and !logged and x.b != journal and x.b >= journal and x.b < journal + journal_len) w.applied(ext4.be32(&x.data, 8));
+        if (w.gap and x.n == 1 and x.b > journal and x.b < journal + journal_len) w.applied(ext4.be32(w.disk.of(x.b), 8));
     }
 
     /// A gap was said as transaction `seq` committed: it stands for each value that one gives.
@@ -388,6 +389,10 @@ const World = struct {
         w.stop();
         const end = w.disk.writeBack(&w.mem);
         const sup = jbd2.Super.parse(w.disk.of(journal)) orelse return false;
+        // A kernel does not start on a journal of another length, nor on a superblock whose checksum is
+        // wrong.
+        if (sup.maxlen != journal_len or sup.first != 1) return false;
+        if (sup.checksummed() and !csum.journalSuperOk(w.disk.of(journal)[0..1024])) return false;
         // The kernel of this test does not count past the end of a sequence.
         if (end > 1 << 30) return false;
         var it: ext4.Dirents = .{ .block = w.mem.of(image.root_block) };
@@ -426,8 +431,6 @@ const World = struct {
         @memcpy(w.kept.img, w.mem.img);
         w.txns.clearRetainingCapacity();
         w.waits = @splat(0);
-        w.owed = @splat(false);
-        w.covered = @splat(0);
         w.j = .{ .seq = end +% @intFromBool(sup.start != 0 and w.rand.boolean()), .head = 1 + w.rand.uintLessThan(u32, journal_len - 1) };
         if (sup.start != 0) {
             const js = w.own.of(journal);
@@ -449,7 +452,7 @@ const World = struct {
         const rand = w.rand;
         const pos = 1 + rand.uintLessThan(u32, journal_len - 1);
         const spare = w.spare.of(0);
-        switch (rand.uintLessThan(u8, 10)) {
+        switch (rand.uintLessThan(u8, 13)) {
             // A block as it was, in its place or over a copy in the journal, or in both.
             0...3 => {
                 const x = w.past.items[rand.uintLessThan(usize, w.past.items.len)];
@@ -494,7 +497,39 @@ const World = struct {
                 defer touched.deinit(gpa);
                 forged.start = forged.head;
                 forged.commit(w.spare.img, w.spare.img, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa) catch return;
+                // As the kernel orders them, or its first block or any other last.
+                if (rand.uintLessThan(u8, 3) == 0) std.mem.rotate(u64, touched.items, rand.uintLessThan(usize, touched.items.len));
                 for (touched.items) |b| if (rand.uintLessThan(u8, 8) > 0) try w.put(b, w.spare.of(b));
+            },
+            // One that revokes, and gives one of the blocks it does or not, with the bitmap or without.
+            9, 10 => {
+                @memcpy(w.spare.img, w.mem.img);
+                var forged = w.j;
+                if (rand.uintLessThan(u8, 4) == 0) forged.head = pos;
+                forged.start = forged.head;
+                var list: [2]u32 = undefined;
+                for (&list) |*b| b.* = switch (rand.uintLessThan(u8, 4)) {
+                    0 => image.root_block,
+                    1 => @intCast(image.inodeBlock(image.first_ino + rand.uintLessThan(u32, 24))),
+                    else => rand.uintLessThan(u32, 46),
+                };
+                for (list) |b| if (rand.boolean()) image.setBlockUsed(w.spare.img, b, rand.boolean());
+                var gives = [_]u64{ image.bbitmap_block, if (rand.boolean()) list[0] else 25 + rand.uintLessThan(u64, 20) };
+                if (gives[1] >= journal and gives[1] < journal + journal_len) gives[1] = image.root_block;
+                var touched: std.ArrayList(u64) = .empty;
+                defer touched.deinit(gpa);
+                forged.revoke(w.spare.img, list[0 .. 1 + rand.uintLessThan(usize, 2)], &touched, gpa) catch return;
+                forged.commit(w.spare.img, w.spare.img, gives[rand.uintLessThan(usize, 2)..], &touched, gpa) catch return;
+                for (touched.items) |b| try w.put(b, w.spare.of(b));
+            },
+            // The journal's superblock in another shape, or a part of it alone.
+            11 => {
+                spare.* = w.disk.of(journal).*;
+                std.mem.writeInt(u32, spare[0x1C..0x20], if (rand.boolean()) pos else 0, .big);
+                const part = rand.uintLessThan(u8, 3) == 0;
+                if (!part) spare[([_]usize{ 0x17, 0x23, 0x27, 0x50, 0x103, 0x800 })[rand.uintLessThan(usize, 6)]] ^= 1;
+                if (rand.uintLessThan(u8, 3) > 0) image.sealJournal(spare);
+                try w.queue.append(gpa, .{ .b = journal, .data = spare.*, .part = part });
             },
             // Anything, anywhere but over the superblock.
             else => {
@@ -502,6 +537,24 @@ const World = struct {
                 spare[rand.uintLessThan(usize, bs)] ^= 0x10;
                 try w.put(1 + rand.uintLessThan(u64, blocks - 1), spare);
             },
+        }
+        if (rand.uintLessThan(u8, 3) == 0) try w.join();
+        if (rand.uintLessThan(u8, 3) == 0) w.aim = rand.uintLessThan(u32, 40);
+    }
+
+    /// Makes one write of blocks that lie one after another among those root writes, and of the one after
+    /// the last, given bytes it had.
+    fn join(w: *World) !void {
+        const items = w.queue.items;
+        for (items, 0..) |*x, i| {
+            if (i > 0 and !items[i - 1].part and !x.part and items[i - 1].b + 1 == x.b) x.joined = true;
+        }
+        const last = items[if (items.len > 0) items.len - 1 else return];
+        if (last.part or last.b + 1 >= blocks or w.rand.boolean()) return;
+        const olds = w.past.items;
+        for (0..olds.len) |k| {
+            const x = olds[(k + w.rand.uintLessThan(usize, olds.len)) % olds.len];
+            if (x.b == last.b + 1) return w.queue.append(gpa, .{ .b = x.b, .data = x.data, .joined = true });
         }
     }
 
@@ -567,6 +620,7 @@ fn play(seed: u64) !void {
             w.steps(12);
         };
         w.busy = false;
+        w.aim = null;
         w.settleAll();
         if (w.failed) |err| return err;
         try w.namesTrue();
