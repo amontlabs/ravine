@@ -64,6 +64,43 @@ test "a locked plan shows packages, unfree licences, direct checksums, attribute
     try testing.expect(std.mem.indexOf(u8, json, "\"asked_by\":\"claude-code\"") != null);
 }
 
+test "a plan names each checksum nothing vouched for before, and a Nix that is not Ravine's own" {
+    const recipe = try gpa.create(toml.Recipe);
+    defer gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    try toml.parseInto(recipe, sys_line ++ "[packages]\ncodex = \"github:openai/codex\"\ntool = \"https://example.com/tool.tar.gz\"\n", &diag);
+    var old = try fixtures.resolveRecipe(gpa, recipe, fixtures.commit_a);
+    defer old.deinit();
+    var next = try fixtures.resolveRecipe(gpa, recipe, fixtures.commit_a);
+    defer next.deinit();
+    const changed = try next.arena.allocator().dupe(nix.ResolvedPackage, next.value.packages);
+    changed[1].kind.direct.x86_64.?.sha256 = fixtures.sha_d.*;
+    next.value.packages = changed;
+
+    const T = struct { previous: ?*const nix.Resolved, version: []const u8 = nix.default_nix_version, first: usize, codex: bool };
+    for ([_]T{
+        .{ .previous = null, .first = 2, .codex = true },
+        // Of the two, only the one that changed is new.
+        .{ .previous = &old.value, .first = 1, .codex = false },
+        .{ .previous = &next.value, .version = "2.18.1", .first = 0, .codex = false },
+    }) |case| {
+        next.value.nix_version = case.version;
+        var problems: preflight.Problems = .{};
+        var plan = try preflight.plan(recipe, &next.value, .arm64, .none, &problems);
+        plan.markFirstSeen(case.previous);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try preflight.writePlanText(&plan, &out.writer);
+        const text = out.written();
+        try testing.expectEqual(case.first, std.mem.count(u8, text, ", checksum first seen now"));
+        try testing.expectEqual(case.codex, std.mem.indexOf(u8, text, "github:openai/codex, checksum first seen now") != null);
+        try testing.expectEqual(case.first == 1, std.mem.indexOf(u8, text, "  1 direct package checksum seen for the first time now.") != null);
+        const other = !std.mem.eql(u8, case.version, nix.default_nix_version);
+        try testing.expectEqual(other, std.mem.indexOf(u8, text, "builds with Nix 2.18.1, not " ++ nix.default_nix_version) != null);
+        try testing.expectEqual(other or case.first != 0, std.mem.indexOf(u8, text, "Read before you say yes") != null);
+    }
+}
+
 test "a package without a URL for the target architecture refuses there and passes on the other" {
     const source = sys_line ++ "\n[packages]\nagy = { arm64 = \"https://storage.googleapis.com/a/arm.tar.gz\" }\n";
     const report = try gpa.create(preflight.Report);

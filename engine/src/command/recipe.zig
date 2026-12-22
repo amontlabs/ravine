@@ -227,30 +227,6 @@ fn isNixBaseHost(host: []const u8) bool {
     return false;
 }
 
-/// Returns whether any direct package in `next` has a checksum not seen in `previous`.
-fn hasNewDirectChecksum(next: *const nix.Resolved, previous: ?*const nix.Resolved) bool {
-    for (next.packages) |*lp| {
-        const nd = switch (lp.kind) {
-            .nixpkgs => continue,
-            .direct => |d| d,
-        };
-        const prev = previous orelse return true;
-        const old = prev.findPackage(lp.name) orelse return true;
-        const od = switch (old.kind) {
-            .nixpkgs => return true,
-            .direct => |d| d,
-        };
-        if (!directArchSameSha(nd.arm64, od.arm64) or !directArchSameSha(nd.x86_64, od.x86_64)) return true;
-    }
-    return false;
-}
-
-fn directArchSameSha(a: ?nix.DirectArch, b: ?nix.DirectArch) bool {
-    const da = a orelse return b == null;
-    const db = b orelse return false;
-    return std.mem.eql(u8, &da.sha256, &db.sha256);
-}
-
 fn add(world: *const World, registry: *const Registry, name: []const u8, file: []const u8, lock_file: ?[]const u8, yes: bool, paths: parse.RecipePaths) Error!?Failure {
     if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
     const source = readSource(world.gpa, file) catch |err| return try sourceFailure(err);
@@ -265,6 +241,14 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
     const locked_report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(locked_report);
 
+    // The recipe registered under this name, whose place this one takes.
+    var prev_loaded: ?store.Loaded = registry.load(world.gpa, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound, error.BadName, error.Corrupt, error.IoFailed => null,
+    };
+    defer if (prev_loaded) |*pl| pl.deinit(world.gpa);
+    const previous: ?*const nix.Resolved = if (prev_loaded) |*pl| &pl.resolved.value else null;
+
     if (lock_file) |lf| {
         const lock_bytes = readBoundedFile(world.gpa, lf, nix.lock_max) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -278,6 +262,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         defer verified.deinit();
 
         const locked_plan = try planForEither(world, locked_report, canonical, &verified.resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
+        locked_report.outcome.plan.markFirstSeen(previous);
         try sayPreflight(world, locked_report, false);
         if (!try askApproval(world, yes, "\nApprove and register this recipe? [y/N] ")) {
             return .{ .recipe = .recipe_not_approved };
@@ -289,13 +274,6 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
 
     // Live resolve in an isolated computer; reuse unchanged entries from an existing recipe of
     // the same name if one is already registered.
-    var prev_loaded: ?store.Loaded = registry.load(world.gpa, name) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotFound, error.BadName, error.Corrupt, error.IoFailed => null,
-    };
-    defer if (prev_loaded) |*pl| pl.deinit(world.gpa);
-    const previous: ?*const nix.Resolved = if (prev_loaded) |*pl| &pl.resolved.value else null;
-
     if (!try confirmDirectResolve(world, planned.recipe, previous, .add, .all, yes)) {
         return .{ .recipe = .recipe_not_approved };
     }
@@ -309,9 +287,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
     defer resolved.deinit();
 
     const locked_plan = try planForEither(world, locked_report, canonical, &resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
-    if (hasNewDirectChecksum(&resolved.value, previous)) {
-        locked_report.outcome.plan.first_seen_checksums = true;
-    }
+    locked_report.outcome.plan.markFirstSeen(previous);
     try sayPreflight(world, locked_report, false);
     if (!try askApproval(world, yes, "\nApprove and register this recipe? [y/N] ")) {
         return .{ .recipe = .recipe_not_approved };
@@ -379,9 +355,7 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
     const locked_report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(locked_report);
     _ = try planForEither(world, locked_report, loaded.source, &next.value) orelse return .{ .recipe = .recipe_preflight_refused };
-    if (hasNewDirectChecksum(&next.value, &loaded.resolved.value)) {
-        locked_report.outcome.plan.first_seen_checksums = true;
-    }
+    locked_report.outcome.plan.markFirstSeen(&loaded.resolved.value);
     try sayPreflight(world, locked_report, false);
     if (!try askApproval(world, yes, "\nApprove and update this recipe? [y/N] ")) {
         return .{ .recipe = .recipe_not_approved };
