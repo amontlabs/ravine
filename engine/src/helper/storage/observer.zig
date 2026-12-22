@@ -580,9 +580,12 @@ pub const Observer = struct {
     resumes: ?u32 = null,
     /// The first transaction followed since the last one missed.
     seen_from: u32 = 0,
-    /// Something was written in the log while it was looked up, over what is not known: the next
-    /// commit, or the superblock, says so.
+    /// Something was written in the log while it was looked up, or landed before it was, over what
+    /// is not known: the next commit, or the superblock, says so.
     over: bool = false,
+    /// The positions read where the log was found to end, from `from` on, until the next write is
+    /// told: that one may have landed before they were read.
+    ended: struct { from: u32 = 0, len: u32 = 0 } = .{},
     /// The log looked up gives more than there is room to note.
     short: bool = false,
     shadows: []Shadow,
@@ -916,6 +919,7 @@ pub const Observer = struct {
             self.inPlace(b, data, &pending);
         }
         self.say(&pending);
+        self.ended.len = 0;
         if (bytes.len % block_size != 0) self.unread(.partial_block, first + n, 1);
     }
 
@@ -964,6 +968,8 @@ pub const Observer = struct {
         self.starts[pos] = none;
         // What the names' reader read there is not what it holds.
         if (dist(&sup, self.step.from, pos) < self.step.len) self.epoch +%= 1;
+        // The log may have gone on there until this write landed.
+        if (dist(&sup, self.ended.from, pos) < self.ended.len) self.over = true;
         const tagged = ext4.be32(data, 0) == jbd2.magic;
         const kind = ext4.be32(data, 4);
         const seq = ext4.be32(data, 8);
@@ -2607,6 +2613,7 @@ pub const NameReader = struct {
                 if (all) {
                     obs.head = at;
                     obs.kept_len = len;
+                    obs.ended = .{ .from = at.pos, .len = obs.step.len };
                 } else obs.seen_from = obs.head.seq;
                 obs.lookedUp(if (all) .whole else .lost);
             },
@@ -4206,6 +4213,32 @@ test "a transaction completed while the log is looked up is a gap at the next su
     std.mem.writeInt(u32, js[0x1C..0x20], 4, .big);
     r.write(&obs, image.journal_block, &js);
     try testing.expect(r.rec.gaps() > 0);
+}
+
+test "a block of the log that landed before it was looked up, and is told after, is said" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // Root moves the superblock and moves it back: the log is looked up, with no commit known in it.
+    const js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    var other = js;
+    std.mem.writeInt(u32, other[0x1C..0x20], 9, .big);
+    r.write(&obs, image.journal_block, &other);
+    r.write(&obs, image.journal_block, &js);
+    // It writes over the transaction's first block. The disk is read once that landed, and the
+    // observer told of it then: the log ended there already.
+    const none_of_it: Block = @splat(7);
+    const at = image.journal_block + 1;
+    r.seen[at * block_size ..][0..block_size].* = none_of_it;
+    try r.readNames(&obs);
+    r.rec.events.clearRetainingCapacity();
+    obs.written(at, &none_of_it);
+    r.write(&obs, image.journal_block, &js);
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
 }
 
 test "a gap of the log names the next transaction at the latest, whatever the guest numbers its own" {
