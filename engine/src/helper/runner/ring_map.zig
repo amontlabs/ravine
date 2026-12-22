@@ -78,7 +78,7 @@ pub fn alias(ring: Region) ?Alias {
                 .SUCCESS => {},
                 else => return null,
             }
-            _ = linux.mprotect(@ptrFromInt(rc), len_usize, linux.PROT.READ);
+            _ = linux.mprotect(@ptrFromInt(rc), len_usize, .{ .READ = true });
             _ = linux.madvise(@ptrFromInt(rc), len_usize, madv_dontfork);
             const ptr: [*]align(8) u8 = @ptrFromInt(rc + @as(usize, @intCast(start - base)));
             return .{ .base = rc, .len = len, .region = ptr[0..ring.len] };

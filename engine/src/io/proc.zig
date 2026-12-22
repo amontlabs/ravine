@@ -259,7 +259,7 @@ fn childExec(opts: SpawnOpts) noreturn {
     c._exit(127);
 }
 
-fn openDevNullHigh(accmode: c.ACCMODE) Fd {
+fn openDevNullHigh(accmode: std.posix.ACCMODE) Fd {
     const fd = c.open("/dev/null", .{ .ACCMODE = accmode }, @as(c.mode_t, 0));
     if (fd < 0) c._exit(126);
     if (fd >= 3) return fd;
