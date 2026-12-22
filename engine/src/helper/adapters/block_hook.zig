@@ -19,6 +19,12 @@
 //! comes first: `before` lets no new change through while one waits, so a guest that writes
 //! without a pause never keeps it waiting past the change in flight.
 //!
+//! A change longer than a batch is copied a batch at a time, each on the drive before the next,
+//! and a control thread that waits comes in between two. Nothing of the change has landed then, so
+//! a moment made there holds the disk without it, and the change is copied again, from its first
+//! block, for the new checkpoint. From the last look at who waits until the change is in flight,
+//! the lock is never let go.
+//!
 //! A copy or a flush that fails fails the change and pauses the store; `pausedByFault` tells
 //! the helper's control loop to pause the computer. A change past the disk's end is refused and
 //! pauses nothing.
@@ -95,7 +101,7 @@ pub const Hook = struct {
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
     /// Calls of the control threads that wait for `mutex` or hold it, each counted before it asks:
-    /// `before` lets them in before a new change.
+    /// `before` lets them in before a new change, and between two batches of a long one.
     callers: std.atomic.Value(u32) = .init(0),
     /// Signalled when the change in flight is done, and when a control thread leaves.
     settled: io.sys.Cond = .{},
@@ -140,6 +146,7 @@ pub const Hook = struct {
         if (len == 0) return self.letThrough(kind);
         const id = self.next_req_id;
         self.next_req_id += 1;
+        self.copyInSteps(offset, len) catch |err| return self.refuse(id, err);
         const state = self.store.submit(id, deltaKind(kind), offset, len) catch |err| return self.refuse(id, err);
         switch (state) {
             .released => {},
@@ -161,6 +168,23 @@ pub const Hook = struct {
     /// Lets every control thread that waits go first; the lock is free meanwhile.
     fn letIn(self: *Hook) void {
         while (self.callers.load(.acquire) > 0) self.settled.wait(&self.mutex);
+    }
+
+    /// Copies what a change longer than a batch replaces, so that `submit` finds it copied. A
+    /// moment made between two batches has a delta that holds none of the copies: they start over.
+    fn copyInSteps(self: *Hook, offset: u64, len: u64) delta.Error!void {
+        const blocks = try self.store.blocksOf(offset, len);
+        if (blocks.last - blocks.first < delta.batch_max) return;
+        var open = self.store.openId();
+        var next = blocks.first;
+        while (next <= blocks.last) {
+            next = try self.store.copyStep(next, blocks.last);
+            self.letIn();
+            const now = self.store.openId();
+            if (now == open) continue;
+            open = now;
+            next = blocks.first;
+        }
     }
 
     /// The change goes on to the disk: in flight until `done`. A write's bytes are asked for
@@ -276,7 +300,7 @@ pub const Hook = struct {
 
     // --- The helper's control threads.
 
-    /// Takes the hook's lock for a control thread, before the guest's next change.
+    /// Takes the hook's lock for a control thread, before the guest's next change or batch.
     pub fn enter(self: *Hook) void {
         _ = self.callers.fetchAdd(1, .acq_rel);
         self.mutex.lock();

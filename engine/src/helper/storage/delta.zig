@@ -295,13 +295,30 @@ pub const Store = struct {
         return error.UnknownRequest;
     }
 
+    /// The blocks a change of `len` bytes at `offset` touches. One past the end of the disk, or
+    /// of no length, is refused.
+    pub fn blocksOf(self: *const Store, offset: u64, len: u64) Error!struct { first: u64, last: u64 } {
+        if (len == 0) return error.OutOfRange;
+        const end = std.math.add(u64, offset, len) catch return error.OutOfRange;
+        if (end > self.disk_blocks * block_size) return error.OutOfRange;
+        return .{ .first = offset / block_size, .last = (end - 1) / block_size };
+    }
+
+    /// Copies one batch at most of what the open delta has not of blocks `first..=last`, and puts
+    /// it on the drive. Returns the first block past those it copied or found copied. A long change
+    /// goes through these before its `submit`, which then has nothing left to copy.
+    pub fn copyStep(self: *Store, first: u64, last: u64) Error!u64 {
+        if (self.paused) return error.Paused;
+        const got = try self.copyUntilFull(first, last);
+        try self.flushBatch();
+        return got.next;
+    }
+
     /// The hook, before a change of the guest's: copies the blocks the open delta has not, into
     /// the batch. The change may land when it is `released`; when `waiting`, after the batch's
     /// flush (`flushBatch`).
     pub fn submit(self: *Store, id: u64, kind: Kind, offset: u64, len: u64) Error!State {
-        if (len == 0) return error.OutOfRange;
-        const end = std.math.add(u64, offset, len) catch return error.OutOfRange;
-        if (end > self.disk_blocks * block_size) return error.OutOfRange;
+        const blocks = try self.blocksOf(offset, len);
         if (self.paused) return error.Paused;
         for (self.reqs) |r| {
             if (r) |req| {
@@ -316,8 +333,8 @@ pub const Store = struct {
             .kind = kind,
             .offset = offset,
             .len = len,
-            .first = offset / block_size,
-            .last = (end - 1) / block_size,
+            .first = blocks.first,
+            .last = blocks.last,
             .needs = 0,
             .state = .released,
         };
@@ -334,15 +351,30 @@ pub const Store = struct {
     fn copyRange(self: *Store, first: u64, last: u64) Error!u64 {
         var needs: u64 = 0;
         var b = first;
+        while (true) {
+            const got = try self.copyUntilFull(b, last);
+            needs = @max(needs, got.needs);
+            if (got.next > last) return needs;
+            try self.flushBatch();
+            b = got.next;
+        }
+    }
+
+    /// Copies blocks `first..=last` not yet in the open delta until the batch is full. Returns the
+    /// first block not looked at, and the batch that must be flushed before a change to those
+    /// before it lands, or 0.
+    fn copyUntilFull(self: *Store, first: u64, last: u64) Error!struct { next: u64, needs: u64 } {
+        var needs: u64 = 0;
+        var b = first;
         // Each step copies a run of up to a batch, or skips a block already copied.
         while (b <= last) {
-            const o = if (self.open) |*open| open else return needs;
+            const o = if (self.open) |*open| open else return .{ .next = last + 1, .needs = 0 };
             if (o.copied.isSet(@intCast(b))) {
                 if (o.isUnflushed(b) and !self.planted.no_batch_wait) needs = self.batch;
                 b += 1;
                 continue;
             }
-            if (o.batch_blocks == batch_max) try self.flushBatch();
+            if (o.batch_blocks == batch_max) break;
             var e = b;
             while (e < last and e + 1 - b < batch_max - o.batch_blocks and !o.copied.isSet(@intCast(e + 1))) e += 1;
             self.copyRun(b, e) catch |err| {
@@ -352,7 +384,7 @@ pub const Store = struct {
             needs = self.batch;
             b = e + 1;
         }
-        return needs;
+        return .{ .next = b, .needs = needs };
     }
 
     /// Copies blocks `first..=last`, none yet copied, into the batch: data, then entries, then
