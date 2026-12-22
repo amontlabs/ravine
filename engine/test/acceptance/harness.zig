@@ -178,6 +178,40 @@ fn writeJsonString(w: *BufWriter, s: []const u8) ManifestError!void {
     try w.writeByte('"');
 }
 
+/// Ends what a run started when the runner itself ends, however it ends. An engine whose runner was
+/// killed goes on, and so do its computers: nothing else would stop them. The guard is a process
+/// that reads a pipe only the runner writes to. The pipe closes with the runner, and the guard then
+/// kills the processes started with `--data <data_dir>`, the engine and its helpers, until there is
+/// none, and removes the run's folders. It ignores the signals of a terminal, which reach the runner's whole group.
+pub const Guard = struct {
+    child: std.process.Child,
+
+    const script =
+        \\trap '' HUP INT TERM
+        \\read -r _
+        \\while pkill -KILL -f -- "--data $1( |\$)"; do sleep 0.1; done
+        \\rm -rf "$@"
+    ;
+
+    /// Guards the run whose engine is given `data_dir`, a folder no other run has. `other_dir` is
+    /// another folder of the run to remove, or `data_dir` again.
+    pub fn start(tio: std.Io, data_dir: []const u8, other_dir: []const u8) !Guard {
+        return .{ .child = try std.process.spawn(tio, .{
+            .argv = &.{ "/bin/sh", "-c", script, "ravine-acceptance-guard", data_dir, other_dir },
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) };
+    }
+
+    /// Lets go of the pipe, as the runner's end does, and waits until nothing of the run is left.
+    pub fn finish(self: *Guard, tio: std.Io) void {
+        if (self.child.stdin) |f| f.close(tio);
+        self.child.stdin = null;
+        _ = self.child.wait(tio) catch {};
+    }
+};
+
 /// Real VM runtime asset paths required to execute real-stack macOS acceptance scenarios.
 pub const RealVmAssets = struct {
     base_disk: ?[:0]const u8 = null,
@@ -271,4 +305,43 @@ test "planted fault: real VM asset probe rejects missing paths" {
     try std.testing.expect(!RealVmAssets.checkPath(null));
     try std.testing.expect(!RealVmAssets.checkPath(""));
     try std.testing.expect(!RealVmAssets.checkPath("/nonexistent/ravine-base-disk.raw"));
+}
+
+test "a guard whose runner is gone ends the processes of its data folder, removes it, and leaves another run's" {
+    const tio = std.testing.io;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const n = std.mem.readInt(u64, &rnd, .little);
+    var ours_buf: sys.PathBuf = undefined;
+    var theirs_buf: sys.PathBuf = undefined;
+    const ours = try sys.pathZ(&ours_buf, "/tmp/rvg-{x:0>16}", .{n});
+    // The other run's folder starts with this one's whole name.
+    const theirs = try sys.pathZ(&theirs_buf, "{s}-other", .{ours});
+    try sys.mkdirPrivate(ours);
+    try sys.mkdirPrivate(theirs);
+    defer _ = std.c.rmdir(theirs);
+
+    // Each stands in for an engine that nobody stops. It ends by itself after about 20 seconds, so
+    // that a guard that kills nothing fails the test and does not hang it.
+    const forever = "i=0; while [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done";
+    var engine = try std.process.spawn(tio, .{ .argv = &.{ "/bin/sh", "-c", forever, "engine", "--data", ours, "--driver" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var helper = try std.process.spawn(tio, .{ .argv = &.{ "/bin/sh", "-c", forever, "helper", "--data", ours }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    var other = try std.process.spawn(tio, .{ .argv = &.{ "/bin/sh", "-c", forever, "engine", "--data", theirs }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    errdefer other.kill(tio);
+
+    // Closing the pipe is all the guard sees of a runner that was killed.
+    var guard = try Guard.start(tio, ours, ours);
+    try std.testing.expect(RealVmAssets.checkPath(ours));
+    const pipe = guard.child.stdin.?;
+    guard.child.stdin = null;
+    pipe.close(tio);
+    // Killed by the guard: both waits end, and by its signal.
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, try engine.wait(tio));
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, try helper.wait(tio));
+    guard.finish(tio);
+    try std.testing.expect(!RealVmAssets.checkPath(ours));
+    try std.testing.expect(RealVmAssets.checkPath(theirs));
+    // Still running, so this signal is the one that ends it, and not the guard's.
+    _ = std.c.kill(other.id.?, .TERM);
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try other.wait(tio));
 }
