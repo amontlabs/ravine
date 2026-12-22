@@ -1320,6 +1320,8 @@ test "files imported: a project's Git files make the walk read no file outside t
     const honest = "secret.txt\n";
     for ([_][]const u8{ "home/dotfiles/named", "home/dotfiles/ig", "home/.gitignore_team", "home/.config/git/team" }) |rel| _ = try tmp.writeFile(rel, honest);
     _ = try tmp.writeFile("home/dotfiles/other.cfg", "[core]\n\texcludesFile = ~/dotfiles/named\n");
+    _ = try tmp.writeFile("home/.config/git/config", "[x]\n\ty = z\n");
+    _ = try tmp.writeFile("home/.config/git/credentials", "https://h\n");
     try fixture.symlink("dotfiles/ig", try tmp.path("home/.gitignore_global"));
     // Another repository of the person's.
     const main = try tmp.mkdir("main");
@@ -1361,6 +1363,19 @@ test "files imported: a project's Git files make the walk read no file outside t
         .{ .way = .link_info, .to = try tmp.path("main/.git/info"), .may = true },
         .{ .way = .link_config, .to = try tmp.path("main/.git/config"), .may = true },
         .{ .way = .excludes, .to = try tmp.path("main/rules"), .may = false },
+        // A config is read as one alone: as patterns, each of its lines could be guessed at.
+        .{ .way = .include, .to = try tmp.path("main/.git/config"), .may = true },
+        .{ .way = .excludes, .to = try tmp.path("main/.git/config"), .may = false },
+        .{ .way = .link_exclude, .to = try tmp.path("main/.git/config"), .may = false },
+        .{ .way = .include, .to = try tmp.path("main/.git/info/exclude"), .may = false },
+        .{ .way = .excludes, .to = "~/.gitconfig", .may = false },
+        .{ .way = .excludes, .to = "~/dotfiles/other.cfg", .may = false },
+        .{ .way = .include, .to = "~/dotfiles/named", .may = false },
+        .{ .way = .include, .to = "~/.config/git/config", .may = true },
+        .{ .way = .excludes, .to = "~/.config/git/config", .may = false },
+        .{ .way = .excludes, .to = if (foldsCase(home)) "~/.config/git/CONFIG" else "~/.config/git/config", .may = false },
+        .{ .way = .excludes, .to = "~/.config/git/credentials", .may = false },
+        .{ .way = .include, .to = "~/.config/git/credentials", .may = false },
     };
     for (cases, 0..) |case, i| {
         const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
