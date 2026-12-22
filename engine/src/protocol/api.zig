@@ -219,9 +219,14 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
 
 /// Checks a body against the header that announced it.
 pub fn checkFrame(header: Header, body: []const u8) FrameError!void {
-    if (body.len > body_size_max) return error.BodyTooLarge;
-    if (body.len != header.body_size) return error.BodySizeMismatch;
-    if (crc32c(body) != header.body_crc) return error.CrcMismatch;
+    return checkFrameSum(header, body.len, crc32c(body));
+}
+
+/// `checkFrame` of a body of `len` bytes whose `crc32c` the transport took as `sum`.
+pub fn checkFrameSum(header: Header, len: usize, sum: u32) FrameError!void {
+    if (len > body_size_max) return error.BodyTooLarge;
+    if (len != header.body_size) return error.BodySizeMismatch;
+    if (sum != header.body_crc) return error.CrcMismatch;
 }
 
 /// Where a call comes from. The transport sets it from the way the call arrived, never from what

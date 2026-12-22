@@ -162,6 +162,11 @@ fn runLinuxVmAcceptance(gpa: std.mem.Allocator, tio: std.Io) !void {
         } else |_| {}
     }
 
+    // Set before the engine starts, and let go after its own cleanup below: what a killed run, or a
+    // computer that would not stop, leaves behind ends with the runner.
+    var guard = try harness.Guard.start(tio, data_dir, data_dir);
+    defer guard.finish(tio);
+
     std.debug.print("acceptance-linux: starting live x86_64 ravine-engine at {s}\n", .{data_dir});
     var engine_child = try std.process.spawn(tio, .{
         .argv = &.{

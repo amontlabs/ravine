@@ -13,6 +13,28 @@ import WebKit
 final class PreviewWindows {
     static let shared = PreviewWindows()
 
+    /// The web data stores of the app: their ids, and the removal of one, whose reply comes also
+    /// when it failed.
+    struct WebDataStores {
+        var list: @MainActor (_ reply: @escaping @MainActor ([UUID]) -> Void) -> Void
+        var remove: @MainActor (_ id: UUID, _ reply: @escaping @MainActor () -> Void) -> Void
+
+        static let webKit = WebDataStores(
+            list: { reply in
+                // WebKit sets itself up on the main thread when its first object is made: listing
+                // the data stores before that crashes in WebKit's run loop.
+                _ = WKWebsiteDataStore.default()
+                WKWebsiteDataStore.fetchAllDataStoreIdentifiers { existing in
+                    MainActor.assumeIsolated { reply(existing) }
+                }
+            },
+            remove: { id, reply in
+                WKWebsiteDataStore.remove(forIdentifier: id) { _ in
+                    MainActor.assumeIsolated { reply() }
+                }
+            })
+    }
+
     private struct Key: Hashable {
         let storeId: ObjectIdentifier
         let history: String
@@ -20,8 +42,17 @@ final class PreviewWindows {
     }
 
     private var open: [Key: PreviewWindowController] = [:]
-    /// The web data removed while a web view still held it is removed again at the next sync.
+    /// Web data is being listed or removed. What a web view still held is removed again at the
+    /// next sync.
     private var sweeping = false
+    /// The fleet changed while `sweeping`: its computers are looked at again after it.
+    private var sweepAgain = false
+    /// The list of servers could not be read at some time since the app started: one added since
+    /// then does not show that the others are in the list, so no web data is removed.
+    private var listWasUnreadable = false
+    private let webData: WebDataStores
+
+    init(webData: WebDataStores = .webKit) { self.webData = webData }
 
     /// Shows `target` in its computer's preview window, opening the window when there is none.
     /// When the window closes, the computer's preview proxy is closed through `store`.
@@ -48,8 +79,8 @@ final class PreviewWindows {
     }
 
     /// Follows every host's state in `fleet`: a window whose host, history, computer or preview
-    /// proxy is gone closes; one still open loads only the forwards open now; the web data of
-    /// every computer no host in `fleet` still holds is removed.
+    /// proxy is gone closes; one still open loads only the forwards open now; once every host in
+    /// `fleet` has given its state, the web data of every computer none of them holds is removed.
     func sync(fleet: FleetStore) {
         let stores = fleet.hosts.compactMap { fleet.store(for: $0) }
         let byStore = Dictionary(uniqueKeysWithValues: stores.map { (ObjectIdentifier($0), $0) })
@@ -67,11 +98,21 @@ final class PreviewWindows {
                 controller.allow(PortPreview.addresses(computer: key.computer, in: p))
             }
         }
-        let scopes: [(history: String, computers: [UInt64])] = stores.compactMap { store in
-            store.projection.map { ($0.history, $0.computers.map(\.id)) }
+        if fleet.registryError != nil { listWasUnreadable = true }
+        sweep(fleet: fleet)
+    }
+
+    /// The history and computers of every host of `fleet`; nil while one has not given its state
+    /// since the app started, or when the list of hosts could not be read, since web data of a
+    /// host not known here cannot be told from data of a computer that is gone.
+    private func scopes(of fleet: FleetStore) -> [(history: String, computers: [UInt64])]? {
+        guard !listWasUnreadable else { return nil }
+        var scopes: [(history: String, computers: [UInt64])] = []
+        for host in fleet.hosts {
+            guard let p = fleet.store(for: host)?.projection else { return nil }
+            scopes.append((p.history, p.computers.map(\.id)))
         }
-        guard !scopes.isEmpty else { return }
-        sweep(scopes: scopes)
+        return scopes
     }
 
     static func staleDataStores(_ existing: [UUID], scopes: [(history: String, computers: [UInt64])]) -> [UUID] {
@@ -83,30 +124,37 @@ final class PreviewWindows {
         return existing.filter { stale.contains($0) }
     }
 
-    private func sweep(scopes: [(history: String, computers: [UInt64])]) {
-        guard !sweeping else { return }
+    private func sweep(fleet: FleetStore) {
+        guard scopes(of: fleet) != nil else { return }
+        guard !sweeping else {
+            sweepAgain = true
+            return
+        }
         sweeping = true
-        // WebKit sets itself up on the main thread when its first object is made: listing the
-        // data stores before that crashes in WebKit's run loop.
-        _ = WKWebsiteDataStore.default()
-        WKWebsiteDataStore.fetchAllDataStoreIdentifiers { [weak self] existing in
-            MainActor.assumeIsolated {
-                let stale = Self.staleDataStores(existing, scopes: scopes)
-                var left = stale.count
-                guard left > 0 else {
-                    self?.sweeping = false
-                    return
-                }
-                for id in stale {
-                    WKWebsiteDataStore.remove(forIdentifier: id) { _ in
-                        MainActor.assumeIsolated {
-                            left -= 1
-                            if left == 0 { self?.sweeping = false }
-                        }
-                    }
+        webData.list { [weak self] existing in
+            guard let self else { return }
+            // The computers there are now, not when the listing was asked: one made since then may
+            // have web data in it.
+            let stale = scopes(of: fleet).map { Self.staleDataStores(existing, scopes: $0) } ?? []
+            var left = stale.count
+            guard left > 0 else {
+                swept(fleet: fleet)
+                return
+            }
+            for id in stale {
+                webData.remove(id) { [weak self] in
+                    left -= 1
+                    if left == 0 { self?.swept(fleet: fleet) }
                 }
             }
         }
+    }
+
+    private func swept(fleet: FleetStore) {
+        sweeping = false
+        guard sweepAgain else { return }
+        sweepAgain = false
+        sweep(fleet: fleet)
     }
 }
 

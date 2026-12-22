@@ -101,6 +101,7 @@ final class ApertureNSView: NSView {
     var isInteractive = false {
         didSet {
             if isInteractive != oldValue {
+                if !isInteractive { dropHover() }
                 updateTracking()
                 window?.invalidateCursorRects(for: self)
             }
@@ -193,6 +194,9 @@ final class ApertureNSView: NSView {
         if model != self.model {
             self.model = model
             popoverBox?.model = model
+            if let hit = hoveredHit, !model.particles.contains(where: { $0.seq == hit.seq && $0.kind == hit.kind }) {
+                dropHover()
+            }
             needsDisplay = true
             setAccessibilityLabel(Self.spokenText(model))
         }
@@ -411,6 +415,18 @@ final class ApertureNSView: NSView {
         openTask?.cancel()
         openTask = nil
         scheduleClose()
+    }
+
+    /// Points at nothing: the particle pointed at is gone, though the pointer has not moved. Said
+    /// on the next turn, as the change that took it may come from an update of SwiftUI's views.
+    private func dropHover() {
+        guard hoveredHit != nil else { return }
+        hoveredHit = nil
+        needsDisplay = true
+        Task { @MainActor [weak self] in
+            guard let self, hoveredHit == nil else { return }
+            onHoverParticle?(nil)
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {

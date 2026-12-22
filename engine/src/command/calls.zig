@@ -20,6 +20,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
+const extensions = @import("extensions");
 const table = @import("table.zig");
 const parse = @import("parse.zig");
 const text = @import("text.zig");
@@ -41,6 +42,31 @@ const ReadClient = client_mod.ReadClient;
 const Follower = client_mod.Follower;
 const Projection = engine.core.projection.Projection;
 const Writer = std.Io.Writer;
+
+/// How long a command waits for a server that `ravine` runs a command on over ssh, step by step.
+/// What the server prints renews none of these: a server that stays connected and never ends is
+/// left, whether it is silent or talks on. The limits of an install (`io.server_setup`) are the
+/// same.
+pub const ServerLimits = struct {
+    /// For an answer it only has to look up; null for the connection's own time and 20 s.
+    ready_ms: ?u32 = null,
+    /// For it to take more of what it is sent.
+    stall_ms: u32 = 60 * 1000,
+    /// For work whose steps are each short, such as growing a store.
+    finish_ms: u32 = 300 * 1000,
+    /// For a recipe's disk: it may wait for another build of it, then build it, and says nothing
+    /// until it is done, so the wait is as long as an honest server's can be.
+    build_ms: u32 = build_defaults.lock_wait_ms + build_defaults.build_timeout_ms + 300 * 1000,
+
+    const build_defaults = struct {
+        const lock_wait_ms = std.meta.fieldInfo(recipes.builder.Config, .lock_wait_ms).attrs.defaultValue(u32).?;
+        const build_timeout_ms = std.meta.fieldInfo(recipes.builder.Config, .build_timeout_ms).attrs.defaultValue(u32).?;
+    };
+
+    pub fn ready(self: *const ServerLimits, connect_timeout_s: u16) u32 {
+        return self.ready_ms orelse (@as(u32, connect_timeout_s) + 20) * 1000;
+    }
+};
 
 /// What a run of the command is given by the process it runs in, or by a test.
 pub const World = struct {
@@ -65,6 +91,8 @@ pub const World = struct {
     following: ?*std.atomic.Value(bool) = null,
     /// How the client connects, and how long it tries again.
     client: client_mod.Options = .{ .role = .command },
+    /// How long a command waits for a server it runs a command on over ssh.
+    server_limits: ServerLimits = .{},
     /// How many times `engine follow` tries again, 100 ms apart, when the engine went away.
     follow_retries: u32 = 50,
     /// The columns a row of a record line, or of a receipt, takes at most.
@@ -91,6 +119,11 @@ const Session = struct {
     json: bool,
     reader: ?*ReadClient = null,
     caller: ?*Client = null,
+
+    /// The machine whose engine the session is with.
+    fn machine(self: *const Session) text.Machine {
+        return .{ .server = self.host };
+    }
 
     /// How the session's clients connect.
     fn options(self: *const Session) client_mod.Options {
@@ -205,6 +238,44 @@ pub fn fanOut(count: usize, ctx: anytype, comptime work: fn (@TypeOf(ctx), usize
     }
     runner.go();
     for (threads[0..spawned]) |t| t.join();
+}
+
+/// Prints on `out` what a program run on another machine prints on `fd`, as it comes and to its
+/// end, with nothing a terminal would read as more than text (`text.writeLines`). False when
+/// `out` could not be written: `fd` is read to its end all the same, so that the program there is
+/// not stopped half way. Past `deadline` nothing more is read, whatever it still prints.
+pub fn passOn(out: *Writer, fd: sys.Fd, form: text.Lines, deadline: io.socket.Deadline) error{ ReadFailed, TimedOut }!bool {
+    var buf: [4096]u8 = undefined;
+    var held: usize = 0;
+    var wrote = true;
+    while (true) {
+        const left_ms = deadline.remainingMs() catch return error.TimedOut;
+        if (left_ms == 0) return error.TimedOut;
+        const comes = io.socket.pollReadable(fd, left_ms) catch return error.ReadFailed;
+        if (!comes) return error.TimedOut;
+        const got = try sys.readSome(fd, buf[held..]);
+        const bytes = buf[0 .. held + got];
+        // A character whose bytes have not all come waits for the rest, but at the end.
+        held = if (got == 0) 0 else text.unfinished(bytes);
+        const whole = bytes[0 .. bytes.len - held];
+        if (wrote) wrote = printed: {
+            text.writeLines(out, whole, form) catch |err| switch (err) {
+                error.WriteFailed => break :printed false,
+            };
+            out.flush() catch |err| switch (err) {
+                error.WriteFailed => break :printed false,
+            };
+            break :printed true;
+        };
+        if (got == 0) return wrote;
+        std.mem.copyForwards(u8, buf[0..held], bytes[whole.len..]);
+    }
+}
+
+/// The end of a wait of `ms` from now: at once when the clock cannot be read, so that no wait is
+/// without an end.
+pub fn within(ms: u32) io.socket.Deadline {
+    return io.socket.Deadline.afterMs(ms) catch .{ .end_ns = 0 };
 }
 
 /// Prints `prefix: message\n` to standard error, flushes, and returns `exit` as a process code.
@@ -827,12 +898,73 @@ fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
     const cl = try s.calls();
     if (unsent(cl, c)) |failed| return .{ .failed = failed };
     switch (try cl.call(c)) {
-        .refused => |code| return .{ .failed = .{ .refused = code } },
+        .refused => |code| return .{ .failed = refusal(s, c, code) },
         .accepted => |a| {
             try showAccepted(s, &a);
             return .{ .accepted = a };
         },
     }
+}
+
+/// The failure of a call the engine refused with `code`: with what is in the way of it, when the
+/// engine's state shows it. The state is read after the refusal, and may have moved on: then the
+/// code is said as it is.
+fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure {
+    const plain: Failure = .{ .refused = code };
+    if (!failure.isInvalidInput(code)) return plain;
+    const name: ?*const api.ComputerName = switch (c.*) {
+        .computers => |*cc| switch (cc.*) {
+            .setup => |*x| &x.name,
+            .start, .stop, .pause, .@"resume", .drop, .import => null,
+        },
+        .checkpoints => |*cc| switch (cc.*) {
+            .fork => |*x| &x.name,
+            .create, .restore => null,
+        },
+        .network, .secrets, .links, .ports, .extensions => null,
+    };
+    const attach: ?*const api.Attach = switch (c.*) {
+        .secrets => |*cc| switch (cc.*) {
+            .attach => |*x| x,
+            .add, .detach, .delete => null,
+        },
+        .computers, .network, .checkpoints, .links, .ports, .extensions => null,
+    };
+    const rule: ?*const api.RuleAdd = switch (c.*) {
+        .network => |*cc| switch (cc.*) {
+            .add_rule => |*x| x,
+            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .remove_rule, .ask_unlisted, .answer_ask, .dismiss_ask, .grant_service, .revoke_service => null,
+        },
+        .computers, .secrets, .checkpoints, .links, .ports, .extensions => null,
+    };
+    if (name == null and attach == null and rule == null) return plain;
+    // The engine refused the call, whatever becomes of the look at its state.
+    const reads = s.reads() catch return plain;
+    const view = switch (reads.snapshot() catch return plain) {
+        .ok => |v| v,
+        .refused => return plain,
+    };
+    defer s.world.gpa.destroy(view);
+    if (name) |n| for (view.computers.constSlice()) |*row| {
+        if (row.name.eql(n)) return nameTaken(row);
+    };
+    if (rule) |a| for (view.rules.constSlice()) |*row| {
+        if (row.computer == a.computer and row.rule.id.eql(&a.rule.id)) return .{ .in_the_way = .{ .rule = .{ .computer = row.computer, .id = row.rule.id } } };
+    };
+    if (attach) |a| {
+        for (view.attachments.constSlice()) |*row| {
+            if (row.computer == a.computer and row.secret == a.secret) return .{ .in_the_way = .{ .attached = row.* } };
+        }
+        for (view.attachments.constSlice()) |*row| {
+            if (row.computer == a.computer and row.env_var.eql(&a.env_var)) return .{ .in_the_way = .{ .variable = row.* } };
+        }
+    }
+    return plain;
+}
+
+/// The refusal of a new computer of the name `row` has: a computer of the state, or of a list.
+fn nameTaken(row: anytype) Failure {
+    return .{ .in_the_way = .{ .name = .{ .computer = row.id, .state = row.state, .name = row.name } } };
 }
 
 /// The refusal the engine's validation gives `c` whatever its state, or null.
@@ -842,7 +974,7 @@ fn unsent(cl: *Client, c: *const api.MutationCall) ?Failure {
 }
 
 fn showAccepted(s: *Session, a: *const api.Accepted) RunError!void {
-    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
+    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a, s.machine());
 }
 
 /// A mutating call whose answer is all there is to print.
@@ -882,7 +1014,18 @@ fn parseExtensions(gpa: std.mem.Allocator, got: []const u8) RunError!std.json.Pa
 }
 
 /// Prints one JSON object of the engine's as a line, `v` first.
-fn extensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
+fn extensionsLine(gpa: std.mem.Allocator, w: *Writer, value: *const std.json.Value) (Writer.Error || error{OutOfMemory})!void {
+    var line: Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    writeExtensionsLine(&line.writer, value) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    // Its strings hold what the engine read out of a manifest, and are escaped as every line's.
+    try text.writeLines(w, line.written(), .json);
+}
+
+fn writeExtensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
     try jw.objectField("v");
@@ -891,6 +1034,8 @@ fn extensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
         .object => |*o| {
             var it = o.iterator();
             while (it.next()) |entry| {
+                // The line's own version is the first `v`, and the only one.
+                if (std.mem.eql(u8, entry.key_ptr.*, "v")) continue;
                 try jw.objectField(entry.key_ptr.*);
                 try jw.write(entry.value_ptr.*);
             }
@@ -938,10 +1083,13 @@ fn extensionsList(s: *Session) RunError!?Failure {
     const all = itemsOf(jsonField(&parsed.value, "extensions"));
     for (all) |*ext| {
         if (s.json) {
-            try extensionsLine(out, ext);
+            try extensionsLine(s.world.gpa, out, ext);
             continue;
         }
-        try out.print("{s}  {s}  {s}", .{ stringOf(jsonField(ext, "id")), stringOf(jsonField(ext, "origin")), stringOf(jsonField(ext, "name")) });
+        inline for (.{ "id", "origin", "name" }, 0..) |name, i| {
+            if (i > 0) try out.writeAll("  ");
+            try text.writeEscaped(out, stringOf(jsonField(ext, name)));
+        }
         const rows = itemsOf(jsonField(ext, "installations"));
         if (rows.len == 0) try out.writeAll("  installed nowhere");
         for (rows, 0..) |*row, i| {
@@ -960,7 +1108,17 @@ fn extensionsList(s: *Session) RunError!?Failure {
     if (!s.json and all.len == 0) try out.print("{s}\n", .{table.specOf(.extensions_list).empty});
     // Imports the engine could not read at its start are not listed: it says why.
     if (jsonField(jsonField(&parsed.value, "store") orelse &parsed.value, "refused")) |why| switch (why.*) {
-        .string => |t| if (!s.json) try s.world.err.print("ravine: the engine could not read the extensions you imported: {s}. Only those Ravine ships are listed.\n", .{t}),
+        .string => |t| {
+            const message = try std.fmt.allocPrint(s.world.gpa, "the engine could not read the extensions you imported: {s}. Only those Ravine ships are listed.", .{t});
+            defer s.world.gpa.free(message);
+            if (s.json) {
+                try jsonl.noticeLine(s.world.err, "imports_not_read", message);
+            } else {
+                try s.world.err.writeAll("ravine: ");
+                try text.writeEscaped(s.world.err, message);
+                try s.world.err.writeAll("\n");
+            }
+        },
         .null, .bool, .integer, .float, .number_string, .object, .array => {},
     };
     return null;
@@ -988,13 +1146,16 @@ fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) Ru
     defer parsed.deinit();
     const out = s.world.out;
     if (s.json) {
-        try extensionsLine(out, &parsed.value);
+        try extensionsLine(s.world.gpa, out, &parsed.value);
         return null;
     }
     // The grants, line for line as the engine renders them.
-    try out.writeAll(stringOf(jsonField(&parsed.value, "grants_text")));
+    try text.writeLines(out, stringOf(jsonField(&parsed.value, "grants_text")), .text);
     try out.writeAll("Files:");
-    for (itemsOf(jsonField(&parsed.value, "files"))) |*f| try out.print(" {s}", .{stringOf(jsonField(f, "name"))});
+    for (itemsOf(jsonField(&parsed.value, "files"))) |*f| {
+        try out.writeAll(" ");
+        try text.writeEscaped(out, stringOf(jsonField(f, "name")));
+    }
     try out.writeAll("\n");
     const plan = jsonField(&parsed.value, "plan") orelse return null;
     switch (plan.*) {
@@ -1010,13 +1171,19 @@ fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) Ru
         const hosts = itemsOf(jsonField(plan, list[0]));
         try out.print(" {s}", .{list[1]});
         if (hosts.len == 0) try out.writeAll(" nothing more");
-        for (hosts, 0..) |*h, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(h) });
+        for (hosts, 0..) |*h, i| {
+            try out.writeAll(if (i == 0) " " else ", ");
+            try text.writeEscaped(out, stringOf(h));
+        }
         try out.writeAll(";");
     }
     const rules = itemsOf(jsonField(plan, "rules_to_add"));
     try out.writeAll(" adds");
     if (rules.len == 0) try out.writeAll(" no rule");
-    for (rules, 0..) |*r, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(jsonField(r, "id")) });
+    for (rules, 0..) |*r, i| {
+        try out.writeAll(if (i == 0) " " else ", ");
+        try text.writeEscaped(out, stringOf(jsonField(r, "id")));
+    }
     try out.writeAll(".\n");
     return null;
 }
@@ -1043,14 +1210,23 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
         };
         break :blk sys.readFileAlloc(gpa, path, manifest_read_max) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+            error.TooLarge => return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} }),
             error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => return .manifest_unreadable,
         };
     };
     defer gpa.free(bytes);
-    if (bytes.len > api.ManifestBytes.capacity) return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } };
+    if (bytes.len > api.ManifestBytes.capacity) return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} });
+    // The engine is sent the manifest alone, so a map or a panel it names is checked here, where
+    // the files are, and refused before anything is sent.
+    if (try extensions.refusal.checkFiles(gpa, if (std.mem.eql(u8, given, "-")) "" else given, bytes)) |*refused| {
+        return .{ .manifest_refused = .of(.{
+            .code = .manifest_refused,
+            .reason = textOf(api.ManifestReason, refused.reason),
+            .field = textOf(api.ManifestField, refused.field()),
+        }, refused, manifestName(given)) };
+    }
     const r = (try s.reads()).readExtensionImportBorrowed(bytes) catch |err| switch (err) {
-        error.TooLong => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+        error.TooLong => return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} }),
         error.OutOfMemory, error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
     };
     const answer = switch (client_mod.replyAs(.extensions_import, r)) {
@@ -1059,7 +1235,7 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
         .other => return error.ProtocolViolation,
     };
     switch (answer.*) {
-        .refused => |x| return .{ .manifest_refused = x },
+        .refused => |x| return try manifestRefused(gpa, given, bytes, x),
         .imported => |*x| {
             if (s.json) return blk: {
                 try jsonl.line(s.world.out, api.ExtensionImported, x);
@@ -1067,10 +1243,29 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
             };
             // The install shows the grants and their digest before it changes anything
             // (`import-then-install`): the line names no digest, so they are seen first.
-            try s.world.out.print("Imported {s}. It changes no computer until you install it. See what it grants, then install it:\n  ravine extensions inspect {s}\n  ravine extensions install <computer> {s}\n", .{ x.id.slice(), x.id.slice(), x.id.slice() });
+            try s.world.out.writeAll("Imported ");
+            try text.writeEscaped(s.world.out, x.id.slice());
+            try s.world.out.writeAll(". It changes no computer until you install it. See what it grants, then install it:\n");
+            for ([_][]const u8{ "inspect", "install <computer>" }) |words| {
+                try s.world.out.print("  ravine extensions {s} ", .{words});
+                try text.writeEscaped(s.world.out, x.id.slice());
+                try s.world.out.print("{f}\n", .{s.machine().flag()});
+            }
         },
     }
     return null;
+}
+
+/// The name of the manifest's file, for a sentence; empty for standard input.
+fn manifestName(given: []const u8) []const u8 {
+    return if (std.mem.eql(u8, given, "-")) "" else std.fs.path.basename(given);
+}
+
+/// A manifest the engine refused, or would for its size, with its line and what is wrong there
+/// when this build knows the reason.
+fn manifestRefused(gpa: std.mem.Allocator, given: []const u8, bytes: []const u8, x: api.ImportRefusal) error{OutOfMemory}!Failure {
+    const refused = try extensions.refusal.manifestRefused(gpa, bytes, x.reason.slice(), x.field.slice()) orelse return .{ .manifest_refused = .{ .refusal = x } };
+    return .{ .manifest_refused = .of(x, &refused, manifestName(given)) };
 }
 
 fn textOf(comptime T: type, t: []const u8) T {
@@ -1280,7 +1475,7 @@ fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
         try out.print("{s}\n", .{table.specOf(action).empty});
         return null;
     }
-    for (list.rows.constSlice()) |*row| try text.writePort(out, row);
+    for (list.rows.constSlice()) |*row| try text.writePort(out, row, s.machine());
     for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
     for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
     return null;
@@ -1453,7 +1648,7 @@ fn receiptsGet(s: *Session, p: *const Parsed) RunError!?Failure {
         .ok => |v| v,
         .refused => |code| return .{ .refused = code },
     };
-    if (s.json) try jsonl.line(s.world.out, api.Receipt, v) else try text.writeReceipt(s.world.out, v, &target, s.world.width);
+    if (s.json) try jsonl.line(s.world.out, api.Receipt, v) else try text.writeReceipt(s.world.out, v, &target, s.world.width, s.machine());
     return null;
 }
 
@@ -1465,10 +1660,10 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
         if (s.host != null) return .path_on_another_host;
         const problem: parse.Problem = switch (destPath(&path_buf, s.world.cwd, given)) {
             .ok => |path| if (api.Path.init(path)) |taken| break :blk taken else |err| switch (err) {
-                error.TooLong => .path_too_long,
+                error.TooLong => .{ .path_too_long = paramOf(.receipts_export, "dest_path") },
             },
             .no_such_dir => .{ .no_such_dir = given },
-            .too_long => .path_too_long,
+            .too_long => .{ .path_too_long = paramOf(.receipts_export, "dest_path") },
         };
         return badUsage(.receipts_export, problem);
     } else null;
@@ -1490,7 +1685,12 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
     const out = s.world.out;
     switch (got) {
         // The engine's bytes, as the C interface hands them to the app.
-        .bytes => |bytes| if (s.json) try jsonl.exportText(out, bytes) else try out.writeAll(bytes),
+        // They are escaped already by an engine that is what it says it is: escaped here, they are
+        // the same bytes, and those of any other engine are no command to the terminal.
+        .bytes => |bytes| if (s.json) try jsonl.exportText(out, bytes) else try text.writeLines(out, bytes, switch (format) {
+            .markdown, .bundle => .text,
+            .jsonl => .json,
+        }),
         .reply => |r| {
             const x = switch (client_mod.replyAs(.receipts_export, r)) {
                 .answer => |x| x,
@@ -1635,7 +1835,7 @@ fn destPath(buf: *sys.PathBuf, cwd: ?[]const u8, given: []const u8) Dest {
 /// What `computers import` and `computers setup --import` copy: `given` made absolute from the
 /// current directory and resolved through its links as `realpath` finds it, and the place in
 /// the computer's home, the last name of the path when `--to` is not given.
-fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []const u8) union(enum) { spec: api.ImportSpec, failure: Failure } {
+fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given_as: *const Param, given: []const u8) union(enum) { spec: api.ImportSpec, failure: Failure } {
     var joined_buf: sys.PathBuf = undefined;
     const joined = (if (given[0] == '/')
         sys.pathZ(&joined_buf, "{s}", .{given})
@@ -1643,15 +1843,15 @@ fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []c
         sys.pathZ(&joined_buf, "{s}/{s}", .{ cwd, given })
     else
         return .{ .failure = notTaken(action, .source_unreadable) }) catch |err| switch (err) {
-        error.NameTooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     var real_buf: [sys.path_max]u8 = undefined;
     const real = sys.realpath(joined, &real_buf) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return .{ .failure = notTaken(action, .source_unreadable) },
-        error.NameTooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     const source = api.Path.init(real) catch |err| switch (err) {
-        error.TooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.TooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     // The root itself is a destination nobody can name: the last name of `/` is none.
     const dest_text = p.optText(action, "to") orelse std.fs.path.basename(real);
@@ -1666,6 +1866,14 @@ fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []c
         .include_env = p.isOn(action, "include_env"),
         .https_remotes = p.isOn(action, "https_remotes"),
     } };
+}
+
+/// The parameter `name` of `action`.
+fn paramOf(comptime action: Action, comptime name: []const u8) *const Param {
+    const at = comptime for (table.specOf(action).params, 0..) |p, i| {
+        if (std.mem.eql(u8, p.name, name)) break i;
+    } else @compileError(@tagName(action) ++ " has no parameter " ++ name);
+    return &table.specOf(action).params[at];
 }
 
 /// A flag of an import given to `computers setup`: without `--import` it imports nothing.
@@ -1689,27 +1897,33 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     const mode = p.choice(.computers_setup, "network_mode", api.NetworkMode);
     if (p.optText(.computers_setup, "recipe")) |recipe_name| {
         // The parser refuses `--import` beside it; its flags alone import nothing either.
-        if (importFlagGiven(p)) |pm| return badUsage(.computers_setup, .{ .unknown_flag = pm.name });
+        if (importFlagGiven(p)) |pm| return badUsage(.computers_setup, .{ .exclusive = .{ paramOf(.computers_setup, "recipe"), pm } });
         return setupFromRecipe(s, name, mode, recipe_name);
     }
     const given = p.optText(.computers_setup, "import") orelse {
         if (importFlagGiven(p)) |pm| {
-            const import_param = for (table.specOf(.computers_setup).params) |*q| {
-                if (std.mem.eql(u8, q.name, "import")) break q;
-            } else pm;
-            return badUsage(.computers_setup, .{ .missing = import_param });
+            _ = pm;
+            return badUsage(.computers_setup, .{ .missing = paramOf(.computers_setup, "import") });
         }
         const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
         return mutate(s, &c);
     };
     // The path is one of the machine the engine runs on.
     if (s.host != null) return .path_on_another_host;
-    const spec = switch (importSpec(s, .computers_setup, p, given)) {
+    const spec = switch (importSpec(s, .computers_setup, p, paramOf(.computers_setup, "import"), given)) {
         .spec => |x| x,
         .failure => |f| return f,
     };
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = spec } } };
     return importAndWait(s, &c);
+}
+
+/// What is added to what a server's own `ravine` said, given the server's name and its flag.
+pub const said_on_server = "The server {s} said this: a ravine command it gives is run here with{f}.";
+
+/// The flag that names `server`, as `said_on_server` takes it.
+pub fn flagOf(server: []const u8) text.Machine.Flag {
+    return .{ .server = server };
 }
 
 /// `computers setup --recipe` (`made-from-a-recipe`, `recipe-names-its-needs`): a computer made
@@ -1732,11 +1946,23 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const world = s.world;
     const gpa = world.gpa;
     if (!recipes.store.validName(recipe_name)) return .{ .recipe = .invalid_recipe_name };
-    if (s.host) |host| return try recipe.setupOnHost(world, s.data, host, name.slice(), @tagName(mode), recipe_name, s.json);
+    if (s.host) |host| {
+        const failed = try recipe.setupOnHost(world, s.data, host, name.slice(), @tagName(mode), recipe_name, s.json);
+        // The server's own `ravine` made the computer, or said why not: it knows no name of the
+        // server to put in the commands it gives.
+        if (if (failed) |f| failure.saidOnServer(f) else true) {
+            var buf: [256]u8 = undefined;
+            const note = std.fmt.bufPrint(&buf, said_on_server, .{ host, flagOf(host) }) catch |err| switch (err) {
+                error.NoSpaceLeft => return failed,
+            };
+            if (s.json) try jsonl.noticeLine(world.err, "said_on_server", note) else try world.err.print("{s}\n", .{note});
+        }
+        return failed;
+    }
 
     // A name the engine would refuse is refused before the recipe is built, by the name the
     // engine gives it. It is asked with a read, which opens no session: a build may take long.
-    if (try computerNamed(s, &name)) |_| return .{ .refused = .invalid_input };
+    if (try computerNamed(s, &name)) |*row| return nameTaken(row);
 
     var ready = switch (try recipe.ready(world, s.data, recipe_name, s.json)) {
         .ready => |r| r,
@@ -1758,7 +1984,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const f = try s.follows();
     defer f.close();
     for (f.view().computers.constSlice()) |*row| {
-        if (row.name.eql(&name)) return .{ .refused = .invalid_input };
+        if (row.name.eql(&name)) return nameTaken(row);
     }
     var claim = switch (try ready.claim(world, s.data, name.slice())) {
         .laid => |c| c,
@@ -1772,7 +1998,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
         // The engine may have taken the setup: the computer of this name, if it holds one now,
         // is the one the stamp is for.
         if (computerNamed(s, &name) catch null) |made| {
-            claim.asked(@backingInt(made)) catch |e| switch (e) {
+            claim.asked(@backingInt(made.id)) catch |e| switch (e) {
                 error.IoFailed => {},
             };
             claim.leave();
@@ -1781,7 +2007,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
         return err;
     };
     const made: api.ComputerAccepted = switch (reply) {
-        .refused => |code| return .{ .refused = code },
+        .refused => |code| return refusal(s, &setup, code),
         .accepted => |*a| blk: {
             try showAccepted(s, a);
             break :blk switch (a.*) {
@@ -1867,13 +2093,13 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 }
 
 /// The computer the engine holds under `name`, if it holds one.
-fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerId {
+fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerSummary {
     const list = switch (try readAnswer(try s.reads(), .computers_list, &{})) {
         .ok => |v| v,
         .refused => return error.ProtocolViolation,
     };
     for (list.rows.constSlice()) |*row| {
-        if (row.name.eql(name)) return row.id;
+        if (row.name.eql(name)) return row.*;
     }
     return null;
 }
@@ -1949,7 +2175,7 @@ fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
     const computer: api.ComputerId = @fromBackingInt(p.number(.computers_import, "computer"));
     // The path is one of the machine the engine runs on.
     if (s.host != null) return .path_on_another_host;
-    const spec = switch (importSpec(s, .computers_import, p, p.text(.computers_import, "path"))) {
+    const spec = switch (importSpec(s, .computers_import, p, paramOf(.computers_import, "path"), p.text(.computers_import, "path"))) {
         .spec => |x| x,
         .failure => |f| return f,
     };
@@ -1996,7 +2222,8 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     while (true) {
         const update = switch (try pollNext(s, f, look_ms, &tries)) {
             .stopped => {
-                try world.err.writeAll("Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.\n");
+                const left = "Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.";
+                if (s.json) try jsonl.noticeLine(world.err, "not_waited_for", left) else try world.err.writeAll(left ++ "\n");
                 return null;
             },
             .retry => continue,
@@ -2099,10 +2326,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     for (hosts.constSlice()) |*h| {
         if (now_limited and !listed(&now.hosts, h)) {
-            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}{f}`.", .{ id, h.slice(), id, h.slice(), s.machine().flag() });
         }
         if (!listed(&now.read_hosts, h)) {
-            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}{f}`.", .{ id, h.slice(), id, h.slice(), s.machine().flag() });
         }
     }
     return null;
@@ -2113,9 +2340,13 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
 const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read, all_calls, secret_needed };
 
 fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, comptime fmt: []const u8, args: anytype) RunError!void {
-    if (!s.json) return s.world.err.print(fmt ++ "\n", args);
     const message = try std.fmt.allocPrint(s.world.gpa, fmt, args);
     defer s.world.gpa.free(message);
+    // It names the secret's hosts, as the engine gave them.
+    if (!s.json) {
+        try text.writeEscaped(s.world.err, message);
+        return s.world.err.writeAll("\n");
+    }
     try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
 }
 

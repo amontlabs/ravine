@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Automated planted-fault checks for app/Scripts/stage-linux-server.sh and the Linux server bundle
-# guards in app/Scripts/bundle-app.sh. Needs only bash and python3 (no Zig or network).
+# guards in app/Scripts/bundle-app.sh. Needs only bash, python3 and git (no Zig or network).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -129,8 +129,28 @@ if "$stage" --check --out "$bad_gvproxy" >/dev/null 2>&1; then
   exit 1
 fi
 
+# A file cut short loses its section table, at its end, and with it the list of the libraries it
+# links: it is refused, and so is a file with none.
+cut="$tmp/cut"
+cp -R "$valid" "$cut"
+make_elf "$cut/ravine-helper" 3 62 libc.so.6 libssl.so.3
+size="$(wc -c <"$cut/ravine-helper" | tr -d ' ')"
+head -c "$((size - 1))" "$cut/ravine-helper" >"$cut/ravine-helper.part"
+mv "$cut/ravine-helper.part" "$cut/ravine-helper"
+if "$stage" --check --out "$cut" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a ravine-helper cut short" >&2
+  exit 1
+fi
+make_elf "$cut/ravine-helper" 3 62 libc.so.6
+printf '\0\0' | dd of="$cut/ravine-helper" bs=1 seek=60 conv=notrunc status=none
+if "$stage" --check --out "$cut" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a ravine-helper with no section table" >&2
+  exit 1
+fi
+
 # 6. Planted fault: unsafe optimize mode refused.
-if "$stage" --optimize fast --bins-only --out "$tmp/unused" >/dev/null 2>&1; then
+if "$stage" --optimize fast --bins-only --out "$tmp/unused" >"$tmp/optimize.log" 2>&1 ||
+  ! grep -q 'must be safe or debug' "$tmp/optimize.log"; then
   echo "test-linux-bundle.sh: --optimize fast was accepted" >&2
   exit 1
 fi
@@ -143,24 +163,159 @@ printf '#!/bin/sh\n' >"$fake_vm/gvproxy"
 chmod +x "$fake_vm/gvproxy"
 printf 'x' >"$fake_vm/Image"
 
-if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-   RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
-   RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
-   "$bundle" release >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh release succeeded without Linux server bundle" >&2
+# refused_for MESSAGE FAULT VAR=VALUE... CONFIG: bundle-app.sh must fail, and for the guard that
+# says MESSAGE: it also fails at later steps, which would hide a guard that no longer holds.
+refused_for() {
+  local message="$1" fault="$2" config
+  shift 2
+  config="${!#}"
+  if env "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+    ! grep -q "$message" "$tmp/bundle.log"; then
+    echo "test-linux-bundle.sh: bundle-app.sh $config $fault" >&2
+    tail -n 5 "$tmp/bundle.log" >&2
+    exit 1
+  fi
+}
+
+refused_for 'missing Linux x86_64 server bundle directory' 'did not require a Linux server bundle' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+  release
+
+# 8. bundle-app.sh debug fails fast on an incomplete or invalid Linux server bundle dir (never skips silently).
+refused_for 'incomplete Linux x86_64 server bundle' 'silently skipped an incomplete Linux bundle dir' \
+  RAVINE_LINUX_BUNDLE_DIR="$missing" debug
+refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disallowed DT_NEEDED' \
+  RAVINE_LINUX_BUNDLE_DIR="$bad_dep" debug
+
+# A copy of the scripts in a tree of its own, so that what a release refuses is tried with
+# staged directories of the test's and nothing of this checkout is built or replaced.
+tree="$tmp/tree"
+mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
+cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$tree/app/Scripts/"
+cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$tree/app/Resources/"
+cp "$here/../../vm/stage.sh" "$tree/vm/"
+cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
+printf 'engine one\n' >"$tree/engine/source.zig"
+git -C "$tree" init -q
+bundle="$tree/app/Scripts/bundle-app.sh"
+
+# A VM runtime that was not staged from this vm/ tree is not released.
+cp "$fake_vm/libkrun.dylib" "$fake_vm/gvproxy" "$fake_vm/Image" "$tree/app/.vm-out/"
+refused_for 'does not match vm tree hash' 'took a VM runtime that was not staged from this tree' \
+  RAVINE_LINUX_BUNDLE_DIR="$valid" release
+
+# A Linux server payload that was not staged from this engine is not released either. The runtime
+# is named here, so that only the payload is at fault.
+refused_for 'was not staged from this source tree' 'took a Linux server payload of another source' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$valid" release
+# One staged from it passes that guard, and one staged before a change to the engine does not.
+stamped="$tmp/stamped"
+cp -R "$valid" "$stamped"
+"$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
+if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
+  "$bundle" release >"$tmp/bundle.log" 2>&1 || grep -q 'was not staged' "$tmp/bundle.log" ||
+  ! grep -q 'run Scripts/build-engine-lib.sh' "$tmp/bundle.log"; then
+  echo "test-linux-bundle.sh: bundle-app.sh release refused a payload staged from this source" >&2
+  tail -n 5 "$tmp/bundle.log" >&2
+  exit 1
+fi
+printf 'engine two\n' >"$tree/engine/source.zig"
+refused_for 'was not staged from this source tree' 'took a payload staged before the engine changed' \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$stamped" release
+
+# release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
+# that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
+# reading Info.plist takes a Mac.
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  cp "$here/release-dmg.sh" "$tree/app/Scripts/"
+  app_bundle="$tree/app/.build/Ravine.app"
+  mkdir -p "$app_bundle/Contents/Resources" "$tmp/signers"
+  cp -R "$valid" "$app_bundle/Contents/Resources/linux_x86_64"
+  chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string></dict></plist>\n' \
+    >"$app_bundle/Contents/Info.plist"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/codesign"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
+  printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
+  chmod +x "$tmp/signers/"*
+  release() {
+    PATH="$tmp/signers:$PATH" "$tree/app/Scripts/release-dmg.sh" \
+      --skip-build --skip-notarize --identity fake --out "$tmp/release.dmg" "$@" >"$tmp/release.log" 2>&1
+  }
+  release --version 0.1.0 --build-number 7 ||
+    { echo "test-linux-bundle.sh: release-dmg.sh refused the bundle's own version" >&2; cat "$tmp/release.log" >&2; exit 1; }
+  # A debug bundle may hold a base disk and the key that signs in to it: neither is released.
+  for extra in disk.raw id_ed25519; do
+    rm -f "$tmp/release.dmg"
+    printf 'x' >"$app_bundle/Contents/Resources/$extra"
+    if release || [[ -e "$tmp/release.dmg" ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh packaged a bundle that holds $extra" >&2
+      exit 1
+    fi
+    rm "$app_bundle/Contents/Resources/$extra"
+  done
+  for asked in '--version 0.2.0' '--build-number 8'; do
+    rm -f "$tmp/release.dmg"
+    # shellcheck disable=SC2086
+    if release $asked || [[ -e "$tmp/release.dmg" ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a bundle without the $asked asked for" >&2
+      exit 1
+    fi
+  done
+fi
+
+# 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
+# download, the hash and the unpacking are faked, so it needs no network and compiles nothing.
+fakes="$tmp/fakes"
+mkdir -p "$fakes" "$tmp/scratch" "$tmp/deps"
+cat >"$fakes/curl" <<'SH'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { printf 'x' >"$2"; exit 0; }; shift; done
+exit 1
+SH
+cat >"$fakes/sha256sum" <<SH
+#!/bin/sh
+[ \$# -gt 0 ] || { cat >/dev/null; printf '%064d  -\n' 0; exit 0; }
+case "\${1##*/}" in
+  openssl-*) name=OPENSSL ;;
+  zstd-*) name=ZSTD ;;
+  brotli-*) name=BROTLI ;;
+  *) name=ZLIB ;;
+esac
+sed -n "s/^\${name}_SHA256=\"\(.*\)\"\$/\1  x/p" "$stage"
+SH
+printf '#!/bin/sh\nexit 1\n' >"$fakes/tar"
+printf '#!/bin/sh\necho 0.0.0\n' >"$fakes/zig"
+chmod +x "$fakes/curl" "$fakes/sha256sum" "$fakes/tar" "$fakes/zig"
+if PATH="$fakes:$PATH" TMPDIR="$tmp/scratch" ZIG="$fakes/zig" RAVINE_LINUX_DEPS_CACHE="$tmp/deps" \
+  "$stage" --bins-only --out "$tmp/deps-out" >"$tmp/deps.log" 2>&1; then
+  echo "test-linux-bundle.sh: a library build whose sources do not unpack succeeded" >&2
+  exit 1
+fi
+grep -q 'building static zlib' "$tmp/deps.log" || { cat "$tmp/deps.log" >&2; exit 1; }
+left="$(find "$tmp/scratch" "$tmp/deps" -mindepth 1 -maxdepth 1 ! -name tarballs)"
+if [[ -n "$left" ]]; then
+  echo "test-linux-bundle.sh: a failed library build left: $left" >&2
   exit 1
 fi
 
-# 8. bundle-app.sh debug fails fast on an incomplete or invalid Linux server bundle dir (never skips silently).
-if RAVINE_LINUX_BUNDLE_DIR="$missing" \
-   "$bundle" debug >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh debug silently skipped an incomplete Linux bundle dir" >&2
-  exit 1
-fi
-if RAVINE_LINUX_BUNDLE_DIR="$bad_dep" \
-   "$bundle" debug >/dev/null 2>&1; then
-  echo "test-linux-bundle.sh: bundle-app.sh debug accepted a Linux bundle with disallowed DT_NEEDED" >&2
+# 10. Staging into a folder that holds other files is refused before anything is built.
+mkdir -p "$tmp/mine"
+printf 'keep' >"$tmp/mine/notes.txt"
+if ZIG="$fakes/zig" "$stage" --bins-only --out "$tmp/mine" >"$tmp/mine.log" 2>&1 ||
+  ! grep -q 'holds notes.txt' "$tmp/mine.log"; then
+  echo "test-linux-bundle.sh: staging did not refuse a folder that holds other files" >&2
+  cat "$tmp/mine.log" >&2
   exit 1
 fi
 

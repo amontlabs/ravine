@@ -59,6 +59,11 @@ pub const OpenMode = enum { read, write_create, write_existing, read_write_creat
 /// regular file ignores, and looked at before it is handed out. `.create_exclusive` can only
 /// succeed by creating a new regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`), so it needs 1 syscall.
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
+    return openUnder(c.AT.FDCWD, path, mode);
+}
+
+/// `open` of a path under the directory `dir`.
+fn openUnder(dir: Fd, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = mode != .create_exclusive };
     switch (mode) {
         .read => flags.ACCMODE = .RDONLY,
@@ -90,7 +95,7 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         },
     }
     while (true) {
-        const rc = c.open(path.ptr, flags, @as(c.mode_t, 0o600));
+        const rc = c.openat(dir, path.ptr, flags, @as(c.mode_t, 0o600));
         if (rc >= 0) {
             if (mode == .create_exclusive) return rc;
             return regularFile(rc, mode == .append_create);
@@ -120,9 +125,18 @@ fn regularFile(fd: Fd, append: bool) OpenError!Fd {
 }
 
 pub fn openDir(path: [:0]const u8) OpenError!Fd {
-    const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = true };
+    return openDirAs(c.AT.FDCWD, path, false);
+}
+
+/// Opens the directory `name` of the directory `dir`, which is no link.
+fn openDirUnder(dir: Fd, name: [:0]const u8) OpenError!Fd {
+    return openDirAs(dir, name, false);
+}
+
+fn openDirAs(dir: Fd, path: [:0]const u8, follow: bool) OpenError!Fd {
+    const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = !follow };
     while (true) {
-        const rc = c.open(path.ptr, flags, @as(c.mode_t, 0));
+        const rc = c.openat(dir, path.ptr, flags, @as(c.mode_t, 0));
         if (rc >= 0) return rc;
         switch (errnoOf(rc)) {
             .INTR => continue,
@@ -278,10 +292,15 @@ pub fn flush(fd: Fd) WriteError!void {
 
 /// Makes the entries of a directory durable, after a file in it was made, renamed or removed.
 pub fn flushDir(path: [:0]const u8) WriteError!void {
-    const fd = openDir(path) catch |err| switch (err) {
+    // The names it flushes were written through the same path, a link at its end followed.
+    const fd = openDirAs(c.AT.FDCWD, path, true) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
     };
     defer close(fd);
+    return flushDirFd(fd);
+}
+
+fn flushDirFd(fd: Fd) WriteError!void {
     if (is_darwin) return flush(fd);
     while (true) {
         if (c.fsync(fd) != -1) return;
@@ -342,21 +361,24 @@ const Stat = struct {
 
 /// The size of a file is never negative: a stat that says so is refused, never read as empty.
 fn infoOf(st: Stat) error{BadSize}!Info {
-    const kind: Info.Kind = switch (st.mode & c.S.IFMT) {
-        c.S.IFREG => .file,
-        c.S.IFDIR => .directory,
-        c.S.IFSOCK => .socket,
-        c.S.IFLNK => .symlink,
-        else => .other,
-    };
     return .{
         .dev = st.dev,
         .ino = st.ino,
         .uid = st.uid,
         .mode = st.mode & 0o7777,
         .size = std.math.cast(u64, st.size) orelse return error.BadSize,
-        .kind = kind,
+        .kind = kindOf(st.mode),
         .mtime_ns = st.mtime_ns,
+    };
+}
+
+fn kindOf(mode: u32) Info.Kind {
+    return switch (mode & c.S.IFMT) {
+        c.S.IFREG => .file,
+        c.S.IFDIR => .directory,
+        c.S.IFSOCK => .socket,
+        c.S.IFLNK => .symlink,
+        else => .other,
     };
 }
 
@@ -415,7 +437,11 @@ fn statxAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
 }
 
 pub fn stat(path: [:0]const u8) OpenError!Info {
-    const st = statAt(c.AT.FDCWD, path.ptr) catch |err| switch (err) {
+    return statUnder(c.AT.FDCWD, path);
+}
+
+fn statUnder(dir: Fd, path: [:0]const u8) OpenError!Info {
+    const st = statAt(dir, path.ptr) catch |err| switch (err) {
         error.NotFound => return error.NotFound,
         error.AccessDenied => return error.AccessDenied,
         error.NameTooLong => return error.NameTooLong,
@@ -515,7 +541,11 @@ pub const FileLock = struct {
     fd: Fd = -1,
 
     pub fn acquire(path: [:0]const u8, blocking: bool) FileLockError!FileLock {
-        const fd = open(path, .read_write_create) catch |err| switch (err) {
+        return acquireUnder(c.AT.FDCWD, path, blocking);
+    }
+
+    fn acquireUnder(dir: Fd, path: [:0]const u8, blocking: bool) FileLockError!FileLock {
+        const fd = openUnder(dir, path, .read_write_create) catch |err| switch (err) {
             error.NameTooLong => return error.NameTooLong,
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.LockFailed,
         };
@@ -543,6 +573,22 @@ pub const FileLock = struct {
 };
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+extern "c" fn chflags(path: [*:0]const u8, flags: c_uint) c_int;
+
+/// `UF_IMMUTABLE`, what "Locked" of a file's Finder window sets: it can be neither changed nor
+/// removed, its owner included.
+const uf_immutable: c_uint = 0x2;
+/// `UF_APPEND`: it can only be added to, and not removed.
+const uf_append: c_uint = 0x4;
+
+/// Takes the owner's locks off the file at `path`, which a clone has from the file it was made
+/// of: without this it could be neither given a mode, written nor removed.
+fn unlock(path: [:0]const u8) WriteError!void {
+    var st: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path.ptr, &st, c.AT.SYMLINK_NOFOLLOW) != 0) return error.WriteFailed;
+    if (st.flags & (uf_immutable | uf_append) == 0) return;
+    if (chflags(path.ptr, st.flags & ~(uf_immutable | uf_append)) != 0) return error.WriteFailed;
+}
 
 pub const ShareError = error{
     Unsupported,
@@ -605,11 +651,15 @@ pub const CloneError = error{ NoSpace, AlreadyExists, OutOfMemory, IoFailed };
 
 /// Copies `from` to `to` (which must not exist): tries a block-sharing clone (`clonefile` on
 /// Darwin, `FICLONE` on Linux) when `s == &real`, else falls back to a 1 MiB buffered copy
-/// through `s` (flushed, unlinking `to` on error). When `mode` is non-null and `s == &real`,
-/// applies `chmod(to, mode.?)`.
+/// through `s`, flushed. When `mode` is non-null and `s == &real`, applies `chmod(to, mode.?)`. A
+/// copy of a locked file is not locked, and whatever fails, `to` is removed again.
 pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c.mode_t) CloneError!void {
     if (s == &real) {
         if (sharePath(from, to)) |_| {
+            errdefer unlink(to) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+            if (comptime is_darwin) unlock(to) catch return error.IoFailed;
             if (mode) |m| chmod(to, m) catch return error.IoFailed;
             return;
         } else |err| switch (err) {
@@ -664,32 +714,72 @@ pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c
 pub const RemoveTreeError = error{ WriteFailed, NameTooLong, OutOfMemory };
 
 /// Removes directory `path` and everything under it up to `depth` nested subdirectories.
-/// Missing `path` is not an error; symlinks are unlinked without following.
+/// Missing `path` is not an error; symlinks are unlinked without following, `path` itself too, with
+/// a slash at its end or without. Each directory is opened once, and what is in it is removed under
+/// that descriptor: one swapped for a link meanwhile is never gone through.
 pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) RemoveTreeError!void {
-    const names = listDir(gpa, path) catch |err| switch (err) {
+    var buf: PathBuf = undefined;
+    const top = try pathZ(&buf, "{s}", .{std.mem.trimEnd(u8, path, "/")});
+    if (top.len == 0) return error.WriteFailed;
+    switch (try kindUnder(c.AT.FDCWD, top) orelse return) {
+        .directory => try removeDirUnder(gpa, c.AT.FDCWD, top, depth),
+        .symlink => try unlinkUnder(c.AT.FDCWD, top, 0),
+        .file, .socket, .other => return error.WriteFailed,
+    }
+}
+
+/// `removeTree` of the directory `name` of the directory `dir`.
+fn removeDirUnder(gpa: std.mem.Allocator, dir: Fd, name: [:0]const u8, depth: u8) RemoveTreeError!void {
+    const fd = openDirUnder(dir, name) catch |err| switch (err) {
         error.NotFound => return,
         error.NameTooLong => return error.NameTooLong,
-        error.OutOfMemory => return error.OutOfMemory,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
     };
-    defer freeNames(gpa, names);
-    for (names) |name| {
-        var buf: PathBuf = undefined;
-        const child = try pathZ(&buf, "{s}/{s}", .{ path, name });
-        const info = stat(child) catch |err| switch (err) {
-            error.NotFound => continue,
-            error.NameTooLong => return error.NameTooLong,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    const stream = c.fdopendir(fd) orelse {
+        close(fd);
+        return error.WriteFailed;
+    };
+    {
+        // `closedir` closes `fd` too.
+        defer _ = c.closedir(stream);
+        const names = namesOf(gpa, stream) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.OpenFailed => return error.WriteFailed,
         };
-        switch (info.kind) {
-            .directory => {
-                if (depth == 0) return error.WriteFailed;
-                try removeTree(gpa, child, depth - 1);
-            },
-            .file, .socket, .symlink, .other => try unlink(child),
+        defer freeNames(gpa, names);
+        for (names) |child| {
+            var buf: PathBuf = undefined;
+            const child_z = try pathZ(&buf, "{s}", .{child});
+            switch (try kindUnder(fd, child_z) orelse continue) {
+                .directory => {
+                    if (depth == 0) return error.WriteFailed;
+                    try removeDirUnder(gpa, fd, child_z, depth - 1);
+                },
+                .file, .socket, .symlink, .other => try unlinkUnder(fd, child_z, 0),
+            }
         }
     }
-    try rmdir(path);
+    try unlinkUnder(dir, name, c.AT.REMOVEDIR);
+}
+
+/// What `name` is under the directory `dir`, a link read as itself; null when nothing is there.
+fn kindUnder(dir: Fd, name: [:0]const u8) error{ WriteFailed, NameTooLong }!?Info.Kind {
+    const st = statAt(dir, name.ptr) catch |err| return switch (err) {
+        error.NotFound => null,
+        error.NameTooLong => error.NameTooLong,
+        error.AccessDenied, error.StatFailed => error.WriteFailed,
+    };
+    return kindOf(st.mode);
+}
+
+/// Removes `name` under the directory `dir`, with `flags` as `unlinkat` takes them; one that is
+/// not there is not a failure.
+fn unlinkUnder(dir: Fd, name: [:0]const u8, flags: c_uint) WriteError!void {
+    if (c.unlinkat(dir, name.ptr, flags) == 0) return;
+    switch (errnoOf(@as(c_int, -1))) {
+        .NOENT => return,
+        else => return error.WriteFailed,
+    }
 }
 
 /// Best-effort recursive removal for cleanup paths that cannot propagate errors.
@@ -725,12 +815,16 @@ pub const TrustedReadError = error{
 /// mode bits (`info.mode & opts.forbidden_mode == 0`), and `opts.max_bytes`. Returns `null` when
 /// the file does not exist.
 pub fn readTrustedFile(gpa: std.mem.Allocator, path: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
-    const fd = open(path, .read) catch |err| switch (err) {
+    return readTrustedUnder(gpa, c.AT.FDCWD, path, opts);
+}
+
+fn readTrustedUnder(gpa: std.mem.Allocator, dir: Fd, path: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
+    const fd = openUnder(dir, path, .read) catch |err| switch (err) {
         error.NotFound => return null,
         error.NameTooLong => return error.NameTooLong,
         error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.AccessDenied => {
-            const info = stat(path) catch return error.ReadFailed;
+            const info = statUnder(dir, path) catch return error.ReadFailed;
             return switch (info.kind) {
                 .file => error.ReadFailed,
                 .symlink, .directory, .socket, .other => error.NotRegular,
@@ -757,6 +851,60 @@ pub fn readTrustedFile(gpa: std.mem.Allocator, path: [:0]const u8, opts: Trusted
     if (n != size) return error.ReadFailed;
     return .{ .bytes = bytes, .info = info };
 }
+
+/// A directory opened once, for steps that must all happen in the same one: what its path becomes
+/// meanwhile, a link made to lead elsewhere, changes none of them.
+pub const Dir = struct {
+    fd: Fd,
+
+    /// Opens the directory at `path`, a link at its end followed.
+    pub fn open(path: [:0]const u8) OpenError!Dir {
+        return .{ .fd = try openDirAs(c.AT.FDCWD, path, true) };
+    }
+
+    // `sys.close`, which this name hides.
+    pub fn deinit(self: Dir) void {
+        close(self.fd);
+    }
+
+    /// `FileLock.acquire` of the file `name` in it.
+    pub fn lock(self: Dir, name: [:0]const u8, blocking: bool) FileLockError!FileLock {
+        return FileLock.acquireUnder(self.fd, name, blocking);
+    }
+
+    /// `readTrustedFile` of the file `name` in it.
+    pub fn readTrusted(self: Dir, gpa: std.mem.Allocator, name: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
+        return readTrustedUnder(gpa, self.fd, name, opts);
+    }
+
+    /// Writes `bytes` as `name` in it in place of any file there, with `mode`: a new file beside it
+    /// under a name of its own, flushed, then renamed over it, then the directory flushed.
+    pub fn replace(self: Dir, name: [:0]const u8, bytes: []const u8, mode: u32) (WriteError || error{NameTooLong})!void {
+        var name_buf: [96]u8 = undefined;
+        const unique = uniqueName(&name_buf, ".ravine-new-") catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        var new_buf: PathBuf = undefined;
+        const new = try pathZ(&new_buf, "{s}", .{unique});
+        const fd = openUnder(self.fd, new, .create_exclusive) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+        errdefer unlinkUnder(self.fd, new, 0) catch |err| switch (err) {
+            // The write failed and says so; the new file left beside the old one is never read.
+            error.WriteFailed => {},
+        };
+        {
+            defer close(fd);
+            try writeAll(fd, bytes);
+            if (c.fchmod(fd, @intCast(mode)) != 0) return error.WriteFailed;
+            try flush(fd);
+        }
+        if (c.renameat(self.fd, new.ptr, self.fd, name.ptr) != 0) return error.WriteFailed;
+        try flushDirFd(self.fd);
+    }
+};
 
 /// Hardens the process before it opens files or holds secrets: ensures descriptors 0, 1, and 2
 /// are open, disables core dumps, and ignores `SIGPIPE`.
@@ -862,13 +1010,18 @@ pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
 
 /// The path with every symbolic link and `.` and `..` resolved, of a file that exists.
 pub fn realpath(path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
-    const p = c.realpath(path.ptr, buf) orelse return switch (c.errno(@as(c_int, -1))) {
+    // The C library writes up to the system's own longest path, on Linux four times a path here.
+    var whole: [c.PATH_MAX]u8 = undefined;
+    const p = c.realpath(path.ptr, &whole) orelse return switch (c.errno(@as(c_int, -1))) {
         .NOENT, .NOTDIR => error.NotFound,
         .ACCES, .PERM, .LOOP => error.AccessDenied,
         .NAMETOOLONG => error.NameTooLong,
         else => error.OpenFailed,
     };
-    return std.mem.sliceTo(p, 0);
+    const real_path = std.mem.sliceTo(p, 0);
+    if (real_path.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..real_path.len], real_path);
+    return buf[0..real_path.len];
 }
 
 /// Sets `fd` to return at once from reads and writes that would wait. One that cannot be set
@@ -890,6 +1043,11 @@ pub fn listDir(gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8 {
         else => error.OpenFailed,
     };
     defer _ = c.closedir(dir);
+    return namesOf(gpa, dir);
+}
+
+/// The names the open directory `dir` holds, as `listDir` gives them.
+fn namesOf(gpa: std.mem.Allocator, dir: *c.DIR) error{ OpenFailed, OutOfMemory }![][]u8 {
     var names: std.ArrayList([]u8) = .empty;
     errdefer {
         for (names.items) |n| gpa.free(n);
@@ -1774,4 +1932,144 @@ test "a file written only when none is there never replaces one, and leaves no n
     const names = try listDir(std.testing.allocator, dir);
     defer freeNames(std.testing.allocator, names);
     try std.testing.expectEqual(@as(usize, 1), names.len);
+}
+
+test "a locked file is copied to one that is not locked, with the mode asked for, and a copy that fails leaves nothing" {
+    if (comptime !is_darwin) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    try @import("testdir.zig").writeFile(td.path(), "from", "the bytes");
+    var from_buf: PathBuf = undefined;
+    const from = try pathZ(&from_buf, "{s}/from", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), chflags(from.ptr, uf_immutable));
+    defer _ = chflags(from.ptr, 0);
+    for ([_]?c.mode_t{ 0o600, null }, 0..) |mode, i| {
+        var to_buf: PathBuf = undefined;
+        const to = try pathZ(&to_buf, "{s}/to-{d}", .{ td.path(), i });
+        // Whatever comes of the copy, the test's directory can be removed.
+        defer _ = chflags(to.ptr, 0);
+        cloneOrCopy(&real, from, to, mode) catch |err| {
+            try std.testing.expectError(error.NotFound, stat(to));
+            return err;
+        };
+        if (mode) |m| try std.testing.expectEqual(@as(u32, m), (try stat(to)).mode);
+        try unlink(to);
+    }
+}
+
+test "removing a tree that is a link removes the link, and nothing of what it leads to" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    try @import("testdir.zig").writeFile(kept, "file", "x");
+    var link_buf: PathBuf = undefined;
+    const link = try pathZ(&link_buf, "{s}/link", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    try removeTree(std.testing.allocator, link, 4);
+    try std.testing.expectError(error.NotFound, stat(link));
+    var file_buf: PathBuf = undefined;
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+
+    // With a slash at its end the path is the same link.
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    var slash_buf: PathBuf = undefined;
+    try removeTree(std.testing.allocator, try pathZ(&slash_buf, "{s}//", .{link}), 4);
+    try std.testing.expectError(error.NotFound, stat(link));
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+    // A directory with one goes whole, a link in it as itself.
+    const deep = try pathZ(&link_buf, "{s}/deep", .{td.path()});
+    try mkdirPrivate(deep);
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, (try pathZ(&slash_buf, "{s}/link", .{deep})).ptr));
+    try removeTree(std.testing.allocator, try pathZ(&slash_buf, "{s}/", .{deep}), 0);
+    try std.testing.expectError(error.NotFound, stat(deep));
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+    try std.testing.expectError(error.WriteFailed, removeTree(std.testing.allocator, "//", 0));
+}
+
+test "a directory swapped for a link while its tree is removed is not gone through" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    try @import("testdir.zig").writeFile(kept, "file", "x");
+    var top_buf: PathBuf = undefined;
+    const top = try pathZ(&top_buf, "{s}/top", .{td.path()});
+    try mkdirPrivate(top);
+    try @import("testdir.zig").writeFile(top, "file", "y");
+    // The swap comes at the first memory the removal asks for, once it has looked at the path.
+    const Swap = struct {
+        top: [:0]const u8,
+        kept: [:0]const u8,
+        moved: [:0]const u8,
+        done: bool = false,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.done) {
+                self.done = true;
+                _ = c.rename(self.top.ptr, self.moved.ptr);
+                _ = c.symlink(self.kept.ptr, self.top.ptr);
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+            return std.testing.allocator.rawResize(m, a, n, ra);
+        }
+        fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            return std.testing.allocator.rawRemap(m, a, n, ra);
+        }
+        fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+            std.testing.allocator.rawFree(m, a, ra);
+        }
+    };
+    var moved_buf: PathBuf = undefined;
+    var swap: Swap = .{ .top = top, .kept = kept, .moved = try pathZ(&moved_buf, "{s}/moved", .{td.path()}) };
+    const gpa: std.mem.Allocator = .{ .ptr = &swap, .vtable = &.{ .alloc = Swap.alloc, .resize = Swap.resize, .remap = Swap.remap, .free = Swap.free } };
+    // The link itself is no directory to remove.
+    try std.testing.expectError(error.WriteFailed, removeTree(gpa, top, 4));
+    var file_buf: PathBuf = undefined;
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+}
+
+test "a file is written through a link to its directory, and the write is a success" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    var link_buf: PathBuf = undefined;
+    const link = try pathZ(&link_buf, "{s}/link", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    try writeFileAtomic(link, "file", "new");
+    var file_buf: PathBuf = undefined;
+    const got = try readFileAlloc(std.testing.allocator, try pathZ(&file_buf, "{s}/file", .{kept}), 16);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("new", got);
+}
+
+test "a path whose real one is longer than a path here is refused, and nothing past the buffer is written" {
+    // A Mac makes no directory whose real path is that long.
+    if (comptime is_darwin) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    // Three links, each to a directory deeper than the last: a short path of a long real one.
+    const part: [200]u8 = @splat('d');
+    var at_buf: PathBuf = undefined;
+    var at: [:0]const u8 = try pathZ(&at_buf, "{s}", .{td.path()});
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        var dir_buf: PathBuf = undefined;
+        const dir = try pathZ(&dir_buf, "{s}/{s}", .{ at, &part });
+        try mkdirPrivate(dir);
+        var link_buf: PathBuf = undefined;
+        const link = try pathZ(&link_buf, "{s}/l{d}", .{ td.path(), i });
+        try std.testing.expectEqual(@as(c_int, 0), c.symlink(dir.ptr, link.ptr));
+        at = try pathZ(&at_buf, "{s}", .{link});
+    }
+    var held: struct { buf: [path_max]u8, after: [2 * path_max]u8 } = .{ .buf = undefined, .after = @splat(0xaa) };
+    try std.testing.expectError(error.NameTooLong, realpath(at, &held.buf));
+    for (held.after) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
 }

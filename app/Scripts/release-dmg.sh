@@ -129,7 +129,8 @@ if [[ "$skip_notarize" -eq 0 ]]; then
     [[ -n "$notary_err" ]] && echo "$notary_err" >&2
     if [[ "${notary_auth[0]}" == "--keychain-profile" ]]; then
       echo "release-dmg.sh: store credentials once with:" >&2
-      echo "  xcrun notarytool store-credentials \"$notary_profile\" --apple-id <email> --team-id <TEAM_ID> --password <app-specific-password>" >&2
+      echo "  xcrun notarytool store-credentials \"$notary_profile\" --apple-id <email> --team-id <TEAM_ID>" >&2
+      echo "It asks for the app-specific password, which stays out of the shell's history." >&2
     fi
     exit 1
   fi
@@ -150,6 +151,15 @@ fi
 
 verify_hardened_bundle "$bundle" "release-dmg.sh"
 
+# A debug bundle may carry an offline base disk and the key that signs in to it
+# (RAVINE_BUNDLE_BASE_DISK): neither is ever released.
+for held in disk.raw id_ed25519; do
+  if [[ -e "$bundle/Contents/Resources/$held" ]]; then
+    echo "release-dmg.sh: $bundle holds Contents/Resources/$held, which a debug build bundled: build without --skip-build" >&2
+    exit 1
+  fi
+done
+
 # Release DMGs always ship the bundled Linux x86_64 server payload (`server-set-up-from-add-server`),
 # even when `--skip-build` reuses a pre-built app bundle.
 linux_res="$bundle/Contents/Resources/linux_x86_64"
@@ -160,6 +170,13 @@ fi
 "$here/stage-linux-server.sh" --check --out "$linux_res" >/dev/null
 
 bundle_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$bundle/Contents/Info.plist")"
+bundle_build="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$bundle/Contents/Info.plist")"
+# A bundle that was not built here keeps its own numbers: others asked for are refused.
+if [[ -n "$version" && "$version" != "$bundle_version" ]] ||
+  [[ -n "$build_number" && "$build_number" != "$bundle_build" ]]; then
+  echo "release-dmg.sh: $bundle is version $bundle_version ($bundle_build), not the one asked for: build it without --skip-build" >&2
+  exit 1
+fi
 arch="$(uname -m)"
 if [[ -z "$out_dmg" ]]; then
   out_dmg="$app/.build/Ravine-${bundle_version}-${arch}.dmg"

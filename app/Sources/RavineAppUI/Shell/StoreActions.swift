@@ -12,7 +12,8 @@ enum SentAction: Equatable {
     /// The store sent nothing.
     case notStarted(NotStarted)
     case underWay(ActionUnderWay)
-    case ended(ActionEnd)
+    /// How it ended on the host, which `text` names.
+    case ended(ActionEnd, on: HostID = .local)
 
     /// What a form says while the outcome of its action is not known.
     static let unknownText = "Outcome unknown until the engine's state shows it."
@@ -23,7 +24,7 @@ enum SentAction: Equatable {
     }
 
     var isDone: Bool {
-        if case .ended(.done) = self { return true }
+        if case .ended(.done, _) = self { return true }
         return false
     }
 
@@ -33,7 +34,7 @@ enum SentAction: Equatable {
         switch self {
         case .notStarted(let why): why.text
         case .underWay(let action): action.isUnknown ? Self.unknownText : nil
-        case .ended(let end): end.text
+        case .ended(let end, let host): end.text.map(host.placed)
         }
     }
 }
@@ -75,7 +76,7 @@ extension RavineStore {
             switch actions[id] {
             case nil: return nil
             case .underWay(let action): return .underWay(action)
-            case .ended(let ended): return .ended(ended.end)
+            case .ended(let ended): return .ended(ended.end, on: host)
             }
         }
     }
@@ -89,15 +90,31 @@ extension RavineStore {
             if case .underWay(let action)? = actions[id], action.isUnknown { return SentAction.unknownText }
             return nil
         case .stopped(_, .notStarted(let why))?: return why.text
-        case .stopped(_, .ended(let end))?: return end.text
+        case .stopped(_, .ended(let end))?: return end.text.map(host.placed)
         }
+    }
+
+    /// How many requests each computer holds for an answer now; none for a computer that holds none.
+    var heldRequests: [UInt64: Int] {
+        (projection?.askLines ?? []).heldByComputer
+    }
+
+    /// Checks the record of `computer`, then reads its last line's hash, which the check's result shows.
+    func checkRecord(computer: UInt64) async {
+        await verifyRecord(computer: computer)
+        await loadRecordHead(computer: computer)
+    }
+
+    /// What waits for the owner on each computer: the requests it holds and its links.
+    var waitingByComputer: [UInt64: Int] {
+        (projection?.links ?? []).reduce(into: heldRequests) { $0[$1.computer, default: 0] += 1 }
     }
 
     /// Why the last action on `key` was not done, while none is under way on it: what a control
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey) -> String? {
         guard actions[key] == nil else { return nil }
-        return actions.lastEnd(key)?.end.text
+        return (actions.lastEnd(key)?.text).map(host.placed)
     }
 
     /// The action under way on `key` when it is of `kind`: the one a button of that kind shows
@@ -162,6 +179,16 @@ struct DestructiveConfirmation: Equatable, Identifiable {
         switch kind {
         case .stop: return row.state.canStop
         default: return true
+        }
+    }
+}
+
+extension Sequence where Element == AskLineRow {
+    /// How many requests each computer holds now: one that ended unanswered, or is answered,
+    /// waits no more.
+    var heldByComputer: [UInt64: Int] {
+        reduce(into: [:]) { counts, line in
+            if line.status == .held { counts[line.computer, default: 0] += 1 }
         }
     }
 }

@@ -2,7 +2,8 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The services of your Mac this computer is granted, in the Boundary dock (`host-service-channel`):
+/// The services of your Mac this computer is granted, or of the server it runs on, in the Boundary
+/// dock (`host-service-channel`):
 /// each grant as one line (its name, `127.0.0.1:<port>`, how many rules it has, and a menu to revoke
 /// it), what its calls are decided by (All calls, or only the calls its rules allow), and a form to add
 /// one. A grant is off until you confirm it; a revoke or a grant under way shows as a dashed row.
@@ -19,6 +20,7 @@ struct BoundaryServicesSection: View {
     @State private var formProblem: String?
     @State private var expanded: UInt16?
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         let views = ServiceView.of(computer: computer, rules: store.projection?.rules ?? [])
@@ -29,10 +31,10 @@ struct BoundaryServicesSection: View {
         let granting = ghosts.granting.filter { !granted.contains($0.port) }
         let revokedAway = ghosts.revokingServices.filter { !granted.contains($0) }
         VStack(alignment: .leading, spacing: 6) {
-            BoundarySectionTitle(DesignCopy.Hosts.serviceTitle, count: views.count)
+            BoundarySectionTitle(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceTitle), count: views.count)
             VStack(alignment: .leading, spacing: 0) {
                 if views.isEmpty && granting.isEmpty && revokedAway.isEmpty {
-                    Text(DesignCopy.Hosts.serviceNone)
+                    Text(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceNone))
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
                         .padding(.vertical, 2)
@@ -127,7 +129,7 @@ struct BoundaryServicesSection: View {
 
     /// `Let dev-box reach port 11434 on this Mac (ollama)`.
     private func confirmation(_ draft: ServiceGrantDraft) -> String {
-        CopyTemplate.fill(DesignCopy.Hosts.serviceConfirm, ["computer": computer.name, "port": String(draft.port)])
+        CopyTemplate.fill(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceConfirm), ["computer": computer.name, "port": String(draft.port)])
             + " (\(draft.name))"
     }
 
@@ -179,6 +181,16 @@ struct ServiceGrantDraft: Equatable {
 enum ServiceCopy {
     static let servicesMax = 8
 
+    /// `text`, a sentence on a port of this Mac, for a computer of `host`: a server's computer
+    /// reaches the ports of that server, so the sentence names it. Given before its places are
+    /// filled, so that no name in them is changed.
+    static func on(_ host: HostID, _ text: String) -> String {
+        guard host.isRemote else { return text }
+        return host.placed(text)
+            .replacingOccurrences(of: "Mac service", with: "\(host.displayName) service")
+            .replacingOccurrences(of: "LAN or Mac", with: "LAN or \(host.displayName)")
+    }
+
     /// `1 rule`, `3 rules`.
     static func rulesCount(_ n: Int) -> String {
         n == 1 ? DesignCopy.Hosts.serviceRulesOne : CopyTemplate.fill(DesignCopy.Hosts.serviceRulesMany, ["n": String(n)])
@@ -199,23 +211,6 @@ enum ServiceCopy {
         case .suffix: DesignCopy.Hosts.serviceOpSuffix
         }
     }
-
-    /// What a rule names, as a person reads it: `GET /api/tags`, or `POST /api/chat when model
-    /// starts with llama3:`.
-    static func phrase(_ rule: Rule) -> String {
-        phrase(method: rule.method, path: rule.path, field: rule.field)
-    }
-
-    /// The same for the parts of a rule, as a manifest's rule has them.
-    static func phrase(method: String, path: String, field: FieldMatch?) -> String {
-        if method.isEmpty, path.isEmpty, field == nil { return DesignCopy.Hosts.serviceAllCalls.lowercased() }
-        let target = [method, path].filter { !$0.isEmpty }.joined(separator: " ")
-        var out = target.isEmpty ? "calls" : target
-        if let field {
-            out += " when \(field.key) \(opWord(field.op)) \(field.values.joined(separator: " or "))"
-        }
-        return out
-    }
 }
 
 // MARK: - One service
@@ -233,6 +228,7 @@ private struct ServiceRows: View {
     let toggle: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         let grant = view.grant
@@ -285,7 +281,7 @@ private struct ServiceRows: View {
                         .menuIndicator(.hidden)
                         .buttonStyle(.plain)
                         .fixedSize()
-                        .help(DesignCopy.Hosts.serviceRevokeWhy)
+                        .help(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceRevokeWhy))
                         .accessibilityLabel("\(DesignCopy.Hosts.serviceMore) \(grant.name)")
                         .accessibilityIdentifier("service.\(grant.port).menu")
                     }
@@ -406,7 +402,7 @@ private struct ServiceDetail: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 RuleActionTag(action: rule.action)
-                Text(ServiceCopy.phrase(rule))
+                Text(ServiceRuleText.callsPhrase(rule))
                     .font(RavineFonts.monoFont(size: 12))
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -415,7 +411,7 @@ private struct ServiceDetail: View {
                 if underWay != nil {
                     BusySpinner(size: 11, color: palette.ink3).frame(width: 22, height: 22)
                 } else {
-                    BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(ServiceCopy.phrase(rule))") {
+                    BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(ServiceRuleText.callsPhrase(rule))") {
                         store.submit(
                             .removeServiceRule(computer: computer.id, id: rule.id), history: history)
                     }
@@ -513,6 +509,7 @@ struct ServicePresetLines: View {
 
     @State private var confirming: UInt16?
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         let live = store.connectionState.isLive
@@ -522,7 +519,7 @@ struct ServicePresetLines: View {
                 let have = computer.services.contains { $0.port == preset.port }
                 let key = ActionKey.service(computer: computer.id, port: preset.port)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String(preset.port), "name": preset.name]))
+                    Text(CopyTemplate.fill(ServiceCopy.on(fleetHost.host, DesignCopy.Extensions.servicePreset), ["port": String(preset.port), "name": preset.name]))
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -555,7 +552,7 @@ struct ServicePresetLines: View {
                         } else {
                             ActionButton(
                                 title: CopyTemplate.fill(
-                                    DesignCopy.Extensions.serviceGrantStep, ["computer": computer.name, "port": String(preset.port)]) + "\u{2026}",
+                                    ServiceCopy.on(fleetHost.host, DesignCopy.Extensions.serviceGrantStep), ["computer": computer.name, "port": String(preset.port)]) + "\u{2026}",
                                 role: .secondary, size: .compact, isBusy: store.actions[key] != nil
                             ) {
                                 confirming = preset.port

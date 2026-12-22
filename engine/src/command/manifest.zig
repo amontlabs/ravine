@@ -729,12 +729,13 @@ pub fn writeSchemas(w: *Writer, scope: parse.Scope) Error!void {
 fn writeErrors(jw: *Stringify) Error!void {
     try jw.beginArray();
     inline for (comptime std.meta.fieldNames(failure.Failure)) |name| {
-        const f: ?failure.Failure = comptime if (std.mem.eql(u8, name, "refused"))
+        // Both are named by the engine's codes, listed below.
+        const f: ?failure.Failure = comptime if (std.mem.eql(u8, name, "refused") or std.mem.eql(u8, name, "in_the_way"))
             null
         else if (std.mem.eql(u8, name, "usage"))
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }
         else if (std.mem.eql(u8, name, "manifest_refused"))
-            failure.Failure{ .manifest_refused = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } }
+            failure.Failure{ .manifest_refused = .{ .refusal = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } } }
         else if (std.mem.eql(u8, name, "recipe"))
             // These names come from the payload, like the engine's refusals.
             null

@@ -585,8 +585,8 @@ struct QuitPolicyTests {
 
     @Test func disconnectedQuitsAppOnlyWithoutPrompting() {
         let p = Self.projection(computers: [(1, "main", "running")])
-        #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitAppOnly)
-        #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitAppOnly)
+        #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitUnconnected)
+        #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitUnconnected)
     }
 
     @Test func idleStopsAppEngineDirectlyWhateverTheSetting() {
@@ -714,6 +714,54 @@ struct QuitStopCoordinatorTests {
         } else {
             Issue.record("expected .failed for setting_up computer, got \(outcome)")
         }
+        await h.stop()
+    }
+
+    /// A computer another client is stopping, or has stopped, before the app has heard of it: the
+    /// engine refuses the app's own stop, and the quit goes on.
+    @Test(arguments: [false, true])
+    func aComputerStoppedElsewhereMeanwhileDoesNotFailTheQuit(ended: Bool) async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.autoFinish = false
+        let ravine = try h.engine.connect()
+        _ = try ravine.computersStop(computer: main)
+        ravine.close()
+        if ended { h.engine.finishAll() }
+        #expect(h.store.projection?.computer(main)?.state == .running)
+        let quitting = Task {
+            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(20), pollInterval: .milliseconds(2))
+        }
+        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
+        h.engine.locked { h.engine.holdFollow = false }
+        h.engine.finishAll()
+        #expect(await quitting.value == .allStopped)
+        await h.stop()
+    }
+
+    /// A computer another client holds as the app asks it to stop, and lets go of as it was: the stop
+    /// is asked again at the engine's next state, though the computer looks the same in it.
+    @Test func aComputerHeldElsewhereForAMomentIsStoppedOnceItIsFree() async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        let shown = h.store.projection?.computer(main)
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.autoFinish = false
+        let ravine = try h.engine.connect()
+        _ = try ravine.checkpointsCreate(computer: main, label: nil)
+        let quitting = Task {
+            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(3), pollInterval: .milliseconds(2))
+        }
+        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
+        h.engine.finishAll(outcome: .failed(.driverFailed))
+        #expect(h.engine.currentProjection.computer(main) == shown)
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.holdFollow = false }
+        #expect(await quitting.value == .allStopped)
+        ravine.close()
         await h.stop()
     }
 

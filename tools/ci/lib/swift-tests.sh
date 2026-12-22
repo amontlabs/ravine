@@ -196,11 +196,12 @@ swift_regex_escape() {
   esac
 }
 
-# swift_partition_unified_ids OUT_DIR TARGET...: reads `--list-tests` lines from a unified
-# `<PkgName>PackageTests` bundle on stdin, validates there are no duplicates or undeclared target
-# prefixes, verifies every declared TARGET has at least one test, writes per-target ID lists into
-# `OUT_DIR/ids.<TARGET>`, and prints `<TARGET>\t<count>` per target.
-swift_partition_unified_ids() {
+# swift_partition_test_ids OUT_DIR TARGET...: reads one bundle's `--list-tests` lines on stdin (a
+# unified `<PkgName>PackageTests` bundle holds every TARGET, a per-target bundle its own),
+# validates there are no duplicates or other target prefixes, verifies every TARGET has at least one
+# test, writes per-target ID lists into `OUT_DIR/ids.<TARGET>`, and prints `<TARGET>\t<count>` per
+# target.
+swift_partition_test_ids() {
   local out_dir=$1
   shift
   perl -e '
@@ -216,35 +217,35 @@ swift_partition_unified_ids() {
       $line =~ s/\r?\n$//;
       next if $line eq "";
       if ($line =~ /[\t\0]/) {
-        print STDERR "swift test: malformed test id in unified bundle: $line\n";
+        print STDERR "swift test: malformed test id in the bundle: $line\n";
         exit 1;
       }
       my $dot = index($line, ".");
       if ($dot <= 0) {
-        print STDERR "swift test: test id missing target prefix in unified bundle: $line\n";
+        print STDERR "swift test: test id missing target prefix in the bundle: $line\n";
         exit 1;
       }
       my $mod = substr($line, 0, $dot);
       if (!exists $declared{$mod}) {
-        print STDERR "swift test: unexpected test target '\''$mod'\'' in unified bundle (id: $line)\n";
+        print STDERR "swift test: unexpected test target '\''$mod'\'' in the bundle (id: $line)\n";
         exit 1;
       }
       if ($seen{$line}++) {
-        print STDERR "swift test: duplicate test id in unified bundle: $line\n";
+        print STDERR "swift test: duplicate test id in the bundle: $line\n";
         exit 1;
       }
       push @{ $declared{$mod} }, $line;
       $total++;
     }
     if ($total == 0) {
-      print STDERR "swift test: unified bundle reported zero Swift Testing tests\n";
+      print STDERR "swift test: the bundle reported zero Swift Testing tests\n";
       exit 1;
     }
     my $missing = 0;
     for my $t (@targets) {
       my $list = $declared{$t};
       if (!@$list) {
-        print STDERR "swift test: unified bundle has no Swift Testing tests for declared target $t\n";
+        print STDERR "swift test: the bundle has no Swift Testing tests for declared target $t\n";
         $missing = 1;
         next;
       }
@@ -327,7 +328,7 @@ swift_tests() {
     local job_seq=0 status=0 total=0 swift_testing_ran_total=0 combined="" summary two_wave=0
     local e2e_sharded=0 e2e_expected_total=0 e2e_ran_total=0
     local present_targets=0 missing_target_exe="" layout="" pkg_name="" unified_name="" unified_bundle="" unified_exe=""
-    local list_err all_ids part_out p_tgt p_cnt discovered_total=0
+    local list_err all_ids discovered_total=0
     swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
     RAVINE_BG_PIDS=()
     swift_test_use_pgid=1
@@ -481,55 +482,61 @@ swift_tests() {
         e2e_expected_total=$(printf '%s\n' "$1" | grep -c .)
       }
 
-      launch_per_target_job() {
-        local tgt=$1 bundle="$bin_dir/$1.xctest" exe="$bin_dir/$1.xctest/Contents/MacOS/$1"
-        local e2e_ids shard_exps=() shard_pats=() shard_n s run_xc xc_cf xc_log
-        if [ "$tgt" = "RavineE2ETests" ]; then
-          e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) || e2e_ids=""
-          if plan_e2e_shards "$e2e_ids"; then
-            shard_n=${#shard_exps[@]}
-            s=0
-            while [ "$s" -lt "$shard_n" ]; do
-              run_xc=0; xc_cf=""; xc_log=""
-              if [ "$s" -eq $((shard_n - 1)) ]; then
-                run_xc=1; xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
-              fi
-              start_swift_bg "$tgt[$((s + 1))/$shard_n]" "${shard_exps[$s]}" "swift-testing" 1 "$xc_cf" "$xc_log" \
-                run_bundle_with_optional_xc "$run_xc" "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe" --filter "${shard_pats[$s]}"
-              s=$((s + 1))
-            done
-            return 0
-          fi
+      # list_bundle_tests EXE TARGET...: lists the tests the bundle of EXE holds, so that every run
+      # of it has a count to meet, and adds them to discovered_total.
+      list_bundle_tests() {
+        local exe=$1 part_out p_tgt p_cnt
+        shift
+        if ! all_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>"$list_err"); then
+          echo "swift test: failed to list Swift Testing tests in $exe" >&2
+          cat "$list_err" >&2
+          exit 1
         fi
-        xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
-        start_swift_bg "$tgt" "" "swift-testing" 0 "$xc_cf" "$xc_log" \
-          run_bundle_with_optional_xc 1 "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe"
+        part_out=$(printf '%s\n' "$all_ids" | swift_partition_test_ids "$swift_test_dir" "$@") || exit 1
+        while IFS=$'\t' read -r p_tgt p_cnt; do
+          if [ -n "$p_tgt" ] && [ -n "$p_cnt" ]; then
+            discovered_total=$((discovered_total + p_cnt))
+          fi
+        done <<< "$part_out"
+      }
+
+      launch_target_job() {
+        local tgt=$1 bundle="$bin_dir/$1.xctest" exe="$bin_dir/$1.xctest/Contents/MacOS/$1"
+        local tgt_cnt=0 _line shard_exps=() shard_pats=() shard_n s run_xc xc_cf xc_log filter=()
+        while IFS= read -r _line || [ -n "$_line" ]; do
+          [ -n "$_line" ] && tgt_cnt=$((tgt_cnt + 1))
+        done < "$swift_test_dir/ids.$tgt"
+        if [ "$layout" = "unified" ]; then
+          exe=$unified_exe
+          filter=(--filter "^$(swift_regex_escape "$tgt")\.")
+        fi
+        if [ "$tgt" = "RavineE2ETests" ] && plan_e2e_shards "$(cat "$swift_test_dir/ids.$tgt")"; then
+          shard_n=${#shard_exps[@]}
+          s=0
+          while [ "$s" -lt "$shard_n" ]; do
+            # A per-target bundle's XCTest cases run once, beside its last shard.
+            run_xc=0; xc_cf=""; xc_log=""
+            if [ "$layout" = "per-target" ] && [ "$s" -eq $((shard_n - 1)) ]; then
+              run_xc=1; xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
+            fi
+            start_swift_bg "$tgt[$((s + 1))/$shard_n]" "${shard_exps[$s]}" "swift-testing" 1 "$xc_cf" "$xc_log" \
+              run_bundle_with_optional_xc "$run_xc" "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe" --filter "${shard_pats[$s]}"
+            s=$((s + 1))
+          done
+          return 0
+        fi
+        run_xc=0; xc_cf=""; xc_log=""
+        if [ "$layout" = "per-target" ]; then
+          run_xc=1; xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
+        fi
+        start_swift_bg "$tgt" "$tgt_cnt" "swift-testing" 0 "$xc_cf" "$xc_log" \
+          run_bundle_with_optional_xc "$run_xc" "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe" ${filter[@]+"${filter[@]}"}
       }
 
       launch_unified_xctest_job() {
         local xc_count_file="$swift_test_dir/xctest.count"
         start_swift_bg "$unified_name(XCTest)" "" "xctest" 0 "$xc_count_file" "$swift_test_dir/$job_seq.log" \
           swift_run_xctest_bundle "$xctest_helper" "$unified_bundle" "$swift_test_dir/xctest.json" "$xc_count_file"
-      }
-
-      launch_unified_target_job() {
-        local tgt=$1 tgt_cnt=0 _line shard_exps=() shard_pats=() shard_n s escaped_tgt
-        while IFS= read -r _line || [ -n "$_line" ]; do
-          [ -n "$_line" ] && tgt_cnt=$((tgt_cnt + 1))
-        done < "$swift_test_dir/ids.$tgt"
-        if [ "$tgt" = "RavineE2ETests" ] && plan_e2e_shards "$(cat "$swift_test_dir/ids.$tgt")"; then
-          shard_n=${#shard_exps[@]}
-          s=0
-          while [ "$s" -lt "$shard_n" ]; do
-            start_swift_bg "$tgt[$((s + 1))/$shard_n]" "${shard_exps[$s]}" "swift-testing" 1 "" "" \
-              "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "${shard_pats[$s]}"
-            s=$((s + 1))
-          done
-          return 0
-        fi
-        escaped_tgt=$(swift_regex_escape "$tgt")
-        start_swift_bg "$tgt" "$tgt_cnt" "swift-testing" 0 "" "" \
-          "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "^${escaped_tgt}\."
       }
 
       wait_swift_wave() {
@@ -568,7 +575,7 @@ swift_tests() {
               else
                 n=${w_summary#Test run with }
                 n=${n%% *}
-                if [ -n "$exp" ] && [ "$n" -ne "$exp" ]; then
+                if [ "$n" -ne "$exp" ]; then
                   echo "swift test count mismatch ($tgt): ran $n tests, expected $exp" >&2
                   tail -n 60 "${logs[$w_i]}" >&2
                   status=1
@@ -630,53 +637,41 @@ swift_tests() {
         job_xc_logs=()
       }
 
-      # run_swift_waves LAUNCH_TARGET [LAUNCH_LAST]: runs every target through LAUNCH_TARGET, then
-      # LAUNCH_LAST beside them. On low-core hosts RavineAppTests first runs alone and fails fast.
+      # run_swift_waves [LAUNCH_LAST]: runs every target, and LAUNCH_LAST beside them. On low-core
+      # hosts RavineAppTests first runs alone and fails fast.
       run_swift_waves() {
-        local launch_target=$1 launch_last=${2:-} tgt
+        local launch_last=${1:-} tgt
         if [ "$two_wave" -eq 1 ]; then
-          "$launch_target" "RavineAppTests"
+          launch_target_job "RavineAppTests"
           wait_swift_wave
           [ "$status" -eq 0 ] || exit "$status"
         fi
         for tgt in "${targets[@]}"; do
           if [ "$two_wave" -eq 1 ] && [ "$tgt" = "RavineAppTests" ]; then continue; fi
-          "$launch_target" "$tgt"
+          launch_target_job "$tgt"
         done
         [ -z "$launch_last" ] || "$launch_last"
         wait_swift_wave
       }
 
+      list_err="$swift_test_dir/list.err"
       if [ "$layout" = "per-target" ]; then
-        run_swift_waves launch_per_target_job
+        for tgt in "${targets[@]}"; do
+          list_bundle_tests "$bin_dir/$tgt.xctest/Contents/MacOS/$tgt" "$tgt"
+        done
+        run_swift_waves
       else
-        # Layout B: unified `<PkgName>PackageTests.xctest` bundle.
-        list_err="$swift_test_dir/list.err"
-        if ! all_ids=$(cd "$app" && "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --list-tests --testing-library swift-testing 2>"$list_err"); then
-          echo "swift test: failed to list Swift Testing tests in $unified_exe" >&2
-          cat "$list_err" >&2
-          exit 1
-        fi
-        part_out=$(printf '%s\n' "$all_ids" | swift_partition_unified_ids "$swift_test_dir" "${targets[@]}") || exit 1
-        discovered_total=0
-        while IFS=$'\t' read -r p_tgt p_cnt; do
-          if [ -n "$p_tgt" ] && [ -n "$p_cnt" ]; then
-            discovered_total=$((discovered_total + p_cnt))
-          fi
-        done <<< "$part_out"
-        if [ "$discovered_total" -eq 0 ]; then
-          echo "swift test: unified bundle $unified_exe discovered zero tests" >&2
-          exit 1
-        fi
-        # XCTest discovery and execution run once, on the unified bundle.
-        run_swift_waves launch_unified_target_job launch_unified_xctest_job
+        # Layout B: unified `<PkgName>PackageTests.xctest` bundle. Its XCTest discovery and
+        # execution run once.
+        list_bundle_tests "$unified_exe" "${targets[@]}"
+        run_swift_waves launch_unified_xctest_job
       fi
       if [ "$status" -eq 0 ] && [ "$e2e_sharded" -eq 1 ] && [ "$e2e_ran_total" -ne "$e2e_expected_total" ]; then
         echo "swift test shard total mismatch (RavineE2ETests): ran $e2e_ran_total tests, discovered $e2e_expected_total" >&2
         status=1
       fi
-      if [ "$status" -eq 0 ] && [ "$layout" = "unified" ] && [ "$swift_testing_ran_total" -ne "$discovered_total" ]; then
-        echo "swift test unified total mismatch: ran $swift_testing_ran_total Swift Testing tests, discovered $discovered_total" >&2
+      if [ "$status" -eq 0 ] && [ "$swift_testing_ran_total" -ne "$discovered_total" ]; then
+        echo "swift test total mismatch: ran $swift_testing_ran_total Swift Testing tests, discovered $discovered_total" >&2
         status=1
       fi
       [ "$status" -eq 0 ] || exit "$status"
@@ -1009,7 +1004,7 @@ if [ -z "$filter" ]; then
 else
   matched=$(grep -cE "$filter" "$ids_file" || true)
 fi
-if [ "${MOCK_DROP_ONE_E2E:-0}" = "1" ] && [[ "$filter" == *RavineE2ETests* ]]; then
+if [ "${MOCK_DROP_ONE_E2E:-0}" = "1" ] && [ "$ev_label" = "RavineE2ETests" ]; then
   matched=$((matched > 0 ? matched - 1 : 0))
 fi
 if [ "${MOCK_DROP_ONE_APP:-0}" = "1" ] && [ "$ev_label" = "RavineAppTests" ]; then
@@ -1167,6 +1162,33 @@ EOF
       status=1
     fi
 
+    # Each per-target bundle's run MUST hold as many tests as the bundle lists, the end-to-end one
+    # also when it runs unsharded, and a bundle that cannot list its tests MUST fail closed.
+    rm -f "$calls_file" "$verdict_file"
+    if MOCK_DROP_ONE_APP=1 run_mock_swift_tests 6 >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted a RavineAppTests run that left a listed test out" >&2
+      status=1
+    fi
+    if (
+      swift_test_shard_filters() { return 1; }
+      MOCK_DROP_ONE_E2E=1 run_mock_swift_tests 6
+    ) >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted an unsharded E2E run that left a listed test out" >&2
+      status=1
+    fi
+    rm -f "$verdict_file"
+    if ! (
+      swift_test_shard_filters() { return 1; }
+      run_mock_swift_tests 6
+    ) >/dev/null 2>&1 || [ "$(cut -f1 "$verdict_file" 2>/dev/null)" != "10" ]; then
+      echo "swift-tests.sh: Layout A refused a whole unsharded E2E run" >&2
+      status=1
+    fi
+    if MOCK_LIST_FAIL=1 run_mock_swift_tests 6 >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted bundles that could not list their tests" >&2
+      status=1
+    fi
+
     # Layout A boundary (cpus=5): stays single-wave parallel (overlap proved via barrier).
     rm -rf "$calls_file" "$verdict_file" "$barrier_dir" && mkdir -p "$barrier_dir"
     v_line_par=""
@@ -1226,7 +1248,7 @@ EOF
         echo "swift-tests.sh: Layout A (3-CPU) wrote verdict_file despite Wave 1 failure" >&2
         status=1
       fi
-      if grep -qE 'RavineClientTests|RavineE2ETests' "$calls_file"; then
+      if grep -qE $'^helper\t(RavineClientTests|RavineE2ETests)\tlist=0\t' "$calls_file"; then
         echo "swift-tests.sh: Layout A (3-CPU) launched Wave 2 targets after Wave 1 failure" >&2
         status=1
       fi

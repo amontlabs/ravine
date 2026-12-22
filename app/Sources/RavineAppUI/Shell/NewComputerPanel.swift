@@ -30,9 +30,22 @@ struct NewComputerPanel: View {
     /// The host the computer is set up on.
     @State private var pickedHost: HostID
 
-    /// The store of the host picked: the setup is sent to its engine, and its state is shown.
+    /// The host picked, or the one the window shows once that one is taken off the list: the
+    /// dialog names the server it sets up on, never another.
+    static func shownHost(picked: HostID, in fleet: FleetStore?) -> HostID {
+        guard let fleet else { return picked }
+        return fleet.store(for: picked) != nil ? picked : fleet.selectedHost
+    }
+
+    /// Whether a file or folder of this Mac can be copied in on `host`: the engine reads the path on
+    /// its own disk, so a server would copy what it has there, or nothing.
+    static func takesCopyIn(on host: HostID) -> Bool { !host.isRemote }
+
+    private var host: HostID { Self.shownHost(picked: pickedHost, in: fleet) }
+
+    /// The store of `host`: the setup is sent to its engine, and its state is shown.
     private var store: RavineStore {
-        fleet?.store(for: pickedHost) ?? shownStore
+        fleet?.store(for: host) ?? shownStore
     }
 
     private var hostChoices: [HostID] { fleet?.newComputerHosts ?? [] }
@@ -163,7 +176,10 @@ struct NewComputerPanel: View {
         .onChange(of: name) { formChanged() }
         .onChange(of: choice) { formChanged() }
         .onChange(of: copyIn) { formChanged() }
-        .onChange(of: pickedHost) { formChanged() }
+        .onChange(of: host) {
+            if !Self.takesCopyIn(on: host) { copyIn = ImportChoice() }
+            formChanged()
+        }
         .onChange(of: source) {
             // A computer made from a recipe takes no copy-in: one chosen before is let go.
             if pickedRecipe != nil { copyIn = ImportChoice() }
@@ -182,7 +198,7 @@ struct NewComputerPanel: View {
             if hostChoices.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader("Server")
-                    SegmentedGhostControl(options: hostChoices, active: pickedHost, title: \.displayName) { pickedHost = $0 }
+                    SegmentedGhostControl(options: hostChoices, active: host, title: \.displayName) { pickedHost = $0 }
                         .disabled(busy)
                         .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
                 }
@@ -232,7 +248,14 @@ struct NewComputerPanel: View {
             if pickedRecipe == nil {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader(DesignCopy.Imports.copyIn)
-                    ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                    if Self.takesCopyIn(on: host) {
+                        ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                    } else {
+                        Text(DesignCopy.Imports.onServer)
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if copyIn.source != nil {
                         ImportOptionSwitches(choice: $copyIn, ids: .newComputer)
                     }
@@ -400,11 +423,11 @@ struct NewComputerPanel: View {
         asked = (name, history)
         if let recipe = pickedRecipe {
             mine = nil
-            recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: pickedHost, service: recipeService)
+            recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
             return
         }
         if copyIn.source != nil {
-            guard let spec = copyIn.spec else { return }
+            guard Self.takesCopyIn(on: host), let spec = copyIn.spec else { return }
             mine.record(store.submit(.setUpComputerWithCopyIn(name: name, networkMode: choice, copyIn: spec), history: history))
         } else {
             mine.record(store.submit(.setUpComputer(name: name, networkMode: choice), history: history))
@@ -442,7 +465,7 @@ struct NewComputerPanel: View {
     /// Shows the computer made, on the host it was set up on.
     private func openOnPickedHost(_ computer: UInt64) {
         if let fleet {
-            fleet.open(FleetComputerRef(host: pickedHost, computer: computer))
+            fleet.open(FleetComputerRef(host: host, computer: computer))
         } else {
             store.openComputer(computer)
         }

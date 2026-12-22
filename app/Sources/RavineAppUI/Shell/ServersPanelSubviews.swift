@@ -5,6 +5,9 @@ import SwiftUI
 // MARK: - Formatting & shared onboarding helpers
 
 enum OnboardingCopy {
+    /// Said of a part of this Mac's setup that was not read yet.
+    static let checkingThisMac = CopyTemplate.fill(DesignCopy.Onboarding.checkingHost, ["target": "this Mac"])
+
     static func cliText(_ template: String, linkPath: String) -> String {
         template.replacingOccurrences(of: "/opt/homebrew/bin/ravine", with: linkPath)
     }
@@ -12,8 +15,8 @@ enum OnboardingCopy {
     static func reachabilityColor(_ reachability: HostReachability, palette: Palette) -> Color {
         switch reachability {
         case .live, .connecting: palette.ink3
-        case .updating, .updateMacApp: palette.amberText
-        case .offline: palette.crimsonText
+        case .updating, .updateMacApp, .noSharedProtocol, .otherEngine: palette.amberText
+        case .offline, .updateFailed: palette.crimsonText
         }
     }
 
@@ -47,17 +50,59 @@ enum OnboardingCopy {
         return "Update Ravine on this Mac (\(localVersion) → newer). ssh still works."
     }
 
+    static func noSharedProtocolNote(hostName: String, localVersion: String) -> String {
+        "The Ravine on \(hostName) and the one on this Mac (\(localVersion)) share no protocol, "
+            + "and which release runs there could not be read. ssh still works."
+    }
+
+    static func otherEngineNote(hostName: String, version: String) -> String {
+        "Ravine on \(hostName) is of this Mac's release (\(version)), but another engine answers there. "
+            + "This Mac connects once the one of \(version) runs in its place. ssh still works."
+    }
+
+    /// Why an install failed, as Add server says it; nil when the server gave no reason.
+    static func installFailure(_ result: ServerInstallResult, hostName: String) -> String? {
+        switch result.outcome {
+        case .hashMismatch:
+            CopyTemplate.fill(DesignCopy.Onboarding.failHashDetail, ["file": result.failedFile ?? "unknown", "host": hostName])
+        case .serviceStartFailed: "\(DesignCopy.Onboarding.failStartTitle)."
+        case .failed: result.detail.flatMap { detail in
+            // Some reasons are the script's own words, written to follow others.
+            let said = FleetStore.installFailureCopy(hostName: hostName, detail: detail).detail
+            guard let first = said.first, let last = said.last else { return nil }
+            return first.uppercased() + said.dropFirst() + (last == "." ? "" : ".")
+        }
+        case .ok, .unreachable: nil
+        }
+    }
+
+    static func updateFailedNote(
+        hostName: String, from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil
+    ) -> String {
+        if let needs {
+            let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
+            let missing = needs.missing.isEmpty ? "" : " \(needs.missing)"
+            let next = needs.command == nil ? "" : " Run this in a terminal, and Ravine updates it."
+            return versions + missing + next + " ssh still works."
+        }
+        let reason = why.flatMap { installFailure($0, hostName: hostName) }.map { " \($0)" } ?? ""
+        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)).\(reason) It is tried again when you open Ravine again. ssh still works."
+    }
+
     @MainActor
     static func versionDisplay(for host: HostEntry, fleet: FleetStore) -> (text: String, isAmber: Bool)? {
         switch fleet.reachability(of: host.id) {
         case .updating(let from, let to):
             return (from.map { "\($0) → \(to)" } ?? to, true)
+        case .updateFailed(let from, let to, _, _):
+            return (from.map { "\($0) → \(to)" } ?? to, true)
+        case .noSharedProtocol: return nil
         case .updateMacApp(let local, let remote):
             if let text = remote, !text.isEmpty, text != local {
                 return (text, true)
             }
             return nil
-        case .live, .connecting, .offline:
+        case .live, .connecting, .offline, .otherEngine:
             if case .newer(let remote) = fleet.serverUpdateState[host.id],
                let text = remote, !text.isEmpty, text != fleet.localVersion
             {
@@ -325,7 +370,9 @@ struct SshEnableSection: View {
     var body: some View {
         let include = fleet.localSshInclude
         VStack(alignment: .leading, spacing: 8) {
-            if include.isEnabled {
+            if fleet.isCheckingLocalSsh {
+                OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
+            } else if include.isEnabled {
                 if showsTurnOffWhenEnabled && !include.isSymlink {
                     OnboardingStateRow(tone: .ok, text: DesignCopy.Onboarding.sshEnabled) {
                         ActionButton(title: DesignCopy.Onboarding.sshTurnOff, role: .ghost, size: .compact) {
@@ -373,7 +420,7 @@ struct SshEnableSection: View {
                 OnboardingNoteBox(tone: .amber, text: setupError)
             }
 
-            if !include.isEnabled, let fallbackCommand {
+            if !include.isEnabled, !fleet.isCheckingLocalSsh, let fallbackCommand {
                 OnboardingDisclosure(title: DesignCopy.Onboarding.sshFallback, isOpen: $fallbackOpen) {
                     OnboardingCmdBox(command: fallbackCommand, wrap: true)
                 }
@@ -407,6 +454,38 @@ struct ServersListView: View {
     let onDismissFeedback: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
+
+    /// What is wrong with the list of servers itself, `hosts.json` at `path`.
+    struct ListProblem: Equatable {
+        let text: String
+        let fix: String
+    }
+
+    /// What `error` keeps from being read or saved, and what the person can do about it.
+    static func problem(_ error: HostRegistryError?, path: String) -> ListProblem? {
+        guard let error else { return nil }
+        let said = error.errorDescription ?? ""
+        let why = said.hasSuffix(".") ? String(said.dropLast()) : said
+        if case .unreadable = error {
+            return ListProblem(
+                text: DesignCopy.Onboarding.listUnread,
+                fix: CopyTemplate.fill(DesignCopy.Onboarding.listUnreadFix, ["why": why, "path": path]))
+        }
+        return ListProblem(
+            text: DesignCopy.Onboarding.listUnsaved,
+            fix: CopyTemplate.fill(
+                DesignCopy.Onboarding.listUnsavedFix, ["why": why, "folder": (path as NSString).deletingLastPathComponent]))
+    }
+
+    /// Whether the list is empty because no server was added: one that cannot be read may name some.
+    static func saysNoServer(_ fleet: FleetStore) -> Bool {
+        if case .unreadable = fleet.registryError { return false }
+        return fleet.remoteHosts.isEmpty
+    }
+
+    /// The file the app and `ravine` keep the servers in.
+    private static let listPath = (HostRegistry(dataDirectory: RavinePaths.defaultDataDirectory()).fileURL.path as NSString)
+        .abbreviatingWithTildeInPath
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -466,6 +545,13 @@ struct ServersListView: View {
                     }
                     .padding(5)
 
+                    if let problem = Self.problem(fleet.registryError, path: Self.listPath) {
+                        OnboardingNoteBox(tone: .amber, text: problem.text, detail: problem.fix)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 10)
+                    }
+
                     if let uninstallFeedback {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "checkmark")
@@ -489,7 +575,7 @@ struct ServersListView: View {
                         .overlay(alignment: .top) { Hairline() }
                     }
 
-                    if fleet.remoteHosts.isEmpty {
+                    if Self.saysNoServer(fleet) {
                         Text(DesignCopy.Onboarding.hostsEmpty)
                             .font(.ravine(.body))
                             .foregroundStyle(palette.ink3)
@@ -622,6 +708,19 @@ struct ServerDetailView: View {
                                     hostName: host.name,
                                     localVersion: local,
                                     remoteVersion: remote))
+                        } else if case .noSharedProtocol(let local) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber, text: OnboardingCopy.noSharedProtocolNote(hostName: host.name, localVersion: local))
+                        } else if case .otherEngine(let version) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber, text: OnboardingCopy.otherEngineNote(hostName: host.name, version: version))
+                        } else if case .updateFailed(let from, let to, let needs, let why) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber,
+                                text: OnboardingCopy.updateFailedNote(hostName: host.name, from: from, to: to, needs: needs, why: why))
+                            if let command = needs?.command ?? why?.journalCommand {
+                                OnboardingCmdBox(command: command, wrap: true)
+                            }
                         }
 
                         if let syncError = fleet.sshSyncErrors[host.id] {
@@ -825,11 +924,12 @@ struct AddServerView: View {
         trimmedName.isEmpty ? HostRegistry.inferName(from: trimmedTarget) : trimmedName
     }
 
-    private var currentStep: Int {
-        switch fleet.addServerStage {
+    /// The step of the bar `stage` stands on: Install only once something is sent to the server.
+    static func step(of stage: AddServerStage) -> Int {
+        switch stage {
         case .target: 0
         case .checking, .planReady, .planRoot, .planInstalled, .versionMismatch, .serverNewer,
-             .unsupportedPlatform, .unreachable: 1
+             .unsupportedPlatform, .leftAsIs, .unreachable: 1
         case .sending, .failHash, .failStart, .failInstall: 2
         case .live: 3
         }
@@ -894,8 +994,8 @@ struct AddServerView: View {
                         .frame(height: 1)
                         .frame(maxWidth: .infinity)
                 }
-                let isDone = index < currentStep
-                let isCurrent = index == currentStep
+                let isDone = index < Self.step(of: fleet.addServerStage)
+                let isCurrent = index == Self.step(of: fleet.addServerStage)
                 HStack(spacing: 6) {
                     ZStack {
                         if isCurrent {
@@ -1096,6 +1196,9 @@ struct AddServerView: View {
                 OnboardingCmdBox(command: journalCmd, wrap: true)
             }
 
+        case .leftAsIs(let title, let detail):
+            planHead(tone: .amber, title: title, lines: detail.isEmpty ? [] : [detail])
+
         case .failInstall(let title, let detail):
             planHead(
                 tone: .bad,
@@ -1179,7 +1282,7 @@ struct AddServerView: View {
                 id: RavineAccessibilityID.panelHostsInstallAndAdd
             ) { startInstall(check: check) }
 
-        case .serverNewer, .unsupportedPlatform:
+        case .serverNewer, .unsupportedPlatform, .leftAsIs:
             planFooter(
                 title: DesignCopy.Onboarding.checkAgain,
                 role: .secondary,
@@ -1574,6 +1677,8 @@ struct ThisMacView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeader(DesignCopy.Onboarding.cliTitle)
                         switch cli.status {
+                        case _ where fleet.isCheckingCliLink:
+                            OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
                         case .absent, .fileInWay:
                             let inWay = cli.status == .fileInWay
                             OnboardingStateRow(tone: inWay ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {

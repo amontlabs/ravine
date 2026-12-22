@@ -1010,6 +1010,355 @@ test "an input only the whole call's validation refuses is said by its name and 
     try r.stop(gpa);
 }
 
+/// Runs `args`, which the engine refuses with `code`: the sentence a person reads holds `says`,
+/// what happened to this call and what to do, and none of `never`, the words of another call.
+fn refusedSaying(data: []const u8, args: []const []const u8, code: api.ErrorCode, says: []const u8, never: []const u8) !void {
+    const ran = try runIn(data, args, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try testing.expectEqualStrings("", ran.out);
+    var buf: [128]u8 = undefined;
+    try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "The engine refused the call: {s}. ", .{@tagName(code)}));
+    try expectHolds(ran.err, says);
+    try expectLacks(ran.err, never);
+}
+
+test "a refusal several calls share is said in the words of the call it refused" {
+    var tmp = try support.TmpDir.make("cmd-refusal-words");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var secret_id: u64 = 0;
+    {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        for ([_][]const u8{ "api", "web" }) |name| {
+            _ = (try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(name), .network_mode = .open } } })).accepted.computer;
+            try support.waitIdle(data);
+        }
+        var add: api.SecretAdd = .{ .name = try api.SecretName.init("tok"), .allowed_hosts = .{}, .value = try api.SecretValue.init("cafe-4711-value") };
+        add.allowed_hosts.append(try api.Host.init("api.example.com")) catch unreachable;
+        secret_id = @backingInt((try cl.call(&.{ .secrets = .{ .add = add } })).accepted.secret.secret);
+        try support.waitIdle(data);
+        _ = (try cl.call(&.{ .secrets = .{ .attach = .{ .secret = @fromBackingInt(secret_id), .computer = @fromBackingInt(1), .env_var = try api.EnvVar.init("TOK") } } })).accepted;
+        try support.waitIdle(data);
+    }
+    var secret_buf: [20]u8 = undefined;
+    const secret = num(&secret_buf, secret_id);
+    const no_ask: [64]u8 = @splat('0');
+
+    // `expired`: an ask that changed, or ended, since it was shown; never a link.
+    try refusedSaying(data, &.{ "network", "answer-ask", "api", &no_ask, "1", "deny", "0" }, .expired, "ravine network list-asks", "link");
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "api", &no_ask, "1" }, .expired, "ravine network list-asks", "link");
+    // `unknown_checkpoint`: only a receipt has a checkpoint it ends at.
+    for ([_][]const []const u8{ &.{ "checkpoints", "restore", "api", "99" }, &.{ "checkpoints", "fork", "api", "99", "copy" } }) |args| {
+        try refusedSaying(data, args, .unknown_checkpoint, "ravine checkpoints list", "receipt");
+    }
+    try refusedSaying(data, &.{ "receipts", "get", "--computer", "api", "--from", "98", "--to", "99" }, .unknown_checkpoint, "a receipt ends at", "ravine checkpoints restore");
+    // `invalid_input`: what the engine found wrong with this call, once it looked at its state.
+    // The computer, or the secret, that is in the way is named: the command can see it.
+    try refusedSaying(data, &.{ "computers", "setup", "api", "open" }, .invalid_input, "Computer 1, which is stopped, already has the name api: give another.", "as it is");
+    {
+        const made = try runIn(data, &.{ "checkpoints", "create", "api" }, .{});
+        defer made.deinit();
+        try made.expectCode(0);
+        try support.waitIdle(data);
+    }
+    try refusedSaying(data, &.{ "checkpoints", "fork", "api", "1", "web" }, .invalid_input, "Computer 2, which is stopped, already has the name web: give another.", "as it is");
+    try refusedSaying(data, &.{ "secrets", "attach", secret, "api", "OTHER" }, .invalid_input, "The secret is attached to computer 1 already, under TOK.", "as it is");
+    {
+        const added = try runProgram(&.{ "--data", data, "secrets", "add", "second", "--host", "api.example.com", "--value-stdin" }, "cafe-4712-value");
+        defer added.deinit();
+        try added.expectCode(0);
+        try support.waitIdle(data);
+    }
+    try refusedSaying(data, &.{ "secrets", "attach", "2", "api", "TOK" }, .invalid_input, "Secret 1 is under TOK on computer 1 already: give another variable, or detach that secret first.", "as it is");
+    try refusedSaying(data, &.{ "secrets", "detach", secret, "web" }, .invalid_input, "not attached to this computer", "as it is");
+    // A name is looked up: it is no id.
+    try refusedSaying(data, &.{ "computers", "get", "nope" }, .unknown_computer, "id or this name", "driver");
+
+    const short = try runProgram(&.{ "--data", data, "secrets", "add", "short", "--host", "api.example.com", "--value-stdin" }, "seven77");
+    defer short.deinit();
+    try short.expectCode(1);
+    try expectHolds(short.err, "at least 8 bytes");
+    try expectLacks(short.err, "seven77");
+
+    {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        _ = (try cl.call(&.{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } })).accepted.op;
+        try support.waitIdle(data);
+    }
+    // `computer_running`: the engine stops with no computer named.
+    try refusedSaying(data, &.{ "engine", "stop" }, .computer_running, "--force", "The computer is running");
+    try refusedSaying(data, &.{ "computers", "drop", "api" }, .computer_running, "stop it first", "--force");
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "extensions list says that imported extensions could not be read, with --json as well" {
+    var tmp = try support.TmpDir.make("cmd-store-refused");
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try tmp.sub(&dir_buf, "extensions");
+    try sys.mkdirPrivate(dir);
+    try sys.writeFileAtomic(dir, "acme.json", "not a manifest");
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    const text = try runIn(tmp.path(), &.{ "extensions", "list" }, .{});
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectHolds(text.err, "the engine could not read the extensions you imported: ");
+    const json = try runIn(tmp.path(), &.{ "extensions", "list", "--json" }, .{});
+    defer json.deinit();
+    try json.expectCode(0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const said = try jsonLines(arena_state.allocator(), json.err);
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("imports_not_read", str(said[0], "warning"));
+    try expectHolds(str(said[0], "message"), "could not read the extensions you imported: ");
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "the command names the protocol it speaks, and no other, wherever it names one" {
+    for ([_][]const []const u8{ &.{"--help"}, &.{"--llms"}, &.{"--version"} }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        var rest: []const u8 = ran.out;
+        while (std.mem.indexOf(u8, rest, "protocol ")) |at| {
+            rest = rest[at + "protocol ".len ..];
+            const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+            if (end == 0) continue;
+            try testing.expectEqual(@as(u16, api.version), try std.fmt.parseInt(u16, rest[0..end], 10));
+        }
+    }
+}
+
+test "what secrets attach says a host still needs is a command that does it" {
+    var tmp = try support.TmpDir.make("cmd-attach-says");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    const added = try runProgram(&.{ "--data", data, "secrets", "add", "tok", "--host", "api.example.com", "--value-stdin" }, "cafe-4711-value");
+    defer added.deinit();
+    try added.expectCode(0);
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const attached = try runIn(data, &.{ "secrets", "attach", "1", "api", "TOK" }, .{});
+    defer attached.deinit();
+    try attached.expectCode(0);
+    try support.waitIdle(data);
+    // The secret is attached: attaching it again is refused, so no advice names a flag of attach.
+    try expectLacks(attached.err, "--read");
+    try expectLacks(attached.err, "--allow");
+    // Each command it gives between backquotes is carried out.
+    var commands: usize = 0;
+    var parts = std.mem.splitScalar(u8, attached.err, '`');
+    _ = parts.next();
+    while (parts.next()) |said| : (_ = parts.next()) {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(gpa);
+        var it = std.mem.tokenizeScalar(u8, said, ' ');
+        try testing.expectEqualStrings("ravine", it.next().?);
+        while (it.next()) |word| try words.append(gpa, word);
+        const ran = try runIn(data, words.items, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+        commands += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), commands);
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "a flag of an import given with a recipe is said to go with --import, written as a flag" {
+    for ([_][2][]const u8{ .{ "--to", "app" }, .{ "--include-ignored", "" }, .{ "--include-env", "" }, .{ "--https-remotes", "" } }) |flag| {
+        const all = [_][]const u8{ "computers", "setup", "new", "open", "--recipe", "tools", flag[0], flag[1] };
+        const ran = try runIn("/tmp/ravine-no-engine-here", all[0 .. all.len - @intFromBool(flag[1].len == 0)], .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        var buf: [128]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "--recipe and {s} cannot both be given.", .{flag[0]}));
+        try expectLacks(ran.err, "takes no flag");
+    }
+}
+
+test "a path too long once it is absolute is said by the name it was given under" {
+    // Short enough as it is written, and too long after the current directory.
+    const deep = "/" ++ repeat("d", 200);
+    const cwd = "/tmp" ++ deep ++ deep ++ deep;
+    const given = repeat("f", 500);
+    for ([_]struct { args: []const []const u8, named: []const u8, never: []const u8 }{
+        .{ .args = &.{ "computers", "import", "7", given }, .named = "<path>", .never = "--dest-path" },
+        .{ .args = &.{ "computers", "setup", "new", "open", "--import", given }, .named = "--import", .never = "--dest-path" },
+        .{ .args = &.{ "receipts", "export", "2", "--dest-path", given }, .named = "--dest-path", .never = "<path>" },
+    }) |case| {
+        const ran = try runIn("/tmp/ravine-no-engine-here", case.args, .{ .cwd = cwd });
+        defer ran.deinit();
+        try ran.expectCode(2);
+        var buf: [128]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "{s}, made absolute, is longer than ", .{case.named}));
+        try expectLacks(ran.err[0..std.mem.indexOfScalar(u8, ran.err, '\n').?], case.never);
+    }
+}
+
+/// Answers a read of the whole state with the answer to another read, which no client takes.
+fn answerAside(_: *const api.ReadCall, out: *api.ReplyBody) bool {
+    out.* = .{ .read = .{ .record_verify = .{ .ok = true, .checked_lines = 0, .first_bad_seq = null } } };
+    return true;
+}
+
+test "a refusal is said even when what is in the way of the call cannot be read" {
+    var tmp = try support.TmpDir.make("cmd-refusal-kept");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerAside;
+    fake.answerRequests(&.{.{ .reply = .{ .refused = .invalid_input } }});
+    try refusedSaying(tmp.path(), &.{ "computers", "setup", "api", "open" }, .invalid_input, "The engine does not take this call as it is.", "protocol");
+}
+
+test "a cause of a refused input is named only when the engine's state shows it" {
+    var tmp = try support.TmpDir.make("cmd-cause-shown");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // The second value could be a variable's name.
+    for ([_][2][]const u8{ .{ "hook", "t0b0abcdef123" }, .{ "var", "T0B0ABCDEF123" } }) |secret| {
+        const added = try runProgram(&.{ "--data", data, "secrets", "add", secret[0], "--host", "a.example.com", "--value-stdin" }, secret[1]);
+        defer added.deinit();
+        try added.expectCode(0);
+    }
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "checkpoints", "create", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try tmp.sub(&dir_buf, "t0b0abcdef123");
+    try sys.mkdirPrivate(dir);
+
+    // A text of each call holds a stored value, and nothing in the state is in its way: no name,
+    // id or variable is said to be taken, and nothing says that a value was met.
+    for ([_][]const []const u8{
+        &.{ "network", "add-rule", "api", "hook", "allow", "hooks.example.com", "--method", "POST", "--path", "/services/t0b0abcdef123" },
+        &.{ "computers", "setup", "t0b0abcdef123", "open" },
+        &.{ "computers", "setup", "fresh", "open", "--import", dir, "--to", "work" },
+        &.{ "checkpoints", "fork", "api", "1", "t0b0abcdef123" },
+        &.{ "secrets", "attach", "1", "api", "T0B0ABCDEF123" },
+    }) |args| {
+        try refusedSaying(data, args, .invalid_input, "The engine does not take this call as it is. Check ", "already");
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        for ([_][]const u8{ "secret's", "value of", "holds", "stored" }) |hint| try expectLacks(ran.err, hint);
+    }
+    const named = try runProgram(&.{ "--data", data, "secrets", "add", "t0b0abcdef123", "--host", "a.example.com", "--value-stdin" }, "cafe-4713-value");
+    defer named.deinit();
+    try named.expectCode(1);
+    try expectHolds(named.err, "The engine does not take this secret as it is, and it was not kept. Check ");
+    for ([_][]const u8{ "already", "holds", "stored" }) |hint| try expectLacks(named.err, hint);
+
+    // The rule that has the id is in the state: it is named.
+    const rule = [_][]const u8{ "network", "add-rule", "api", "hook", "allow", "hooks.example.com" };
+    const first = try runIn(data, &rule, .{});
+    defer first.deinit();
+    try first.expectCode(0);
+    try support.waitIdle(data);
+    try refusedSaying(data, &(rule ++ [_][]const u8{ "--method", "POST" }), .invalid_input, "Computer 1 already has another rule of the id hook: give another id, or remove that rule first.", "as it is");
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "a line set aside while its computer is dropped is not said to wait for an answer" {
+    var tmp = try support.TmpDir.make("cmd-dismiss-dropped");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const cl = try client_mod.Client.open(gpa, data, .{});
+    defer cl.close();
+    const helper_gen = gen: {
+        const view = (try cl.snapshot()).ok;
+        defer gpa.destroy(view);
+        break :gen view.computers.items[0].helper_gen;
+    };
+    const asked: [32]u8 = @splat(0xab);
+    try mock.observe(.{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = helper_gen,
+        .fingerprint = asked,
+        .host = try api.Host.init("api.example.com"),
+        .port = 0,
+        .method = try api.RuleMethod.init("GET"),
+        .path = try api.RulePath.init("/v1"),
+        .body_sha256 = asked,
+        .rule_version = 1,
+    } });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A line is listed once its burst's time passed.
+    const revision = shown: {
+        const t0 = try sys.tryAwakeNs();
+        while ((try sys.tryAwakeNs()) - t0 < 10 * std.time.ns_per_s) {
+            const ran = try runIn(data, &.{ "network", "list-asks", "api", "--json" }, .{});
+            defer ran.deinit();
+            try ran.expectCode(0);
+            const asks = (try jsonLines(arena, try arena.dupe(u8, ran.out)))[0];
+            if (asks.get("rows").?.array.items.len > 0) break :shown int(asks, "revision");
+        }
+        return error.Timeout;
+    };
+    const fingerprint = repeat("ab", 32);
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "api", fingerprint, "1" }, .operation_under_way, "ravine network answer-ask", "Only one that ended");
+    var revision_buf: [20]u8 = undefined;
+    const answered = try runIn(data, &.{ "network", "answer-ask", "api", fingerprint, "1", "deny", num(&revision_buf, revision) }, .{});
+    defer answered.deinit();
+    try answered.expectCode(0);
+    try support.waitIdle(data);
+    const stop = try runIn(data, &.{ "computers", "stop", "api" }, .{});
+    defer stop.deinit();
+    try stop.expectCode(0);
+    try support.waitIdle(data);
+    mock.mutex.lock();
+    mock.mode = .hold;
+    mock.mutex.unlock();
+    // The line is answered, and its computer is being dropped.
+    _ = (try cl.call(&.{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1) } } })).accepted;
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "1", fingerprint, "1" }, .operation_under_way, "or its computer is being dropped", "Only one that ended");
+    _ = mock.release(.ok);
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();
@@ -1170,7 +1519,42 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
         const ran = try runIn(d, &.{ "extensions", "import", bad }, .{});
         defer ran.deinit();
         try ran.expectCode(1);
-        try expectHolds(ran.err, "badHost at presets.hosts[0]");
+        try testing.expectEqualStrings("ravine: Nothing was imported, manifest_refused. bad.json, line 1 (badHost at presets.hosts[0]): a host is the public name of a server in small letters, such as api.acme.dev: no address, no single word, no * and no port.\n", ran.err);
+    }
+    {
+        // A map beside the manifest is refused before anything is sent, with its line and why.
+        try sys.writeFileAtomic(dir, "maps.json", "{\"v\":1,\"kind\":\"declarative\",\"id\":\"maps\",\"name\":\"Maps\",\"decoders\":[\"calls.rvn\"]}");
+        try sys.writeFileAtomic(dir, "calls.rvn", "reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  when big = last\n  on string model { }\n}\n");
+        var maps_buf: sys.PathBuf = undefined;
+        const maps = try sys.pathZ(&maps_buf, "{s}/maps.json", .{d});
+        const ran = try runIn(d, &.{ "extensions", "import", maps }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try testing.expectEqualStrings("ravine: Nothing was imported, manifest_refused. calls.rvn, line 5: the \"when\" named \"big\" is never used: use it in a rule, or remove it.\n", ran.err);
+        try live.refused("extensions", "import", &.{maps}, .manifest_refused);
+        try live.refused("extensions", "inspect", &.{"maps"}, .unknown_extension);
+        try sys.writeFileAtomic(dir, "calls.rvn", "reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  on string model { }\n}\n");
+        _ = try live.one("extensions", "import", &.{maps});
+        _ = try live.one("extensions", "remove", &.{"maps"});
+    }
+
+    {
+        // A question or a tool's kind no rule of a computer can hold is refused here, not
+        // imported and then refused at every install.
+        const start = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"asks\",\"name\":\"Asks\",\"presets\":{\"hosts\":[\"api.acme.dev\"]},\n\"rules\":[{\"id\":\"a\",\"action\":\"hold\",\n";
+        const cases = [_]struct { []const u8, []const u8 }{
+            .{ start ++ "\"ask\":\"Run \\\"rm\\\"?\",\n\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", "asks.json, line 3 (badText at rules[0].ask): " },
+            .{ start ++ "\"ask\":\"Run it?\",\n\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"" ++ @as([65]u8, @splat('k')) ++ "\"}}}]}", "asks.json, line 4 (badRule at rules[0].when.kind.equals): " },
+        };
+        for (cases) |case| {
+            try sys.writeFileAtomic(dir, "asks.json", case[0]);
+            var asks_buf: sys.PathBuf = undefined;
+            const asks = try sys.pathZ(&asks_buf, "{s}/asks.json", .{d});
+            const ran = try runIn(d, &.{ "extensions", "import", asks }, .{});
+            defer ran.deinit();
+            try ran.expectCode(1);
+            try expectHolds(ran.err, case[1]);
+        }
     }
 
     // inspect shows the grants, line for line, and what an install would add.
@@ -1204,6 +1588,8 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
     try expectLacks(try live.text("network", "list_rules", &.{m}), "acme");
     try testing.expectEqualStrings("api.acme.dev", (try live.one("network", "list_hosts", &.{m})).get("allowed").?.array.items[0].string);
     _ = try live.one("extensions", "enable", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    try refusedSaying(d, &.{ "extensions", "enable", m, "acme", "--digest", digest }, .extension_enabled, "already enabled on this computer", "disable");
     try support.waitIdle(d);
     try expectHolds(try live.text("network", "list_rules", &.{m}), "allow-acme-search");
     _ = try live.one("extensions", "disable", &.{ m, "acme" });
@@ -1409,7 +1795,7 @@ test "ssh-entries pins the host key of a running computer whose helper answers" 
     driver.ssh_info_fn = SshReach.info;
     driver.ssh_alias_fn = SshReach.alias;
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const d = tmp.path();
 
     // Set up and start `api` (id 1); leave `stopped-box` (id 2) stopped. Neither has known_hosts yet.
@@ -2824,6 +3210,363 @@ fn expectTerminalSafe(out: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+/// What a hostile engine puts in every text it sends: a sequence that clears the screen, the C1
+/// control that begins one, and a character that turns the reading direction around.
+const hostile_word = "\x1b[2J\xc2\x9b\u{202e}\u{115f}\u{fe0f}\u{fff0}";
+
+/// The same in a JSON string, which reads as those characters.
+const hostile_json = "\\u001b[2J\\u009b\\u202e\\u115f\\ufe0f\\ufff0";
+
+/// A value of `T` in which every text is `hostile_word`, every list holds one item and every
+/// optional a value; a union is of its case `nth`, counted round.
+fn hostileSample(comptime T: type, out: *T, nth: usize) void {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId) {
+        out.* = fake_history;
+        return;
+    }
+    if (comptime command.text.isText(T)) {
+        out.* = T.init(io.printable.cut(hostile_word, T.capacity)) catch unreachable;
+        return;
+    }
+    if (comptime command.text.isList(T)) {
+        hostileSample(T.Item, &out.items[0], nth);
+        out.len = 1;
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => out.* = nth % 2 == 1,
+        .int => out.* = 7,
+        .@"enum" => |e| switch (e.mode) {
+            .nonexhaustive => out.* = @fromBackingInt(7),
+            .exhaustive => inline for (e.field_names, 0..) |name, i| {
+                if (i == nth % e.field_names.len) out.* = @field(T, name);
+            },
+        },
+        .optional => |o| {
+            var inner: o.child = undefined;
+            hostileSample(o.child, &inner, nth);
+            out.* = inner;
+        },
+        .array => |arr| for (out) |*item| hostileSample(arr.child, item, nth),
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| hostileSample(F, &@field(out.*, name), nth),
+        .@"union" => |u| inline for (u.field_names, 0..) |name, i| {
+            if (i == nth % u.field_names.len) {
+                var payload: @FieldType(T, name) = undefined;
+                hostileSample(@FieldType(T, name), &payload, nth);
+                out.* = @unionInit(T, name, payload);
+            }
+        },
+        else => @compileError("no sample of " ++ @typeName(T)),
+    }
+}
+
+/// The most cases a union in `T` has: a hostile sample of each case is asked for once.
+fn casesIn(comptime T: type) usize {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId or command.text.isText(T)) return 1;
+    if (command.text.isList(T)) return casesIn(T.Item);
+    return switch (@typeInfo(T)) {
+        .optional => |o| casesIn(o.child),
+        .array => |a| casesIn(a.child),
+        .@"struct" => |s| blk: {
+            var most: usize = 1;
+            for (s.field_types) |F| most = @max(most, casesIn(F));
+            break :blk most;
+        },
+        .@"union" => |u| blk: {
+            var most: usize = u.field_names.len;
+            for (u.field_types) |F| most = @max(most, casesIn(F));
+            break :blk most;
+        },
+        else => 1,
+    };
+}
+
+const fake_history: api.HistoryId = @fromBackingInt(0xfa4e);
+
+/// The case the hostile engine answers with now.
+var hostile_case: std.atomic.Value(usize) = .init(0);
+
+/// The JSON a hostile engine gives for the answers that are JSON: every text it holds is
+/// hostile, in the fields the real engine writes.
+fn hostileText(comptime name: []const u8) []const u8 {
+    const w = hostile_json;
+    if (std.mem.eql(u8, name, "extensions_list")) return "{\"extensions\":[{\"id\":\"" ++ w ++ "\",\"origin\":\"" ++ w ++ "\",\"name\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"installations\":[{\"computer\":7,\"enabled\":true}]}],\"store\":{\"refused\":\"" ++ w ++ "\"}}";
+    if (std.mem.eql(u8, name, "extensions_inspect")) return "{\"id\":\"" ++ w ++ "\",\"grants_text\":\"" ++ w ++ "\\n" ++ w ++ "\\n\",\"files\":[{\"name\":\"" ++ w ++ "\"}],\"plan\":{\"computer\":7,\"hosts_to_allow\":[\"" ++ w ++ "\"],\"hosts_to_read\":[\"" ++ w ++ "\"],\"rules_to_add\":[{\"id\":\"" ++ w ++ "\"}]}}";
+    if (std.mem.eql(u8, name, "panels_list")) return "{\"panels\":[{\"extension\":\"" ++ w ++ "\",\"panel\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"refused\":\"" ++ w ++ "\"}]}";
+    if (std.mem.eql(u8, name, "panels_show")) return "{\"id\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"" ++ w ++ "\",\"value\":\"" ++ w ++ "\"}]},{\"kind\":\"table\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"groups\":1,\"truncated\":false},{\"kind\":\"list\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"seen\":1,\"truncated\":false}]}";
+    // Lines of a record: one whose strings are hostile, and one that is no line at all.
+    if (std.mem.eql(u8, name, "record_query") or std.mem.eql(u8, name, "record_opinions")) return "{\"v\":1,\"seq\":1,\"time\":\"" ++ w ++ "\",\"computer\":\"" ++ w ++ "\",\"source\":{\"inside\":\"" ++ w ++ "\"},\"is\":\"report\",\"kind\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"classifier\":\"" ++ w ++ "\",\"opinion\":{\"" ++ w ++ "\":\"" ++ w ++ "\"}}\n" ++ hostile_word ++ "\n";
+    // An export's text: Markdown.
+    return hostile_word ++ "\n";
+}
+
+/// Answers a read as a hostile engine does: `support.FakeEngine.answer_read`.
+fn answerHostile(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+    const nth = hostile_case.load(.acquire);
+    switch (call.*) {
+        inline else => |*actions, group| switch (actions.*) {
+            inline else => |_, action| {
+                const name = @tagName(group) ++ "_" ++ @tagName(action);
+                // `engine.snapshot` is answered with the whole state.
+                if (comptime !@hasField(api.ReadReply, name)) return false;
+                const T = @FieldType(api.ReadReply, name);
+                out.* = .{ .read = @unionInit(api.ReadReply, name, undefined) };
+                const answer = &@field(out.read, name);
+                if (T == api.Chunk) {
+                    answer.* = .{ .index = 0, .count = 1, .bytes = api.ChunkBytes.init(hostileText(name)) catch unreachable };
+                } else if (T == api.RecordLines) {
+                    answer.* = .{ .lines = @FieldType(T, "lines").init(hostileText(name)) catch unreachable, .next_seq = null };
+                } else {
+                    hostileSample(T, answer, nth);
+                    // One page: a page that names a next one is asked for again.
+                    if (@typeInfo(T) == .@"struct" and @hasField(T, "next")) answer.next = null;
+                    if (T == api.ExportResult) switch (answer.*) {
+                        .text => |*chunk| chunk.* = .{ .index = 0, .count = 1, .bytes = api.ChunkBytes.init(hostileText(name)) catch unreachable },
+                        .written => {},
+                    };
+                }
+                return true;
+            },
+        },
+    }
+}
+
+/// Runs `args` on the hostile engine and holds what it prints to no character a terminal takes
+/// as a command; with `shows`, the hostile text is there, escaped, so the answer was printed.
+fn expectSafeRun(data: []const u8, args: []const []const u8, stdin: []const u8, shows: bool) !void {
+    for ([_]bool{ false, true }) |json| {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, args);
+        if (json) try full.append(gpa, "--json");
+        var ends: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&ends));
+        defer sys.close(ends[0]);
+        try sys.writeAll(ends[1], stdin);
+        sys.close(ends[1]);
+        const ran = try runIn(data, full.items, .{ .stdin = ends[0] });
+        defer ran.deinit();
+        errdefer {
+            for (full.items) |word| std.debug.print("{s} ", .{word});
+            std.debug.print("exits {d}\n", .{ran.code});
+        }
+        try expectTerminalSafe(ran.out);
+        try expectTerminalSafe(ran.err);
+        // As JSON escapes it, or as a sentence does, which an error's JSON line holds too.
+        const shown = for ([_][]const u8{ ran.out, ran.err }) |printed| {
+            if (std.mem.indexOf(u8, printed, "x1b[2J") != null or std.mem.indexOf(u8, printed, "\\u001b[2J") != null) break true;
+        } else false;
+        if (shows and !shown) {
+            std.debug.print("does not print the answer\nstdout:\n{s}\nstderr:\n{s}\n", .{ ran.out, ran.err });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "no text of a hostile engine's answer reaches the terminal raw, whatever the action" {
+    var tmp = try support.TmpDir.make("cmd-hostile-engine");
+    defer tmp.remove();
+    const data = tmp.path();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const fake = try support.FakeEngine.start(gpa, data, fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerHostile;
+
+    var raw: usize = 0;
+    inline for (comptime std.enums.values(table.Action)) |action| {
+        const group = comptime @tagName(table.groupOf(action));
+        const s = table.specOf(action);
+        var words: std.ArrayList([]const u8) = .empty;
+        try commandLineOf(a, action, if (s.forms.len == 0) null else s.forms[0], &words);
+        const answer = comptime group ++ "_" ++ table.nameOf(action);
+        if (comptime @hasField(api.ReadReply, answer)) {
+            const T = @FieldType(api.ReadReply, answer);
+            // The manifest comes from standard input: a file named in its place is not there.
+            if (action == .extensions_import) words.items[words.items.len - 1] = "-";
+            const texts = T == api.Chunk or T == api.RecordLines or comptime holdsText(T);
+            for (0..comptime casesIn(T)) |nth| {
+                hostile_case.store(nth, .release);
+                expectSafeRun(data, words.items, "{}", texts) catch |err| switch (err) {
+                    // Each action that prints a text raw is named, not the first alone.
+                    error.TestUnexpectedResult => raw += 1,
+                    else => |e| return e,
+                };
+            }
+        }
+    }
+    hostile_case.store(0, .release);
+
+    // What each accepted call prints, said of a call that prints whatever was accepted.
+    inline for (@typeInfo(api.Accepted).@"union".field_names, 0..) |_, i| {
+        const accepted = try a.create(api.Accepted);
+        hostileSample(api.Accepted, accepted, i);
+        const answers = try a.alloc(support.RequestAnswer, 2);
+        @memset(answers, .{ .reply = .{ .accepted = accepted.* } });
+        fake.mutex.lock();
+        fake.requests = answers;
+        fake.requests_seen = 0;
+        fake.mutex.unlock();
+        try expectSafeRun(data, &.{ "computers", "stop", "7" }, "", false);
+    }
+    try testing.expectEqual(@as(usize, 0), raw);
+}
+
+test "no text a server says over ssh reaches the terminal raw, whatever command asked" {
+    var tmp = try support.TmpDir.make("cmd-hostile-server");
+    defer tmp.remove();
+    const data = tmp.path();
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for ([_][]const u8{ "ravine", "ravine-engine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux" }) |name| try sys.writeFileAtomic(bundle, name, "x");
+    try sys.writeFileAtomic(data, "tools.toml", recipe_source);
+    const lock = try makeTestLockText(recipe_source);
+    defer gpa.free(lock);
+    try sys.writeFileAtomic(data, "tools.lock.json", lock);
+    var file_buf: sys.PathBuf = undefined;
+    var lock_buf: sys.PathBuf = undefined;
+    for ([_][]const []const u8{
+        &.{ "recipe", "add", "tools", try tmp.sub(&file_buf, "tools.toml"), "--lock", try tmp.sub(&lock_buf, "tools.lock.json"), "--yes" },
+        &.{ "server", "add", "devbox", "me@devbox" },
+    }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+    }
+    // It answers everything it is asked with every line some command reads, each with the hostile
+    // text where the command may show it, and ends well, or not.
+    const w = "\\033[2J\\302\\233\\342\\200\\256";
+    const says = "printf 'Linux " ++ w ++ "\\nravine-ssh-entries 1\\n3 " ++ w ++ " ravine -\\nRAVINE_CHECK_BEGIN\\nos=Linux\\narch=x86_64\\ndistro=" ++ w ++ "\\nhome=/home/" ++ w ++
+        "\\ndata_dir=/d/" ++ w ++ "\\nkvm_state=ok\\nkvm_detail=" ++ w ++ "\\ncow_state=ok\\ncow_detail=" ++ w ++ "\\nlinger_state=on\\nravine_path=/" ++ w ++ "\\nravine_version=ravine 9.9.9" ++ w ++
+        ", protocol 9\\nservice_active=yes\\nlib_exists=yes\\nRAVINE_CHECK_END\\nRAVINE_READY\\nRAVINE_STREAM\\nRAVINE_HASH_MISMATCH " ++ w ++ "\\nRAVINE_ERR " ++ w ++ "\\nDATA=/d/" ++ w ++ "\\n" ++ w ++ "\\n'\nexit ";
+    for ([_][]const u8{ "0", "1", "2" }, 0..) |code, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const body = try std.mem.concat(gpa, u8, &.{ says, code });
+        defer gpa.free(body);
+        const ssh = try io.remote.writeFakeSsh(data, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), body, &ssh_buf);
+        for ([_]struct { args: []const []const u8, shows: bool }{
+            .{ .args = &.{ "store", "status", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "store", "grow", "80", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "recipe", "build", "tools", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "computers", "setup", "new", "open", "--recipe", "tools", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "server", "check", "me@devbox" }, .shows = false },
+            .{ .args = &.{ "server", "status" }, .shows = false },
+            .{ .args = &.{ "server", "sync-ssh" }, .shows = false },
+            .{ .args = &.{ "server", "setup", "other", "me@other", "--bundle", bundle }, .shows = false },
+            .{ .args = &.{ "server", "update", "devbox", "--bundle", bundle }, .shows = false },
+            .{ .args = &.{ "computers", "list" }, .shows = false },
+            .{ .args = &.{ "computers", "list", "--server", "devbox" }, .shows = false },
+        }) |case| {
+            const ran = try runIn(data, case.args, .{ .ssh = ssh });
+            defer ran.deinit();
+            errdefer std.debug.print("{s} {s}, the server exiting {s}\n", .{ case.args[0], case.args[1], code });
+            try expectTerminalSafe(ran.out);
+            try expectTerminalSafe(ran.err);
+            if (case.shows) try expectHolds(ran.out, "\\x1b[2J");
+        }
+    }
+}
+
+test "an import no longer waited for says so, with --json as a line of JSON" {
+    var tmp = try support.TmpDir.make("cmd-import-left");
+    defer tmp.remove();
+    try sys.writeFileAtomic(tmp.path(), "notes.txt", "x");
+    var file_buf: sys.PathBuf = undefined;
+    const file = try tmp.sub(&file_buf, "notes.txt");
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{});
+    defer fake.stop();
+    const taken: support.RequestAnswer = .{ .reply = .{ .accepted = .{ .op = @fromBackingInt(4) } } };
+    fake.answerRequests(&.{ taken, taken });
+    // Asked to stop from the start, as by Ctrl-C while it waits.
+    const stop: std.atomic.Value(bool) = .init(true);
+    const text = try runIn(tmp.path(), &.{ "computers", "import", "7", file }, .{ .stop = &stop });
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectHolds(text.err, "Stopped waiting. The copy goes on in the engine");
+    const json = try runIn(tmp.path(), &.{ "computers", "import", "7", file, "--json" }, .{ .stop = &stop });
+    defer json.deinit();
+    try json.expectCode(0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const said = try jsonLines(arena_state.allocator(), json.err);
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("not_waited_for", str(said[0], "warning"));
+}
+
+test "no text of a state, an event or an import's line is printed raw, whatever it holds" {
+    // The client takes no state whose texts break the engine's rules: this holds the printers to
+    // it all the same, on values nothing checked.
+    const Projection = engine.core.projection.Projection;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const state = try gpa.create(Projection);
+    defer gpa.destroy(state);
+    for (0..comptime casesIn(Projection)) |nth| {
+        hostileSample(Projection, state, nth);
+        try command.text.writeFields(gpa, &aw.writer, Projection, state);
+        try command.jsonl.followState(&aw.writer, state);
+        try expectTerminalSafe(aw.written());
+        try expectHolds(aw.written(), "\\x1b[2J");
+        aw.clearRetainingCapacity();
+    }
+    const record = try gpa.create(api.EventRecord);
+    defer gpa.destroy(record);
+    for (0..comptime casesIn(api.EventRecord)) |nth| {
+        hostileSample(api.EventRecord, record, nth);
+        try command.text.writeEvent(&aw.writer, record);
+        try command.jsonl.followEvent(&aw.writer, record);
+        try expectTerminalSafe(aw.written());
+        aw.clearRetainingCapacity();
+    }
+    for (0..comptime casesIn(api.FilesImported)) |nth| {
+        var line: api.FilesImported = undefined;
+        hostileSample(api.FilesImported, &line, nth);
+        try command.text.writeImported(&aw.writer, &line);
+        try command.text.writeImportFailed(&aw.writer, &line);
+        try command.jsonl.line(&aw.writer, api.FilesImported, &line);
+        try expectTerminalSafe(aw.written());
+        aw.clearRetainingCapacity();
+    }
+}
+
+/// Whether a `T` holds a text at any depth.
+fn holdsText(comptime T: type) bool {
+    @setEvalBranchQuota(1_000_000);
+    if (T == api.HistoryId) return false;
+    if (command.text.isText(T)) return true;
+    if (command.text.isList(T)) return holdsText(T.Item);
+    return switch (@typeInfo(T)) {
+        .optional => |o| holdsText(o.child),
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (holdsText(F)) break true;
+        } else false,
+        .@"union" => |u| for (u.field_types) |F| {
+            if (holdsText(F)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+test "the characters the tests take for unseen are those the command escapes, over all of Unicode" {
+    var cp: u21 = 0x20;
+    while (cp <= 0x10ffff) : (cp += 1) {
+        if (cp >= 0xd800 and cp <= 0xdfff) continue;
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(cp, &buf);
+        const shown = support.unsafeForTerminal(buf[0..len]) == null;
+        if (shown == io.printable.isShown(cp)) continue;
+        std.debug.print("U+{X:0>4} is {s} to the tests alone\n", .{ cp, if (shown) "shown" else "unseen" });
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "a closed standard input is never the engine's socket, and --value-fd is checked before anything is asked" {
     var e: WithReceipts = .{ .tmp = undefined };
     try e.start("cmd-fds");
@@ -3687,7 +4430,7 @@ test "B15: ravine record opinions reads matcher opinions in text and JSONL witho
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var manifest = try Manifest.load();
     defer manifest.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -4265,6 +5008,154 @@ test "fleet-multiplexes-local-and-remote-hosts-by-name-dot-host: a bare name is 
     stopped = true;
     try fleet.stop();
     try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+test "a port opened on a registered server is said to be there, by its name, and never at an address of this Mac" {
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api.devbox", "open" }, &.{ "computers", "start", "api.devbox" } }) |args| {
+        (try fleet.ran(args, 0)).deinit();
+        try support.waitIdle(fleet.remote.path());
+    }
+    // Each names the server, where the port is, and gives no address that names this Mac.
+    for ([_][]const []const u8{
+        &.{ "ports", "open", "api.devbox", "3000" },
+        &.{ "ports", "open", "api.devbox", "0", "preview" },
+        &.{ "ports", "grant", "api.devbox", "5000-5010" },
+        &.{ "ports", "list", "--server", "devbox" },
+        &.{ "ports", "list", "api.devbox" },
+    }) |args| {
+        const ran = try fleet.ran(args, 0);
+        defer ran.deinit();
+        try expectHolds(ran.out, "the server devbox");
+        try expectLacks(ran.out, "localhost");
+        try expectLacks(ran.out, "your Mac");
+        try support.waitIdle(fleet.remote.path());
+    }
+    // The same port of this machine keeps its address.
+    for ([_][]const []const u8{ &.{ "computers", "setup", "here", "open" }, &.{ "computers", "start", "here" }, &.{ "ports", "open", "here", "3000" } }) |args| {
+        (try fleet.ran(args, 0)).deinit();
+        try support.waitIdle(fleet.local.path());
+    }
+    const listed = try fleet.ran(&.{ "ports", "list", "--server", "local" }, 0);
+    defer listed.deinit();
+    try expectHolds(listed.out, "at http://3000.c1.localhost:");
+    stopped = true;
+    try fleet.stop();
+}
+
+/// Holds each command `said` gives, `ravine <group> <action>` and its words up to the end of
+/// them, to naming the server `devbox`; returns how many it gives.
+fn commandsForServer(said: []const u8) !usize {
+    var given: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, said, at, "ravine ")) |start| {
+        at = start + "ravine ".len;
+        var words = std.mem.tokenizeAny(u8, said[at..], " \n`.,:;");
+        const group = words.next() orelse continue;
+        const name = words.next() orelse continue;
+        const known = for (std.enums.values(table.Action)) |a| {
+            if (std.mem.eql(u8, group, @tagName(table.groupOf(a))) and command.parse.sameName(name, table.nameOf(a))) break true;
+        } else false;
+        if (!known) continue;
+        given += 1;
+        var end = said.len;
+        for ([_][]const u8{ "\n", "`", ". ", ", ", ": ", "; " }) |stop| end = @min(end, std.mem.indexOfPos(u8, said, at, stop) orelse said.len);
+        if (std.mem.indexOf(u8, said[start..end], " --server devbox") != null) continue;
+        std.debug.print("names no server: {s}\n", .{said[start..end]});
+        return error.TestUnexpectedResult;
+    }
+    return given;
+}
+
+test "every command given for a computer of a registered server names that server" {
+    // What a refused call says, for every action and every code.
+    var refusals: usize = 0;
+    for (std.enums.values(table.Action)) |action| for (std.enums.values(api.ErrorCode)) |code| {
+        for ([_]?[]const u8{ "devbox", null }) |server| {
+            var buf: [2048]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try command.failure.writeRefusal(&w, code, action, .{ .server = server });
+            try expectLacks(w.buffered(), "{");
+            if (server == null) try expectLacks(w.buffered(), "--server") else refusals += try commandsForServer(w.buffered());
+        }
+    };
+    try testing.expect(refusals > 0);
+    // What an accepted call says.
+    var accepted_commands: usize = 0;
+    inline for (@typeInfo(api.Accepted).@"union".field_names, 0..) |_, i| {
+        const accepted = try gpa.create(api.Accepted);
+        defer gpa.destroy(accepted);
+        hostileSample(api.Accepted, accepted, i);
+        var said: std.Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        try command.text.writeAccepted(&said.writer, accepted, .{ .server = "devbox" });
+        accepted_commands += try commandsForServer(said.written());
+    }
+    try testing.expect(accepted_commands > 0);
+    // What a receipt that lists a part of its facts says, however it was asked for.
+    const receipt = try gpa.create(api.Receipt);
+    defer gpa.destroy(receipt);
+    hostileSample(api.Receipt, receipt, 0);
+    receipt.omitted_facts = 7;
+    for ([_]api.ReceiptGet{
+        .{ .by_id = @fromBackingInt(7) },
+        .{ .between = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2) } },
+    }) |target| {
+        var said: std.Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        try command.text.writeReceipt(&said.writer, receipt, &target, 80, .{ .server = "devbox" });
+        try testing.expectEqual(@as(usize, 1), try commandsForServer(said.written()));
+    }
+
+    // On two engines, each with a limited computer 1: the commands an attach on the server gives
+    // change the server's computer, and leave this machine's as it is.
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    for ([_][]const u8{ "here", "api.devbox" }) |name| {
+        (try fleet.ran(&.{ "computers", "setup", name, "limited" }, 0)).deinit();
+        try support.waitIdle(fleet.local.path());
+        try support.waitIdle(fleet.remote.path());
+    }
+    (try fleet.ran(&.{ "computers", "start", "api.devbox" }, 0)).deinit();
+    try support.waitIdle(fleet.remote.path());
+    const added = try runProgram(&.{ "--data", fleet.remote.path(), "secrets", "add", "tok", "--host", "api.example.com", "--value-stdin" }, "cafe-4711-value");
+    defer added.deinit();
+    try added.expectCode(0);
+    try support.waitIdle(fleet.remote.path());
+    const attached = try fleet.ran(&.{ "secrets", "attach", "1", "api.devbox", "TOK" }, 0);
+    defer attached.deinit();
+    try support.waitIdle(fleet.remote.path());
+    try testing.expectEqual(@as(usize, 2), try commandsForServer(attached.err));
+    var parts = std.mem.splitScalar(u8, attached.err, '`');
+    _ = parts.next();
+    while (parts.next()) |said| : (_ = parts.next()) {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(gpa);
+        var it = std.mem.tokenizeScalar(u8, said, ' ');
+        try testing.expectEqualStrings("ravine", it.next().?);
+        while (it.next()) |word| try words.append(gpa, word);
+        (try fleet.ran(words.items, 0)).deinit();
+        try support.waitIdle(fleet.remote.path());
+    }
+    for ([_]struct { []const u8, bool }{ .{ "api.devbox", true }, .{ "here", false } }) |case| {
+        const hosts = try fleet.ran(&.{ "network", "list-hosts", case[0] }, 0);
+        defer hosts.deinit();
+        if (case[1]) try expectHolds(hosts.out, "api.example.com") else try expectLacks(hosts.out, "api.example.com");
+    }
+
+    // What an import says to run next.
+    var file_buf: sys.PathBuf = undefined;
+    try sys.writeFileAtomic(fleet.local.path(), "acme.json", acme_manifest);
+    const imported = try fleet.ran(&.{ "extensions", "import", try fleet.local.sub(&file_buf, "acme.json"), "--server", "devbox" }, 0);
+    defer imported.deinit();
+    try testing.expectEqual(@as(usize, 2), try commandsForServer(imported.out));
+    stopped = true;
+    try fleet.stop();
 }
 
 test "a list of hosts that does not read fails a command that needs it before anything is printed, and one that names this machine is carried out" {
@@ -4926,6 +5817,7 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-package: a recipe that 
     try taken.expectCode(1);
     try testing.expectEqualStrings("", taken.out);
     try expectHolds(taken.err, "invalid_input");
+    try expectHolds(taken.err, "already has the name web: give another.");
     try testing.expectEqualStrings("web", try computerNames(arena, data.path()));
     try data.expectNoClaim();
 
@@ -5006,6 +5898,8 @@ test "computers setup --recipe on a registered host sends the recipe and its loc
     try expectHolds(ran.out, "Found cached recipe disk ");
     try expectHolds(ran.out, "Recipe tools is ready: its disk is kept.\n");
     try expectHolds(ran.out, "Computer 1 is made from recipe tools, and may reach github.com.\n");
+    // The server's own `ravine` knows no name of it: this one says where its commands go.
+    try expectHolds(ran.err, "a ravine command it gives is run here with --server devbox.");
 
     const sessions = try readFile(ssh_dir.path(), "sessions");
     defer gpa.free(sessions);
@@ -5285,8 +6179,11 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_PAYLOAD");
 
     // Fake tools on server PATH: systemctl, uname (Linux x86_64), stat (btrfs CoW), loginctl, sha256sum.
-    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n");
+    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n");
     defer gpa.free(sc);
+    // A Mac has none, and nothing holds a lock here.
+    const fl = try writeExe(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n");
+    defer gpa.free(fl);
     const un = try writeExe(fake_bin, "uname", "#!/bin/sh\nif [ \"$1\" = -s ]; then echo Linux; elif [ \"$1\" = -m ]; then echo x86_64; else echo 'Linux x86_64'; fi\n");
     defer gpa.free(un);
     const st = try writeExe(fake_bin, "stat", "#!/bin/sh\nif [ \"$1\" = -f ] && [ \"$2\" = -c ]; then echo btrfs; exit 0; fi\nexec /usr/bin/stat \"$@\"\n");
@@ -5442,17 +6339,17 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     var local_home_buf: sys.PathBuf = undefined;
     const local_home = try tmp.sub(&local_home_buf, "local-home");
     try sys.mkdirPrivate(local_home);
-    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
+    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/lib/ravine/0.0.0", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
     for (local_sub) |sub| {
         try sys.mkdirPrivate(try sys.pathZ(&lib_check_buf, "{s}/{s}", .{ local_home, sub }));
     }
-    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine", .{local_home}), "ravine", "bin");
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0", .{local_home}), "ravine-engine", "bin");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user", .{local_home}), "ravine-engine.service", "[Unit]\n");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/share/ravine", .{local_home}), "sentinel", "keep-local\n");
     var bin_link_buf: sys.PathBuf = undefined;
     const bin_link = try sys.pathZ(&bin_link_buf, "{s}/.local/bin/ravine", .{local_home});
     var bin_target_buf: sys.PathBuf = undefined;
-    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/ravine", .{local_home});
+    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/0.0.0/ravine", .{local_home});
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(bin_target.ptr, bin_link.ptr));
 
     const uninst_local = try runProgramWithHome(local_home, &.{ "server", "uninstall", "--local" });

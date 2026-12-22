@@ -252,6 +252,10 @@ pub fn Body(comptime Sink: type) type {
             switch (self.framing) {
                 .json => self.endDocument(),
                 .events => {
+                    // The mark that ends a stream is no document, and is whole without the empty line
+                    // that ends an event.
+                    const marked = !self.started and std.mem.eql(u8, self.early[0..self.early_len], "[DONE]");
+                    if (marked) self.early_len = 0;
                     if (self.started or self.early_len > 0) {
                         self.early_len = 0;
                         self.started = true;

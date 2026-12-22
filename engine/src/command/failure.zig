@@ -5,15 +5,39 @@
 const std = @import("std");
 const engine = @import("engine");
 const client_mod = @import("client");
+const extensions = @import("extensions");
+const printable = @import("io").printable;
 const parse = @import("parse.zig");
 const table = @import("table.zig");
+const text = @import("text.zig");
 
 const api = engine.api;
 const Exit = table.Exit;
 
+/// An extension that was not imported: the refusal, and the file, the line and the reason in
+/// words when this build knows them.
+pub const ManifestRefused = struct {
+    refusal: api.ImportRefusal,
+    said_buf: [extensions.refusal.text_max]u8 = undefined,
+    said_len: u16 = 0,
+
+    /// `refused`, of the manifest file called `name`, or of standard input when it is empty.
+    pub fn of(refusal: api.ImportRefusal, refused: *const extensions.refusal.Refused, name: []const u8) ManifestRefused {
+        var r: ManifestRefused = .{ .refusal = refusal };
+        r.said_len = @intCast(refused.text(&r.said_buf, name).len);
+        return r;
+    }
+
+    pub fn said(r: *const ManifestRefused) []const u8 {
+        return r.said_buf[0..r.said_len];
+    }
+};
+
 pub const Failure = union(enum) {
     /// The engine refused, with its named error.
     refused: api.ErrorCode,
+    /// The engine refused, and the command saw what is in the way.
+    in_the_way: InTheWay,
     engine_unreachable,
     version_unsupported,
     unauthenticated,
@@ -48,8 +72,9 @@ pub const Failure = union(enum) {
     /// The process could not be kept from writing a core file, which would hold what it reads:
     /// a secret's value. It does nothing then.
     core_dumps_on,
-    /// The engine refused an extension's manifest: why, and where in it.
-    manifest_refused: api.ImportRefusal,
+    /// The engine refused an extension's manifest, or this command refused a file it names before
+    /// sending it.
+    manifest_refused: ManifestRefused,
     /// The manifest to import could not be read.
     manifest_unreadable,
     /// An install or an enable was asked with no `--digest`: the grants and their digest were
@@ -62,6 +87,9 @@ pub const Failure = union(enum) {
     unknown_host,
     /// The registered host the action goes to does not answer over ssh, or runs no engine.
     host_unreachable,
+    /// A registered server stayed connected and did not end what it was asked in its time: it may
+    /// go on with it.
+    server_stopped,
     /// The list of hosts, `hosts.json` of the data directory, is no list this command reads.
     hosts_unreadable,
     /// The action reads or writes a path of the machine its engine runs on, and was asked of
@@ -182,6 +210,17 @@ pub const RecipeFailure = enum {
     }
 };
 
+/// Whether what a registered server's own `ravine` said of a setup from a recipe came before `f`.
+pub fn saidOnServer(f: Failure) bool {
+    return switch (f) {
+        .recipe => |r| switch (r) {
+            .recipe_host_setup_refused, .recipe_host_setup_failed => true,
+            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved => false,
+        },
+        .refused, .in_the_way, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .usage, .secret_value_empty, .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on, .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed, .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => false,
+    };
+}
+
 /// The failure an import's line tells, when it tells one.
 pub fn importCode(line: *const api.FilesImported) api.ErrorCode {
     return switch (line.outcome) {
@@ -209,14 +248,15 @@ pub fn fromClient(err: client_mod.Error) Failure {
 pub fn nameOf(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| @tagName(code),
+        .in_the_way => @tagName(api.ErrorCode.invalid_input),
         .usage => |*u| if (u.refusal()) |code| @tagName(code) else "usage",
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => @tagName(f),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => @tagName(f),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => @tagName(f),
-        .manifest_refused => |r| @tagName(r.code),
+        .manifest_refused => |*r| @tagName(r.refusal.code),
         .manifest_unreadable, .digest_not_given => @tagName(f),
         .import_failed => |*line| @tagName(importCode(line)),
-        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => @tagName(f),
+        .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => @tagName(f),
         .recipe => |r| @tagName(r),
     };
 }
@@ -244,24 +284,168 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
 pub fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => |code| exitOfCode(code),
+        .in_the_way => exitOfCode(.invalid_input),
         .usage => |*u| if (u.refusal()) |code| exitOfCode(code) else .failed,
         .engine_unreachable => .engine_unreachable,
         .check_failed => .refused,
         .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long => .failed,
         .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty, .secret_value_too_long => .failed,
         .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .core_dumps_on => .failed,
-        .manifest_refused => |r| exitOfCode(r.code),
+        .manifest_refused => |*r| exitOfCode(r.refusal.code),
         .manifest_unreadable => .failed,
         .digest_not_given => .refused,
         .import_failed => |*line| exitOfCode(importCode(line)),
         .unknown_host, .path_on_another_host => .refused,
-        .host_unreachable => .engine_unreachable,
+        .host_unreachable, .server_stopped => .engine_unreachable,
         .hosts_unreadable => .failed,
         .recipe => |r| r.exit(),
     };
 }
 
-/// What a refusal of the engine means, in a sentence.
+/// What the engine holds that a call it refused as `invalid_input` cannot be beside.
+pub const InTheWay = union(enum) {
+    /// A computer has the name asked for.
+    name: struct { computer: api.ComputerId, state: api.ComputerState, name: api.ComputerName },
+    /// The secret is attached to the computer already, under this variable.
+    attached: api.AttachmentRow,
+    /// Another secret is under the variable asked for on the computer.
+    variable: api.AttachmentRow,
+    /// The computer has another rule of the id asked for.
+    rule: struct { computer: api.ComputerId, id: api.RuleId },
+
+    pub fn write(self: *const InTheWay, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self.*) {
+            .name => |*n| {
+                try w.print("Computer {d}, which is {s}, already has the name ", .{ @backingInt(n.computer), switch (n.state) {
+                    .setting_up => "being set up",
+                    .not_observed => "not observed",
+                    .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring => @tagName(n.state),
+                } });
+                try printable.writeEscaped(w, n.name.slice());
+                try w.writeAll(": give another.");
+            },
+            .attached => |*a| {
+                try w.print("The secret is attached to computer {d} already, under ", .{@backingInt(a.computer)});
+                try printable.writeEscaped(w, a.env_var.slice());
+                try w.writeAll(".");
+            },
+            .variable => |*a| {
+                try w.print("Secret {d} is under ", .{@backingInt(a.secret)});
+                try printable.writeEscaped(w, a.env_var.slice());
+                try w.print(" on computer {d} already: give another variable, or detach that secret first.", .{@backingInt(a.computer)});
+            },
+            .rule => |*r| {
+                try w.print("Computer {d} already has another rule of the id ", .{@backingInt(r.computer)});
+                try printable.writeEscaped(w, r.id.slice());
+                try w.writeAll(": give another id, or remove that rule first.");
+            },
+        }
+    }
+};
+
+/// The words of a call for the codes it shares with others: null where `aboutCode` says it all.
+const Words = std.EnumArray(api.ErrorCode, ?[]const u8);
+
+fn words(comptime own: std.enums.EnumFieldStruct(api.ErrorCode, ?[]const u8, @as(?[]const u8, null))) Words {
+    return .initDefault(@as(?[]const u8, null), own);
+}
+
+const no_such_checkpoint = "The computer has no checkpoint of this id. ravine checkpoints list{server} prints those it has.";
+const not_taken = "The engine does not take this call as it is. ";
+const might_show_a_secret = "The engine does not print this: it might show a secret's value.";
+
+/// What a code several calls share means for some of them, and what to do next: each is true of
+/// every cause the engine has to refuse that call with that code. A cause its state can show is
+/// `InTheWay`'s to name. `{server}` stands after each command given, for the flag that names the
+/// server the call went to (`writeRefusal`). The engine also refuses a text that holds a secret's value, which is
+/// never said nor hinted at: it would tell whoever asks that a guess is right.
+const own_words: std.EnumArray(table.Action, Words) = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk .initDefault(words(.{}), .{
+        .network_answer_ask = words(.{
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks{server}, and answer it with the line and the revision printed there.",
+            .invalid_input = "This answer adds a rule, and one of the computer's rules decides the request already: allow it once, or deny it.",
+            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks{server} shows which.",
+        }),
+        .network_dismiss_ask = words(.{
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks{server}.",
+            .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask{server}.",
+        }),
+        .links_approve = words(.{
+            .expired = "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
+        }),
+        .checkpoints_restore = words(.{ .unknown_checkpoint = no_such_checkpoint }),
+        .checkpoints_fork = words(.{
+            .unknown_checkpoint = no_such_checkpoint,
+            .invalid_input = not_taken ++ "Check the name given.",
+        }),
+        .checkpoints_diff = words(.{
+            .unknown_checkpoint = no_such_checkpoint,
+            .not_allowed = might_show_a_secret,
+        }),
+        .computers_setup = words(.{ .invalid_input = not_taken ++ "Check the name, and the paths of an import." }),
+        .secrets_attach = words(.{
+            .invalid_input = not_taken ++ "Check the variable given.",
+        }),
+        .secrets_detach = words(.{
+            .invalid_input = "The secret is not attached to this computer.",
+        }),
+        .secrets_add = words(.{
+            .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of at least 8 bytes.",
+        }),
+        .network_add_rule = words(.{
+            .invalid_input = not_taken ++ "Check the id, the host and the values given.",
+        }),
+        .engine_stop = words(.{
+            .operation_under_way = "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
+            .computer_running = "A computer is not stopped: stop it first, or stop the engine alone with --force, which leaves computers running.",
+        }),
+        .secrets_delete = words(.{
+            .operation_under_way = "The secret is being attached to a computer, detached from one or deleted: wait until that ends.",
+        }),
+        .ports_close = words(.{
+            .operation_under_way = "The port is being opened or closed, or an operation is under way on its computer: wait until that ends.",
+        }),
+        .extensions_enable = words(.{
+            .extension_enabled = "The extension is already enabled on this computer.",
+        }),
+        .receipts_export = words(.{
+            .not_allowed = "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
+        }),
+        .network_list_hosts = words(.{ .not_allowed = might_show_a_secret }),
+        .network_list_rules = words(.{ .not_allowed = might_show_a_secret }),
+        .network_list_asks = words(.{ .not_allowed = might_show_a_secret }),
+        .links_list_pending = words(.{ .not_allowed = might_show_a_secret }),
+        .record_query = words(.{ .not_allowed = might_show_a_secret }),
+        .record_opinions = words(.{ .not_allowed = might_show_a_secret }),
+        .receipts_list = words(.{ .not_allowed = might_show_a_secret }),
+        .receipts_get = words(.{ .not_allowed = might_show_a_secret }),
+        .panels_show = words(.{ .not_allowed = might_show_a_secret }),
+    });
+};
+
+/// Writes what a refusal of the engine of `on` means for the call it refused, in a sentence: the
+/// call's own words, or `aboutCode` for a call whose refusal says no more than the code. Each
+/// command the words give is one for that engine.
+pub fn writeRefusal(w: *std.Io.Writer, code: api.ErrorCode, action: table.Action, on: text.Machine) std.Io.Writer.Error!void {
+    const own = own_words.getPtrConst(action).get(code) orelse return w.writeAll(aboutCode(code));
+    var parts = std.mem.splitSequence(u8, own, "{server}");
+    try w.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try w.print("{f}", .{on.flag()});
+        try w.writeAll(part);
+    }
+}
+
+/// Whether the engine refused the call's input beside what it holds: `InTheWay` may say what.
+pub fn isInvalidInput(code: api.ErrorCode) bool {
+    return switch (code) {
+        .invalid_input => true,
+        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
+    };
+}
+
+/// What a refusal of the engine means whatever the call, in a sentence.
 pub fn aboutCode(code: api.ErrorCode) []const u8 {
     return switch (code) {
         .engine_unreachable => "No engine answers on the data directory's socket.",
@@ -275,20 +459,20 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .table_full => "A table of the engine is full.",
         .record_behind => "The record has not caught up with the engine yet.",
         .outcome_unknown => "The call was sent, and whether it was carried out is unknown. Look before you send it again.",
-        .not_allowed => "The engine does not allow this: a call from inside a computer, or an export inside the engine's data, through a link, or over a directory that holds more than an earlier bundle.",
+        .not_allowed => "The engine does not allow this: a call from inside a computer, a text that might show a secret's value, or an export inside the engine's data, through a link, or over a directory that holds more than an earlier bundle.",
         .disk_too_small => "The disk has too little room for this.",
-        .unknown_computer => "No computer has this id.",
+        .unknown_computer => "No computer has this id or this name.",
         .invalid_state => "The computer is not in a state this action applies to.",
-        .operation_under_way => "An operation is already under way on this computer.",
+        .operation_under_way => "An operation is already under way on what the call names: wait until it ends.",
         .computer_running => "The computer is running: stop it first.",
         .invalid_host => "This is not a host the engine takes.",
         .duplicate_secret_name => "A secret already has this name.",
         .empty_hosts => "A secret needs at least one host.",
         .unknown_secret => "No secret has this id.",
-        .unknown_checkpoint => "No checkpoint has this id where it is named: the checkpoint a receipt ends at is the computer's own, and the one it starts from is the computer's or one of a computer it was forked from, at or before the checkpoint of the fork.",
+        .unknown_checkpoint => "No checkpoint has this id where it is named. For a receipt, the checkpoint a receipt ends at is the computer's own, and the one it starts from is the computer's or one of a computer it was forked from, at or before the checkpoint of the fork.",
         .unknown_link => "No link waits with this id.",
         .port_busy => "The port is already in use.",
-        .expired => "The link waited too long and has expired.",
+        .expired => "What the call names is out of date: a link that waited too long, or a held request that changed since it was shown.",
         .unknown_port => "No port has this id.",
         .not_supported_in_mvp => "This is not available yet.",
         .unknown_receipt => "No receipt has this id.",
@@ -299,7 +483,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .changed_since_shown => "The extension's manifest is not the one whose grants were shown: nothing changed. Look at its grants again and confirm their digest.",
         .unknown_extension => "No extension has this id.",
         .shipped_with_ravine => "This extension ships with Ravine: it is never removed, and its id is never another's.",
-        .extension_enabled => "The extension is enabled on a computer, or a change of it is under way there: disable it first.",
+        .extension_enabled => "The extension is enabled on a computer, or a change of it is under way there: disable it there first.",
         .manifest_refused => "The engine refused the extension's manifest.",
         .already_imported => "An extension of this id is already imported.",
         .extension_installed => "The extension is already installed on this computer: enable it instead.",
@@ -326,11 +510,12 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
 pub fn about(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| aboutCode(code),
+        .in_the_way => aboutCode(.invalid_input),
         .engine_unreachable => "No engine answers on the data directory's socket. Start ravine-engine, or give --data.",
         .version_unsupported => "The engine speaks no protocol version this command speaks.",
         .unauthenticated => "The socket's other end is not an engine of your user: nothing was sent to it.",
         .outcome_unknown => "The call was sent and the engine went away before it answered: it may or may not have been carried out. Look before you send it again.",
-        .protocol_violation => "The engine sent something protocol 3 does not allow.",
+        .protocol_violation => "The engine sent something the protocol does not allow.",
         .history_changed => "The engine was rebuilt with a new history while the command ran: nothing was read or carried out there. Run the command again.",
         .socket_path_too_long => "The data directory's path is too long for its socket.",
         .out_of_memory => "The command ran out of memory.",
@@ -346,11 +531,12 @@ pub fn about(f: Failure) []const u8 {
         .clock_failed => "The clock could not be read.",
         .check_failed => "A line of the record is damaged: it does not hold together with the line before it. first_bad_seq is its number.",
         .core_dumps_on => "Core files could not be turned off, and a core file would hold what the command reads: nothing was done.",
-        .manifest_refused => |r| aboutCode(r.code),
+        .manifest_refused => |*r| aboutCode(r.refusal.code),
         .manifest_unreadable => "The manifest could not be read.",
         .digest_not_given => "Nothing changed: run it again with --digest and the digest printed above, to confirm the grants it shows.",
         .import_failed => |*line| aboutCode(importCode(line)),
         .unknown_host => "No host is registered under this name. ravine host list shows the hosts, and ravine host add registers one.",
+        .server_stopped => "The server stopped answering, and is waited for no longer: it may go on with what it was asked. See what is there before you run this again.",
         .host_unreachable => "The host does not answer over ssh, or no engine runs there. ravine host status says which hosts answer.",
         .hosts_unreadable => "The list of hosts, hosts.json in the data directory, could not be read as a list of hosts: nothing was done, and the file is left as it is.",
         .path_on_another_host => "This action reads or writes a path on the machine its engine runs on, and another machine's engine would read it as a path of its own: run it on that host.",

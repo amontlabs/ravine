@@ -62,6 +62,39 @@ pub fn writeQuoted(w: *Writer, text: []const u8) Error!void {
 /// The fewest columns a row is given: below it, rows are cut at this width all the same.
 pub const width_min = 40;
 
+/// How text that another machine, or a computer, wrote is passed on: as lines of text, or as
+/// lines of JSON.
+pub const Lines = enum { text, json };
+
+/// Writes the lines of `bytes`, which another machine or a computer wrote, with every character
+/// that must not reach a terminal escaped: as `writeEscaped` writes it, or in JSON as `\uXXXX`,
+/// which means the same character there. Newlines stay, and the tabs of a text.
+pub fn writeLines(w: *Writer, bytes: []const u8, form: Lines) Error!void {
+    switch (form) {
+        .json => return printable.writeSafeJson(w, bytes),
+        .text => {},
+    }
+    var rest = bytes;
+    while (std.mem.indexOfAny(u8, rest, "\n\t")) |at| {
+        try writeEscaped(w, rest[0..at]);
+        try w.writeByte(rest[at]);
+        rest = rest[at + 1 ..];
+    }
+    try writeEscaped(w, rest);
+}
+
+/// How many bytes at the end of `bytes` begin a character whose other bytes are still to come.
+pub fn unfinished(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= 3 and back <= bytes.len) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b & 0xc0 == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (len > back) back else 0;
+    }
+    return 0;
+}
+
 /// Writes `content` in rows at most `width` columns wide: the first after `first`, the others
 /// after `next`, each prefix as wide as the other. `content` is text already escaped, with no
 /// newline.
@@ -208,13 +241,68 @@ pub fn writeFields(gpa: std.mem.Allocator, w: *Writer, comptime T: type, v: *con
     }
 }
 
+/// The bytes a cell is made of, and the columns a terminal shows it in.
+const Cell = struct { len: usize, shown: usize };
+
+/// The characters a terminal shows in two columns (`East_Asian_Width` wide and full width, the
+/// emoji among them), by their ranges.
+const wide = [_][2]u21{
+    .{ 0x1100, 0x115f },   .{ 0x231a, 0x231b },   .{ 0x2329, 0x232a },   .{ 0x23e9, 0x23ec },   .{ 0x23f0, 0x23f0 },
+    .{ 0x23f3, 0x23f3 },   .{ 0x25fd, 0x25fe },   .{ 0x2614, 0x2615 },   .{ 0x2648, 0x2653 },   .{ 0x267f, 0x267f },
+    .{ 0x2693, 0x2693 },   .{ 0x26a1, 0x26a1 },   .{ 0x26aa, 0x26ab },   .{ 0x26bd, 0x26be },   .{ 0x26c4, 0x26c5 },
+    .{ 0x26ce, 0x26ce },   .{ 0x26d4, 0x26d4 },   .{ 0x26ea, 0x26ea },   .{ 0x26f2, 0x26f3 },   .{ 0x26f5, 0x26f5 },
+    .{ 0x26fa, 0x26fa },   .{ 0x26fd, 0x26fd },   .{ 0x2705, 0x2705 },   .{ 0x270a, 0x270b },   .{ 0x2728, 0x2728 },
+    .{ 0x274c, 0x274c },   .{ 0x274e, 0x274e },   .{ 0x2753, 0x2755 },   .{ 0x2757, 0x2757 },   .{ 0x2795, 0x2797 },
+    .{ 0x27b0, 0x27b0 },   .{ 0x27bf, 0x27bf },   .{ 0x2b1b, 0x2b1c },   .{ 0x2b50, 0x2b50 },   .{ 0x2b55, 0x2b55 },
+    .{ 0x2e80, 0x303e },   .{ 0x3041, 0xa4cf },   .{ 0xa960, 0xa97f },   .{ 0xac00, 0xd7a3 },   .{ 0xf900, 0xfaff },
+    .{ 0xfe30, 0xfe6f },   .{ 0xff00, 0xff60 },   .{ 0xffe0, 0xffe6 },   .{ 0x1f004, 0x1f004 }, .{ 0x1f0cf, 0x1f0cf },
+    .{ 0x1f18e, 0x1f18e }, .{ 0x1f191, 0x1f19a }, .{ 0x1f200, 0x1f320 }, .{ 0x1f32d, 0x1f335 }, .{ 0x1f337, 0x1f37c },
+    .{ 0x1f37e, 0x1f393 }, .{ 0x1f3a0, 0x1f3ca }, .{ 0x1f3cf, 0x1f3d3 }, .{ 0x1f3e0, 0x1f3f0 }, .{ 0x1f3f4, 0x1f3f4 },
+    .{ 0x1f3f8, 0x1f43e }, .{ 0x1f440, 0x1f440 }, .{ 0x1f442, 0x1f4fc }, .{ 0x1f4ff, 0x1f53d }, .{ 0x1f54b, 0x1f54e },
+    .{ 0x1f550, 0x1f567 }, .{ 0x1f57a, 0x1f57a }, .{ 0x1f595, 0x1f596 }, .{ 0x1f5a4, 0x1f5a4 }, .{ 0x1f5fb, 0x1f64f },
+    .{ 0x1f680, 0x1f6c5 }, .{ 0x1f6cc, 0x1f6cc }, .{ 0x1f6d0, 0x1f6d2 }, .{ 0x1f6d5, 0x1f6d7 }, .{ 0x1f6dc, 0x1f6df },
+    .{ 0x1f6eb, 0x1f6ec }, .{ 0x1f6f4, 0x1f6fc }, .{ 0x1f7e0, 0x1f7eb }, .{ 0x1f7f0, 0x1f7f0 }, .{ 0x1f90c, 0x1f93a },
+    .{ 0x1f93c, 0x1f945 }, .{ 0x1f947, 0x1f9ff }, .{ 0x1fa70, 0x1faff }, .{ 0x20000, 0x3fffd },
+};
+
+/// The marks a terminal shows on the character before them, in no column of their own: those of
+/// the scripts most used, by their ranges.
+const marks = [_][2]u21{
+    .{ 0x0300, 0x036f }, .{ 0x0483, 0x0489 }, .{ 0x0591, 0x05bd }, .{ 0x05bf, 0x05bf }, .{ 0x05c1, 0x05c2 }, .{ 0x05c4, 0x05c5 },
+    .{ 0x0610, 0x061a }, .{ 0x064b, 0x065f }, .{ 0x0670, 0x0670 }, .{ 0x06d6, 0x06dc }, .{ 0x06df, 0x06e4 }, .{ 0x0900, 0x0902 },
+    .{ 0x093c, 0x093c }, .{ 0x0941, 0x0948 }, .{ 0x094d, 0x094d }, .{ 0x0e31, 0x0e31 }, .{ 0x0e34, 0x0e3a }, .{ 0x0e47, 0x0e4e },
+    .{ 0x1ab0, 0x1aff }, .{ 0x1dc0, 0x1dff }, .{ 0x20d0, 0x20ff }, .{ 0x302a, 0x302d }, .{ 0x3099, 0x309a }, .{ 0xfe20, 0xfe2f },
+};
+
+fn among(cp: u21, ranges: []const [2]u21) bool {
+    for (ranges) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
+    }
+    return false;
+}
+
+/// The columns a terminal shows `bytes` in, once escaped. Unlike `printable.columnsOf`, which is
+/// the most a character may take, so that no row is too long, this is what it takes: the cells
+/// of a table line up by it.
+fn shownColumns(bytes: []const u8) usize {
+    var cols: usize = 0;
+    var it: printable.Iterator = .{ .bytes = bytes };
+    while (true) {
+        cols += it.plain(.{}).len;
+        cols += switch (it.next() orelse return cols) {
+            .byte => 1,
+            .char => |c| if (among(c.cp, &marks)) 0 else if (among(c.cp, &wide)) 2 else 1,
+        };
+    }
+}
+
 /// Flat byte-buffer column layout shared by `Table` and panel `Grid`: every cell is rendered
 /// into one contiguous byte buffer, with its byte length kept in `lens`, avoiding per-cell heap
 /// allocations.
 const CellGrid = struct {
     gpa: std.mem.Allocator,
     bytes: Writer.Allocating,
-    lens: std.ArrayList(usize) = .empty,
+    cells: std.ArrayList(Cell) = .empty,
     cols: usize,
 
     fn init(gpa: std.mem.Allocator, cols: usize) CellGrid {
@@ -223,11 +311,11 @@ const CellGrid = struct {
 
     fn deinit(self: *CellGrid) void {
         self.bytes.deinit();
-        self.lens.deinit(self.gpa);
+        self.cells.deinit(self.gpa);
     }
 
     fn rows(self: *const CellGrid) usize {
-        return self.lens.items.len / self.cols;
+        return self.cells.items.len / self.cols;
     }
 
     fn beginCell(self: *CellGrid) usize {
@@ -235,7 +323,8 @@ const CellGrid = struct {
     }
 
     fn endCell(self: *CellGrid, start: usize) error{OutOfMemory}!void {
-        try self.lens.append(self.gpa, self.bytes.written().len - start);
+        const cell = self.bytes.written()[start..];
+        try self.cells.append(self.gpa, .{ .len = cell.len, .shown = shownColumns(cell) });
     }
 
     fn printWithWidths(self: *const CellGrid, w: *Writer, widths: []usize, headers: ?[]const []const u8, indent: []const u8) Error!void {
@@ -243,14 +332,14 @@ const CellGrid = struct {
         if (headers) |hs| for (hs, 0..) |h, j| {
             widths[j] = h.len;
         };
-        for (self.lens.items, 0..) |len, k| widths[k % self.cols] = @max(widths[k % self.cols], len);
-        if (headers) |hs| for (hs, 0..) |h, j| try cellOut(w, h, widths[j], j == 0, j + 1 == self.cols, indent);
+        for (self.cells.items, 0..) |cell, k| widths[k % self.cols] = @max(widths[k % self.cols], cell.shown);
+        if (headers) |hs| for (hs, 0..) |h, j| try cellOut(w, h, widths[j] - h.len, j == 0, j + 1 == self.cols, indent);
         const raw = self.bytes.writer.buffer[0..self.bytes.writer.end];
         var off: usize = 0;
-        for (self.lens.items, 0..) |len, k| {
+        for (self.cells.items, 0..) |cell, k| {
             const j = k % self.cols;
-            try cellOut(w, raw[off .. off + len], widths[j], j == 0, j + 1 == self.cols, indent);
-            off += len;
+            try cellOut(w, raw[off .. off + cell.len], widths[j] - cell.shown, j == 0, j + 1 == self.cols, indent);
+            off += cell.len;
         }
     }
 
@@ -285,11 +374,11 @@ const CellGrid = struct {
         try self.endCell(start);
     }
 
-    fn cellOut(w: *Writer, cell: []const u8, width: usize, first: bool, last: bool, indent: []const u8) Error!void {
+    fn cellOut(w: *Writer, cell: []const u8, pad: usize, first: bool, last: bool, indent: []const u8) Error!void {
         if (first and indent.len > 0) try w.writeAll(indent);
         try w.writeAll(cell);
         if (last) return w.writeAll("\n");
-        try w.splatByteAll(' ', width - cell.len + 2);
+        try w.splatByteAll(' ', pad + 2);
     }
 };
 
@@ -337,8 +426,33 @@ pub fn Table(comptime Row: type) type {
     };
 }
 
+/// The machine whose engine answered, which is where a port is opened and a link shown: this
+/// one, or a registered server, by its name.
+pub const Machine = struct {
+    server: ?[]const u8 = null,
+
+    pub fn format(self: Machine, w: *Writer) Error!void {
+        const name = self.server orelse return w.writeAll("your Mac");
+        try w.print("the server {s}", .{name});
+    }
+
+    /// What a command given to be run is written with, after its words, to reach this machine's
+    /// engine.
+    pub fn flag(self: Machine) Flag {
+        return .{ .server = self.server };
+    }
+
+    pub const Flag = struct {
+        server: ?[]const u8,
+
+        pub fn format(self: Flag, w: *Writer) Error!void {
+            if (self.server) |name| try w.print(" --server {s}", .{name});
+        }
+    };
+};
+
 /// What the engine accepted of a call, as a sentence.
-pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
+pub fn writeAccepted(w: *Writer, a: *const api.Accepted, on: Machine) Error!void {
     switch (a.*) {
         .unchanged => try w.writeAll("Nothing was started: it already is so.\n"),
         .extension_removed => |*x| {
@@ -346,7 +460,7 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
             try writeEscaped(w, x.id.slice());
             try w.writeAll(": Ravine no longer keeps it.\n");
         },
-        .op => |op| try w.print("Started operation {d}. ravine engine follow shows when it ends.\n", .{@backingInt(op)}),
+        .op => |op| try w.print("Started operation {d}. ravine engine follow{f} shows when it ends.\n", .{ @backingInt(op), on.flag() }),
         .computer => |x| try w.print("Started operation {d}: computer {d} is being made.\n", .{ @backingInt(x.op), @backingInt(x.computer) }),
         .secret => |*x| {
             try w.print("Added secret {d}, ", .{@backingInt(x.secret)});
@@ -361,15 +475,15 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
             try w.writeAll(".\n");
         },
         .checkpoint => |x| try w.print("Started operation {d}: checkpoint {d} is being taken.\n", .{ @backingInt(x.op), @backingInt(x.checkpoint) }),
-        .link => |x| try w.print("Started operation {d}: link {d} opens in your Mac's browser.\n", .{ @backingInt(x.op), @backingInt(x.link) }),
-        .link_callback => |x| try w.print("Started operation {d}: link {d} opens in your Mac's browser, and port {d}, at {d} on your Mac, takes its one response.\n", .{ @backingInt(x.op), @backingInt(x.link), @backingInt(x.port), x.host_port }),
+        .link => |x| try w.print("Started operation {d}: link {d} opens in the browser of {f}.\n", .{ @backingInt(x.op), @backingInt(x.link), on }),
+        .link_callback => |x| try w.print("Started operation {d}: link {d} opens in the browser of {f}, and port {d}, at {d} there, takes its one response.\n", .{ @backingInt(x.op), @backingInt(x.link), on, @backingInt(x.port), x.host_port }),
         .link_denied => |link| try w.print("Denied link {d}.\n", .{@backingInt(link)}),
-        .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on your Mac.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port }),
+        .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on {f}.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port, on }),
         .ask_dismissed => |x| try w.print("Set aside line {d} of computer {d}'s ask.\n", .{ x.line, @backingInt(x.computer) }),
         .ports_granted => |x| {
             try w.print("Pre-granted ", .{});
             try writeRange(w, x);
-            try w.print(" of computer {d}: each it listens on opens on your Mac.\n", .{@backingInt(x.computer)});
+            try w.print(" of computer {d}: each it listens on opens on {f}.\n", .{ @backingInt(x.computer), on });
         },
         .ports_revoked => |x| {
             try w.print("Revoked ", .{});
@@ -384,18 +498,22 @@ fn writeRange(w: *Writer, r: api.PortRange) Error!void {
     try w.print("ports {d}-{d}", .{ r.first, r.last });
 }
 
-/// A port opened on your Mac, as `ports list` shows it: what it reaches, its state, where it is
-/// reached and who granted it. Only a forward has an address of its own: the preview proxy is
+/// A port opened on the machine `on`, as `ports list` shows it: what it reaches, its state, where
+/// it is reached and who granted it. A server's port is on the server's own loopback, so it has
+/// no address here, where the same number is another program's. On this machine only a forward has an address of its own: the preview proxy is
 /// the port previews pass through, and a sign-in's callback takes its one response on the
 /// port its link named.
-pub fn writePort(w: *Writer, p: *const api.PortRow) Error!void {
+pub fn writePort(w: *Writer, p: *const api.PortRow, on: Machine) Error!void {
     const computer = @backingInt(p.computer);
     try w.print("Port {d}, computer {d}: ", .{ @backingInt(p.id), computer });
     const state = @tagName(p.state);
     switch (p.kind) {
-        .forward => try w.print("port {d}, {s}, at http://{d}.c{d}.localhost:{d}", .{ p.guest_port, state, p.guest_port, computer, p.host_port }),
-        .preview => try w.print("preview proxy, {s}, on port {d} of your Mac", .{ state, p.host_port }),
-        .oneshot_callback => try w.print("sign-in callback, {s}, on port {d} of your Mac", .{ state, p.host_port }),
+        .forward => if (on.server == null)
+            try w.print("port {d}, {s}, at http://{d}.c{d}.localhost:{d}", .{ p.guest_port, state, p.guest_port, computer, p.host_port })
+        else
+            try w.print("port {d}, {s}, on port {d} of {f}", .{ p.guest_port, state, p.host_port, on }),
+        .preview => try w.print("preview proxy, {s}, on port {d} of {f}", .{ state, p.host_port, on }),
+        .oneshot_callback => try w.print("sign-in callback, {s}, on port {d} of {f}", .{ state, p.host_port, on }),
     }
     try w.writeAll(switch (p.granted_by) {
         .link => ", for a link you approved.\n",
@@ -644,8 +762,9 @@ fn writeFactSection(w: *Writer, r: *const api.Receipt, gaps: bool, width: usize)
 /// Writes a receipt: what it spans, then its facts, which Ravine saw from outside the computer,
 /// and apart from them its gaps, what the record is missing, every row at most `width` columns.
 /// When the receipt lists only part of its facts, a note after both says how many it does not
-/// list, and the command that exports them all, the receipt named as `target` names it.
-pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.ReceiptGet, width: usize) Error!void {
+/// list, and the command that exports them all, the receipt named as `target` names it and the
+/// machine as `on`.
+pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.ReceiptGet, width: usize, on: Machine) Error!void {
     const s = &r.summary;
     try w.print("Receipt {d} of computer {d}, ", .{ @backingInt(s.id), @backingInt(s.computer) });
     if (s.from) |from| try w.print("from checkpoint {d}", .{@backingInt(from)}) else try w.writeAll("from the start");
@@ -667,8 +786,8 @@ pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.Receip
         omitted, if (omitted == 1) "fact" else "facts", listed, listed + omitted,
     });
     switch (target.*) {
-        .by_id => |id| try w.print("  ravine receipts export {d}\n", .{@backingInt(id)}),
-        .between => |b| try w.print("  ravine receipts export --computer {d} --from {d} --to {d}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to) }),
+        .by_id => |id| try w.print("  ravine receipts export {d}{f}\n", .{ @backingInt(id), on.flag() }),
+        .between => |b| try w.print("  ravine receipts export --computer {d} --from {d} --to {d}{f}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to), on.flag() }),
     }
 }
 
@@ -1108,7 +1227,7 @@ test "a receipt keeps its facts and its gaps apart" {
         .{ .kind = .host_reached, .text = try api.FactText.init("pypi.org") },
         .{ .kind = .gap, .text = try api.FactText.init("the probe was down") },
     }, 0);
-    const out = try render(writeReceipt, .{ &r, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &r, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     const facts = sectionOf(out, "Facts, which Ravine saw from outside the computer:");
     const gaps = sectionOf(out, "Gaps, what the record is missing:");
@@ -1121,7 +1240,7 @@ test "a receipt keeps its facts and its gaps apart" {
     try testing.expect(std.mem.indexOf(u8, out, "unverified") == null);
 
     const empty = try receiptOf(&.{}, 0);
-    const none = try render(writeReceipt, .{ &empty, &by_id, 100 });
+    const none = try render(writeReceipt, .{ &empty, &by_id, 100, Machine{} });
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, none, "  none\n"));
 }
@@ -1129,7 +1248,7 @@ test "a receipt keeps its facts and its gaps apart" {
 test "the facts a receipt does not list are said apart from its gaps, with the export that holds them" {
     const many = try receiptOf(&.{.{ .kind = .host_reached, .text = try api.FactText.init("pypi.org") }}, 147);
     const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(7) };
-    const out = try render(writeReceipt, .{ &many, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &many, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     // A section with nothing listed says so of those listed, never that there are none.
     try testing.expect(std.mem.indexOf(u8, sectionOf(out, "Gaps, what the record is missing:"), "  none among those listed\n") != null);
@@ -1143,7 +1262,7 @@ test "the facts a receipt does not list are said apart from its gaps, with the e
     // One more fact, of a receipt named as a span: the export is named as the span too.
     const one = try receiptOf(&.{}, 1);
     const span: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(4), .to = @fromBackingInt(9) } };
-    const out_one = try render(writeReceipt, .{ &one, &span, 100 });
+    const out_one = try render(writeReceipt, .{ &one, &span, 100, Machine{} });
     defer testing.allocator.free(out_one);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out_one, "  none among those listed\n"));
     try testing.expect(std.mem.endsWith(u8, out_one,
@@ -1158,7 +1277,7 @@ test "a gap whose text reads as a note of facts not shown is a gap, and only the
     // The sentence the engine once ended a receipt with, now written by anyone as a gap.
     const r = try receiptOf(&.{.{ .kind = .gap, .text = try api.FactText.init("3 more facts: export the receipt to read them all") }}, 0);
     const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(2) };
-    const out = try render(writeReceipt, .{ &r, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &r, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, sectionOf(out, "Gaps, what the record is missing:"), "3 more facts: export the receipt to read them all") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Not shown") == null);
@@ -1411,7 +1530,7 @@ test "a port of `ports list` is written with what reaches it: an address only fo
     };
     var aw: Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
-    for (&rows) |*row| try writePort(&aw.writer, row);
+    for (&rows) |*row| try writePort(&aw.writer, row, .{});
     try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(1), .port = 3000, .loopback_only = true, .passed = false });
     try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(2), .port = 5173, .loopback_only = false, .passed = true });
     try writeGrant(&aw.writer, .{ .computer = @fromBackingInt(2), .first = 5000, .last = 5999 });
@@ -1425,4 +1544,33 @@ test "a port of `ports list` is written with what reaches it: an address only fo
         \\Computer 2: ports 5000-5999 pre-granted.
         \\
     , aw.written());
+}
+
+/// The columns `line` takes up to `part`, a wide character counted by hand as two.
+fn columnBefore(line: []const u8, part: []const u8, doubled: usize, unseen: usize) !usize {
+    const at = std.mem.indexOf(u8, line, part) orelse return error.TestUnexpectedResult;
+    return try std.unicode.utf8CountCodepoints(line[0..at]) + doubled - unseen;
+}
+
+test "the columns of a table line up under their names whatever the width of a character" {
+    const Row = struct { reason: []const u8, last: []const u8 };
+    var t: Table(Row) = .init(testing.allocator);
+    defer t.deinit();
+    const rows = [_]struct { text: []const u8, wide: usize, unseen: usize }{
+        .{ .text = "plain, and the longest", .wide = 0, .unseen = 0 },
+        .{ .text = "pourquoi é", .wide = 0, .unseen = 0 },
+        // Two columns each.
+        .{ .text = "\u{6f22}\u{5b57} \u{d55c}", .wide = 3, .unseen = 0 },
+        .{ .text = "\u{1f600}!", .wide = 1, .unseen = 0 },
+        // An accent of its own is shown on the letter before it.
+        .{ .text = "e\u{301}te\u{301}", .wide = 0, .unseen = 2 },
+        .{ .text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", .wide = 0, .unseen = 0 },
+    };
+    for (rows) |r| try t.add(&.{ .reason = r.text, .last = "END" });
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try t.print(&aw.writer, "none");
+    var lines = std.mem.splitScalar(u8, aw.written(), '\n');
+    const want = std.mem.indexOf(u8, lines.next().?, "last").?;
+    for (rows) |r| try testing.expectEqual(want, try columnBefore(lines.next().?, "END", r.wide, r.unseen));
 }

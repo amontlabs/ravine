@@ -17,8 +17,9 @@ struct CheckpointSpineView: View {
     var boundaryOpen: Bool = false
     /// Toggles the Boundary dock (`B`).
     var onToggleBoundary: (@MainActor () -> Void)? = nil
-    /// Opens a line of the record, from the aperture chamber, a stratum click, or Verify Show.
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    /// Opens a line of the record by its number, and of the computer named when the click says which:
+    /// from the aperture chamber, a stratum click, or Verify Show.
+    var onJumpToLine: (@MainActor (UInt64, UInt64?) -> Void)? = nil
     /// Narrows the record to a kind, from the aperture chamber.
     var onFilterKind: (@MainActor (ApertureParticleKind) -> Void)? = nil
     /// Takes a checkpoint immediately from the keyboard (`T`).
@@ -48,25 +49,6 @@ struct CheckpointSpineView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.shellState) private var shell
 
-    static func ancestry(computer: ComputerRow, checkpoints: [CheckpointRow], rememberedHead: UInt64? = nil) -> SpineAncestry {
-        SpineAncestry(
-            checkpoints: checkpoints, head: computer.lastCheckpoint, base: computer.parentCheckpoint,
-            rememberedHead: rememberedHead)
-    }
-
-    static func accessibilityValue(scope: ComputerScope, ancestry: SpineAncestry) -> String {
-        switch scope {
-        case .live:
-            return ancestry.activeHead.map { "Live, since #\($0)" } ?? "Live"
-        case .receipt(let span):
-            let base = "Receipt \(span.spanText)"
-            guard ancestry.hasOffBranch else { return base }
-            if ancestry.isHead(span.to) { return "\(base), current" }
-            if ancestry.isOffBranch(span.to) { return "\(base), earlier branch" }
-            return base
-        }
-    }
-
     var body: some View {
         let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id)
         let history = store.projection?.history
@@ -81,7 +63,7 @@ struct CheckpointSpineView: View {
             model.selectedLineSpan = selectedLineSpan
             return model
         }()
-        let effectiveFrom = resolvedEffectiveFrom(in: spineModel)
+        let effectiveFrom = spineModel.activeSpan?.from
 
         HStack(spacing: 0) {
             SpineLeftCap(
@@ -96,9 +78,7 @@ struct CheckpointSpineView: View {
             OpticalSpineCanvasView(
                 model: spineModel,
                 onReadoutChange: { readoutBox.readout = $0 },
-                onOpenReceipt: { span in
-                    store.openReceipt(computer: computer.id, span: span)
-                },
+                onOpenReceipt: { store.openReceipt(computer: computer.id, span: $0) },
                 onJumpToStratumTime: { stratum, timeNs in
                     jumpToNearestLine(stratum: stratum, timeNs: timeNs, model: spineModel)
                 })
@@ -173,27 +153,11 @@ struct CheckpointSpineView: View {
         }
     }
 
-    private func resolvedEffectiveFrom(in model: OpticalSpineModel) -> UInt64? {
-        guard case .receipt(let span) = scope else { return nil }
-        if let explicit = span.from { return explicit }
-        let own = model.marks.filter(\.isOwn)
-        if let idx = own.firstIndex(where: { $0.id == span.to }), idx > 0 {
-            return own[idx - 1].id
-        }
-        if let mt = model.marks.first(where: { $0.id == span.to }),
-           let prior = model.marks.last(where: { !$0.isOwn && ($0.createdAtNs, $0.id) < (mt.createdAtNs, mt.id) }) {
-            return prior.id
-        }
-        return nil
-    }
-
     // MARK: Actions
 
     private func takeCheckpointImmediately(history: String?) {
         let pinnedHistory = history
-        guard store.connectionState.isLive,
-              computer.state == .running || computer.state == .paused,
-              !store.computerIsHeld(computer.id),
+        guard SpineLiveOffer(state: computer.state, isLive: store.connectionState.isLive, held: store.computerIsHeld(computer.id)).checkpoint,
               store.underWay(.computer(computer.id), kind: .createCheckpoint) == nil
         else { return }
         _ = store.submit(.createCheckpoint(computer: computer.id, name: nil), history: pinnedHistory)
@@ -202,10 +166,7 @@ struct CheckpointSpineView: View {
     private func runVerify() {
         guard store.recordVerifyByComputer[computer.id]?.isLoading != true else { return }
         let id = computer.id
-        Task {
-            await store.verifyRecord(computer: id)
-            await store.loadRecordHead(computer: id)
-        }
+        Task { await store.checkRecord(computer: id) }
     }
 
     private func resetReceiptTransfer() {
@@ -338,13 +299,19 @@ struct CheckpointSpineView: View {
 
         guard let found = best else { return }
         if scope.isLive && found.computerId != computer.id {
-            let ownMarks = model.marks.filter(\.isOwn)
-            guard let firstOwn = ownMarks.first else { return }
-            let earlier = model.marks.filter { $0.createdAtNs < found.line.timeNs }
-            let nextSpan = earlier.last.map { ReceiptSpan(from: $0.id, to: firstOwn.id) } ?? ReceiptSpan(endingAt: firstOwn.id)
-            store.openReceipt(computer: computer.id, span: nextSpan)
+            // A receipt across the fork holds the line when a checkpoint on the way was taken before
+            // it; the computer it is of shows it otherwise.
+            let times = Dictionary(model.marks.map { ($0.id, $0.createdAtNs) }, uniquingKeysWith: { a, _ in a })
+            guard let firstOwn = model.marks.first(where: \.isOwn),
+                  let start = model.way.way(to: firstOwn.id).first(where: { times[$0].map { $0 < found.line.timeNs } ?? false })
+            else {
+                shell?.requestRecordNavigation(computer: found.computerId, action: .jump(found.line.seq))
+                store.openComputer(found.computerId)
+                return
+            }
+            store.openReceipt(computer: computer.id, span: ReceiptSpan(from: start, to: firstOwn.id))
         }
-        onJumpToLine(found.line.seq)
+        onJumpToLine(found.line.seq, found.computerId)
     }
 
     // MARK: Right Cap
@@ -492,7 +459,7 @@ struct CheckpointSpineView: View {
         } else {
             SpineMachinedButton(
                 minWidth: 116,
-                disabled: offline || held,
+                disabled: !SpineLiveOffer(state: computer.state, isLive: !offline, held: held).checkpoint,
                 help: "Take checkpoint (T)"
             ) {
                 takeCheckpointImmediately(history: history)
@@ -540,7 +507,7 @@ struct CheckpointSpineView: View {
             SpineMachinedButton(
                 minWidth: minW,
                 iconOnly: narrow,
-                disabled: offline || held,
+                disabled: !SpineLiveOffer(state: computer.state, isLive: !offline, held: held).pause,
                 help: "Pause"
             ) {
                 _ = store.submit(.pause(computer: computer.id), history: pinnedHistory)
@@ -697,7 +664,7 @@ struct CheckpointSpineView: View {
                 onShowVerifyFailure: { seq in
                     showsMore = false
                     if !scope.isLive { store.returnToLive(computer: computer.id) }
-                    onJumpToLine?(seq)
+                    onJumpToLine?(seq, computer.id)
                 },
                 onToggleBoundary: {
                     showsMore = false
@@ -810,7 +777,7 @@ private enum SpineModelBuilder {
                 startNs = max(segments.last?.startNs ?? candidate, candidate)
             }
 
-            let segName = store.computerName(cid) ?? "computer \(cid)"
+            let segName = store.computerName(cid) ?? "computer #\(cid)"
             segments.append(OpticalSpineSegment(
                 computerId: cid, name: segName, startNs: startNs, endNs: endNs, isOwn: isOwn))
 
@@ -864,12 +831,21 @@ private enum SpineModelBuilder {
             nil
         }
 
-        let activeSpan: ReceiptSpan? = if case .receipt(let span) = scope { span } else { nil }
+        // With its start named, the spine draws the receipt from where the engine begins it.
+        let way = ReceiptWay(store: store, computer: computer.id)
+        let activeSpan: ReceiptSpan? = if case .receipt(let span) = scope {
+            span.from == nil
+                ? way.start(of: span.to).map { ReceiptSpan(from: $0, to: span.to) } ?? span
+                : span
+        } else {
+            nil
+        }
 
         return OpticalSpineModel(
             computerId: computer.id,
             lineage: segments,
             marks: marks,
+            way: way,
             ownStartNs: ownStartNs,
             t0Ns: t0Ns,
             t1Ns: t1Ns,
@@ -903,7 +879,7 @@ private struct SpineLeftCap: View {
     let readoutBox: SpineReadoutBox
     @Binding var showsEndpoints: Bool
     let spineModel: OpticalSpineModel
-    let onJumpToLine: (@MainActor (UInt64) -> Void)?
+    let onJumpToLine: (@MainActor (UInt64, UInt64?) -> Void)?
     let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
 
     @State private var hoveringAperture = false
@@ -916,7 +892,7 @@ private struct SpineLeftCap: View {
                     .fill(hoveringAperture ? palette.e3 : .clear)
                 SpineApertureCapView(
                     store: store, computer: computer, scope: scope,
-                    onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
+                    onJumpToLine: onJumpToLine.map { jump in { jump($0, nil) } }, onFilterKind: onFilterKind)
             }
             .frame(width: 38, height: 38)
             .onHover { hoveringAperture = $0 }
@@ -1039,14 +1015,9 @@ private struct SpineEndpointsPopover: View {
     }
 
     var body: some View {
-        let toMark = model.marks.first { $0.id == span.to }
-        let fromMark = effectiveFrom.flatMap { id in model.marks.first { $0.id == id } }
-        let groups = startGroups(before: toMark)
-        let endCandidates = model.marks.filter { mk in
-            guard mk.isOwn else { return false }
-            guard let fromMark else { return true }
-            return (mk.createdAtNs, mk.id) > (fromMark.createdAtNs, fromMark.id)
-        }
+        let groups = startGroups(on: Set(model.way.way(to: span.to)))
+        let ends = Set(model.way.ends(from: effectiveFrom))
+        let endCandidates = model.marks.filter { $0.isOwn && ends.contains($0.id) }
 
         MachinedMenuSurface(minWidth: 270) {
             ScrollView {
@@ -1093,12 +1064,11 @@ private struct SpineEndpointsPopover: View {
         }
     }
 
-    private func startGroups(before toMark: OpticalSpineMark?) -> [StartGroup] {
-        guard let toMark else { return [] }
+    private func startGroups(on way: Set<UInt64>) -> [StartGroup] {
         var out: [StartGroup] = []
         for seg in model.lineage.reversed() {
             let ms = model.marks
-                .filter { $0.computerId == seg.computerId && ($0.createdAtNs, $0.id) < (toMark.createdAtNs, toMark.id) }
+                .filter { $0.computerId == seg.computerId && way.contains($0.id) }
                 .reversed()
             let list = Array(ms)
             if !list.isEmpty {
@@ -1110,7 +1080,7 @@ private struct SpineEndpointsPopover: View {
 
     private func markDetail(_ mk: OpticalSpineMark) -> String {
         let desc = (mk.name?.isEmpty == false ? mk.name! : mk.trigger.title.lowercased())
-        return "\(desc) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))"
+        return "\(desc) · \(WorkbenchFormat.moment(ns: mk.createdAtNs, seconds: false))"
     }
 }
 
@@ -1246,16 +1216,19 @@ private struct SpineMorePopover: View {
                 if let sshCommand { Clipboard.copy(sshCommand) }
                 onClose()
             }
+            .help(sshCommand == nil ? presentation.command : "")
             MachinedMenuRow(title: "SSH details…", symbol: "doc.text") {
                 page = .ssh
             }
             MachinedMenuRow(
                 title: DesignCopy.Imports.open, symbol: "square.and.arrow.down",
-                isDisabled: offline || computer.state != .running || held
+                isDisabled: !SpineImportOffer.isOpen(for: computer, in: store)
             ) {
                 page = .importFiles(history: pinnedHistory)
             }
-            .help(computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
+            .help(
+                !NewComputerPanel.takesCopyIn(on: store.host) ? "Only for computers on this Mac"
+                    : computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
             .accessibilityIdentifier(RavineAccessibilityID.panelImportOpen)
             verifyRow
 
@@ -1310,8 +1283,8 @@ private struct SpineMorePopover: View {
     private var verifyRow: some View {
         let verify = store.recordVerifyByComputer[computer.id]
         let feed = store.feed(computer.id)
-        let failure = feed.verifyFailure
-        let head = store.recordHeadByComputer[computer.id]?.value
+        let status = RecordVerifyStatus.of(
+            verify, head: store.recordHeadByComputer[computer.id]?.value, pin: feed.verifyFailure)
 
         if verify?.isLoading == true {
             HStack(spacing: 9) {
@@ -1324,27 +1297,16 @@ private struct SpineMorePopover: View {
             }
             .padding(.horizontal, 9)
             .frame(minHeight: DesignTokens.Layout.rowHeight)
-        } else if let failure {
-            let title = failure.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? failure.message
-            MachinedMenuRow(
-                title: title, symbol: "xmark",
-                shortcut: failure.seq != nil ? "Show" : nil,
-                tone: .bad
-            ) {
-                if let seq = failure.seq {
+        } else if case .failed(let text, let seq)? = status {
+            MachinedMenuRow(title: text, symbol: "xmark", shortcut: seq != nil ? "Show" : nil, tone: .bad) {
+                if let seq {
                     onShowVerifyFailure(seq)
                 } else {
                     onVerify()
                 }
             }
-        } else if let result = verify?.value, result.ok {
-            let headPrefix = head.map { "\($0.hash.prefix(8))…" }
-            MachinedMenuRow(
-                title: "Intact · \(WorkbenchFormat.number(result.checkedLines)) lines",
-                symbol: "checkmark",
-                shortcut: headPrefix,
-                tone: .ok
-            ) {
+        } else if case .intact(let text, let head)? = status {
+            MachinedMenuRow(title: text, symbol: "checkmark", shortcut: head, tone: .ok) {
                 onVerify()
             }
         } else {
@@ -1352,6 +1314,28 @@ private struct SpineMorePopover: View {
                 onVerify()
             }
         }
+    }
+}
+
+/// What the right cap offers of a computer shown live: nothing the engine would refuse in its state.
+struct SpineLiveOffer {
+    let checkpoint: Bool
+    let pause: Bool
+
+    init(state: ComputerState, isLive: Bool, held: Bool) {
+        let free = isLive && !held
+        checkpoint = free && state.canCheckpoint
+        pause = free && state == .running
+    }
+}
+
+/// When files of this Mac can be imported into a computer, for the More menu and the import panel:
+/// never into one of a server, whose engine would read the path on its own disk.
+enum SpineImportOffer {
+    @MainActor
+    static func isOpen(for computer: ComputerRow, in store: RavineStore) -> Bool {
+        NewComputerPanel.takesCopyIn(on: store.host) && store.connectionState.isLive && computer.state == .running
+            && !store.computerIsHeld(computer.id)
     }
 }
 
@@ -1379,7 +1363,7 @@ struct SpineSshPresentation: Equatable {
                 alias: details.alias,
                 user: details.user,
                 configText: details.configText,
-                command: details.command,
+                command: details.command ?? FleetSshDetails.nameRefused,
                 copyCommand: details.command)
         }
         // Fallback when shown outside a FleetStore (e.g. standalone previews): still never
@@ -1387,6 +1371,11 @@ struct SpineSshPresentation: Equatable {
         let bareAlias = info?.sshAlias ?? fallbackAlias ?? computer.name
         let qualified = host.qualifiedName(bareAlias)
         let user = info?.user ?? "agent"
+        guard SshInfo.validAlias(bareAlias) else {
+            return SpineSshPresentation(
+                alias: qualified, user: user, configText: "not installed",
+                command: FleetSshDetails.nameRefused, copyCommand: nil)
+        }
         if host.isRemote {
             let cmd = "ssh \(qualified)"
             return SpineSshPresentation(
@@ -1669,8 +1658,8 @@ extension ComputerState {
         case .restoring: DesignCopy.StateWord.restoring
         case .stopping: DesignCopy.StateWord.stopping
         case .dropping: DesignCopy.StateWord.dropping
-        case .pausing: "Pausing…"
-        case .resuming: "Resuming…"
+        case .pausing: DesignCopy.Progress.pause + "…"
+        case .resuming: DesignCopy.Progress.resume + "…"
         case .notObserved: DesignCopy.StateWord.notObserved
         }
     }
@@ -1708,7 +1697,7 @@ private struct SpineApertureCapView: View {
     var body: some View {
         let feed = store.feed(computer.id)
         let key = receiptKey()
-        let model = currentModel(feed: feed, receiptKey: key)
+        let model = currentModel(receiptKey: key)
         ContainmentApertureView(
             model: model, size: DesignGeometry.Aperture.spineCapSize,
             pulseToken: feed.pulseToken,
@@ -1737,14 +1726,10 @@ private struct SpineApertureCapView: View {
             versions: versions, checkpoints: checkpoints, receipt: receipt)
     }
 
-    private func currentModel(feed: ComputerFeed, receiptKey: ReceiptApertureKey?) -> ApertureModel {
+    private func currentModel(receiptKey: ReceiptApertureKey?) -> ApertureModel {
         switch scope {
         case .live:
-            let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
-                ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
-            return ApertureModel(
-                computer: computer, profile: feed.aperture, waitingLinkCount: waiting,
-                isObserved: computer.state != .notObserved)
+            return SpineAperture.model(store: store, computer: computer, scope: scope)
         case .receipt:
             guard let receiptKey else {
                 return SpineAperture.model(store: store, computer: computer, scope: scope)
@@ -1762,8 +1747,9 @@ enum SpineAperture {
     static func model(store: RavineStore, computer: ComputerRow, scope: ComputerScope) -> ApertureModel {
         switch scope {
         case .live:
-            let waiting = store.projection?.links.filter { $0.computer == computer.id }.count ?? 0
-            return ApertureModel(computer: computer, profile: store.feed(computer.id).aperture, waitingLinkCount: waiting)
+            return ApertureModel(
+                computer: computer, profile: store.feed(computer.id).aperture,
+                waiting: store.waitingByComputer[computer.id, default: 0])
         case .receipt(let span):
             let segments: [ReceiptCut.Segment]
             if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {
@@ -1779,47 +1765,8 @@ enum SpineAperture {
     }
 }
 
-/// The one alert the left cap summarises: a failed check first, then a refused host, then a gap.
-struct SpineAlert: Equatable {
-    let tone: AlertChip.Tone
-    let text: String
-
-    @MainActor
-    init?(feed: ComputerFeed) {
-        self.init(verifyFailed: feed.verifyFailure != nil, refused: feed.aperture.refusedCount, gap: feed.aperture.hasRecentGap)
-    }
-
-    init?(verifyFailed: Bool, refused: Int, gap: Bool) {
-        if verifyFailed {
-            (tone, text) = (.carmine, "verify")
-        } else if refused > 0 {
-            (tone, text) = (.carmine, "\(refused) refused")
-        } else if gap {
-            (tone, text) = (.amber, "gap")
-        } else {
-            return nil
-        }
-    }
-}
-
-// MARK: - Pure Bench, Scale & Geometry Models (preserved for structural invariants & tests)
-
-/// What the spine's grain bench is drawn from: the computer's own grain and that of the computers it was forked from, on an axis whose knots are the checkpoints where the rail places them, so a mark and the checkpoint taken at its moment line up.
-@MainActor
+/// Where a line of the record falls on the spine: its moment, and the stratum it is drawn in.
 enum SpineBench {
-    /// The checkpoint rail at the top of the bench, clear of the Model stratum at 17pt.
-    static let railHeight: CGFloat = DesignGeometry.GrainBench.railBottom
-
-    struct AxisMeta: Equatable, Sendable {
-        let axis: GrainAxis
-        let isLive: Bool
-        let liveEndX: CGFloat
-
-        func resolvedAxis(nowNs: Int64 = GrainBenchClock.nowNs()) -> GrainAxis {
-            isLive ? axis.withLiveEnd(nowNs: nowNs, x: liveEndX) : axis
-        }
-    }
-
     /// Finds the timestamp of `seq` in `log` via binary search, anchoring to the nearest readable neighbor when `seq` itself is unreadable or evicted.
     nonisolated static func timeNs(forSeq seq: UInt64, in log: RecordLog) -> Int64? {
         let lines = log.lines
@@ -1849,603 +1796,5 @@ enum SpineBench {
             }
         default: return nil
         }
-    }
-}
-
-/// The scale under the strata: clamps edge timestamps inside the bench edges.
-enum SpineScale {
-    static let edgePad: CGFloat = 44
-
-    static func clampedLabelX(_ x: CGFloat, width: CGFloat) -> CGFloat {
-        guard width > 0 else { return x }
-        let pad = min(edgePad, width / 2)
-        return min(max(x, pad), width - pad)
-    }
-}
-
-enum SpineGrip: Equatable {
-    case start, end, body
-}
-
-struct SpineRegion: Equatable {
-    var start: Int
-    var end: Int
-}
-
-struct SpineDrag: Equatable {
-    enum Kind: Equatable {
-        case sweep(fixed: Int)
-        case trim(fixed: Int, original: SpineRegion, held: SpineGrip)
-        case slide(original: SpineRegion, from: Int)
-    }
-
-    let kind: Kind
-    let takenOn: SpineLine.Signature
-    var region: SpineRegion
-    var grip: SpineGrip
-    var preview: ReceiptSpan?
-    var isOutside = false
-    private(set) var isCancelled = false
-
-    var isHeld: Bool { !isOutside && !isCancelled }
-
-    static func cancels(keyCode: UInt16) -> Bool { keyCode == 53 }
-
-    mutating func cancel() {
-        isCancelled = true
-        preview = nil
-    }
-
-    mutating func follow(_ line: SpineLine) {
-        if line.signature != takenOn { cancel() }
-    }
-
-    func opening(on line: SpineLine, offBy: CGFloat, scope: ComputerScope) -> ReceiptSpan? {
-        guard !isCancelled, line.signature == takenOn, abs(offBy) <= SpineLayout.dragBand,
-              let span = preview, scope != .receipt(span)
-        else { return nil }
-        return span
-    }
-
-    static func shown(_ held: SpineDrag?, scope: ComputerScope) -> ComputerScope {
-        held.flatMap { $0.preview.map(ComputerScope.receipt) } ?? scope
-    }
-
-    static func begin(at x: CGFloat, on line: SpineLine, open: SpineRegion?, scope: ComputerScope) -> SpineDrag? {
-        if let open, let grip = line.grip(at: x, in: open) {
-            switch grip {
-            case .start:
-                return SpineDrag(
-                    kind: .trim(fixed: open.end, original: open, held: .start), takenOn: line.signature,
-                    region: open, grip: .start, preview: line.span(of: open, scope: scope))
-            case .end:
-                let fixed = open.start == SpineLine.elsewhere ? open.start : max(open.start, line.lowest)
-                return SpineDrag(
-                    kind: .trim(fixed: fixed, original: open, held: .end), takenOn: line.signature,
-                    region: open, grip: .end, preview: line.span(of: open, scope: scope))
-            case .body:
-                guard let from = line.nearest(x) else { return nil }
-                return SpineDrag(
-                    kind: .slide(original: open, from: from), takenOn: line.signature, region: open, grip: .body,
-                    preview: line.span(of: open, scope: scope))
-            }
-        }
-        guard !line.checkpoints.isEmpty, let from = line.nearest(x) else { return nil }
-        let region = SpineRegion(start: from, end: from)
-        return SpineDrag(
-            kind: .sweep(fixed: from), takenOn: line.signature, region: region, grip: .end,
-            preview: line.span(of: region, scope: scope))
-    }
-
-    mutating func move(to position: Int, on line: SpineLine, scope: ComputerScope) {
-        follow(line)
-        guard !isCancelled else { return }
-        switch kind {
-        case .sweep(let fixed):
-            region = SpineRegion(start: min(fixed, position), end: max(fixed, position))
-            grip = position < fixed ? .start : .end
-        case .trim(let fixed, let original, let held):
-            guard let moved = Self.trimmed(
-                fixed: fixed, original: original, held: held, position: position, movingStart: grip == .start, on: line)
-            else { return }
-            region = moved.region
-            grip = moved.grip
-        case .slide(let original, let from):
-            guard let a = line.slot(of: from), let b = line.slot(of: position) else { return }
-            let width = original.end - original.start
-            let lowest = min(line.lowest, original.start)
-            let start = max(lowest, min(original.start + b - a, line.last - width))
-            region = SpineRegion(start: start, end: start + width)
-        }
-        preview = line.span(of: region, scope: scope)
-    }
-
-    static func trimmed(
-        fixed: Int, original: SpineRegion, held: SpineGrip, position: Int, movingStart: Bool, on line: SpineLine
-    ) -> (region: SpineRegion, grip: SpineGrip)? {
-        var position = position
-        if position == fixed, (held == .start ? original.start : original.end) == fixed {
-            return (original, held)
-        }
-        if position == fixed {
-            let before = fixed - 1 >= line.lowest ? fixed - 1 : nil
-            let after = fixed + 1 <= line.last ? fixed + 1 : nil
-            guard let next = movingStart ? (before ?? after) : (after ?? before) else { return nil }
-            position = next
-        }
-        return (SpineRegion(start: min(fixed, position), end: max(fixed, position)), position < fixed ? .start : .end)
-    }
-}
-
-struct SpineLayout {
-    static let padding: CGFloat = 8
-    static let maxSpacing: CGFloat = 32
-    static let minSpacing: CGFloat = 14
-    static let originSpacing: CGFloat = 24
-    static let leadingRoom: CGFloat = 22
-    static let tail: CGFloat = 18
-    static let dragBand: CGFloat = 56
-    static let bandInset: CGFloat = 6
-    static let bandHalfHeight: CGFloat = 9
-
-    let width: CGFloat
-    let count: Int
-    let firstShown: Int
-    let spacing: CGFloat
-    let startX: CGFloat
-    let originX: CGFloat?
-    let origin: UInt64?
-    let overflowWidth: CGFloat
-
-    var hiddenCount: Int { firstShown }
-
-    init(width: CGFloat, count: Int, origin: UInt64?) {
-        self.width = width
-        self.count = count
-        overflowWidth = 22 + 7.5 * CGFloat(String(count).count)
-        let usable = max(0, width - 2 * Self.padding - Self.tail)
-        let minNeeded = CGFloat(max(count - 1, 0)) * Self.minSpacing
-        let leading: CGFloat = if origin != nil {
-            Self.originSpacing
-        } else if count > 0 {
-            min(Self.leadingRoom, max(0, usable - minNeeded))
-        } else {
-            0
-        }
-        let fullSpacing = count > 1 ? (usable - leading) / CGFloat(count - 1) : Self.maxSpacing
-        if count <= 1 || fullSpacing >= Self.minSpacing {
-            firstShown = 0
-            spacing = min(Self.maxSpacing, max(fullSpacing, 0))
-            self.origin = origin
-            originX = origin == nil ? nil : Self.padding + 4
-            startX = Self.padding + leading
-        } else {
-            let room = max(0, usable - overflowWidth)
-            let fit = max(1, Int(room / Self.minSpacing) + 1)
-            firstShown = max(0, count - fit)
-            spacing = Self.minSpacing
-            self.origin = nil
-            originX = nil
-            startX = overflowWidth + Self.padding
-        }
-    }
-
-    func x(_ index: Int) -> CGFloat {
-        startX + CGFloat(index - firstShown) * spacing
-    }
-}
-
-struct SpineAncestry: Equatable {
-    let activeHead: UInt64?
-    let headPosition: Int?
-    let trackHeadPosition: Int?
-    let onActiveLine: Set<UInt64>
-    let hasOffBranch: Bool
-    let headPending: Bool
-
-    init(checkpoints: [CheckpointRow], head: UInt64?, base: UInt64?, rememberedHead: UInt64? = nil) {
-        var indexById: [UInt64: Int] = [:]
-        var parents: [UInt64: UInt64] = [:]
-        indexById.reserveCapacity(checkpoints.count)
-        parents.reserveCapacity(checkpoints.count)
-        for (index, row) in checkpoints.enumerated() where indexById[row.id] == nil {
-            indexById[row.id] = index
-            if let parent = row.parent { parents[row.id] = parent }
-        }
-
-        let resolvedHead: UInt64?
-        let position: Int?
-        let trackPosition: Int?
-        let walkStart: UInt64?
-        let pending: Bool
-
-        if let head, let index = indexById[head] {
-            resolvedHead = head
-            position = index
-            trackPosition = index
-            walkStart = head
-            pending = false
-        } else if let head, let base, head == base {
-            resolvedHead = head
-            position = -1
-            trackPosition = -1
-            walkStart = nil
-            pending = false
-        } else if let head {
-            resolvedHead = head
-            position = nil
-            pending = true
-            if let rememberedHead, let rememberedIndex = indexById[rememberedHead] {
-                trackPosition = rememberedIndex
-                walkStart = rememberedHead
-            } else if let rememberedHead, let base, rememberedHead == base {
-                trackPosition = -1
-                walkStart = nil
-            } else if let newest = checkpoints.last {
-                trackPosition = checkpoints.count - 1
-                walkStart = newest.id
-            } else {
-                trackPosition = nil
-                walkStart = nil
-            }
-        } else if let newest = checkpoints.last {
-            resolvedHead = newest.id
-            position = checkpoints.count - 1
-            trackPosition = checkpoints.count - 1
-            walkStart = newest.id
-            pending = false
-        } else {
-            resolvedHead = nil
-            position = nil
-            trackPosition = nil
-            walkStart = nil
-            pending = false
-        }
-
-        var onLine = Set<UInt64>()
-        var walk = walkStart
-        while let id = walk, indexById[id] != nil, onLine.insert(id).inserted {
-            walk = parents[id]
-        }
-
-        self.activeHead = resolvedHead
-        self.headPosition = position
-        self.trackHeadPosition = trackPosition
-        self.onActiveLine = onLine
-        self.hasOffBranch = checkpoints.contains { !onLine.contains($0.id) }
-        self.headPending = pending
-    }
-
-    func isOnActiveLine(_ id: UInt64) -> Bool { onActiveLine.contains(id) }
-    func isOffBranch(_ id: UInt64) -> Bool { !onActiveLine.contains(id) }
-    func isHead(_ id: UInt64) -> Bool { activeHead == id }
-}
-
-struct SpineOffBranchConnector: Equatable {
-    enum Source: Equatable {
-        case checkpoint(Int, onActiveLine: Bool)
-        case origin
-        case leftEdge
-    }
-
-    let target: Int
-    let source: Source
-    let blockedRange: ClosedRange<Int>?
-}
-
-enum SpineConnectorSegment: Equatable {
-    case line(from: CGPoint, to: CGPoint)
-    case cubic(from: CGPoint, control1: CGPoint, control2: CGPoint, to: CGPoint)
-
-    func add(to path: inout Path) {
-        switch self {
-        case .line(let from, let to):
-            path.move(to: from)
-            path.addLine(to: to)
-        case .cubic(let from, let c1, let c2, let to):
-            path.move(to: from)
-            path.addCurve(to: to, control1: c1, control2: c2)
-        }
-    }
-}
-
-struct SpineLine {
-    let layout: SpineLayout
-    let checkpoints: [CheckpointRow]
-    let base: UInt64?
-    let ancestry: SpineAncestry
-
-    init(layout: SpineLayout, checkpoints: [CheckpointRow], base: UInt64?, ancestry: SpineAncestry? = nil) {
-        self.layout = layout
-        self.checkpoints = checkpoints
-        self.base = base
-        self.ancestry = ancestry ?? SpineAncestry(checkpoints: checkpoints, head: nil, base: base)
-    }
-
-    static let elsewhere = -2
-    static let offBranchBandTop: CGFloat = 4
-    static let abandonedRise: CGFloat = 7
-    static let hopClearance: CGFloat = 6
-    static let hopNodeMargin: CGFloat = 4
-
-    struct Signature: Equatable {
-        let checkpoints: [UInt64]
-        let base: UInt64?
-        let firstShown: Int
-        let showsOrigin: Bool
-    }
-
-    var signature: Signature {
-        Signature(
-            checkpoints: checkpoints.map(\.id), base: base,
-            firstShown: layout.firstShown, showsOrigin: layout.originX != nil)
-    }
-
-    var lowest: Int { base == nil ? 0 : -1 }
-    var last: Int { checkpoints.count - 1 }
-
-    var shown: [Int] {
-        (layout.originX == nil ? [] : [-1]) + Array(min(layout.firstShown, checkpoints.count)..<checkpoints.count)
-    }
-
-    func isShown(_ position: Int) -> Bool {
-        position == -1 ? layout.originX != nil : position >= layout.firstShown && position <= last
-    }
-
-    var leftEdgeX: CGFloat { layout.hiddenCount > 0 ? layout.startX - 2 : SpineLayout.padding }
-
-    func x(_ position: Int) -> CGFloat {
-        if position == -1, let originX = layout.originX { return originX }
-        return isShown(position) ? layout.x(position) : leftEdgeX
-    }
-
-    func id(_ position: Int) -> UInt64? {
-        if position == -1 { return base }
-        return checkpoints.indices.contains(position) ? checkpoints[position].id : nil
-    }
-
-    func position(of id: UInt64) -> Int? {
-        if let index = checkpoints.firstIndex(where: { $0.id == id }) { return index }
-        return id == base ? -1 : nil
-    }
-
-    func nearest(_ x: CGFloat) -> Int? {
-        shown.min { abs(self.x($0) - x) < abs(self.x($1) - x) }
-    }
-
-    func slot(of position: Int) -> Int? {
-        shown.firstIndex(of: position)
-    }
-
-    func region(of scope: ComputerScope) -> SpineRegion? {
-        guard case .receipt(let span) = scope, let end = position(of: span.to), end >= 0 else { return nil }
-        guard let from = span.from else { return SpineRegion(start: max(end - 1, -1), end: end) }
-        return SpineRegion(start: position(of: from) ?? Self.elsewhere, end: end)
-    }
-
-    func span(of region: SpineRegion, scope: ComputerScope) -> ReceiptSpan? {
-        if case .receipt(let open) = scope, self.region(of: scope) == region { return open }
-        guard region.end >= 0, let to = id(region.end) else { return nil }
-        if region.start >= region.end { return ReceiptSpan(endingAt: to) }
-        if region.start == Self.elsewhere {
-            guard case .receipt(let open) = scope, let from = open.from else { return nil }
-            return ReceiptSpan(from: from, to: to)
-        }
-        guard let from = id(region.start) else { return nil }
-        return ReceiptSpan(from: from, to: to)
-    }
-
-    func regionIncludesOffBranch(_ region: SpineRegion) -> Bool {
-        guard ancestry.hasOffBranch else { return false }
-        let low = max(region.start, layout.firstShown)
-        let high = min(region.end, checkpoints.count - 1)
-        guard low <= high else { return false }
-        for index in low...high where ancestry.isOffBranch(checkpoints[index].id) {
-            return true
-        }
-        return false
-    }
-
-    func offBranchConnectors() -> [SpineOffBranchConnector] {
-        guard ancestry.hasOffBranch else { return [] }
-        func blocked(in range: Range<Int>) -> ClosedRange<Int>? {
-            var first: Int?
-            var last: Int?
-            for i in range where ancestry.isOffBranch(checkpoints[i].id) {
-                if first == nil { first = i }
-                last = i
-            }
-            guard let first, let last else { return nil }
-            return first...last
-        }
-
-        var result: [SpineOffBranchConnector] = []
-        for index in shown where index >= 0 {
-            let row = checkpoints[index]
-            guard ancestry.isOffBranch(row.id) else { continue }
-
-            if let parent = row.parent, let parentPos = position(of: parent), parentPos >= 0, parentPos < index {
-                if isShown(parentPos) {
-                    result.append(SpineOffBranchConnector(
-                        target: index,
-                        source: .checkpoint(parentPos, onActiveLine: ancestry.isOnActiveLine(checkpoints[parentPos].id)),
-                        blockedRange: blocked(in: (parentPos + 1)..<index)))
-                } else {
-                    result.append(SpineOffBranchConnector(
-                        target: index,
-                        source: .leftEdge,
-                        blockedRange: blocked(in: layout.firstShown..<index)))
-                }
-            } else if let parent = row.parent, parent == base {
-                result.append(SpineOffBranchConnector(
-                    target: index,
-                    source: layout.originX != nil ? .origin : .leftEdge,
-                    blockedRange: blocked(in: layout.firstShown..<index)))
-            }
-        }
-        return result
-    }
-
-    func connectorSegments(for connector: SpineOffBranchConnector, centerY: CGFloat) -> [SpineConnectorSegment] {
-        let offBranchY = centerY - Self.abandonedRise
-        let archY = offBranchY - Self.hopClearance
-        let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
-        let to = CGPoint(x: layout.x(connector.target), y: offBranchY)
-
-        switch connector.source {
-        case .checkpoint(let parentPos, let onActiveLine):
-            let fromX = layout.x(parentPos)
-            let fromY = onActiveLine ? centerY : offBranchY
-            if let blocked = connector.blockedRange {
-                let riseRun = min(max(0, layout.x(blocked.lowerBound) - fromX - Self.hopNodeMargin), min(layout.spacing, 14))
-                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
-                return Self.hopSegments(
-                    from: CGPoint(x: fromX, y: fromY), to: to, archY: archY,
-                    riseRun: riseRun, dropRun: dropRun)
-            } else if onActiveLine {
-                let run = min(to.x - fromX, min(layout.spacing, 18))
-                return Self.riseSegments(from: CGPoint(x: fromX, y: centerY), to: to, run: run)
-            } else {
-                return [.line(from: CGPoint(x: fromX, y: offBranchY), to: to)]
-            }
-        case .origin:
-            let startX = min(firstX, to.x)
-            if let blocked = connector.blockedRange {
-                let riseRun = min(max(0, layout.x(blocked.lowerBound) - startX - Self.hopNodeMargin), min(layout.spacing, 14))
-                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
-                return Self.hopSegments(
-                    from: CGPoint(x: startX, y: centerY), to: to, archY: archY,
-                    riseRun: riseRun, dropRun: dropRun)
-            } else {
-                let run = min(to.x - startX, min(layout.spacing, 18))
-                return Self.riseSegments(from: CGPoint(x: startX, y: centerY), to: to, run: run)
-            }
-        case .leftEdge:
-            if let blocked = connector.blockedRange {
-                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
-                return Self.descendSegments(fromX: leftEdgeX, archY: archY, to: to, dropRun: dropRun)
-            } else {
-                return [.line(from: CGPoint(x: leftEdgeX, y: offBranchY), to: to)]
-            }
-        }
-    }
-
-    private static func riseSegments(from: CGPoint, to: CGPoint, run: CGFloat) -> [SpineConnectorSegment] {
-        guard run > 0 else { return [.line(from: from, to: to)] }
-        let bendEnd = CGPoint(x: from.x + run, y: to.y)
-        var segments: [SpineConnectorSegment] = [
-            .cubic(
-                from: from,
-                control1: CGPoint(x: from.x + run / 2, y: from.y),
-                control2: CGPoint(x: from.x + run / 2, y: to.y),
-                to: bendEnd),
-        ]
-        if bendEnd.x < to.x { segments.append(.line(from: bendEnd, to: to)) }
-        return segments
-    }
-
-    private static func hopSegments(
-        from: CGPoint, to: CGPoint, archY: CGFloat, riseRun: CGFloat, dropRun: CGFloat
-    ) -> [SpineConnectorSegment] {
-        let span = max(0, to.x - from.x)
-        var rRun = min(max(0, riseRun), span)
-        var dRun = min(max(0, dropRun), span)
-        if rRun + dRun > span {
-            let scale = span / (rRun + dRun)
-            rRun *= scale
-            dRun *= scale
-        }
-        var segments: [SpineConnectorSegment] = []
-        let riseEnd = CGPoint(x: from.x + rRun, y: archY)
-        if rRun > 0 {
-            segments.append(.cubic(
-                from: from,
-                control1: CGPoint(x: from.x + rRun / 2, y: from.y),
-                control2: CGPoint(x: from.x + rRun / 2, y: archY),
-                to: riseEnd))
-        } else {
-            segments.append(.line(from: from, to: riseEnd))
-        }
-        let dropStart = CGPoint(x: to.x - dRun, y: archY)
-        if riseEnd.x < dropStart.x {
-            segments.append(.line(from: riseEnd, to: dropStart))
-        }
-        if dRun > 0 {
-            segments.append(.cubic(
-                from: dropStart,
-                control1: CGPoint(x: dropStart.x + dRun / 2, y: archY),
-                control2: CGPoint(x: dropStart.x + dRun / 2, y: to.y),
-                to: to))
-        } else {
-            segments.append(.line(from: dropStart, to: to))
-        }
-        return segments
-    }
-
-    private static func descendSegments(fromX: CGFloat, archY: CGFloat, to: CGPoint, dropRun: CGFloat) -> [SpineConnectorSegment] {
-        let dRun = min(max(0, dropRun), max(0, to.x - fromX))
-        let start = CGPoint(x: fromX, y: archY)
-        let dropStart = CGPoint(x: to.x - dRun, y: archY)
-        var segments: [SpineConnectorSegment] = []
-        if start.x < dropStart.x {
-            segments.append(.line(from: start, to: dropStart))
-        }
-        if dRun > 0 {
-            segments.append(.cubic(
-                from: dropStart,
-                control1: CGPoint(x: dropStart.x + dRun / 2, y: archY),
-                control2: CGPoint(x: dropStart.x + dRun / 2, y: to.y),
-                to: to))
-        } else {
-            segments.append(.line(from: dropStart, to: to))
-        }
-        return segments
-    }
-
-    func band(_ region: SpineRegion, centerY: CGFloat) -> CGRect {
-        let left = x(region.start) - SpineLayout.bandInset
-        let right = x(region.end) + SpineLayout.bandInset
-        let extraTop: CGFloat = regionIncludesOffBranch(region) ? Self.offBranchBandTop : 0
-        return CGRect(
-            x: left,
-            y: centerY - SpineLayout.bandHalfHeight - extraTop,
-            width: max(0, right - left),
-            height: 2 * SpineLayout.bandHalfHeight + extraTop)
-    }
-
-    func grip(at x: CGFloat, in region: SpineRegion?) -> SpineGrip? {
-        guard let region, isShown(region.end) else { return nil }
-        let caliper = GrainCaliper(a: self.x(region.start), b: self.x(region.end))
-        guard region.start != Self.elsewhere else {
-            return abs(x - caliper.b) <= GrainCaliperHit.tolerance ? .end : nil
-        }
-        switch GrainCaliperHit.hit(x: x, caliper: caliper) {
-        case .a: return caliper.a <= caliper.b ? .start : .end
-        case .b: return caliper.a <= caliper.b ? .end : .start
-        case .slide: return .body
-        case .sweep: return nil
-        }
-    }
-}
-
-struct SpineRegionColors {
-    let fills: [Swatch]
-    let edge: Swatch
-    let edgeWidth: CGFloat
-
-    init(palette: Palette, body: Bool, isHeld: Bool) {
-        let amber = palette.swatch(.amber)
-        var fills = [palette.swatch(.amberWash)]
-        if palette.highContrast { fills.append(amber.opacity(0.14)) }
-        if body { fills.append(amber.opacity(isHeld ? 0.16 : 0.09)) }
-        self.fills = fills
-        edge = palette.highContrast ? palette.swatch(.amberText) : amber.opacity(0.5)
-        edgeWidth = palette.highContrast ? 1.5 : 1
-    }
-}
-
-enum SpineReadout {
-    static func liveSince(scope: ComputerScope, ancestry: SpineAncestry) -> UInt64? {
-        scope.isLive ? ancestry.activeHead : nil
     }
 }

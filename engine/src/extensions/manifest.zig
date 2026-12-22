@@ -47,7 +47,10 @@ pub const limits = struct {
     pub const field_bytes = 64;
     pub const ask_bytes = 200;
     pub const fact_bytes = 64;
-    pub const match_bytes = 128;
+    /// The longest kind of a tool a rule names (`api.ToolKind`).
+    pub const match_bytes = 64;
+    /// The longest one of a manifest already in the store.
+    const match_bytes_kept = 128;
     pub const decoders = 16;
     pub const panels = 16;
     pub const file_bytes = 64;
@@ -599,7 +602,17 @@ fn writeJoined(w: *std.Io.Writer, items: []const []const u8) std.Io.Writer.Error
 /// error, and `diag`, when given, says where. The bytes are copied first: what is checked,
 /// hashed and kept is one copy, whatever the caller does with its buffer.
 pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagnostic) Error!Manifest {
-    var r: Reader = .{ .diag = diag };
+    return readAs(gpa, bytes, .{ .diag = diag });
+}
+
+/// `parseAndValidate` for a manifest of the store, imported before.
+pub fn parseKept(gpa: std.mem.Allocator, bytes: []const u8) Error!Manifest {
+    return readAs(gpa, bytes, .{ .diag = null, .kept = true });
+}
+
+fn readAs(gpa: std.mem.Allocator, bytes: []const u8, reader: Reader) Error!Manifest {
+    var r = reader;
+    const diag = r.diag;
     if (bytes.len > limits.manifest_bytes) return r.fail(error.TooLarge, "", .{});
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -880,6 +893,9 @@ fn ruleDigest(r: Rule) [32]u8 {
 /// keeps the path of the part it reads, such as `rules[3].when.`, for a refusal to name.
 const Reader = struct {
     diag: ?*Diagnostic,
+    /// Whether the manifest comes from the store: it is held to what an import was held to when
+    /// it was made, since one the store refuses would keep every import out.
+    kept: bool = false,
     a: std.mem.Allocator = undefined,
     path: [48]u8 = undefined,
     path_len: usize = 0,
@@ -968,7 +984,7 @@ const Reader = struct {
 
     fn text(self: *const Reader, v: std.json.Value, max: usize, comptime at: []const u8) Error![]const u8 {
         const s = try self.string(v, at);
-        if (!validText(s, max)) return self.fail(error.BadText, at, .{});
+        if (!validTextIn(s, max, if (self.kept) invisibleWhenKept else invisible)) return self.fail(error.BadText, at, .{});
         return self.a.dupe(u8, s);
     }
 
@@ -1108,6 +1124,12 @@ const Reader = struct {
             const action_text = try self.string(try self.need(r, "action"), "action");
             const action = std.meta.stringToEnum(Action, action_text) orelse return self.fail(error.BadAction, "action", .{});
             const ask: ?[]const u8 = if (r.get("ask")) |x| try self.text(x, limits.ask_bytes, "ask") else null;
+            // A computer's rule holds its question as it is in the frames and the record, with no
+            // quote and no backslash (`core.input.validRuleText`): with one, no computer could
+            // ever have the rule.
+            if (ask) |question| {
+                if (!self.kept and std.mem.findAny(u8, question, "\"\\") != null) return self.fail(error.BadText, "ask", .{});
+            }
             const holds = switch (action) {
                 .hold => true,
                 .allow, .deny => false,
@@ -1166,7 +1188,7 @@ const Reader = struct {
                     .string => |given| given,
                     else => return self.fail(error.WrongType, "{s}", .{key}),
                 };
-                if (!validMatch(value)) return self.fail(error.BadRule, "{s}", .{key});
+                if (!validMatch(value, if (self.kept) limits.match_bytes_kept else limits.match_bytes)) return self.fail(error.BadRule, "{s}", .{key});
                 self.leave(kind_mark);
                 const copy = try self.a.dupe(u8, value);
                 match = if (std.mem.eql(u8, key, "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
@@ -1234,12 +1256,12 @@ const Reader = struct {
 
 /// The longest key text: `key_text_bytes` bytes of a key, each written as `\xNN`.
 const key_text_bytes = 32;
-const KeyText = [4 * key_text_bytes + 2]u8;
+pub const KeyText = [4 * key_text_bytes + 2]u8;
 
 /// A key as a diagnostic names it: its first `key_text_bytes` bytes, each byte that is not
 /// printable ASCII, or that a path uses (`.`, `[`, `]`, `\`), written `\xNN`, and an empty key
 /// written `""`. No key is left out of a path, and no key reads as two parts of it.
-fn keyText(buf: *KeyText, key: []const u8) []const u8 {
+pub fn keyText(buf: *KeyText, key: []const u8) []const u8 {
     if (key.len == 0) {
         buf[0..2].* = "\"\"".*;
         return buf[0..2];
@@ -1288,6 +1310,10 @@ pub fn validId(s: []const u8) bool {
 /// A text a person reads: UTF-8 of 1 to `max` bytes, with no control character and none of the
 /// invisible or direction-changing characters that would make it read as something else.
 pub fn validText(s: []const u8, max: usize) bool {
+    return validTextIn(s, max, invisible);
+}
+
+fn validTextIn(s: []const u8, max: usize, unseen: *const fn (u21) bool) bool {
     if (s.len == 0 or s.len > max) return false;
     const view = std.unicode.Utf8View.init(s) catch |err| switch (err) {
         error.InvalidUtf8 => return false,
@@ -1295,7 +1321,7 @@ pub fn validText(s: []const u8, max: usize) bool {
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
         if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
-        if (invisible(cp)) return false;
+        if (unseen(cp)) return false;
     }
     return true;
 }
@@ -1306,7 +1332,23 @@ pub fn validText(s: []const u8, max: usize) bool {
 /// zero-width and direction marks, line and paragraph separators, direction embeddings and
 /// isolates, word joiner and invisible operators, variation selectors, the byte order mark,
 /// interlinear annotations and tag characters.
+/// Every character Unicode ignores when it is shown is one, assigned or not: the list of
+/// `io/printable.zig`, which this module cannot import.
 pub fn invisible(cp: u21) bool {
+    if (invisibleWhenKept(cp)) return true;
+    const rest = [_][2]u21{
+        .{ 0x17b4, 0x17b5 },   .{ 0x180f, 0x180f },   .{ 0xfff0, 0xfff8 },   .{ 0x1bca0, 0x1bca3 },
+        .{ 0x1d173, 0x1d17a }, .{ 0xe0080, 0xe00ff }, .{ 0xe01f0, 0xe0fff },
+    };
+    for (rest) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
+    }
+    return false;
+}
+
+/// The part of `invisible` a manifest already in the store is held to: the store was filled by
+/// engines that looked for no other, and one manifest it refuses would keep every import out.
+fn invisibleWhenKept(cp: u21) bool {
     const ranges = [_][2]u21{
         .{ 0x00ad, 0x00ad }, .{ 0x034f, 0x034f },   .{ 0x061c, 0x061c },   .{ 0x115f, 0x1160 },
         .{ 0x180b, 0x180e }, .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e },   .{ 0x2060, 0x206f },
@@ -1419,8 +1461,8 @@ fn validFact(s: []const u8) bool {
     return true;
 }
 
-fn validMatch(s: []const u8) bool {
-    if (s.len == 0 or s.len > limits.match_bytes) return false;
+fn validMatch(s: []const u8, max: usize) bool {
+    if (s.len == 0 or s.len > max) return false;
     for (s) |c| {
         const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == ':' or c == '/';
         if (!ok) return false;

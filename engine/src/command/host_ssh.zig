@@ -259,6 +259,10 @@ fn syncOne(world: *const World, place: *const Place, h: *const hosts.Host, key_l
             try w.print("{s}: what it listed could not be written in ssh/remote/ of the data directory.\n", .{h.name});
             return .failed;
         },
+        .unregistered => {
+            try w.print("{s}: it was removed or replaced while it was synced: nothing of it was kept.\n", .{h.name});
+            return .failed;
+        },
     }
 }
 

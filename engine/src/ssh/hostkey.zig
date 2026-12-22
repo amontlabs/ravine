@@ -80,13 +80,9 @@ pub fn publicKeyLine(out: []u8, key: *const Key) ?[]const u8 {
 /// `timeout_ms` in all.
 pub fn peekHostKey(sock: [:0]const u8, timeout_ms: u32, out: *Key) Error!void {
     const deadline = io.socket.Deadline.afterMs(timeout_ms) catch return error.TimedOut;
-    const started = io.socket.connectStarted(sock) catch return error.Unreachable;
-    var conn: Conn = .{ .fd = started.fd, .deadline = deadline };
+    var conn: Conn = .{ .fd = io.socket.connectWithin(sock, @max(timeout_ms, 1)) catch return error.Unreachable, .deadline = deadline };
     defer sys.close(conn.fd);
-    if (started.pending) {
-        try conn.wait(io.socket.poll_out);
-        if (!io.socket.connectEnded(conn.fd)) return error.Unreachable;
-    }
+    sys.setNonBlocking(conn.fd) catch return error.Unreachable;
     try conn.sendAll(client_version ++ "\r\n");
     try conn.readVersion();
     const server_init = try conn.readMessage(msg_kexinit);

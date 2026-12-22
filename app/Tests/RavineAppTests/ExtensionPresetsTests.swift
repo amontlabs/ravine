@@ -283,6 +283,14 @@ import Testing
         #expect(throws: E(.tooMany, "presets.hosts")) {
             try ExtensionManifest.read(Data(manifest(hosts: 33).utf8))
         }
+        // The kind of a tool a rule names, as long as the app says it may be and one byte longer.
+        func rule(kind n: Int) -> Data {
+            Data(Self.acme.replacingOccurrences(of: "\"versioned_prefix\":\"delete_\"", with: "\"equals\":\"\(String(repeating: "k", count: n))\"").utf8)
+        }
+        #expect(try ExtensionManifest.read(rule(kind: ExtensionManifest.Limits.matchBytes)).rules.count == 2)
+        #expect(throws: E(.badRule, "rules[0].when.kind.equals")) {
+            try ExtensionManifest.read(rule(kind: ExtensionManifest.Limits.matchBytes + 1))
+        }
         let deep = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"deep\",\"name\":\"Deep\",\"panels\":[{\"id\":\"p\",\"title\":\"P\",\"x\":"
         func panel(_ k: Int) -> Data { Data((deep + String(repeating: "[", count: k) + String(repeating: "]", count: k) + "}]}").utf8) }
         #expect(try ExtensionManifest.read(panel(7)).panels.count == 1)

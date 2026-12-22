@@ -295,6 +295,25 @@ import Testing
         #expect(BoundarySeenHost(host: "x", listedRefused: true).summary == "refused")
     }
 
+    /// Boundary and the Network lens count the connections of one record alike: a connection Ravine
+    /// opened has a line when it begins and one when it ends, and one refused before it named a host
+    /// has an address, which no list takes.
+    @Test func boundaryCountsConnectionsAsTheNetworkLensDoes() {
+        func line(_ seq: UInt64, _ fields: [String: Any]) -> RecordLine {
+            RecorderNavigationTests.line(seq, fields)
+        }
+        let lines = [
+            line(1, ["host": "api.example.com", "address": "192.0.2.1:443", "id": 1, "way": "ended"]),
+            line(2, ["host": "api.example.com", "address": "192.0.2.1:443", "id": 1, "way": "closed", "bytes_out": 10, "bytes_in": 20]),
+            line(3, ["host": "", "address": "203.0.113.5:22", "id": 2, "way": "refused", "why": "outbound-denied", "denied": true]),
+        ]
+        let seen = BoundarySeenHost.build(lists: nil, lines: lines, allowed: [])
+        #expect(seen.map(\.host) == ["api.example.com"])
+        #expect(seen.map(\.summary) == ["reached 1×"])
+        #expect(seen.first?.firstSeenNs == lines[0].timeNs)
+        #expect(NetworkHostTally.of(lines).map(\.reaches) == [1, 0])
+    }
+
     @Test func theBoundaryDockPresentsNoSheetAndNoNativePicker() throws {
         let text = try Self.code("Shell/BoundaryDockContent.swift")
         #expect(!text.contains("ComputerSettingsSheet"))
@@ -420,12 +439,12 @@ import Testing
                 "provider": "anthropic", "model": "claude-sonnet-4-6",
             ])),
         ]
-        let conversations = TrafficConversation.build(rows)
+        let conversations = TrafficConversation.build(rows.map(\.line))
         #expect(conversations.count == 1)
         let conv = try #require(conversations.first)
         #expect(conv.conversation == "conv-a")
         #expect(conv.provider == "anthropic")
-        #expect(conv.model == "claude-sonnet-4-6")
+        #expect(conv.modelAsked == "claude-sonnet-4-6")
         #expect(conv.requests.map(\.requestText) == ["2", "1"])
 
         let req1 = conv.requests[1]

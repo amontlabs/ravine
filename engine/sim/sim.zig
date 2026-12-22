@@ -29,6 +29,7 @@ const world = @import("world.zig");
 const coverage = @import("coverage.zig");
 const shrink = @import("shrink.zig");
 const explore = @import("explore.zig");
+const sim_args = @import("args.zig");
 const sim_threads = @import("threads.zig");
 const Bench = @import("bench.zig").Bench;
 
@@ -212,7 +213,7 @@ fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *
 
 pub fn main(init: std.process.Init) !void {
     sim_threads.configure(init.minimal.environ);
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const args = try sim_args.merged(init.arena.allocator(), try init.minimal.args.toSlice(init.arena.allocator()), 3) orelse usage();
     if (args.len != 4) usage();
     const first = std.fmt.parseInt(u64, args[1], 10) catch usage();
     const count = std.fmt.parseInt(u64, args[2], 10) catch usage();
@@ -282,8 +283,13 @@ fn report(sim: *Sim(.none), violation: world.Violation, seed: u64, steps: u64) !
     // A history is its seed and its length: run again, it fails the same way.
     const again = try sim.run(seed, steps);
     const same_way = if (again) |v| v.step == violation.step and v.law == violation.law and std.mem.eql(u8, v.detail, violation.detail) else false;
-    std.debug.print("{s}: zig build sim -Dseed={d} -Dseeds=1 -Dsteps={d}\n", .{
-        if (same_way) "reproduce with" else "did not fail again the same way (report it as flaky):",
+    std.debug.print("{s}: zig build {s} -Dseed={d} -Dseeds=1 -Dsteps={d}\n", .{
+        if (same_way) "reproduce with" else "did not fail again the same way (report it as flaky)",
+        // The limits the history ran with are part of it.
+        switch (api.limits_profile) {
+            .prod => "sim",
+            .tiny => "sim-tiny",
+        },
         seed,
         steps,
     });
@@ -642,6 +648,7 @@ test {
     _ = coverage;
     _ = shrink;
     _ = explore;
+    _ = sim_args;
     _ = sim_threads;
     _ = @import("bench.zig");
     _ = @import("reads.zig");

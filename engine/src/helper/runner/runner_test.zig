@@ -55,6 +55,14 @@ const FakeState = struct {
     shutdown_fails: bool = false,
     pauses: std.atomic.Value(u32) = .init(0),
     resumes: std.atomic.Value(u32) = .init(0),
+    /// A block the guest writes as soon as its vCPUs run again, before the resume returns, and
+    /// how that write went.
+    write_on_resume: ?u64 = null,
+    /// Called once the machine is paused, before the waited pause is answered.
+    on_pause: ?*const fn (slot: usize) void = null,
+    /// What a waited resume answers, once it wrote what `write_on_resume` asks; null: it is done.
+    resume_says: ?[:0]const u8 = null,
+    resume_write: ?anyerror!void = null,
     runs: u32 = 0,
     vcpus: u8 = 0,
     ram_mib: u32 = 0,
@@ -94,6 +102,10 @@ const FakeState = struct {
         s.shutdown_fails = false;
         s.pauses.store(0, .release);
         s.resumes.store(0, .release);
+        s.on_pause = null;
+        s.write_on_resume = null;
+        s.resume_says = null;
+        s.resume_write = null;
         s.runs = 0;
         s.vcpus = 0;
         s.ram_mib = 0;
@@ -223,7 +235,12 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         fn error_result(_: krun.KrunError) callconv(.c) u64 {
             return krun.error_vmm_internal;
         }
-        fn error_message(_: krun.KrunError, _: krun.KrunPushStr) callconv(.c) void {}
+        fn error_message(_: krun.KrunError, writer: krun.KrunPushStr) callconv(.c) void {
+            const text = st().resume_says orelse return;
+            const w: *const krun.KrunVtableHandle = @ptrCast(@alignCast(writer orelse return));
+            const vt: *const krun.KrunPushStrVtable = @ptrCast(@alignCast(w.vtable_ptr orelse return));
+            _ = (vt.push orelse return)(@constCast(w.user_data), .{ .data = text.ptr, .len = text.len });
+        }
         fn destroy(h: krun.KrunHandle) callconv(.c) void {
             st().free(h);
         }
@@ -360,11 +377,19 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         }
         fn pause_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             _ = st().pauses.fetchAdd(1, .acq_rel);
+            if (st().on_pause) |call| call(slot);
             return krun.result_success;
         }
-        fn resume_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-            _ = st().resumes.fetchAdd(1, .acq_rel);
-            return krun.result_success;
+        fn resume_wait(_: krun.KrunVmmHandle, _: u32, err: *krun.KrunError) callconv(.c) krun.KrunResult {
+            const s = st();
+            _ = s.resumes.fetchAdd(1, .acq_rel);
+            if (s.write_on_resume) |block| {
+                const bytes: [storage.ext4.block_size]u8 = @splat('R');
+                s.resume_write = s.guestWrite(block * storage.ext4.block_size, &bytes);
+            }
+            if (s.resume_says == null) return krun.result_success;
+            err.* = s.new();
+            return krun.error_vmm_internal;
         }
         fn shutdown(_: krun.KrunVmmHandle, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
@@ -1234,6 +1259,68 @@ test "the prep boot answers shutdown as prep-base.sh sends it, and ends with not
     try testing.expectError(error.NotFound, sys.stat(ctl));
 }
 
+/// A socket that is always readable and never gives a connection, in a listener's place: what a
+/// listener is on Linux once no descriptor is left.
+const StuckListener = struct {
+    peer: sys.Fd,
+
+    fn put(l: *control.Listener) !StuckListener {
+        var pair: [2]sys.Fd = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.TestUnexpectedResult;
+        try sys.writeAll(pair[1], "x");
+        try io.socket.setNonBlocking(pair[0]);
+        sys.close(l.fd);
+        l.fd = pair[0];
+        return .{ .peer = pair[1] };
+    }
+
+    /// Waits for four tries: three whole pauses lie between them.
+    fn expectPauses(failures: *const std.atomic.Value(u32), began: u64) !void {
+        while (failures.load(.acquire) < 4) {
+            if (try sys.tryAwakeNs() - began > 10 * std.time.ns_per_s) return error.TestUnexpectedResult;
+            sys.sleepMs(1);
+        }
+        try testing.expect(try sys.tryAwakeNs() - began >= 3 * serve.accept_pause_ms * std.time.ns_per_ms);
+    }
+};
+
+test "a loop that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const dir = try daemon.lock.TestDir.make();
+    defer removeTree(dir.path());
+    const T = struct {
+        fn command(_: *anyopaque, _: *serve.Conn, _: *const control.Command) control.Reply {
+            return .ok;
+        }
+        fn connect(_: *anyopaque, _: u16) ?sys.Fd {
+            return null;
+        }
+        fn serveNone(_: *anyopaque, _: sys.Fd, _: *sys.Wake, _: *const std.atomic.Value(bool)) void {}
+    };
+    var ctx: u8 = 0;
+    var b: sys.PathBuf = undefined;
+    {
+        var s: serve.Server = .{
+            .gpa = gpa,
+            .listener = try control.Listener.open(try sys.pathZ(&b, "{s}/h.sock", .{dir.path()})),
+            .target = .{ .ctx = &ctx, .command_fn = T.command, .connect_fn = T.connect },
+            .uid = sys.geteuid(),
+        };
+        const stuck = try StuckListener.put(&s.listener);
+        defer sys.close(stuck.peer);
+        const began = try sys.tryAwakeNs();
+        try s.start();
+        defer s.stop();
+        try StuckListener.expectPauses(&s.accept_failures, began);
+    }
+    var w: serve.UnixSocketWorker = .{ .listener = try control.Listener.open(try sys.pathZ(&b, "{s}/w.sock", .{dir.path()})) };
+    const stuck = try StuckListener.put(&w.listener);
+    defer sys.close(stuck.peer);
+    const began = try sys.tryAwakeNs();
+    try w.start(&ctx, T.serveNone);
+    defer w.stop();
+    try StuckListener.expectPauses(&w.accept_failures, began);
+}
+
 test "a server serves every connection at once, sends events to monitors alone, and ends every one on stop" {
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
@@ -1817,6 +1904,81 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     defer sys.close(fd);
     var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+}
+
+/// A callback in the middle of its exchange: the browser asked, and the guest was sent the request
+/// and says nothing yet.
+const Exchange = struct {
+    dir: daemon.lock.TestDir,
+    server: serve.Server,
+    ports: signin_mod.Ports,
+    listen: sys.Fd,
+    browser: sys.Fd,
+    guest: sys.Fd,
+
+    fn start(e: *Exchange) !void {
+        e.dir = try daemon.lock.TestDir.make();
+        errdefer removeTree(e.dir.path());
+        e.server = .{ .gpa = gpa, .listener = undefined, .target = undefined, .uid = sys.geteuid() };
+        var b: sys.PathBuf = undefined;
+        e.listen = try io.socket.listen(try sys.pathZ(&b, "{s}/callback.sock", .{e.dir.path()}));
+        errdefer sys.close(e.listen);
+        try e.ports.init(gpa, &e.server, e.dir.path());
+        errdefer e.ports.closeAll();
+        const port = try freeLoopbackPort();
+        var link: [256]u8 = undefined;
+        try e.ports.open(3, try std.fmt.bufPrint(&link, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port}));
+        e.browser = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        errdefer sys.close(e.browser);
+        io.socket.setTimeouts(e.browser, 5000);
+        var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        try testing.expectEqual(@as(c_int, 0), c.connect(e.browser, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        var request: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&request, "GET /callback?code=1&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        try io.socket.sendAll(e.browser, text);
+        try testing.expect(try io.socket.pollReadable(e.listen, 5000));
+        e.guest = (try io.socket.acceptNext(e.listen)) orelse return error.TestUnexpectedResult;
+        errdefer sys.close(e.guest);
+        io.socket.setTimeouts(e.guest, 5000);
+        var got: [512]u8 = undefined;
+        const n = try io.socket.recvFull(e.guest, &got);
+        try testing.expectEqualStrings("SILC", got[0..4]);
+        try testing.expectEqual(port, std.mem.readInt(u16, got[4..6], .big));
+        try testing.expectEqualStrings(text, got[6..n]);
+    }
+
+    fn end(e: *Exchange) void {
+        e.ports.closeAll();
+        sys.close(e.guest);
+        sys.close(e.browser);
+        sys.close(e.listen);
+        removeTree(e.dir.path());
+    }
+};
+
+test "a callback port closes at once while the computer has not answered" {
+    var e: Exchange = undefined;
+    try e.start();
+    defer e.end();
+    const start = try sys.tryAwakeNs();
+    e.ports.close(3);
+    try testing.expect(elapsedMs(start) < 2000);
+    var page: [2048]u8 = undefined;
+    const n = try io.socket.recvFull(e.browser, &page);
+    try testing.expectEqualStrings(signin.answer.unclear_page, page[0..n]);
+}
+
+test "a program that answers and keeps its connection is a sign-in that arrived" {
+    var e: Exchange = undefined;
+    try e.start();
+    defer e.end();
+    try io.socket.sendAll(e.guest, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n<script>");
+    var page: [2048]u8 = undefined;
+    const n = try io.socket.recvFull(e.browser, &page);
+    try testing.expectEqualStrings(signin.answer.received_page, page[0..n]);
+    const start = try sys.tryAwakeNs();
+    e.ports.close(3);
+    try testing.expect(elapsedMs(start) < 2000);
 }
 
 fn caseAuthorityServedOnCaSock(slot: usize) !void {
@@ -2410,15 +2572,339 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
 
-    run.r.hook.mutex.lock();
-    run.r.hook.paused_by_fault = true;
-    run.r.hook.mutex.unlock();
+    run.r.hook.fault();
     run.r.pauseOnFault();
     switch (try mon.next()) {
         .paused_by_fault => {},
         else => return error.TestUnexpectedResult,
     }
     try testing.expectEqual(daemon.control.Phase.paused, run.r.phase);
+    try run.stop();
+}
+
+fn caseResumeAfterFault(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // A copy failed: the store takes no change until the computer goes on.
+    run.r.hook.fault();
+    run.r.mutex.lock();
+    run.r.pauseOnFault();
+    run.r.mutex.unlock();
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    // The guest writes the moment it runs again.
+    fake.write_on_resume = 301;
+    try expectOk(try ask(run.r, .@"resume"));
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    try run.stop();
+}
+
+/// A copy that failed: the store takes no change, and the helper has the computer to pause.
+fn copyFailed(r: *managed.Runner) void {
+    r.hook.fault();
+    r.mutex.lock();
+    r.pauseOnFault();
+    r.mutex.unlock();
+}
+
+fn caseResumeRefusedAfterFault(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    copyFailed(run.r);
+    // As on macOS, where a failure that does not say otherwise is one before any vCPU was asked.
+    run.r.opts.resume_failure_is_refusal = true;
+    // Withdrawn, or refused, whether or not the disk's worker still had a change of the guest's to
+    // make: libkrun does not stop it with the vCPUs.
+    for ([_][:0]const u8{ "resume: timed out and withdrawn; it will not happen", "resume: the event loop stopped while carrying it out" }) |says| {
+        for ([_]?u64{ null, 301 }) |queued| {
+            fake.resume_says = says;
+            fake.write_on_resume = queued;
+            try expectErr(.failed, try ask(run.r, .@"resume"));
+            try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+            try testing.expect(run.r.hook.pausedByFault());
+        }
+    }
+    fake.resume_says = null;
+    try expectOk(try ask(run.r, .@"resume"));
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    try testing.expect(!run.r.hook.pausedByFault());
+    try run.stop();
+}
+
+/// The lines one scenario's helper wrote in its log.
+const Said = struct {
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    fn say(line: []const u8) void {
+        len = @min(line.len, buf.len);
+        @memcpy(buf[0..len], line[0..len]);
+    }
+};
+
+fn caseResumeLateAfterFault(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    opts.say = Said.say;
+    try run.startSlot(slot, &w, opts);
+    defer run.end();
+    copyFailed(run.r);
+    // Some vCPUs run, and the others as each answers.
+    fake.resume_says = "resume: vcpu 1 did not resume within 1s; the VM runs again as each vCPU asked to resume answers";
+    fake.write_on_resume = 301;
+    // It is done, and the log has what took so long.
+    Said.len = 0;
+    try expectOk(try ask(run.r, .@"resume"));
+    try testing.expect(std.mem.indexOf(u8, Said.buf[0..Said.len], "vcpu 1 did not resume within 1s") != null);
+    try testing.expect(std.mem.indexOf(u8, Said.buf[0..Said.len], " ms ") != null);
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    // It runs, and the helper says so: a fault from here on pauses it again.
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    try testing.expect(!run.r.hook.pausedByFault() and !run.r.reached.paused.load(.acquire));
+    try expectOk(try ask(run.r, .@"resume"));
+    copyFailed(run.r);
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try run.stop();
+}
+
+fn caseResumeFailedNobodyKnows(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    // As on Linux, where libkrun says the same of a resume no vCPU heard and of one that came late.
+    opts.resume_failure_is_refusal = false;
+    try run.startSlot(slot, &w, opts);
+    defer run.end();
+    copyFailed(run.r);
+    fake.resume_says = "resume: vcpu response: Timeout";
+    fake.write_on_resume = 301;
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    // The guest may run: what it writes lands, and a new fault pauses it.
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    // It may not: a resume asked for again is asked of libkrun again, never answered from what the
+    // helper supposes.
+    const asked = fake.resumes.load(.acquire);
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try testing.expectEqual(asked + 1, fake.resumes.load(.acquire));
+    // One that surely runs none puts the pause back; the computer was not paused by a fault now.
+    fake.resume_says = "resume: timed out and withdrawn; it will not happen";
+    fake.write_on_resume = null;
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try testing.expect(run.r.reached.paused.load(.acquire) and !run.r.hook.pausedByFault());
+    // Once done, it is known.
+    fake.resume_says = null;
+    try expectOk(try ask(run.r, .@"resume"));
+    const known = fake.resumes.load(.acquire);
+    try expectOk(try ask(run.r, .@"resume"));
+    try testing.expectEqual(known, fake.resumes.load(.acquire));
+    // A pause of a computer nobody knows of leaves it paused, for sure.
+    fake.resume_says = "resume: vcpu response: Timeout";
+    try expectOk(try ask(run.r, .pause));
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try expectOk(try ask(run.r, .pause));
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try run.stop();
+}
+
+fn caseFaultWhilePausedIsTold(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    try expectOk(try ask(run.r, .pause));
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const line = link.snapshot(.disk_tap).next_n;
+    // A change the guest had asked for before the pause fails after it.
+    copyFailed(run.r);
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    // Told once, however many of the helper's ticks see it.
+    run.r.mutex.lock();
+    run.r.pauseOnFault();
+    run.r.mutex.unlock();
+    try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    try run.stop();
+}
+
+fn caseFaultPauseEndsHolds(slot: usize) !void {
+    const hold = @import("boundary").hold;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    var held: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    switch (try holds.admit(&held, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    run.r.hook.fault();
+    run.r.mutex.lock();
+    run.r.pauseOnFault();
+    run.r.mutex.unlock();
+    const still_held = holds.parked(&held);
+    if (still_held) holds.endAll();
+    try testing.expect(!still_held);
+    try run.stop();
+}
+
+/// Your yes for a held request, while a disk fault pauses the computer that sent it.
+const AnswerInPause = struct {
+    const hold = @import("boundary").hold;
+    var runner: [max_fake_slots]?*managed.Runner = @splat(null);
+    var reply: [max_fake_slots]?anyerror!void = @splat(null);
+
+    fn say(slot: usize) void {
+        reply[slot] = give(runner[slot] orelse return);
+    }
+
+    fn give(r: *managed.Runner) !void {
+        const key = hold.Fingerprint.ofConnection("api.example.com", 443).key;
+        var hex: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&hex, "{x}", .{key});
+        try expectOk(try ask(r, .{ .answer = .{ .fingerprint = text, .line = 1, .answer = .allow_once, .rule_version = 1 } }));
+    }
+};
+
+fn caseAnswerDuringFaultPause(slot: usize) !void {
+    const hold = AnswerInPause.hold;
+    var policy = try limited(1, &.{"example.com"});
+    policy.ask_unlisted = true;
+    var w = try World.make(1, policy);
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    var held: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    switch (try holds.admit(&held, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    // The vCPUs are paused, the runner's lock is held, and the held requests have not ended yet.
+    AnswerInPause.runner[slot] = run.r;
+    AnswerInPause.reply[slot] = null;
+    fakeOf(slot).on_pause = AnswerInPause.say;
+    copyFailed(run.r);
+    try (AnswerInPause.reply[slot] orelse return error.TestUnexpectedResult);
+    // The answer let the request go; the pause's end of the holds came after it and changed
+    // nothing, and no yes is kept for another request.
+    const yes = switch (held.outcome orelse return error.TestUnexpectedResult) {
+        .go => |y| y orelse return error.TestUnexpectedResult,
+        .refuse => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 0), holds.counts().late);
+    try testing.expect(try holds.spend(yes));
+    try testing.expect(!try holds.spend(yes));
+    try run.stop();
+}
+
+fn caseCheckpointPastMatcherMoments(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // Every moment the matcher keeps is taken, as after that many checkpoints of one run.
+    run.r.bridge_mutex.lock();
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    m.counts.moment_len = matcher.types.limits.moments;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    // Its delta is in the computer's folder.
+    var fb: [storage.io.name_max]u8 = undefined;
+    var pb: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.data_name(&fb, 1) }));
+    run.r.bridge_mutex.lock();
+    m.counts.moment_len = 0;
+    run.r.bridge_mutex.unlock();
+    try run.stop();
+}
+
+fn caseBoundaryLogLastCount(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // A burst over the file's budget, no time after it, and then the computer's stop.
+    const Clock = struct {
+        fn stopped() u64 {
+            return 1;
+        }
+    };
+    const out = &run.r.net.record;
+    _ = c.pthread_mutex_lock(&out.mutex);
+    out.clock = Clock.stopped;
+    out.budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 1, .lines_ns = 1 };
+    _ = c.pthread_mutex_unlock(&out.mutex);
+    for (0..3) |_| out.write("\"kind\":\"lookup\"", .{});
+    try run.stop();
+    var pb: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/boundary.log", .{w.dir()}), 1 << 20);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"why\":\"over-budget\",\"lines\":3,") != null);
+}
+
+fn caseConsoleLastLine(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    opts.pty = true;
+    try run.startSlot(slot, &w, opts);
+    defer run.end();
+    try sys.writeAll(fake.console_out, "a whole line\nlast words");
+    try run.stop();
+    var pb: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&pb, "{s}/console.log", .{w.dir()}), .read);
+    defer sys.close(fd);
+    var text: [4096]u8 = undefined;
+    const got = text[0..try sys.readFull(fd, &text)];
+    try testing.expect(std.mem.indexOf(u8, got, "a whole line") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "[missing newline] last words\n") != null);
+}
+
+fn caseFactLineAfterFaultGap(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // The pause's own gap is the disk tap's first line, which the observer never gave.
+    run.r.hook.fault();
+    run.r.pauseOnFault();
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, changed(24, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    try testing.expectEqual(@as(u64, 2), m.facts[0].line);
     try run.stop();
 }
 
@@ -2451,6 +2937,17 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         casePolicyTimedOutRetry,
         caseAttachTimedOutDetach,
         caseB20fPauseOnFault,
+        caseFactLineAfterFaultGap,
+        caseResumeAfterFault,
+        caseResumeRefusedAfterFault,
+        caseResumeLateAfterFault,
+        caseResumeFailedNobodyKnows,
+        caseFaultWhilePausedIsTold,
+        caseFaultPauseEndsHolds,
+        caseAnswerDuringFaultPause,
+        caseCheckpointPastMatcherMoments,
+        caseConsoleLastLine,
+        caseBoundaryLogLastCount,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,
@@ -2524,6 +3021,9 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     // Feed a boundary connection line through the real LineHook into Matcher.connection.
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
     try testing.expectEqual(@as(u32, 1), m.fact_len);
     switch (m.facts[0].body) {
         .connection => |conn| {
@@ -2571,4 +3071,615 @@ test "a file the disk came with is said by its path from the guest's first write
     l.mutex.unlock();
     try testing.expect(said);
     try run.stop();
+}
+
+/// A command sent on a connection of its own and not answered yet.
+fn send(r: *managed.Runner, cmd: control.Command) !*control.Client {
+    const cl = try client(r);
+    errdefer closeClient(cl);
+    try cl.send(cmd);
+    return cl;
+}
+
+/// Waits, 10 s at most, until `n` calls of the control threads wait for the write hook or hold it.
+fn awaitHookCallers(r: *managed.Runner, n: u32) !void {
+    for (0..2000) |_| {
+        if (r.hook.callers.load(.acquire) == n) return;
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a change of the guest's that keeps the disk hook's lock holds up no command but a checkpoint" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hosts = [_][]const u8{"example.com"};
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &hosts, .value = "value-five-0123456789" } }));
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &hosts, .value = "value-six-0123456789" } }));
+    {
+        // As a discard of the whole disk keeps it, while each block is copied.
+        run.r.hook.mutex.lock();
+        defer run.r.hook.mutex.unlock();
+        const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+        defer closeClient(checkpoint);
+        try awaitHookCallers(run.r, 1);
+        // The tick looks at the store every 10 ms meanwhile.
+        try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+        try expectOk(try ask(run.r, .{ .register_launch = .{ .run = 1, .name = "agent", .token = "0123456789abcdef" } }));
+        try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+        try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 3 } }));
+        try expectOk(try ask(run.r, .{ .wipe_secret = .{ .id = 6 } }));
+        try testing.expect(!run.r.vault.holds(5) and !run.r.vault.holds(6));
+        try expectOk(try ask(run.r, .pause));
+        try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+        try expectOk(try ask(run.r, .@"resume"));
+        try expectOk(try ask(run.r, .stop));
+    }
+    try run.stop();
+}
+
+/// `cmd` as the helper gets to it once the engine closed the connection it came on.
+fn carryOutLate(r: *managed.Runner, cmd: control.Command) !control.Reply {
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer sys.close(pair[0]);
+    sys.close(pair[1]);
+    var conn: serve.Conn = .{ .server = &r.server, .fd = pair[0] };
+    const t = r.server.target;
+    return t.command_fn(t.ctx, &conn, &cmd);
+}
+
+test "a command the engine gave up on is not carried out after a newer one, and one that takes away still is" {
+    const hosts = [_][]const u8{"example.com"};
+    var w = try World.make(1, try limited(1, &hosts));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const value = "value-five-0123456789";
+    const attach: control.Command = .{ .attach_secret = .{ .id = 5, .epoch = 7, .hosts = &hosts, .value = value } };
+    // A secret detached is not attached again by the attach given up before.
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 8 } }));
+    _ = try carryOutLate(run.r, attach);
+    try testing.expect(!run.r.vault.holds(5));
+    // One attached again is not taken by the detach given up before, and is by a newer one.
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .epoch = 9, .hosts = &hosts, .value = value } }));
+    _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 8 } });
+    try testing.expect(run.r.vault.holds(5));
+    _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 10 } });
+    try testing.expect(!run.r.vault.holds(5));
+    // A secret deleted has no newer attach.
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .epoch = 11, .hosts = &hosts, .value = value } }));
+    _ = try carryOutLate(run.r, .{ .wipe_secret = .{ .id = 6 } });
+    try testing.expect(!run.r.vault.holds(6));
+    // A computer paused does not run again, and one resumed is not paused again.
+    try expectOk(try ask(run.r, .pause));
+    _ = try carryOutLate(run.r, .@"resume");
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try expectOk(try ask(run.r, .@"resume"));
+    _ = try carryOutLate(run.r, .pause);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    // A policy that widens stays given up; one that narrows is applied.
+    _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 12, .mode = .open, .narrowing = false } });
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 13, .mode = .closed } });
+    try testing.expectEqual(@as(u64, 13), (try status(run.r)).policy_epoch);
+    // A checkpoint given up is in no list of the engine's: none is made, and nothing is forked.
+    _ = try carryOutLate(run.r, .{ .checkpoint = .{ .id = 1 } });
+    try testing.expectEqual(@as(?u64, null), run.r.store.?.openId());
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e09", .{w.data()});
+    _ = try carryOutLate(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest } });
+    try testing.expectError(error.NotFound, sys.stat(dest));
+    try run.stop();
+}
+
+test "a checkpoint given up while it waits for the guest's change is never made" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    const done = hook.done orelse return error.TestUnexpectedResult;
+    // The guest's change is let through, and takes longer to land than the engine waits.
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+    try awaitHookCallers(run.r, 1);
+    closeClient(checkpoint);
+    done(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    try awaitHookCallers(run.r, 0);
+    const st = if (run.r.store) |*s| s else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, null), st.openId());
+    // The next one, waited for, is made.
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    try testing.expectEqual(@as(?u64, 2), st.openId());
+    try run.stop();
+}
+
+/// The observer's events passed on, each gap and commit with a report of the guest's kernel put in
+/// the ring just before it, as a guest that never stops reporting would; and how many of them read
+/// the ring at once.
+const Reporting = struct {
+    r: *managed.Runner,
+    rings: *Rings,
+    under: storage.observer.Sink,
+    reports: u32 = 0,
+    read_at_once: u32 = 0,
+
+    fn emit(ctx: *anyopaque, ev: storage.observer.Event) void {
+        const t: *Reporting = @ptrCast(@alignCast(ctx));
+        const m = t.r.matcher orelse return;
+        switch (ev) {
+            .gap, .commit => {
+                t.rings.write(100 + t.reports, managed.root_devs[0], 1);
+                t.reports += 1;
+                const before = m.report_len;
+                t.under.emit(t.under.ctx, ev);
+                t.read_at_once += @intFromBool(m.report_len != before);
+            },
+            .fact => t.under.emit(t.under.ctx, ev),
+        }
+    }
+};
+
+test "the gaps of one write of the guest's read its reports once, at the write's end" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    var t: Reporting = .{ .r = run.r, .rings = &rings, .under = obs.sink };
+    run.r.region = rings.buf;
+    obs.sink = .{ .ctx = &t, .emit = Reporting.emit };
+    // Blocks of the filesystem's own written outside its journal: a gap each.
+    const table = obs.geo.groups[0].itable;
+    const junk: [8 * storage.ext4.block_size]u8 = @splat(0xA5);
+    try Fake.guestWrite(table * storage.ext4.block_size, &junk);
+    try testing.expect(t.reports > 1);
+    try testing.expectEqual(@as(u32, 0), t.read_at_once);
+    // The guest was still held in its write when they were read: a power-off after it loses none.
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(t.reports, m.report_len);
+    obs.sink = t.under;
+    try run.stop();
+}
+
+test "the transactions of one write of the guest's read its reports once, at the write's end, and each is decided" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    var t: Reporting = .{ .r = run.r, .rings = &rings, .under = obs.sink };
+    run.r.region = rings.buf;
+    // As the observer says the transactions of one write that holds five.
+    obs.beginCall();
+    for (1..6) |tid| {
+        t.under.emit(t.under.ctx, changed(100 + @as(u32, @intCast(tid)), @intCast(tid)));
+        Reporting.emit(&t, .{ .commit = @intCast(tid) });
+    }
+    obs.endCall();
+    try testing.expectEqual(@as(u32, 0), t.read_at_once);
+    const after = run.r.hook.after orelse return error.TestUnexpectedResult;
+    after.call(after.ctx);
+    try testing.expectEqual(t.reports, m.report_len);
+    try testing.expectEqual(@as(u32, 5), m.fact_len);
+    try testing.expectEqual(@as(u32, 5), m.opinions.decided_facts);
+    try run.stop();
+}
+
+test "checkpoints given up while the guest's change lands leave the helper's connections free for a pause" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    const done = hook.done orelse return error.TestUnexpectedResult;
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    // One asked for after the other, each given up: as many as the helper serves at once.
+    for (0..serve.conns_max) |i| {
+        const cl = try send(run.r, .{ .checkpoint = .{ .id = 1 + i } });
+        try awaitHookCallers(run.r, 1);
+        closeClient(cl);
+    }
+    for (0..2000) |_| {
+        if (run.r.server.served() == 0) break;
+        sys.sleepMs(5);
+    }
+    // The change has still not landed.
+    const taken = ask(run.r, .pause);
+    done(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    try expectOk(try taken);
+    try run.stop();
+}
+
+test "a helper whose machine ended in the middle of the guest's change ends too, with a checkpoint waiting for that change" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+    defer closeClient(checkpoint);
+    try awaitHookCallers(run.r, 1);
+    // libkrun's loop ends, and its disk's worker with it: nobody will say the change is done.
+    try run.stopMachine();
+    const Ending = struct {
+        fn end(r: *Running, ended: *std.atomic.Value(bool)) void {
+            r.finish() catch {};
+            ended.store(true, .release);
+        }
+    };
+    var ended: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Ending.end, .{ &run, &ended });
+    for (0..2000) |_| {
+        if (ended.load(.acquire)) break;
+        sys.sleepMs(5);
+    }
+    const in_time = ended.load(.acquire);
+    // Whatever it found, the test ends: the change is said done.
+    if (!in_time) hook.done.?(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    t.join();
+    try testing.expect(in_time);
+}
+
+test "a fault told as the computer was resumed is not told again when it is paused for it" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const line = link.snapshot(.disk_tap).next_n;
+    try expectOk(try ask(run.r, .pause));
+    {
+        // No tick comes in between: a change still with the disk's worker fails just after the
+        // resume began, so the resume finds a fault nobody was told of, and tells it.
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        run.r.hook.beginResume();
+        run.r.hook.fault();
+        run.r.tellUntold();
+        try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+        // The resume is answered, and the computer runs, with a fault of its own to be paused for.
+        run.r.hook.unpause();
+        run.r.phase = .booted;
+        try testing.expect(run.r.hook.pausedByFault());
+        run.r.pauseOnFault();
+        try testing.expectEqual(control.Phase.paused, run.r.phase);
+        try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    }
+    // One event for the engine too: the next it hears is of the next fault.
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try expectOk(try ask(run.r, .@"resume"));
+    run.r.hook.fault();
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    // The tick that told it is over: its line comes just after its event.
+    run.r.mutex.lock();
+    run.r.mutex.unlock();
+    try testing.expectEqual(line + 2, link.snapshot(.disk_tap).next_n);
+    try run.stop();
+}
+
+test "a policy and a connection's own thread wait for nothing the guest's disk holds, and the matcher hears connections in the order of their lines" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    const Lines = struct {
+        fn write(record: *@import("boundary").record.Record, done: *std.atomic.Value(bool)) void {
+            for (1..4) |id| record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":1,\"received\":2", .{id});
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const first = link.snapshot(.boundary).next_n;
+    // The disk's worker says one event after another, and has the bridge.
+    run.r.bridge_mutex.lock();
+    const writer = std.Thread.spawn(.{}, Lines.write, .{ shared.record, &done }) catch |err| {
+        run.r.letBridgeGo();
+        return err;
+    };
+    const said = said: {
+        defer writer.join();
+        defer run.r.letBridgeGo();
+        for (0..2000) |_| {
+            if (link.snapshot(.boundary).next_n > first) break;
+            sys.sleepMs(5);
+        }
+        // The boundary takes a policy only once no line is searched with the values before it.
+        const reply = ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } });
+        for (0..200) |_| {
+            if (done.load(.acquire)) break;
+            sys.sleepMs(5);
+        }
+        try testing.expectEqual(@as(u32, 0), m.fact_len);
+        break :said .{ .reply = reply, .done = done.load(.acquire) };
+    };
+    try expectOk(try said.reply);
+    try testing.expect(said.done);
+    try testing.expectEqual(@as(u32, 3), m.fact_len);
+    for (m.facts[0..3], first..) |f, line| try testing.expectEqual(line, f.line);
+    try run.stop();
+}
+
+test "a connection recorded while another thread lets the matcher go is heard, with nobody else to come" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const Line = struct {
+        fn write(record: *@import("boundary").record.Record) void {
+            record.write("\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":1,\"received\":2", .{});
+        }
+    };
+    const rounds = 400;
+    for (0..rounds) |n| {
+        // One waits already: whoever lets the matcher go hears it and decides, and a second comes
+        // at any point of that.
+        run.r.bridge_mutex.lock();
+        Line.write(shared.record);
+        const other = std.Thread.spawn(.{}, Line.write, .{shared.record}) catch |err| {
+            run.r.letBridgeGo();
+            return err;
+        };
+        for (0..n % 40 * 50) |_| std.atomic.spinLoopHint();
+        run.r.letBridgeGo();
+        other.join();
+        try testing.expectEqual(@as(usize, 0), link.connectionsWaiting());
+    }
+    try testing.expectEqual(@as(u32, 2 * rounds), m.fact_len);
+    for (m.facts[1..m.fact_len], m.facts[0 .. m.fact_len - 1]) |f, before| try testing.expect(f.line > before.line);
+    try run.stop();
+}
+
+/// An authority of a test, standing for a root in the shipped list or for one nobody trusts.
+const TestRoot = struct {
+    const mint = @import("boundary").mint;
+
+    fn make(allocator: std.mem.Allocator, seed: u8) error{OutOfMemory}!mint.Authority {
+        const now = @divTrunc(sys.tryWallNs() catch 0, std.time.ns_per_s);
+        return mint.Authority.create(allocator, @splat(seed), "Ravine test root", now, 30) catch error.OutOfMemory;
+    }
+
+    fn shipped(allocator: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        var root = try make(allocator, 0x31);
+        defer root.deinit(allocator);
+        return mint.pem(allocator, "CERTIFICATE", root.cert);
+    }
+
+    fn unloadable(allocator: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        return allocator.dupe(u8, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    }
+
+    fn refused(_: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        return error.Unavailable;
+    }
+
+    var said_buf: [512]u8 = undefined;
+    var said_len: usize = 0;
+    fn say(line: []const u8) void {
+        said_len = @min(line.len, said_buf.len);
+        @memcpy(said_buf[0..said_len], line[0..said_len]);
+    }
+
+    /// How the boundary of `r` finds host `host`, whose certificate `root` signed for `named`: null
+    /// when its handshake ends well.
+    fn whyRefused(r: *managed.Runner, root: *const mint.Authority, named: []const u8, host: [:0]const u8) !?[]const u8 {
+        const tls = @import("boundary").tls;
+        const shared = r.net.shared orelse return error.TestUnexpectedResult;
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.TestUnexpectedResult;
+        defer tls.stls_ctx_free(server_ctx);
+        const key = try mint.KeyPair.generateDeterministic(@splat(0x55));
+        var key_buf: [160]u8 = undefined;
+        const key_der = try mint.privateKeyDer(key, &key_buf);
+        if (tls.stls_ctx_set_server_creds(server_ctx, root.cert.ptr, root.cert.len, key_der.ptr, key_der.len) == 0) return error.TestUnexpectedResult;
+        const now = @divTrunc(try sys.tryWallNs(), std.time.ns_per_s);
+        const leaf = try mint.leafCertificate(gpa, root, key.public_key, named, @splat(7), now, 5);
+        defer gpa.free(leaf);
+        var fds: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.TestUnexpectedResult;
+        defer for (fds) |fd| sys.close(fd);
+        for (fds) |fd| try io.socket.setNonBlocking(fd);
+        const server = tls.stls_server_new(server_ctx, fds[0], leaf.ptr, leaf.len, null) orelse return error.TestUnexpectedResult;
+        defer tls.stls_free(server);
+        const client_side = tls.stls_client_new(shared.client_ctx, fds[1], host.ptr, "", 0) orelse return error.TestUnexpectedResult;
+        defer tls.stls_free(client_side);
+        for (0..64) |_| {
+            const a = tls.stls_handshake(client_side);
+            if (a == tls.failed) {
+                var f: tls.Fail = undefined;
+                tls.stls_failure(client_side, &f);
+                return tls.whyHostSide(&f);
+            }
+            const b = tls.stls_handshake(server);
+            if (a == tls.done and b == tls.done) return null;
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, and by no other" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var root = try TestRoot.make(gpa, 0x31);
+    defer root.deinit(gpa);
+    var stranger = try TestRoot.make(gpa, 0x32);
+    defer stranger.deinit(gpa);
+    TestRoot.said_len = 0;
+    {
+        var run: Running = undefined;
+        var opts = options(&w, 1);
+        opts.shipped_roots = TestRoot.shipped;
+        opts.say = TestRoot.say;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &stranger, "example.com", "example.com")).?);
+        // The name is checked as before.
+        try testing.expectEqualStrings("certificate-for-another-name", (try TestRoot.whyRefused(run.r, &root, "other.example", "example.com")).?);
+        try testing.expectEqual(@as(usize, 0), TestRoot.said_len);
+        try run.stop();
+    }
+    // Roots that cannot be read: those the last good read of this Mac wrote, whichever computer's
+    // helper it was, and a line in the log. The file of OpenSSL's would bring back a root somebody
+    // marked as never trusted.
+    {
+        try w.setLease(2, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, 2);
+        opts.shipped_roots = TestRoot.refused;
+        opts.say = TestRoot.say;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, "read last") != null);
+        try run.stop();
+    }
+    // With no list ever read, one that holds no certificate, or one with a certificate that does not
+    // read, which the boundary would refuse to start on: the file, and the log says what that gives
+    // up.
+    var pb: sys.PathBuf = undefined;
+    const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
+    const good = try sys.readFileAlloc(gpa, list, 1 << 20);
+    defer gpa.free(good);
+    const cut = std.mem.lastIndexOf(u8, good, "-----END CERTIFICATE-----") orelse return error.TestUnexpectedResult;
+    const broken = try std.mem.concat(gpa, u8, &.{ good, good[0 .. cut - 200], "\n-----END CERTIFICATE-----\n" });
+    defer gpa.free(broken);
+    for ([_]?[]const u8{ null, "not a list", broken }, 3..) |left, generation| {
+        try sys.unlink(list);
+        if (left) |text| {
+            var db: sys.PathBuf = undefined;
+            try sys.writeFileAtomic(try sys.pathZ(&db, "{s}/roots", .{w.data()}), "shipped.pem", text);
+        }
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = TestRoot.refused;
+        opts.say = TestRoot.say;
+        TestRoot.said_len = 0;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqualStrings(opts.roots, run.r.net.roots);
+        try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &root, "example.com", "example.com")).?);
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
+        try testing.expect(std.mem.indexOf(u8, said, "never trusted") != null);
+        try testing.expectEqual(left != null, std.mem.indexOf(u8, said, "does not load") != null);
+        try run.stop();
+    }
+    // A list that was read and cannot be written is used all the same, and so is one the Mac gives
+    // that does not load passed over.
+    try sys.unlink(list);
+    var fb: sys.PathBuf = undefined;
+    const folder = try sys.pathZ(&fb, "{s}/roots", .{w.data()});
+    try testing.expectEqual(@as(c_int, 0), c.chmod(folder, 0o500));
+    defer _ = c.chmod(folder, 0o700);
+    for ([_]managed.mac_roots.ReadFn{ TestRoot.shipped, TestRoot.unloadable }, 6..) |read, generation| {
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = read;
+        opts.say = TestRoot.say;
+        TestRoot.said_len = 0;
+        try run.startWith(&w, opts);
+        defer run.end();
+        const why = try TestRoot.whyRefused(run.r, &root, "example.com", "example.com");
+        const said = TestRoot.said_buf[0..TestRoot.said_len];
+        if (read == &TestRoot.shipped) {
+            try testing.expectEqual(@as(?[]const u8, null), why);
+            try testing.expect(std.mem.indexOf(u8, said, "could not be kept") != null);
+        } else {
+            try testing.expectEqualStrings("certificate-from-an-unknown-authority", why.?);
+            try testing.expect(std.mem.indexOf(u8, said, "NotAList") != null);
+        }
+        try run.stop();
+    }
+}
+
+test "a new file a killed helper left beside the roots goes with the next list written, and never one being written" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var root = try TestRoot.make(gpa, 0x31);
+    defer root.deinit(gpa);
+    var fb: sys.PathBuf = undefined;
+    const folder = try sys.pathZ(&fb, "{s}/roots", .{w.data()});
+    try sys.mkdirPrivate(folder);
+    const left = ".new-00000000000000aa";
+    var lb: sys.PathBuf = undefined;
+    const left_path = try sys.pathZ(&lb, "{s}/{s}", .{ folder, left });
+    for ([_]bool{ true, false }, 1..) |being_written, generation| {
+        try sys.writeFileAtomic(folder, left, "part of a list");
+        // Another helper writes the list now, or none does.
+        const other: ?sys.Fd = if (being_written) try sys.openDir(folder) else null;
+        defer if (other) |fd| sys.close(fd);
+        if (other) |fd| try sys.lockExclusive(fd);
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = TestRoot.shipped;
+        try run.startWith(&w, opts);
+        defer run.end();
+        // Either way the run has the roots it read.
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        try testing.expectEqual(being_written, if (sys.stat(left_path)) |_| true else |_| false);
+        var pb: sys.PathBuf = undefined;
+        const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
+        try testing.expectEqual(!being_written, if (sys.stat(list)) |_| true else |_| false);
+        try run.stop();
+    }
+}
+
+test "the roots macOS ships here load whole in the boundary's own TLS context" {
+    if (!is_darwin) return testing.expectError(error.Unavailable, managed.mac_roots.read(gpa));
+    const tls = @import("boundary").tls;
+    const pem = try managed.mac_roots.read(gpa);
+    defer gpa.free(pem);
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var pb: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&pb, "{s}/{s}", .{ dir.path(), "shipped.pem" });
+    try sys.writeFileAtomic(dir.path(), "shipped.pem", pem);
+    var err: [200]u8 = undefined;
+    const ctx = tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult;
+    tls.stls_ctx_free(ctx);
+    // One certificate that does not read refuses the whole list: a list that loads is taken whole.
+    const cut = std.mem.lastIndexOf(u8, pem, "-----END CERTIFICATE-----").? - 200;
+    const broken = try std.mem.concat(gpa, u8, &.{ pem[0..cut], "\n-----END CERTIFICATE-----\n" });
+    defer gpa.free(broken);
+    try sys.writeFileAtomic(dir.path(), "shipped.pem", broken);
+    try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
 }

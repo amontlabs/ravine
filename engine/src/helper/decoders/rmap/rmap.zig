@@ -6,6 +6,7 @@
 //! - `compiler.zig` reads a map's text into a `Program` of fixed size, and `program.zig` checks it:
 //!   forward jumps only, every index within bounds, every table of choices failing closed, each
 //!   event's steps and each stream's bytes bounded;
+//! - `why.zig` says in words why a map is refused;
 //! - `vm.zig` follows a program over one side of a call, with `walk.zig`, the walker of the
 //!   decoders with the map's keys known at load time, and `body.zig` frames a body: JSON
 //!   documents, events or WebSocket messages, or through a wire reader for a body that is no JSON (Git's
@@ -19,6 +20,7 @@
 
 pub const program = @import("program.zig");
 pub const compiler = @import("compiler.zig");
+const why = @import("why.zig");
 pub const vm = @import("vm.zig");
 pub const walk = @import("walk.zig");
 pub const body = @import("body.zig");
@@ -28,10 +30,14 @@ pub const Program = program.Program;
 pub const Body = body.Body;
 pub const compile = compiler.compile;
 pub const verify = program.verify;
+/// What is wrong with a map `compile` refused, in words.
+pub const writeWhy = why.write;
+pub const why_text_max = why.text_max;
 
 test {
     _ = program;
     _ = compiler;
+    _ = why;
     _ = vm;
     _ = walk;
     _ = body;

@@ -156,6 +156,22 @@ pub fn releaseStopSignals() void {
     stop_fd.store(-1, .release);
 }
 
+/// The files the helper may have open at once: two for each of the 1,024 connections its boundary
+/// serves, with room for the forwards, the services and libkrun's own. It is the most macOS takes
+/// for a process whose hard limit is none.
+pub const open_files: u64 = 10240;
+
+/// Raises the process's soft limit on open files to `open_files`, or to its hard limit when that
+/// is lower; never lowers it. launchd starts a job with 256.
+pub fn raiseOpenFiles() error{LimitFailed}!void {
+    var limit: c.rlimit = undefined;
+    if (c.getrlimit(.NOFILE, &limit) != 0) return error.LimitFailed;
+    const want = @min(open_files, limit.max);
+    if (limit.cur >= want) return;
+    limit.cur = want;
+    if (c.setrlimit(.NOFILE, &limit) != 0) return error.LimitFailed;
+}
+
 /// A pseudo-terminal for the guest's console: libkrun takes the slave end as hvc0, the helper
 /// reads the master end.
 pub const Pty = struct {

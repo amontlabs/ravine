@@ -19,9 +19,11 @@ pub const proc = @import("proc.zig");
 pub const tar = @import("tar.zig");
 pub const testdir = @import("testdir.zig");
 pub const remote = @import("remote.zig");
+pub const said = @import("said.zig");
 pub const xfs_store = @import("xfs_store.zig");
 pub const server_setup = @import("server_setup.zig");
 pub const cli_link = @import("cli_link.zig");
+pub const crc32c = @import("crc32c.zig");
 
 test {
     _ = sys;
@@ -38,7 +40,9 @@ test {
     _ = proc;
     _ = tar;
     _ = remote;
+    _ = said;
     _ = xfs_store;
     _ = server_setup;
     _ = cli_link;
+    _ = crc32c;
 }

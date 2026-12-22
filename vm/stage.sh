@@ -14,6 +14,9 @@
 #   vm/stage.sh --package STAGED_DIR OUT_DIR     Package a staged directory into a versioned release tarball
 #   vm/stage.sh --print-hash                     Print the deterministic 16-hex vm tree hash
 #
+# A download over https is held to the SHA-256 that vm/release-sums.sha256 pins for its archive.
+# A file:// base URL names an archive of one's own, held to the .sha256 beside it.
+#
 # Every form but --print-hash takes --target darwin-arm64|linux-x86_64.
 #
 # Environment overrides:
@@ -25,6 +28,8 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 notices_src="$repo/app/Resources/THIRD_PARTY_NOTICES.txt"
+# Outside the folders the vm tree hash covers: pinning a release's sums asks for no new release.
+pinned_sums="$here/release-sums.sha256"
 
 cleanup_paths=()
 cleanup_all() {
@@ -229,6 +234,21 @@ verify_staged_dir() {
   [[ "$listed" == "$(summed_files)"$'\n' ]]
 }
 
+# Staging replaces its directory whole, so one holding anything a staging did not put there is
+# refused: `--out` naming a folder of one's own never empties it.
+refuse_foreign_out() {
+  local dir="$1" foreign
+  [[ -e "$dir" ]] || return 0
+  foreign="$(find "$dir/" -mindepth 1 -maxdepth 1 ! \( -type f \( \
+    -name libkrun.dylib -o -name libkrun.so -o -name gvproxy -o -name Image -o -name vmlinux -o \
+    -name config -o -name THIRD_PARTY_NOTICES.txt -o -name MANIFEST.json -o -name SHA256SUMS -o \
+    -name .DS_Store \) \) | sed -n 1p)"
+  if [[ -n "$foreign" ]]; then
+    echo "vm/stage.sh: $dir holds ${foreign##*/}, which staging did not put there: give a new or empty --out" >&2
+    exit 1
+  fi
+}
+
 atomic_replace_dir() {
   local staged="$1"
   local dest="$2"
@@ -290,16 +310,24 @@ do_package() {
   echo "packaged $out_dir/$archive (sha256 $sum, vm hash $hash, target $target)"
 }
 
+# The SHA-256 the repository pins for the archive named $1, or nothing.
+pinned_sum() {
+  [[ -f "$pinned_sums" ]] || return 0
+  awk -v name="$1" '$2 == name && length($1) == 64 && $1 !~ /[^0-9a-f]/ { print $1; exit }' "$pinned_sums"
+}
+
 do_download() {
   local out_dir="$1"
   local hash archive sumfile repo_slug base_url cache_dir cached sum_tmp part_tmp stage_tmp
-  local expected_line expected_sum actual_sum parent
+  local expected_line expected_sum actual_sum parent source_of_sum
 
   hash="$(compute_vm_hash)"
   if verify_staged_dir "$out_dir" "$hash"; then
     echo "vm/stage.sh: up to date ($out_dir, hash $hash)"
     return 0
   fi
+
+  refuse_foreign_out "$out_dir"
 
   archive="$archive_stem-$hash.tar.xz"
   sumfile="$archive.sha256"
@@ -315,27 +343,41 @@ do_download() {
   esac
   base_url="${base_url%/}"
 
+  # The sums that come with a download are the sender's own: a download is held to the pinned
+  # one, and there is none to take when nothing is pinned.
+  expected_sum=""
+  source_of_sum="the .sha256 beside it"
+  if [[ "$base_url" == https://* ]]; then
+    expected_sum="$(pinned_sum "$archive")"
+    source_of_sum="vm/release-sums.sha256"
+    if [[ -z "$expected_sum" ]]; then
+      echo "vm/stage.sh: no SHA-256 pinned for $archive in vm/release-sums.sha256, so it is not downloaded" >&2
+      echo "vm/stage.sh: the VM Runtime workflow that publishes vm-runtime-$hash prints the lines to commit there; or run vm/stage.sh --from-source" >&2
+      exit 1
+    fi
+  fi
+
   cache_dir="${RAVINE_VM_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ravine/vm-runtime}"
   mkdir -p "$cache_dir"
   parent="$(dirname "$out_dir")"
   mkdir -p "$parent"
 
-  sum_tmp="$(mktemp "$cache_dir/$sumfile.XXXXXX")"
-  cleanup_paths+=("$sum_tmp")
   part_tmp=""
   stage_tmp=""
 
-  if ! curl -fsSL --retry 3 "$base_url/$sumfile" -o "$sum_tmp"; then
-    echo "vm/stage.sh: failed to fetch $base_url/$sumfile" >&2
-    echo "vm/stage.sh: if this vm/ tree hash ($hash) has no published $target release yet, run vm/stage.sh --from-source" >&2
-    exit 1
-  fi
-
-  expected_line="$(head -n 1 "$sum_tmp" | tr -d '\r')"
-  expected_sum="${expected_line%%  *}"
-  if [[ ! "$expected_sum" =~ ^[0-9a-f]{64}$ ]] || [[ "${expected_line#*  }" != "$archive" ]]; then
-    echo "vm/stage.sh: invalid checksum file for $archive" >&2
-    exit 1
+  if [[ -z "$expected_sum" ]]; then
+    sum_tmp="$(mktemp "$cache_dir/$sumfile.XXXXXX")"
+    cleanup_paths+=("$sum_tmp")
+    if ! curl -fsSL --retry 3 "$base_url/$sumfile" -o "$sum_tmp"; then
+      echo "vm/stage.sh: failed to fetch $base_url/$sumfile" >&2
+      exit 1
+    fi
+    expected_line="$(head -n 1 "$sum_tmp" | tr -d '\r')"
+    expected_sum="${expected_line%%  *}"
+    if [[ ! "$expected_sum" =~ ^[0-9a-f]{64}$ ]] || [[ "${expected_line#*  }" != "$archive" ]]; then
+      echo "vm/stage.sh: invalid checksum file for $archive" >&2
+      exit 1
+    fi
   fi
 
   cached="$cache_dir/$archive"
@@ -345,10 +387,14 @@ do_download() {
     part_tmp="$cache_dir/$archive.part.$$"
     cleanup_paths+=("$part_tmp")
     echo "vm/stage.sh: downloading $base_url/$archive"
-    curl -fsSL --retry 3 "$base_url/$archive" -o "$part_tmp"
+    if ! curl -fsSL --retry 3 "$base_url/$archive" -o "$part_tmp"; then
+      echo "vm/stage.sh: failed to fetch $base_url/$archive" >&2
+      echo "vm/stage.sh: if this vm/ tree hash ($hash) has no published $target release, run vm/stage.sh --from-source" >&2
+      exit 1
+    fi
     actual_sum="$(sha256_file "$part_tmp")"
     if [[ "$actual_sum" != "$expected_sum" ]]; then
-      echo "vm/stage.sh: SHA-256 mismatch for $archive (expected $expected_sum, got $actual_sum)" >&2
+      echo "vm/stage.sh: SHA-256 mismatch for $archive ($source_of_sum says $expected_sum, the download is $actual_sum)" >&2
       exit 1
     fi
     mv "$part_tmp" "$cached"
@@ -413,6 +459,7 @@ do_from_source() {
     echo "vm/stage.sh --from-source: the linux-x86_64 runtime is built on x86_64 Linux, not on $os $arch" >&2
     exit 1
   fi
+  refuse_foreign_out "$out_dir"
   parent="$(dirname "$out_dir")"
   mkdir -p "$parent"
 

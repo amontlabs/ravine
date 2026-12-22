@@ -40,11 +40,16 @@ public struct BaseImageStatus: Sendable, Equatable, Decodable {
         case message
     }
 
-    /// Reads `<dataDirectory>/base/status.json` when present and valid; returns `nil` otherwise.
-    public static func read(dataDirectory: String) -> BaseImageStatus? {
+    /// Reads `<dataDirectory>/base/status.json` when present and valid; returns `nil` otherwise, or
+    /// when it was last written before `since`: the file stays after the setup that wrote it.
+    public static func read(dataDirectory: String, since: Date? = nil) -> BaseImageStatus? {
         guard !dataDirectory.isEmpty else { return nil }
         let path = ((dataDirectory as NSString).appendingPathComponent("base") as NSString)
             .appendingPathComponent("status.json")
+        if let since {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            guard let written = attributes?[.modificationDate] as? Date, written >= since else { return nil }
+        }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
         return try? JSONDecoder().decode(BaseImageStatus.self, from: data)
     }

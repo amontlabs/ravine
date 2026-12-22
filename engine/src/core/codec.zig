@@ -550,15 +550,124 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
-        try core.apply(out, &in, &outputs);
-        // A slot holds only an input that changed the state; one that changes nothing now is not
-        // the input that was written.
-        if (!outputs.changed or out.last_input != slot.input) return error.LogDamaged;
+        switch (body) {
+            .clock => |c| {
+                var asked: AskedAgain = .{};
+                askedAgain(out, c.awake_ns, slots[i + 1 ..], &asked);
+                for (asked.constSlice()) |op| setPortFinished(out, op, false);
+                try core.apply(out, &in, &outputs);
+                for (asked.constSlice()) |op| setPortFinished(out, op, true);
+            },
+            .register, .request, .driver, .observation, .extension_part => try core.apply(out, &in, &outputs),
+        }
+        // A slot holds only an input that changed the state. A report may have changed no more than
+        // its own number for the build that wrote it, and nothing for this one; any other input
+        // that changes nothing now is not the input that was written.
+        if (!outputs.changed) {
+            if (!reportsOnWhatIsGivenOut(out, &body)) return error.LogDamaged;
+            out.last_input = slot.input;
+        }
+        if (out.last_input != slot.input) return error.LogDamaged;
         result.applied += 1;
     }
     for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
+}
+
+/// Whether `body` is a driver's answer or what it saw unasked, of an operation, an effect, a
+/// computer, a helper, a port and a line `state` has given out. What one tells the core that it
+/// holds already is for each build to say; one of a number not given out yet was told to another
+/// state than this one, so the log and the state have parted.
+fn reportsOnWhatIsGivenOut(state: *const State, body: *const input.Body) bool {
+    switch (body.*) {
+        .driver => |*r| return ids.raw(r.op) < state.next.operation and ids.raw(r.effect) < state.next.effect,
+        .observation => |*o| switch (o.*) {
+            .port_finished => |ref| return ids.raw(ref.port) < state.next.port,
+            .yes_spent => |*y| return y.line < state.next_ask_line and helperGivenOut(state, y.computer, y.helper_gen),
+            .link_requested => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .computer_exited => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
+            .held => |*h| return helperGivenOut(state, h.computer, h.helper_gen),
+            .hold_ended => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
+            .helper_listening => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .listeners_seen => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+        },
+        .register, .request, .clock, .extension_part => return false,
+    }
+}
+
+/// Whether `state` has given out `computer`, and `gen` to a helper of it. A computer dropped
+/// since keeps no generations.
+fn helperGivenOut(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+    if (ids.raw(computer) >= state.next.computer) return false;
+    const at = state_mod.indexOf(&state.computer_marks, computer) orelse return true;
+    return gen <= state.computer_marks.items[at].last_helper_gen;
+}
+
+const AskedAgain = api.List(ids.OperationId, limits.operations);
+
+/// The binds and closes of `state` whose wait passed at the awake time `now`, their port finished,
+/// when the engine which wrote the log asked them again at that clock; none when it ended them.
+/// Builds up to 0.1.0-preview.1 asked them all again, and they replay so, so what follows is
+/// numbered as it was. This build ends them there, one a tick (`limits.waits_ended_per_tick`).
+///
+/// `later`, the slots after the clock's, tells the two apart: the engine asked them again when it
+/// holds an answer to the effect of every one. This build leaves one without: the first the clock
+/// reached is over, so no answer to it is logged. The others can have one, for an engine that
+/// starts hands out every effect under way, those that wait too. When the clock reached none, for
+/// its effects were spent, both builds leave them waiting.
+///
+/// An older engine that stopped before one of the answers reads as this one: the clock then ends
+/// what that engine had asked again.
+fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *AskedAgain) void {
+    for (state.operations.constSlice()) |*op| {
+        if (op.waitingUntil()) |wait| {
+            if (wait > now) continue;
+        } else {
+            // Its effect is out with its driver, or it is asked once.
+            continue;
+        }
+        const finished = switch (op.work) {
+            .bind_callback => |*w| w.port_finished,
+            .close_port => |*w| w.port_finished,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => false,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => false,
+        };
+        if (!finished) continue;
+        if (!answeredIn(later, op.id, op.effect)) {
+            asked.len = 0;
+            return;
+        }
+        asked.appendAssumeCapacity(op.id);
+    }
+}
+
+/// Whether a slot of `slots` holds a driver's answer to `effect` of `op`. A slot that does not
+/// read ends the log.
+fn answeredIn(slots: []const []const u8, op: ids.OperationId, effect: ids.EffectId) bool {
+    var body: input.Body = undefined;
+    for (slots) |bytes| {
+        _ = decodeSlot(bytes, &body) catch |err| switch (err) {
+            error.Torn, error.LogDamaged, error.VersionUnsupported => return false,
+        };
+        switch (body) {
+            .driver => |*r| if (r.op == op and r.effect == effect) return true,
+            .register, .request, .observation, .clock, .extension_part => {},
+        }
+    }
+    return false;
+}
+
+/// Sets whether the port of the bind or the close `op` finished, while it is under way.
+fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
+    if (state_mod.indexOf(&state.operations, op)) |at| switch (state.operations.items[at].work) {
+        .bind_callback => |*w| w.port_finished = finished,
+        .close_port => |*w| w.port_finished = finished,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => {},
+    } else {
+        // The clock ended it for another reason: its link gone, or its helper.
+    }
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot

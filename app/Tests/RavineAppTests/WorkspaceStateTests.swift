@@ -1,0 +1,162 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// What the workspace says of a span it does not hold whole.
+@MainActor
+@Suite struct WorkspaceStateTests {
+    // MARK: Importing
+
+    /// The engine of a server would read a path of this Mac on its own disk.
+    @Test func filesOfThisMacAreImportedOnlyWhereTheyCanBe() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        func open() throws -> Bool { SpineImportOffer.isOpen(for: try #require(h.store.projection?.computer(c)), in: h.store) }
+        #expect(try !open(), "stopped")
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.converge("running")
+        #expect(try open())
+        h.store.host = .remote("devbox")
+        #expect(try !open(), "a server's")
+        h.store.host = .local
+        // A stop on its way holds the computer before the engine says so.
+        h.engine.holdActions = true
+        h.store.submit(.stop(computer: c))
+        #expect(try #require(h.store.projection?.computer(c)).op == nil && !open(), "a stop was sent")
+        h.engine.releaseActions()
+        try await h.eventually("stopped") { h.store.projection?.computer(c)?.state == .stopped }
+        await h.stop()
+        #expect(try !open(), "no engine")
+    }
+
+    /// A folder can be named like a place in Ravine's own sentences.
+    @Test func aFailedImportWritesItsPathsAsTheyAre() throws {
+        let spec = ImportSpec(source: "/Users/a/{dest}", dest: "{source}", includeIgnored: false, includeEnv: false, httpsRemotes: false)
+        let text = try #require(ImportWording.failure(.failed(.sourceUnreadable), spec: spec, home: "/Users/a"))
+        #expect(text == "~/{dest} cannot be read on your Mac: nothing was copied.")
+        let changed = try #require(ImportWording.failure(.failed(.sourceChanged), spec: spec, home: "/Users/a"))
+        #expect(changed.contains("~/{source}"))
+    }
+
+    /// Each computer numbers its lines from one: in a receipt across a fork, an opinion on line 12 of
+    /// this computer says nothing of line 12 of the one it was forked from.
+    @Test func anOpinionIsShownOnTheLinesOfItsComputerAlone() {
+        func report(_ computer: UInt64) -> PresentedRecordLine {
+            PresentedRecordLine(Wire.recordLine(
+                seq: 21, history: Wire.historyHex(1), eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: "report",
+                fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"))
+        }
+        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}"#
+        let held: [UInt64: LoadState<[MatcherOpinion]>] = [2: LoadState(value: MatcherOpinion.decodeLines(Data(line.utf8)))]
+        func shown(_ computer: UInt64) -> [String] {
+            let row = report(computer)
+            return WorkbenchRecordFormatter.opinionFields(for: row, opinions: WorkbenchRecordFormatter.opinions(of: row.line, held: held)).map(\.value)
+        }
+        #expect(shown(2) == ["MISMATCH · disagrees with facts"])
+        #expect(shown(1).isEmpty)
+    }
+
+    // MARK: Files
+
+    /// A program inside can report a change of any file: the Diff lens lists only those Ravine saw.
+    @Test func aReportedChangeIsNotListedAsSeen() {
+        func change(_ seq: UInt64, is epistemic: String) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+                is: epistemic, fields: ["op": "write", "path": "/work/a"], outside: epistemic == "fact" ? "disk_tap" : "agent")
+        }
+        #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
+    }
+
+    // MARK: Gaps
+
+    /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
+    /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
+    @Test func aGapOfAReceiptIsListedOnceAndNeverLost() {
+        func gap(_ seq: UInt64, _ kind: String = "gap", _ fields: [String: Any]? = nil) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, fields: fields ?? ["count": ["id": 5], "first": Int(seq), "missing": 2], outside: "recorder")
+        }
+        /// The fact as the engine writes it: the line's own fields, as JSON.
+        func fact(_ first: Int) -> PresentedFact {
+            fact("{\"count\":{\"id\":5},\"first\":\(first),\"missing\":2}")
+        }
+        func fact(_ text: String) -> PresentedFact { PresentedFact(kind: .gap, factKind: .gap, text: text) }
+        func listed(_ lines: [RecordLine], _ facts: [PresentedFact]) -> [UInt64?] {
+            DiffGapItem.of(lines: lines, receiptGaps: facts, computer: 1, pin: nil).map(\.seq)
+        }
+        #expect(listed([gap(4), gap(9)], [fact(4), fact(9)]) == [9, 4])
+        #expect(listed([gap(15_000)], [fact(10)]) == [15_000, nil], "another gap, whose line is not held")
+        #expect(listed([gap(20), gap(21), gap(22)], [fact(1), fact(2), fact(3)]).count == 6)
+        #expect(listed([gap(4), gap(9)], [fact(1), fact(4)]) == [9, 4, nil])
+        let disk: [String: Any] = ["count": ["id": 6, "n": 40], "reason": "paused_by_fault", "block": 0]
+        #expect(listed([gap(4, "disk_gap", disk)], [fact("{\"count\":{\"id\":6,\"n\":40},\"reason\":\"paused_by_fault\",\"block\":0}")]) == [4])
+        // What cannot be told apart is listed twice: a silence, which can come twice at one place, a
+        // fact cut to fit, and one that names no count.
+        #expect(listed([gap(4, "silence", ["count": ["id": 5], "after": 3])], [fact("{\"count\":{\"id\":5},\"after\":3}")]) == [4, nil])
+        #expect(listed([gap(4)], [fact("{\"count\":{\"id\":5},\"first\":4,\"miss")]) == [4, nil])
+        #expect(listed([gap(4, "disk_gap", ["reason": "overflow"])], [fact("{\"reason\":\"overflow\"}")]) == [4, nil])
+        // One held line accounts for one gap, the last that matches: facts come oldest first.
+        let twice = DiffGapItem.of(lines: [gap(4)], receiptGaps: [fact(4), fact(9), fact(4)], computer: 1, pin: nil)
+        #expect(twice.map(\.id) == ["line:computer(1):4", "receipt:0", "receipt:1"])
+        // A gap a program inside reports is not one Ravine found.
+        let said = Wire.recordLine(
+            seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: "report",
+            fields: ["missing": 3], outside: "agent")
+        #expect(DiffGapItem.of(lines: [said], receiptGaps: [], computer: 1, pin: nil).isEmpty)
+        #expect(DiffGapItem.of(lines: [], receiptGaps: [fact("a")], computer: 1, pin: nil).map(\.text) == ["a"])
+    }
+
+    /// Each computer numbers its counts from one, and a fact does not say whose it is: across a fork a
+    /// line of the fork can have the very fields of a gap of the computer it was forked from.
+    @Test func aGapOfTheComputerForkedFromIsNotTakenForTheForks() {
+        let line = Wire.recordLine(
+            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 2, timeNs: 3_000_000_000, kind: "gap",
+            fields: ["count": ["id": 3], "after": 0, "missing": NSNull(), "cause": "source_died"], outside: "recorder")
+        let fact = PresentedFact(
+            kind: .gap, factKind: .gap, text: #"{"count":{"id":3},"after":0,"missing":null,"cause":"source_died"}"#)
+        func count(_ facts: Int, acrossAFork: Bool, whole: Bool) -> Int {
+            DiffGapItem.of(
+                lines: [line], receiptGaps: Array(repeating: fact, count: facts), computer: 2, pin: nil,
+                acrossAFork: acrossAFork, receiptIsWhole: whole).count
+        }
+        #expect(count(2, acrossAFork: true, whole: true) == 2, "the receipt names every gap: the line held is one of the two")
+        #expect(count(1, acrossAFork: true, whole: true) == 1)
+        #expect(count(1, acrossAFork: true, whole: false) == 2, "the line's own fact can be among those not sent")
+        #expect(count(1, acrossAFork: false, whole: false) == 1)
+    }
+
+    /// A restore cuts one computer's record in pieces, and the first receipt of a fork begins at a
+    /// checkpoint of another computer though every line is the fork's: each is of one record.
+    @Test func onlyAPieceOfAnotherComputerCrossesAFork() {
+        func window(_ computers: [UInt64]) -> WorkspaceWindow {
+            let segments = computers.enumerated().map { ReceiptCut.Segment(computer: $1, afterSeq: UInt64($0 * 10 + 1), throughSeq: UInt64($0 * 10 + 5)) }
+            return WorkspaceWindow.cut(ReceiptCut(segments: segments))!
+        }
+        func crosses(_ window: WorkspaceWindow, from: UInt64?, forkedAt: UInt64? = nil) -> Bool {
+            DiffGapItem.crossesAFork(window: window, from: from, computer: 2, own: [4, 5, 6], forkedAt: forkedAt)
+        }
+        #expect(!crosses(window([2, 2]), from: 4), "a restore")
+        #expect(!crosses(window([2]), from: 3, forkedAt: 3), "the first receipt of a fork")
+        #expect(!crosses(.time(from: 1, to: 9), from: 3, forkedAt: 3))
+        #expect(crosses(window([1, 2]), from: 2, forkedAt: 3))
+        #expect(crosses(window([1, 2, 2]), from: 2, forkedAt: 3))
+        // Cut by time, the span does not say whose lines it lacks.
+        #expect(crosses(.time(from: 1, to: 9), from: 2, forkedAt: 3) && !crosses(.time(from: 1, to: 9), from: 4, forkedAt: 3))
+        #expect(!crosses(window([2]), from: nil))
+    }
+
+    // MARK: Files whose names turn text around
+
+    /// A file's name shows what it holds, and never turns the row around it.
+    @Test func aFilesNameShowsWhatCannotBeSeen() {
+        #expect(DiffRowText.path("a\u{202E}gpj.exe") == #"a\u{202e}gpj.exe"#)
+        #expect(DiffRowText.path("/work/a b") == "/work/a b")
+    }
+}

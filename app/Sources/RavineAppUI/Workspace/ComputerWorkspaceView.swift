@@ -43,7 +43,7 @@ struct ComputerWorkspaceView: View {
     @State private var hasTrafficCount = false
     @State private var diffPathRequest: String?
     @State private var networkHostRequest: String?
-    @State private var trafficConvRequest: String?
+    @State private var trafficLineRequest: RecordLineID?
     @State private var renderedDock: DockContent?
     @State private var mountedTracerDock: DockContent?
 
@@ -121,7 +121,7 @@ struct ComputerWorkspaceView: View {
                 selectedLineSpan: activeSelectedSpan,
                 boundaryOpen: dock == .boundary,
                 onToggleBoundary: { shell?.toggleBoundary(for: computerId) },
-                onJumpToLine: { navigateRecord(.jump($0)) },
+                onJumpToLine: { navigateRecord(.jump($0, of: $1)) },
                 onFilterKind: { kind in
                     selectedKinds = [RecordKindFilter(particle: kind)]
                     store.selectLens(.record, computer: computerId)
@@ -168,9 +168,9 @@ struct ComputerWorkspaceView: View {
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock)
                                 store.selectLens(.network, computer: computerId)
                             },
-                            onJumpToTraffic: { conv, req in
+                            onJumpToTraffic: { line in
                                 filterText = ""
-                                trafficConvRequest = req.map { "\(conv)|\($0)" } ?? conv
+                                trafficLineRequest = line
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock)
                                 store.selectLens(.traffic, computer: computerId)
                             },
@@ -198,7 +198,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .diff { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .diff, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         case .network:
@@ -215,7 +215,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .network { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .network, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         case .traffic:
@@ -223,7 +223,7 @@ struct ComputerWorkspaceView: View {
                                 store: store, computerId: computerId, scope: scope,
                                 sharedSpan: workspaceSpan,
                                 externalFilter: filterText, showsInspector: effectiveInspectorOpen,
-                                selectedConversationRequest: trafficConvRequest,
+                                selectedLineRequest: trafficLineRequest,
                                 stepEvent: lensStepEvent?.lens == .traffic ? lensStepEvent : nil,
                                 onCountChange: {
                                     lensCounts.traffic = $0
@@ -232,7 +232,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .traffic { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         }
@@ -339,7 +339,7 @@ struct ComputerWorkspaceView: View {
             lensSelectedSpan = nil
             if previous == .diff { diffPathRequest = nil }
             if previous == .network { networkHostRequest = nil }
-            if previous == .traffic { trafficConvRequest = nil }
+            if previous == .traffic { trafficLineRequest = nil }
         }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
@@ -382,6 +382,11 @@ struct ComputerWorkspaceView: View {
     private func navigateRecord(_ action: RecorderNavigation.Action) {
         store.selectLens(.record, computer: computerId)
         navigation = RecorderNavigation(action: action)
+    }
+
+    private func navigateRecord(to line: RecordLineID) {
+        let computer: UInt64? = if case .computer(let id) = line.scope { id } else { nil }
+        navigateRecord(.jump(line.seq, of: computer))
     }
 
     private func perform(_ shortcut: WorkspaceShortcut, narrowDock: Bool) -> Bool {
@@ -451,53 +456,8 @@ struct ComputerWorkspaceView: View {
             if delta < 0 { toggleReceipt() }
             return
         }
-        let ancestors = ReceiptCut.ancestors(of: computerId, store: store)
-        let chain = Array(ancestors.reversed()) + [computerId]
-        var marks: [(id: UInt64, isOwn: Bool, timeNs: Int64)] = []
-        var seen = Set<UInt64>()
-        for (idx, cid) in chain.enumerated() {
-            let isOwn = cid == computerId
-            let cps = WorkspaceScoping.sortedCheckpoints(store: store, computer: cid)
-            let kept: [CheckpointRow]
-            if isOwn {
-                kept = cps
-            } else if idx + 1 < chain.count,
-                      let forkCp = store.projection?.computer(chain[idx + 1])?.parentCheckpoint,
-                      let forkIdx = cps.firstIndex(where: { $0.id == forkCp }) {
-                kept = Array(cps.prefix(through: forkIdx))
-            } else {
-                kept = cps
-            }
-            for cp in kept where seen.insert(cp.id).inserted {
-                marks.append((cp.id, isOwn, cp.createdAtNs))
-            }
-        }
-        marks.sort { ($0.timeNs, $0.id) < ($1.timeNs, $1.id) }
-        guard let ib = marks.firstIndex(where: { $0.id == cur.to }) else { return }
-        let effectiveFrom = cur.from ?? WorkspaceScoping.previousCheckpoint(before: cur.to, store: store, computer: computerId)
-        let ia = effectiveFrom.flatMap { id in marks.firstIndex(where: { $0.id == id }) } ?? -1
-
-        switch target {
-        case .end:
-            var j = ib + delta
-            while j >= 0 && j < marks.count && !marks[j].isOwn { j += delta }
-            guard j >= 0, j < marks.count, j > ia else { return }
-            let next = effectiveFrom.map { ReceiptSpan(from: $0, to: marks[j].id) } ?? ReceiptSpan(endingAt: marks[j].id)
-            _ = store.openReceipt(computer: computerId, span: next)
-        case .start:
-            let j = ia + delta
-            guard j >= -1, j < ib else { return }
-            let next = j < 0 ? ReceiptSpan(endingAt: cur.to) : ReceiptSpan(from: marks[j].id, to: cur.to)
-            _ = store.openReceipt(computer: computerId, span: next)
-        case .both:
-            var jb = ib + delta
-            while jb >= 0 && jb < marks.count && !marks[jb].isOwn { jb += delta }
-            guard jb >= 0, jb < marks.count else { return }
-            let ja = ia < 0 ? -1 : ia + (jb - ib)
-            if ia >= 0 && (ja < 0 || ja >= jb) { return }
-            let next = ja < 0 ? ReceiptSpan(endingAt: marks[jb].id) : ReceiptSpan(from: marks[ja].id, to: marks[jb].id)
-            _ = store.openReceipt(computer: computerId, span: next)
-        }
+        guard let next = ReceiptWay(store: store, computer: computerId).nudged(cur, target, by: delta) else { return }
+        _ = store.openReceipt(computer: computerId, span: next)
     }
 
     private struct RecordFollow: Hashable {
@@ -606,19 +566,10 @@ final class WorkspaceLensCountCache {
     private var cachedCounts = LensCounts()
 
     func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan) -> LensCounts {
-        let pair: (from: UInt64, to: UInt64)? = {
-            switch scope {
-            case .receipt(let s):
-                guard let from = s.from ?? WorkspaceScoping.previousCheckpoint(before: s.to, store: store, computer: computerId) else { return nil }
-                return (from, s.to)
-            case .live:
-                let cps = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
-                if cps.count >= 2 { return (cps[cps.count - 2].id, cps[cps.count - 1].id) }
-                if cps.count == 1, let base = store.projection?.computer(computerId)?.parentCheckpoint { return (base, cps[0].id) }
-                return nil
-            }
-        }()
-        let diffRowCount = pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
+        let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
+        // Live with no two checkpoints to compare, the Diff lens lists nothing.
+        let diffRowCount = pair == nil && scope.isLive
+            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
@@ -627,10 +578,11 @@ final class WorkspaceLensCountCache {
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
+        let runs = HelperRuns(lines)
         var paths = Set<String>()
         var hosts = Set<String>()
-        var requestSideCount = 0
-        var totalModelCount = 0
+        var calls = Set<TrafficCallKey>()
+        var callsWithoutKey = 0
         for line in lines where line.is == .fact {
             switch line.kind {
             case .fileChange:
@@ -638,12 +590,11 @@ final class WorkspaceLensCountCache {
                     paths.insert(path)
                 }
             case .hostReached:
-                if let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                if let host = line.reachedHost {
                     hosts.insert(host)
                 }
-            case .modelCall:
-                totalModelCount += 1
-                if line.fields["side"]?.stringValue == "request" { requestSideCount += 1 }
+            case .modelCall, .toolCall:
+                if let call = TrafficCallKey(line, in: runs) { calls.insert(call) } else { callsWithoutKey += 1 }
             default:
                 break
             }
@@ -652,25 +603,10 @@ final class WorkspaceLensCountCache {
             record: lines.count + span.unreadable.count,
             diff: diffRowCount ?? paths.count,
             network: hosts.count,
-            traffic: requestSideCount > 0 ? requestSideCount : totalModelCount)
+            traffic: calls.count + callsWithoutKey)
         cachedKey = key
         cachedCounts = next
         return next
-    }
-}
-
-/// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
-struct FocusFilterTarget: Equatable, Sendable {
-    let id: UUID
-    let lens: ComputerLens
-
-    init(id: UUID = UUID(), lens: ComputerLens) {
-        self.id = id
-        self.lens = lens
-    }
-
-    func trigger(for targetLens: ComputerLens) -> UUID? {
-        lens == targetLens ? id : nil
     }
 }
 
@@ -1040,39 +976,24 @@ private struct LensTabButton: View {
     }
 }
 
-/// What the last check of a record's chain of hashes says, as the workspace words it.
+/// What the last check of a record's chain of hashes says, as the More menu words it.
 enum RecordVerifyStatus: Equatable {
-    case intact(text: String, help: String)
-    case failed(text: String, help: String)
-    /// The engine's reason is the text; the tooltip stays a short summary.
-    case unsupported(text: String, help: String)
-    case unreadable(text: String, help: String)
+    /// `head` is how the hash of the last line begins, when the check ended at that line.
+    case intact(text: String, head: String?)
+    /// The line it failed at, or why there is none: also why a check could not be made.
+    case failed(text: String, seq: UInt64?)
 
-    /// Tooltips of a check that did not give an answer.
-    static let unsupportedHelp = "This engine cannot verify records"
-    static let unreadableHelp = "The record could not be checked"
-
-    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?) -> RecordVerifyStatus? {
-        guard let verify else { return nil }
-        if let error = verify.error { return .unreadable(text: error.userMessage, help: unreadableHelp) }
-        if let reason = verify.unsupportedReason { return .unsupported(text: reason, help: unsupportedHelp) }
-        guard let result = verify.value else { return nil }
-        if result.ok {
-            let text = result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines"
-            let help = head.flatMap { $0.seq == result.checkedLines ? "Chain intact, head \($0.hash.prefix(12))…" : nil }
-                ?? "Chain of hashes intact"
-            return .intact(text: text, help: help)
+    /// Nil for a record not checked, and while its first check runs.
+    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?, pin: VerifyPin?) -> RecordVerifyStatus? {
+        if let pin {
+            return .failed(text: pin.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? pin.message, seq: pin.seq)
         }
-        return .failed(text: failureText(result), help: "Chain of hashes broken")
-    }
-
-    /// What a failed check says, in the menu and in the recorder alike.
-    static func failureText(_ result: RecordVerify) -> String {
-        result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Record failed verification"
+        guard verify?.error == nil, let result = verify?.value, result.ok else { return nil }
+        let lines = "\(WorkbenchFormat.number(result.checkedLines)) \(result.checkedLines == 1 ? "line" : "lines")"
+        // The head is read after the check: lines written in between make it another line's.
+        return .intact(text: "Intact · \(lines)", head: head.flatMap { $0.seq == result.checkedLines ? "\($0.hash.prefix(8))…" : nil })
     }
 }
-
-
 
 // MARK: - The span a lens shows
 
@@ -1182,13 +1103,6 @@ enum WorkspaceScoping {
         return nil
     }
 
-    /// The checkpoint before `id` on this computer, or the checkpoint a fork was made from when `id` is its first.
-    static func previousCheckpoint(before id: UInt64, store: RavineStore, computer: UInt64) -> UInt64? {
-        let list = sortedCheckpoints(store: store, computer: computer)
-        if let index = list.firstIndex(where: { $0.id == id }), index > 0 { return list[index - 1].id }
-        return store.projection?.computer(computer)?.parentCheckpoint
-    }
-
     /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the engine cuts it, across the computers it was forked from; else from the engine's own times for it; else from its checkpoints' times.
     static func window(store: RavineStore, computer: UInt64, scope: ComputerScope) -> WorkspaceWindow {
         guard case .receipt(let span) = scope else { return .live }
@@ -1199,7 +1113,7 @@ enum WorkspaceScoping {
             return .time(from: summary.from == nil ? nil : summary.startedNs, to: summary.endedNs)
         }
         guard let to = checkpoint(span.to, store: store) else { return .unresolved }
-        guard let fromId = span.from ?? previousCheckpoint(before: span.to, store: store, computer: computer) else {
+        guard let fromId = span.from ?? ReceiptWay(store: store, computer: computer).start(of: span.to) else {
             return .time(from: nil, to: to.createdAtNs)
         }
         guard let from = checkpoint(fromId, store: store) else { return .unresolved }

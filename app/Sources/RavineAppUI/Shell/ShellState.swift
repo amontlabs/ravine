@@ -178,7 +178,7 @@ final class ShellState {
     }
 
     func openBoundary(for computerId: UInt64, highlightingHost host: String?) {
-        highlightedBoundaryHosts[computerId] = host.map(Self.normalizedHost)
+        highlightedBoundaryHosts[computerId] = host.map(BoundarySeenHost.bare)
         openDock(.boundary, for: .computer(computerId))
     }
 
@@ -191,14 +191,7 @@ final class ShellState {
     }
 
     func highlightBoundaryHost(_ host: String?, for computerId: UInt64) {
-        highlightedBoundaryHosts[computerId] = host.map(Self.normalizedHost)
-    }
-
-    private static func normalizedHost(_ raw: String) -> String {
-        if let colon = raw.lastIndex(of: ":"), raw[raw.index(after: colon)...].allSatisfy(\.isNumber) {
-            return String(raw[..<colon])
-        }
-        return raw
+        highlightedBoundaryHosts[computerId] = host.map(BoundarySeenHost.bare)
     }
 
     func askConfirmation(_ confirmation: DestructiveConfirmation) {

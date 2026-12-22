@@ -1,0 +1,5 @@
+# The SHA-256 of each published VM runtime archive, which vm/stage.sh holds a download to. The VM
+# Runtime workflow prints the lines of the release it publishes: commit them here, replacing any
+# line of the same name. Not part of the vm/ tree hash.
+60b170acd88f4cf897bc64e2b648f96a7b5aa69101b7ec83caf0b78b251cdd2b  ravine-vm-runtime-eb43fe5c9daad3fb.tar.xz
+6ad8334e1f81276bbd4be4a3bd3fe1da621b1623473ec6e050f416070b18ae8a  ravine-vm-runtime-linux-x86_64-eb43fe5c9daad3fb.tar.xz

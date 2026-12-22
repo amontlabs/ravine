@@ -10,6 +10,7 @@
 const std = @import("std");
 const io = @import("io");
 
+const c = std.c;
 const sys = io.sys;
 
 /// The name of the lock file in a computer's folder.
@@ -45,12 +46,34 @@ pub fn tryTake(path: [:0]const u8) TakeError!?Lock {
     return .{ .fd = fd };
 }
 
-/// Whether no helper holds the lock at `path`: the engine takes it and lets it go at once. A
-/// helper that tries in that moment finds it held and tries again.
+/// Whether no helper holds the lock at `path`: the engine takes a share of it and lets it go at
+/// once. A helper that tries in that moment finds it held and tries again. A share, for only a
+/// holder may be taken for one: two looks at once are not, and neither is the copy of a look's
+/// descriptor that a program just forked has until it starts.
 pub fn probeFree(path: [:0]const u8) ProbeError!bool {
-    var held = try tryTake(path) orelse return false;
-    held.release();
+    const fd = try look(path) orelse return false;
+    sys.close(fd);
     return true;
+}
+
+/// The lock file at `path`, open with a share of its lock; null when a helper holds it.
+fn look(path: [:0]const u8) ProbeError!?sys.Fd {
+    const fd = try sys.open(path, .read_write_create);
+    while (true) {
+        const rc = c.flock(fd, c.LOCK.SH | c.LOCK.NB);
+        if (rc == 0) return fd;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => {
+                sys.close(fd);
+                return null;
+            },
+            else => {
+                sys.close(fd);
+                return error.LockFailed;
+            },
+        }
+    }
 }
 
 const testing = std.testing;
@@ -68,6 +91,23 @@ test "one holder at a time, and a lock let go is free again" {
     try testing.expect(try probeFree(path));
     var second = try tryTake(path) orelse return error.TestUnexpectedResult;
     second.release();
+}
+
+test "a look at the lock is not taken for a holder, by another look or by a copy of it" {
+    const dir = try TestDir.make();
+    defer dir.remove();
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir.path(), file_name });
+    // One that has not let go yet, as the descriptor a forked program has until it starts.
+    const looking = (try look(path)).?;
+    try testing.expect(try probeFree(path));
+    // A helper that comes meanwhile tries again, and holds it once the look is over.
+    try testing.expect((try tryTake(path)) == null);
+    sys.close(looking);
+    var held = (try tryTake(path)).?;
+    defer held.release();
+    try testing.expect((try look(path)) == null);
+    try testing.expect(!try probeFree(path));
 }
 
 /// A private directory for one test, removed with what it holds.

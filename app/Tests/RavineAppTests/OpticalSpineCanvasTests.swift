@@ -40,22 +40,32 @@ import Testing
 
         /// Hands the view what SwiftUI would, and returns how many images it drew for it.
         @discardableResult
-        func apply(lens: ComputerLens = .record, selected: Int64? = nil) -> Int {
+        func apply(lens: ComputerLens = .record, selected: Int64? = nil, verifyFailed: Int64? = nil, isLive: Bool = true) -> Int {
             let before = view.drawnImageCount
-            view.apply(model(lens: lens, selected: selected))
+            view.apply(model(lens: lens, selected: selected, verifyFailed: verifyFailed, isLive: isLive))
             return view.drawnImageCount - before
         }
 
-        private func model(lens: ComputerLens, selected: Int64?) -> OpticalSpineModel {
+        private func model(lens: ComputerLens, selected: Int64?, verifyFailed: Int64? = nil, isLive: Bool = true) -> OpticalSpineModel {
             OpticalSpineModel(
                 computerId: 1,
                 lineage: [OpticalSpineSegment(computerId: 1, name: "agent-1", startNs: start, endNs: nil, isOwn: true)],
                 marks: [OpticalSpineMark(id: 1, computerId: 1, createdAtNs: start + 600 * second, trigger: .asked, isOwn: true, name: nil)],
-                ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: true,
+                way: ReceiptWay(.init(id: 1, forkedAt: nil, checkpoints: []), ancestors: []),
+                ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: isLive,
                 sources: [GrainBenchSource(series: series, fromNs: start)], grainVersion: seq, gapTimesNs: [],
                 activeLens: lens, activeSpan: nil,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 1, startNs: $0, endNs: $0) },
-                verifyFailTimeNs: nil, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+                verifyFailTimeNs: verifyFailed, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+        }
+
+        /// Every layer of the bench, the lowest first: the backdrop, five strata, the chrome, then the
+        /// overlays.
+        var layers: [CALayer] { view.layer?.sublayers?.first?.sublayers ?? [] }
+
+        /// The overlay filled with `color`, when it shows.
+        func shown(_ color: CGColor) -> CAShapeLayer? {
+            layers.compactMap { $0 as? CAShapeLayer }.first { !$0.isHidden && $0.fillColor == color }
         }
 
         /// What each stratum's layer holds, from Model to Report.
@@ -142,6 +152,61 @@ import Testing
         bench.view.tearDown()
     }
 
+    /// Each stratum sits at its own pitch under the rail, and a lens dims the ones it does not read.
+    @Test func eachStratumIsALayerThatALensDims() {
+        let bench = Bench()
+        for lens in ComputerLens.allCases {
+            bench.apply(lens: lens)
+            let strata = bench.layers[1...5]
+            #expect(strata.map(\.opacity) == GrainBenchStyle.opacities(emphasized: GrainBenchStyle.emphasizedStrata(for: lens)), "\(lens)")
+            for (index, layer) in strata.enumerated() {
+                #expect(layer.frame.minY == DesignGeometry.GrainBench.strataTop + CGFloat(index) * DesignGeometry.GrainBench.stratumPitch)
+                #expect(layer.frame.height == DesignGeometry.GrainBench.stratumPitch)
+            }
+        }
+        bench.view.tearDown()
+    }
+
+    @Test func aRefusedHostIsACarmineMarkOfTheChrome() throws {
+        let bench = Bench()
+        bench.apply()
+        let carmine = Palette(scheme: .dark).swatch(.carmine)
+        // On a screen of one pixel to a point the mark falls between two rows, at half strength each.
+        func marks() throws -> Int {
+            let contents = try #require(bench.layers[6].contents)
+            return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine, alphaOver: 60)
+        }
+        #expect(try marks() == 0)
+        bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
+        bench.apply()
+        #expect(try marks() > 0)
+        bench.view.tearDown()
+    }
+
+    @Test func theNeedleIsClayAndAFailedCheckCarmineOnlyWhileThereIsOne() throws {
+        let bench = Bench()
+        let palette = Palette(scheme: .dark)
+        let clay = palette.swatch(.clay).cgColor, carmine = palette.swatch(.carmine).cgColor
+        let moment = Self.start + 900 * Self.second
+        bench.apply(selected: moment, verifyFailed: moment)
+        let x = try #require(bench.view.drawnAxis?.x(for: moment))
+        #expect(abs(try #require(bench.shown(clay)?.path?.boundingBox).midX - x) <= 3)
+        #expect(abs(try #require(bench.shown(carmine)?.path?.boundingBox).minX - x) <= 4)
+        bench.apply()
+        #expect(bench.shown(clay) == nil && bench.shown(carmine) == nil)
+        bench.view.tearDown()
+    }
+
+    @Test func aBenchThatIsNotLiveEndsAtItsNewestLine() {
+        let bench = Bench()
+        bench.record("tool_call", at: Self.start + 1800 * Self.second)
+        bench.apply(isLive: false)
+        #expect(bench.view.drawnAxis?.t1 == Self.start + 1800 * Self.second)
+        bench.apply()
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
+        bench.view.tearDown()
+    }
+
     @Test func theLiveEndMovesByWholePoints() {
         let bench = Bench()
         #expect(bench.apply() == Self.everyImage)
@@ -156,6 +221,87 @@ import Testing
         #expect(bench.apply() == Self.everyImage)
         #expect(bench.view.drawnAxis?.t1 == bench.now)
         bench.view.tearDown()
+    }
+
+    /// A window that is on screen when the test says so.
+    private final class SeenWindow: NSWindow {
+        var isSeen = true {
+            didSet { NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self) }
+        }
+        override var occlusionState: NSWindow.OcclusionState { isSeen ? .visible : [] }
+    }
+
+    /// The waits of a view for its next refresh, which end when the test says so.
+    @MainActor
+    private final class Pauses {
+        private(set) var asked: [Double] = []
+        private var last: AsyncStream<Void>.Continuation?
+
+        func wait(_ seconds: Double) async throws {
+            asked.append(seconds)
+            let (over, end) = AsyncStream<Void>.makeStream()
+            last = end
+            for await _ in over {}
+            try Task.checkCancellation()
+        }
+
+        func end() { last?.finish() }
+
+        /// What was asked for once every task that was ready has run.
+        func settled() async -> [Double] {
+            for _ in 0..<50 { await Task.yield() }
+            return asked
+        }
+    }
+
+    /// The live end is drawn again each time it moved a whole point, half a second to a minute
+    /// apart, and only for a computer that runs, on a window that is seen.
+    @Test func theLiveEndIsDrawnAgainByItselfWhileItIsSeen() async {
+        let bench = Bench()
+        let pauses = Pauses()
+        bench.view.pause = { try await pauses.wait($0) }
+        let window = SeenWindow(contentRect: bench.view.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(bench.view)
+        #expect(await pauses.settled().isEmpty)
+
+        bench.apply()
+        let point = (bench.view.drawnAxis?.nanosecondsPerPoint ?? 0) / Double(Self.second)
+        #expect((3.6...3.8).contains(point))
+        #expect(await pauses.settled() == [point])
+        let before = bench.view.drawnImageCount
+        bench.now += 4 * Self.second
+        pauses.end()
+        #expect(await pauses.settled().count == 2)
+        #expect(bench.view.drawnImageCount - before == Self.everyImage)
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
+
+        // Out of sight nothing waits, and what is seen again is up to date at once.
+        window.isSeen = false
+        bench.now += 40 * Self.second
+        pauses.end()
+        #expect(await pauses.settled().count == 2)
+        #expect(bench.view.drawnAxis?.t1 != bench.now)
+        window.isSeen = true
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
+        #expect(await pauses.settled().count == 3)
+
+        // A computer that stopped has no live end.
+        bench.apply(isLive: false)
+        pauses.end()
+        #expect(await pauses.settled().count == 3)
+        bench.view.tearDown()
+
+        for (age, seconds) in [(60 * Self.second, 0.5), (10 * 86_400 * Self.second, 60)] {
+            let other = Bench(age: age)
+            let asked = Pauses()
+            other.view.pause = { try await asked.wait($0) }
+            window.contentView?.addSubview(other.view)
+            other.apply()
+            #expect(await asked.settled() == [seconds])
+            other.view.tearDown()
+        }
+        window.close()
     }
 
     @Test func aNewSizeOrPaletteDrawsEverythingAgain() {
@@ -195,6 +341,24 @@ import Testing
         let axis = SpineAxis(t0: Self.start, t1: bench.now, width: 1000)
         #expect(try bench.click(x: 400) == axis.time(at: 400))
         bench.view.tearDown()
+    }
+
+    /// A record may hold a time before 1970: a clock set wrong, or a server that sends one.
+    @Test func thePointerReadsAnyAxisThereCanBe() async {
+        await #expect(processExitsWith: .success) {
+            let ends: [(Int64, Int64)] = [
+                (-5_000_000_000, 60_000_000_000), (.min, .max), (.min, .min + 1), (.max - 1, .max), (0, .max), (.min, 0),
+            ]
+            for (t0, t1) in ends {
+                let axis = SpineAxis(t0: t0, t1: t1, width: 1000)
+                for x in stride(from: -50 as CGFloat, through: 1050, by: 50) {
+                    let shown = axis.shownTime(at: x)
+                    precondition(shown >= t0 && shown <= t1)
+                }
+            }
+        }
+        let axis = SpineAxis(t0: -5 * Self.second, t1: 95 * Self.second, width: 1000)
+        #expect(abs(axis.time(at: axis.x(for: 0))) < Self.second / 1000)
     }
 
     /// The images' end cuts the grain's last bin when lines before and after it share one.
@@ -242,6 +406,132 @@ import Testing
             let past = times.filter { $0 > end + series.binWidthNs }.count
             #expect(columns.own[1].last! >= UInt64(past), "round \(round)")
         }
+    }
+
+    // MARK: The receipts the pointer opens
+
+    /// A spine 1000 points wide whose checkpoints stand each at its place, and what the pointer opens
+    /// and shows on it.
+    @MainActor
+    private final class Rail {
+        let view = OpticalSpineCanvasNSView()
+        let model: OpticalSpineModel
+        private(set) var shown: [String] = []
+
+        /// `own` and `came` are the checkpoints of the computer and of the one it was forked from at
+        /// `forkedAt`, each with the checkpoint it came from and the minute it was taken.
+        init(own: [(id: UInt64, parent: UInt64?, minute: Int64)], came: [(id: UInt64, parent: UInt64?, minute: Int64)] = [],
+             forkedAt: UInt64? = nil, receipt: ReceiptSpan? = nil) {
+            func rows(_ list: [(id: UInt64, parent: UInt64?, minute: Int64)]) -> [CheckpointRow] {
+                list.map {
+                    Wire.decode(CheckpointRow.self, [
+                        "id": $0.id, "created_at_ns": start + $0.minute * 60 * second, "trigger": "asked", "label": NSNull(), "parent": Wire.null($0.parent),
+                    ])
+                }
+            }
+            let way = ReceiptWay(
+                .init(id: 2, forkedAt: forkedAt, checkpoints: rows(own)), ancestors: [.init(id: 1, forkedAt: nil, checkpoints: rows(came))])
+            let marks = (rows(came).map { ($0, false) } + rows(own).map { ($0, true) })
+                .sorted { ($0.0.createdAtNs, $0.0.id) < ($1.0.createdAtNs, $1.0.id) }
+                .map { OpticalSpineMark(id: $0.0.id, computerId: $0.1 ? 2 : 1, createdAtNs: $0.0.createdAtNs, trigger: .asked, isOwn: $0.1, name: nil) }
+            model = OpticalSpineModel(
+                computerId: 2, lineage: [OpticalSpineSegment(computerId: 2, name: "b", startNs: start, endNs: nil, isOwn: true)],
+                marks: marks, way: way, ownStartNs: start, t0Ns: start, t1Ns: start + 3600 * second, isLive: false, sources: [], grainVersion: 0,
+                gapTimesNs: [], activeLens: .record, activeSpan: receipt, verifyFailTimeNs: nil, verifyFailSeq: nil,
+                recorderBehind: false, recorderBehindFromNs: nil)
+            view.frame = CGRect(x: 0, y: 0, width: 1000, height: DesignTokens.Layout.spineHeight)
+            view.onReadoutChange = { [unowned self] in if let readout = $0, readout.title == "Receipt" { shown.append(readout.value) } }
+            view.apply(model)
+        }
+
+        func x(_ minute: Double) -> CGFloat {
+            SpineAxis(t0: model.t0Ns, t1: model.t1Ns, width: 1000).x(for: start + Int64(minute * 60) * second)
+        }
+
+        private func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, shift: Bool) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: view.bounds.height - y), modifierFlags: shift ? .shift : [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+
+        private func opened(_ act: () -> Void) -> ReceiptSpan? {
+            var opened: ReceiptSpan?
+            view.onOpenReceipt = { opened = $0 }
+            act()
+            return opened
+        }
+
+        func click(_ minute: Double, shift: Bool = false) -> ReceiptSpan? {
+            opened {
+                view.mouseDown(with: event(.leftMouseDown, x: x(minute), y: 4, shift: shift))
+                view.mouseUp(with: event(.leftMouseUp, x: x(minute), y: 4, shift: shift))
+            }
+        }
+
+        /// What a drag opens. What it showed last is that.
+        func drag(_ from: Double, _ to: Double, sourceLocation: SourceLocation = #_sourceLocation) -> ReceiptSpan? {
+            let y = DesignGeometry.GrainBench.strataTop + 4
+            shown = []
+            let opened = opened {
+                view.mouseDown(with: event(.leftMouseDown, x: x(from), y: y, shift: false))
+                view.mouseDragged(with: event(.leftMouseDragged, x: x(to), y: y, shift: false))
+                view.mouseUp(with: event(.leftMouseUp, x: x(to), y: y, shift: false))
+            }
+            #expect(shown.last == opened.map { "\($0.from.map { "#\($0)" } ?? "start") → #\($0.to)" }, sourceLocation: sourceLocation)
+            return opened
+        }
+    }
+
+    /// #1, #2, #3, then a restore to #1, #4 and #5.
+    private static func restored(_ receipt: ReceiptSpan? = nil) -> Rail {
+        Rail(own: [(1, nil, 10), (2, 1, 20), (3, 2, 30), (4, 1, 40), (5, 4, 50)], receipt: receipt)
+    }
+
+    /// A drag shows the receipt it opens, and both begin at a checkpoint the disk went through: never
+    /// on the branch a restore left.
+    @Test func aDragShowsTheReceiptItOpens() {
+        // A sweep: the start nearest to where it began, of those on the way to its end.
+        #expect(Self.restored().drag(31, 50) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored().drag(22, 41) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored().drag(22, 31) == ReceiptSpan(from: 2, to: 3))
+        #expect(Self.restored().drag(2, 11) == ReceiptSpan(endingAt: 1))
+        // The start: over the branch left behind it stays on the way.
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(40, 23) == ReceiptSpan(from: 1, to: 5))
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(40, 32) == ReceiptSpan(from: 4, to: 5))
+        // The end: past the restore, the start goes back to where the two branches part.
+        #expect(Self.restored(ReceiptSpan(from: 2, to: 3)).drag(30, 40) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 4)).drag(40, 49) == ReceiptSpan(from: 1, to: 5))
+        // The whole receipt: as many checkpoints long as it was, counted along the way.
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 4)).drag(25, 35) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).drag(45, 35) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 5)).drag(30, 20) == ReceiptSpan(from: 1, to: 5), "#4 has no two before it")
+    }
+
+    @Test func aClickOpensFromWhereTheEngineBegins() {
+        #expect(Self.restored().click(40) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored().click(50) == ReceiptSpan(from: 4, to: 5))
+        #expect(Self.restored().click(10) == ReceiptSpan(endingAt: 1))
+        // With Shift the end nearer to the click moves.
+        #expect(Self.restored(ReceiptSpan(from: 4, to: 5)).click(30, shift: true) == ReceiptSpan(from: 1, to: 5), "from the last before #3")
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 3)).click(40, shift: true) == ReceiptSpan(from: 1, to: 4))
+        #expect(Self.restored(ReceiptSpan(from: 1, to: 2)).click(30, shift: true) == ReceiptSpan(from: 1, to: 3))
+        // Computer 2, forked at #2 of a computer that was restored to #1 before.
+        let fork = Rail(own: [(5, 4, 50), (6, 5, 55)], came: [(1, nil, 10), (2, 1, 20), (3, 2, 30), (4, 1, 40)], forkedAt: 4)
+        #expect(fork.click(10) == ReceiptSpan(from: 1, to: 5))
+        #expect(fork.click(30) == ReceiptSpan(from: 1, to: 5))
+        #expect(fork.click(55) == ReceiptSpan(from: 5, to: 6))
+    }
+
+    /// The Mac's clock went back an hour between #2 and #3: the parent stands after its child.
+    @Test func aClockSetBackLosesNoReceipt() {
+        func rail(_ receipt: ReceiptSpan? = nil) -> Rail { Rail(own: [(1, nil, 10), (2, 1, 50), (3, 2, 18), (4, 3, 30)], receipt: receipt) }
+        #expect(rail().click(18) == ReceiptSpan(from: 2, to: 3))
+        #expect(rail(ReceiptSpan(from: 3, to: 4)).drag(18, 49) == ReceiptSpan(from: 2, to: 4))
+        #expect(rail(ReceiptSpan(from: 1, to: 4)).click(18, shift: true) == ReceiptSpan(from: 3, to: 4))
+        // #2 and #4 stand before their parents, and #3 was taken after a restore to #1: no checkpoint
+        // on the way to #3 is older than #2, so the receipt begins where the engine begins one of #3.
+        let parted = Rail(own: [(1, nil, 50), (2, 1, 18), (4, 2, 22), (3, 1, 30)], receipt: ReceiptSpan(from: 2, to: 4))
+        #expect(parted.drag(22, 30) == ReceiptSpan(from: 1, to: 3))
     }
 
     private static func line(_ kind: String, at timeNs: Int64) -> RecordLine {

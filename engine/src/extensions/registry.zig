@@ -217,7 +217,7 @@ pub const Registry = struct {
                 else => |e| return e,
             };
             defer self.gpa.free(bytes);
-            var m = try manifest.parseAndValidate(self.gpa, bytes, null);
+            var m = try manifest.parseKept(self.gpa, bytes);
             errdefer m.deinit();
             // A file holds the manifest its name says, so a file renamed by hand is refused.
             if (!std.mem.eql(u8, item.name[0 .. item.name.len - ".json".len], m.id)) return error.BadId;

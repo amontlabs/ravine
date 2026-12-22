@@ -38,6 +38,13 @@ struct ExtensionsPanel: View {
         return computers.first
     }
 
+    /// The extension shown, and marked in the list: the one selected while there is one, else the
+    /// first.
+    static func shownRow(selected: String?, rows: [String]) -> String? {
+        if let selected, rows.contains(selected) { return selected }
+        return rows.first
+    }
+
     private var rows: [ExtensionCatalogRow] {
         ExtensionCatalog.rows(list: store.extensionList.value, projection: store.projection, computer: computer)
     }
@@ -53,7 +60,7 @@ struct ExtensionsPanel: View {
                 Hairline()
                 HStack(spacing: 0) {
                     ExtensionList(
-                        store: store, rows: rows, selected: selected, onSelect: { id in
+                        store: store, rows: rows, selected: Self.shownRow(selected: selected, rows: rows.map(\.id)), onSelect: { id in
                             selected = id
                             file = "manifest.json"
                         })
@@ -154,7 +161,8 @@ struct ExtensionsPanel: View {
                 ActionButton(title: DesignCopy.Extensions.importFile, role: .secondary, size: .compact) { choosingFile = true }
             }
         } else {
-            let row = rows.first { $0.id == selected } ?? rows[0]
+            let shown = Self.shownRow(selected: selected, rows: rows.map(\.id))
+            let row = rows.first { $0.id == shown } ?? rows[0]
             ExtensionDetail(store: store, row: row, computer: computer, file: $file)
                 .id(row.id)
         }
@@ -198,9 +206,8 @@ private struct ExtensionList: View {
                         .accessibilityLabel(DesignCopy.Extensions.loading)
                     }
                 } else {
-                    let first = rows.first?.id
                     ForEach(rows) { row in
-                        ExtensionListRow(row: row, isSelected: row.id == (selected ?? first)) { onSelect(row.id) }
+                        ExtensionListRow(row: row, isSelected: row.id == selected) { onSelect(row.id) }
                     }
                 }
             }
@@ -262,8 +269,8 @@ enum ExtensionStatusWord {
     }
 }
 
-/// What the last import said: kept, refused with the engine's reason and the path to the part
-/// refused, or failed.
+/// What the last import said: kept, refused with the file, the line and what is wrong there, or
+/// failed.
 struct ExtensionImportNotice: View {
     let state: ExtensionImportState
 
@@ -303,9 +310,11 @@ struct ExtensionImportNotice: View {
         }
     }
 
-    /// `Refused: unknownTool at tools[0]`: the engine's reason, and where, as it names them.
+    /// `Refused: messages.rvn, line 12: ...`, or, for a refusal with no words, the engine's reason
+    /// and where, as it names them: `Refused: alreadyImported at id`.
     static func refusalText(_ r: ExtensionImportRefusal) -> String {
-        r.field.isEmpty ? "\(DesignCopy.Extensions.refused): \(r.reason)" : "\(DesignCopy.Extensions.refused): \(r.reason) at \(r.field)"
+        if let about = r.about { return "\(DesignCopy.Extensions.refused): \(about)" }
+        return r.field.isEmpty ? "\(DesignCopy.Extensions.refused): \(r.reason)" : "\(DesignCopy.Extensions.refused): \(r.reason) at \(r.field)"
     }
 }
 
@@ -320,6 +329,7 @@ private struct ExtensionDetail: View {
     @Binding var file: String
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     private var inspect: LoadState<ExtensionInspect>? {
         store.extensionInspect(id: row.id, computer: computer)
@@ -425,7 +435,7 @@ private struct ExtensionDetail: View {
                 if computer == nil {
                     Text(DesignCopy.Extensions.pickComputer).foregroundStyle(palette.ink3)
                 } else if let plan = inspect?.value?.plan {
-                    let lines = ExtensionPlanLines.lines(plan)
+                    let lines = ExtensionPlanLines.lines(plan, on: fleetHost.host)
                     if lines.isEmpty {
                         Text(DesignCopy.Extensions.nothingChanges).foregroundStyle(palette.ink3)
                     } else {
@@ -511,9 +521,9 @@ private struct ExtensionDetail: View {
 /// What installing or enabling an extension would change on a computer, one line each, as the
 /// engine's plan names it.
 enum ExtensionPlanLines {
-    static func lines(_ plan: ExtensionPlan) -> [String] {
+    static func lines(_ plan: ExtensionPlan, on host: HostID = .local) -> [String] {
         plan.hostsToAllow.map { "+ allow \($0)" } + plan.hostsToRead.map { "+ read \($0)" }
-            + plan.servicesToReach.map { CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name]) }
+            + plan.servicesToReach.map { CopyTemplate.fill(ServiceCopy.on(host, DesignCopy.Extensions.servicePreset), ["port": String($0.port), "name": $0.name]) }
             + plan.rulesToAdd.map { "+ \($0.action.rawValue) \($0.id) \($0.service != 0 ? "on port \($0.service)" : "on \($0.host)")" }
             + plan.rulesReplaced.map { "~ \($0.id) \(DesignCopy.Extensions.replaces) its \($0.action.rawValue)" }
     }
@@ -524,6 +534,7 @@ struct ExtensionGrantsView: View {
     let grants: ExtensionGrants
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -572,7 +583,7 @@ struct ExtensionGrantsView: View {
                 }
                 row(DesignCopy.Extensions.services) {
                     list(grants.servicePresets.map {
-                        CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name])
+                        CopyTemplate.fill(ServiceCopy.on(fleetHost.host, DesignCopy.Extensions.servicePreset), ["port": String($0.port), "name": $0.name])
                     })
                 }
                 row(DesignCopy.Extensions.decoders) { list(grants.decoders) }
@@ -615,7 +626,7 @@ struct ExtensionGrantsView: View {
     /// What a rule decides: the call of a service (method, path, field of the body) or the tools of
     /// a model call to a host.
     nonisolated static func ruleWhat(_ rule: ExtensionRuleGrant) -> String {
-        rule.service != 0 ? ServiceCopy.phrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
+        rule.service != 0 ? ServiceRuleText.callsPhrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
     }
 
     /// Where it decides it: a port of your Mac, or a host.

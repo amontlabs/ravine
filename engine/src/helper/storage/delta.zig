@@ -112,6 +112,9 @@ const Open = struct {
     /// next, so failures never grow the delta.
     batch_data_off: u64 = 0,
     batch_idx_off: u64 = 0,
+    /// Past the last byte an entry was written at. Past `idx_off`, entries of a batch that failed
+    /// may be left up to here (`eraseFailed`).
+    idx_end: u64 = 0,
 
     pub fn isUnflushed(self: *const Open, b: u64) bool {
         return std.mem.indexOfScalar(u64, self.unflushed_blocks[0..self.batch_blocks], b) != null;
@@ -295,13 +298,30 @@ pub const Store = struct {
         return error.UnknownRequest;
     }
 
+    /// The blocks a change of `len` bytes at `offset` touches. One past the end of the disk, or
+    /// of no length, is refused.
+    pub fn blocksOf(self: *const Store, offset: u64, len: u64) Error!struct { first: u64, last: u64 } {
+        if (len == 0) return error.OutOfRange;
+        const end = std.math.add(u64, offset, len) catch return error.OutOfRange;
+        if (end > self.disk_blocks * block_size) return error.OutOfRange;
+        return .{ .first = offset / block_size, .last = (end - 1) / block_size };
+    }
+
+    /// Copies one batch at most of what the open delta has not of blocks `first..=last`, and puts
+    /// it on the drive. Returns the first block past those it copied or found copied. A long change
+    /// goes through these before its `submit`, which then has nothing left to copy.
+    pub fn copyStep(self: *Store, first: u64, last: u64) Error!u64 {
+        if (self.paused) return error.Paused;
+        const got = try self.copyUntilFull(first, last);
+        try self.flushBatch();
+        return got.next;
+    }
+
     /// The hook, before a change of the guest's: copies the blocks the open delta has not, into
     /// the batch. The change may land when it is `released`; when `waiting`, after the batch's
     /// flush (`flushBatch`).
     pub fn submit(self: *Store, id: u64, kind: Kind, offset: u64, len: u64) Error!State {
-        if (len == 0) return error.OutOfRange;
-        const end = std.math.add(u64, offset, len) catch return error.OutOfRange;
-        if (end > self.disk_blocks * block_size) return error.OutOfRange;
+        const blocks = try self.blocksOf(offset, len);
         if (self.paused) return error.Paused;
         for (self.reqs) |r| {
             if (r) |req| {
@@ -316,8 +336,8 @@ pub const Store = struct {
             .kind = kind,
             .offset = offset,
             .len = len,
-            .first = offset / block_size,
-            .last = (end - 1) / block_size,
+            .first = blocks.first,
+            .last = blocks.last,
             .needs = 0,
             .state = .released,
         };
@@ -334,15 +354,30 @@ pub const Store = struct {
     fn copyRange(self: *Store, first: u64, last: u64) Error!u64 {
         var needs: u64 = 0;
         var b = first;
+        while (true) {
+            const got = try self.copyUntilFull(b, last);
+            needs = @max(needs, got.needs);
+            if (got.next > last) return needs;
+            try self.flushBatch();
+            b = got.next;
+        }
+    }
+
+    /// Copies blocks `first..=last` not yet in the open delta until the batch is full. Returns the
+    /// first block not looked at, and the batch that must be flushed before a change to those
+    /// before it lands, or 0.
+    fn copyUntilFull(self: *Store, first: u64, last: u64) Error!struct { next: u64, needs: u64 } {
+        var needs: u64 = 0;
+        var b = first;
         // Each step copies a run of up to a batch, or skips a block already copied.
         while (b <= last) {
-            const o = if (self.open) |*open| open else return needs;
+            const o = if (self.open) |*open| open else return .{ .next = last + 1, .needs = 0 };
             if (o.copied.isSet(@intCast(b))) {
                 if (o.isUnflushed(b) and !self.planted.no_batch_wait) needs = self.batch;
                 b += 1;
                 continue;
             }
-            if (o.batch_blocks == batch_max) try self.flushBatch();
+            if (o.batch_blocks == batch_max) break;
             var e = b;
             while (e < last and e + 1 - b < batch_max - o.batch_blocks and !o.copied.isSet(@intCast(e + 1))) e += 1;
             self.copyRun(b, e) catch |err| {
@@ -352,7 +387,7 @@ pub const Store = struct {
             needs = self.batch;
             b = e + 1;
         }
-        return needs;
+        return .{ .next = b, .needs = needs };
     }
 
     /// Copies blocks `first..=last`, none yet copied, into the batch: data, then entries, then
@@ -361,6 +396,7 @@ pub const Store = struct {
         const o = if (self.open) |*open| open else return;
         const n: usize = @intCast(last - first + 1);
         if (n > batch_max - o.batch_blocks) return error.OutOfRange;
+        try self.eraseFailed();
         var raw: [batch_max * block_size]u8 = undefined;
         var entries: [batch_max * index.entry_size]u8 = undefined;
         const total_bytes = n * block_size;
@@ -383,6 +419,7 @@ pub const Store = struct {
             entries[i * index.entry_size ..][0..index.entry_size].* = e.encode();
         }
         if (write_blocks > 0) try self.s.pwrite(o.data, raw[0 .. write_blocks * block_size], o.data_off);
+        o.idx_end = @max(o.idx_end, o.idx_off + n * index.entry_size);
         try self.s.pwrite(o.idx, entries[0 .. n * index.entry_size], o.idx_off);
         o.data_off += write_blocks * block_size;
         o.idx_off += n * index.entry_size;
@@ -392,13 +429,14 @@ pub const Store = struct {
         self.copies += n;
     }
 
-    /// One `F_FULLFSYNC` of the open delta's data and one of its index, then every write waiting
-    /// on the batch goes through.
+    /// One `F_FULLFSYNC` of the open delta's data, when the batch stored some, and one of its
+    /// index, then every write waiting on the batch goes through.
     pub fn flushBatch(self: *Store) Error!void {
         const o = if (self.open) |*open| open else return;
         if (o.batch_blocks == 0 and !self.anyWaiting()) return;
         if (!self.planted.no_fence) {
-            self.s.fullsync(o.data) catch |err| {
+            // Blocks of zeros store no data: a batch of them alone has only its entries to flush.
+            if (o.data_off > o.batch_data_off) self.s.fullsync(o.data) catch |err| {
                 self.failBatch();
                 return err;
             };
@@ -451,6 +489,33 @@ pub const Store = struct {
         }
         self.batch += 1;
         self.paused = true;
+        // What cannot be erased now is erased before the next batch or moment.
+        self.eraseFailed() catch return;
+    }
+
+    /// Writes zeros, which never read as an entry, over the entries of a batch that failed. A flush
+    /// that failed may have dropped their pages: reads would find them, no later flush would put
+    /// them on the drive, and their blocks would count as copied to a drop, or to a helper that
+    /// starts again.
+    ///
+    /// Goes up from the first, past a page that cannot be written, and stops at the end of the
+    /// file, where a page would need new space. While any may be left it fails, and no batch is
+    /// begun and no moment made. A helper that starts again before they are gone counts on them.
+    fn eraseFailed(self: *Store) Error!void {
+        const o = if (self.open) |*open| open else return;
+        if (o.idx_end <= o.idx_off) return;
+        const end = @min(o.idx_end, try self.s.size(o.idx));
+        var failed: ?Error = null;
+        var at = o.idx_off;
+        while (at < end) {
+            const n: usize = @intCast(@min(block_size - at % block_size, end - at));
+            self.s.pwrite(o.idx, index.zero_block[0..n], at) catch |err| {
+                failed = err;
+            };
+            at += n;
+        }
+        if (failed) |err| return err;
+        o.idx_end = o.idx_off;
     }
 
     pub fn state(self: *Store, id: u64) Error!State {
@@ -502,6 +567,7 @@ pub const Store = struct {
         const chain = try chain_mod.Chain.load(self.s);
         if (chain.delta_count >= chain_mod.deltas_max) return error.TooMany;
         try self.flushBatch();
+        try self.eraseFailed();
         var nb: [io_mod.name_max]u8 = undefined;
         var nb2: [io_mod.name_max]u8 = undefined;
         const data_name = chain_mod.data_name(&nb, id);
@@ -541,7 +607,9 @@ pub const Store = struct {
                 .failed => continue,
                 .waiting, .released => {
                     req.state = .waiting;
-                    req.needs = self.batch;
+                    // No flush lets it through before its own blocks are copied: one made while
+                    // another change's blocks fill a batch says nothing of them.
+                    req.needs = std.math.maxInt(u64);
                 },
             }
         }
@@ -551,16 +619,11 @@ pub const Store = struct {
                 .failed, .released => continue,
                 .waiting => {},
             }
-            const needs = self.copyRange(req.first, req.last) catch |err| switch (err) {
+            req.needs = self.copyRange(req.first, req.last) catch |err| switch (err) {
                 error.Crashed => return err,
                 else => continue,
             };
-            // A batch filled during the copy was flushed and released the change: its later
-            // blocks are in a newer batch, which it waits for.
-            if (needs > self.flushed) {
-                req.needs = needs;
-                req.state = .waiting;
-            }
+            if (req.needs <= self.flushed) req.state = .released;
         }
     }
 
@@ -811,4 +874,237 @@ test "a moment never taken that holds copies is folded into the older delta at t
     try testing.expectEqualSlices(u8, one, image);
     try store.moment(2);
     try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
+}
+
+test "a batch over blocks of zeros flushes the index alone, and its checkpoint outlives a power cut" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const zeros = try testing.allocator.alloc(u8, 32 * block_size);
+    defer testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    zeros[20 * block_size] = 1;
+    try sim.writeDurable(chain_mod.disk_name, zeros);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        const flushes = &sim.op_calls[@backingInt(io_mod.Op.fullsync)];
+        var before = flushes.*;
+        const new: [8 * block_size]u8 = @splat(0xEE);
+        try testing.expectEqual(State.waiting, try store.submit(1, .write, 0, new.len));
+        try store.flushBatch();
+        try store.land(1, &new);
+        try testing.expectEqual(@as(u64, 1), flushes.* - before);
+        // One block that holds a byte: its data is flushed before the index.
+        before = flushes.*;
+        try testing.expectEqual(State.waiting, try store.submit(2, .write, 16 * block_size, new.len));
+        try store.flushBatch();
+        try store.land(2, &new);
+        try testing.expectEqual(@as(u64, 2), flushes.* - before);
+        _ = try store.flushDisk();
+        sim.crashAs(.lose_all);
+    }
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 32, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, zeros, image);
+}
+
+test "a moment copies every change in flight, when the first fills a batch on its own" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const blocks = batch_max + 8;
+    try testDisk(&sim, blocks);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    const before = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(before);
+    const wide = try testing.allocator.alloc(u8, (batch_max + 1) * block_size);
+    defer testing.allocator.free(wide);
+    @memset(wide, 0xEE);
+    const last = (blocks - 1) * block_size;
+    // Both let through before any checkpoint, and neither landed when the moment comes.
+    try testing.expectEqual(State.released, try store.submit(1, .write, 0, wide.len));
+    try testing.expectEqual(State.released, try store.submit(2, .write, last, block_size));
+    try store.moment(1);
+    try store.flushBatch();
+    try store.land(1, wide);
+    try store.land(2, wide[0..block_size]);
+    _ = try store.flushDisk();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, blocks, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, before, image);
+}
+
+test "copies a failed flush dropped are not counted as kept when the helper starts again" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    const new: [block_size]u8 = @splat(0x77);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        // The index's flush fails and drops its pages: reads still find the entry, the drive never will.
+        _ = try store.submit(1, .write, 0, block_size);
+        sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 2, .op = .fullsync, .effect = .fail_dropping };
+        try testing.expectError(error.NoSpace, store.flushBatch());
+    }
+    // The helper starts again and the machine never stopped: the cache holds what it held.
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        if (try store.submit(1, .write, 0, block_size) == .waiting) try store.flushBatch();
+        try store.land(1, &new);
+        _ = try store.flushDisk();
+        sim.crashAs(.lose_all);
+    }
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+/// The next flush of an index fails and drops its pages, and so does the write of zeros after it.
+/// The batch must have stored data.
+fn strikeFlushAndErase(sim: *io_mod.SimStorageIo) void {
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 2, .op = .fullsync, .effect = .fail_dropping };
+    sim.fault2 = .{ .at = sim.op_calls[@backingInt(io_mod.Op.write)] + 1, .op = .write, .effect = .no_space };
+}
+
+test "entries a failed batch left are erased before the next batch, which is refused until they are" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    const new: [block_size]u8 = @splat(0x77);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        _ = try store.submit(1, .write, 0, 2 * block_size);
+        strikeFlushAndErase(&sim);
+        try testing.expectError(error.NoSpace, store.flushBatch());
+        store.forget(1);
+        // The zeros fail again, before the batch and after it: the change is refused.
+        store.unpause();
+        const writes = sim.op_calls[@backingInt(io_mod.Op.write)];
+        sim.fault = .{ .at = writes + 1, .op = .write, .effect = .no_space };
+        sim.fault2 = .{ .at = writes + 2, .op = .write, .effect = .no_space };
+        try testing.expectError(error.NoSpace, store.submit(2, .write, 0, block_size));
+        try testing.expect(store.paused);
+        // They succeed: a batch of one block goes through, and nothing is left of the other.
+        store.unpause();
+        try testing.expectEqual(State.waiting, try store.submit(3, .write, 0, block_size));
+        try store.flushBatch();
+        try store.land(3, &new);
+    }
+    // The helper starts again and the machine never stopped.
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        try testing.expectEqual(State.waiting, try store.submit(1, .write, block_size, block_size));
+        try store.flushBatch();
+        try store.land(1, &new);
+        _ = try store.flushDisk();
+        sim.crashAs(.lose_all);
+    }
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "entries a failed batch left are erased before the next moment, so that no drop counts on them" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        _ = try store.submit(1, .write, 0, block_size);
+        strikeFlushAndErase(&sim);
+        try testing.expectError(error.NoSpace, store.flushBatch());
+        store.forget(1);
+        store.unpause();
+        // Checkpoint 2 holds the block's old bytes, which checkpoint 1 reads from it.
+        try store.moment(2);
+        _ = try store.flushDisk();
+        try testing.expectEqual(State.waiting, try store.submit(2, .write, 0, block_size));
+        try store.flushBatch();
+        try store.land(2, &@as([block_size]u8, @splat(0x77)));
+        try store.moment(3);
+        _ = try store.flushDisk();
+        // Dropping checkpoint 2 hands checkpoint 1 what it does not hold.
+        try thin.drop(&store, 2);
+        sim.crashAs(.lose_all);
+    }
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "a moment is refused while entries a failed batch left cannot be erased" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    _ = try store.submit(1, .write, 0, block_size);
+    strikeFlushAndErase(&sim);
+    try testing.expectError(error.NoSpace, store.flushBatch());
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.write)] + 1, .op = .write, .effect = .no_space };
+    try testing.expectError(error.NoSpace, store.moment(2));
+    try testing.expectEqual(@as(?u64, 1), store.openId());
+    try store.moment(2);
+    try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
+}
+
+test "erasing a failed batch goes on past a page that cannot be written, and never makes the index longer" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 200);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var nb: [io_mod.name_max]u8 = undefined;
+    const idx = chain_mod.idx_name(&nb, 1);
+    // 120 entries on the drive, then a batch of 16 whose entries end on the index's second page.
+    _ = try store.submit(1, .discard, 0, 120 * block_size);
+    try store.flushBatch();
+    store.forget(1);
+    const page = index.zero_block.len;
+    const from = 120 * index.entry_size;
+    _ = try store.submit(2, .discard, 120 * block_size, 16 * block_size);
+    strikeFlushAndErase(&sim);
+    try testing.expectError(error.NoSpace, store.flushBatch());
+    store.forget(2);
+    store.unpause();
+    try testing.expect(!std.mem.allEqual(u8, sim.contents(idx).?[from..page], 0));
+    try testing.expect(std.mem.allEqual(u8, sim.contents(idx).?[page..], 0));
+    // A batch of one block goes through: what is left of the other is gone.
+    _ = try store.submit(3, .discard, 120 * block_size, block_size);
+    try store.flushBatch();
+    store.forget(3);
+    try testing.expect(std.mem.allEqual(u8, sim.contents(idx).?[from + index.entry_size ..], 0));
+    // The entries of the next would end past the file, and are never written: neither are zeros there.
+    const len = sim.contents(idx).?.len;
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.write)] + 2, .op = .write, .effect = .no_space };
+    sim.fault2 = null;
+    try testing.expectError(error.NoSpace, store.submit(4, .discard, 121 * block_size, 16 * block_size));
+    try testing.expectEqual(len, sim.contents(idx).?.len);
 }

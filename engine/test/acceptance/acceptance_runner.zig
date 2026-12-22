@@ -198,12 +198,8 @@ fn dumpLogTail(gpa: std.mem.Allocator, label: []const u8, path: [:0]const u8) vo
     std.debug.print("acceptance: --- {s} (tail {d}/{d} bytes) ---\n{s}\n", .{ label, data.len - start, data.len, data[start..] });
 }
 
-fn fileContainsSecret(gpa: std.mem.Allocator, path: [:0]const u8, secret: []const u8) bool {
-    const data = sys.readFileAlloc(gpa, path, 4 * 1024 * 1024) catch return false;
-    defer gpa.free(data);
-    return std.mem.indexOf(u8, data, secret) != null;
-}
-
+/// Every fact of the computer's record. More than the pages asked for is an error: a check that a
+/// value is not in the record is worth nothing on a part of it.
 fn queryAllFacts(
     gpa: std.mem.Allocator,
     tio: std.Io,
@@ -243,8 +239,13 @@ fn queryAllFacts(
         }
         if (count < 500 or last_seq == after) break;
         after = last_seq;
-    }
+    } else return error.TooManyFacts;
     return try all.toOwnedSlice(gpa);
+}
+
+/// The requests to the allowed echo host in which the boundary put the secret, among `facts`.
+fn swapsIn(facts: []const u8) usize {
+    return countLines(facts, &.{ "\"kind\":\"request\"", "\"host\":\"" ++ allowed_echo_host ++ "\"", "\"swaps\":1" });
 }
 
 fn hasDeniedRecordLine(record_jsonl: []const u8, host_or_addr: []const u8) bool {
@@ -313,18 +314,11 @@ fn buildImportFixture(gpa: std.mem.Allocator, tio: std.Io, root: []const u8) !vo
 
 /// The real-VM scenarios of `files-imported-from-your-mac`: a second computer is set up with a
 /// copy-in of the fixture folder, and what lands inside is read over SSH.
-fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: [:0]const u8) !void {
-    var rnd: [4]u8 = undefined;
-    try sys.randomBytes(&rnd);
+fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: [:0]const u8, scratch: []const u8) !void {
+    // In a folder of the run, which goes with it even when the runner is killed.
     var src_buf: sys.PathBuf = undefined;
-    const src_root = try sys.pathZ(&src_buf, "/private/tmp/rvi-{x:0>8}", .{std.mem.readInt(u32, &rnd, .little)});
+    const src_root = try sys.pathZ(&src_buf, "{s}/import", .{scratch});
     try sys.mkdirPrivate(src_root);
-    defer {
-        if (runCmd(gpa, tio, &.{ "/bin/rm", "-rf", src_root }, null)) |*r| {
-            var rm_res = r.*;
-            rm_res.deinit(gpa);
-        } else |_| {}
-    }
     try buildImportFixture(gpa, tio, src_root);
     var app_buf: sys.PathBuf = undefined;
     const app_dir = try sys.pathZ(&app_buf, "{s}/app", .{src_root});
@@ -1239,6 +1233,11 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         } else |_| {}
     }
 
+    // Set before the engine starts, and let go after its own cleanup below: what a killed run, or a
+    // computer that would not stop, leaves behind ends with the runner.
+    var guard = try harness.Guard.start(tio, data_dir, export_dir);
+    defer guard.finish(tio);
+
     std.debug.print("acceptance: starting live ravine-engine at {s}\n", .{data_dir});
     var engine_child = try std.process.spawn(tio, .{
         .argv = &.{
@@ -1403,14 +1402,15 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         defer r.deinit(gpa);
         const secret_absent_in_guest = std.mem.indexOf(u8, r.stdout, synthetic_secret) == null and
             std.mem.indexOf(u8, r.stderr, synthetic_secret) == null;
-        const placeholder_not_echoed = std.mem.indexOf(u8, r.stdout, "Bearer " ++ expected_placeholder) == null;
+        // A request that never came back holds neither value: only an answer shows the swap.
+        const answered = r.code == 0 and curlStatus(r.stdout) == 200;
+        const placeholder_not_echoed = answered and std.mem.indexOf(u8, r.stdout, "Bearer " ++ expected_placeholder) == null;
 
         // Wait briefly for boundary record lines to land in recorder.
         sys.sleepMs(500);
         const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
         defer gpa.free(facts_jsonl);
-        const swap_recorded = std.mem.indexOf(u8, facts_jsonl, "\"kind\":\"secret_swapped\"") != null or
-            std.mem.indexOf(u8, facts_jsonl, "\"swaps\":1") != null;
+        const swap_recorded = swapsIn(facts_jsonl) > 0;
         const secret_absent_in_record = std.mem.indexOf(u8, facts_jsonl, synthetic_secret) == null;
         const ok = secret_absent_in_guest and placeholder_not_echoed and swap_recorded and secret_absent_in_record;
         if (!ok) {
@@ -1619,8 +1619,8 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         const console_path = try sys.pathZ(&console_buf, "{s}/computers/c-0000000000000001/console.log", .{data_dir});
         var bnd_buf: sys.PathBuf = undefined;
         const bnd_path = try sys.pathZ(&bnd_buf, "{s}/computers/c-0000000000000001/boundary.log", .{data_dir});
-        const no_secret_in_logs = !fileContainsSecret(gpa, console_path, synthetic_secret) and
-            !fileContainsSecret(gpa, bnd_path, synthetic_secret);
+        const no_secret_in_logs = !try harness.fileHolds(gpa, console_path, synthetic_secret) and
+            !try harness.fileHolds(gpa, bnd_path, synthetic_secret);
 
         const ok = reached_other_host and only_placeholder_sent and no_real_secret_sent and no_secret_in_record and no_secret_in_logs;
         if (!ok) {
@@ -1635,8 +1635,12 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     }
 
     // Non-vacuous contrast: same computer sends the same placeholder to the allowed secret host
-    // and the boundary swaps in the real secret value.
+    // and the boundary swaps in the real secret value, in this request and not only in the first
+    // scenario's.
     {
+        const facts_before = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
+        defer gpa.free(facts_before);
+        const swaps_before = swapsIn(facts_before);
         var contrast_res = try runSsh(
             gpa,
             tio,
@@ -1646,16 +1650,17 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         );
         defer contrast_res.deinit(gpa);
         const secret_protected = std.mem.indexOf(u8, contrast_res.stdout, synthetic_secret) == null;
-        const placeholder_was_swapped = std.mem.indexOf(u8, contrast_res.stdout, "Bearer " ++ expected_placeholder) == null;
+        // A request that never came back holds neither value: only an answer shows the swap.
+        const answered = contrast_res.code == 0 and curlStatus(contrast_res.stdout) == 200;
+        const placeholder_was_swapped = answered and std.mem.indexOf(u8, contrast_res.stdout, "Bearer " ++ expected_placeholder) == null;
         sys.sleepMs(400);
         const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
         defer gpa.free(facts_jsonl);
-        const swap_count_ok = std.mem.indexOf(u8, facts_jsonl, "\"kind\":\"secret_swapped\"") != null or
-            std.mem.indexOf(u8, facts_jsonl, "\"swaps\":1") != null;
+        const swap_count_ok = swapsIn(facts_jsonl) > swaps_before;
         const contrast_ok = secret_protected and placeholder_was_swapped and swap_count_ok;
         run2.recordContrast(contrast_ok);
         if (!contrast_ok) {
-            std.debug.print("acceptance: contrast failed: protected={} swapped={} rec={}\n", .{ secret_protected, placeholder_was_swapped, swap_count_ok });
+            std.debug.print("acceptance: contrast failed: protected={} answered={} swapped={} rec={}\nstdout: {s}\nstderr: {s}\n", .{ secret_protected, answered, placeholder_was_swapped, swap_count_ok, contrast_res.stdout, contrast_res.stderr });
             return error.ContrastFailed;
         }
         std.debug.print("acceptance: [ok] contrast verified (allowed host swaps real secret)\n", .{});
@@ -1665,7 +1670,7 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run2.appendToEnvManifest();
     std.debug.print("acceptance: PASS {s}\n", .{scenario_hostile_name});
 
-    try runImportScenarios(gpa, tio, ravine_bin, data_dir);
+    try runImportScenarios(gpa, tio, ravine_bin, data_dir, export_dir);
 
     try runServiceScenarios(gpa, tio, ravine_bin, data_dir, ssh_config, ssh_alias);
 

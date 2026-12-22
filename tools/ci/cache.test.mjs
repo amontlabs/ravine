@@ -2068,3 +2068,9 @@ test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unre
     assert.match(escapedApp.reason ?? '', /staged directory escapes repository root/);
   });
 });
+
+test('the engine and app verdicts are keyed on the release of the system they ran on', () => {
+  for (const [scope, platform] of [['engine-preflight', 'Linux x86_64'], ['engine-test-prod:io', 'Darwin arm64'], ['app', 'Darwin arm64']]) {
+    assert.equal(detectToolchain(scope, process.env, { platform }).values.os, os.release(), scope);
+  }
+});

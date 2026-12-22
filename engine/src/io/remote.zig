@@ -11,6 +11,7 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const hosts = @import("hosts.zig");
+const Said = @import("said.zig").Said;
 const proc = @import("proc.zig");
 const socket = @import("socket.zig");
 
@@ -25,6 +26,11 @@ pub const ssh_default: [:0]const u8 = "/usr/bin/ssh";
 /// The options of every session, before the target: no terminal, no prompt, no agent or port
 /// forwarded whatever the user's settings say, and a session that ends once the other machine
 /// stops answering.
+///
+/// They hold for the session to the target alone. A jump host on the way (`ProxyJump`) is reached by
+/// an ssh of its own, which the first one starts with the user's settings for that host and none of
+/// these: with `ControlMaster auto` there, it may be the user's shared connection to the jump host,
+/// and end with the session.
 pub const fixed_options = [_][]const u8{
     "-T",
     "-o",
@@ -39,12 +45,33 @@ pub const fixed_options = [_][]const u8{
     "ForwardAgent=no",
     "-o",
     "ClearAllForwardings=yes",
+    // A command the user's settings run on the host would be a second one: ssh takes one.
+    "-o",
+    "RemoteCommand=none",
+    // It is ended when Ravine is done with it: were it the user's shared connection, theirs would
+    // end with it. One the user has already is still gone through.
+    "-o",
+    "ControlMaster=no",
+};
+
+/// The options of a session that came with OpenSSH 8.7, all three. An older ssh refuses them, and
+/// refuses the user's settings that hold one: with it there is nothing to override. No
+/// `IgnoreUnknown` lets them pass there: it would take the place of the user's own, and an option
+/// misspelt in the user's settings must stop a session as it stops their own ssh.
+const newer_options = [_][]const u8{
+    // The session runs the command, reads its input here and stays the process that was started.
+    "-o",
+    "SessionType=default",
+    "-o",
+    "StdinNull=no",
+    "-o",
+    "ForkAfterAuthentication=no",
 };
 
 /// The most words of a command, and the most bytes of the whole command line.
 pub const words_max = 8;
 const text_max = 2048;
-const argv_max = fixed_options.len + 2 + 1 + words_max + 2;
+const argv_max = fixed_options.len + newer_options.len + 2 + 1 + words_max + 2;
 
 pub const SpawnError = error{
     /// The target, or a word of the command, is none a session is run with.
@@ -78,17 +105,20 @@ pub fn safeWord(word: []const u8) bool {
 const Argv = proc.Argv(argv_max - 1, text_max);
 
 /// Writes into `out` the arguments of the session that runs `command` on `target`, after the
-/// program's own name: for a test to read what `spawn` runs.
-pub fn arguments(out: *[argv_max][]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16, timeout_buf: *[32]u8) error{BadWord}![]const []const u8 {
+/// program's own name: for a test to read what `spawn` runs. `newer` says whether the program knows
+/// `newer_options`.
+fn arguments(out: *[argv_max][]const u8, newer: bool, target: []const u8, command: []const []const u8, connect_timeout_s: u16, timeout_buf: *[32]u8) error{BadWord}![]const []const u8 {
     if (!hosts.validSshTarget(target)) return error.BadWord;
     if (command.len == 0 or command.len > words_max) return error.BadWord;
     for (command) |word| {
         if (!safeWord(word)) return error.BadWord;
     }
     var n: usize = 0;
-    for (fixed_options) |o| {
-        out[n] = o;
-        n += 1;
+    for ([_][]const []const u8{ &fixed_options, if (newer) &newer_options else &.{} }) |options| {
+        for (options) |o| {
+            out[n] = o;
+            n += 1;
+        }
     }
     out[n] = "-o";
     out[n + 1] = std.fmt.bufPrint(timeout_buf, "ConnectTimeout={d}", .{connect_timeout_s}) catch |err| switch (err) {
@@ -106,15 +136,65 @@ pub fn arguments(out: *[argv_max][]const u8, target: []const u8, command: []cons
 fn buildArgv(argv: *Argv, ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) error{BadWord}!void {
     var words: [argv_max][]const u8 = undefined;
     var timeout_buf: [32]u8 = undefined;
-    const args = try arguments(&words, target, command, connect_timeout_s, &timeout_buf);
+    const args = try arguments(&words, false, target, command, connect_timeout_s, &timeout_buf);
+    // Asked once the words are known to be a session's.
+    const all = if (knowsNewerOptions(ssh_path)) try arguments(&words, true, target, command, connect_timeout_s, &timeout_buf) else args;
     argv.push(ssh_path) catch return error.BadWord;
-    for (args) |a| argv.push(a) catch return error.BadWord;
+    for (all) |a| argv.push(a) catch return error.BadWord;
+}
+
+/// What each of the last programs asked answered. One replaced while this process runs is not asked
+/// again.
+const Asked = struct {
+    lock: sys.Mutex = .{},
+    known: [8]struct { path: sys.PathBuf = undefined, len: usize = 0, knows: bool = false } = @splat(.{}),
+    /// The next to be forgotten.
+    next: usize = 0,
+};
+var asked: Asked = .{};
+
+/// How long an ssh is waited for to say whether it knows an option: it reads no settings of the
+/// user's and connects to nothing.
+const ask_wait_ms = 5_000;
+
+/// Whether the ssh at `ssh_path` knows `newer_options`, asked of it once. One that does not say so is
+/// given none.
+fn knowsNewerOptions(ssh_path: [:0]const u8) bool {
+    asked.lock.lock();
+    defer asked.lock.unlock();
+    for (&asked.known) |*one| {
+        if (std.mem.eql(u8, one.path[0..one.len], ssh_path)) return one.knows;
+    }
+    var argv: proc.Argv(newer_options.len + 5, 512) = .{};
+    for ([_][]const []const u8{ &.{ ssh_path, "-G", "-F", "/dev/null" }, &newer_options, &.{"none"} }) |words| {
+        for (words) |word| argv.push(word) catch return false;
+    }
+    const pid = proc.spawn(.{ .path = ssh_path, .argv = argv.ptr(), .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null }) catch return false;
+    const deadline: socket.Deadline = socket.Deadline.afterMs(ask_wait_ms) catch .{ .end_ns = 0 };
+    const ended = proc.waitUntil(pid, deadline) orelse {
+        proc.reap(pid, 0, false);
+        return false;
+    };
+    const knows = switch (ended) {
+        .exited => |code| code == 0,
+        .signalled, .gone => return false,
+    };
+    if (ssh_path.len <= sys.path_max) {
+        const one = &asked.known[asked.next];
+        @memcpy(one.path[0..ssh_path.len], ssh_path);
+        one.len = ssh_path.len;
+        one.knows = knows;
+        asked.next = (asked.next + 1) % asked.known.len;
+    }
+    return knows;
 }
 
 /// Runs `command` on `target` through `ssh_path`, its standard input and output one end of a
-/// socket pair, and returns the other end. Its standard error is this process's, so what ssh
-/// says of a host it cannot reach, or a key it is refused with, reaches the user. The caller
-/// ends the session with `reap`.
+/// socket pair, and returns the other end. What it says on its standard error is printed on this
+/// process's as it comes, escaped (`said.zig`), so what ssh says of a host it cannot reach, or a
+/// key it is refused with, reaches the user. The caller ends the session with `reap`, `wait` or
+/// `waitUntil`, each of which returns once all it said is printed, or a moment later when nobody
+/// reads it.
 pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!Child {
     var argv: Argv = .{};
     try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
@@ -155,7 +235,51 @@ fn makeSocketPair() error{SpawnFailed}![2]Fd {
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair, and returns the other end. No shell reads `argv`.
 pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
-    return runWith(path, argv, .inherit);
+    const talk = std.heap.page_allocator.create(Talk) catch return error.SpawnFailed;
+    errdefer std.heap.page_allocator.destroy(talk);
+    try talk.said.start(messages_fd);
+    errdefer talk.said.finish();
+    const child = try runWith(path, argv, .{ .fd = talk.said.given });
+    talk.pid = child.pid;
+    talks_lock.lock();
+    defer talks_lock.unlock();
+    talk.next = talks;
+    talks = talk;
+    return child;
+}
+
+/// What a session under way says, printed until the session is over.
+const Talk = struct { said: Said, pid: Pid, next: ?*Talk };
+
+var talks: ?*Talk = null;
+var talks_lock: sys.Mutex = .{};
+/// Where what the sessions say is printed: this process's standard error, unless a test reads it.
+var messages_fd: Fd = c.STDERR_FILENO;
+
+/// Prints the last of what the session `pid`, which ended, said.
+fn endTalk(pid: Pid) void {
+    const talk = found: {
+        talks_lock.lock();
+        defer talks_lock.unlock();
+        var at = &talks;
+        while (at.*) |t| : (at = &t.next) if (t.pid == pid) {
+            at.* = t.next;
+            break :found t;
+        };
+        return;
+    };
+    talk.said.finish();
+    std.heap.page_allocator.destroy(talk);
+}
+
+/// Prints `text`, which a session said, as what a session says is printed.
+fn tell(text: []const u8) void {
+    var said: Said = undefined;
+    said.start(messages_fd) catch return;
+    defer said.finish();
+    sys.setNonBlocking(said.given) catch return;
+    // More than a pipe holds is cut: it is not waited for.
+    _ = c.write(said.given, text.ptr, text.len);
 }
 
 /// As `run`, its standard error on a pipe.
@@ -191,7 +315,15 @@ pub const Ended = proc.Ended;
 /// Waits for the session `pid` to end by itself, as one does once its end of the socket is
 /// closed or its command is done.
 pub fn wait(pid: Pid) Ended {
+    defer endTalk(pid);
     return proc.wait(pid);
+}
+
+/// As `wait`, until `deadline`: null when the session is still there, for the caller to `reap`.
+pub fn waitUntil(pid: Pid, deadline: socket.Deadline) ?Ended {
+    const ended = proc.waitUntil(pid, deadline) orelse return null;
+    endTalk(pid);
+    return ended;
 }
 
 /// Ends the session `pid` and takes its exit, so that no ssh is left behind, running or as a
@@ -199,6 +331,7 @@ pub fn wait(pid: Pid) Ended {
 /// closed its end of the socket first.
 pub fn reap(pid: Pid) void {
     proc.reap(pid, stop_wait_ms, false);
+    endTalk(pid);
 }
 
 /// Options for `runBounded`.
@@ -283,8 +416,10 @@ pub fn runBounded(
         }
         break :timed_out !try converse(gpa, deadline, opts.input, &sent, &out, &said);
     };
-    const ended: ?Ended = if (timed_out) null else proc.waitUntil(session.pid, deadline);
+    const ended: ?Ended = if (timed_out) null else waitUntil(session.pid, deadline);
     if (ended == null) reap(session.pid);
+    // What ssh itself failed of is the user's to read, whatever the caller does with the rest.
+    if (capture_stderr and ended != null and std.meta.eql(ended.?, .{ .exited = 255 })) tell(said.text.items);
 
     const stdout = try out.text.toOwnedSlice(gpa);
     errdefer gpa.free(stdout);
@@ -346,7 +481,7 @@ const testdir = @import("testdir.zig");
 test "a session forwards nothing, asks nothing, and runs the command's words after the target" {
     var words: [argv_max][]const u8 = undefined;
     var timeout_buf: [32]u8 = undefined;
-    const args = try arguments(&words, "me@devbox", &.{ "ravine", "engine", "relay", "--data", "/srv/ravine" }, 10, &timeout_buf);
+    const args = try arguments(&words, true, "me@devbox", &.{ "ravine", "engine", "relay", "--data", "/srv/ravine" }, 10, &timeout_buf);
     const want = [_][]const u8{
         "-T",
         "-o",
@@ -362,6 +497,16 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "-o",
         "ClearAllForwardings=yes",
         "-o",
+        "RemoteCommand=none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "SessionType=default",
+        "-o",
+        "StdinNull=no",
+        "-o",
+        "ForkAfterAuthentication=no",
+        "-o",
         "ConnectTimeout=10",
         "me@devbox",
         "ravine",
@@ -374,24 +519,123 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
     for (want, args) |w, a| try testing.expectEqualStrings(w, a);
 }
 
+test "what a hostile host's program says on its standard error reaches the user as text, before the session is over" {
+    var td = try testdir.make();
+    defer td.remove();
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeFakeSsh(td.path(), "ssh-says", "printf 'first\\033[2J\\n' >&2\nread -r go\nprintf 'Permission denied (publickey).\\r\\n' >&2\nexit 255", &ssh_buf);
+    const ends = try sys.pipe();
+    defer for (ends) |end| sys.close(end);
+    messages_fd = ends[1];
+    defer messages_fd = c.STDERR_FILENO;
+
+    const session = try spawn(ssh, "me@devbox", &.{"ravine"}, 10);
+    defer sys.close(session.fd);
+    var buf: [256]u8 = undefined;
+    // Printed while the session goes on.
+    var got: usize = 0;
+    while (std.mem.indexOfScalar(u8, buf[0..got], '\n') == null) {
+        if (!try socket.pollReadable(ends[0], 20_000)) return error.TestUnexpectedResult;
+        got += try sys.readSome(ends[0], buf[got..]);
+    }
+    try testing.expectEqualStrings("first\\x1b[2J\n", buf[0..got]);
+    try sys.writeAll(session.fd, "go\n");
+    // All of it is there once the session is over.
+    try testing.expectEqual(Ended{ .exited = 255 }, wait(session.pid));
+    try testing.expectEqualStrings("Permission denied (publickey).\r\n", buf[0..try sys.readSome(ends[0], &buf)]);
+    try testing.expect(talks == null);
+}
+
+test "the user's own settings for a host change nothing of what a session needs" {
+    var td = try testdir.make();
+    defer td.remove();
+    // What the system's ssh, with these settings of the user, would do with a session's arguments.
+    try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n" ++
+        "  SessionType none\n  StdinNull yes\n  ForkAfterAuthentication yes\n" ++
+        // One option this ssh does not know, which the user has it pass over: it still does.
+        "  IgnoreUnknown NoSuchOption\n  NoSuchOption yes\n");
+    var body_buf: [sys.path_max + 64]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nexec /usr/bin/ssh -F '{s}/config' -G \"$@\"\n", .{td.path()}), 0o755, &ssh_buf);
+    const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
+    defer said.deinit(testing.allocator);
+    try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
+    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n", "\nsessiontype default\n", "\nstdinnull no\n", "\nforkafterauthentication no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
+}
+
+test "an ssh too old to know an option of a session is not given it, and is asked once" {
+    var td = try testdir.make();
+    defer td.remove();
+    // The system's ssh, which refuses those options as an older one does, and says what it was given.
+    const body =
+        \\#!/bin/sh
+        \\echo "$*" >> {s}/given
+        \\case "$*" in *SessionType=*|*StdinNull=*|*ForkAfterAuthentication=*) echo "Bad configuration option" >&2; exit 255 ;; esac
+        \\exec /usr/bin/ssh -F /dev/null -G "$@"
+        \\
+    ;
+    var body_buf: [512]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, body, .{td.path()}), 0o755, &ssh_buf);
+    for (0..2) |_| {
+        const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
+        defer said.deinit(testing.allocator);
+        try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
+        try testing.expect(std.mem.indexOf(u8, said.stdout, "\ncontrolmaster false\n") != null);
+    }
+    var given_buf: sys.PathBuf = undefined;
+    const given = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&given_buf, "{s}/given", .{td.path()}), 4096);
+    defer testing.allocator.free(given);
+    // The question, and the two sessions.
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, given, "\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, given, "SessionType="));
+}
+
+test "settings ssh does not understand stop a session, and what ssh says of them is shown" {
+    var td = try testdir.make();
+    defer td.remove();
+    // The host's own block would take in what the misspelt line was to keep from it.
+    try testdir.writeFile(td.path(), "config", "Host devbox\n  HostName 192.0.2.7\nHots other\n  StrictHostKeyChecking no\n");
+    var body_buf: [sys.path_max + 64]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nexec /usr/bin/ssh -F '{s}/config' \"$@\"\n", .{td.path()}), 0o755, &ssh_buf);
+    // Seen both where the output is passed on and where it is kept.
+    for ([_]usize{ 0, 4096 }) |stderr_max| {
+        const ends = try sys.pipe();
+        defer sys.close(ends[0]);
+        messages_fd = ends[1];
+        defer messages_fd = c.STDERR_FILENO;
+        const said = (try runBounded(testing.allocator, ssh, "devbox", &.{"ravine"}, .{ .stderr_max = stderr_max, .connect_timeout_s = 1 })).?;
+        defer said.deinit(testing.allocator);
+        sys.close(ends[1]);
+        try testing.expectEqual(Ended{ .exited = 255 }, said.ended);
+        var buf: [2048]u8 = undefined;
+        const shown = buf[0..try sys.readFull(ends[0], &buf)];
+        try testing.expect(std.mem.indexOf(u8, shown, "Bad configuration option: hots") != null);
+    }
+}
+
 test "a target ssh would read as an option, or a word a shell would read as more, runs nothing" {
     var words: [argv_max][]const u8 = undefined;
     var timeout_buf: [32]u8 = undefined;
     for ([_][]const u8{ "-oProxyCommand=evil", "", "host name", "host;id" }) |target| {
-        try testing.expectError(error.BadWord, arguments(&words, target, &.{"ravine"}, 10, &timeout_buf));
+        try testing.expectError(error.BadWord, arguments(&words, true, target, &.{"ravine"}, 10, &timeout_buf));
         try testing.expectError(error.BadWord, spawn(ssh_default, target, &.{"ravine"}, 10));
     }
     for ([_][]const u8{ "", "a b", "$(id)", "a;b", "a|b", "a&b", "`id`", "a'b", "a\"b", "a\\b", "a\nb", "a*", "~", "a>b", "a<b", "#" }) |word| {
-        try testing.expectError(error.BadWord, arguments(&words, "devbox", &.{ "ravine", word }, 10, &timeout_buf));
+        try testing.expectError(error.BadWord, arguments(&words, true, "devbox", &.{ "ravine", word }, 10, &timeout_buf));
     }
-    try testing.expectError(error.BadWord, arguments(&words, "devbox", &.{}, 10, &timeout_buf));
-    try testing.expectError(error.BadWord, arguments(&words, "devbox", &@as([words_max + 1][]const u8, @splat("w")), 10, &timeout_buf));
+    try testing.expectError(error.BadWord, arguments(&words, true, "devbox", &.{}, 10, &timeout_buf));
+    try testing.expectError(error.BadWord, arguments(&words, true, "devbox", &@as([words_max + 1][]const u8, @splat("w")), 10, &timeout_buf));
 }
 
 const fake_ssh_preamble =
     "#!/bin/sh\n" ++
     "while [ $# -gt 0 ]; do\n" ++
     "  case \"$1\" in\n" ++
+    // Whether it knows an option: it does.
+    "    -G) exit 0 ;;\n" ++
     "    -T) shift ;;\n" ++
     "    -o) shift 2 ;;\n" ++
     "    *) break ;;\n" ++

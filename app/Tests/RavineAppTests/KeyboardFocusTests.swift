@@ -14,6 +14,103 @@ import Testing
             eventNumber: 0, clickCount: 1, pressure: 1)!
     }
 
+    /// A key held down acts once: what repeats is moving, and typing.
+    @Test func aHeldKeyMovesAndTypesButNeverActs() {
+        func press(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = [], held: Bool = true) -> KeyRepeat.Press {
+            Self.press(code, text, modifiers, held: held)
+        }
+        let everywhere: [KeyRepeat.Focus] = [.nothing, .field, .text, .page]
+        // Command-Return answers, whatever has the focus; so do the shortcuts of the menus.
+        for (code, text) in [(36, "\r"), (76, "\u{3}"), (45, "n"), (12, "q"), (40, "k")] as [(UInt16, String)] {
+            for focus in everywhere where focus != .page {
+                #expect(KeyRepeat.acts(press(code, text, .command), focus: focus), "\(text) \(focus)")
+                #expect(!KeyRepeat.acts(press(code, text, .command, held: false), focus: focus), "pressed once")
+            }
+        }
+        // Return, Space and Escape press what has the focus; Return submits a field.
+        for focus in [KeyRepeat.Focus.nothing, .field] { #expect(KeyRepeat.acts(press(36, "\r"), focus: focus)) }
+        #expect(!KeyRepeat.acts(press(36, "\r"), focus: .text) && !KeyRepeat.acts(press(36, "\r"), focus: .page))
+        #expect(KeyRepeat.acts(press(49, " "), focus: .nothing) && !KeyRepeat.acts(press(49, " "), focus: .field))
+        #expect(KeyRepeat.acts(press(53, "\u{1B}"), focus: .nothing) && KeyRepeat.acts(press(53, "\u{1B}"), focus: .field))
+        // T takes a checkpoint, V verifies, Delete deletes: in a field they type.
+        for (code, text) in [(17, "t"), (9, "v"), (15, "r"), (51, "\u{7F}")] as [(UInt16, String)] {
+            #expect(KeyRepeat.acts(press(code, text), focus: .nothing))
+            #expect(!KeyRepeat.acts(press(code, text), focus: .field))
+        }
+        for code: UInt16 in [123, 124, 125, 126, 116, 121, 48] {
+            for focus in everywhere { #expect(!KeyRepeat.acts(press(code, ""), focus: focus)) }
+        }
+        for text in ["j", "k", "h", "l"] { #expect(!KeyRepeat.acts(press(38, text), focus: .nothing)) }
+        #expect(!KeyRepeat.acts(press(51, "\u{7F}", .command), focus: .field) && !KeyRepeat.acts(press(6, "z", .command), focus: .field))
+    }
+
+    static func press(
+        _ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = [], held: Bool = true, unmodified: String? = nil
+    ) -> KeyRepeat.Press {
+        KeyRepeat.Press(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+            characters: text, charactersIgnoringModifiers: unmodified ?? text, isARepeat: held, keyCode: code)!)
+    }
+
+    /// With Command down a keyboard that is not Latin gives the letter its menus have, which is not the
+    /// one it types: Russian, Greek and Hebrew here, then Dvorak with QWERTY under Command.
+    @Test func undoAndPasteRepeatOnEveryLayout() {
+        for typed in ["я", "ζ", "ז", ";"] {
+            #expect(!KeyRepeat.acts(Self.press(6, "z", .command, unmodified: typed), focus: .field), "\(typed)")
+            #expect(!KeyRepeat.acts(Self.press(6, "Z", [.command, .shift], unmodified: typed.uppercased()), focus: .text), "redo, \(typed)")
+        }
+        #expect(!KeyRepeat.acts(Self.press(9, "v", .command, unmodified: "м"), focus: .field))
+        #expect(KeyRepeat.acts(Self.press(45, "n", .command, unmodified: "z"), focus: .field), "New Computer, whatever it types")
+    }
+
+    /// A page gets the repeats of its own keys, Command ones too. Those of the app's menus act once.
+    @Test func aPageGetsTheRepeatsOfItsOwnKeys() {
+        final class Page: NSView { @objc func copy(_ sender: Any?) {} }
+        let page = Page(), target = NSObject(), menu = NSMenu(), file = NSMenu(), top = NSMenuItem()
+        menu.addItem(top)
+        top.submenu = file
+        func item(_ key: String, _ modifiers: NSEvent.ModifierFlags, _ action: Selector, to target: NSObject? = nil) {
+            let item = NSMenuItem(title: key, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = target
+            file.addItem(item)
+        }
+        item("n", .command, #selector(NSObject.isProxy), to: target)
+        item("q", [.command, .option], #selector(NSObject.isProxy), to: target)
+        item("c", .command, #selector(NSText.copy(_:)))
+        item("w", .command, #selector(NSWindow.performClose(_:)))
+        func dropped(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = .command, held: Bool = true) -> Bool {
+            KeyRepeat.acts(Self.press(code, text, modifiers, held: held), on: page, menu: menu)
+        }
+        #expect(!dropped(30, "]") && !dropped(36, "\r") && !dropped(40, "k") && !dropped(12, "q"), "keys of its own")
+        #expect(dropped(45, "n") && dropped(12, "q", [.command, .option]) && dropped(13, "w"), "the app's")
+        #expect(!dropped(8, "c"), "a command of the menus that is done to the page")
+        #expect(!dropped(45, "n", held: false) && !dropped(45, "n", []))
+        // A letter with Shift is another key, unless a menu asks for it so.
+        item("P", .command, #selector(NSObject.isProxy), to: target)
+        item("r", [.command, .shift], #selector(NSObject.isProxy), to: target)
+        item("+", .command, #selector(NSObject.isProxy), to: target)
+        #expect(!dropped(45, "n", [.command, .shift]) && !dropped(35, "p") && !dropped(15, "r"), "the page's")
+        #expect(dropped(35, "p", [.command, .shift]) && dropped(15, "r", [.command, .shift]), "the app's")
+        #expect(dropped(24, "+", [.command, .shift]) && dropped(24, "+"), "a sign some keyboards type with Shift")
+        #expect(dropped(45, "n", [.command, .capsLock]))
+    }
+
+    /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.
+    @Test func aHeldCommandReturnReachesNoShortcut() {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
+        var handled = 0
+        func take(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> NSEvent? {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+                characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: code)!
+            return WindowKeyEventMonitor.take(event, in: window) { _, _ in handled += 1; return true }
+        }
+        #expect(take(held: false) == nil && handled == 1)
+        #expect(take(held: true) == nil && handled == 1)
+        #expect(take(held: true, 125, []) == nil && handled == 2, "an arrow goes on moving")
+    }
+
     static func key(_ code: UInt16, _ text: String) -> NSEvent {
         NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
@@ -103,47 +200,5 @@ import Testing
         #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: true, isKeyboardNavigating: true))
         #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: false))
         #expect(!RecorderTableView.showsFocusRing(isFocused: false, hasSelection: false, isKeyboardNavigating: true))
-    }
-
-    /// The timeline rings its selected checkpoint when Tab comes back to it with one picked.
-    @Test func theTimelineRingsTheSelectedCheckpointForTheKeyboard() {
-        let picked = TimelineSelection.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 4))
-        let none = TimelineCanvas.focusCue(focused: true, selection: nil, isKeyboardNavigating: true)
-        #expect(none.pane && !none.checkpoint)
-        let selected = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: true)
-        #expect(!selected.pane && selected.checkpoint)
-        let clicked = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: false)
-        #expect(!clicked.pane && !clicked.checkpoint)
-        let away = TimelineCanvas.focusCue(focused: false, selection: picked, isKeyboardNavigating: true)
-        #expect(!away.pane && !away.checkpoint)
-    }
-
-    /// A checkpoint picked and scrolled out of view leaves the ring round the whole pane, so the
-    /// keyboard's focus always shows.
-    @Test func theTimelineRingsThePaneWhenThePickedCheckpointIsScrolledAway() {
-        let picked = TimelineSelection.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 4))
-        let away = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: true, selectionInView: false)
-        #expect(away.pane && !away.checkpoint)
-        let clicked = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: false, selectionInView: false)
-        #expect(!clicked.pane && !clicked.checkpoint)
-
-        let visible = CGRect(x: 100, y: 50, width: 400, height: 300)
-        #expect(TimelineCanvas.isInView(CGPoint(x: 300, y: 200), visible: visible))
-        #expect(TimelineCanvas.isInView(CGPoint(x: 100, y: 350), visible: visible), "on the edge still shows")
-        #expect(!TimelineCanvas.isInView(CGPoint(x: 60, y: 200), visible: visible), "scrolled off to the left")
-        #expect(!TimelineCanvas.isInView(CGPoint(x: 300, y: 400), visible: visible), "scrolled off below")
-        #expect(TimelineCanvas.isInView(CGPoint(x: 900, y: 900), visible: .zero), "nothing measured yet")
-    }
-
-    /// Glass only on macOS 26, and never under Reduce Transparency or Increase Contrast.
-    @Test func glassGivesWayToTransparencyAndContrastSettings() {
-        #expect(!RavineGlass.isEnabled(reduceTransparency: true, highContrast: false))
-        #expect(!RavineGlass.isEnabled(reduceTransparency: false, highContrast: true))
-        #expect(!RavineGlass.isEnabled(reduceTransparency: true, highContrast: true))
-        if #available(macOS 26, *) {
-            #expect(RavineGlass.isEnabled(reduceTransparency: false, highContrast: false))
-        } else {
-            #expect(!RavineGlass.isEnabled(reduceTransparency: false, highContrast: false))
-        }
     }
 }

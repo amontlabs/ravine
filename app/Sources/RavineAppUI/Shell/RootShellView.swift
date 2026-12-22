@@ -47,9 +47,10 @@ extension RavineStore {
         }
     }
 
-    /// The name of a computer the engine's state holds or held in this history.
+    /// The name of a computer the engine's state holds or held in this history, also of one dropped
+    /// before the app started, which only the record names.
     func computerName(_ id: UInt64) -> String? {
-        projection?.computer(id)?.name ?? observedComputerNames[id]
+        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id]
     }
 }
 
@@ -400,9 +401,9 @@ private struct TopBar: View {
 
                 ComputerSwitcher(store: store, shell: shell, computer: active)
 
-                waitingPill(fleet, activeId: active.id)
+                waitingPill(activeId: active.id)
 
-                if let alias = active.sshAlias {
+                if let alias = active.sshAlias, SshInfo.validAlias(alias) {
                     sshCopyButton(computer: active, alias: alias)
                 }
             }
@@ -454,8 +455,8 @@ private struct TopBar: View {
     }
 
     @ViewBuilder
-    private func waitingPill(_ fleet: FleetSummary, activeId: UInt64) -> some View {
-        let otherPeers = fleet.otherPeersWaitingCount(excluding: activeId)
+    private func waitingPill(activeId: UInt64) -> some View {
+        let otherPeers = PeerSwitcherLayer.othersWaiting(in: store, excluding: activeId)
         if otherPeers > 0 {
             let spoken = otherPeers == 1
                 ? "1 other computer needs you"
@@ -524,7 +525,7 @@ private struct TopBar: View {
                     fleet: fleetStore,
                     computerName: computer.name,
                     shortCommand: shortCommand,
-                    fallbackCommand: fleetStore.sshCommandFor(host: fleetHost.host, bareAlias: alias))
+                    fallbackCommand: command)
             }
         }
     }
@@ -858,7 +859,7 @@ private struct ConfirmationActionButton: View {
 
 /// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome
 /// unknown, and failed record verification on the active computer.
-private struct ShellHealthStrip: View {
+struct ShellHealthStrip: View {
     let store: RavineStore
     let shell: ShellState
 
@@ -886,7 +887,7 @@ private struct ShellHealthStrip: View {
         }
 
         if let activeId = store.activeComputerId, let pin = store.feed(activeId).verifyFailure {
-            rows.append(.verifyFailed(computer: activeId, seq: pin.seq))
+            rows.append(.verifyFailed(computer: activeId, pin))
         }
 
         return rows
@@ -957,16 +958,16 @@ private struct ShellHealthStrip: View {
                 EmptyView()
             }
 
-        case .verifyFailed(let computer, let seq):
+        case .verifyFailed(let computer, let pin):
             HealthStripRow(tone: .bad) {
                 Circle().fill(palette.carmine).frame(width: 7, height: 7)
             } message: {
-                let heading = seq.map { "Verify failed at line \(WorkbenchFormat.number($0))" } ?? "Verify failed"
-                Text(heading)
-                    .fontWeight(.semibold)
+                let says = Self.verifyText(pin)
+                let lead = Text(says.lead).fontWeight(.semibold)
+                Text("\(lead)\(says.why.map { " \($0)" } ?? "")")
                     .foregroundStyle(palette.ink)
             } trailing: {
-                if let seq {
+                if let seq = pin.seq {
                     Button("Show") {
                         shell.requestRecordNavigation(computer: computer, action: .jump(seq))
                         store.selectLens(.record, computer: computer)
@@ -977,11 +978,18 @@ private struct ShellHealthStrip: View {
         }
     }
 
+    /// What the row of a check says: the line it failed at, or why there is none, which is also why a
+    /// check that could not be made has no answer.
+    static func verifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        guard let seq = pin.seq else { return ("Verify failed.", pin.message) }
+        return ("Verify failed at line \(WorkbenchFormat.number(seq))", nil)
+    }
+
     static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
         var what = action.kind.title
         if let subject = action.key.subject { what += " \(subject)" }
         if let computer = action.key.computer {
-            what += " on \(store.computerName(computer) ?? "computer \(computer)")"
+            what += " on \(store.computerName(computer) ?? "computer #\(computer)")"
         }
         let rest = more > 0 ? " and \(more) more" : ""
         return "\(what)\(rest). It shows here once the engine's state says how it ended."
@@ -993,7 +1001,7 @@ private enum HealthRowModel: Equatable, Identifiable {
     case syncing(String)
     case recorderStopped(lastSeq: UInt64?)
     case outcomeUnknown(String)
-    case verifyFailed(computer: UInt64, seq: UInt64?)
+    case verifyFailed(computer: UInt64, VerifyPin)
 
     var id: String {
         switch self {
@@ -1216,13 +1224,13 @@ private struct HeldRequestRow: View {
         // The ask as it is drawn: an answer is given on what you saw, and refused as expired
         // when the ask moved on before the tap.
         let shownRevision = computer?.askRevision ?? row.revision
-        let problem = Self.problem(store, key)
+        let problem = store.lastProblem(key)
         let name = computer?.name ?? "Computer #\(row.computer)"
         let history = store.projection?.history
         // A call to a service on this Mac names its port and the label you gave it, and no host.
         let heldHost: String = row.isServiceCall
             ? "127.0.0.1:\(row.service)" + (computer?.services.first { $0.port == row.service }.map { " (\($0.name))" } ?? "")
-            : row.host
+            : row.destination
 
         HStack(alignment: .center, spacing: 12) {
             WaitingRowName(name: name)
@@ -1235,7 +1243,7 @@ private struct HeldRequestRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Group {
-                        if row.port != 0 {
+                        if row.isConnection {
                             Text(verbatim: "\(DesignCopy.Asks.connection) :\(row.port)")
                                 .foregroundStyle(palette.ink3)
                         } else {
@@ -1308,7 +1316,7 @@ private struct HeldRequestRow: View {
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(DesignCopy.Asks.title): \(heldHost) from \(name)")
-        .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
+        .help(AskAnswers.whole(row, from: heldHost) + (row.isServiceCall ? "\n\(DesignCopy.Asks.serviceOnceOnly)" : ""))
     }
 
     private func amberTag(_ text: String) -> some View {
@@ -1323,15 +1331,6 @@ private struct HeldRequestRow: View {
             }
     }
 
-    /// Why the last answer on this line was not taken. The engine refuses with `expired` an
-    /// answer given on an ask that changed since it was shown, and says so in the ask's words.
-    @MainActor
-    static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
-        guard store.actions[key] == nil, let end = store.actions.lastEnd(key)?.end else { return nil }
-        if case .refused(let error) = end, error.code == .expired { return DesignCopy.Asks.expired }
-        return end.text
-    }
-
 }
 
 /// The answers a held line offers, in the order the row shows them, the narrowest first. A line a
@@ -1340,6 +1339,12 @@ private struct HeldRequestRow: View {
 /// when the tool's kind is masked or one no rule can name, it refuses every tool on the host, and
 /// says so (`AskDenyScope`).
 enum AskAnswers {
+    /// The whole of what is held on `host`, to read before it is allowed: the row cuts what does not
+    /// fit its width.
+    static func whole(_ row: AskLineRow, from host: String) -> String {
+        row.isConnection ? "\(host), \(DesignCopy.Asks.connection) :\(row.port)" : "\(row.method) \(host)\(row.path)"
+    }
+
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
         // A held call to a service is answered once: Allow once or Deny, never a rule.
         if row.isServiceCall {

@@ -81,6 +81,12 @@ if [[ "$require_vm" == "1" ]]; then
     echo "bundle-app.sh: run vm/stage.sh (or vm/stage.sh --from-source) first" >&2
     exit 1
   fi
+  # What app/.vm-out holds must be what this tree's vm/ builds: a directory staged before a
+  # change to the kernel, libkrun or gvproxy is refused. An asset named by a RAVINE_BUNDLE_*
+  # variable is the caller's own.
+  if [[ -z "${RAVINE_BUNDLE_GVPROXY:-}${RAVINE_BUNDLE_LIBKRUN:-}${RAVINE_BUNDLE_KERNEL:-}" ]]; then
+    "$app/../vm/stage.sh" --target darwin-arm64 --check --out "$vm_out" >/dev/null
+  fi
 fi
 
 linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
@@ -101,6 +107,12 @@ if [[ -d "$linux_x86_64_out" ]]; then
     exit 1
   fi
   "$here/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
+  # A payload staged before a change to the engine or the runtime is the server's old program.
+  linux_source="$("$here/stage-linux-server.sh" --source-hash)"
+  if [[ "$(cat "$linux_x86_64_out/.source" 2>/dev/null)" != "$linux_source" ]]; then
+    echo "bundle-app.sh: $linux_x86_64_out was not staged from this source tree (run app/Scripts/stage-linux-server.sh)" >&2
+    [[ "$require_linux" != "1" ]] || exit 1
+  fi
   bundle_linux=1
 elif [[ "$require_linux" == "1" ]]; then
   echo "bundle-app.sh: missing Linux x86_64 server bundle directory: $linux_x86_64_out" >&2

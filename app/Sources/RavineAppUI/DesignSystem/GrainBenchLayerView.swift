@@ -4,13 +4,10 @@ import RavineAppCore
 import RavineClient
 
 // The grain bench: a computer's record as five strata of density marks (Model, Tool, File,
-// Host, Report) along a time axis, with the overlays drawn over it (a receipt's calipers, the
-// timing needle, History's crosshair and the neutral `NOW` rule) for the workspace's spine.
+// Host, Report) along a time axis, for the workspace's spine (`OpticalSpineCanvasNSView`).
 //
 // Each stratum is one offscreen `CGImage` on a layer of its own, so a lens that emphasizes one
-// stratum only sets the opacity of the five layers and draws nothing again. The overlays are
-// shape layers, moved without implicit animation. Nothing runs at rest: a live bench sleeps once
-// until the live end has moved one whole point, and only while its window is visible.
+// stratum only sets the opacity of the five layers and draws nothing again.
 
 // MARK: - Axis
 
@@ -85,16 +82,6 @@ struct GrainAxis: Equatable, Sendable {
         let delta: UInt64 = scaled >= Double(UInt64.max) ? span : UInt64(scaled)
         return a.timeNs &+ Int64(bitPattern: delta)
     }
-
-    /// How long the live end takes to move one whole point: the time one point of the last
-    /// interval stands for. Nil when there is no last interval.
-    var nanosecondsPerPointAtEnd: Double? {
-        guard knots.count >= 2 else { return nil }
-        let a = knots[knots.count - 2], b = knots[knots.count - 1]
-        let width = b.x - a.x
-        guard width >= 1 else { return nil }
-        return TimelineAxis.span(a.timeNs, b.timeNs) / Double(width)
-    }
 }
 
 // MARK: - Sources
@@ -120,40 +107,21 @@ struct GrainBenchSource: Sendable {
 
 // MARK: - Style
 
-/// Where a bench's strata and overlays sit, from the top of the bench.
+/// How a bench's strata are drawn.
 struct GrainBenchStyle: Equatable, Sendable {
-    /// The top of the first stratum.
-    var strataTop: CGFloat
     /// The height of one stratum.
     var pitch: CGFloat
     /// A mark's height for one line, two or three, and four or more.
     var barHeights: [CGFloat]
-    /// The width of one column of grain; a mark is one point wide inside it.
-    var columnPitch: CGFloat = 2
-    /// The bottom of what the calipers hold.
-    var bandBottom: CGFloat
-    /// Draws an amber tick in the Report stratum where the record has a gap.
-    var drawsGapTicks = true
-    /// Draws Host refused `=` and Report unreadable/gap overlays inside the stratum bitmap.
-    var drawsStratumAnnotations = true
     /// Floors column x positions to whole points (used by the 58pt Optical Spine).
     var roundsColumnXDown = false
     /// How opaque a mark of the computer's own record and one of a computer it was forked from are.
     var ownAlpha: CGFloat = 0.86
     var ancestorAlpha: CGFloat = 0.42
 
-    var strataBottom: CGFloat { strataTop + pitch * CGFloat(DesignGeometry.GrainBench.strataCount) }
-
-    /// The spine's 58pt bench: rail above, five strata at 6pt, scale below.
-    static let spine = GrainBenchStyle(
-        strataTop: DesignGeometry.GrainBench.strataTop, pitch: DesignGeometry.GrainBench.stratumPitch,
-        barHeights: [2, 3, 4], bandBottom: DesignGeometry.GrainBench.scaleTop)
-
     /// Pure density-mark strata for `OpticalSpineCanvasNSView` (annotations live on `chromeLayer`).
     static let opticalSpine = GrainBenchStyle(
-        strataTop: DesignGeometry.GrainBench.strataTop, pitch: DesignGeometry.GrainBench.stratumPitch,
-        barHeights: [2, 3, 4], bandBottom: DesignGeometry.GrainBench.scaleTop,
-        drawsGapTicks: false, drawsStratumAnnotations: false, roundsColumnXDown: true)
+        pitch: DesignGeometry.GrainBench.stratumPitch, barHeights: [2, 3, 4], roundsColumnXDown: true)
 
     /// How much of the bench the lens leaves at full strength: all of it for Record, the
     /// strata it reads for the others.
@@ -173,11 +141,6 @@ struct GrainBenchStyle: Equatable, Sendable {
             emphasized == nil || emphasized!.contains($0) ? 1 : 0.4
         }
     }
-
-    @_disfavoredOverload
-    static func opacities(emphasized: Int?) -> [Float] {
-        opacities(emphasized: emphasized.map { IndexSet(integer: $0) })
-    }
 }
 
 // MARK: - Projection
@@ -191,7 +154,6 @@ struct GrainBenchColumns: Equatable, Sendable {
     var ancestor: [[UInt64]] = Array(repeating: [], count: 5)
     var denied: [Bool] = []
     var control: [Bool] = []
-    var gap: [Bool] = []
     var unreadable: [Bool] = []
 
     var count: Int { xs.count }
@@ -224,7 +186,6 @@ struct GrainBenchColumns: Equatable, Sendable {
             }
             out.denied += Array(repeating: false, count: columns)
             out.control += Array(repeating: false, count: columns)
-            out.gap += Array(repeating: false, count: columns)
             out.unreadable += Array(repeating: false, count: columns)
             let isLastInterval = index == knots.count - 2
             for source in sources {
@@ -258,7 +219,6 @@ struct GrainBenchColumns: Equatable, Sendable {
                     }
                     if projected.denied[c] { out.denied[column] = true }
                     if projected.control[c] { out.control[column] = true }
-                    if projected.gap[c] { out.gap[column] = true }
                     if projected.unreadable[c] { out.unreadable[column] = true }
                 }
             }
@@ -330,41 +290,6 @@ enum GrainBenchRaster {
             fill(rects, ink.opacity(0.9))
         }
 
-        guard style.drawsStratumAnnotations else {
-            return ctx.makeImage()
-        }
-
-        if stratum == 3 {
-            // A refused host: a carmine `=` in the Host stratum.
-            var rects: [CGRect] = []
-            for column in 0..<columns.count where columns.denied[column] {
-                let x = columns.xs[column] - 1
-                rects.append(CGRect(x: x, y: mid - 1.5, width: 3, height: 1))
-                rects.append(CGRect(x: x, y: mid + 0.5, width: 3, height: 1))
-            }
-            fill(rects, palette.swatch(.carmine))
-        }
-
-        if stratum == 4 {
-            // A line nobody can read: a hollow tick, since what it was is not known.
-            ctx.setStrokeColor(palette.swatch(.ink2).opacity(0.95).cgColor)
-            ctx.setLineWidth(1)
-            for column in 0..<columns.count where columns.unreadable[column] {
-                ctx.stroke(CGRect(x: columns.xs[column] - 0.5, y: mid - 2, width: 2, height: 4))
-            }
-            if style.drawsGapTicks {
-                // A gap in the record: an amber tick, dashed through the stratum.
-                var rects: [CGRect] = []
-                for column in 0..<columns.count where columns.gap[column] {
-                    var y: CGFloat = 0
-                    while y < style.pitch {
-                        rects.append(CGRect(x: columns.xs[column], y: y, width: 1, height: min(2, style.pitch - y)))
-                        y += 3
-                    }
-                }
-                fill(rects, palette.swatch(.amber))
-            }
-        }
         return ctx.makeImage()
     }
 }
@@ -375,8 +300,6 @@ enum GrainBenchRaster {
 struct GrainCaliper: Equatable, Sendable {
     var a: CGFloat
     var b: CGFloat
-    /// The calipers are held by a drag.
-    var isHeld = false
 
     var lower: CGFloat { min(a, b) }
     var upper: CGFloat { max(a, b) }
@@ -401,86 +324,6 @@ enum GrainCaliperHit: Equatable, Sendable {
     }
 }
 
-/// The paths of a bench's overlays, in points from its top-left corner.
-enum GrainBenchOverlayGeometry {
-    /// The wash between the calipers.
-    static func spanRect(_ caliper: GrainCaliper, style: GrainBenchStyle) -> CGRect {
-        CGRect(x: caliper.lower, y: 0, width: max(0, caliper.upper - caliper.lower), height: style.bandBottom)
-    }
-
-    /// Two calipers: a hairline along the top and bottom of the span, a 2pt edge at each end
-    /// and a handle bar standing across the strata.
-    static func caliperPath(_ caliper: GrainCaliper, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        let a = crisp(caliper.lower, scale: scale), b = crisp(caliper.upper, scale: scale)
-        let hair = 1 / max(scale, 1)
-        path.addRect(CGRect(x: a, y: 0, width: max(0, b - a), height: hair))
-        path.addRect(CGRect(x: a, y: style.bandBottom - hair, width: max(0, b - a), height: hair))
-        let handleHeight = min(14, style.strataBottom - style.strataTop)
-        let handleTop = style.strataTop + (style.strataBottom - style.strataTop - handleHeight) / 2
-        for x in [a, b] {
-            path.addRect(CGRect(x: x - 1, y: 0, width: 2, height: style.bandBottom))
-            path.addRoundedRect(
-                in: CGRect(x: x - 3, y: handleTop, width: 6, height: handleHeight), cornerWidth: 2, cornerHeight: 2)
-        }
-        return path
-    }
-
-    /// The timing needle: a hairline across the strata, capped from below by a small triangle.
-    static func needlePath(x: CGFloat, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        let cx = crisp(x, scale: scale)
-        let top = max(0, style.strataTop - 1)
-        path.addRect(CGRect(x: cx, y: top, width: 1, height: style.bandBottom - top))
-        path.move(to: CGPoint(x: cx - 2, y: style.bandBottom))
-        path.addLine(to: CGPoint(x: cx + 3, y: style.bandBottom))
-        path.addLine(to: CGPoint(x: cx + 0.5, y: style.bandBottom - 3))
-        path.closeSubpath()
-        return path
-    }
-
-    /// A vertical hairline through the whole bench, and a ring at `markY` when given.
-    static func rulePath(x: CGFloat, height: CGFloat, markY: CGFloat?, scale: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        let cx = crisp(x, scale: scale)
-        path.addRect(CGRect(x: cx, y: 0, width: 1, height: height))
-        if let markY {
-            path.addEllipse(in: CGRect(x: cx + 0.5 - 3.5, y: markY - 3.5, width: 7, height: 7))
-        }
-        return path
-    }
-
-    /// A carmine tack at `x` and a broken carmine rail from `x` to `endX`, marking where record
-    /// verification first failed.
-    static func verifyFailPath(x: CGFloat, endX: CGFloat, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
-        let path = CGMutablePath()
-        let cx = crisp(x, scale: scale)
-        let ex = max(cx, crisp(endX, scale: scale))
-        let railY = max(2, style.strataTop - 6)
-        path.addRect(CGRect(x: cx - 0.5, y: railY, width: 1.5, height: max(0, style.bandBottom - railY)))
-        path.move(to: CGPoint(x: cx + 0.25, y: railY - 3))
-        path.addLine(to: CGPoint(x: cx + 3.25, y: railY))
-        path.addLine(to: CGPoint(x: cx + 0.25, y: railY + 3))
-        path.addLine(to: CGPoint(x: cx - 2.75, y: railY))
-        path.closeSubpath()
-        var cursor = cx + 4
-        let dash: CGFloat = 4
-        let gap: CGFloat = 3
-        while cursor < ex {
-            let w = min(dash, ex - cursor)
-            path.addRect(CGRect(x: cursor, y: railY - 1, width: w, height: 2))
-            cursor += dash + gap
-        }
-        return path
-    }
-
-    /// `x` on a device pixel.
-    static func crisp(_ x: CGFloat, scale: CGFloat) -> CGFloat {
-        let scale = max(scale, 1)
-        return (x * scale).rounded() / scale
-    }
-}
-
 // MARK: - Live end
 
 /// When a live bench draws next: once its live end has moved one whole point, never sooner than
@@ -489,373 +332,7 @@ enum GrainBenchClock {
     static let minimumSeconds: Double = 0.5
     static let maximumSeconds: Double = 60
 
-    static func refreshDelaySeconds(axis: GrainAxis) -> Double? {
-        guard let perPoint = axis.nanosecondsPerPointAtEnd, perPoint > 0 else { return nil }
-        return min(max(perPoint / 1_000_000_000, minimumSeconds), maximumSeconds)
-    }
-
     static func nowNs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1_000_000_000)
-    }
-}
-
-// MARK: - View
-
-/// Everything a bench draws, as SwiftUI hands it over.
-struct GrainBenchContent {
-    var sources: [GrainBenchSource]
-    /// Changes whenever the grain of any source does.
-    var grainVersion: UInt64
-    var axis: GrainAxis
-    var style: GrainBenchStyle
-    var emphasizedStratum: Int? = nil
-    var emphasizedStrata: IndexSet? = nil
-    /// The live end of the axis moves with the clock, to `liveEndX`.
-    var isLive = false
-    var liveEndX: CGFloat? = nil
-    var caliper: GrainCaliper? = nil
-    var needleX: CGFloat? = nil
-    var crosshairX: CGFloat? = nil
-    var crosshairMarkY: CGFloat? = nil
-    /// The neutral `NOW` rule; for a live bench, where its live end is.
-    var nowX: CGFloat? = nil
-    /// Where record verification first failed, if it did.
-    var verifyFailX: CGFloat? = nil
-
-    var resolvedEmphasizedStrata: IndexSet? {
-        emphasizedStrata ?? emphasizedStratum.map { IndexSet(integer: $0) }
-    }
-}
-
-/// Draws a bench: five stratum layers from offscreen images, and five overlay shape layers.
-@MainActor
-final class GrainBenchNSView: NSView {
-    /// The palette of the SwiftUI environment; without one, the view's appearance.
-    var palette: Palette? {
-        didSet { if palette != oldValue { setNeedsRaster() } }
-    }
-
-    /// The clock of the live end, for tests.
-    var clock: () -> Int64 = GrainBenchClock.nowNs
-    /// Overrides window occlusion in tests without ordering a window on screen.
-    var visibilityOverride: Bool?
-
-    /// How many times the five stratum images were drawn.
-    private(set) var rasterizeCount = 0
-    /// How many times a live-end refresh timer was scheduled.
-    private(set) var refreshScheduleCount = 0
-    /// Whether a single sleep until the live end moves is scheduled.
-    var isRefreshScheduled: Bool { refreshTask != nil }
-
-    private(set) var content = GrainBenchContent(sources: [], grainVersion: 0, axis: GrainAxis(knots: []), style: .spine)
-    /// Set by the first `apply`; until then there is nothing to draw.
-    private var hasContent = false
-    /// The axis last drawn, with the live end where the clock put it.
-    private(set) var drawnAxis = GrainAxis(knots: [])
-    private(set) var columns = GrainBenchColumns()
-
-    private let root = CALayer()
-    private(set) var stratumLayers: [CALayer] = []
-    let spanFillLayer = CAShapeLayer()
-    let caliperLayer = CAShapeLayer()
-    let needleLayer = CAShapeLayer()
-    let crosshairLayer = CAShapeLayer()
-    let nowLayer = CAShapeLayer()
-    let verifyFailLayer = CAShapeLayer()
-
-    private struct RasterKey: Equatable {
-        let grainVersion: UInt64
-        let axis: GrainAxis
-        let style: GrainBenchStyle
-        let width: CGFloat
-        let scale: CGFloat
-        let palette: Palette
-        let sources: [GrainBenchSource.Stretch]
-    }
-
-    private var rasterKey: RasterKey?
-    private var needsRaster = true
-    nonisolated(unsafe) private var refreshTask: Task<Void, Never>?
-    private var liveNowNs: Int64?
-    private var emphasisApplied = false
-
-    init() {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
-        root.isGeometryFlipped = true
-        root.masksToBounds = true
-        layer?.addSublayer(root)
-        for _ in 0..<DesignGeometry.GrainBench.strataCount {
-            let stratum = CALayer()
-            stratum.contentsGravity = .resize
-            stratum.magnificationFilter = .nearest
-            root.addSublayer(stratum)
-            stratumLayers.append(stratum)
-        }
-        for overlay in [spanFillLayer, caliperLayer, nowLayer, verifyFailLayer, crosshairLayer, needleLayer] {
-            overlay.lineWidth = 0
-            overlay.isHidden = true
-            root.addSublayer(overlay)
-        }
-        setAccessibilityElement(false)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
-
-    deinit {
-        refreshTask?.cancel()
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    /// The pointer goes to the view under the bench.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    var effectivePalette: Palette { palette(or: palette) }
-    private var scale: CGFloat { pixelScale }
-
-    // MARK: Content
-
-    /// Takes what SwiftUI hands over. The grain is drawn again only when what it is drawn from
-    /// changed; a lens moves opacities and an overlay moves shapes.
-    func apply(_ next: GrainBenchContent) {
-        let wasInitialized = hasContent
-        let old = content
-        content = next
-        hasContent = true
-        let oldSources = old.sources.map(\.stretch)
-        let nextSources = next.sources.map(\.stretch)
-        let scheduleInputsChanged =
-            !wasInitialized || next.isLive != old.isLive || next.liveEndX != old.liveEndX || next.axis != old.axis
-        if !wasInitialized || next.grainVersion != old.grainVersion || next.axis != old.axis || next.style != old.style
-            || next.isLive != old.isLive || next.liveEndX != old.liveEndX || nextSources != oldSources {
-            if next.axis != old.axis || next.isLive != old.isLive || (next.isLive && next.grainVersion != old.grainVersion) {
-                liveNowNs = nil
-            }
-            setNeedsRaster()
-        }
-        if next.resolvedEmphasizedStrata != old.resolvedEmphasizedStrata || !emphasisApplied {
-            applyEmphasis()
-        }
-        let axisBefore = drawnAxis
-        _ = rasterIfNeeded()
-        layoutOverlays()
-        if scheduleInputsChanged && drawnAxis == axisBefore {
-            scheduleRefresh()
-        }
-    }
-
-    /// Sets each stratum layer's opacity for the lens. Nothing is drawn.
-    private func applyEmphasis() {
-        emphasisApplied = true
-        let opacities = GrainBenchStyle.opacities(emphasized: content.resolvedEmphasizedStrata)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (layer, opacity) in zip(stratumLayers, opacities) { layer.opacity = opacity }
-        CATransaction.commit()
-    }
-
-    private func setNeedsRaster() {
-        needsRaster = true
-        if superview != nil || window != nil { needsLayout = true }
-    }
-
-    /// The axis drawn now: SwiftUI's, with the live end at the clock's now.
-    func currentAxis() -> GrainAxis {
-        guard content.isLive, let endX = content.liveEndX else { return content.axis }
-        let now = liveNowNs ?? clock()
-        liveNowNs = now
-        return content.axis.withLiveEnd(nowNs: now, x: endX)
-    }
-
-    /// Draws the five stratum images again when anything they are drawn from changed.
-    @discardableResult
-    func rasterIfNeeded() -> Bool {
-        // A bench with no size or no content yet waits for both, so it draws once when they arrive.
-        guard hasContent, bounds.width > 0, bounds.height > 0 else { return false }
-        let axis = currentAxis()
-        let width = bounds.width
-        let key = RasterKey(
-            grainVersion: content.grainVersion, axis: axis, style: content.style, width: width, scale: scale,
-            palette: effectivePalette, sources: content.sources.map(\.stretch))
-        guard needsRaster || key != rasterKey else { return false }
-        needsRaster = false
-        rasterKey = key
-        let axisChanged = axis != drawnAxis
-        drawnAxis = axis
-        columns = GrainBenchColumns.project(sources: content.sources, axis: axis, columnPitch: content.style.columnPitch)
-        rasterizeCount += 1
-        let style = content.style
-        let palette = effectivePalette
-        let scale = scale
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        root.frame = bounds
-        for (index, layer) in stratumLayers.enumerated() {
-            layer.frame = CGRect(x: 0, y: style.strataTop + CGFloat(index) * style.pitch, width: width, height: style.pitch)
-            layer.contentsScale = scale
-            layer.contents = width > 0
-                ? GrainBenchRaster.image(stratum: index, columns: columns, style: style, palette: palette, width: width, scale: scale)
-                : nil
-        }
-        CATransaction.commit()
-        if axisChanged { scheduleRefresh() }
-        return true
-    }
-
-    /// Moves the overlays where `content` puts them. Nothing is drawn but the shapes.
-    func layoutOverlays() {
-        let palette = effectivePalette
-        let style = content.style
-        let scale = scale
-        let height = max(bounds.height, style.bandBottom)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        root.frame = bounds
-        for overlay in [spanFillLayer, caliperLayer, nowLayer, verifyFailLayer, crosshairLayer, needleLayer] {
-            overlay.frame = bounds
-            overlay.contentsScale = scale
-        }
-        if let caliper = content.caliper {
-            spanFillLayer.path = CGPath(rect: GrainBenchOverlayGeometry.spanRect(caliper, style: style), transform: nil)
-            spanFillLayer.fillColor = palette.swatch(.clayWash).opacity(caliper.isHeld ? 1.4 : 1).cgColor
-            caliperLayer.path = GrainBenchOverlayGeometry.caliperPath(caliper, style: style, scale: scale)
-            caliperLayer.fillColor = palette.swatch(.clay).cgColor
-            spanFillLayer.isHidden = false
-            caliperLayer.isHidden = false
-        } else {
-            spanFillLayer.isHidden = true
-            caliperLayer.isHidden = true
-        }
-        if let x = content.needleX {
-            needleLayer.path = GrainBenchOverlayGeometry.needlePath(x: x, style: style, scale: scale)
-            needleLayer.fillColor = palette.swatch(.clay).cgColor
-            needleLayer.isHidden = false
-        } else {
-            needleLayer.isHidden = true
-        }
-        if let x = content.crosshairX {
-            crosshairLayer.path = GrainBenchOverlayGeometry.rulePath(x: x, height: height, markY: content.crosshairMarkY, scale: scale)
-            crosshairLayer.fillColor = palette.swatch(.clay).cgColor
-            crosshairLayer.isHidden = false
-        } else {
-            crosshairLayer.isHidden = true
-        }
-        if let x = content.nowX ?? (content.isLive ? content.liveEndX : nil) {
-            nowLayer.path = GrainBenchOverlayGeometry.rulePath(x: x, height: height, markY: nil, scale: scale)
-            nowLayer.fillColor = palette.swatch(.lineStrong).cgColor
-            nowLayer.isHidden = false
-        } else {
-            nowLayer.isHidden = true
-        }
-        if let x = content.verifyFailX {
-            let endX = content.liveEndX ?? content.nowX ?? drawnAxis.knots.last?.x ?? bounds.width
-            verifyFailLayer.path = GrainBenchOverlayGeometry.verifyFailPath(x: x, endX: endX, style: style, scale: scale)
-            verifyFailLayer.fillColor = palette.swatch(.carmine).cgColor
-            verifyFailLayer.isHidden = false
-        } else {
-            verifyFailLayer.isHidden = true
-        }
-        CATransaction.commit()
-    }
-
-    // MARK: Live end
-
-    /// Whether the bench shows on screen now: in a window that is not hidden or covered.
-    var isVisibleOnScreen: Bool {
-        if let visibilityOverride { return visibilityOverride && !isHiddenOrHasHiddenAncestor }
-        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
-        return window.occlusionState.contains(.visible)
-    }
-
-    /// Sleeps once until the live end has moved one whole point, then draws and sleeps again.
-    /// Nothing is scheduled for a bench that is not live or not on screen.
-    func scheduleRefresh() {
-        refreshTask?.cancel()
-        refreshTask = nil
-        guard content.isLive, content.liveEndX != nil, isVisibleOnScreen,
-              let delay = GrainBenchClock.refreshDelaySeconds(axis: drawnAxis)
-        else { return }
-        refreshScheduleCount += 1
-        refreshTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard let self, !Task.isCancelled else { return }
-            self.refreshTask = nil
-            self.liveNowNs = self.clock()
-            self.needsRaster = true
-            self.rasterIfNeeded()
-            self.layoutOverlays()
-            if self.refreshTask == nil { self.scheduleRefresh() }
-        }
-    }
-
-    func tearDown() {
-        refreshTask?.cancel()
-        refreshTask = nil
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    // MARK: AppKit
-
-    override func layout() {
-        super.layout()
-        rasterIfNeeded()
-        layoutOverlays()
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        let changed = newSize != frame.size
-        super.setFrameSize(newSize)
-        if changed {
-            needsRaster = true
-            rasterIfNeeded()
-            layoutOverlays()
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsRaster = true
-        rasterIfNeeded()
-        layoutOverlays()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        needsRaster = true
-        rasterIfNeeded()
-        layoutOverlays()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-        if let window {
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(occlusionChanged(_:)),
-                name: NSWindow.didChangeOcclusionStateNotification, object: window)
-            rasterIfNeeded()
-            layoutOverlays()
-        }
-        scheduleRefresh()
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
-        scheduleRefresh()
-    }
-
-    @objc private func occlusionChanged(_ note: Notification) {
-        // Back on screen, the live end catches up at once.
-        if isVisibleOnScreen, content.isLive {
-            liveNowNs = clock()
-            needsRaster = true
-            rasterIfNeeded()
-            layoutOverlays()
-        }
-        scheduleRefresh()
     }
 }

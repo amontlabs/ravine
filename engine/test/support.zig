@@ -327,6 +327,9 @@ pub const FakeEngine = struct {
     seen: [16][2]u64 = undefined,
     /// Sessions are numbered from 1, in the order of the registers.
     registers_seen: u64 = 0,
+    /// Fills the answer to a read and says true, or false for a read answered with the whole
+    /// state. Without it every read is. Set before any comes, and called on the engine's thread.
+    answer_read: ?*const fn (call: *const api.ReadCall, out: *api.ReplyBody) bool = null,
 
     pub fn start(gpa: std.mem.Allocator, data: [:0]const u8, history: api.HistoryId, follows: []const []const api.EventRecord) !*FakeEngine {
         var run_buf: sys.PathBuf = undefined;
@@ -493,7 +496,16 @@ pub const FakeEngine = struct {
                 const registered: api.Registered = .{ .session = @fromBackingInt(self.registers_seen) };
                 try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &socket.no_nonce, &registered);
             },
-            .read => try self.sendState(fd),
+            .read => {
+                const answer_read = self.answer_read orelse return self.sendState(fd);
+                const read = try self.gpa.create(api.Read);
+                defer self.gpa.destroy(read);
+                try socket.decodeBody(.read, &msg, read);
+                const reply = try self.gpa.create(api.ReplyBody);
+                defer self.gpa.destroy(reply);
+                if (!answer_read(&read.call, reply)) return self.sendState(fd);
+                try socket.sendMessage(fd, self.buf, .reply, 0, msg.header.number, &socket.no_nonce, reply);
+            },
             .request => {
                 const nth = self.requests_seen;
                 self.requests_seen += 1;
@@ -589,12 +601,15 @@ pub fn expectLacks(text: []const u8, needle: []const u8) !void {
 }
 
 /// The characters that change how a terminal shows text without being seen: bidi controls,
-/// zero-width and other format characters, line and paragraph separators, and tags. Kept here,
+/// zero-width and other format characters, line and paragraph separators, fillers that show as a
+/// blank, variation selectors, and tags with the planes kept for more of them. Kept here,
 /// apart from the code that escapes them, so a test holds that code to a list of its own.
 fn invisible(cp: u21) bool {
-    return cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or
+    return cp == 0xad or cp == 0x34f or cp == 0x61c or cp == 0x115f or cp == 0x1160 or cp == 0x17b4 or cp == 0x17b5 or
+        (cp >= 0x180b and cp <= 0x180f) or cp == 0x3164 or (cp >= 0xfe00 and cp <= 0xfe0f) or cp == 0xffa0 or
+        (cp >= 0x1bca0 and cp <= 0x1bca3) or (cp >= 0x1d173 and cp <= 0x1d17a) or (cp >= 0x200b and cp <= 0x200f) or
         (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or
-        (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f);
+        (cp >= 0xfff0 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe0fff);
 }
 
 /// Where `out` holds what must not reach a terminal as it is: a control character but the

@@ -198,7 +198,7 @@ struct BoundaryGhosts: Equatable {
 /// engine's lists and from the `host_reached` facts of the record held.
 struct BoundarySeenHost: Equatable, Identifiable {
     let host: String
-    /// How often the record says it was refused or reached.
+    /// How often the record says it was refused or reached, counted as the Network lens does.
     var refused = 0
     var reached = 0
     /// The engine lists it as refused.
@@ -223,13 +223,14 @@ struct BoundarySeenHost: Equatable, Identifiable {
     static func build(lists: HostLists?, lines: [RecordLine], allowed: [String]) -> [BoundarySeenHost] {
         let allowedSet = Set(allowed)
         var byHost: [String: BoundarySeenHost] = [:]
-        for line in lines where line.kind == .hostReached && line.is == .fact {
-            guard let raw = line.fields["host"]?.stringValue else { continue }
-            let host = bare(raw)
+        // A connection refused before it named a host has only its address, which no list takes.
+        for tally in NetworkHostTally.of(lines.filter { $0.fields["host"]?.stringValue?.isEmpty == false }) {
+            let host = bare(tally.host)
             guard !allowedSet.contains(host) else { continue }
             var entry = byHost[host] ?? BoundarySeenHost(host: host)
-            if line.fields["denied"]?.boolValue == true { entry.refused += 1 } else { entry.reached += 1 }
-            entry.firstSeenNs = min(entry.firstSeenNs ?? line.timeNs, line.timeNs)
+            entry.refused += tally.refused
+            entry.reached += tally.reaches
+            entry.firstSeenNs = (tally.lines.map(\.timeNs) + [entry.firstSeenNs].compactMap { $0 }).min()
             byHost[host] = entry
         }
         for host in lists?.denied ?? [] where !allowedSet.contains(bare(host)) {
@@ -338,6 +339,8 @@ private struct BoundaryModeSection: View {
     let ghosts: BoundaryGhosts
     let held: Bool
 
+    @Environment(\.fleetHost) private var fleetHost
+
     var body: some View {
         let key = ActionKey.networkMode(computer: computer.id)
         let change = store.actions[key]
@@ -353,7 +356,7 @@ private struct BoundaryModeSection: View {
                 store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
             }
             .disabled(!store.connectionState.isLive || held)
-            .help(computer.networkMode.summary(services: computer.services.count))
+            .help(ServiceCopy.on(fleetHost.host, computer.networkMode.summary(services: computer.services.count)))
             .accessibilityLabel("Network mode")
             ActionProblem(store.lastProblem(key))
         }

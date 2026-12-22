@@ -10,11 +10,16 @@
 //!   let a later program share the port and take the callback). If either bind fails, the other
 //!   is closed and the open fails. A `127.0.0.1` or `[::1]` redirect binds that address only.
 //! - **`Match`:** only a `GET` or `POST` to the redirect's exact path that carries the link's
-//!   `state`, and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
+//!   `state`, in its query or in the body of a posted form (`response_mode=form_post`), and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
 //!   prefetch, a probe, a wrong path or a wrong `state` gets 404 and takes nothing.
+//! - **The Mac's own cookies stay here.** A browser sends its cookies for `localhost` to every port,
+//!   so the callback comes with those of the Mac's other services: it is forwarded without them.
 //! - **`AtomicTake`:** the check that the one forward is still free and the mark that it is
 //!   taken are one step, in the one thread that serves the port: two requests that arrive
 //!   together are served one after the other, and the second finds it taken.
+//! - **The browser's answer is Ravine's.** Of the computer's reply only its status is read, and where
+//!   a redirect leads: the browser gets a page of Ravine's, or a redirect to a public `https` address,
+//!   and no byte of the reply besides (`answer`).
 //! - **`Linger`:** after the forward the sockets stay bound and answer every request with a
 //!   static 410, forwarding nothing, until `close`. A browser's retry with the same code reaches
 //!   no other program, and no other program binds the port before the sign-in's time is up.
@@ -31,14 +36,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const url = @import("url.zig");
+const answer = @import("answer.zig");
 const c = std.c;
 
 pub const Fd = c.fd_t;
 
 /// Connections held at once.
 pub const conn_max = 8;
-/// The longest request taken whole, head and body.
-pub const request_max = 8192;
+/// The longest request taken whole, head and body: the callback, and beside it the browser's
+/// cookies for `localhost`, a few KiB for each of the Mac's own services.
+pub const request_max = 32 * 1024;
+/// Bytes of a reply that are taken in all, the most the computer's side passes on.
+pub const reply_max = 1024 * 1024;
 /// The time a connection has to send its request, from the moment it was accepted.
 pub const read_timeout_ms_default = 2000;
 /// The time the writes of one answer to the browser may take.
@@ -63,7 +72,7 @@ pub const PortFinished = struct {
 
 pub const ExchangeError = error{UpstreamFailed};
 
-/// Where the guest's reply goes: the browser's connection.
+/// Where the guest's reply goes: it is read for what the browser is answered.
 pub const Reply = struct {
     ctx: *anyopaque,
     write_fn: *const fn (ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void,
@@ -76,9 +85,12 @@ pub const Reply = struct {
 /// What the listener calls out to: the transport to the computer, and the end of the port.
 pub const Hooks = struct {
     ctx: *anyopaque,
-    /// Sends one request, bytes as the browser sent them, to the same port in the computer, and
+    /// Sends one request, as the browser sent it but for what the Mac's browser holds for
+    /// `localhost` (`withoutCredentials`), to the same port in the computer, and
     /// writes the reply to `reply` as it comes. It returns when the reply is complete, in a
-    /// time of its own: the listener serves nothing else meanwhile.
+    /// time of its own: the listener serves nothing else meanwhile. The browser is answered as
+    /// soon as the reply's status is known. The rest is still taken, up to `reply_max`: a program
+    /// may keep the code only once it wrote its page, and is not cut before.
     exchange: *const fn (ctx: *anyopaque, request: []const u8, reply: Reply) ExchangeError!void,
     /// Called once, after the forward ended, with the port's id and nothing else.
     finished: *const fn (ctx: *anyopaque, event: PortFinished) void,
@@ -109,6 +121,9 @@ pub const OpenError = error{
     BindFailed,
     ListenFailed,
 };
+
+/// How long the listener waits after a connection it could not take, before it looks again.
+pub const accept_pause_ms = 50;
 
 pub const PumpError = error{ NotOpen, PollFailed, ClockFailed };
 
@@ -147,6 +162,8 @@ pub const Listener = struct {
     state_len: u16 = 0,
     hooks: Hooks = undefined,
     arrivals: u64 = 0,
+    /// Until when no new connection is looked for; 0: they are.
+    accept_after_ns: u64 = 0,
     stats: Stats = .{},
     conns: [conn_max]Conn = @splat(.{}),
 
@@ -248,8 +265,17 @@ pub const Listener = struct {
         }
         // What is held is served before anything new is taken in: a request whose last bytes are
         // here must not lose its place to a connection that has not said a word.
+        if (self.accept_after_ns != 0) {
+            const t = now orelse try nowNs();
+            if (t >= self.accept_after_ns) {
+                self.accept_after_ns = 0;
+            } else {
+                const left_ms: i32 = @intCast((self.accept_after_ns - t) / std.time.ns_per_ms + 1);
+                wait_ms = if (wait_ms < 0) left_ms else @min(wait_ms, left_ms);
+            }
+        }
         for (self.listen_fds) |fd| {
-            if (fd < 0) continue;
+            if (fd < 0 or self.accept_after_ns != 0) continue;
             fds[n] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
             conn_of[n] = conn_max;
             n += 1;
@@ -294,7 +320,13 @@ pub const Listener = struct {
             if (fd < 0) switch (c.errno(fd)) {
                 .INTR => continue,
                 // The peer left before it was taken, or no more wait: the next pump looks again.
-                else => return,
+                .AGAIN, .CONNABORTED, .PROTO => return,
+                // With no descriptor left Linux keeps the connection waiting and the socket readable:
+                // looked at again at once, it would take a whole core until one is freed.
+                else => {
+                    self.accept_after_ns = try nowNs() + accept_pause_ms * std.time.ns_per_ms;
+                    return;
+                },
             };
             if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
                 _ = c.close(fd);
@@ -435,10 +467,14 @@ pub const Listener = struct {
             self.respond(slot, response_400);
             return true;
         }
-        if (!self.matches(head)) {
-            self.respond(slot, response_404);
-            return true;
-        }
+        const by_body = switch (self.matches(head)) {
+            .yes => false,
+            .by_body => true,
+            .no => {
+                self.respond(slot, response_404);
+                return true;
+            },
+        };
         if (head.chunked) {
             self.respond(slot, response_400);
             return true;
@@ -449,6 +485,10 @@ pub const Listener = struct {
         }
         const total = head_len + head.content_length;
         if (conn.len < total) return false;
+        if (by_body and !self.stateOk(conn.buf[head_len..total])) {
+            self.respond(slot, response_404);
+            return true;
+        }
         self.forward(slot, total);
         return true;
     }
@@ -464,12 +504,14 @@ pub const Listener = struct {
         self.taken = true;
         self.stats.forwarded += 1;
         var sink: Sink = .{ .fd = conn.fd, .timeout_ms = self.write_timeout_ms };
+        defer sink.reader.wipe();
         const reply: Reply = .{ .ctx = &sink, .write_fn = Sink.write };
-        if (self.hooks.exchange(self.hooks.ctx, conn.buf[0..total], reply)) |_| {} else |err| switch (err) {
-            error.UpstreamFailed => if (sink.written == 0) {
-                sendStatic(conn.fd, response_502, self.write_timeout_ms);
-            },
-        }
+        const request = withoutCredentials(conn.buf[0..total]);
+        // An exchange that fails is answered by what came of the reply before.
+        self.hooks.exchange(self.hooks.ctx, request, reply) catch |err| switch (err) {
+            error.UpstreamFailed => {},
+        };
+        if (!sink.answered) sink.send(sink.reader.end());
         self.dropConn(slot);
         self.hooks.finished(self.hooks.ctx, .{ .port_id = self.port_id });
     }
@@ -487,13 +529,21 @@ pub const Listener = struct {
         self.dropConn(slot);
     }
 
+    const Match = enum {
+        no,
+        yes,
+        /// A posted form whose query has no `state`: its body tells.
+        by_body,
+    };
+
     /// Whether a request is the callback: its method, its exact path, its `state` and its host.
-    fn matches(self: *const Listener, head: Head) bool {
-        if (!head.method_ok) return false;
-        if (!std.mem.eql(u8, head.path, self.path_buf[0..self.path_len])) return false;
-        if (!self.hostOk(head.host)) return false;
-        if (self.state_len == 0) return true;
-        return self.stateOk(head.query);
+    fn matches(self: *const Listener, head: Head) Match {
+        if (!head.method_ok) return .no;
+        if (!std.mem.eql(u8, head.path, self.path_buf[0..self.path_len])) return .no;
+        if (!self.hostOk(head.host)) return .no;
+        if (self.state_len == 0) return .yes;
+        if (head.posted_form and self.statesIn(head.query).found == 0) return .by_body;
+        return if (self.stateOk(head.query)) .yes else .no;
     }
 
     /// A `Host` that names this port on a loopback name; no `Host` is an HTTP/1.0 request.
@@ -508,9 +558,15 @@ pub const Listener = struct {
         return false;
     }
 
-    /// Whether the query carries exactly one `state`, and it is the link's, compared in constant
-    /// time.
+    /// Whether a query, or a form's body, carries exactly one `state`, and it is the link's.
     fn stateOk(self: *const Listener, query: []const u8) bool {
+        const states = self.statesIn(query);
+        return states.found == 1 and states.same;
+    }
+
+    /// How many times `query` gives a `state`, and whether the last is the link's, compared in
+    /// constant time.
+    fn statesIn(self: *const Listener, query: []const u8) struct { found: usize, same: bool } {
         var found: usize = 0;
         var same = false;
         var key_buf: [16]u8 = undefined;
@@ -530,27 +586,44 @@ pub const Listener = struct {
             };
             same = constantTimeEql(value, self.state_buf[0..self.state_len]);
         }
-        return found == 1 and same;
+        return .{ .found = found, .same = same };
     }
 };
 
-/// The browser's connection, as the guest's reply is written to it.
+/// The browser's connection, answered from what the guest's reply says.
 const Sink = struct {
     fd: Fd,
     timeout_ms: u32,
-    /// Bytes that reached the socket, a write that failed part way counted as far as it went.
-    written: usize = 0,
+    reader: answer.ReplyReader = .{},
+    answered: bool = false,
+    taken: usize = 0,
 
     fn write(ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
-        sendAllTimed(self.fd, bytes, self.timeout_ms, &self.written) catch |err| switch (err) {
-            error.SendFailed => return error.WriteFailed,
-        };
+        if (!self.answered) {
+            if (self.reader.take(bytes)) |what| self.send(what);
+        }
+        self.taken += bytes.len;
+        if (self.taken > reply_max) return error.WriteFailed;
+    }
+
+    fn send(self: *Sink, what: answer.Answer) void {
+        std.debug.assert(!self.answered);
+        self.answered = true;
+        var buf: [answer.redirect_max]u8 = undefined;
+        sendStatic(self.fd, switch (what) {
+            .received => answer.received_page,
+            .refused => answer.refused_page,
+            .unclear => answer.unclear_page,
+            .onward => |to| answer.redirect(&buf, to),
+        }, self.timeout_ms);
     }
 };
 
 const Head = struct {
     method_ok: bool,
+    /// A `POST` whose body is a form's fields.
+    posted_form: bool,
     http11: bool,
     path: []const u8,
     query: []const u8,
@@ -622,6 +695,7 @@ fn parseHead(head: []const u8) ?Head {
     const q = std.mem.indexOfScalar(u8, target, '?');
     var out: Head = .{
         .method_ok = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "POST"),
+        .posted_form = false,
         .http11 = http11,
         .path = if (q) |at| target[0..at] else target,
         .query = if (q) |at| target[at + 1 ..] else target[target.len..],
@@ -640,6 +714,9 @@ fn parseHead(head: []const u8) ?Head {
             length_seen = true;
         } else if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
             out.chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            const kind = h.value[0 .. std.mem.indexOfAny(u8, h.value, "; \t") orelse h.value.len];
+            out.posted_form = std.mem.eql(u8, method, "POST") and std.ascii.eqlIgnoreCase(kind, "application/x-www-form-urlencoded");
         } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             if (host_seen) return null;
             host_seen = true;
@@ -648,6 +725,29 @@ fn parseHead(head: []const u8) ?Head {
     }
     if (out.chunked and length_seen) return null;
     return out;
+}
+
+/// Takes out of a whole request that `parseHead` read the headers by which a browser is known to a
+/// service at `localhost`, in place, and returns what is left. The program in the computer has no
+/// use of them: nothing it answered ever reached the browser.
+fn withoutCredentials(request: []u8) []u8 {
+    const head_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return request;
+    var kept: usize = 0;
+    var at: usize = 0;
+    // The last line of the head ends by the first half of the head's end.
+    while (std.mem.indexOfPos(u8, request[0 .. head_end + 2], at, "\r\n")) |line_end| {
+        const next = line_end + 2;
+        const line = request[at..next];
+        const name = line[0 .. std.mem.indexOfScalar(u8, line, ':') orelse 0];
+        if (!std.ascii.eqlIgnoreCase(name, "cookie") and !std.ascii.eqlIgnoreCase(name, "authorization")) {
+            std.mem.copyForwards(u8, request[kept..], line);
+            kept += line.len;
+        }
+        at = next;
+    }
+    const rest = request[at..];
+    std.mem.copyForwards(u8, request[kept..], rest);
+    return request[0 .. kept + rest.len];
 }
 
 /// Whether `data` is the start of `method ++ path`, or goes on from it at a `?`, a space or a `#`.
@@ -745,13 +845,19 @@ fn sendStatic(fd: Fd, response: []const u8, timeout_ms: u32) void {
     _ = c.shutdown(fd, c.SHUT.WR);
 }
 
-const response_400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_413 = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_431 = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const response_410 = "HTTP/1.1 410 Gone\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nThis sign-in already ended\n";
+const response_400 = bare("400 Bad Request", "");
+const response_404 = bare("404 Not Found", "");
+const response_413 = bare("413 Content Too Large", "");
+const response_431 = bare("431 Request Header Fields Too Large", "");
+const response_410 = bare("410 Gone", "This sign-in already ended\n");
+
+/// An answer in plain text. A browser keeps none of them: it would keep a 410 for good, and show it
+/// in place of what answers at this address once the port is another program's.
+fn bare(comptime status: []const u8, comptime text: []const u8) []const u8 {
+    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, text.len, text });
+}
 
 test {
+    _ = answer;
     _ = @import("listener_test.zig");
 }

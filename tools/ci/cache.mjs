@@ -26,7 +26,8 @@ export const MAX_CACHE_ENTRIES = 2000;
 
 const CI_INPUTS = Object.freeze(['tools/ci/check.sh', 'tools/ci/common.sh', 'tools/ci/cache.mjs']);
 const APP_SWIFT_TESTS_LIB = 'tools/ci/lib/swift-tests.sh';
-const ENGINE_TOOLCHAIN = Object.freeze(['platform', 'zigTarget', 'zig', 'cc', 'boundaryLibs']);
+// `os` is the system's release: the tests reach the kernel, which an update changes under them.
+const ENGINE_TOOLCHAIN = Object.freeze(['platform', 'os', 'zigTarget', 'zig', 'cc', 'boundaryLibs']);
 const NODE_TOOLCHAIN = Object.freeze(['platform', 'node']);
 const FULL_ENGINE_FALLBACK_PATHS = Object.freeze(['engine', 'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS]);
 const WEBSITE_FULL_PATHS = Object.freeze(['website', 'plan', 'films', 'tools/plan', 'tools/workshop', ...CI_INPUTS]);
@@ -74,18 +75,27 @@ export const SCOPES = Object.freeze({
       'app', 'design', 'tools/design', 'engine/entitlements', 'engine/include/ravine_client.h',
       'engine/src', 'engine/build.zig', 'engine/build.zig.zon', 'engine/test/e2e_engine.zig',
       'engine/test/support.zig', 'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS, APP_SWIFT_TESTS_LIB,
+      // The bundle scripts' tests run vm/stage.sh on a copy of the VM runtime's sources.
+      'vm/stage.sh', 'vm/kernel', 'vm/libkrun', 'vm/gvproxy',
     ],
     toolchain: (platform) =>
       platform.startsWith('Darwin ')
-        ? ['platform', 'zigTarget', 'zig', 'cc', 'swift', 'xcodebuild', 'perl', 'python3', 'node', 'boundaryLibs']
+        ? ['platform', 'os', 'zigTarget', 'zig', 'cc', 'swift', 'xcodebuild', 'perl', 'python3', 'node', 'boundaryLibs']
         : ['platform', 'perl', 'python3'],
     appMode: true,
   },
   'website-tests': { paths: WEBSITE_FULL_PATHS, toolchain: nodeToolchainFn, websiteMode: true },
   'plan-tests': { paths: ['tools/plan', 'plan', ...CI_INPUTS], toolchain: nodeToolchainFn },
   'workshop-tests': { paths: ['tools/workshop', ...CI_INPUTS], toolchain: nodeToolchainFn },
+  'vm-stage-tests': {
+    paths: [
+      'vm/stage.sh', 'vm/test-stage.sh', 'vm/kernel', 'vm/libkrun', 'vm/gvproxy',
+      'app/Resources/THIRD_PARTY_NOTICES.txt', 'vm/release-sums.sha256', ...CI_INPUTS,
+    ],
+    toolchain: () => ['platform'],
+  },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },
@@ -353,6 +363,7 @@ function syncBuiltinToolValue(key, platform, defaultPlatform) {
     return platform.startsWith('Darwin ') ? (arch === 'arm64' ? 'aarch64-macos.15.0' : `${arch}-macos.15.0`) : 'native';
   }
   if (key === 'node') return process.version;
+  if (key === 'os') return os.release();
   return undefined;
 }
 

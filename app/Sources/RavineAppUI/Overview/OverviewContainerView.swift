@@ -16,8 +16,12 @@ struct OverviewContainerView: View {
 
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
+    /// The entry whose question to restore can be seen.
+    @State private var seenQuestion: HistoryEntry.ID?
+    @State private var sightRequest: HistorySightRequest?
     @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
-    @State private var checkpointStepIndex: Int = -1
+    /// The checkpoint the arrow keys stopped at last.
+    @State private var steppedCheckpoint: OverviewCheckpointStep.Stop?
     @State private var displayKinds: Set<HistoryDisplayKind> = []
     @State private var chipOrder: [HistoryFilterChip] = []
     @State private var searchQuery = ""
@@ -53,7 +57,7 @@ struct OverviewContainerView: View {
             selectedEntryId = nil
             confirmingEntryId = nil
             crosshairOverride = nil
-            checkpointStepIndex = -1
+            steppedCheckpoint = nil
             chipOrder.removeAll { if case .computer = $0 { return true }; return false }
         }
         .onExitCommand { handleOverviewEscape() }
@@ -111,7 +115,7 @@ struct OverviewContainerView: View {
                 selectedEntryId = nil
                 confirmingEntryId = nil
                 crosshairOverride = nil
-                checkpointStepIndex = -1
+                steppedCheckpoint = nil
             }
         )
 
@@ -151,7 +155,9 @@ struct OverviewContainerView: View {
                             if next != nil { crosshairOverride = nil }
                         }
                     ),
-                    confirmingEntryId: $confirmingEntryId
+                    confirmingEntryId: $confirmingEntryId,
+                    seenQuestion: $seenQuestion,
+                    sightRequest: sightRequest
                 )
                 .frame(maxHeight: .infinity)
             }
@@ -176,7 +182,7 @@ struct OverviewContainerView: View {
                 guard !WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window) else { return false }
                 let mods = event.modifierFlags.intersection([.command, .option, .control])
                 if event.keyCode == UInt16(kVK_Return), mods == .command, canConfirmRestore {
-                    confirmInlineRestore(in: allEntries)
+                    answerInlineRestore(all: allEntries, shown: shownEntries)
                     return true
                 }
                 guard !WindowKeyEventMonitor.isTypingInField(window), mods.isEmpty else { return false }
@@ -317,44 +323,45 @@ struct OverviewContainerView: View {
     }
 
     private func stepCheckpoints(delta: Int, allHistory: [HistoryEntry]) {
-        var all: [(computerId: UInt64, row: CheckpointRow)] = []
-        for comp in store.fleetSummary.computers {
-            for cp in store.checkpointsByComputer[comp.id]?.value ?? [] {
-                all.append((comp.id, cp))
+        let stops = store.fleetSummary.computers.flatMap { computer in
+            (store.checkpointsByComputer[computer.id]?.value ?? []).map {
+                OverviewCheckpointStep.Stop(computer: computer.id, checkpoint: $0.id, ns: $0.createdAtNs)
             }
         }
-        all.sort { ($0.row.createdAtNs, $0.row.id) < ($1.row.createdAtNs, $1.row.id) }
-        guard !all.isEmpty else { return }
-        let next: Int = if checkpointStepIndex < 0 {
-            delta > 0 ? 0 : all.count - 1
-        } else {
-            min(max(checkpointStepIndex + delta, 0), all.count - 1)
-        }
-        checkpointStepIndex = next
-        let picked = all[next]
-        if let match = allHistory.first(where: {
-            $0.computer == picked.computerId && HistoryRowOpen.checkpointId(of: $0) == picked.row.id
-        }) {
+        guard let next = OverviewCheckpointStep.next(from: steppedCheckpoint, delta: delta, in: stops) else { return }
+        steppedCheckpoint = next
+        if let match = OverviewCheckpointStep.entry(for: next, in: allHistory, current: store.projection?.history) {
             selectedEntryId = match.id
             crosshairOverride = nil
         } else {
             selectedEntryId = nil
-            crosshairOverride = (picked.row.createdAtNs, picked.computerId)
+            crosshairOverride = (next.ns, next.computer)
         }
     }
 
-    private func confirmInlineRestore(in allEntries: [HistoryEntry]) {
-        guard let id = confirmingEntryId,
-              let entry = allEntries.first(where: { $0.id == id }),
-              let revert = entry.revert,
-              case .restoreCheckpoint(let computerId, let checkpointId) = revert.call,
-              store.connectionState.isLive,
-              store.actions[revert.action.key] == nil,
-              !store.computerIsHeld(computerId)
-        else { return }
-        let pinnedHistory = revert.history
-        confirmingEntryId = nil
-        _ = store.submit(.restoreCheckpoint(computer: computerId, checkpoint: checkpointId), history: pinnedHistory)
+    /// Restores the checkpoint whose confirmation is on screen.
+    private func answerInlineRestore(all: [HistoryEntry], shown: [HistoryEntry]) {
+        switch OverviewInlineRestore.answer(confirmingEntryId, in: all, shown: shown, seen: historyCollapsed ? nil : seenQuestion) {
+        case .restore(let computerId, let checkpointId, let revert):
+            guard store.connectionState.isLive, store.actions[revert.action.key] == nil, !store.computerIsHeld(computerId)
+            else { return }
+            confirmingEntryId = nil
+            _ = store.submit(.restoreCheckpoint(computer: computerId, checkpoint: checkpointId), history: revert.history)
+        case .bringIntoSight(let id):
+            if !shown.contains(where: { $0.id == id }) { clearFilters() }
+            historyCollapsed = false
+            sightRequest = HistorySightRequest(entry: id)
+        case .nothing:
+            break
+        }
+    }
+
+    private func clearFilters() {
+        searchQuery = ""
+        displayKinds = []
+        store.historyCategories = []
+        store.historyComputers = []
+        chipOrder = []
     }
 
     private func handleOverviewEscape() {
@@ -365,9 +372,81 @@ struct OverviewContainerView: View {
         } else if selectedEntryId != nil || crosshairOverride != nil {
             selectedEntryId = nil
             crosshairOverride = nil
-            checkpointStepIndex = -1
+            steppedCheckpoint = nil
         } else {
             shellEscape()
+        }
+    }
+}
+
+/// Asks History to scroll to an entry. Each asking is its own, for an entry scrolled away again.
+struct HistorySightRequest: Equatable {
+    let entry: HistoryEntry.ID
+    private let asking = UUID()
+
+    init(entry: HistoryEntry.ID) { self.entry = entry }
+}
+
+/// The restore a row of History asks to confirm.
+enum OverviewInlineRestore {
+    /// The restore the entry `id` can ask to confirm.
+    private static func asked(
+        _ id: HistoryEntry.ID, in all: [HistoryEntry]
+    ) -> (computer: UInt64, checkpoint: UInt64, revert: HistoryRevertAction)? {
+        guard let revert = all.first(where: { $0.id == id })?.revert,
+              case .restoreCheckpoint(let computer, let checkpoint) = revert.call
+        else { return nil }
+        return (computer, checkpoint, revert)
+    }
+
+    /// What ⌘↩ does about the question asked: it answers one that can be seen, since the question
+    /// names the checkpoint and the computer, and brings any other into sight.
+    enum Answer: Equatable {
+        case restore(computer: UInt64, checkpoint: UInt64, HistoryRevertAction)
+        case bringIntoSight(HistoryEntry.ID)
+        case nothing
+    }
+
+    /// `shown` are the entries the search and the filters let through, `seen` the one whose question
+    /// is on screen.
+    static func answer(_ id: HistoryEntry.ID?, in all: [HistoryEntry], shown: [HistoryEntry], seen: HistoryEntry.ID?) -> Answer {
+        guard let id, let question = asked(id, in: all) else { return .nothing }
+        guard seen == id, shown.contains(where: { $0.id == id }) else { return .bringIntoSight(id) }
+        return .restore(computer: question.computer, checkpoint: question.checkpoint, question.revert)
+    }
+}
+
+// MARK: - Stepping through checkpoints
+
+/// The checkpoints of every computer on Overview, stepped through from the keyboard by time.
+enum OverviewCheckpointStep {
+    struct Stop: Equatable {
+        let computer: UInt64
+        let checkpoint: UInt64
+        let ns: Int64
+
+        fileprivate var order: (Int64, UInt64, UInt64) { (ns, checkpoint, computer) }
+    }
+
+    /// The stop `delta` after `current`, or before it, held at both ends. With no current stop it
+    /// is the first or the last; from one that is gone, the nearest on that side of its moment.
+    static func next(from current: Stop?, delta: Int, in stops: [Stop]) -> Stop? {
+        let stops = stops.sorted { $0.order < $1.order }
+        guard let current else { return delta > 0 ? stops.first : stops.last }
+        if let at = stops.firstIndex(where: { $0.computer == current.computer && $0.checkpoint == current.checkpoint }) {
+            return stops[min(max(at + delta, 0), stops.count - 1)]
+        }
+        return delta > 0
+            ? stops.first { $0.order > current.order } ?? stops.last
+            : stops.last { $0.order < current.order } ?? stops.first
+    }
+
+    /// The entry of the history shown in which this checkpoint was taken. Later restores to it name
+    /// it too, and an earlier history may hold a checkpoint of the same number.
+    static func entry(for stop: Stop, in history: [HistoryEntry], current: String?) -> HistoryEntry? {
+        history.first {
+            $0.category == .checkpoint && $0.computer == stop.computer
+                && HistoryRowOpen.matchesHistory($0, current: current) && HistoryRowOpen.checkpointId(of: $0) == stop.checkpoint
         }
     }
 }
@@ -497,7 +576,7 @@ private struct OverviewHistoryHeaderBar: View {
     private var foldedSummary: String? {
         guard let last = latestEntry else { return nil }
         let timeStr: String = if let t = last.time {
-            WorkbenchFormat.clock(ns: TimelineTime.ns(t))
+            WorkbenchFormat.moment(ns: TimelineTime.ns(t))
         } else {
             "recent"
         }
@@ -792,7 +871,7 @@ struct HistoryFilterComputer: Identifiable, Hashable {
 extension RavineStore {
     /// The name History gives a computer, one dropped too.
     func historyName(_ id: UInt64) -> String {
-        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)"
+        computerName(id) ?? "Computer #\(id)"
     }
 
     /// The computers History can be narrowed to: those there are, in the order of their tabs,
@@ -806,8 +885,7 @@ extension RavineStore {
         var gone = Set(observedComputerNames.keys)
         gone.formUnion(historyEntries.compactMap(\.computer))
         list += gone.filter { byId[$0] == nil && !listed.contains($0) }.sorted().map { id in
-            HistoryFilterComputer(
-                id: id, name: observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)", state: nil)
+            HistoryFilterComputer(id: id, name: historyName(id), state: nil)
         }
         return list
     }

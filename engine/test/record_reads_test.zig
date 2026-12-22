@@ -767,7 +767,7 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
     try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 20_000, 0, 64 << 20, null, "");
     var counting: Counting = .{ .child = gpa };
     const running = try support.Running.start(counting.allocator(), .{ .data = b.tmp.path(), .driver = b.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer running.stop(counting.allocator()) catch |err| std.debug.print("stop: {t}\n", .{err});
+    defer running.stop(counting.allocator()) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const reads = try client.ReadClient.open(gpa, b.tmp.path(), .{});
     defer reads.close();
     const id: api.ComputerId = @fromBackingInt(1);
@@ -825,7 +825,7 @@ test "B15: record.opinions reads opinions.jsonl across pages, respects after_lin
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(testing.allocator) catch {};
+    defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
 
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();
@@ -968,7 +968,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
     var history: api.HistoryId = undefined;
     {
         const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-        defer r.stop(testing.allocator) catch {};
+        defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
         const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } };
@@ -1011,7 +1011,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
     }
 
     const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(testing.allocator) catch {};
+    defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();
 
@@ -1068,7 +1068,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     // 1. Create c1, take cp1, fork c2 at cp1.
     {
         const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-        defer r.stop(testing.allocator) catch {};
+        defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
         _ = try c.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
@@ -1091,7 +1091,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/shared.txt\",\"size\":10}");
     {
         const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-        defer r.stop(testing.allocator) catch {};
+        defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
         _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
@@ -1102,7 +1102,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/branch-a.txt\",\"size\":11}");
     {
         const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-        defer r.stop(testing.allocator) catch {};
+        defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
         _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
@@ -1117,7 +1117,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     try appendFileChange(tmp.path(), history, fork_id, "{\"op\":\"create\",\"path\":\"/fork-only.txt\",\"size\":33}");
 
     const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
-    defer r.stop(testing.allocator) catch {};
+    defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();
     _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
@@ -1216,7 +1216,7 @@ test "B18a: checkpoints.list returns real before_restore and before_drop trigger
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(testing.allocator) catch {};
+    defer r.stop(testing.allocator) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();
 

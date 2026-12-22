@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("engine").api;
 const sys = @import("sys.zig");
+const crc32c = @import("crc32c.zig");
 const c = std.c;
 
 pub const Fd = sys.Fd;
@@ -107,6 +108,15 @@ pub fn listen(path: []const u8) ListenError!Fd {
 }
 
 pub fn connect(path: []const u8) ConnectError!Fd {
+    return connectWithin(path, connect_wait_ms);
+}
+
+/// How long a listener with no room in its queue is waited for: one that takes no connection is
+/// not reached. A Mac says so at once.
+const connect_wait_ms = 10_000;
+
+/// `connect`, which waits `wait_ms` at the most.
+pub fn connectWithin(path: []const u8, wait_ms: u32) ConnectError!Fd {
     const addr = try sockaddrOf(path);
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.EngineUnreachable;
@@ -114,13 +124,19 @@ pub fn connect(path: []const u8) ConnectError!Fd {
     cloexec(fd);
     noSigpipe(fd);
     makeRoom(fd, connection_room);
+    const deadline = Deadline.afterMs(wait_ms) catch return error.EngineUnreachable;
     while (true) {
+        // A signal cuts the wait short: it goes on for the time left.
+        const left_ms = deadline.remainingMs() catch return error.EngineUnreachable;
+        if (left_ms == 0) return error.EngineUnreachable;
+        setTimeouts(fd, @intCast(left_ms));
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) break;
         switch (c.errno(@as(c_int, -1))) {
             .INTR => continue,
             else => return error.EngineUnreachable,
         }
     }
+    setTimeouts(fd, 0);
     return fd;
 }
 
@@ -128,8 +144,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
 pub const Started = struct { fd: Fd, pending: bool };
 
 /// Starts a connection to `path` on a socket that never waits, from before its `connect`: a
-/// listener whose queue is full leaves it `pending`, and the caller waits for it to be writable
-/// within its own time and reads how it ended with `connectEnded`.
+/// listener whose queue is full leaves it `pending`, not connected. `connectWithin` waits for one.
 pub fn connectStarted(path: []const u8) ConnectError!Started {
     const addr = try sockaddrOf(path);
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
@@ -149,14 +164,6 @@ pub fn connectStarted(path: []const u8) ConnectError!Started {
             else => return error.EngineUnreachable,
         }
     }
-}
-
-/// Whether a pending connection of `connectStarted`, now writable, was made.
-pub fn connectEnded(fd: Fd) bool {
-    var err: c_int = 0;
-    var len: c.socklen_t = @sizeOf(c_int);
-    if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &len) != 0) return false;
-    return err == 0;
 }
 
 pub const AcceptError = error{
@@ -443,7 +450,7 @@ pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
         error.RecvFailed => return .bad,
     };
     if (n != body.len) return .bad;
-    api.checkFrame(header, body) catch |err| switch (api.frameVerdict(err)) {
+    api.checkFrameSum(header, body.len, crc32c.of(body)) catch |err| switch (api.frameVerdict(err)) {
         .close => return .bad,
         .refuse => |code| return .{ .refuse = code },
     };
@@ -519,7 +526,7 @@ pub fn encodeRawVersioned(buf: *FrameBuf, version: u16, kind: api.Kind, session:
         .version = version,
         .kind = kind,
         .body_size = @intCast(body_len),
-        .body_crc = api.crc32c(body),
+        .body_crc = crc32c.of(body),
         .session = session,
         .number = number,
         .nonce = nonce.*,
@@ -787,4 +794,79 @@ test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot 
     try std.testing.expectError(error.PathTooLong, helperSocketPath(&buf, &dir, 1));
     try std.testing.expectError(error.BadPath, helperSocketPath(&buf, "/data\x00/x", 1));
     try std.testing.expect(path_len_max >= helper_path_max);
+}
+
+test "a listener that takes no connection and whose queue is full holds a connect no longer than its time" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/s", .{td.path()});
+    const listener = try listen(path);
+    defer close(listener);
+    var held: [256]Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| close(fd);
+    while (n < held.len) : (n += 1) {
+        const started = connectStarted(path) catch break;
+        held[n] = started.fd;
+        if (started.pending) {
+            n += 1;
+            break;
+        }
+    }
+    try std.testing.expect(n < held.len);
+    try std.testing.expectError(error.EngineUnreachable, connectWithin(path, 100));
+    // Once there is room, a connection is made, and what it then waits for is its owner's to say.
+    const taken = (try acceptNext(listener)).?;
+    defer close(taken);
+    const fd = try connectWithin(path, 20_000);
+    defer close(fd);
+    var left: c.timeval = undefined;
+    var len: c.socklen_t = @sizeOf(c.timeval);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, @ptrCast(&left), &len));
+    try std.testing.expectEqual(@as(i64, 0), @as(i64, left.sec) + left.usec);
+}
+
+test "a connect that signals keep cutting short ends once its time passed" {
+    // Only Linux waits for room in a listener's queue.
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/s", .{td.path()});
+    const listener = try listen(path);
+    defer close(listener);
+    var held: [256]Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| close(fd);
+    while (true) {
+        const started = try connectStarted(path);
+        held[n] = started.fd;
+        n += 1;
+        if (started.pending) break;
+    }
+    const Signals = struct {
+        extern "c" fn pthread_self() c.pthread_t;
+        extern "c" fn pthread_kill(thread: c.pthread_t, sig: c_int) c_int;
+        var over: std.atomic.Value(bool) = .init(false);
+
+        fn taken(_: std.posix.SIG) callconv(.c) void {}
+        /// Until the connect ended, or for far longer than its time.
+        fn send(to: c.pthread_t) void {
+            for (0..1000) |_| {
+                if (over.load(.acquire)) return;
+                _ = pthread_kill(to, @backingInt(std.posix.SIG.USR1));
+                _ = c.poll(&.{}, 0, 10);
+            }
+        }
+    };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.USR1, &.{ .handler = .{ .handler = Signals.taken }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old);
+    defer std.posix.sigaction(.USR1, &old, null);
+    const signals = try std.Thread.spawn(.{}, Signals.send, .{Signals.pthread_self()});
+    defer signals.join();
+    defer Signals.over.store(true, .release);
+    const deadline = try Deadline.afterMs(5_000);
+    try std.testing.expectError(error.EngineUnreachable, connectWithin(path, 200));
+    try std.testing.expect(!deadline.expired());
 }

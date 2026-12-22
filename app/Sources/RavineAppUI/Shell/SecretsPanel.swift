@@ -255,7 +255,7 @@ struct SecretsDockContent: View {
                                     .tint(palette.ink)
                                     .focused($hostsFieldFocused)
                                     .onSubmit { commitHostDraft() }
-                                    .onKeyPress(.delete) {
+                                    .onKeyPress(.delete, phases: .down) { _ in
                                         if hostDraft.isEmpty, !hosts.isEmpty {
                                             hosts.removeLast()
                                             return .handled
@@ -318,6 +318,14 @@ struct SecretsDockContent: View {
                             }
                             .fixedSize()
                             .help("Never shown again")
+                    }
+                }
+                if secretHandle.refusesLines {
+                    formRow("") {
+                        Text(DesignCopy.Hosts.secretLines)
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.carmine)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

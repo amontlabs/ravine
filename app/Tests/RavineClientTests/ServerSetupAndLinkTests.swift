@@ -12,6 +12,9 @@ import Testing
         return dir
     }
 
+    /// How a Linux binary begins.
+    private static let elf = Data([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0])
+
     private static func writeExecutable(_ url: URL, contents: String) throws {
         try Data(contents.utf8).write(to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
@@ -250,6 +253,161 @@ import Testing
         #expect(older.installedProtocol == 8)
         #expect(older.installedRavinePath == "/home/me/.local/bin/ravine")
         #expect(older.serviceActive && older.libDirExists)
+    }
+
+    /// The engine a server runs is the one its service starts, whatever `ravine` is first in the
+    /// path: the version of that one decides, and an install is no update when nothing tells it.
+    /// The fake `ssh` runs the script it is given, by the shell Ubuntu has as `sh`, on a server whose `systemctl` is in `bin`.
+    @Test func aServersVersionIsThatOfTheEngineItsServiceStarts() throws {
+        let root = try Self.makeTempDir("ravine-served")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = root.appendingPathComponent("home me/lib/ravine/9")
+        let bin = root.appendingPathComponent("bin"), ssh = root.appendingPathComponent("ssh")
+        for dir in [release, bin] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Self.elf.write(to: release.appendingPathComponent("ravine-engine"))
+        try Self.writeExecutable(ssh, contents: """
+            #!/bin/sh
+            script=$(cat)
+            case "$script" in
+              *RAVINE_SERVED_BEGIN*) printf 'Welcome to devbox\\n'; printf '%s\\n' "$script" | PATH="\(bin.path):$PATH" /bin/dash -s; exit ;;
+            esac
+            printf 'RAVINE_CHECK_BEGIN\\n'
+            printf 'os=Linux\\narch=x86_64\\ndistro=Ubuntu 26.04\\nhome=/home/me\\ndata_dir=/d\\n'
+            printf 'kvm_state=ok\\ncow_state=ok\\ncow_detail=XFS\\nlinger_state=%s\\n' "$(cat '\(root.path)/linger')"
+            printf 'ravine_path=/home/me/.local/bin/ravine\\nravine_version=%s\\nservice_active=%s\\nlib_exists=yes\\n' "$(cat '\(root.path)/in-path')" "$(cat '\(root.path)/active')"
+            printf 'RAVINE_CHECK_END\\n'
+            """)
+        func check(inPath: String, service: String?, active: Bool = true, linger: Bool = true) throws -> ServerCheckResult {
+            try Data((linger ? "on" : "off").utf8).write(to: root.appendingPathComponent("linger"))
+            try Data((active ? "yes" : "no").utf8).write(to: root.appendingPathComponent("active"))
+            try Data(inPath.utf8).write(to: root.appendingPathComponent("in-path"))
+            try Self.writeExecutable(release.appendingPathComponent("ravine"), contents: "#!/bin/sh\necho '\(service ?? "")'\n")
+            try Self.writeExecutable(bin.appendingPathComponent("systemctl"), contents: service == nil
+                ? "#!/bin/sh\nexit 1\n"
+                : "#!/bin/sh\necho '{ path=\(release.path)/ravine-engine ; argv[]=\(release.path)/ravine-engine --driver helper ; ignore_errors=no ; pid=7 }'\n")
+            return try checkServer(sshTarget: "me@gpu-box", localVersion: "0.2.0", sshPath: ssh.path)
+        }
+        let older = "ravine 0.1.4, protocol 8", same = "ravine 0.2.0, protocol 9"
+        for (service, outcome, version) in [
+            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled, "0.3.0"),
+            ("ravine 0.10.0, protocol 9", .newerInstalled, "0.10.0"),
+            (same, .installed, "0.2.0"),
+            ("ravine 0.2.0-beta.2, protocol 9", .olderInstalled, "0.2.0-beta.2"),
+            (older, .olderInstalled, "0.1.4"),
+        ] {
+            let found = try check(inPath: older, service: service)
+            #expect(found.outcome == outcome && found.installedVersion == version && found.tellsRunningEngine, "\(service)")
+        }
+        // A service whose `ravine` is not in the path is seen all the same.
+        for (service, outcome, version) in [
+            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled, "0.3.0"),
+            (same, .installed, "0.2.0"), (older, .olderInstalled, "0.1.4"),
+        ] {
+            let found = try check(inPath: "", service: service)
+            #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesRunningEngine, "\(service)")
+        }
+        // Where its `ravine` is comes with it, also at a path no connection can name.
+        #expect(try ServedEngine.read(sshTarget: "me@gpu-box", sshPath: ssh.path)?.ravinePath?
+            .hasSuffix("/home me/lib/ravine/9/ravine") == true)
+        #expect(try check(inPath: "", service: nil).hidesRunningEngine)
+        // So is one that is stopped, or waits for its restart. One that tells nothing refuses nothing then:
+        // an install that failed leaves such a service behind.
+        for (service, outcome) in [
+            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled), (same, .installed), (older, .olderInstalled),
+            (nil, .ready), ("gibberish", .ready),
+        ] {
+            let found = try check(inPath: "", service: service, active: false)
+            #expect(found.outcome == outcome && !found.hidesRunningEngine, "\(service ?? "none")")
+        }
+        // The release in the path is replaced as well: none of the two is ever set back.
+        #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
+        #expect(try check(inPath: same, service: older).outcome == .olderInstalled)
+        // An older engine that needs root first is said to, with the command, though this Mac's release
+        // is the one in the path.
+        let rootless = try check(inPath: same, service: older, linger: false)
+        #expect(rootless.outcome == .rootNeeded && rootless.installedVersion == "0.1.4" && rootless.runsOlder(than: "0.2.0"))
+        #expect(rootless.rootCommand?.contains("loginctl enable-linger") == true)
+        // No service, or one whose program says no version.
+        for service in [nil, "", "ravine $(evil), protocol 9", "gibberish"] {
+            let found = try check(inPath: older, service: service)
+            #expect(found.outcome == .olderInstalled && !found.tellsRunningEngine, "\(service ?? "none")")
+        }
+    }
+
+    /// The engine is the program the service starts, or the one a known starter runs in its place: the
+    /// `ravine` beside another program is of no engine, a path elsewhere can be an argument, and a
+    /// script named as the engine can start any. Then nothing tells the release.
+    @Test func onlyRavineEngineItselfTellsWhichReleaseAServiceStarts() throws {
+        let root = try Self.makeTempDir("ravine-wrapped")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func folder(_ name: String, ravine version: String) throws -> String {
+            let dir = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Self.writeExecutable(dir.appendingPathComponent("ravine"), contents: "#!/bin/sh\necho 'ravine \(version), protocol 9'\n")
+            try Self.elf.write(to: dir.appendingPathComponent("ravine-engine"))
+            return dir.path
+        }
+        let opt = try folder("opt", ravine: "0.3.0"), usr = try folder("usr", ravine: "0.1.4"), old = try folder("old", ravine: "0.1.0")
+        // A link leads to the engine: the `ravine` beside the link can be of another release.
+        try FileManager.default.removeItem(atPath: usr + "/ravine-engine")
+        try FileManager.default.createSymbolicLink(atPath: usr + "/ravine-engine", withDestinationPath: opt + "/ravine-engine")
+        let bin = root.appendingPathComponent("bin"), ssh = root.appendingPathComponent("ssh")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Self.writeExecutable(ssh, contents: "#!/bin/sh\nPATH=\"\(bin.path):$PATH\" exec /bin/dash -s\n")
+        func started(_ commands: [String]) throws -> String? {
+            let lines = commands.map { command in
+                "{ path=\(command.prefix { $0 != " " }) ; argv[]=\(command) ; ignore_errors=no ; start_time=[n/a] ; pid=7 }"
+            }
+            try Data(lines.joined(separator: "\n").appending("\n").utf8).write(to: root.appendingPathComponent("unit"))
+            try Self.writeExecutable(bin.appendingPathComponent("systemctl"), contents: "#!/bin/sh\ncat '\(root.path)/unit'\n")
+            return try ServedEngine.read(sshTarget: "me@gpu-box", sshPath: ssh.path)?.version
+        }
+        for command in [
+            "\(opt)/ravine-engine --driver helper --helper \(old)/ravine-helper",
+            "\(usr)/nice -n 5 \(opt)/ravine-engine --data /d",
+            "\(usr)/env A=\(old)/ravine-engine \(opt)/ravine-engine",
+            "\(usr)/systemd-run --scope \(opt)/ravine-engine",
+            "\(usr)/systemd-run --user -p MemoryMax=2G --unit x --nice=5 -- \(opt)/ravine-engine --data /d",
+            "\(usr)/sudo -n -u me A=1 \(opt)/ravine-engine", "\(usr)/sudo -u me nice -n 5 \(opt)/ravine-engine",
+            "\(usr)/sh -c exec \(opt)/ravine-engine --data $HOME/d", "\(usr)/sh -c exec nice \(opt)/ravine-engine",
+            "\(usr)/ravine-engine --data /d",
+        ] {
+            #expect(try started([command]) == "0.3.0", "\(command)")
+        }
+        let script = try folder("script", ravine: "0.1.4")
+        try Self.writeExecutable(URL(fileURLWithPath: script + "/ravine-engine"), contents: "#!/bin/sh\nexec \(opt)/ravine-engine\n")
+        for commands in [
+            ["\(script)/ravine-engine"], ["\(usr)/podman run --rm ravine:0.3 \(old)/ravine-engine"],
+            ["\(usr)/start --fallback \(old)/ravine-engine"],
+            ["\(usr)/sh -c [ -x \(old)/ravine-engine ] && exec \(opt)/run"],
+            ["\(usr)/sh -c exec \(opt)/run --fallback \(old)/ravine-engine"], ["\(usr)/sh -c \(old)/ravine-engine"],
+            ["\(usr)/sh -c exec \(old)/ravine-engine ; exec \(opt)/run"],
+            ["\(usr)/nice -5 start \(old)/ravine-engine"], ["\(usr)/env start \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -M box \(old)/ravine-engine"], ["\(usr)/sudo -R /srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --user -Mbox \(old)/ravine-engine"], ["\(usr)/systemd-run -Hbox \(old)/ravine-engine"],
+            ["\(usr)/sudo -hbox \(old)/ravine-engine"], ["\(usr)/sudo -R/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -p RootDirectory=/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run -pRootImage=/srv.raw \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --property=RootDirectory=/srv \(old)/ravine-engine"],
+            ["\(usr)/systemd-run --property RootImage=/srv.raw \(old)/ravine-engine"],
+            ["\(usr)/start-ravine"], ["\(usr)/nice -n 5 ravine-engine"], ["\(usr)/sh -c \(opt)/run"], [],
+            ["\(usr)/sh -c \(opt)/ravine-engine || \(old)/ravine-engine"], ["\(opt)/ravine-engine", "\(old)/ravine-engine"],
+        ] {
+            #expect(try started(commands) == nil, "\(commands)")
+        }
+    }
+
+    /// A server that stops answering, or never stops, does not hold the check of the engine it runs.
+    @Test func aServerThatDoesNotAnswerWhichEngineItRunsEndsTheCheck() throws {
+        let root = try Self.makeTempDir("ravine-served-late")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ssh = root.appendingPathComponent("ssh")
+        for (body, limit) in [("exit 255", 30), ("exec sleep 60", 1), ("exec yes", 30)] {
+            try Self.writeExecutable(ssh, contents: "#!/bin/sh\n\(body)\n")
+            #expect(throws: RavineError.self, "\(body)") {
+                try ServedEngine.read(sshTarget: "me@gpu-box", sshPath: ssh.path, limit: .seconds(limit))
+            }
+        }
     }
 
     @Test func serverInstallReportsProgressAndDecodesOkHashMismatchAndStartFailure() throws {

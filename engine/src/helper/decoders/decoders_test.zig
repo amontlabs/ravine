@@ -698,6 +698,58 @@ test "a Google call or result whose id or name was cut says so" {
     try testing.expect(std.mem.find(u8, out.items, "cut=") == null);
 }
 
+test "a Google request in snake case gives what it gives in camel case" {
+    const camel = "{\"contents\":[{\"parts\":[{\"functionResponse\":{\"id\":\"i\",\"name\":\"f\",\"response\":{\"a\":1}}},{\"functionResponse\":{\"name\":\"g\",\"response\":{}}}]}]," ++
+        "\"generationConfig\":{\"maxOutputTokens\":64,\"thinkingConfig\":{\"thinkingBudget\":32,\"thinkingLevel\":\"low\"}}}";
+    const snake = "{\"contents\":[{\"parts\":[{\"function_response\":{\"id\":\"i\",\"name\":\"f\",\"response\":{\"a\":1}}},{\"function_response\":{\"name\":\"g\",\"response\":{}}}]}]," ++
+        "\"generation_config\":{\"max_output_tokens\":64,\"thinking_config\":{\"thinking_budget\":32,\"thinking_level\":\"low\"}}}";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for ([_][]const u8{ camel, snake, "{\"request\":" ++ snake ++ "}" }) |body| {
+        _ = try request(.gemini, body, &out);
+        try testing.expectEqualStrings(
+            \\program.tool_result id=i bytes=7
+            \\program.tool_result id=g bytes=2
+            \\max_output=64
+            \\thinking_budget=32
+            \\effort=low
+            \\program.messages=1
+            \\tools=0
+            \\
+        , out.items);
+    }
+    // A name written twice is said, however it is spelled.
+    _ = try request(.gemini, "{\"generation_config\":{\"max_output_tokens\":1},\"generation_config\":{\"thinking_config\":{},\"thinking_config\":{\"thinking_budget\":1,\"thinking_budget\":2,\"thinking_level\":\"a\",\"thinking_level\":\"b\"}}}", &out);
+    for ([_][]const u8{ "generation_config", "thinking_config", "thinking_budget", "thinking_level" }) |key| {
+        var buf: [40]u8 = undefined;
+        try testing.expect(std.mem.find(u8, out.items, try std.fmt.bufPrint(&buf, "twice={s}\n", .{key})) != null);
+    }
+}
+
+test "a tool call of an Anthropic stream ends wherever its block is, and no other block ends as one" {
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    // Every third block is a call, on both sides of the 64th. `Lines` keeps the input of the
+    // first eight.
+    for (0..140) |i| {
+        const call = i % 3 == 0;
+        if (call) {
+            try stream.print(gpa, "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t{d}\",\"name\":\"f\",\"input\":{{}}}}}}\n\n", .{ i, i });
+            try stream.print(gpa, "data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{}}\"}}}}\n\n", .{i});
+            try want.print(gpa, "tool_call index={d} runs=program kind=tool_use id=t{d} name=f\ntool_input index={d}{s}\n", .{ i, i, i, if (i < 8) " {}" else "" });
+        } else {
+            try stream.print(gpa, "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{i});
+        }
+        try stream.print(gpa, "data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{i});
+    }
+    _ = try replyWhole(.anthropic_messages, .events, stream.items, &out);
+    try testing.expectEqualStrings(want.items, out.items);
+}
+
 test "a shell call of a Responses reply is not told as the program's" {
     const doc = "{\"output\":[{\"type\":\"shell_call\",\"call_id\":\"c1\",\"action\":{}},{\"type\":\"local_shell_call\",\"call_id\":\"c2\"}]}";
     var out: std.ArrayList(u8) = .empty;
@@ -875,4 +927,32 @@ test "a Google part that names a file by an address outside Google's Files has G
         errdefer std.log.err("case {d}: {s}", .{ i, case[0] });
         try expectTools(.gemini, case[0], case[1]);
     }
+}
+
+test "a stream whose last line is [DONE] was read whole" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const first = "data: {\"id\":\"r\",\"model\":\"m\",\"choices\":[]}\n\n";
+    for ([_][]const u8{ "data: [DONE]\n\n", "data: [DONE]\n", "data: [DONE]" }) |end| {
+        errdefer std.log.err("ending in \"{f}\"", .{std.zig.fmtString(end)});
+        const text = try std.mem.concat(gpa, u8, &.{ first, end });
+        defer gpa.free(text);
+        out.clearRetainingCapacity();
+        const r = try replyWhole(.openai_chat, .events, text, &out);
+        try testing.expectEqual(@as(u64, 1), r.documents);
+        try testing.expectEqual(@as(u64, 0), r.unread);
+    }
+    // One cut inside its last document was not, nor one cut inside the mark.
+    for ([_][]const u8{ "data: {\"id\"", "data: [DO" }) |end| {
+        const text = try std.mem.concat(gpa, u8, &.{ first, end });
+        defer gpa.free(text);
+        out.clearRetainingCapacity();
+        try testing.expectEqual(@as(u64, 1), (try replyWhole(.openai_chat, .events, text, &out)).unread);
+    }
+}
+
+test "an address in a list after an object is one the provider fetches, by the key of the list" {
+    const url = "{\"image_url\":[{\"detail\":\"low\"},\"https://example.org/a.png\"]}";
+    try expectTools(.openai_chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
+    try expectTools(.openai_responses, "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":[" ++ url ++ "]}]}", .{ .provider = 1 });
 }

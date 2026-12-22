@@ -39,10 +39,28 @@ import Testing
         (.operationFinished, ["op": op, "outcome": ["kind": "done"], "computer": c])
     }
 
-    static func build(_ list: [(RavineEventKind, [String: Any])], projection: FakeState? = nil) -> [HistoryEntry] {
+    static func build(
+        _ list: [(RavineEventKind, [String: Any])], projection: FakeState? = nil, host: HostID = .local
+    ) -> [HistoryEntry] {
         let records = events(list)
         let p = projection ?? FakeState(history: h, seq: UInt64(records.count))
-        return HistoryBuilder.build(recordItems: [], liveEvents: records, projection: Wire.projection(p), names: [:]).reversed()
+        return HistoryBuilder.build(recordItems: [], liveEvents: records, projection: Wire.projection(p), names: [:], host: host).reversed()
+    }
+
+    /// A rule on the tools a provider runs is not a rule on the provider's host.
+    @Test func aRuleOnToolsNamesTheToolsAndNotTheWholeHost() {
+        func title(_ rule: [String: Any], on host: HostID = .local) -> String? {
+            Self.build([Self.added(1, "web"), (.ruleAdded, ["computer": 1, "rule": RecordWordsTests.rule(rule)["rule"]!])], host: host).last?.title
+        }
+        #expect(title(["action": "deny", "tool": ["kind": "any"]]) == "Added a rule that denies every tool api.example.com runs itself on web")
+        #expect(title(["action": "hold", "tool": ["kind": "equals", "data": "web_search"]])
+            == "Added a rule that holds for your answer the tool web_search api.example.com runs itself on web")
+        #expect(title(["action": "deny", "tool": ["kind": "versioned_prefix", "data": "web_fetch_"]])
+            == "Added a rule that denies the tool web_fetch_… api.example.com runs itself on web")
+        #expect(title(["action": "deny"]) == "Added a rule that denies api.example.com on web")
+        #expect(title(["action": "allow", "method": "GET", "path": "/v1"]) == "Added a rule that allows GET /v1 on api.example.com on web")
+        #expect(title(["action": "allow", "host": "", "service": 11434], on: .remote("devbox"))
+            == "Added a rule that allows all calls of port 11434 on devbox for web")
     }
 
     /// A restore to a later checkpoint is a restore, not a checkpoint taken.

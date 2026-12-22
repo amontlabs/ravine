@@ -1217,7 +1217,7 @@ test "Hello.versions negotiates highest shared version across live clients and f
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
 
     // 1. Default client offering [8, 9] negotiates 9.
     const cl9 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 8, 9 } });
@@ -1353,7 +1353,7 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
     // Boot Engine on the v11 state file: migrates to v12 and keeps everything intact!
     {
         const r = try support.Running.start(gpa, opts);
-        defer r.stop(gpa) catch {};
+        defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
         const cl = try client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0 });
         defer cl.close();
         try testing.expectEqual(saved_history, cl.history());
@@ -1382,7 +1382,7 @@ test "protocol v8 follower stays live without ProtocolViolation across preview p
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
 
     const cl9 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 8, 9 } });
     defer cl9.close();

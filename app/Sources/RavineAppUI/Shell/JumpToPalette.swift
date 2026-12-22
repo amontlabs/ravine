@@ -158,7 +158,7 @@ struct JumpToPalette: View {
     }
 
     private func confirmation(_ asking: DestructiveConfirmation) -> some View {
-        let name = store.projection?.computer(asking.computer)?.name ?? "computer #\(asking.computer)"
+        let name = store.computerName(asking.computer) ?? "computer #\(asking.computer)"
         return VStack(alignment: .leading, spacing: 10) {
             Text(verbatim: "\(asking.kind.title) \(name)?")
                 .font(.ravine(.body, weight: .semibold))
@@ -185,7 +185,7 @@ struct JumpToPalette: View {
     @ViewBuilder
     private func results(_ items: [JumpItem], picked: String?) -> some View {
         if items.isEmpty {
-            let reads = checkpointReads
+            let reads = Self.checkpointReads(in: store)
             Text(Self.nothingMatches(reading: reads.reading, failed: reads.failed))
                 .font(.ravine(.body))
                 .foregroundStyle(palette.ink3)
@@ -303,83 +303,51 @@ struct JumpToPalette: View {
         return span.isValid ? span : nil
     }
 
-    private func receiptSpanItem(for query: String) -> JumpItem? {
-        guard let parsed = Self.parseReceiptSpan(query), let rawFrom = parsed.from else { return nil }
-        let from = min(rawFrom, parsed.to)
-        let to = max(rawFrom, parsed.to)
-        let span = ReceiptSpan(from: from, to: to)
+    /// What two checkpoints named as `#A #B` are: the receipt of one computer, or why there is none.
+    enum NamedReceipt: Equatable {
+        case receipt(FleetComputerSummary, ReceiptSpan)
+        case unmade(ReceiptSpan, why: String)
+    }
 
-        let store = self.store
-        let shell = self.shell
-        let computers = store.fleetSummary.computers
-        // Find the computer whose loaded checkpoints own `to` (preferring active computer if multiple).
-        let activeMatches = store.activeComputerId.flatMap { activeId -> FleetComputerSummary? in
-            guard store.checkpointsByComputer[activeId]?.value?.contains(where: { $0.id == to }) == true else { return nil }
-            return computers.first { $0.id == activeId }
-        }
-        let owner: FleetComputerSummary? = activeMatches ?? computers.first { computer in
+    static func namedReceipt(_ query: String, in store: RavineStore) -> NamedReceipt? {
+        guard let parsed = parseReceiptSpan(query), let first = parsed.from else { return nil }
+        let from = min(first, parsed.to)
+        let to = max(first, parsed.to)
+        let span = ReceiptSpan(from: from, to: to)
+        func holds(_ computer: FleetComputerSummary) -> Bool {
             store.checkpointsByComputer[computer.id]?.value?.contains { $0.id == to } == true
         }
-        guard let owner else {
-            let loadingAny = computers.contains { store.checkpointsByComputer[$0.id]?.value == nil }
-            return JumpItem(
-                id: "receipt-span-missing-\(from)-\(to)",
-                title: span.spanText,
-                section: .receipt,
-                detail: loadingAny ? "reading checkpoints…" : "no checkpoint #\(to)",
-                isDisabled: true
-            ) {}
+        let computers = store.fleetSummary.computers
+        guard let owner = computers.first(where: { $0.id == store.activeComputerId && holds($0) }) ?? computers.first(where: holds)
+        else { return .unmade(span, why: noOwner(of: to, in: store)) }
+        guard ReceiptWay(store: store, computer: owner.id).way(to: to).contains(from) else {
+            return .unmade(span, why: "#\(from) is not on the way to #\(to)")
         }
-        guard isCausalAncestor(from: from, to: to, ownerId: owner.id) else {
+        return .receipt(owner, span)
+    }
+
+    private func receiptSpanItem(for query: String) -> JumpItem? {
+        let store = store
+        let shell = shell
+        switch Self.namedReceipt(query, in: store) {
+        case nil: return nil
+        case .unmade(let span, let why)?:
+            return JumpItem(id: "receipt-span-none", title: span.spanText, section: .receipt, detail: why, isDisabled: true) {}
+        case .receipt(let owner, let span)?:
             return JumpItem(
-                id: "receipt-span-invalid-\(from)-\(to)",
-                title: span.spanText,
-                section: .receipt,
-                detail: "#\(from) is not on the way to #\(to)",
-                isDisabled: true
-            ) {}
-        }
-        return JumpItem(
-            id: "receipt-span-\(owner.id)-\(from)-\(to)",
-            title: span.spanText,
-            section: .receipt,
-            detail: owner.name
-        ) {
-            shell.close(.jumpTo)
-            _ = store.openReceipt(computer: owner.id, span: span)
+                id: "receipt-span-\(owner.id)-\(span.spanText)", title: span.spanText, section: .receipt, detail: owner.name
+            ) {
+                shell.close(.jumpTo)
+                _ = store.openReceipt(computer: owner.id, span: span)
+            }
         }
     }
 
-    private func isCausalAncestor(from: UInt64, to: UInt64, ownerId: UInt64) -> Bool {
-        var currentComp: UInt64? = ownerId
-        var currentCp: UInt64? = to
-        var steps = 0
-        while let cid = currentComp, let cpId = currentCp, steps < 4096 {
-            steps += 1
-            if cpId == from { return true }
-            let cps = store.checkpointsByComputer[cid]?.value ?? []
-            if let cp = cps.first(where: { $0.id == cpId }) {
-                if let parent = cp.parent {
-                    if cps.contains(where: { $0.id == parent }) {
-                        currentCp = parent
-                        continue
-                    }
-                    if let parentComp = store.projection?.computer(cid)?.parentComputer {
-                        currentComp = parentComp
-                        currentCp = parent
-                        continue
-                    }
-                } else if let comp = store.projection?.computer(cid),
-                          let parentComp = comp.parentComputer,
-                          let parentCp = comp.parentCheckpoint {
-                    currentComp = parentComp
-                    currentCp = parentCp
-                    continue
-                }
-            }
-            return false
-        }
-        return false
+    /// Why no computer is found for checkpoint `to`.
+    static func noOwner(of to: UInt64, in store: RavineStore) -> String {
+        let reads = checkpointReads(in: store)
+        if reads.reading > 0 { return "reading checkpoints…" }
+        return reads.failed > 0 ? "checkpoints could not be read" : "no checkpoint #\(to)"
     }
 
     /// Whether every word of `needle` is found in `haystack` with its letters in order, and how
@@ -418,7 +386,7 @@ struct JumpToPalette: View {
         return ([lead] + parts).joined(separator: " ")
     }
 
-    private var checkpointReads: (reading: Int, failed: Int) {
+    static func checkpointReads(in store: RavineStore) -> (reading: Int, failed: Int) {
         var reading = 0
         var failed = 0
         for computer in store.peerComputers {
@@ -427,8 +395,9 @@ struct JumpToPalette: View {
                 reading += 1
             } else if state?.error != nil || state?.unsupportedReason != nil {
                 failed += 1
-            } else if state?.value == nil, !store.connectionState.isConnected {
-                failed += 1
+            } else if state?.value == nil {
+                // Not asked for yet: it is as the palette opens, while there is an engine to ask.
+                if store.connectionState.isConnected { reading += 1 } else { failed += 1 }
             }
         }
         return (reading, failed)
@@ -525,7 +494,7 @@ struct JumpToPalette: View {
                 title: computer.name,
                 section: .computers,
                 computer: computer,
-                detail: "\(computer.state.workbenchTitle) · \(computer.networkMode.rawValue)"
+                detail: "\(computer.state.workbenchWord) · \(computer.networkMode.rawValue)"
             ) {
                 shell.close(.jumpTo)
                 store.openComputer(computer.id)
@@ -543,12 +512,11 @@ struct JumpToPalette: View {
         let limit = searching ? allCheckpoints.count : 6
         for entry in allCheckpoints.prefix(limit) {
             let named = entry.row.label.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
-            let time = WorkbenchFormat.hourMinute(ns: entry.row.createdAtNs)
             out.append(JumpItem(
                 id: "checkpoint-\(entry.computer.id)-\(entry.row.id)",
                 title: "#\(entry.row.id)\(named)",
                 section: .checkpoints,
-                detail: "\(entry.computer.name) · \(time)"
+                detail: Self.checkpointDetail(entry.row, of: entry.computer.name)
             ) {
                 shell.close(.jumpTo)
                 _ = store.openReceipt(computer: entry.computer.id, span: ReceiptSpan(endingAt: entry.row.id))
@@ -566,7 +534,7 @@ struct JumpToPalette: View {
                 isDisabled: !live
             ) {
                 shell.close(.jumpTo)
-                Task { await store.verifyRecord(computer: id) }
+                Task { await store.checkRecord(computer: id) }
             })
             out += actions(on: computer, live: live)
         }
@@ -590,6 +558,11 @@ struct JumpToPalette: View {
             })
         }
         return out
+    }
+
+    /// `web · 14:02`, with the day before the time of one taken on another.
+    static func checkpointDetail(_ row: CheckpointRow, of computer: String, nowNs: Int64 = GrainBenchClock.nowNs()) -> String {
+        "\(computer) · \(WorkbenchFormat.moment(ns: row.createdAtNs, nowNs: nowNs, seconds: false))"
     }
 
     struct ServerGoToSpec: Equatable {
@@ -618,14 +591,14 @@ struct JumpToPalette: View {
                 detail: nil,
                 route: .thisMac),
         ]
-        if !fleet.localSshInclude.isEnabled {
+        if !fleet.isCheckingLocalSsh, !fleet.localSshInclude.isEnabled {
             specs.append(ServerGoToSpec(
                 id: "servers-enable-ssh",
                 title: DesignCopy.Onboarding.enableSsh,
                 detail: DesignCopy.Onboarding.thisMac,
                 route: .thisMac))
         }
-        if fleet.cliLinkState.status != .linked {
+        if !fleet.isCheckingCliLink, fleet.cliLinkState.status != .linked {
             specs.append(ServerGoToSpec(
                 id: "servers-install-cli",
                 title: DesignCopy.Onboarding.installCli,
@@ -681,7 +654,7 @@ struct JumpToPalette: View {
             })
         }
 
-        let canCheckpoint = (computer.state == .running || computer.state == .paused) && live && !held
+        let canCheckpoint = computer.state.canCheckpoint && live && !held
         add(
             "Take checkpoint",
             .createCheckpoint(computer: id),
@@ -766,7 +739,10 @@ struct JumpToPalette: View {
     private func loadCheckpoints() {
         guard store.connectionState.isLive else { return }
         let store = store
-        for computer in store.fleetSummary.computers where store.checkpointsByComputer[computer.id] == nil {
+        for computer in store.fleetSummary.computers {
+            // Not read yet, or not read the last time.
+            let state = store.checkpointsByComputer[computer.id]
+            guard state == nil || state?.error != nil, state?.isLoading != true else { continue }
             Task { await store.loadCheckpoints(computer: computer.id) }
         }
     }

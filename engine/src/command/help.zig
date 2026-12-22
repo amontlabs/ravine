@@ -138,13 +138,13 @@ fn writeRecipeHelp(w: *Writer) Error!void {
         \\  ravine recipe show <name>
         \\  ravine recipe plan <name-or-file.toml> [--arch arm64|x86_64] [--json]
         \\  ravine recipe remove <name>
-        \\  ravine recipe build <name> [--host <host>] [--helper <path>] [--base-disk <path>]
+        \\  ravine recipe build <name> [--server <name>] [--helper <path>] [--base-disk <path>]
         \\                           [--kernel <path>] [--libkrun <path>] [--gvproxy <path>]
         \\  ravine recipe stamp <name> <computer-dir> [--disk-mib N]
         \\
         \\Make a computer from a registered recipe:
         \\
-        \\  ravine computers setup <name> <network_mode> --recipe <recipe> [--host <host>]
+        \\  ravine computers setup <name> <network_mode> --recipe <recipe> [--server <name>]
         \\
         \\Use --data <dir> to choose the data directory. add resolves packages in an isolated
         \\computer, shows the plan (including any unfree packages, build hosts and first-seen
@@ -206,7 +206,7 @@ fn writeRavineHelp(w: *Writer) Error!void {
         \\ravine recipe manages, preflights and builds recipes. Run ravine recipe --help for its actions.
         \\
     );
-    try w.writeAll("\nFlags of every command:\n");
+    try w.writeAll("\nFlags of every action of a group:\n");
     for (&table.global_params) |*p| try writeParamLine(w, p);
     try writeExitCodes(w);
     try w.writeAll(
@@ -378,6 +378,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             if (std.mem.eql(u8, name, "host")) return w.writeAll("--host needs the name of a registered server.");
             try w.print("--{s} takes no value.", .{name});
         },
+        .given_twice => |name| try w.print("--{s}{s} is given more than once.", .{ name, if (std.mem.eql(u8, name, "server")) " (or its alias --host)" else "" }),
         .missing => |p| {
             try writeScope(w, scope);
             try w.writeAll(" needs ");
@@ -462,7 +463,10 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             try writeWord(w, scope, path);
             try w.writeAll(" does not exist.");
         },
-        .path_too_long => try w.print("--dest-path, made absolute, is longer than {d} bytes.", .{api.Path.capacity}),
+        .path_too_long => |p| {
+            try writeParamName(w, p);
+            try w.print(", made absolute, is longer than {d} bytes.", .{api.Path.capacity});
+        },
         .proxy_usage => try w.writeAll("ravine proxy takes one computer id: ravine proxy <computer> [--server <name> | --host <name>] [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Ravine entry."),
         .ssh_install_usage => try w.writeAll("ravine ssh-install takes optional flags: ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]."),
         .bad_host => |given| {
@@ -473,9 +477,9 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .host_conflict => try w.writeAll("The command line names two servers. An action is carried out on one: the server --server (or --host) names, or the one its computers are named with, as api.devbox."),
         .relay_usage => try w.writeAll("ravine engine relay takes only the data directory: ravine engine relay [--data <dir>]. ssh runs it on a server, for a ravine on another machine."),
         .proxy_vm_usage => try w.writeAll("ravine proxy-vm takes one computer id: ravine proxy-vm <computer> [--data <dir>]. ssh runs it on a server, for the ravine proxy of another machine."),
-        .host_usage => try w.writeAll("ravine server (alias: ravine host) takes one of: check <ssh-target> [--remote-data <dir>] [--ssh-path <path>], setup <name> <ssh-target> --bundle <dir> [--remote-data <dir>] [--ssh-path <path>], update <name> --bundle <dir> [--ssh-path <path>], uninstall <name> [--ssh-path <path>], uninstall --local [--remote-data <dir>], add <name> <ssh-target> [--remote-data <dir>] [--remote-ravine <path>], list, remove <name>, status [<name>], sync-ssh [<name>], sign-key, authorize-key; each with or without --data <dir>."),
+        .host_usage => try w.writeAll("ravine server (alias: ravine host) takes one of: check <ssh-target> [--remote-data <dir>] [--ssh-path <path>], setup <name> <ssh-target> --bundle <dir> [--remote-data <dir>] [--ssh-path <path>], update <name> --bundle <dir> [--ssh-path <path>], uninstall <name> [--ssh-path <path>], uninstall --local [--remote-data <dir>], add <name> <ssh-target> [--remote-data <dir>] [--remote-ravine <path>], list, remove <name>, status [<name>], sync-ssh [<name>], sign-key, authorize-key; each with or without --data <dir>. They print plain text: none takes --json."),
         .ssh_entries_usage => try w.writeAll("ravine ssh-entries takes only the data directory: ravine ssh-entries [--data <dir>]. ssh runs it on a server, for the ravine server sync-ssh of another machine."),
-        .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--server <name>], ravine store grow <size-gib> [--server <name>] (alias --host); each with or without --data <dir>."),
+        .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--server <name>], ravine store grow <size-gib> [--server <name>] (alias --host); each with or without --data <dir>. They print plain text: neither takes --json."),
         .recipe_usage => try w.writeAll("Wrong arguments for ravine recipe."),
     }
 }

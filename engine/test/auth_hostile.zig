@@ -895,7 +895,7 @@ test "who a peer is, is read once it first registers or calls: never for a conne
     const ops: sys.Sys = .{ .ctx = support.no_flush_sys.ctx, .vtable = &vtable };
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
-    defer r.stop(gpa) catch |err| std.debug.print("stop: {t}\n", .{err});
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     {
         const reads = try client_mod.ReadClient.open(gpa, tmp.path(), .{});
         defer reads.close();

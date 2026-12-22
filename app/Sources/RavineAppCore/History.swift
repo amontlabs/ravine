@@ -153,11 +153,12 @@ public enum HistoryBuilder {
     /// `names` holds the name of every computer seen in this history, dropped ones too.
     /// Entries come newest first: the shown history's in the engine's order, and before them,
     /// oldest at the end, what the record holds of earlier histories, by time.
+    /// The computers are of `host`, which the entries name where they speak of its ports or files.
     /// `completeComputers` are those whose record was read whole: every event naming them is in
     /// `recordItems`.
     public static func build(
         recordItems: [Item], liveEvents: [EventRecord], projection: RavineProjection?, names: [UInt64: String],
-        completeComputers: Set<UInt64> = []
+        completeComputers: Set<UInt64> = [], host: HostID = .local
     ) -> [HistoryEntry] {
         let current = projection?.history
         var seen = Set<String>()
@@ -188,12 +189,12 @@ public enum HistoryBuilder {
             groups[g, default: []].append(item)
         }
         for g in groupOrder {
-            var walk = Walk(projection: nil, names: [:])
+            var walk = Walk(projection: nil, names: [:], host: host)
             for item in groups[g] ?? [] {
                 if let e = walk.entry(for: item) { entries.append(e) }
             }
         }
-        var walk = Walk(projection: projection, names: names)
+        var walk = Walk(projection: projection, names: names, host: host)
         var previous: UInt64?
         for item in mine {
             // Events are missing before this one: what was known of a computer whose record is
@@ -208,19 +209,16 @@ public enum HistoryBuilder {
     /// Walks one history's events oldest first, keeping what an entry's text and revert need.
     struct Walk {
         let projection: RavineProjection?
+        let host: HostID
         var names: [UInt64: String]
         var secretNames: [UInt64: String] = [:]
         var modes: [UInt64: NetworkMode] = [:]
         var states: [UInt64: ComputerState] = [:]
         var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
 
-        /// `port 3000` or `ports 5170–5180`.
-        static func portsText(_ r: PortRange) -> String {
-            r.first == r.last ? "port \(r.first)" : "ports \(r.first)–\(r.last)"
-        }
-
-        init(projection: RavineProjection?, names: [UInt64: String]) {
+        init(projection: RavineProjection?, names: [UInt64: String], host: HostID) {
             self.projection = projection
+            self.host = host
             self.names = names
             for s in projection?.secrets ?? [] { secretNames[s.id] = s.name }
         }
@@ -231,7 +229,7 @@ public enum HistoryBuilder {
             modes = modes.filter { keep.contains($0.key) }
         }
 
-        func name(_ c: UInt64) -> String { names[c] ?? "computer \(c)" }
+        func name(_ c: UInt64) -> String { names[c] ?? "computer #\(c)" }
         func secretName(_ s: UInt64) -> String { secretNames[s] ?? "secret \(s)" }
 
         /// The computer as shown now, when it can take a call: no operation holds it and it is
@@ -346,23 +344,18 @@ public enum HistoryBuilder {
             case .serviceGranted(let c, let grant):
                 let still = projection?.computer(c)?.services.contains(grant) ?? false
                 return make(
-                    .boundary, c, "Let \(name(c)) reach port \(grant.port) on this Mac, as \(grant.name)",
+                    .boundary, c, "Let \(name(c)) reach port \(grant.port) on \(host.placed("this Mac")), as \(grant.name)",
                     still ? revert(.revokeService(computer: c, port: grant.port)) : nil)
             case .serviceRevoked(let c, let port):
-                return make(.boundary, c, "Took back port \(port) of this Mac from \(name(c))")
-            case .ruleAdded(let row) where row.rule.isServiceRule:
-                let r = row.rule
-                let what = ServiceRuleText.callsPhrase(r)
-                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(what) of port \(r.service) on this Mac for \(name(row.computer))")
+                return make(.boundary, c, "Took back port \(port) of \(host.placed("this Mac")) from \(name(c))")
             case .portGranted(let range):
-                return make(.boundary, range.computer, "Pre-granted \(Self.portsText(range)) of \(name(range.computer))")
+                return make(.boundary, range.computer, "Pre-granted \(range.text) of \(name(range.computer))")
             case .portRevoked(let range):
-                return make(.boundary, range.computer, "Removed the pre-grant of \(Self.portsText(range)) of \(name(range.computer))")
+                return make(.boundary, range.computer, "Removed the pre-grant of \(range.text) of \(name(range.computer))")
             case .ruleAdded(let row):
-                let r = row.rule
-                let what = [r.method, r.path].filter { !$0.isEmpty }.joined(separator: " ")
-                let named = what.isEmpty ? r.host : "\(what) on \(r.host)"
-                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(named) on \(name(row.computer))")
+                // The port is not on the computer, but on its host.
+                let of = row.rule.isServiceRule ? "for" : "on"
+                return make(.boundary, row.computer, "Added a rule that \(row.rule.action.verb) \(row.rule.matched(on: host)) \(of) \(name(row.computer))")
             case .ruleRemoved(let c, let id):
                 return make(.boundary, c, "Removed rule \(id) of \(name(c))")
             case .askUnlisted(let c, let on):
@@ -370,10 +363,10 @@ public enum HistoryBuilder {
             case .askLine(let row) where row.isServiceCall:
                 switch row.status {
                 case .held where row.copies == 1:
-                    return make(.boundary, row.computer, "Held a call to port \(row.service) on this Mac for \(name(row.computer)) for your answer")
+                    return make(.boundary, row.computer, "Held a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for a call to port \(row.service) on this Mac for \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(answer.title) for a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }
@@ -382,10 +375,15 @@ public enum HistoryBuilder {
                 // copies a burst adds and the steps between are not.
                 switch row.status {
                 case .held where row.copies == 1:
-                    return make(.boundary, row.computer, "Held a request to \(row.host) on \(name(row.computer)) for your answer")
+                    return make(.boundary, row.computer, "Held a request to \(row.destination) on \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for \(row.host) on \(name(row.computer))")
+                    // An answer that adds a rule is about the host, whatever port was asked for.
+                    let place = switch answer {
+                    case .allowAndAdd, .alwaysDeny: row.host
+                    case .allowOnce, .deny: row.destination
+                    }
+                    return make(.boundary, row.computer, "\(answer.title) for \(place) on \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }
@@ -396,7 +394,7 @@ public enum HistoryBuilder {
             case .filesImported(let e):
                 let dest = "~/\(e.spec.dest)"
                 switch e.outcome {
-                case .done: return make(.lifecycle, e.computer, "Copied from your Mac into \(name(e.computer)) at \(dest)")
+                case .done: return make(.lifecycle, e.computer, "Copied from \(host.placed("your Mac")) into \(name(e.computer)) at \(dest)")
                 case .failed(.outcomeUnknown): return make(.lifecycle, e.computer, "Copy into \(name(e.computer)) at \(dest) not known to be in place")
                 case .failed: return make(.lifecycle, e.computer, "Copy into \(name(e.computer)) at \(dest) placed nothing")
                 }

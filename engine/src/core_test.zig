@@ -998,6 +998,154 @@ test "a saved state and its log replay to the same state, over the slots of olde
     try testing.expectError(error.LogDamaged, codec.replay(.none, back, save2, &wrong_number));
 }
 
+test "a report an older build logged and this one takes as nothing new replays, numbered as it was" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try testing.allocator.dupe(u8, try codec.encodeState(h.state, 1, saved_buf));
+    defer testing.allocator.free(save);
+
+    // Builds up to 0.1.0-preview.1 logged a request told again at the same awake time, and one
+    // told to a full ask, as inputs of their own; this one changes nothing on either. An answer
+    // to an effect they asked again and this one ended finds nothing of it.
+    const told = try heldOf(m.base, gen, 1, "api.example.com", 0, 1);
+    const late: input.Raw = .{ .driver = .{ .op = ids.make(ids.OperationId, h.state.next.operation - 1), .effect = ids.make(ids.EffectId, h.state.next.effect - 1), .outcome = .ok } };
+    var log: Log = .{};
+    try log.write(&h, 1, told);
+    for ([_]input.Raw{ told, late }) |again| {
+        const before = h.digest();
+        const number = h.state.last_input;
+        try h.run(again);
+        try testing.expect(!h.out.changed);
+        try testing.expectEqualSlices(u8, &before, &h.digest());
+        h.state.last_input = number + 1;
+        const in = try input.validate(&again);
+        log.used[log.len] = try codec.encodeSlot(.{ .input = number + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &log.slots[log.len]);
+        log.len += 1;
+    }
+    try log.write(&h, 1, try heldOf(m.base, gen, 2, "api.example.com", 0, 1));
+    const r = try codec.replay(.none, back, save, log.view());
+    try testing.expectEqual(@as(usize, 4), r.applied);
+    try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+
+    // The clock is logged only when it moves something: a tick that does not is damage.
+    log.len = 1;
+    const tick: input.Body = .{ .clock = .{ .awake_ns = 0 } };
+    log.used[1] = try codec.encodeSlot(.{ .input = h.state.last_input - 2, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &tick, &log.slots[1]);
+    log.len = 2;
+    try testing.expectError(error.LogDamaged, codec.replay(.none, back, save, log.view()));
+}
+
+test "a report that changes nothing is damage when it names what the state has not given out" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try codec.encodeState(h.state, 1, saved_buf);
+    const next = &h.state.next;
+    const no_computer = ids.make(ids.ComputerId, next.computer);
+    const last_op = ids.make(ids.OperationId, next.operation - 1);
+    const last_effect = ids.make(ids.EffectId, next.effect - 1);
+    const slot: codec.Slot = .{ .input = h.state.last_input + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 };
+
+    const Told = struct { body: input.Body, given_out: bool };
+    for (&[_]Told{
+        .{ .body = .{ .driver = .{ .op = last_op, .effect = last_effect, .outcome = .ok } }, .given_out = true },
+        .{ .body = .{ .driver = .{ .op = ids.make(ids.OperationId, next.operation), .effect = last_effect, .outcome = .ok } }, .given_out = false },
+        .{ .body = .{ .driver = .{ .op = last_op, .effect = ids.make(ids.EffectId, next.effect), .outcome = .ok } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .held = (try heldOf(m.base, gen, 1, "api.example.com", 0, 1)).observation.held } }, .given_out = true },
+        .{ .body = .{ .observation = .{ .helper_listening = .{ .computer = no_computer, .helper_gen = 1 } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = gen + 1 } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen + 1, .fingerprint = @splat(1), .how = .limit } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = h.state.next_ask_line } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, next.port) } } }, .given_out = false },
+    }) |*told| {
+        var bytes: [limits.log_slot_size]u8 = undefined;
+        const written = try codec.encodeSlot(slot, &told.body, &bytes);
+        const replayed = codec.replay(.none, back, save, &.{written});
+        if (told.given_out) {
+            try testing.expectEqual(@as(usize, 1), (try replayed).applied);
+            try testing.expectEqual(slot.input, back.last_input);
+        } else try testing.expectError(error.LogDamaged, replayed);
+    }
+}
+
+fn operationOf(h: *const Harness, id: ids.OperationId) ?*const core.Operation {
+    for (h.state.operations.constSlice()) |*op| {
+        if (op.id == id) return op;
+    }
+    return null;
+}
+
+// Two callback ports are open and their time passes at the clock that also passes the wait of two
+// binds asked again, whose ports finished. The clock ends one wait at a time. An engine that
+// started meanwhile handed both binds out, so the one still waiting is answered.
+test "a log of this build replays to its state when a bind the clock left waiting is answered" {
+    // The tiny limits give a computer fewer ports than the four this takes.
+    if (limits.ports_per_computer < 4) return;
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    var number = m.next;
+    const urls = [_][]const u8{
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8086/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8087/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8088/cb",
+    };
+    var binds: [2]core.EffectRow = undefined;
+    var ports: [2]ids.PortId = undefined;
+    for (urls, 0..) |url, i| {
+        if (i == 2) try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns - limits.retry_first_ns } });
+        try h.run(try asked(m.base, url));
+        const links = h.state.links.constSlice();
+        const approved = try acceptedOf(try h.call(m.session, number, .{ .links = .{ .approve = .{ .link = links[links.len - 1].id } } }));
+        number += 1;
+        if (i < 2) {
+            try h.driverOk();
+            try h.driverOk();
+        } else {
+            binds[i - 2] = h.lastEffect();
+            ports[i - 2] = approved.link_callback.port;
+        }
+    }
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try codec.encodeState(h.state, 1, saved_buf);
+
+    var log: Log = .{};
+    for (binds) |row| try log.write(&h, 1, .{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .gave_up } });
+    for (ports) |port| try log.write(&h, 1, .{ .observation = .{ .port_finished = .{ .port = port } } });
+    try log.write(&h, 1, .{ .clock = .{ .awake_ns = limits.link_ttl_ns + limits.retry_first_ns } });
+    try testing.expect(operationOf(&h, binds[0].op) == null);
+    const left = operationOf(&h, binds[1].op).?.*;
+    try testing.expect(left.waitingUntil() != null);
+    try log.write(&h, 1, .{ .driver = .{ .effect = left.effect, .op = left.id, .outcome = .ok } });
+    try testing.expect(operationOf(&h, binds[1].op) == null);
+
+    for (0..log.len + 1) |n| {
+        const r = try codec.replay(.none, back, save, log.view()[0..n]);
+        try testing.expectEqual(n, r.applied);
+    }
+    try testing.expectEqual(h.state.ring.last, back.ring.last);
+    try testing.expectEqual(h.state.next, back.next);
+    try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+}
+
 test "a slot or a state of another format is refused by name, and damage is never read as one" {
     var h = try Harness.init();
     defer h.deinit();

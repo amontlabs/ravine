@@ -1186,7 +1186,7 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
         .version = api.version,
         .kind = .request,
         .body_size = @intCast(body.len),
-        .body_crc = api.crc32c(body),
+        .body_crc = io.crc32c.of(body),
         .session = session,
         .number = number,
     };

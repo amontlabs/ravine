@@ -182,9 +182,15 @@ import Testing
                 return
             }
             #expect(refusal.code == .manifestRefused && refusal.reason == "unknownTool" && refusal.field == "tools[0]")
-            #expect(ExtensionImportNotice.refusalText(refusal) == "Refused: unknownTool at tools[0]")
+            #expect(ExtensionImportNotice.refusalText(refusal).hasSuffix(
+                " (unknownTool at tools[0]): this Ravine gives an extension no tools: leave the list empty."))
             let notJSON = await h.store.importExtension(manifest: Data("{".utf8))
-            #expect(notJSON == .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")))
+            guard case .refused(let broken) = notJSON else {
+                Issue.record("not refused: \(notJSON)")
+                return
+            }
+            #expect(broken.reason == "notJson" && broken.field.isEmpty)
+            #expect(ExtensionImportNotice.refusalText(broken) == "Refused: the manifest, line 1 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many.")
             #expect(ExtensionImportNotice.refusalText(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")) == "Refused: notJson")
             // A shipped id is refused, not replaced.
             tools["id"] = "anthropic"
@@ -545,7 +551,7 @@ import Testing
                 return
             }
             #expect(refusal.reason == "tooLarge" && refusal.code == .manifestRefused)
-            #expect(ExtensionImportNotice.refusalText(refusal) == "\(DesignCopy.Extensions.refused): tooLarge")
+            #expect(ExtensionImportNotice.refusalText(refusal) == "\(DesignCopy.Extensions.refused): \(large.lastPathComponent) (tooLarge): the manifest is larger than the 64 KiB one may hold.")
             #expect(h.engine.locked { h.engine.clientCalls } == calls, "nothing was sent")
             if case .success(let data) = await ManifestFile.read(large) { Issue.record("read \(data.count) bytes") }
 
@@ -562,6 +568,34 @@ import Testing
                 return
             }
             #expect(id == "gemini-cli")
+        }
+    }
+
+    /// A reading map beside the manifest is checked before anything is sent: one that is refused is
+    /// named, with its line and what is wrong there.
+    @Test func aRefusedMapBesideAManifestSaysItsLineAndSendsNothing() async throws {
+        try await withSetup { s in
+            let h = s.h
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-map-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let file = dir.appendingPathComponent("calls.json")
+            try Data(#"{"v":1,"kind":"declarative","id":"calls","name":"Calls","decoders":["calls.rvn"]}"#.utf8).write(to: file)
+            let map = dir.appendingPathComponent("calls.rvn")
+            try Data("reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  envelope a\n  envelope b\n  on string a { }\n}\n".utf8).write(to: map)
+            let before = h.engine.locked { h.engine.extensionCalls }
+            guard case .refused(let refusal) = await h.store.importExtension(file: file) else {
+                Issue.record("a manifest with a broken map was not refused: \(h.store.extensionImport)")
+                return
+            }
+            #expect(ExtensionImportNotice.refusalText(refusal) == "Refused: calls.rvn, line 6: this side already has an \"envelope\" line.")
+            #expect(h.engine.locked { h.engine.extensionCalls } == before, "nothing was sent")
+
+            try Data("reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  envelope a\n  on string a { }\n}\n".utf8).write(to: map)
+            guard case .imported = await h.store.importExtension(file: file) else {
+                Issue.record("the map mended, the manifest was not imported: \(h.store.extensionImport)")
+                return
+            }
         }
     }
 

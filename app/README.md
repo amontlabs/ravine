@@ -37,7 +37,7 @@ VM runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.v
 `app/Scripts/stage-linux-server.sh` to stage the pinned Linux x86_64 server payload (`ravine`,
 `ravine-engine`, `ravine-helper`, `libkrun.so`, `gvproxy` and `vmlinux`) into
 `app/.linux-x86_64-out/`; release builds (`bundle-app.sh release`) fail if any asset in either
-directory is missing. The bundle is signed
+directory is missing, or was staged from an older source tree. The bundle is signed
 ad hoc, and its bundle identifier is `com.amontlabs.ravine`.
 
 When `Ravine.app` opens and no engine listens on its data folder, it starts the bundled

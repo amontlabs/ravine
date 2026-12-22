@@ -5,7 +5,8 @@
 # The model asked for is in the request's path. A reply's parts hold text, calls (`functionCall`,
 # whole in one part) and thoughts; a thought's text and its signature are counted in bytes and
 # never passed on. Google's code-assist service wraps the same request under `request` and the
-# same reply under `response`: both are read the same way.
+# same reply under `response`: both are read the same way. A request's keys are read in camel case
+# and in the snake case Google's readers take too.
 
 reading gemini
 route ends ":generateContent", ":streamGenerateContent" model between "/models/" and ":"
@@ -14,8 +15,9 @@ framing json, events, messages
 request {
   envelope request
   scratch 256
-  twice model, generationConfig, thinkingConfig, thinkingBudget, thinkingLevel, contents, tools,
-    request, cachedContent, cached_content
+  twice model, generationConfig, generation_config, thinkingConfig, thinking_config,
+    thinkingBudget, thinking_budget, thinkingLevel, thinking_level, contents, tools, request,
+    cachedContent, cached_content
 
   doc counter contents
   # Of the part being read: whether it is a tool's result, the call it answers, and its size.
@@ -27,8 +29,7 @@ request {
   doc text tool.name 128
   declared name tool.name reset tool.name
 
-  # Each key of an element of `tools` turns on one kind of tool, as Google writes it or in the
-  # snake case its readers take too.
+  # Each key of an element of `tools` turns on one kind of tool.
   classify tool_key of key {
     == "functionDeclarations" "function_declarations" "computerUse" "computer_use" -> program
     == "googleSearch" "google_search" "googleSearchRetrieval" "google_search_retrieval"
@@ -85,8 +86,8 @@ request {
 
   on begin contents if object and at(1) { add contents 1 }
   on begin contents.parts if object and at(2) { reset has_result, id, name, bytes }
-  on begin contents.parts.functionResponse { set has_result }
-  on begin contents.parts.functionResponse.response { capture }
+  on begin contents.parts.(functionResponse|function_response) { set has_result }
+  on begin contents.parts.(functionResponse|function_response).response { capture }
   # A result names its call by id, or by the function's name when it has none.
   on end contents.parts if object and at(2) {
     if has_result {
@@ -97,11 +98,11 @@ request {
 
   on string ^model { whole { fact model_asked text } }
   on string session_id { whole { account client_tag text } }
-  on string generationConfig.thinkingConfig.thinkingLevel { whole { fact effort text } }
-  on string contents.parts.functionResponse.name { add name piece }
-  on string contents.parts.functionResponse.id { add id piece }
-  on number generationConfig.thinkingConfig.thinkingBudget { fact thinking_budget count }
-  on number generationConfig.maxOutputTokens { fact max_output count }
+  on string (generationConfig|generation_config).(thinkingConfig|thinking_config).(thinkingLevel|thinking_level) { whole { fact effort text } }
+  on string contents.parts.(functionResponse|function_response).name { add name piece }
+  on string contents.parts.(functionResponse|function_response).id { add id piece }
+  on number (generationConfig|generation_config).(thinkingConfig|thinking_config).(thinkingBudget|thinking_budget) { fact thinking_budget count }
+  on number (generationConfig|generation_config).(maxOutputTokens|max_output_tokens) { fact max_output count }
 
   on raw { add bytes len }
   on document end {

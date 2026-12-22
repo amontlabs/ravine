@@ -212,31 +212,47 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
     const started = remote.spawn(opts.ssh_path, h.ssh_target, command[0..n], opts.ssh_connect_timeout_s) catch |err| switch (err) {
         error.BadWord, error.SpawnFailed => return fail(world, "the ssh session to the host could not be started.", .engine_unreachable),
     };
-    // What it prints is printed here, as it comes.
-    var buf: [4096]u8 = undefined;
-    var wrote = true;
-    while (true) {
-        const got = sys.readSome(started.fd, &buf) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        if (!wrote) continue;
-        world.out.writeAll(buf[0..got]) catch |err| switch (err) {
-            // It is read to its end all the same, so that it is not stopped half way.
-            error.WriteFailed => wrote = false,
-        };
-    }
+    const deadline = calls.within(switch (args.what) {
+        .status => world.server_limits.ready(opts.ssh_connect_timeout_s),
+        .grow => world.server_limits.finish_ms,
+    });
+    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    var silent = false;
+    const wrote = calls.passOn(world.out, started.fd, .text, deadline) catch |err| switch (err) {
+        error.ReadFailed => true,
+        error.TimedOut => timed_out: {
+            silent = true;
+            break :timed_out true;
+        },
+    };
     sys.close(started.fd);
-    const ended = remote.wait(started.pid);
-    world.out.flush() catch |err| switch (err) {
-        error.WriteFailed => wrote = false,
+    const ended = (if (silent) null else io.proc.waitUntil(started.pid, deadline)) orelse {
+        remote.reap(started.pid);
+        return fail(world, switch (args.what) {
+            .status => "the server stopped answering.",
+            .grow => "the server stopped answering, and its store may have grown: ravine store status with the same --server says how large it is.",
+        }, .engine_unreachable);
     };
     if (!wrote) return @backingInt(Exit.failed);
+    // The server's own `ravine` knows no name of it to put in the commands it gives.
+    switch (ended) {
+        .exited => |code| switch (args.what) {
+            .status => if (code == 0) say(world, calls.said_on_server ++ "\n", .{ name, calls.flagOf(name) }),
+            .grow => if (code == 1) say(world, "The server {s} said this: a command it gives is run there.\n", .{name}),
+        },
+        .signalled, .gone => {},
+    }
     return switch (ended) {
         // ssh's own failure, 255, is a host that did not answer.
         .exited => |code| if (code == 255) fail(world, "the host does not answer over ssh.", .engine_unreachable) else code,
         .signalled, .gone => fail(world, "the store's command was stopped before it ended.", .failed),
     };
+}
+
+/// Says on standard error what is no failure: that it cannot be written changes nothing.
+fn say(world: *const World, comptime fmt: []const u8, args: anytype) void {
+    world.err.print(fmt, args) catch return;
+    world.err.flush() catch return;
 }
 
 /// Says `message` on standard error, and gives the exit code.
@@ -258,12 +274,18 @@ const Ran = struct {
 };
 
 fn runStore(data: []const u8, args: parse.StoreArgs, ssh_path: ?[:0]const u8) !Ran {
+    return runStoreWithin(data, args, ssh_path, null);
+}
+
+/// As `runStore`, waiting `limit_ms` for each step of a server when it is given.
+fn runStoreWithin(data: []const u8, args: parse.StoreArgs, ssh_path: ?[:0]const u8, limit_ms: ?u32) !Ran {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var err: Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
     var world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process };
     if (ssh_path) |p| world.client.ssh_path = p;
+    if (limit_ms) |ms| world.server_limits = .{ .ready_ms = ms, .stall_ms = ms, .finish_ms = ms, .build_ms = ms };
     const code = run(&world, data, args);
     const o = try out.toOwnedSlice();
     errdefer testing.allocator.free(o);
@@ -432,7 +454,14 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 3 });
     try reg.save(testing.allocator, data);
     var ssh_buf: sys.PathBuf = undefined;
-    const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\nexit 0", &ssh_buf);
+    const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\ncase \"$*\" in *' grow 81 '*) exit 1;; esac\nexit 0", &ssh_buf);
+    {
+        // The commands of a refused growth are root's, on the server.
+        const ran = try runStore(data, .{ .what = .{ .grow = 81 }, .host = "devbox" }, fake);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 1), ran.code);
+        try testing.expectEqualStrings("The server devbox said this: a command it gives is run there.\n", ran.err);
+    }
     {
         const ran = try runStore(data, .{ .what = .{ .grow = 80 }, .host = "devbox" }, fake);
         defer ran.deinit();
@@ -444,6 +473,7 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
         try testing.expectEqualStrings("me@custom: /opt/ravine/bin/ravine store status --data /srv/ravine\n", ran.out);
+        try testing.expectEqualStrings("The server custom said this: a ravine command it gives is run here with --server custom.\n", ran.err);
     }
     {
         // A host ssh does not reach: said so, with the exit of a host that does not answer.
@@ -456,4 +486,45 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     defer ran.deinit();
     try testing.expectEqual(@as(u8, 1), ran.code);
     try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: no host is registered under this name"));
+}
+
+test "what a host prints reaches the terminal as text, never as a command to it" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var reg: hosts.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 });
+    try reg.save(testing.allocator, data);
+    var ssh_buf: sys.PathBuf = undefined;
+    // The pause parts the two bytes of the last `é` between two reads.
+    const fake = try remote.writeFakeSsh(data, "ssh", "printf 'Size: \\033[2J\\033]0;owned\\007\\302\\233 caf\\303\\251\\n\\303'\nsleep 0.2\nprintf '\\251\\n\\303'", &ssh_buf);
+    const ran = try runStore(data, .{ .what = .status, .host = "devbox" }, fake);
+    defer ran.deinit();
+    try testing.expectEqual(@as(u8, 0), ran.code);
+    try testing.expectEqualStrings("Size: \\x1b[2J\\x1b]0;owned\\x07\\u{9b} café\né\n\\xc3", ran.out);
+}
+
+test "a server that stays connected and says nothing, or only noise, is left once its time passed" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var reg: hosts.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 });
+    try reg.save(testing.allocator, data);
+    // Silent; talking without an end; and one whose streams end while its ssh does not.
+    for ([_][]const u8{ "exec sleep 6", "i=0; while [ $i -lt 120 ]; do echo noise; sleep 0.05; i=$((i+1)); done", "exec </dev/null >/dev/null\nexec sleep 6" }, 0..) |body, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake = try remote.writeFakeSsh(data, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), body, &ssh_buf);
+        for ([_]parse.StoreArgs{ .{ .what = .status, .host = "devbox" }, .{ .what = .{ .grow = 80 }, .host = "devbox" } }) |args| {
+            const deadline = try io.socket.Deadline.afterMs(4_000);
+            const ran = try runStoreWithin(data, args, fake, 200);
+            defer ran.deinit();
+            try testing.expect(!deadline.expired());
+            try testing.expectEqual(@as(u8, 3), ran.code);
+            try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: the server stopped answering"));
+        }
+    }
 }

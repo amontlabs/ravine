@@ -2376,29 +2376,30 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",              "ravine_client_deinit",                "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",             "ravine_engine_status",                "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",              "ravine_computers_setup",              "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",          "ravine_computers_stop",               "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",           "ravine_computers_ssh_info",           "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host",      "ravine_network_read_host",            "ravine_network_unread_host",     "ravine_network_list_hosts",
-    "ravine_secrets_add",              "ravine_secrets_list",                 "ravine_secrets_attach",          "ravine_secrets_detach",
-    "ravine_secrets_delete",           "ravine_checkpoints_create",           "ravine_checkpoints_list",        "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",         "ravine_checkpoints_diff",             "ravine_links_list_pending",      "ravine_links_approve",
-    "ravine_links_deny",               "ravine_ports_list",                   "ravine_ports_open",              "ravine_ports_close",
-    "ravine_record_query",             "ravine_record_query_pages",           "ravine_record_head",             "ravine_record_verify",
-    "ravine_record_opinions",          "ravine_receipts_list",                "ravine_receipts_get",            "ravine_receipts_get_between",
-    "ravine_receipts_export",          "ravine_receipts_export_between",      "ravine_extension_manifest_read", "ravine_network_add_rule",
-    "ravine_network_remove_rule",      "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",
-    "ravine_network_answer_ask",       "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",
-    "ravine_extensions_inspect",       "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
-    "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
-    "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
-    "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",
-    "ravine_client_open_ssh_at",       "ravine_client_protocol_version",      "ravine_version_info",            "ravine_ssh_include_state",
-    "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",        "ravine_cli_link_state",          "ravine_cli_link_install",
-    "ravine_cli_link_remove",          "ravine_host_sync_ssh",                "ravine_host_drop_ssh",           "ravine_host_platform",
-    "ravine_server_check",             "ravine_server_install",               "ravine_server_uninstall",
+    "ravine_client_init",           "ravine_client_deinit",           "ravine_buf_free",                 "ravine_client_open",
+    "ravine_client_close",          "ravine_engine_status",           "ravine_engine_snapshot",          "ravine_engine_follow",
+    "ravine_engine_stop",           "ravine_computers_setup",         "ravine_computers_list",           "ravine_computers_get",
+    "ravine_computers_start",       "ravine_computers_stop",          "ravine_computers_pause",          "ravine_computers_resume",
+    "ravine_computers_drop",        "ravine_computers_ssh_info",      "ravine_network_set_mode",         "ravine_network_allow_host",
+    "ravine_network_revoke_host",   "ravine_network_read_host",       "ravine_network_unread_host",      "ravine_network_list_hosts",
+    "ravine_secrets_add",           "ravine_secrets_list",            "ravine_secrets_attach",           "ravine_secrets_detach",
+    "ravine_secrets_delete",        "ravine_checkpoints_create",      "ravine_checkpoints_list",         "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",      "ravine_checkpoints_diff",        "ravine_links_list_pending",       "ravine_links_approve",
+    "ravine_links_deny",            "ravine_ports_list",              "ravine_ports_open",               "ravine_ports_close",
+    "ravine_record_query",          "ravine_record_query_pages",      "ravine_record_head",              "ravine_record_verify",
+    "ravine_record_opinions",       "ravine_receipts_list",           "ravine_receipts_get",             "ravine_receipts_get_between",
+    "ravine_receipts_export",       "ravine_receipts_export_between", "ravine_extension_manifest_read",  "ravine_network_add_rule",
+    "ravine_extension_files_check", "ravine_extension_refusal_about", "ravine_network_remove_rule",      "ravine_network_ask_unlisted",
+    "ravine_network_list_rules",    "ravine_network_list_asks",       "ravine_network_answer_ask",       "ravine_network_dismiss_ask",
+    "ravine_network_add_tool_rule", "ravine_extensions_list",         "ravine_extensions_inspect",       "ravine_extensions_import",
+    "ravine_extensions_install",    "ravine_extensions_enable",       "ravine_extensions_disable",       "ravine_extensions_remove",
+    "ravine_panels_list",           "ravine_panels_show",             "ravine_computers_import",         "ravine_computers_setup_with_copy_in",
+    "ravine_network_grant_service", "ravine_network_revoke_service",  "ravine_network_add_service_rule", "ravine_ports_grant",
+    "ravine_ports_revoke",          "ravine_client_open_ssh",         "ravine_client_open_ssh_at",       "ravine_client_protocol_version",
+    "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",
+    "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",          "ravine_host_sync_ssh",
+    "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",             "ravine_server_install",
+    "ravine_server_uninstall",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2423,7 +2424,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 91), exported.len);
+    try testing.expectEqual(@as(usize, 93), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3315,6 +3316,11 @@ fn everyFunction() !void {
         const shipped = ravine.extensions.registry.shipped[0].bytes;
         var manifest_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
         try expectOk(lib("ravine_extension_manifest_read")(str(shipped), &manifest_out));
+        try expectOk(lib("ravine_extension_files_check")(str(""), str(shipped)));
+        var about: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_extension_refusal_about")(str("acme.json"), str(bad_host_manifest), str("badHost"), str("presets.hosts[0]"), &about));
+        try expectHolds(bufText(&about), "acme.json, line 2 (badHost at presets.hosts[0]): ");
+        try expectOk(lib("ravine_buf_free")(&about));
         defer _ = lib("ravine_buf_free")(&manifest_out);
         try checkManifestAnswer(shipped, bufText(&manifest_out));
     }
@@ -3604,7 +3610,7 @@ test "B18b: secrets.add details_json uses name per mvp-api-v3" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     const hosts = [_]ravine.RavineStr{str("api.github.com")};
@@ -3631,7 +3637,7 @@ test "a refused extension import with no memory for its reason answers out_of_me
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     defer _ = ravine.ravine_client_close(a);
@@ -3948,6 +3954,103 @@ test "ravine_extension_manifest_read answers every shipped manifest with no libr
     defer reply.deinit();
     try testing.expectEqual(@as(i32, 0), reply.code);
     try checkManifestAnswer(acme, reply.text);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "a map beside a manifest is refused with its file, its line and why, with no library started" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &buf);
+    const path = try std.fmt.allocPrint(gpa, "{s}/ext.json", .{buf[0..n]});
+    defer gpa.free(path);
+    const manifest_text = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"ext\",\"name\":\"Ext\",\"decoders\":[\"a.rvn\"]}";
+    try expectOk(ravine.ravine_extension_files_check(str(path), str(manifest_text)));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.rvn", .data = "reading t\nroute ends \"/t\"\nframing json,\nrequest { on string a { } }\n" });
+    {
+        var st = ravine.ravine_extension_files_check(str(path), str(manifest_text));
+        defer _ = ravine.ravine_buf_free(&st.message);
+        try testing.expectEqual(@as(i32, @backingInt(api.ErrorCode.invalid_input)), st.code);
+        try testing.expectEqualStrings("{\"error\":\"syntax\",\"field\":\"\",\"file\":\"a.rvn\",\"about\":\"a.rvn, line 3: expected how the body comes: json, events, messages, git_pktline, form_urlencoded or jwt_claim, but found \\\"request\\\".\"}", bufText(&st.message));
+    }
+    // No path, no file read; bytes that are no manifest are the engine's to refuse.
+    try expectOk(ravine.ravine_extension_files_check(str(""), str(manifest_text)));
+    try expectOk(ravine.ravine_extension_files_check(str(path), str("{")));
+
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_extension_refusal_about(str(path), str(bad_host_manifest), str("badHost"), str("presets.hosts[0]"), &out));
+    try testing.expect(std.mem.startsWith(u8, bufText(&out), "ext.json, line 2 (badHost at presets.hosts[0]): a host is "));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_extension_refusal_about(str(path), str(bad_host_manifest), str("badMoon"), str(""), &out));
+    try testing.expectEqual(@as(usize, 0), out.len);
+    try expectOk(ravine.ravine_buf_free(&out));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+/// Holds an `about` the library gave to what a person can be shown: a whole sentence of visible
+/// ASCII, and no word of the file's that would act on a terminal.
+fn expectShown(about: []const u8) !void {
+    for (about) |b| try testing.expect(b >= ' ' and b < 0x7f);
+    try testing.expect(about.len > 0 and about.len < ravine.extensions.refusal.text_max and about[about.len - 1] == '.');
+}
+
+test "no manifest, map or panel a stranger wrote stops the program that asks the library why it is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &path_buf);
+    const path = try std.fmt.allocPrint(gpa, "{s}/ext.json", .{path_buf[0..n]});
+    defer gpa.free(path);
+    const beside = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"ext\",\"name\":\"Ext\",\"decoders\":[\"a.rvn\"],\"panels\":[\"p.json\"]}";
+    const map = "reading t\nroute ends \"/t\"\nframing json\nrequest { on string a { } }\n";
+    const panel = "{\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"Calls\",\"value\":{\"op\":\"count\"}}]}]}";
+    // The one that ends in a list closed by `}`, past a name written twice.
+    const planted_text = "{\"v\":1,\"v\":1,\"rules\":[1}}";
+    var prng = std.Random.DefaultPrng.init(0xc4ef5);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const Told = struct { @"error": []const u8, field: []const u8, file: []const u8 = "", about: []const u8 = "" };
+    var refused: [2]usize = @splat(0);
+    for (0..2000) |i| {
+        errdefer std.log.err("case {d}: {s}", .{ i, text.items });
+        try ravine.extensions.mutate(random, gpa, if (i % 2 == 0) acme else beside, &text);
+        if (i == 0) {
+            text.clearRetainingCapacity();
+            try text.appendSlice(gpa, planted_text);
+        }
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var read = ravine.ravine_extension_manifest_read(str(text.items), &out);
+        defer _ = ravine.ravine_buf_free(&read.message);
+        try expectOk(ravine.ravine_buf_free(&out));
+        if (read.code != 0) {
+            refused[0] += 1;
+            const told = try std.json.parseFromSlice(Told, gpa, bufText(&read.message), .{});
+            defer told.deinit();
+            try expectOk(ravine.ravine_extension_refusal_about(str(path), str(text.items), str(told.value.@"error"), str(told.value.field), &out));
+            try expectShown(bufText(&out));
+            try expectOk(ravine.ravine_buf_free(&out));
+        }
+
+        // The manifest's own text, changed too, beside a map or a panel that is.
+        const file: []const u8 = if (i % 4 < 2) "a.rvn" else "p.json";
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.rvn", .data = map });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "p.json", .data = panel });
+        var st = ravine.ravine_extension_files_check(str(path), str(text.items));
+        try expectOk(ravine.ravine_buf_free(&st.message));
+        try ravine.extensions.mutate(random, gpa, if (i % 4 < 2) map else panel, &text);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = text.items });
+        st = ravine.ravine_extension_files_check(str(path), str(beside));
+        defer _ = ravine.ravine_buf_free(&st.message);
+        if (st.code != 0) {
+            refused[1] += 1;
+            const told = try std.json.parseFromSlice(Told, gpa, bufText(&st.message), .{});
+            defer told.deinit();
+            try testing.expectEqualStrings(file, told.value.file);
+            try expectShown(told.value.about);
+        }
+    }
+    for (refused) |count| try testing.expect(count > 500);
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
@@ -4658,7 +4761,10 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
 
     // 3. Install with progress callback succeeds, then uninstall leaves kept_data_dir untouched.
     var sc_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n", &sc_path_buf);
+    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n", &sc_path_buf);
+    // A Mac has none, and nothing holds a lock here.
+    var fl_path_buf: sys.PathBuf = undefined;
+    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
     const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
@@ -4740,4 +4846,89 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         try expectHolds(bufText(&out), "\"failed_file\":\"ravine-helper\"");
     }
     try expectNoLooseBuffers();
+}
+
+test "a sync of a removed host that ends after ravine registered its name again, and the app's drop after it, leave the new host's entries" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-late-sync");
+    defer tmp.remove();
+    const root = tmp.path();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{root});
+    try sys.mkdirPrivate(data);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/ssh-config", .{root});
+    try sys.writeFileAtomic(root, "ssh-config", "");
+    const old_key = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    const new_key = "AAAAC3NzaC1lZDI1NTE5AAAAIB8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA";
+    var body_buf: [2048]u8 = undefined;
+    // The old host is asked for its computers, and answers once `go` is there.
+    const body = try std.fmt.bufPrint(&body_buf,
+        \\case "$2" in
+        \\  host) cat >/dev/null; echo "Let the key in." ;;
+        \\  ssh-entries)
+        \\    if [ "$RAVINE_TARGET" = me@old ]; then
+        \\      : > "{0s}/waiting"; while [ ! -e "{0s}/go" ]; do sleep 0.01; done
+        \\      printf 'ravine-ssh-entries 1\n3 api ravine {1s}\n4 gone ravine {1s}\n'
+        \\    else printf 'ravine-ssh-entries 1\n9 api ravine {2s}\n'; fi ;;
+        \\  *) cat >/dev/null; echo "ravine: There is no group \`$2\`." >&2; exit 2 ;;
+        \\esac
+    , .{ root, old_key, new_key });
+    var ssh_buf: sys.PathBuf = undefined;
+    ravine.useSsh(try io.remote.writeFakeSsh(root, "ssh", body, &ssh_buf));
+    defer ravine.useSsh(null);
+
+    const Command = struct {
+        fn run(d: [:0]const u8, dir: [:0]const u8, words: []const u8) !void {
+            var name_buf: sys.PathBuf = undefined;
+            var line: [1024]u8 = undefined;
+            const script = try std.fmt.bufPrint(&line, "'{s}' server {s} --data '{s}'", .{ ravine_bin.path, words, d });
+            const program = try io.remote.writeFakeSsh(dir, "run", script, &name_buf);
+            const ran = (try io.remote.runBounded(gpa, program, "x", &.{"x"}, .{ .stdout_max = 4096 })).?;
+            defer ran.deinit(gpa);
+            try testing.expectEqual(@as(u8, 0), ran.ended.exited);
+        }
+        fn sync(d: [:0]const u8, c: [:0]const u8, want_ok: bool) !void {
+            var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+            try expectOk(ravine.ravine_host_sync_ssh(str(d), str("devbox"), str("/usr/local/bin/ravine"), str(c), &out));
+            defer _ = ravine.ravine_buf_free(&out);
+            try expectHolds(bufText(&out), if (want_ok) "\"ok\":true" else "\"ok\":false");
+        }
+        fn late(d: [:0]const u8, c: [:0]const u8, failed: *bool) void {
+            sync(d, c, false) catch {
+                failed.* = true;
+            };
+        }
+    };
+    try Command.run(data, root, "add devbox me@old");
+    var failed = false;
+    const late = try std.Thread.spawn(.{}, Command.late, .{ data, cfg, &failed });
+    var flag_buf: sys.PathBuf = undefined;
+    const waiting = try sys.pathZ(&flag_buf, "{s}/waiting", .{root});
+    while (true) {
+        _ = sys.stat(waiting) catch {
+            sys.sleepMs(2);
+            continue;
+        };
+        break;
+    }
+    try Command.run(data, root, "remove devbox");
+    try Command.run(data, root, "add devbox me@new");
+    try Command.sync(data, cfg, true);
+    try sys.writeFileAtomic(root, "go", "");
+    late.join();
+    // What the app does with its stale row once that sync ended.
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_host_drop_ssh(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(cfg), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    var p: sys.PathBuf = undefined;
+    const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&p, "{s}/ssh/remote.conf", .{data}), 1 << 16);
+    defer gpa.free(conf);
+    try expectHolds(conf, " proxy 9 --host devbox");
+    try testing.expect(std.mem.indexOf(u8, conf, "gone.devbox") == null);
+    const listing = try sys.readFileAlloc(gpa, try sys.pathZ(&p, "{s}/ssh/remote/devbox/entries", .{data}), 1 << 16);
+    defer gpa.free(listing);
+    try expectHolds(listing, new_key);
+    try testing.expect(!failed);
 }

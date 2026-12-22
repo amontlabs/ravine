@@ -29,12 +29,12 @@
       function close(restoreFocus = false) {
         menu.hidden = true;
         trigger.setAttribute('aria-expanded', 'false');
-        if (restoreFocus) trigger.focus();
+        if (restoreFocus) trigger.focus({ preventScroll: true });
       }
       function open() {
         menu.hidden = false;
         trigger.setAttribute('aria-expanded', 'true');
-        options.find(option => option.dataset.themeOption === preference).focus();
+        options.find(option => option.dataset.themeOption === preference).focus({ preventScroll: true });
       }
       trigger.addEventListener('click', () => menu.hidden ? open() : close());
       trigger.addEventListener('keydown', event => {
@@ -43,12 +43,14 @@
       menu.addEventListener('keydown', event => {
         const index = options.indexOf(document.activeElement);
         const next = { ArrowDown: (index + 1) % options.length, ArrowUp: (index + options.length - 1) % options.length, Home: 0, End: options.length - 1 }[event.key];
-        if (next !== undefined) { event.preventDefault(); options[next].focus(); }
+        if (next !== undefined) { event.preventDefault(); options[next].focus({ preventScroll: true }); }
         if (event.key === 'Escape') { event.preventDefault(); close(true); }
         if (event.key === 'Tab') close(true);
       });
       document.addEventListener('pointerdown', event => { if (!picker.contains(event.target)) close(); });
-      picker.addEventListener('focusout', event => { if (!picker.contains(event.relatedTarget)) close(); });
+      // Focus that moves on to another element closes the menu. A press is the pointerdown above: Safari takes focus
+      // from the menu without giving it to the button pressed, which may be the one that closes it.
+      picker.addEventListener('focusout', event => { if (event.relatedTarget && !picker.contains(event.relatedTarget)) close(); });
       options.forEach(option => option.addEventListener('click', () => {
         preference = valid(option.dataset.themeOption);
         try { localStorage.setItem(key, preference); } catch { /* Still works for this visit. */ }

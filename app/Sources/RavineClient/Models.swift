@@ -45,6 +45,19 @@ extension ComputerState {
         case .settingUp, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: false
         }
     }
+
+    /// Whether a checkpoint may be asked for: of a computer that runs or is paused. The engine takes
+    /// none of one it lost sight of. Every place that offers one asks this.
+    public var canCheckpoint: Bool { self == .running || self == .paused }
+
+    /// Whether the computer is moving from one state to another. Not observed is not: it stays so
+    /// until something is seen, and a stop may be asked of it.
+    public var isTransitional: Bool {
+        switch self {
+        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
+        case .running, .paused, .stopped, .notObserved: false
+        }
+    }
 }
 
 public enum PortKind: String, Codable, Sendable, CaseIterable {
@@ -608,8 +621,9 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     public let fingerprint: String
     public let line: UInt32
     public let host: String
-    /// The port of a connection held whole; 0 for a request Ravine read.
+    /// The port it goes to. For a request Ravine read, 0 is port 443, and all an older engine sends.
     public let port: UInt16
+    /// Empty for a connection held whole.
     public let method: String
     public let path: String
     /// The SHA-256 of a read request's body, 64 hex digits: a yes lets that body alone pass.
@@ -630,6 +644,14 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
 
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
+
+    /// Whether the line holds a whole connection, whose requests Ravine does not read. The method says
+    /// so, and not the port, which a request Ravine read can have too.
+    public var isConnection: Bool { method.isEmpty && !isServiceCall }
+
+    /// The host it goes to, with the port beside it for a request to one that is not 443. The port of a
+    /// connection is said on its own.
+    public var destination: String { isConnection || port == 0 || port == 443 ? host : "\(host):\(port)" }
 
     /// Whether you may answer it now: it waits for you, or ended unanswered and waits for the
     /// same request sent again.
@@ -728,6 +750,33 @@ public struct SshInfo: Hashable, Sendable, Decodable {
     public let user: String
     public let configInstalled: Bool
     public let sshCommand: String
+}
+
+extension SshInfo {
+    private enum Keys: String, CodingKey { case sshAlias, user, configInstalled, sshCommand }
+
+    /// An alias that is not one is refused: it goes into commands copied to a shell, and a server
+    /// may name anything.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        sshAlias = try c.decode(String.self, forKey: .sshAlias)
+        guard Self.validAlias(sshAlias) else {
+            throw DecodingError.dataCorruptedError(forKey: .sshAlias, in: c, debugDescription: "not an SSH alias")
+        }
+        user = try c.decode(String.self, forKey: .user)
+        configInstalled = try c.decode(Bool.self, forKey: .configInstalled)
+        sshCommand = try c.decode(String.self, forKey: .sshCommand)
+    }
+
+    /// A computer's name the engine writes an ssh entry for (`validAlias` in
+    /// `engine/src/ssh/names.zig`): 1 to 32 bytes of lower-case letters, digits and `-`, a letter
+    /// first, and never `localhost`. No shell and no `ssh` reads such a name as anything but itself,
+    /// so it goes into a command unquoted.
+    public static func validAlias(_ s: String) -> Bool {
+        guard let first = s.utf8.first, (0x61...0x7a).contains(first), s.utf8.count <= 32 else { return false }
+        guard s != "localhost" else { return false }
+        return s.utf8.allSatisfy { (0x61...0x7a).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2d }
+    }
 }
 
 public struct HostLists: Hashable, Sendable, Decodable {

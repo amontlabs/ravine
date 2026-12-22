@@ -170,6 +170,11 @@ pub const Numbered = struct {
     /// The last number sent on the link as it is now, a line or a heartbeat.
     sent: u64 = 0,
     acked: u64 = 0,
+    /// The lines of the counts lost before this one: a line's place in all this source gave is that
+    /// and its number, and stays its own when the number changes.
+    before: u64 = 0,
+    /// The last count whose end was sent.
+    end_of: ?u64 = null,
     /// A hello is owed: the link is new, or the recorder no longer holds the count.
     hello_owed: bool = true,
     end_sent: bool = false,
@@ -298,10 +303,28 @@ pub const Numbered = struct {
         const base = self.acked;
         for (0..self.len) |i| self.entries[(self.head + i) % self.entries.len].n -= base;
         self.next_n -= base;
+        self.before += base;
         self.acked = 0;
         self.sent = 0;
         self.unsent_at = 0;
     }
+
+    /// The place of the line that gets the next number.
+    fn nextPlace(self: *const Numbered) u64 {
+        return self.before + self.next_n;
+    }
+
+    /// What the record calls the line at `place` now: its number, and the count that number is of,
+    /// null while the recorder has given this source none. Null for a line of a count that was lost
+    /// since, and for one kept from it until the next count has its name: no number says which line
+    /// that is.
+    pub fn lineAt(self: *const Numbered, place: u64) ?Line {
+        if (place <= self.before) return null;
+        if (self.before > 0 and self.count == null) return null;
+        return .{ .count = self.count, .n = place - self.before };
+    }
+
+    pub const Line = struct { count: ?u64, n: u64 };
 
     /// The first line kept that was not sent yet.
     fn firstUnsent(self: *const Numbered) ?usize {
@@ -344,11 +367,20 @@ pub const Numbered = struct {
             .stale => |s| {
                 const cur = self.count orelse return;
                 if (cur != s.count) return;
+                // Its end was sent and every line of it was taken: the count is over, and at most
+                // the numbers dropped after the last line were left to say. The recorder said them
+                // with the end, or a gap of unknown size without it: never twice, in a count more.
+                if (self.end_of == cur and self.len == 0) {
+                    self.ended = true;
+                    self.hello_owed = false;
+                    return;
+                }
                 // The recorder no longer holds the count: a new one is asked for, and the lines
                 // kept are sent in it.
                 self.welcomed = false;
                 self.hello_owed = true;
                 self.count = null;
+                self.end_sent = false;
                 self.renumber();
             },
         }
@@ -411,12 +443,16 @@ pub const Options = struct {
     end_wait_ms: u32 = 3_000,
 };
 
-/// Callback invoked when the boundary records a connection fact (`host_reached`), so the
-/// helper feeds `Matcher.connection(...)` (`B15`).
+/// Callback invoked when the boundary recorded a connection fact (`host_reached`), so the helper
+/// feeds `Matcher.connection(...)` (`B15`): once the record's lock is let go, with the fact to be
+/// had from `Link.nextConnection`.
 pub const ConnHook = struct {
     ctx: *anyopaque,
-    on_conn: *const fn (ctx: *anyopaque, conn: types.Connection, line_n: u64) void,
+    on_conn: *const fn (ctx: *anyopaque) void,
 };
+
+/// A connection the boundary recorded, and the number of its line.
+pub const ConnEvent = struct { conn: types.Connection, line_n: u64 };
 
 pub const Link = struct {
     gpa: std.mem.Allocator,
@@ -444,6 +480,12 @@ pub const Link = struct {
     fields_buf: []u8,
     /// Optional matcher connection feed (`B15`); set before the machine runs.
     conn_hook: ?ConnHook = null,
+    /// The connections recorded that the matcher has not heard, in the order of their lines, from
+    /// `conns_at` on. Under `mutex`.
+    conns: std.ArrayList(ConnEvent) = .empty,
+    conns_at: usize = 0,
+    /// Those that found no memory to wait in: the matcher never hears them.
+    conns_lost: u64 = 0,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -504,6 +546,7 @@ pub const Link = struct {
         l.thread = null;
         l.disconnect();
         for (&l.streams) |*s| s.deinit(l.gpa);
+        l.conns.deinit(l.gpa);
         std.crypto.secureZero(u8, l.scratch);
         std.crypto.secureZero(u8, l.fields_buf);
         std.crypto.secureZero(u8, l.out.buf);
@@ -550,23 +593,48 @@ pub const Link = struct {
 
     /// What `boundary.record.Record` calls with each line, under its lock: it never waits.
     pub fn boundaryHook(l: *Link) LineHook {
-        return .{ .ctx = l, .line_fn = onBoundaryLine };
+        return .{ .ctx = l, .line_fn = onBoundaryLine, .after_fn = afterBoundaryLine };
     }
-
-    const ConnEvent = struct { conn: types.Connection, line_n: u64 };
 
     fn onBoundaryLine(ctx: *anyopaque, text: []const u8) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
         var conn_event: ?ConnEvent = null;
-        var hook: ?ConnHook = null;
         l.mutex.lock();
         const kept = l.boundaryLocked(text, &conn_event);
-        hook = l.conn_hook;
+        if (conn_event) |ev| if (l.conn_hook != null) l.conns.append(l.gpa, ev) catch {
+            l.conns_lost += 1;
+        };
         l.mutex.unlock();
-        if (conn_event) |ev| {
-            if (hook) |h| h.on_conn(h.ctx, ev.conn, ev.line_n);
-        }
         if (kept) l.notify();
+    }
+
+    fn afterBoundaryLine(ctx: *anyopaque) void {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        l.mutex.lock();
+        const hook = if (l.conns.items.len > 0) l.conn_hook else null;
+        l.mutex.unlock();
+        if (hook) |h| h.on_conn(h.ctx);
+    }
+
+    /// How many connections wait for the matcher.
+    pub fn connectionsWaiting(l: *Link) usize {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.conns.items.len - l.conns_at;
+    }
+
+    /// The next connection for the matcher, in the order of their lines.
+    pub fn nextConnection(l: *Link) ?ConnEvent {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        if (l.conns_at == l.conns.items.len) return null;
+        const ev = l.conns.items[l.conns_at];
+        l.conns_at += 1;
+        if (l.conns_at == l.conns.items.len) {
+            l.conns.clearRetainingCapacity();
+            l.conns_at = 0;
+        }
+        return ev;
     }
 
     fn boundaryLocked(l: *Link, text: []const u8, conn_out: *?ConnEvent) bool {
@@ -585,32 +653,48 @@ pub const Link = struct {
         return true;
     }
 
-    /// One event of the journal's observer; `obs` names a fact's paths.
-    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) void {
-        {
+    /// What the record calls the disk tap's line at `place` now (`Numbered.lineAt`).
+    pub fn diskLine(l: *Link, place: u64) ?Numbered.Line {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.streams[indexOf(.disk_tap)].lineAt(place);
+    }
+
+    /// One event of the journal's observer; `obs` names a fact's paths. Returns the place of the
+    /// line the event takes among all the disk tap's, or, for a commit, which takes none, the next
+    /// one's: its number too, until a count is lost (`diskLine`).
+    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) u64 {
+        const line = blk: {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.disk_tap)];
+            const n = s.nextPlace();
             switch (ev) {
                 .fact => |f| {
                     const fields = fileChange(l.fields_buf, f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
                         s.skip(1);
-                        return;
+                        break :blk n;
                     };
                     s.put("file_change", fields);
                 },
-                .gap => |g| {
-                    const fields = diskGap(l.fields_buf, g) orelse {
-                        s.skip(1);
-                        return;
-                    };
-                    s.putAs("disk_gap", fields, .kept);
+                .gap => |g| switch (g.reason) {
+                    // Numbers taken with no line: the recorder writes a gap of as many.
+                    .left_out => s.skip(g.events),
+                    else => {
+                        const fields = diskGap(l.fields_buf, g) orelse {
+                            s.skip(1);
+                            break :blk n;
+                        };
+                        s.putAs("disk_gap", fields, .kept);
+                    },
                 },
                 // A commit applied changes no line of its own.
-                .commit => return,
+                .commit => return n,
             }
-        }
+            break :blk n;
+        };
         l.notify();
+        return line;
     }
 
     /// Records a storage fault pause as a `disk_gap` fact so the immutable record shows why the
@@ -632,7 +716,7 @@ pub const Link = struct {
 
     fn onKernelRecord(ctx: *anyopaque, r: *const ring_drain.Record) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
-        {
+        line: {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.kernel_ring)];
@@ -640,7 +724,12 @@ pub const Link = struct {
             s.skip(@as(u64, r.gap_before) + @intFromBool(r.gap_more) + r.passed_over_before);
             // A record reserved before a restore or a fork belongs to the count before it.
             if (r.stale) return;
-            const m = kernelLine(l.fields_buf, r) orelse return;
+            if (kernelKind(r) == null) return;
+            const m = kernelLine(l.fields_buf, r) orelse {
+                // Its fields do not fit a line: the record says one is missing.
+                s.skip(1);
+                break :line;
+            };
             // A process's life keeps room a flood of file and network reports cannot take.
             const class: Numbered.Class = switch (r.ring) {
                 .proc => .kept,
@@ -730,11 +819,18 @@ pub const Link = struct {
         l.out.len = 0;
         l.out.pos = 0;
         l.in_len = 0;
+        l.owed();
+    }
+
+    /// A new link: each source says hello on it before anything else.
+    fn owed(l: *Link) void {
         l.mutex.lock();
         defer l.mutex.unlock();
         for (&l.streams) |*s| {
             s.welcomed = false;
             s.hello_owed = !s.ended;
+            // An end the recorder did not say it took is owed again.
+            s.end_sent = false;
         }
     }
 
@@ -816,6 +912,7 @@ pub const Link = struct {
             l.out.int(u64, last);
             s.sent = last;
             s.end_sent = true;
+            s.end_of = count;
             s.last_frame_ns = t;
             return;
         }
@@ -862,17 +959,25 @@ pub const Link = struct {
             const t = l.now();
             if (t >= until) return;
             if (l.fd < 0) {
-                // Nothing to end on a link that never was, or a recorder gone: the recorder ends
-                // those counts with a gap of unknown size, as a source that died.
+                // Nothing to end on a link that never was.
                 if (l.connects == 0) return;
                 l.connect(t);
-                if (l.fd < 0) return;
+                if (l.fd < 0) {
+                    // The recorder is gone, and may be back before the time is up, as when the engine
+                    // starts again. One that is not ends those counts with a gap of unknown size, as
+                    // of a source that died.
+                    sys.sleepMs(@intCast(@min(finish_retry_ms, (until - t) / std.time.ns_per_ms + 1)));
+                    continue;
+                }
             }
             l.pump(t, true);
             if (l.allEnded()) return;
             l.wait(@intCast(@max(1, (until -| t) / std.time.ns_per_ms)));
         }
     }
+
+    /// How long a stop waits before it tries a recorder that is gone again.
+    const finish_retry_ms = 50;
 
     fn allEnded(l: *Link) bool {
         l.mutex.lock();
@@ -1172,17 +1277,93 @@ fn jwField(jw: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Wri
     try jw.write(value);
 }
 
+/// The most bytes of a line one name of the computer's takes, as JSON writes it: two of them, with
+/// everything else a line says, fit `line_max`, and so does the longest path the observer gives,
+/// unless many of its bytes take several each.
+const name_json_max = 7 * 1024;
+
+/// `jwField` for a name of the computer's: any bytes but zero, which JSON holds only when they are
+/// UTF-8 (`Text`). What a name reads as and which name it is are two things, and the fields after
+/// it keep them apart: two names are the same only when the name and all of these are.
+///
+/// - `<field>_escaped`: the name is not UTF-8, and is written as `jwText` escapes it. A valid name
+///   that spells the same says nothing.
+/// - `<field>_cut`: the name was too long, and is cut, as the boundary's `request` line says it of
+///   a path; `<field>_bytes` is its whole length and `<field>_digest` its `digestOf`.
+fn jwName(jw: *std.json.Stringify, comptime field: []const u8, value: []const u8) std.Io.Writer.Error!void {
+    try jw.objectField(field);
+    var room: usize = name_json_max;
+    const wrote = try jwText(jw, value, &room);
+    try jwHow(jw, field, wrote, value);
+}
+
+/// The fields after `field` that say how `whole`, its bytes, was written.
+fn jwHow(jw: *std.json.Stringify, comptime field: []const u8, wrote: Wrote, whole: []const u8) std.Io.Writer.Error!void {
+    if (wrote.escaped) try jwField(jw, field ++ "_escaped", true);
+    if (!wrote.cut) return;
+    try jwField(jw, field ++ "_cut", true);
+    try jwField(jw, field ++ "_bytes", whole.len);
+    var hex: [16]u8 = undefined;
+    try jwField(jw, field ++ "_digest", digestOf(whole, &hex));
+}
+
+/// The first 8 bytes of the SHA-256 of `bytes`, as 16 lowercase hex digits.
+fn digestOf(bytes: []const u8, hex: *[16]u8) []const u8 {
+    var sum: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &sum, .{});
+    hex.* = std.fmt.bytesToHex(sum[0..8].*, .lower);
+    return hex;
+}
+
+/// How `jwText` wrote a text: whether it is not UTF-8, and whether its end is missing.
+const Wrote = struct { escaped: bool = false, cut: bool = false };
+
+/// Writes `value` as a JSON string of at most `room` bytes between its quotes, which it takes from
+/// `room`. A text that is not UTF-8 has each byte that is no part of a
+/// character written `\xNN`, and its backslashes `\\`, as the decoders write a program's text:
+/// two such texts that differ are written as two.
+fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Writer.Error!Wrote {
+    const whole = std.unicode.utf8ValidateSlice(value);
+    // No byte takes more than six.
+    if (whole and value.len * 6 <= room.*) {
+        // Every line is written in memory: what the string took is what the writer moved by.
+        const before = jw.writer.end;
+        try jw.write(value);
+        room.* -|= jw.writer.end - before;
+        return .{};
+    }
+    try jw.beginWriteRaw();
+    defer jw.endWriteRaw();
+    try jw.writer.writeByte('"');
+    var it: io.printable.Iterator = .{ .bytes = value };
+    const fits = while (it.next()) |item| {
+        var buf: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        switch (item) {
+            .byte => |b| try w.print("\\\\x{x:0>2}", .{b}),
+            .char => |ch| if (!whole and ch.cp == '\\') {
+                try w.writeAll("\\\\\\\\");
+            } else try std.json.Stringify.encodeJsonStringChars(ch.bytes, jw.options, &w),
+        }
+        if (w.end > room.*) break false;
+        room.* -= w.end;
+        try jw.writer.writeAll(w.buffered());
+    } else true;
+    try jw.writer.writeByte('"');
+    return .{ .escaped = !whole, .cut = !fits };
+}
+
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jwField(jw, "op", @tagName(fact.op));
     if (path) |p| {
-        try jwField(jw, "path", p);
+        try jwName(jw, "path", p);
     } else if (fact.file) |f| {
         // A file the observer cannot name: its inode stands for its path.
         var b: [32]u8 = undefined;
         try jwField(jw, "path", std.fmt.bufPrint(&b, "<inode {d}>", .{f.ino}) catch "<inode>");
     }
-    if (old_path) |p| try jwField(jw, "old_path", p);
+    if (old_path) |p| try jwName(jw, "old_path", p);
     if (fact.file) |f| {
         try jwField(jw, "ino", f.ino);
         try jwField(jw, "gen", f.gen);
@@ -1229,19 +1410,26 @@ fn writeDiskGap(jw: *std.json.Stringify, g: observer.Gap) std.Io.Writer.Error!vo
 
 /// A record of the report rings as a line: `process` for a process's life and a touch of one
 /// process by another, `file` for what a process did to a file, `connection` for what it sent
-/// on the network. Null for a record that says none of these (a cgroup, a raw socket, a piece).
+/// on the network. Null for a record that says none of these (`kernelKind`), or whose fields do
+/// not fit `out`.
 pub fn kernelLine(out: []u8, r: *const ring_drain.Record) ?Mapped {
-    const kind: []const u8 = switch (r.kind) {
-        .fork, .exec, .exit, .ptrace, .memwrite => "process",
-        .create, .link, .unlink, .rename, .rename_over, .tmpfile, .setattr, .write, .mmap_write, .mmap_shared, .sync, .blkwrite => "file",
-        .connect, .tcp_syn, .udp_send, .egress => "connection",
-        .cgroup, .rawsock, .piece => return null,
-        _ => return null,
-    };
+    const kind = kernelKind(r) orelse return null;
     var w: std.Io.Writer = .fixed(out);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeKernel(&jw, kind, r) catch return null;
     return .{ .kind = kind, .fields = w.buffered() };
+}
+
+/// The kind of line a record of the report rings makes; null when it makes none (a cgroup, a raw
+/// socket, a piece).
+fn kernelKind(r: *const ring_drain.Record) ?[]const u8 {
+    return switch (r.kind) {
+        .fork, .exec, .exit, .ptrace, .memwrite => "process",
+        .create, .link, .unlink, .rename, .rename_over, .tmpfile, .setattr, .write, .mmap_write, .mmap_shared, .sync, .blkwrite => "file",
+        .connect, .tcp_syn, .udp_send, .egress => "connection",
+        .cgroup, .rawsock, .piece => null,
+        _ => null,
+    };
 }
 
 fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.Record) std.Io.Writer.Error!void {
@@ -1258,8 +1446,25 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jw.objectField("argv");
                 try jw.beginArray();
                 var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
-                while (parts.next()) |a| try jw.write(a);
+                var room: usize = 2 * name_json_max;
+                var wrote: Wrote = .{};
+                while (parts.next()) |a| {
+                    // The quotes and the comma of each count too: a program may have thousands.
+                    wrote.cut = room < 3;
+                    if (wrote.cut) break;
+                    room -= 3;
+                    const one = try jwText(jw, a, &room);
+                    wrote.escaped = wrote.escaped or one.escaped;
+                    wrote.cut = one.cut;
+                    if (wrote.cut) break;
+                }
                 try jw.endArray();
+                try jwHow(jw, "argv", wrote, r.text);
+                // Nothing says which of them was escaped: the digest tells two such lists apart.
+                if (wrote.escaped and !wrote.cut) {
+                    var hex: [16]u8 = undefined;
+                    try jwField(jw, "argv_digest", digestOf(r.text, &hex));
+                }
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
             .ptrace, .memwrite => try jwField(jw, "target", r.tid),
@@ -1273,11 +1478,11 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
         try jwField(jw, "aux", r.aux);
         switch (r.kind) {
             .rename => if (ring_matcher.renameOf(r.text, r.text_whole)) |parts| {
-                try jwField(jw, "name", parts.new.slice());
-                try jwField(jw, "old_name", parts.old.slice());
+                try jwName(jw, "name", parts.new.slice());
+                try jwName(jw, "old_name", parts.old.slice());
                 try jwField(jw, "old_dir", parts.old_dir);
             },
-            else => if (r.text.len > 0) try jwField(jw, "name", r.text),
+            else => if (r.text.len > 0) try jwName(jw, "name", r.text),
         }
     } else {
         var b: [64]u8 = undefined;
@@ -1348,12 +1553,14 @@ pub const Opinions = struct {
         o.fd = -1;
     }
 
-    /// Appends every fact opinion and report opinion `m` decided since the last call.
-    pub fn catchUp(o: *Opinions, m: *const matcher_mod.Matcher) void {
+    /// Appends every fact opinion and report opinion `m` decided since the last call. `link` says
+    /// what each fact's line is called in the record as its opinion is written.
+    pub fn catchUp(o: *Opinions, m: *const matcher_mod.Matcher, link: ?*Link) void {
         while (o.written < m.opinions.decided_facts) {
             const i = o.written;
             const opinion = m.opinions.ofFact(i) orelse break;
-            const line: u64 = if (i < m.fact_len) m.facts[i].line else 0;
+            const place: u64 = if (i < m.fact_len) m.facts[i].line else 0;
+            const line = if (link) |l| l.diskLine(place) else Numbered.Line{ .count = null, .n = place };
             var buf: [512]u8 = undefined;
             const text = opinionLine(&buf, o.process, i, line, opinion) orelse return;
             if (!appendLine(o.fd, text)) return;
@@ -1395,7 +1602,9 @@ fn appendLineWith(fd: Fd, bytes: []const u8, write_fn: *const fn (Fd, []const u8
     return true;
 }
 
-pub fn opinionLine(buf: []u8, process: u64, index: u32, line: u64, opinion: types.FactOpinion) ?[]const u8 {
+/// The opinion of fact `index`. `line` null: the record has no number for its line, and `fact_line`
+/// is 0, which is no line's, since a reader older than this takes no opinion without the field.
+pub fn opinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, opinion: types.FactOpinion) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeOpinion(&jw, process, index, line, opinion) catch return null;
@@ -1418,10 +1627,13 @@ fn beginOpinionHeader(jw: *std.json.Stringify, process: u64) std.Io.Writer.Error
     try jwField(jw, "process", process);
 }
 
-fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: u64, opinion: types.FactOpinion) std.Io.Writer.Error!void {
+fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, opinion: types.FactOpinion) std.Io.Writer.Error!void {
     try beginOpinionHeader(jw, process);
     try jwField(jw, "fact_index", index);
-    try jwField(jw, "fact_line", line);
+    try jwField(jw, "fact_line", if (line) |l| l.n else 0);
+    // The recorder's count the number is of. Without it, the number is of the first count of the
+    // process, which had no name yet: a number of a count lost since is never read as a later one's.
+    if (line) |l| if (l.count) |count| try jwField(jw, "fact_count", count);
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => |run| {
@@ -1492,6 +1704,131 @@ test "a link whose socket is full waits for room, never for a heartbeat it could
     }
     // Its heartbeats are long due, and still nothing can leave: only the socket ends the wait.
     try testing.expectEqual(@as(i32, -1), l.waitMs(60 * second));
+}
+
+test "an opinion names its fact's line in the count the line is in, and none of a count that was lost" {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{});
+    defer l.destroy();
+    const s = &l.streams[indexOf(.disk_tap)];
+    const fact: observer.Event = .{ .fact = .{ .commit = 1, .fact = .{ .op = .write }, .checksum_unchecked = false } };
+    const T = struct {
+        fn say(link: *Link, what: @FieldType(Reply, "what")) void {
+            link.streams[indexOf(.disk_tap)].answer(.{ .stream = .disk_tap, .what = what }, link.process);
+        }
+    };
+    // Before the recorder is there, a number is the first count's.
+    var places: [12]u64 = undefined;
+    for (places[0..11]) |*p| p.* = l.diskEvent(fact, null);
+    try testing.expectEqual(@as(?Numbered.Line, .{ .count = null, .n = 11 }), l.diskLine(places[10]));
+    // It takes ten lines, and then holds the count no more.
+    T.say(l, .{ .welcome = .{ .count = 3, .last_held = 0, .process = l.process } });
+    T.say(l, .{ .ack = .{ .count = 3, .last = 10 } });
+    try testing.expectEqual(@as(?Numbered.Line, .{ .count = 3, .n = 11 }), l.diskLine(places[10]));
+    T.say(l, .{ .stale = .{ .count = 3 } });
+    // The eleventh is line 1 of a count that has no name yet; the tenth is the lost count's.
+    try testing.expectEqual(@as(?Numbered.Line, null), l.diskLine(places[10]));
+    places[11] = l.diskEvent(fact, null);
+    T.say(l, .{ .welcome = .{ .count = 4, .last_held = 0, .process = l.process } });
+    try testing.expectEqual(@as(u64, 1), s.at(0).n);
+
+    const m = try testing.allocator.create(matcher_mod.Matcher);
+    defer testing.allocator.destroy(m);
+    try m.init(1, 0);
+    const c0 = m.count();
+    var facts: [3]types.FileFact = undefined;
+    for (&facts, 0..) |*f, i| f.* = .{ .op = .create, .file = .{ .dev = 1, .ino = 100 + i, .gen = 1 }, .entry = .{ .parent = 2, .name = try .of("f") } };
+    try m.commit(c0, 1, 10, 50, &facts);
+    for (places[9..12], m.facts[0..3]) |p, *f| f.line = p;
+    try m.delivered(c0, 1);
+    try m.drained(c0, 10);
+    _ = try m.decide();
+    try m.finish();
+    var op = try Opinions.open(td.path(), 77);
+    defer op.close();
+    op.catchUp(m, l);
+    var pb: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&pb, "{s}/opinions.jsonl", .{td.path()}), 16384);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":0,\"fact_line\":0,\"opinion\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":1,\"fact_line\":1,\"fact_count\":4,") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":2,\"fact_line\":2,\"fact_count\":4,") != null);
+}
+
+test "a stop tries again a recorder that is back in time, and never says a last gap twice" {
+    var td = try daemon.lock.TestDir.make();
+    defer sys.removeTree(testing.allocator, td.path(), 3) catch |err| std.debug.print("left behind: {t}\n", .{err});
+    var rb: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&rb, "{s}/run", .{td.path()}));
+    const l = try Link.create(testing.allocator, td.path(), 7, .{});
+    defer l.destroy();
+    const s = &l.streams[indexOf(.disk_tap)];
+    s.put("file_change", "{}");
+    // The last numbers are of lines that found no room.
+    s.skip(5);
+    s.answer(.{ .stream = .disk_tap, .what = .{ .welcome = .{ .count = 4, .last_held = 0, .process = l.process } } }, l.process);
+    // The link was there, its lines were taken and the end was sent, and then the recorder left.
+    l.connects = 1;
+    l.fill(s, .disk_tap, 1, true);
+    s.answer(.{ .stream = .disk_tap, .what = .{ .ack = .{ .count = 4, .last = 1 } } }, l.process);
+    try testing.expect(s.end_sent and !s.ended);
+    const Stop = struct {
+        fn run(link: *Link, over: *std.atomic.Value(bool)) void {
+            link.finish();
+            over.store(true, .release);
+        }
+    };
+    var over: std.atomic.Value(bool) = .init(false);
+    const stop = try std.Thread.spawn(.{}, Stop.run, .{ l, &over });
+    defer stop.join();
+    // It finds nobody first, for as long as a few tries take.
+    sys.sleepMs(120);
+    const listener = try socket.listen(l.path());
+    defer sys.close(listener);
+    try testing.expect(try socket.pollReadable(listener, 5000));
+    const conn = try socket.acceptNext(listener) orelse return error.TestUnexpectedResult;
+    defer sys.close(conn);
+    socket.setTimeouts(conn, 5000);
+    // Its hello asks for count 4, which the end closed: stale.
+    var hello: [envelope_size + 21]u8 = undefined;
+    try testing.expectEqual(hello.len, try socket.recvFull(conn, &hello));
+    try testing.expectEqual(@as(u8, 1), hello[envelope_size]);
+    try testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, hello[hello.len - 8 ..], .little));
+    var stale: [reply_size]u8 = @splat(0);
+    std.mem.writeInt(u32, stale[0..4], reply_body_size, .little);
+    std.mem.writeInt(u64, stale[4..12], 7, .little);
+    stale[12..14].* = originOf(.disk_tap);
+    stale[14] = 4;
+    std.mem.writeInt(u64, stale[15..23], 4, .little);
+    try sys.writeAll(conn, &stale);
+    // The count is over: no other is asked for, and the stop ends.
+    var more: [1]u8 = undefined;
+    socket.setTimeouts(conn, 1000);
+    while (!over.load(.acquire)) {
+        if (try socket.pollReadable(conn, 10)) try testing.expectEqual(@as(?usize, 0), try socket.recvSome(conn, &more));
+    }
+    try testing.expectEqual(@as(?u64, 4), s.count);
+}
+
+test "a link lost after a count's end was sent ends the count again on the next one" {
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{});
+    defer l.destroy();
+    const s = &l.streams[indexOf(.kernel_ring)];
+    s.put("file", "{}");
+    s.answer(.{ .stream = .kernel_ring, .what = .{ .welcome = .{ .count = 4, .last_held = 0, .process = l.process } } }, l.process);
+    l.fill(s, .kernel_ring, 1, true);
+    try testing.expect(s.end_sent and !s.ended);
+    // The recorder is gone before it says the count ended, and comes back with what it holds.
+    l.disconnect();
+    l.owed();
+    l.fill(s, .kernel_ring, 2, true);
+    s.answer(.{ .stream = .kernel_ring, .what = .{ .welcome = .{ .count = 4, .last_held = 1, .process = l.process } } }, l.process);
+    l.out.len = 0;
+    l.fill(s, .kernel_ring, 3, true);
+    // The end, with the last number: a frame of kind 4.
+    try testing.expectEqual(@as(usize, envelope_size + 17), l.out.len);
+    try testing.expectEqual(@as(u8, 4), l.out.buf[envelope_size]);
 }
 
 test "the boundary's lines read as the record's kinds, with no field every line carries" {
@@ -1630,6 +1967,126 @@ test "the kernel's records read as process, file and connection reports" {
     try testing.expect(kernelLine(&out, &r) == null);
 }
 
+test "a name that is not UTF-8 is still a name, each byte that is no character written as \\xNN" {
+    var out: [1024]u8 = undefined;
+    const raw = "caf\xe9 \"\\\xe2\x82.txt";
+    var w: std.Io.Writer = .fixed(&out);
+    var jw: std.json.Stringify = .{ .writer = &w };
+    var p: [64]u8 = undefined;
+    try writeFileChange(&jw, 9, &.{ .op = .create }, false, try std.fmt.bufPrint(&p, "/{s}", .{raw}), null);
+    try testing.expectEqualStrings(
+        \\{"op":"create","path":"/caf\\xe9 \"\\\\\\xe2\\x82.txt","path_escaped":true,"commit":9,"size":0,"mode":0,"metadata":false,"checksum_unchecked":false}
+    , w.buffered());
+    // A name that is UTF-8 is written as it is, a backslash in it too: one that spells `\xe9` reads
+    // as the one above, and only that one says that its bytes were escaped.
+    try testing.expectEqualStrings(
+        \\{"path":"/a\\xe9 é"}
+    , blk: {
+        w = .fixed(&out);
+        jw = .{ .writer = &w };
+        try jw.beginObject();
+        try jwName(&jw, "path", "/a\\xe9 \u{e9}");
+        try jw.endObject();
+        break :blk w.buffered();
+    });
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "rm\x00caf\xe9\x00", .text_whole = true, .passed_over_before = 0 };
+    var m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\\\\xe9\"],\"argv_escaped\":true,\"argv_digest\":\"") != null);
+    r.kind = .unlink;
+    r.text = "caf\xe9";
+    m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\\\\xe9\",\"name_escaped\":true") != null);
+}
+
+test "a path or arguments no line can hold are cut and said to be, never a line lost" {
+    const out = try testing.allocator.alloc(u8, line_max);
+    defer testing.allocator.free(out);
+    // As long as the observer gives one, each byte the longest JSON makes of any: a rename's two.
+    var path: [observer.path_max + 256]u8 = undefined;
+    for ([_]u8{ 0x01, 0xff }) |b| {
+        @memset(&path, b);
+        path[0] = '/';
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        const fact: types.FileFact = .{ .op = .rename, .file = .{ .dev = 1, .ino = std.math.maxInt(u32), .gen = 1 }, .size = std.math.maxInt(u40), .range_count = 4 };
+        try writeFileChange(&jw, 7, &fact, false, &path, &path);
+        const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+        defer got.deinit();
+        const o = got.value.object;
+        for ([_][]const u8{ "path", "old_path" }, [_][]const u8{ "path_cut", "old_path_cut" }, [_][]const u8{ "path_bytes", "old_path_bytes" }) |name, cut, bytes| {
+            try testing.expect(o.get(name).?.string.len > 1000);
+            try testing.expect(o.get(cut).?.bool);
+            try testing.expectEqual(@as(i64, path.len), o.get(bytes).?.integer);
+        }
+        try testing.expectEqual(b == 0xff, o.get("path_escaped") != null);
+    }
+    // Two paths alike as far as a line holds them are told apart by the digest of the whole.
+    {
+        @memset(&path, 1);
+        var other = path;
+        other[path.len - 1] = 2;
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        try writeFileChange(&jw, 7, &.{ .op = .rename }, false, &path, &other);
+        const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+        defer got.deinit();
+        const o = got.value.object;
+        try testing.expectEqualStrings(o.get("path").?.string, o.get("old_path").?.string);
+        const digest = (o.get("path_digest") orelse return error.TestUnexpectedResult).string;
+        try testing.expectEqual(@as(usize, 16), digest.len);
+        try testing.expect(!std.mem.eql(u8, digest, o.get("old_path_digest").?.string));
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&path, &sum, .{});
+        var hex: [16]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&hex, "{x}", .{sum[0..8]}), digest);
+    }
+    // The longest ordinary path is whole, and nothing is said of it.
+    @memset(&path, 'x');
+    {
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        try writeFileChange(&jw, 7, &.{ .op = .write }, false, &path, &path);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "_cut") == null);
+    }
+    const args = "sh\x00" ++ @as([3000]u8, @splat(1)) ++ "\x00last";
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = args, .text_whole = true, .passed_over_before = 0 };
+    const m = kernelLine(out, &r) orelse return error.TestUnexpectedResult;
+    const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, m.fields, .{});
+    defer got.deinit();
+    const argv = got.value.object.get("argv").?.array.items;
+    try testing.expectEqual(@as(usize, 2), argv.len);
+    try testing.expectEqualStrings("sh", argv[0].string);
+    try testing.expect(argv[1].string.len > 1000 and argv[1].string.len < 3000);
+    try testing.expect(got.value.object.get("argv_cut").?.bool);
+    try testing.expectEqual(@as(i64, args.len), got.value.object.get("argv_bytes").?.integer);
+    try testing.expectEqual(@as(usize, 16), (got.value.object.get("argv_digest") orelse return error.TestUnexpectedResult).string.len);
+    // Many short ones, each of them six times as long in the line.
+    const short: [2000][3]u8 = @splat("\x01\x01\x00".*);
+    r.text = std.mem.asBytes(&short);
+    const many = kernelLine(out, &r) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, many.fields, "\"argv_cut\":true") != null);
+}
+
+test "a kernel record that makes no line it should is a gap, never a line lost unsaid" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{});
+    defer link.destroy();
+    const tap = link.kernelTap();
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "sh", .text_whole = true, .passed_over_before = 0 };
+    // No room for the fields.
+    const room = link.fields_buf;
+    link.fields_buf = room[0..16];
+    tap.record(tap.ctx, &r);
+    link.fields_buf = room;
+    var k = link.snapshot(.kernel_ring);
+    try testing.expectEqual(@as(u64, 2), k.next_n);
+    try testing.expectEqual(@as(u64, 1), k.dropped);
+    // One that says nothing for the record takes no number.
+    r.kind = .cgroup;
+    tap.record(tap.ctx, &r);
+    k = link.snapshot(.kernel_ring);
+    try testing.expectEqual(@as(u64, 2), k.next_n);
+}
+
 test "a file fact names its path, or its inode, and a gap its reason" {
     var out: [1024]u8 = undefined;
     const fact: types.FileFact = .{ .op = .write, .file = .{ .dev = 1, .ino = 40, .gen = 2 }, .size = 512, .mode = 0o100644 };
@@ -1643,15 +2100,15 @@ test "an opinion is one line naming the matcher, the fact and what it decided" {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(
         "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":3,\"fact_line\":12,\"opinion\":{\"matched\":2}}\n",
-        opinionLine(&buf, 7, 3, 12, .{ .matched = 2 }) orelse return error.TestUnexpectedResult,
+        opinionLine(&buf, 7, 3, .{ .count = null, .n = 12 }, .{ .matched = 2 }) orelse return error.TestUnexpectedResult,
     );
     try testing.expectEqualStrings(
-        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"unattributed\":\"no_report\"}}\n",
-        opinionLine(&buf, 7, 0, 1, .{ .unattributed = .no_report }) orelse return error.TestUnexpectedResult,
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"fact_count\":5,\"opinion\":{\"unattributed\":\"no_report\"}}\n",
+        opinionLine(&buf, 7, 0, .{ .count = 5, .n = 1 }, .{ .unattributed = .no_report }) orelse return error.TestUnexpectedResult,
     );
     try testing.expectEqualStrings(
-        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"opinion\":\"unverified_touched\"}\n",
-        opinionLine(&buf, 7, 0, 1, .unverified_touched) orelse return error.TestUnexpectedResult,
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":0,\"opinion\":\"unverified_touched\"}\n",
+        opinionLine(&buf, 7, 0, null, .unverified_touched) orelse return error.TestUnexpectedResult,
     );
 }
 
@@ -1854,7 +2311,7 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
 
     var op = try Opinions.open(root_path, 77);
     defer op.close();
-    op.catchUp(m);
+    op.catchUp(m, null);
 
     var op_buf: sys.PathBuf = undefined;
     const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{root_path});
@@ -1879,4 +2336,17 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
     const after = try sys.readFileAlloc(testing.allocator, op_path, 16384);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(text, after);
+}
+
+test "events of the disk left out of a transaction take as many numbers, with no line" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    defer link.destroy();
+    const s = &link.streams[indexOf(.disk_tap)];
+    _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 3 } }, null);
+    _ = link.diskEvent(.{ .gap = .{ .reason = .left_out, .commit = 3, .events = 4_000_000 } }, null);
+    _ = link.diskEvent(.{ .commit = 3 }, null);
+    _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 4 } }, null);
+    try testing.expectEqual(@as(usize, 2), s.len);
+    try testing.expectEqual(@as(u64, 1), s.at(0).n);
+    try testing.expectEqual(@as(u64, 4_000_002), s.at(1).n);
 }

@@ -261,6 +261,8 @@ pub const Problem = union(enum) {
     secret_value_flag,
     /// A flag of every command given a value it does not take, or none when it needs one.
     global_value: []const u8,
+    /// `--data` or `--server` given twice to a command that is no group.
+    given_twice: []const u8,
     missing: *const Param,
     extra_argument: []const u8,
     no_value: *const Param,
@@ -286,7 +288,7 @@ pub const Problem = union(enum) {
     /// The directory a `--dest-path` names does not exist: the path, as it was given.
     no_such_dir: []const u8,
     /// A `--dest-path`, made absolute, is longer than a path the engine takes.
-    path_too_long,
+    path_too_long: *const Param,
     /// `ravine proxy` is given anything but one computer id, with or without `--data`.
     proxy_usage,
     /// `ravine ssh-install` is given an unknown flag or extra arguments.
@@ -319,7 +321,7 @@ pub const Usage = struct {
         return switch (self.problem) {
             .invalid => |code| code,
             .refused_value => |r| r.code,
-            .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
+            .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value, .given_twice => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
             .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
             .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage, .ssh_entries_usage, .recipe_usage => null,
@@ -660,13 +662,61 @@ fn takeFlagSlot(args: []const []const u8, i: *usize, comptime name: []const u8, 
     return true;
 }
 
+/// What is wrong with `value` given to the flag `name`, whose slot holds `earlier`: it is empty,
+/// or the flag was given before, as itself or by its alias, said by the name `twice`.
+fn wrongSlot(earlier: ?[]const u8, value: []const u8, comptime name: []const u8, comptime twice: []const u8) ?Problem {
+    if (value.len == 0) return .{ .global_value = name };
+    return if (earlier != null) .{ .given_twice = twice } else null;
+}
+
+/// The flags of every command written before a command that is no group: `ravine --data <dir>
+/// store status` is `ravine store status --data <dir>`.
+const Leading = struct {
+    data: ?[]const u8 = null,
+    server: ?[]const u8 = null,
+    /// Given though none of these commands takes it.
+    json: bool = false,
+    /// One of them given twice or with no value: what is wrong, whatever the command.
+    problem: ?Problem = null,
+    /// The place of the first word that is none of them.
+    at: usize = 0,
+
+    fn read(args: []const []const u8) Leading {
+        var lead: Leading = .{};
+        while (lead.at < args.len) : (lead.at += 1) {
+            if (std.mem.eql(u8, args[lead.at], "--json")) {
+                lead.json = true;
+                continue;
+            }
+            if (flagValue(args, &lead.at, "--data")) |value| {
+                lead.take(&lead.data, value, "data", "data");
+            } else if (flagValue(args, &lead.at, "--server")) |value| {
+                lead.take(&lead.server, value, "server", "server");
+            } else if (flagValue(args, &lead.at, "--host")) |value| {
+                lead.take(&lead.server, value, "host", "server");
+            } else break;
+        }
+        return lead;
+    }
+
+    fn take(lead: *Leading, slot: *?[]const u8, value: []const u8, comptime name: []const u8, comptime twice: []const u8) void {
+        lead.problem = lead.problem orelse wrongSlot(slot.*, value, name, twice);
+        if (slot.* == null) slot.* = value;
+    }
+
+    /// A request of a command that takes `--data`, wrong until its words are read.
+    fn request(lead: *const Leading, problem: Problem) Request {
+        return .{ .json = lead.json, .data = lead.data, .what = .{ .usage = .{ .scope = .{}, .problem = problem } } };
+    }
+};
+
 /// `ravine proxy <computer> [--data <dir>] [--allow-env <pattern>]...`, the arguments after
 /// `proxy`. `--help` / `-h` is the help of the command as a whole.
-fn parseProxy(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } } };
+fn parseProxy(args: []const []const u8, lead: *const Leading) Request {
+    var req = lead.request(.proxy_usage);
     var computer: ?u64 = null;
-    var given: ProxyArgs = .{ .computer = 0 };
-    var bad = false;
+    var given: ProxyArgs = .{ .computer = 0, .host = lead.server };
+    var bad = lead.json or if (lead.server) |name| !fleet.validName(name) else false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -702,9 +752,9 @@ fn parseProxy(args: []const []const u8) Request {
 }
 
 /// A command taking only `--data <dir>` (and `--help` / `-h`): `engine relay` and `ssh-entries`.
-fn parseDataOnly(args: []const []const u8, usage_problem: Problem, ok: What) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = usage_problem } } };
-    var bad = false;
+fn parseDataOnly(args: []const []const u8, lead: *const Leading, usage_problem: Problem, ok: What) Request {
+    var req = lead.request(usage_problem);
+    var bad = lead.json or lead.server != null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (isHelpFlag(args[i])) {
@@ -719,10 +769,10 @@ fn parseDataOnly(args: []const []const u8, usage_problem: Problem, ok: What) Req
 }
 
 /// `ravine proxy-vm <computer> [--data <dir>]`, the arguments after `proxy-vm`.
-fn parseProxyVm(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } } };
+fn parseProxyVm(args: []const []const u8, lead: *const Leading) Request {
+    var req = lead.request(.proxy_vm_usage);
     var computer: ?u64 = null;
-    var bad = false;
+    var bad = lead.json or lead.server != null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (isHelpFlag(args[i])) {
@@ -804,14 +854,14 @@ fn serverWords(args: []const []const u8, req: *Request) ServerWords {
 
 /// `ravine server ...` (alias `ravine host ...`): server management, readiness checks, setup,
 /// in-place updates, uninstall, CA key signing, and SSH sync.
-fn parseHost(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .host_usage } } };
+fn parseHost(args: []const []const u8, lead: *const Leading) Request {
+    var req = lead.request(.host_usage);
     const got = serverWords(args, &req);
     if (got.help) {
         req.what = .{ .help = .{} };
         return req;
     }
-    if (got.bad or got.len == 0) return req;
+    if (got.bad or got.len == 0 or lead.json or lead.server != null) return req;
     const action = got.words[0];
     const rest = got.words[1..got.len];
     if (std.mem.eql(u8, action, "add")) {
@@ -881,13 +931,13 @@ pub const store_gib_max = 1 << 20;
 
 /// `ravine store status [--host <name>]` and `ravine store grow <size-gib> [--host <name>]`,
 /// each with or without `--data`: the arguments after `store`.
-fn parseStore(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .store_usage } } };
+fn parseStore(args: []const []const u8, lead: *const Leading) Request {
+    var req = lead.request(.store_usage);
     var words: [2][]const u8 = undefined;
     var len: usize = 0;
-    var raw_host: ?[]const u8 = null;
+    var raw_host: ?[]const u8 = lead.server;
     var help = false;
-    var bad = false;
+    var bad = lead.json;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -931,7 +981,7 @@ fn parseStore(args: []const []const u8) Request {
     return req;
 }
 
-/// Locates the group after any leading data or output flags.
+/// Locates the group after any leading data, output or server flags.
 fn recipeGroup(args: []const []const u8) ?usize {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -939,6 +989,7 @@ fn recipeGroup(args: []const []const u8) ?usize {
         if (std.mem.eql(u8, word, "recipe")) return i;
         if (std.mem.eql(u8, word, "--json")) continue;
         if (flagValue(args, &i, "--data") != null) continue;
+        if (flagValue(args, &i, "--server") != null or flagValue(args, &i, "--host") != null) continue;
         return null;
     }
     return null;
@@ -982,6 +1033,7 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
             inline for (.{
                 .{ "--data", &req.data },
                 .{ "--host", &req.host },
+                .{ "--server", &req.host },
                 .{ "--lock", &lock_path },
                 .{ "--helper", &paths.helper },
                 .{ "--base-disk", &paths.base_disk },
@@ -990,9 +1042,21 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
                 .{ "--gvproxy", &paths.gvproxy },
             }) |pair| {
                 if (flagValue(args, &i, pair[0])) |value| {
+                    const every: ?Problem = if (comptime std.mem.eql(u8, pair[0], "--data"))
+                        wrongSlot(req.data, value, "data", "data")
+                    else if (comptime std.mem.eql(u8, pair[0], "--server"))
+                        wrongSlot(req.host, value, "server", "server")
+                    else if (comptime std.mem.eql(u8, pair[0], "--host"))
+                        wrongSlot(req.host, value, "host", "server")
+                    else
+                        null;
+                    if (every) |problem| {
+                        req.what = .{ .usage = .{ .scope = .{ .recipe = true }, .problem = problem } };
+                        return req;
+                    }
                     if (value.len == 0 or isFlag(value) or pair[1].* != null) return req;
                     pair[1].* = value;
-                    if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host") and !std.mem.eql(u8, pair[0], "--lock")) has_paths = true;
+                    if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host") and !std.mem.eql(u8, pair[0], "--server") and !std.mem.eql(u8, pair[0], "--lock")) has_paths = true;
                     continue :args_loop;
                 }
             }
@@ -1031,7 +1095,10 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
         if (req.host) |host| {
             if (std.mem.eql(u8, host, fleet.local_name)) {
                 req.host = null;
-            } else if (!fleet.validName(host)) return req;
+            } else if (!fleet.validName(host)) {
+                req.what = .{ .usage = .{ .scope = .{ .recipe = true }, .problem = .{ .bad_host = host } } };
+                return req;
+            }
         }
         req.what = .{ .recipe = .{ .build = .{ .name = words[1], .paths = paths } } };
         return req;
@@ -1068,10 +1135,10 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
 }
 
 /// `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`.
-fn parseSshInstall(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } } };
+fn parseSshInstall(args: []const []const u8, lead: *const Leading) Request {
+    var req = lead.request(.ssh_install_usage);
     var given: SshInstallArgs = .{};
-    var bad = false;
+    var bad = lead.json or lead.server != null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -1094,16 +1161,44 @@ fn parseSshInstall(args: []const []const u8) Request {
     return req;
 }
 
+/// Reads a command that is no group, or null when the words name none.
+fn parseAlone(args: []const []const u8) ?Request {
+    const lead = Leading.read(args);
+    const words = args[lead.at..];
+    if (words.len == 0) return null;
+    const first = words[0];
+    var req = if (std.mem.eql(u8, first, "proxy"))
+        parseProxy(words[1..], &lead)
+    else if (sameName(first, "ssh_install"))
+        parseSshInstall(words[1..], &lead)
+    else if (sameName(first, "proxy_vm"))
+        parseProxyVm(words[1..], &lead)
+    else if (sameName(first, "ssh_entries"))
+        parseDataOnly(words[1..], &lead, .ssh_entries_usage, .ssh_entries)
+    else if (std.mem.eql(u8, first, "server") or std.mem.eql(u8, first, "host"))
+        parseHost(words[1..], &lead)
+    else if (std.mem.eql(u8, first, "store"))
+        parseStore(words[1..], &lead)
+    else if (words.len > 1 and std.mem.eql(u8, first, "engine") and std.mem.eql(u8, words[1], "relay"))
+        parseDataOnly(words[2..], &lead, .relay_usage, .relay)
+    else
+        return null;
+    // Asked for help, the command gives it all the same.
+    if (lead.problem) |problem| switch (req.what) {
+        .help => {},
+        .run, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => req.what = .{ .usage = .{ .scope = .{}, .problem = problem } },
+    };
+    // A program that asked for JSON reads JSON when it is told that there is none.
+    for (words) |word| {
+        if (std.mem.eql(u8, word, "--json")) req.json = true;
+    }
+    return req;
+}
+
 /// Reads the command line, without the program's name.
 pub fn parse(args: []const []const u8) Request {
     if (recipeGroup(args)) |group| return parseRecipe(args, group);
-    if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
-    if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
-    if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
-    if (args.len > 0 and sameName(args[0], "ssh_entries")) return parseDataOnly(args[1..], .ssh_entries_usage, .ssh_entries);
-    if (args.len > 0 and (std.mem.eql(u8, args[0], "server") or std.mem.eql(u8, args[0], "host"))) return parseHost(args[1..]);
-    if (args.len > 0 and std.mem.eql(u8, args[0], "store")) return parseStore(args[1..]);
-    if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseDataOnly(args[2..], .relay_usage, .relay);
+    if (parseAlone(args)) |req| return req;
     var req: Request = .{ .json = false, .data = null, .what = .version };
     var named: Hosts = .{};
     var help = false;
@@ -1628,8 +1723,9 @@ test "ravine proxy takes one computer id and the data directory, and nothing els
             else => return error.TestUnexpectedResult,
         }
     }
-    // Only the first word is `proxy`: elsewhere it is no group.
-    try testing.expectEqualStrings("proxy", (try problemOf(&.{ "--json", "proxy", "1" })).unknown_group);
+    // Only the first word that is no flag is `proxy`: elsewhere it is a word like any other.
+    try testing.expectEqualStrings("proxy", (try problemOf(&.{ "engine", "proxy", "1" })).unknown_action);
+    try testing.expectEqualStrings("nope", (try problemOf(&.{ "nope", "proxy", "1" })).unknown_group);
 }
 
 test "ravine proxy takes the variables the user allows, each a pattern, a few at most" {
@@ -1861,7 +1957,7 @@ test "ravine engine relay and proxy-vm take the data directory, and proxy-vm one
     }) |args| try testing.expectEqual(Problem.relay_usage, try problemOf(args));
     // The engine's own actions are read as before.
     try testing.expectEqual(Action.engine_status, (try run(&.{ "engine", "status" })).action);
-    try testing.expectEqualStrings("relay", (try problemOf(&.{ "--json", "engine", "relay" })).unknown_action);
+    try testing.expectEqualStrings("relay", (try problemOf(&.{ "computers", "relay" })).unknown_action);
 
     switch (parse(&.{ "proxy-vm", "12" }).what) {
         .proxy_vm => |computer| try testing.expectEqual(@as(u64, 12), computer),
@@ -2028,4 +2124,60 @@ test "ravine server primary group and --server alias work across onboarding subc
     try testing.expectEqualStrings("devbox", parse(&.{ "proxy", "7", "--server", "devbox" }).what.proxy.host.?);
     try testing.expectEqualStrings("devbox", parse(&.{ "store", "status", "--server", "devbox" }).what.store.host.?);
     try testing.expect(parse(&.{ "store", "status", "--server=local" }).what.store.host == null);
+}
+
+test "the flags of every command are read before a command that is no group as they are after it" {
+    const pairs = [_]struct { before: []const []const u8, after: []const []const u8 }{
+        .{ .before = &.{ "--data", "/d", "host", "list" }, .after = &.{ "host", "list", "--data", "/d" } },
+        .{ .before = &.{ "--data=/d", "server", "status", "devbox" }, .after = &.{ "server", "status", "devbox", "--data=/d" } },
+        .{ .before = &.{ "--data", "/d", "store", "status" }, .after = &.{ "store", "status", "--data", "/d" } },
+        .{ .before = &.{ "--server", "devbox", "--data", "/d", "store", "grow", "80" }, .after = &.{ "store", "grow", "80", "--server", "devbox", "--data", "/d" } },
+        .{ .before = &.{ "--data", "/d", "proxy", "3" }, .after = &.{ "proxy", "3", "--data", "/d" } },
+        .{ .before = &.{ "--host", "devbox", "proxy", "3" }, .after = &.{ "proxy", "3", "--host", "devbox" } },
+        .{ .before = &.{ "--data", "/d", "proxy-vm", "3" }, .after = &.{ "proxy-vm", "3", "--data", "/d" } },
+        .{ .before = &.{ "--data", "/d", "ssh-install", "--uninstall" }, .after = &.{ "ssh-install", "--uninstall", "--data", "/d" } },
+        .{ .before = &.{ "--data", "/d", "ssh-entries" }, .after = &.{ "ssh-entries", "--data", "/d" } },
+        .{ .before = &.{ "--data", "/d", "engine", "relay" }, .after = &.{ "engine", "relay", "--data", "/d" } },
+        .{ .before = &.{ "--server", "devbox", "recipe", "build", "tools" }, .after = &.{ "recipe", "build", "tools", "--host", "devbox" } },
+        .{ .before = &.{ "recipe", "build", "tools", "--server", "devbox" }, .after = &.{ "recipe", "build", "tools", "--host", "devbox" } },
+        .{ .before = &.{ "--host=devbox", "--data", "/d", "recipe", "build", "tools" }, .after = &.{ "recipe", "build", "tools", "--host", "devbox", "--data", "/d" } },
+    };
+    for (pairs) |pair| {
+        errdefer std.debug.print("{s} {s} ...\n", .{ pair.before[0], pair.before[1] });
+        const before = parse(pair.before);
+        const after = parse(pair.after);
+        try testing.expect(std.meta.activeTag(after.what) != .usage);
+        try testing.expectEqualDeep(after, before);
+    }
+    // A flag given on both sides, a server for a command that names none, and a wrong server.
+    try testing.expectEqual(Problem.host_usage, try problemOf(&.{ "--data", "/a", "host", "list", "--data", "/b" }));
+    try testing.expectEqual(Problem.host_usage, try problemOf(&.{ "--server", "devbox", "host", "list" }));
+    try testing.expectEqual(Problem.store_usage, try problemOf(&.{ "--server", "devbox", "store", "status", "--server", "devbox" }));
+    try testing.expectEqualStrings("Dev", (try problemOf(&.{ "--server", "Dev", "store", "status" })).bad_host);
+    // One given twice before the command is said as such, whatever the command.
+    for ([_][]const []const u8{ &.{ "store", "status" }, &.{ "server", "list" }, &.{ "host", "list" }, &.{ "proxy", "3" }, &.{ "proxy-vm", "3" }, &.{"ssh-install"}, &.{"ssh-entries"}, &.{ "engine", "relay" }, &.{ "recipe", "list" } }) |words| {
+        for ([_]struct { []const []const u8, []const u8 }{
+            .{ &.{ "--data", "/a", "--data", "/b" }, "data" },
+            .{ &.{ "--server", "devbox", "--server=mini" }, "server" },
+            .{ &.{ "--host", "devbox", "--server", "mini" }, "server" },
+        }) |given| {
+            var args: [8][]const u8 = undefined;
+            @memcpy(args[0..given[0].len], given[0]);
+            @memcpy(args[given[0].len..][0..words.len], words);
+            const all = args[0 .. given[0].len + words.len];
+            errdefer std.debug.print("{s} ... {s}\n", .{ given[0][0], words[0] });
+            try testing.expectEqualStrings(given[1], (try problemOf(all)).given_twice);
+        }
+        // One given no value, as before a group.
+        try testing.expectEqualStrings("data", (try problemOf(&.{ "--data=", words[0], words[words.len - 1] })).global_value);
+    }
+    try testing.expectEqualStrings("Dev", (try problemOf(&.{ "recipe", "build", "tools", "--server", "Dev" })).bad_host);
+    try testing.expect(parse(&.{ "--server", "local", "store", "status" }).what.store.host == null);
+    // What prints plain text alone refuses --json, and says so as a program that gave it reads.
+    for ([_][]const []const u8{ &.{ "host", "list", "--json" }, &.{ "--json", "host", "list" }, &.{ "store", "status", "--json" }, &.{ "--json", "ssh-install" } }) |args| {
+        const req = parse(args);
+        try testing.expect(req.json and req.what == .usage and req.what.usage.problem != .unknown_group);
+    }
+    // The value of a flag is no command, and a group after a flag is still a group.
+    try testing.expect(parse(&.{ "--data", "store", "engine", "status" }).what == .run);
 }

@@ -3,9 +3,10 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The panel under the menu bar item: the connection, the browser links that wait for the
-/// owner with their two answers, every computer with what can be done to it without the
-/// window, and the way to the window.
+/// The panel under the menu bar item: the connection, what waits for the owner (this Mac's
+/// browser links with their two answers, then a line for each server with what else waits
+/// there), every computer with what can be done to it without the window, and the way to the
+/// window.
 struct MenuBarDeck: View {
     let store: RavineStore
     let fleet: FleetStore
@@ -19,14 +20,15 @@ struct MenuBarDeck: View {
     private static let computerLimit = 8
 
     var body: some View {
-        let links = store.projection?.links ?? []
         let peers = store.fleetSummary.computers
+        let waiting = MenuBarWaiting(fleet: fleet)
+        let links = waiting.links, places = waiting.places
 
         VStack(alignment: .leading, spacing: 0) {
             connection
             Hairline()
 
-            if !links.isEmpty {
+            if !links.isEmpty || !places.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader("Waiting for you", color: palette.amberText)
                     ForEach(links.prefix(Self.linkLimit), id: \.id) { link in
@@ -38,12 +40,30 @@ struct MenuBarDeck: View {
                             .font(.ravine(.small))
                             .foregroundStyle(palette.ink2)
                     }
+                    ForEach(places) { place in
+                        Button { openOverview(on: place.host) } label: {
+                            HStack(spacing: 8) {
+                                Text(verbatim: place.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink)
+                        .help("Answer in Overview")
+                    }
                 }
                 .padding(12)
                 Hairline()
             }
 
-            computers(peers)
+            computers(peers, waiting: waiting)
             Hairline()
 
             HStack(spacing: 4) {
@@ -94,7 +114,7 @@ struct MenuBarDeck: View {
     }
 
     @ViewBuilder
-    private func computers(_ peers: [FleetComputerSummary]) -> some View {
+    private func computers(_ peers: [FleetComputerSummary], waiting: MenuBarWaiting) -> some View {
         if store.projection == nil {
             Text("Ravine is waiting for the engine.")
                 .font(.ravine(.small))
@@ -116,7 +136,10 @@ struct MenuBarDeck: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(peers.prefix(Self.computerLimit), id: \.id) { computer in
-                    DeckComputerRow(store: store, computer: computer) {
+                    DeckComputerRow(
+                        store: store, computer: computer, held: waiting.held[computer.id, default: 0],
+                        links: waiting.links.count { $0.computer == computer.id }
+                    ) {
                         shell.close()
                         fleet.select(host: .local)
                         store.openComputer(computer.id)
@@ -137,10 +160,10 @@ struct MenuBarDeck: View {
         }
     }
 
-    private func openOverview() {
+    private func openOverview(on host: HostID = .local) {
         shell.close()
-        fleet.select(host: .local)
-        store.showOverview()
+        fleet.select(host: host)
+        fleet.store(for: host)?.showOverview()
         RavineMainWindow.bringForward(openWindow)
     }
 }
@@ -243,6 +266,9 @@ private struct DeckLinkRow: View {
 private struct DeckComputerRow: View {
     let store: RavineStore
     let computer: FleetComputerSummary
+    /// How many of its requests and links wait for an answer that can be given now.
+    let held: Int
+    let links: Int
     let open: @MainActor () -> Void
 
     /// The destructive action that waits for a confirmation in this row.
@@ -257,13 +283,13 @@ private struct DeckComputerRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
                 HStack(spacing: 8) {
-                    ShellAperture(store: store, computer: computer)
+                    ShellAperture(store: store, computer: computer, waiting: held + links)
                     Text(computer.name)
                         .font(.ravine(.body, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    ShellComputerAlerts(computer: computer)
+                    ComputerAlertChips(alerts: OverviewLaneAlerts(summary: computer, held: held, links: links).alerts)
                 }
                 Spacer(minLength: 8)
                 if busy {

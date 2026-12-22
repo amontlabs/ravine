@@ -137,8 +137,9 @@ public struct ActiveComputersSummary: Equatable, Sendable {
 
 /// Immediate plan computed when a quit is requested.
 public enum QuitPlan: Equatable, Sendable {
-    /// Not connected to a live engine: close the store and exit immediately.
-    case quitAppOnly
+    /// Not connected to a live engine: close the store, stop an app-launched engine that is still
+    /// starting, then exit.
+    case quitUnconnected
     /// Connected and completely idle: stop an app-launched engine cleanly, then exit.
     case stopIdleEngineAndQuit
     /// One or more computers are active and the preference is `.ask`.
@@ -154,7 +155,7 @@ public enum QuitPlan: Equatable, Sendable {
         savedBehavior: QuitBehavior,
         override: QuitBehavior? = nil
     ) -> QuitPlan {
-        guard isLive, let projection else { return .quitAppOnly }
+        guard isLive, let projection else { return .quitUnconnected }
         let summary = ActiveComputersSummary(projection: projection)
         if summary.isIdle {
             return .stopIdleEngineAndQuit
@@ -325,7 +326,10 @@ public enum QuitStopCoordinator {
         }
         let initialHistory = initialProjection.history
         let deadline = ContinuousClock.now + timeout
-        var tracked: [UInt64: (name: String, actionId: ActionID)] = [:]
+        var tracked: [UInt64: (row: ComputerRow, actionId: ActionID, askedAt: UInt64)] = [:]
+        // Computers another client held or moved before the app heard of it, with the state of the
+        // engine they were asked to stop at: they are asked again at any newer one that shows them free.
+        var movedElsewhere: [UInt64: UInt64] = [:]
 
         while true {
             if Task.isCancelled { return .cancelled }
@@ -343,9 +347,12 @@ public enum QuitStopCoordinator {
                     switch ended.end {
                     case .done:
                         tracked.removeValue(forKey: computerId)
+                    case .refused(let error) where Self.isOfAnEarlierState(error):
+                        tracked.removeValue(forKey: computerId)
+                        movedElsewhere[computerId] = entry.askedAt
                     case .refused, .failed, .unknown:
                         let detail = ended.end.text ?? "The stop did not finish."
-                        return .failed("Could not stop \(entry.name): \(detail)")
+                        return .failed("Could not stop \(entry.row.name): \(detail)")
                     }
                 }
             }
@@ -361,12 +368,14 @@ public enum QuitStopCoordinator {
                 return .failed("\(names) \(verb) still setting up and cannot be stopped until setup finishes.")
             }
 
-            for computer in summary.stoppable where tracked[computer.id] == nil && !store.computerIsHeld(computer.id) {
+            for computer in summary.stoppable
+            where tracked[computer.id] == nil && !store.computerIsHeld(computer.id)
+                && movedElsewhere[computer.id].map({ projection.seq > $0 }) != false {
                 switch store.submit(.stop(computer: computer.id), history: projection.history) {
                 case .started(let actionId):
-                    tracked[computer.id] = (computer.name, actionId)
+                    tracked[computer.id] = (computer, actionId, projection.seq)
                 case .notStarted(.alreadyUnderWay(let existingId)):
-                    tracked[computer.id] = (computer.name, existingId)
+                    tracked[computer.id] = (computer, existingId, projection.seq)
                 case .notStarted(.notConnected):
                     return .failed("Lost connection to Ravine's engine.")
                 case .notStarted(.otherHistory):
@@ -397,5 +406,51 @@ public enum QuitStopCoordinator {
                 return .cancelled
             }
         }
+    }
+}
+
+extension QuitStopCoordinator {
+    /// Whether a stop was refused because the computer is no longer as the app showed it: another
+    /// client is stopping it, has stopped it, or dropped it.
+    private static func isOfAnEarlierState(_ error: RavineError) -> Bool {
+        switch error.code {
+        case .operationUnderWay, .invalidState, .unknownComputer: true
+        default: false
+        }
+    }
+}
+
+/// What a quit does once nothing is left to ask. This Mac's engine and the remote hosts end side by
+/// side: either can wait on another process for as long as the caller lets the quit last, and
+/// neither may take the other's time. Remote engines are their hosts' own and go on running.
+@MainActor
+public enum QuitWork {
+    /// Stops an engine this app launched if it is idle, waits for its exit, and closes every
+    /// connection.
+    public static func stopEngine(
+        store: RavineStore, fleet: FleetStore, waitForEngineExit: @MainActor () async -> Void
+    ) async {
+        async let remoteHosts: Void = fleet.stopRemoteHosts()
+        let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
+        await store.stop()
+        if stopError == nil { await waitForEngineExit() }
+        await remoteHosts
+    }
+
+    /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
+    /// if it is idle, waits for its exit, and closes every connection.
+    public static func stopUnconnectedEngine(
+        store: RavineStore, fleet: FleetStore, launcher: EngineLauncher, within limit: Duration
+    ) async {
+        async let engine: Void = launcher.stopIdleEngine(within: limit)
+        await leaveEngine(store: store, fleet: fleet)
+        await engine
+    }
+
+    /// Closes every connection and leaves every engine running.
+    public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
+        async let remoteHosts: Void = fleet.stopRemoteHosts()
+        await store.stop()
+        await remoteHosts
     }
 }

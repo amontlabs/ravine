@@ -67,6 +67,8 @@ public enum UserText {
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
     /// An action ended without the app knowing whether the engine carried it out.
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
+    /// An answer given on an ask that changed since it was read.
+    public static let askChanged = "The ask changed since you read it: read it again and answer."
     /// A secret's value is already on its way with another secret.
     public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
     /// Why a secret could not be attached, found before anything was sent.
@@ -110,7 +112,7 @@ public enum UserText {
     public static var all: [String] {
         [
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
-            secretValueInUse,
+            askChanged, secretValueInUse,
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied,

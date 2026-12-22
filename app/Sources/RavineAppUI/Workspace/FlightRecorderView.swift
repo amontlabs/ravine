@@ -104,17 +104,26 @@ enum WorkspaceRecordText {
     /// Fields that say most about a line, shown first and without their name.
     static let leadKeys = ["path", "host", "model", "provider", "tool", "name", "status", "state", "mode", "text", "message", "reason"]
 
-    static func summary(_ line: RecordLine) -> String {
-        var parts: [String] = []
+    /// The line in words, or its fields for a kind that has none.
+    static func summary(_ line: RecordLine, on host: HostID = .local) -> String {
+        phrase(line, on: host).text
+    }
+
+    static func phrase(_ line: RecordLine, on host: HostID = .local) -> RecordPhrase {
+        RecordLineWords.phrase(of: line, on: host) ?? fieldPhrase(line)
+    }
+
+    private static func fieldPhrase(_ line: RecordLine) -> RecordPhrase {
+        var parts: [RecordPhrase] = []
         switch line.kind {
-        case .event(let e): parts.append(e.rawValue.replacingOccurrences(of: "_", with: " "))
+        case .event(let e): parts.append("\(e.rawValue.replacingOccurrences(of: "_", with: " "))")
         case .other(let name):
-            parts.append(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)
+            parts.append("\(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)")
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            parts.append(line.kind.rawValue)
+            parts.append("\(line.kind.rawValue)")
         default: break
         }
         let keys = line.fields.keys.filter { $0 != "computer_id" }.sorted { a, b in
@@ -124,7 +133,7 @@ enum WorkspaceRecordText {
         }
         for (index, key) in keys.enumerated() {
             guard let value = line.fields[key] else { continue }
-            let text = clip(scalar(value), 200)
+            let text: RecordPhrase = "\(name: clip(scalar(value), 200))"
             if index == 0, leadKeys.contains(key) {
                 parts.append(text)
             } else {
@@ -133,7 +142,8 @@ enum WorkspaceRecordText {
         }
         // Ravine's own words, for the recorder's gap only: never beside what a program inside said.
         if parts.isEmpty, EpistemicClassifier.classify(recordLine: line) == .gap { parts.append("Lines missing from the record") }
-        return clip(parts.joined(separator: "  "), 600)
+        guard let first = parts.first else { return "" }
+        return parts.dropFirst().reduce(first) { $0 + "  " + $1 }.clipped(to: 600)
     }
 
     static func scalar(_ value: JSONValue) -> String {
@@ -165,7 +175,7 @@ enum WorkspaceRecordText {
                 return true
             }
         }
-        if line.fields["denied"]?.boolValue == true { return true }
+        if line.fields["denied"]?.boolValue == true || ModelFactWords.unread(line) != nil { return true }
         if let status = line.fields["status"]?.stringValue?.lowercased(), ["denied", "failed", "refused", "error"].contains(status) {
             return true
         }
@@ -178,8 +188,8 @@ enum WorkspaceRecordText {
               let object = try? JSONSerialization.jsonObject(with: Data(line.raw.utf8)),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: data, encoding: .utf8)
-        else { return [line.raw] }
-        return text.components(separatedBy: "\n")
+        else { return [ShownText.json(line.raw)] }
+        return ShownText.json(text).components(separatedBy: "\n")
     }
 }
 
@@ -215,8 +225,8 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    static func controlText(_ line: RecordLine) -> String {
-        if let service = ServiceRecordText.text(of: line) { return service }
+    /// `port` is the port a line about one names by its row, when the line that opened it is held.
+    static func controlText(_ line: RecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
         let f = line.fields
         if let action = f["action"]?.stringValue {
             switch action {
@@ -256,6 +266,9 @@ enum WorkbenchRecordFormatter {
                 return "Opened port \(port)\(kind.map { " · \($0)" } ?? "")"
             case "close_port": return "Closed port \(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
             case "drop": return "Dropped \(f["name"]?.stringValue ?? "")"
+            case "grant_service", "revoke_service":
+                guard let port = f["port"]?.uint64Value else { return WorkspaceRecordText.summary(line, on: host) }
+                return RecordLineWords.reach(port, name: f["name"]?.stringValue, granted: action == "grant_service", on: host).text
             case "link_opened": return "Opened link in browser · \(f["host"]?.stringValue ?? "no plain host")"
             case "link_denied": return "Denied link · \(f["host"]?.stringValue ?? "no plain host")"
             case "pause": return "Paused"
@@ -301,7 +314,7 @@ enum WorkbenchRecordFormatter {
                 let op = f["op"].map(WorkspaceRecordText.scalar)
                 let idSuffix = op.map { " #\($0)" } ?? ""
                 if case .object(let outcome)? = f["outcome"], outcome["kind"]?.stringValue == "failed" {
-                    let msg = outcome["message"]?.stringValue
+                    let msg = (outcome["message"] ?? outcome["data"])?.stringValue.map(RecordLineWords.plain)
                     let base = "Operation\(idSuffix) failed"
                     return msg.map { "\(base) · \($0)" } ?? base
                 }
@@ -331,84 +344,95 @@ enum WorkbenchRecordFormatter {
                 return "Detached secret #\(s)"
             case .portOpening:
                 let p = f["guest_port"].map(WorkspaceRecordText.scalar) ?? ""
-                let k = line.portKind.map { $0 == .forward ? DesignCopy.PortKindLabel.forward : DesignCopy.PortKindLabel.oneshot_callback }
-                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")"
+                // The number of its row, by which the lines that follow name it.
+                let row = f["id"].map { " · #\(WorkspaceRecordText.scalar($0))" } ?? ""
+                if line.portKind == .preview { return "Opened the preview\(row)" }
+                let k = line.portKind.map { portKindWord($0.rawValue) }
+                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
             case .portClosed:
-                return "Closed port \(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
+                return "Closed \(port?.text ?? "the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")")"
+            case .portState:
+                guard let port, let state = f["state"]?.stringValue else { return WorkspaceRecordText.summary(line, on: host) }
+                return "\(port.text.prefix(1).uppercased())\(port.text.dropFirst()) is \(RecordLineWords.plain(state))"
             case .computerState:
                 switch f["state"]?.stringValue {
-                case "running": return "Started"
+                // A resume and a restore end in this state too.
+                case "running": return "Running"
                 case "paused": return "Paused"
                 case "stopped": return "Stopped"
                 case let state?: return state.replacingOccurrences(of: "_", with: " ").capitalized
-                default: return WorkspaceRecordText.summary(line)
+                default: return WorkspaceRecordText.summary(line, on: host)
                 }
             case .computerDropped:
                 return "Dropped"
             case .linkResolved:
-                let outcome = f["outcome"]?.stringValue ?? ""
-                return outcome == "approved" ? "Opened link in browser" : "Denied link"
+                switch f["outcome"]?.stringValue {
+                case "approved": return "Opened link in browser"
+                case "denied": return "Denied link"
+                case "expired": return "Link expired, not answered"
+                case "cancelled": return "Link withdrawn, not answered"
+                default: return WorkspaceRecordText.summary(line, on: host)
+                }
             default:
                 break
             }
         }
-        return WorkspaceRecordText.summary(line)
+        return WorkspaceRecordText.summary(line, on: host)
     }
 
-    static func plainText(_ row: PresentedRecordLine) -> String {
+    /// The words of a row, as VoiceOver reads them.
+    static func plainText(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
+        phrase(row, on: host, port: port).text
+    }
+
+    /// The words of a row, with the names in them.
+    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
         let line = row.line
         let f = line.fields
+        let words = WorkspaceRecordText.phrase(line, on: host)
+        /// ` request 2`, for a line of a model call that says which.
+        let request: RecordPhrase = f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? ""
         switch row.kind {
-        case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)
-            return "\(text) unverified report"
-        case .gap:
-            let src = f["source"]?.stringValue ?? ""
-            let why = f["why"]?.stringValue ?? ""
-            return "record gap \(src) \(why)".trimmingCharacters(in: .whitespaces)
-        case .unreadable:
-            return "unreadable \(f["bytes"]?.stringValue ?? line.raw)"
-        case .fact, .opinion:
-            break
+        case .report: return reportPhrase(line, on: host) + " unverified report"
+        case .gap: return "record gap \(words)"
+        case .unreadable: return "unreadable \(name: f["bytes"]?.stringValue ?? line.raw)"
+        case .fact, .opinion: break
         }
         switch line.kind {
+        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil: return words
+        case .modelCall where RecordLineWords.phrase(of: line, on: host) != nil, .toolCall where f["fact"] != nil:
+            return words + request
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
-            let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["model"] != nil) {
-                let model = f["model"]?.stringValue ?? "model"
-                return req.map { "\(model) request \($0)" } ?? model
+                return "\(name: f["model"]?.stringValue ?? "model")" + request
             }
-            let status = f["status"].map(WorkspaceRecordText.scalar) ?? ""
-            return req.map { "reply \(status) request \($0)" } ?? "reply \(status)"
+            return "reply \(f["status"].map(WorkspaceRecordText.scalar) ?? "")" + request
         case .toolCall:
-            let tool = f["tool"]?.stringValue ?? "tool"
+            let tool: RecordPhrase = "\(name: f["tool"]?.stringValue ?? "tool")"
             let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
-            return target.isEmpty ? tool : "\(tool) \(target)"
+            return target.isEmpty ? tool : tool + " \(name: target)"
         case .fileChange:
-            let op = f["op"]?.stringValue ?? "change"
-            let old = f["old_path"]?.stringValue
-            let path = f["path"]?.stringValue ?? ""
-            return "\(op) \(old.map { "\($0) " } ?? "")\(path)"
+            let old: RecordPhrase = (f["old_path"]?.stringValue).map { "\(name: $0) " } ?? ""
+            return "\(f["op"]?.stringValue ?? "change") \(old)\(name: f["path"]?.stringValue ?? "")"
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
-            let denied = f["denied"]?.boolValue == true
-            return "\(host) \(denied ? "refused" : "reached")"
+            return "\(name: line.reachedHost ?? "") \(f["denied"]?.boolValue == true ? "refused" : "reached")"
         // Lines of these kinds read as the record holds them, by their fields.
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            return controlText(line)
-        case .report:
-            return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
-        case .gap:
-            return "record gap \(f["source"]?.stringValue ?? "") \(f["why"]?.stringValue ?? "")"
+            let text = controlText(line, on: host, port: port)
+            return text == words.text ? words : "\(text)"
+        case .report: return reportPhrase(line, on: host) + " unverified report"
+        case .gap: return "record gap \(words)"
         }
     }
 
     static func attributedSummary(
         _ row: PresentedRecordLine,
+        on host: HostID = .local,
+        port: OpenedPort? = nil,
         sans: NSFont,
         sansMedium: NSFont,
         sansItalic: NSFont,
@@ -432,9 +456,17 @@ enum WorkbenchRecordFormatter {
         let line = row.line
         let f = line.fields
 
+        /// `text`, with the names in it set as those of files are when it is the line's own words.
+        func appendWords(_ text: String) {
+            guard let phrase = RecordLineWords.phrase(of: line, on: host), phrase.text == text else {
+                return append(text, font: sans, color: ink)
+            }
+            for piece in phrase.pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+        }
+
         switch row.kind {
         case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)
+            let text = reportText(line, on: host)
             append("\u{201C}\(text)\u{201D}", font: sansItalic, color: ink2)
             let src = f["source"]?.stringValue ?? sourceWord(line.source)
             if !src.isEmpty { append(" · \(src)", font: sansItalic, color: ink3) }
@@ -446,25 +478,32 @@ enum WorkbenchRecordFormatter {
                     append(" · \(why)", font: sans, color: ink3)
                 }
             } else {
-                append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+                append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             }
             return out
         case .unreadable:
-            append(f["bytes"]?.stringValue ?? line.raw, font: mono, color: ink)
+            append(ShownText.inRow(f["bytes"]?.stringValue ?? line.raw), font: mono, color: ink)
             return out
         case .opinion:
-            append(WorkspaceRecordText.summary(line), font: sans, color: palette.nsOpinionText)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: palette.nsOpinionText)
             return out
         case .fact:
             break
         }
 
         switch line.kind {
+        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
+            appendWords(WorkspaceRecordText.summary(line, on: host))
+        case .modelCall where RecordLineWords.phrase(of: line, on: host) != nil:
+            appendWords(WorkspaceRecordText.summary(line, on: host))
+            if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
+        case .toolCall where f["fact"] != nil:
+            appendWords(WorkspaceRecordText.summary(line, on: host))
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["status"] == nil && f["model"] != nil) {
-                let model = f["model"]?.stringValue ?? WorkspaceRecordText.summary(line)
+                let model = (f["model"]?.stringValue).map(ShownText.inRow) ?? WorkspaceRecordText.summary(line, on: host)
                 append(model, font: sans, color: ink)
                 var tail: [String] = []
                 if let req { tail.append("request \(req)") }
@@ -480,11 +519,11 @@ enum WorkbenchRecordFormatter {
                 }
                 if !tail.isEmpty { append(" · \(tail.joined(separator: " · "))", font: sans, color: ink3) }
             } else {
-                append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+                append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             }
         case .toolCall:
-            let tool = f["tool"]?.stringValue ?? "tool"
-            let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
+            let tool = ShownText.inRow(f["tool"]?.stringValue ?? "tool")
+            let target = ShownText.inRow(f["command"]?.stringValue ?? f["path"]?.stringValue ?? "")
             let side = f["side"]?.stringValue ?? ""
             if side == "reply" || f["exit"] != nil {
                 append(tool, font: sans, color: ink)
@@ -504,8 +543,8 @@ enum WorkbenchRecordFormatter {
             }
         case .fileChange:
             let op = f["op"]?.stringValue ?? "change"
-            let path = f["path"]?.stringValue ?? ""
-            if op == "rename", let oldPath = f["old_path"]?.stringValue {
+            let path = ShownText.inRow(f["path"]?.stringValue ?? "")
+            if op == "rename", let oldPath = (f["old_path"]?.stringValue).map(ShownText.inRow) {
                 append("rename ", font: sans, color: ink)
                 append(oldPath, font: mono, color: ink)
                 append(" → ", font: sans, color: ink3)
@@ -515,7 +554,7 @@ enum WorkbenchRecordFormatter {
                 append(path, font: mono, color: ink)
             }
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
+            let host = line.reachedHost ?? ""
             let denied = f["denied"]?.boolValue == true
             append(host, font: mono, color: ink)
             if denied {
@@ -523,6 +562,8 @@ enum WorkbenchRecordFormatter {
                 append("refused", font: sansMedium, color: carmine)
                 if let rule = f["rule"]?.stringValue, !rule.isEmpty {
                     append(" · \(rule)", font: sans, color: ink3)
+                } else if let why = f["why"]?.stringValue, !why.isEmpty {
+                    append(" · \(RecordLineWords.plain(why))", font: sans, color: ink3)
                 }
             } else {
                 append(" reached", font: sans, color: ink3)
@@ -531,28 +572,41 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            append(controlText(line), font: sans, color: ink)
+            appendWords(controlText(line, on: host, port: port))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
-                // The call's own words already end with "by you".
+                // The call's own words already say "by you".
             } else if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)
-            } else if case .engineEvent = line.source {
-                append(" · by Ravine", font: sans, color: ink3)
             }
         case .report, .gap:
-            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
         }
         return out
     }
 
+    /// What a program inside says in a report, or its report in words.
+    private static func reportPhrase(_ line: RecordLine, on host: HostID) -> RecordPhrase {
+        (line.fields["text"]?.stringValue).map { "\(name: $0)" } ?? WorkspaceRecordText.phrase(line, on: host)
+    }
+
+    private static func reportText(_ line: RecordLine, on host: HostID) -> String { reportPhrase(line, on: host).text }
+
     static func inspectorFields(_ row: PresentedRecordLine) -> [InspectorField] {
+        fields(of: row).map {
+            // A report's text is shown already, as its row has it.
+            let value = row.kind == .report && $0.key == "text" ? $0.value : ShownText.escaped($0.value)
+            return InspectorField(key: $0.key, value: value, isAlert: $0.isAlert, isSans: $0.isSans)
+        }
+    }
+
+    private static func fields(of row: PresentedRecordLine) -> [InspectorField] {
         let line = row.line
         let f = line.fields
         switch row.kind {
         case .report:
             var items: [InspectorField] = []
             items.append(InspectorField(key: "source", value: f["source"]?.stringValue ?? sourceWord(line.source)))
-            items.append(InspectorField(key: "text", value: f["text"]?.stringValue ?? WorkspaceRecordText.summary(line), isSans: true))
+            items.append(InspectorField(key: "text", value: reportText(line, on: .local), isSans: true))
             return items
         case .gap:
             var items: [InspectorField] = []
@@ -570,13 +624,14 @@ enum WorkbenchRecordFormatter {
             break
         }
         switch line.kind {
+        case .modelCall where RecordLineWords.phrase(of: line) != nil, .toolCall where f["fact"] != nil:
+            return allFields(line)
         case .fileChange:
             var items: [InspectorField] = []
             if let op = f["op"]?.stringValue { items.append(InspectorField(key: "op", value: op)) }
             if let path = f["path"]?.stringValue { items.append(InspectorField(key: "path", value: path)) }
             if let old = f["old_path"]?.stringValue { items.append(InspectorField(key: "old_path", value: old)) }
-            let isDelete = f["op"]?.stringValue == "delete"
-            if isDelete {
+            if line.removesFile {
                 items.append(InspectorField(key: "size", value: "—"))
             } else if let size = f["size"]?.uint64Value {
                 items.append(InspectorField(key: "size", value: "\(WorkbenchFormat.number(size)) B"))
@@ -591,12 +646,13 @@ enum WorkbenchRecordFormatter {
             return items
         case .hostReached:
             var items: [InspectorField] = []
-            if let host = f["host"]?.stringValue { items.append(InspectorField(key: "host", value: host)) }
+            if let host = line.reachedHost { items.append(InspectorField(key: "host", value: host)) }
             if let way = f["way"]?.stringValue { items.append(InspectorField(key: "way", value: way)) }
             if let out = f["bytes_out"]?.uint64Value { items.append(InspectorField(key: "↑ out", value: WorkbenchFormat.bytes(out))) }
             if let inc = f["bytes_in"]?.uint64Value { items.append(InspectorField(key: "↓ in", value: WorkbenchFormat.bytes(inc))) }
             if f["denied"]?.boolValue == true {
-                let rule = f["rule"]?.stringValue ?? ""
+                let named = f["rule"]?.stringValue ?? ""
+                let rule = named.isEmpty ? RecordLineWords.plain(f["why"]?.stringValue ?? "") : named
                 items.append(InspectorField(key: "refused", value: rule.isEmpty ? "yes" : "yes · \(rule)", isAlert: true))
             }
             return items
@@ -652,15 +708,23 @@ enum WorkbenchRecordFormatter {
             }
             return items
         default:
-            return line.fields
-                .filter { $0.key != "computer_id" && $0.value != .null }
-                .sorted { $0.key < $1.key }
-                .map { InspectorField(key: $0.key, value: WorkspaceRecordText.scalar($0.value)) }
+            return allFields(line)
         }
     }
 
+    private static func allFields(_ line: RecordLine) -> [InspectorField] {
+        line.fields
+            .filter { $0.key != "computer_id" && $0.value != .null }
+            .sorted { $0.key < $1.key }
+            .map { InspectorField(key: $0.key, value: WorkspaceRecordText.scalar($0.value)) }
+    }
+
     private static func portKindWord(_ raw: String) -> String {
-        raw == "oneshot_callback" ? DesignCopy.PortKindLabel.oneshot_callback : DesignCopy.PortKindLabel.forward
+        switch raw {
+        case "oneshot_callback": DesignCopy.PortKindLabel.oneshot_callback
+        case "preview": DesignCopy.PortKindLabel.preview
+        default: DesignCopy.PortKindLabel.forward
+        }
     }
 
     private static func sourceWord(_ source: RecordSource) -> String {
@@ -669,6 +733,13 @@ enum WorkbenchRecordFormatter {
         case .outside(let name): name
         case .inside(let name): name
         }
+    }
+
+    /// The opinions that can be about `line`: those of its own computer, since each computer numbers its
+    /// lines from one.
+    static func opinions(of line: RecordLine, held: [UInt64: LoadState<[MatcherOpinion]>]) -> [MatcherOpinion] {
+        guard case .computer(let id) = line.computer else { return [] }
+        return held[id]?.value ?? []
     }
 
     /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line (`reports-matched-to-facts`, `never-shown-as-a-fact`).
@@ -726,7 +797,8 @@ enum WorkbenchRecordFormatter {
 /// A computer's record, scoped to live or to the receipt open: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way come first, each named by the record it is of.
 struct RecorderNavigation: Equatable {
     enum Action: Equatable {
-        case jump(UInt64)
+        /// The line `seq` of computer `of`, this one unless its record has no such line in the span.
+        case jump(UInt64, of: UInt64? = nil)
         case filter(ApertureParticleKind)
         case newest
         case step(Int)
@@ -758,7 +830,7 @@ struct FlightRecorderView: View {
     var onCloseInspector: (@MainActor () -> Void)? = nil
     var onJumpToDiff: (@MainActor (String) -> Void)? = nil
     var onJumpToNetwork: (@MainActor (String) -> Void)? = nil
-    var onJumpToTraffic: (@MainActor (String, String?) -> Void)? = nil
+    var onJumpToTraffic: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilters: (@MainActor () -> Void)? = nil
 
     @State private var pill: RecordPill = .all
@@ -770,6 +842,7 @@ struct FlightRecorderView: View {
     @State private var pendingNavigation: RecorderNavigation?
     @State private var reveal: UUID?
     @State private var unreadableReveal: RecordLineID?
+    @Environment(\.fleetHost) private var fleetHost
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
     @Environment(\.shellEscape) private var shellEscape
@@ -801,7 +874,7 @@ struct FlightRecorderView: View {
                 versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
                 window: span.window, pill: pill, search: effectiveSearch,
                 allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
-                foldEnabled: true, segments: segmentMetadata(for: span.window))
+                foldEnabled: true, segments: segmentMetadata(for: span.window), host: fleetHost.host)
         }
         let failure = store.feed(computerId).verifyFailure
         let isCurrent = model.key == key
@@ -937,36 +1010,11 @@ struct FlightRecorderView: View {
 
     private func segmentMetadata(for window: WorkspaceWindow) -> [RecorderSegmentMeta] {
         guard !window.ancestors.isEmpty else { return [] }
-        var segments: [RecorderSegmentMeta] = []
-        let allSegments = window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)]
-        for (idx, seg) in allSegments.enumerated() {
-            let name = store.recordName(.computer(seg.computer))
-            let log = store.recordsByComputer[seg.computer]?.value
-            let startText: String = {
-                if let afterSeq = seg.afterSeq, let cp = checkpointId(atSeq: afterSeq, in: log) {
-                    return "after #\(cp)"
-                }
-                if let parentCp = store.projection?.computer(seg.computer)?.parentCheckpoint {
-                    return "from fork at #\(parentCp)"
-                }
-                return "from start"
-            }()
-            let endText: String = {
-                if let cp = checkpointId(atSeq: seg.throughSeq, in: log) {
-                    return "#\(cp)"
-                }
-                if seg.throughSeq > 0 {
-                    return "seq \(WorkbenchFormat.number(seg.throughSeq))"
-                }
-                return "now"
-            }()
-            var detail = "\(startText) → \(endText)"
-            if idx + 1 < allSegments.count {
-                detail += " · forked to \(store.recordName(.computer(allSegments[idx + 1].computer)))"
-            }
-            segments.append(RecorderSegmentMeta(scope: .computer(seg.computer), computerName: name, spanDetail: detail))
-        }
-        return segments
+        return RecorderSegmentMeta.of(
+            window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)],
+            name: { store.recordName(.computer($0)) },
+            checkpoint: { checkpointId(atSeq: $1, in: store.recordsByComputer[$0]?.value) },
+            forkedAt: { store.projection?.computer($0)?.parentCheckpoint })
     }
 
     private func checkpointId(atSeq seq: UInt64, in log: RecordLog?) -> UInt64? {
@@ -978,7 +1026,7 @@ struct FlightRecorderView: View {
             let mid = (low + high) >> 1
             let line = log.lines[mid]
             if line.seq == seq {
-                guard line.is == .fact, line.kind == .event(.computerCheckpoint), line.taken == true else { return nil }
+                guard line.is == .fact, line.kind == .event(.computerCheckpoint) else { return nil }
                 return line.fields["checkpoint"]?.uint64Value
             } else if line.seq < seq {
                 low = mid + 1
@@ -1033,23 +1081,21 @@ struct FlightRecorderView: View {
 
     private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
         switch request.action {
-        case .jump(let seq):
-            if let idx = model.entryIndex(seq: seq, preferredScope: .computer(computerId)) {
-                let entry = model.entries[idx]
+        case .jump(let seq, let computer):
+            let wanted = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
                 }
-                let targetId = model.lineID(seq: seq, preferredScope: .computer(computerId)) ?? entry.primaryLineID
                 pendingNavigation = nil
-                guard let targetId else { return }
-                selection = targetId
+                selection = wanted
                 reveal = request.id
                 return
             } else if pill != .all || !effectiveSearch.isEmpty || effectiveAllowedKinds != nil {
                 pill = .all
                 onClearFilters?()
                 return
-            } else if let line = span.unreadable.first(where: { $0.line.seq == seq }) {
+            } else if let line = span.unreadable.first(where: { $0.line.seq == seq && (computer == nil || $0.scope == wanted.scope) }) {
                 unreadableReveal = RecordLineID(scope: line.scope, seq: seq)
                 selection = nil
                 pendingNavigation = nil
@@ -1067,13 +1113,7 @@ struct FlightRecorderView: View {
             }
         case .step(let direction):
             pendingNavigation = nil
-            guard !model.entries.isEmpty else { return }
-            let start = selection.flatMap { model.entryIndex(for: $0) } ?? (direction > 0 ? -1 : model.entries.count)
-            var idx = start + direction
-            while model.entries.indices.contains(idx), model.entries[idx].isSegment {
-                idx += direction
-            }
-            guard model.entries.indices.contains(idx), let nextId = model.entries[idx].primaryLineID else { return }
+            guard let nextId = model.line(from: selection, by: direction) else { return }
             selection = nextId
             reveal = request.id
         case .filter:
@@ -1087,7 +1127,9 @@ struct FlightRecorderView: View {
             try? await Task.sleep(for: .milliseconds(120))
             if Task.isCancelled { return }
         }
-        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1, reusing: model) else { return }
+        let held = ([computerId] + key.window.ancestors.map(\.computer)).compactMap { store.recordsByComputer[$0]?.value?.lines }
+        guard let next = await RecorderModel.build(
+            lines: lines, key: key, version: model.version + 1, reusing: model, held: held) else { return }
         if Task.isCancelled { return }
         model = next
     }
@@ -1158,6 +1200,72 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     let scope: RecordScope
     let computerName: String
     let spanDetail: String
+
+    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `checkpoint` is the
+    /// checkpoint a line of a computer says was taken or restored.
+    static func of(
+        _ cut: [ReceiptCut.Segment], name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
+    ) -> [RecorderSegmentMeta] {
+        var stretches: [ReceiptCut.Segment] = []
+        for segment in cut {
+            // A restore cuts a computer's lines in stretches that follow one another.
+            if let last = stretches.last, last.computer == segment.computer {
+                stretches[stretches.count - 1] = .init(computer: last.computer, afterSeq: last.afterSeq, throughSeq: segment.throughSeq)
+            } else {
+                stretches.append(segment)
+            }
+        }
+        return stretches.enumerated().map { at, segment in
+            // A stretch begins after a checkpoint, or at the line that says one was restored.
+            let start = if let after = segment.afterSeq,
+                let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1) {
+                "after #\(cp)"
+            } else if let fork = forkedAt(segment.computer) {
+                "from fork at #\(fork)"
+            } else {
+                "from start"
+            }
+            let end = checkpoint(segment.computer, segment.throughSeq).map { "#\($0)" }
+                ?? (segment.throughSeq > 0 ? "seq \(WorkbenchFormat.number(segment.throughSeq))" : "now")
+            let next = at + 1 < stretches.count ? " · forked to \(name(stretches[at + 1].computer))" : ""
+            return RecorderSegmentMeta(
+                scope: .computer(segment.computer), computerName: name(segment.computer), spanDetail: "\(start) → \(end)\(next)")
+        }
+    }
+}
+
+/// A port of a computer, as the line that opened it says.
+struct OpenedPort: Equatable, Sendable {
+    let number: UInt64
+    let isPreview: Bool
+
+    var text: String { isPreview ? "the preview" : "port \(number)" }
+}
+
+/// The ports the records held say were opened, by the number of their row: a line that closes one
+/// names it by that number alone.
+struct OpenedPorts: Sendable {
+    private struct Row: Hashable {
+        let scope: RecordScope
+        let id: UInt64
+    }
+
+    private var ports: [Row: OpenedPort] = [:]
+
+    init(_ records: [[RecordLine]]) {
+        for line in records.joined() where line.is == .fact && line.kind == .event(.portOpening) {
+            guard let id = line.fields["id"]?.uint64Value, let number = line.fields["guest_port"]?.uint64Value else { continue }
+            ports[Row(scope: line.computer, id: id)] = OpenedPort(number: number, isPreview: line.portKind == .preview)
+        }
+    }
+
+    static func names(_ line: RecordLine) -> Bool {
+        line.is == .fact && (line.kind == .event(.portClosed) || line.kind == .event(.portState))
+    }
+
+    func port(of line: RecordLine) -> OpenedPort? {
+        line.fields["port"]?.uint64Value.flatMap { ports[Row(scope: line.computer, id: $0)] }
+    }
 }
 
 /// What the rows on show were worked out from.
@@ -1177,6 +1285,7 @@ struct RecorderKey: Hashable, Sendable {
     let unfoldedKeys: Set<String>
     let foldEnabled: Bool
     let segments: [RecorderSegmentMeta]
+    let host: HostID
 
     init(
         count: Int, firstSeq: UInt64?, lastSeq: UInt64?, shown: Int,
@@ -1185,7 +1294,8 @@ struct RecorderKey: Hashable, Sendable {
         allowedKinds: Set<RecordKindFilter>? = nil,
         unfoldedKeys: Set<String> = [],
         foldEnabled: Bool = true,
-        segments: [RecorderSegmentMeta] = []
+        segments: [RecorderSegmentMeta] = [],
+        host: HostID = .local
     ) {
         self.count = count
         self.firstSeq = firstSeq
@@ -1200,6 +1310,7 @@ struct RecorderKey: Hashable, Sendable {
         self.unfoldedKeys = unfoldedKeys
         self.foldEnabled = foldEnabled
         self.segments = segments
+        self.host = host
     }
 
     /// What the rows are chosen by, apart from the lines: rows added at the end under the same context are only more of the same list.
@@ -1225,22 +1336,34 @@ struct RecorderModel: Sendable {
     /// The table formats only rows it draws.
     struct DisplayRow: Sendable, Identifiable, Equatable {
         let row: PresentedRecordLine
+        /// Where its computer runs, which its words name.
+        let host: HostID
+        /// The port the line is about, when it names one by its row alone.
+        let port: OpenedPort?
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
         var line: RecordLine { row.line }
         var tag: String { RecordLineTag.of(line) }
-        var summary: String { WorkspaceRecordText.summary(line) }
+        var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
+        /// Its words, which the filter looks in.
+        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port) }
+        /// The same as VoiceOver reads them.
+        var plainText: String { phrase.text }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
 
-        nonisolated init(_ row: PresentedRecordLine) { self.row = row }
+        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) {
+            self.row = row
+            self.host = host
+            self.port = port
+        }
 
         static func == (lhs: DisplayRow, rhs: DisplayRow) -> Bool {
-            lhs.id == rhs.id && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
+            lhs.id == rhs.id && lhs.port == rhs.port && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
         }
     }
 
@@ -1288,6 +1411,8 @@ struct RecorderModel: Sendable {
                 if line.fields["denied"]?.boolValue == true { return "" }
                 var bytesOut: UInt64 = 0
                 var bytesIn: UInt64 = 0
+                // A connection that only began has no count of bytes yet, which is not zero.
+                guard rows.contains(where: { $0.line.fields["bytes_out"] != nil || $0.line.fields["bytes_in"] != nil }) else { return "" }
                 for item in rows {
                     bytesOut &+= item.line.fields["bytes_out"]?.uint64Value ?? 0
                     bytesIn &+= item.line.fields["bytes_in"]?.uint64Value ?? 0
@@ -1345,12 +1470,14 @@ struct RecorderModel: Sendable {
     let key: RecorderKey?
     /// Every row worked out for the lines of the last build, by its line, whether or not the pill and search show it: the next build takes a line whose text has not changed from here instead of working it out again.
     let built: [RecordLineID: DisplayRow]
+    /// Which run of the helper wrote each line of the window, whether or not it shows.
+    let helperRuns: HelperRuns
 
     static let empty = RecorderModel(
         rows: [], entries: [], entryIndexByID: [:], index: LatestFirstRecordIndex(lines: []),
         revision: LatestFirstRevision(generation: 0, end: 0),
         entriesRevision: LatestFirstRevision(generation: 0, end: 0),
-        counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:])
+        counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:], helperRuns: HelperRuns([]))
 
     func row(_ id: RecordLineID) -> DisplayRow? {
         displayRow(id).map { row(atDisplay: $0) }
@@ -1368,23 +1495,28 @@ struct RecorderModel: Sendable {
         index.displayRow(seq: seq, preferredScope: preferredScope, in: rows.lazy.map(\.line))
     }
 
-    func lineID(seq: UInt64, preferredScope: RecordScope) -> RecordLineID? {
-        displayRow(seq: seq, preferredScope: preferredScope).map { row(atDisplay: $0).id }
-    }
-
     func entryIndex(for id: RecordLineID) -> Int? {
         entryIndexByID[id]
     }
 
-    func entryIndex(seq: UInt64, preferredScope: RecordScope) -> Int? {
-        if let idx = entryIndex(for: RecordLineID(scope: preferredScope, seq: seq)) { return idx }
-        return entries.firstIndex { entry in
-            switch entry {
-            case .segment: false
-            case .folded(let run): seq >= run.oldest.id.seq && seq <= run.newest.id.seq
-            case .line(let row, _, _, _): row.id.seq == seq
-            }
-        }
+    /// The line a jump to `seq` means: that of `computer` when it is named, else this computer's,
+    /// else, when `lines` hold no such line of it, that of the nearest computer it was forked from.
+    static func wanted(_ seq: UInt64, of computer: UInt64?, own: UInt64, in lines: [RecordLine]) -> RecordLineID {
+        let mine = RecordLineID(scope: .computer(computer ?? own), seq: seq)
+        guard computer == nil, !lines.contains(where: { $0.seq == seq && $0.computer == mine.scope }),
+              let other = lines.last(where: { $0.seq == seq })
+        else { return mine }
+        return RecordLineID(scope: other.computer, seq: seq)
+    }
+
+    /// The line `step` rows down from `id`, or up from it, past the headers.
+    func line(from id: RecordLineID?, by step: Int) -> RecordLineID? {
+        let selected = id.flatMap { entryIndex(for: $0) }
+        // A step of none stays on the line selected, and else goes to the newest.
+        let direction = step == 0 ? 1 : step.signum()
+        var at = (selected ?? (direction > 0 ? -1 : entries.count)) + (selected == nil && step == 0 ? 1 : step)
+        while entries.indices.contains(at), entries[at].isSegment { at += direction }
+        return entries.indices.contains(at) ? entries[at].primaryLineID : nil
     }
 
     func entry(for id: RecordLineID) -> DisplayEntry? {
@@ -1576,14 +1708,16 @@ struct RecorderModel: Sendable {
     private nonisolated static func scopeName(_ scope: RecordScope) -> String {
         switch scope {
         case .engine: "engine"
-        case .computer(let id): "computer-\(id)"
+        case .computer(let id): "computer #\(id)"
         }
     }
 
-    /// The rows of `lines` (already those of the window) for a pill and a search.
+    /// The rows of `lines` (already those of the window) for a pill and a search. `held` are the
+    /// records the app holds of their computers, where a line can name what an earlier one says.
     @concurrent
     nonisolated static func build(
-        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty
+        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty,
+        held: [[RecordLine]] = []
     ) async -> RecorderModel? {
         let query = key.search
         let allowedKinds = key.allowedKinds
@@ -1593,14 +1727,21 @@ struct RecorderModel: Sendable {
         var built: [RecordLineID: DisplayRow] = [:]
         built.reserveCapacity(lines.count)
         if query.isEmpty, allowedKinds == nil, key.pill == .all { rows.reserveCapacity(lines.count) }
+        var openedPorts: OpenedPorts?
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
-            let kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
-            let display = kept ?? DisplayRow(PresentedRecordLine(line))
+            var kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
+            var port: OpenedPort?
+            if OpenedPorts.names(line), kept?.port == nil {
+                if openedPorts == nil { openedPorts = OpenedPorts(held.isEmpty ? [lines] : held) }
+                port = openedPorts?.port(of: line)
+                if port != nil { kept = nil }
+            }
+            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
-                if !rawMatches && !WorkbenchRecordFormatter.plainText(display.row).localizedStandardContains(query) {
+                if !rawMatches && !display.phrase.holds(query) {
                     if let kept { built[id] = kept }
                     continue
                 }
@@ -1640,7 +1781,7 @@ struct RecorderModel: Sendable {
             rows: rows, entries: entries, entryIndexByID: entryIndexByID, index: index,
             revision: LatestFirstRevision(generation: version, end: rows.count),
             entriesRevision: LatestFirstRevision(generation: version, end: entries.count),
-            counts: counts, totalInWindow: lines.count, version: version, key: key, built: built)
+            counts: counts, totalInWindow: lines.count, version: version, key: key, built: built, helperRuns: HelperRuns(lines))
         model.revision = model.revision(after: previous, index: index, version: version)
         let rowsReused = model.revision.generation == previous.revision.generation
         model.entriesRevision = model.entriesRevision(after: previous, version: version, rowsReusedGeneration: rowsReused)
@@ -1707,7 +1848,7 @@ private struct RecordInspector: View {
     var onJumpToDiff: (@MainActor (String) -> Void)?
     var onJumpToNetwork: (@MainActor (String) -> Void)?
     var onOpenBoundaryHost: (@MainActor (String) -> Void)?
-    var onJumpToTraffic: (@MainActor (String, String?) -> Void)?
+    var onJumpToTraffic: (@MainActor (RecordLineID) -> Void)?
 
     @State private var rawOpen = false
     @State private var copiedJSON = false
@@ -1787,7 +1928,7 @@ private struct RecordInspector: View {
             .init(key: "lines", value: "\(WorkbenchFormat.number(run.oldest.line.seq)) – \(WorkbenchFormat.number(run.newest.line.seq))"),
             .init(key: "from", value: RecorderModel.clock(ns: run.oldest.line.timeNs), help: run.oldest.line.timeString),
             .init(key: "to", value: RecorderModel.clock(ns: run.newest.line.timeNs), help: run.newest.line.timeString),
-            .init(key: "same", value: WorkbenchRecordFormatter.plainText(run.newest.row)),
+            .init(key: "same", value: run.newest.plainText),
         ])
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1809,7 +1950,7 @@ private struct RecordInspector: View {
                     let metric = WorkbenchFormat.recordMetric(for: member.line)
                     WorkbenchInspectorLinkRow(
                         seq: member.line.seq,
-                        text: WorkbenchRecordFormatter.plainText(member.row),
+                        text: member.plainText,
                         trailing: metric.isEmpty ? WorkbenchFormat.clock(ns: member.line.timeNs) : metric,
                         action: { onSelectLine(member.id, run.foldKey) })
                 }
@@ -1849,8 +1990,8 @@ private struct RecordInspector: View {
             }
         }
 
-        let opinions = store.opinionsByComputer[computerId]?.value ?? []
-        let opinionFields = WorkbenchRecordFormatter.opinionFields(for: item.row, opinions: opinions)
+        let opinionFields = WorkbenchRecordFormatter.opinionFields(
+            for: item.row, opinions: WorkbenchRecordFormatter.opinions(of: line, held: store.opinionsByComputer))
         if !opinionFields.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionTitle(title: "Opinion · unverified")
@@ -1861,10 +2002,9 @@ private struct RecordInspector: View {
         }
 
         let siblings = sameRequestSiblings(for: item)
-        if !siblings.isEmpty, let conv = TrafficFactParser.conversation(in: line.fields) {
-            let req = TrafficFactParser.requestIndex(in: line.fields) ?? ""
+        if !siblings.isEmpty, let call = TrafficCallKey(line, in: model.helperRuns) {
             VStack(alignment: .leading, spacing: 8) {
-                WorkbenchSectionTitle(title: "Same request", detail: req.isEmpty ? conv : "\(conv) · \(req)")
+                WorkbenchSectionTitle(title: "Same request", detail: call.conversation.map { "\($0) · \(call.request)" } ?? call.text)
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(siblings) { sibling in
                         let side = sibling.line.fields["side"]?.stringValue ?? ""
@@ -1950,13 +2090,12 @@ private struct RecordInspector: View {
     @ViewBuilder
     private func jumpButtons(item: RecorderModel.DisplayRow, foldKey: String?, foldCount: Int?) -> some View {
         let line = item.line
-        let diffPath = line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
-        let netHost = line.kind == .hostReached ? line.fields["host"]?.stringValue : nil
-        let trafficConv: String? = (line.kind == .modelCall || line.kind == .toolCall)
-            ? TrafficFactParser.conversation(in: line.fields) : nil
-        let trafficReq: String? = (line.kind == .modelCall || line.kind == .toolCall)
-            ? TrafficFactParser.requestIndex(in: line.fields) : nil
-        let hasAny = diffPath != nil || netHost != nil || trafficConv != nil || (foldKey != nil && foldCount != nil)
+        // The other lenses list what Ravine saw, never a report.
+        let seen = line.is == .fact
+        let diffPath = seen && line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
+        let netHost = seen && line.kind == .hostReached ? line.reachedHost : nil
+        let isCall = seen && (line.kind == .modelCall || line.kind == .toolCall)
+        let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)
 
         if hasAny {
             FlowLayout(spacing: 6) {
@@ -1973,9 +2112,9 @@ private struct RecordInspector: View {
                         onOpenBoundaryHost?(netHost)
                     }
                 }
-                if let trafficConv {
+                if isCall {
                     ActionButton(title: "Show in Traffic", role: .secondary, size: .compact) {
-                        onJumpToTraffic?(trafficConv, trafficReq)
+                        onJumpToTraffic?(item.id)
                     }
                 }
                 if let foldKey, let foldCount {
@@ -2018,8 +2157,7 @@ private struct RecordInspector: View {
     private func sameRequestSiblings(for item: RecorderModel.DisplayRow) -> [RecorderModel.DisplayRow] {
         let line = item.line
         guard line.kind == .modelCall || line.kind == .toolCall,
-              let conv = TrafficFactParser.conversation(in: line.fields),
-              let req = TrafficFactParser.requestIndex(in: line.fields)
+              let call = TrafficCallKey(line, in: model.helperRuns)
         else { return [] }
         guard let displayIdx = model.displayRow(item.id) else { return [] }
         let storageIdx = LatestFirstIndex.storageIndex(forDisplayRow: displayIdx, count: model.rows.count, base: 0)
@@ -2030,8 +2168,7 @@ private struct RecordInspector: View {
             let candidate = model.rows[idx]
             guard candidate.id.scope == item.id.scope,
                   candidate.line.kind == .modelCall || candidate.line.kind == .toolCall,
-                  TrafficFactParser.conversation(in: candidate.line.fields) == conv,
-                  TrafficFactParser.requestIndex(in: candidate.line.fields) == req
+                  TrafficCallKey(candidate.line, in: model.helperRuns) == call
             else { continue }
             found.append(candidate)
         }
@@ -2531,11 +2668,11 @@ final class FlightRecorderRowView: NSView {
             let item = run.newest
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row)), folded \(run.count) lines"))"
+            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(item.plainText), folded \(run.count) lines"))"
         case .line(let item, _, _, _):
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row))")
+            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(item.plainText)")
         }
     }
 
@@ -2848,7 +2985,7 @@ final class FlightRecorderRowView: NSView {
             WorkbenchFormat.recordMetric(for: item.line)
         }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
-            item.row,
+            item.row, on: item.host, port: item.port,
             sans: Self.summarySansFont,
             sansMedium: Self.summarySansMediumFont,
             sansItalic: Self.summaryReportFont,

@@ -19,6 +19,9 @@ permissions:
   contents: read
 
 env:
+  # The daily run and a forced one verify everything afresh: a verdict cached from a run before
+  # the runner's image changed says nothing about it now.
+  RAVINE_NO_CACHE: ${{ (github.event_name == 'schedule' || inputs.force_all == true) && '1' || '0' }}
   ZIG_VERSION: '0.17.1'
   ZIG_LINUX_X64_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
   ZIG_MACOS_ARM64_SHA256: '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d'

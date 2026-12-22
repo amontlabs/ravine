@@ -1955,6 +1955,54 @@ pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json:
     };
 }
 
+/// A message on the caller's own buffer, for a function that needs no library started.
+fn looseMessage(gpa: std.mem.Allocator, code: api.ErrorCode, said: anytype) RavineStatus {
+    const text = std.json.Stringify.valueAlloc(gpa, said, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    const message = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return .{ .code = @intCast(@backingInt(code)), .message = message };
+}
+
+pub export fn ravine_extension_files_check(manifest_path: RavineStr, manifest_json: RavineStr) RavineStatus {
+    const gpa = looseAllocator();
+    const path = strOf(manifest_path) orelse return looseArg(gpa, "manifest_path");
+    const bytes = strOf(manifest_json) orelse return looseArg(gpa, "manifest_json");
+    const refused_file = extensions.refusal.checkFiles(gpa, path, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    } orelse return ok();
+    var buf: [extensions.refusal.text_max]u8 = undefined;
+    return looseMessage(gpa, .invalid_input, .{
+        .@"error" = refused_file.reason,
+        .field = refused_file.field(),
+        .file = refused_file.file(),
+        .about = refused_file.text(&buf, std.fs.path.basename(path)),
+    });
+}
+
+pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_text orelse return looseArg(gpa, "out_text is NULL");
+    o.* = empty_buf;
+    const path = strOf(manifest_path) orelse return looseArg(gpa, "manifest_path");
+    const bytes = strOf(manifest_json) orelse return looseArg(gpa, "manifest_json");
+    const why = strOf(reason) orelse return looseArg(gpa, "reason");
+    const where = strOf(field) orelse return looseArg(gpa, "field");
+    const said = extensions.refusal.manifestRefused(gpa, bytes, why, where) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    } orelse return ok();
+    var buf: [extensions.refusal.text_max]u8 = undefined;
+    const text = gpa.dupe(u8, said.text(&buf, std.fs.path.basename(path))) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
+}
+
 /// The name an answer gives a failure; null when there is no memory to answer with.
 fn includeErrorName(err: ssh.include.Error, is_symlink: bool) ?[]const u8 {
     return switch (err) {
@@ -2218,11 +2266,10 @@ fn writeRemoteConfOutcome(
     gpa: std.mem.Allocator,
     real_data: []const u8,
     registry: *const io.hosts.Registry,
-    skip_host: ?[]const u8,
     ravine_path: []const u8,
     user_cfg: ?[:0]const u8,
 ) error{OutOfMemory}!ConfWriteOutcome {
-    const written = ssh.sync.writeRemoteConf(gpa, real_data, registry, skip_host, ravine_path, user_cfg) catch |err| return switch (err) {
+    const written = ssh.sync.writeRemoteConf(gpa, real_data, registry, null, ravine_path, user_cfg) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.AliasCollision => .{ .err_tag = "alias_collision", .message = "A Host line of your SSH settings names one of these computers: the entries were not written. Rename the host there or the computer." },
         error.UserConfigUnsafe => .{ .err_tag = "user_config_unsafe", .message = "Your SSH settings could not be read as yours alone to write, so the entries were not written." },
@@ -2344,9 +2391,10 @@ pub export fn ravine_host_sync_ssh(data_dir: RavineStr, host_name: RavineStr, ra
         .unknown_form => .{ "unknown_form", "ravine on the server listed computers in a form this version does not read." },
         .damaged_listing => .{ "damaged_listing", "What the server printed is not a valid list of computers." },
         .write_failed => .{ "write_failed", "Could not keep what the server listed under ssh/remote/." },
+        .unregistered => .{ "unknown_host", "The server was removed or replaced while it was synced: nothing of it was kept." },
     };
     // The entries of every server are written also when this one failed: what is kept of it stands.
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, null, a.ravine_p, user_cfg) catch |err| switch (err) {
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.ravine_p, user_cfg) catch |err| switch (err) {
         error.OutOfMemory => return looseOom(gpa),
     };
     answer.entries = conf.entries;
@@ -2374,6 +2422,20 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     };
     if (!ssh.names.validPath(real_data)) return failedAnswer(DropAnswer, gpa, a.o, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
 
+    // Held to the end: the name can be registered again, by `ravine` too, and what is kept under it
+    // is then the new server's. None is registered while it is held, so the list read here is still
+    // whole when the entries are written from it.
+    const lock = io.hosts.Lock.acquire(real_data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "write_failed", "The lock of hosts.json in the data directory could not be taken."),
+    };
+    defer lock.release();
+    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+    };
+    defer registry.deinit();
+    if (registry.find(a.host) != null) return looseJsonOut(gpa, a.o, DropAnswer{ .ok = true });
+
     const prefix = joinPrefix(real_data);
     const had_kept = if (sys.pathZ(&scratch, "{s}/ssh/remote/{s}", .{ prefix, a.host })) |p| pathExists(p) else |err| switch (err) {
         error.NameTooLong => false,
@@ -2391,12 +2453,7 @@ pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ra
     const user_cfg = resolveUserSshConfig(&scratch, a.raw_cfg) catch |err| switch (err) {
         error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "bad_path", "The path of your SSH settings is too long."),
     };
-    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
-        error.OutOfMemory => return looseOom(gpa),
-        error.Damaged, error.ReadFailed, error.NameTooLong => return failedAnswer(DropAnswer, gpa, a.o, "hosts_unreadable", "hosts.json in the data directory could not be read."),
-    };
-    defer registry.deinit();
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.host, a.ravine_p, user_cfg) catch |err| switch (err) {
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.ravine_p, user_cfg) catch |err| switch (err) {
         error.OutOfMemory => return looseOom(gpa),
     };
     return looseJsonOut(gpa, a.o, DropAnswer{ .ok = conf.err_tag == null, .entries = conf.entries, .@"error" = conf.err_tag, .message = conf.message });
@@ -2442,6 +2499,8 @@ const InstallProgressBridge = struct {
 /// Wire string for server setup outcomes (`unreachable_host` -> `"unreachable"`, others `@tagName`).
 fn serverOutcomeStr(o: anytype) []const u8 {
     const tag = @tagName(o);
+    // The answer has no word for an install not known to have ended: its detail says so.
+    if (std.mem.eql(u8, tag, "unfinished")) return "failed";
     return if (std.mem.eql(u8, tag, "unreachable_host")) "unreachable" else tag;
 }
 
@@ -2458,6 +2517,10 @@ fn failServerError(gpa: std.mem.Allocator, err: ServerSetupError) RavineStatus {
         error.NameTooLong => looseArg(gpa, "name_too_long"),
         error.BundleReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.source_unreadable), "bundle_read_failed"),
         error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
+        error.DataUnknown => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "data_unknown"),
+        error.InstallRunning => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "install_running"),
+        error.EngineRunning => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "engine_running"),
+        error.EngineUnknown => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "engine_unknown"),
         error.OutOfMemory => looseOom(gpa),
     };
 }
@@ -2576,6 +2639,7 @@ pub export fn ravine_server_uninstall(ssh_target: RavineStr, remote_data_dir: Ra
         .removed_service = res.removed_service,
         .removed_bin = res.removed_bin,
         .removed_lib = res.removed_lib,
+        .detail = res.detail,
     });
 }
 

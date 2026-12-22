@@ -20,14 +20,6 @@ extension ComputerState {
         case .notObserved: "Not observed"
         }
     }
-
-    /// True while the computer is moving from one state to another.
-    var isTransitional: Bool {
-        switch self {
-        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
-        case .running, .paused, .stopped, .notObserved: false
-        }
-    }
 }
 
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are
@@ -132,7 +124,7 @@ extension NetworkMode {
     /// mode: the line says so in place of claiming it reaches nothing of the Mac.
     func summary(services: Int) -> String {
         let granted = services == 1 ? DesignCopy.Hosts.modeServicesOne : DesignCopy.Hosts.modeServicesMany
-        let tail = granted.replacingOccurrences(of: "{n}", with: String(services))
+        let tail = CopyTemplate.fill(granted, ["n": String(services)])
         switch self {
         case .open: return services == 0 ? "Public internet; no LAN or Mac" : "Public internet; no LAN; \(tail)"
         case .limited: return services == 0 ? "Only listed hosts; no LAN" : "Only listed hosts; no LAN; \(tail)"

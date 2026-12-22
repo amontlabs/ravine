@@ -333,7 +333,7 @@ pub const File = struct {
         pub fn text(p: Problem) []const u8 {
             return switch (p) {
                 .none => "no problem",
-                .key_missing => "the vault's key file is not there, and the engine makes no key but secrets.key in its data directory",
+                .key_missing => "the vault's key file is not there: put it back; the engine makes one only as secrets.key in its data directory, before there is a vault",
                 .key_not_private => "the vault's key file must belong to the engine's user, with no access for anyone else (chmod 600)",
                 .key_wrong_size => "the vault's key file must hold exactly 32 bytes",
                 .key_unreadable => "the vault's key file could not be read",
@@ -418,24 +418,39 @@ pub const File = struct {
     /// not there yet.
     fn loadKey(f: *File) Error!void {
         if (f.key_loaded) return;
-        const found = try f.readKey();
-        if (!found) {
-            switch (f.key_source) {
-                .key_file, .credential => return f.fail(.key_missing),
-                .data_dir => {},
-            }
-            var made: [key_len]u8 = undefined;
-            defer std.crypto.secureZero(u8, &made);
-            sys.randomBytes(&made) catch |err| switch (err) {
-                error.EntropyFailed => return f.fail(.no_random_bytes),
-            };
-            // Never over a key another start made meanwhile: the one found there is read back.
-            _ = sys.writeFileNew(f.dir(), key_name, &made) catch |err| switch (err) {
-                error.WriteFailed, error.NameTooLong => return f.fail(.key_not_made),
-            };
-            if (!try f.readKey()) return f.fail(.key_not_made);
-        }
+        if (!try f.readKey()) try f.keyNotFound();
         f.key_loaded = true;
+    }
+
+    /// Once `readKey` found none: another start may be making one, and a vault after it.
+    fn keyNotFound(f: *File) Error!void {
+        switch (f.key_source) {
+            .key_file, .credential => return f.fail(.key_missing),
+            // A vault already there is of a key that is gone: a new one would not open it.
+            .data_dir => {
+                var vault_buf: sys.PathBuf = undefined;
+                const vault = sys.pathZ(&vault_buf, "{s}/{s}", .{ f.dir(), vault_name }) catch |err| switch (err) {
+                    error.NameTooLong => return f.fail(.vault_unreadable),
+                };
+                if (sys.stat(vault)) |_| {
+                    // The key is made before the vault, so it is there by now if it ever was.
+                    return if (!try f.readKey()) f.fail(.key_missing);
+                } else |err| switch (err) {
+                    error.NotFound => {},
+                    error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return f.fail(.vault_unreadable),
+                }
+            },
+        }
+        var made: [key_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &made);
+        sys.randomBytes(&made) catch |err| switch (err) {
+            error.EntropyFailed => return f.fail(.no_random_bytes),
+        };
+        // Never over a key another start made meanwhile: the one found there is read back.
+        _ = sys.writeFileNew(f.dir(), key_name, &made) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return f.fail(.key_not_made),
+        };
+        if (!try f.readKey()) return f.fail(.key_not_made);
     }
 
     /// Reads the key file into `f.key`; false when there is none.
@@ -1300,4 +1315,49 @@ test "OOM mid-way through Memory.list frees full slice without allocator length 
             try testing.expectEqual(error.OutOfMemory, err);
         }
     }
+}
+
+test "a vault whose secrets.key is gone is said to miss it, and no other key takes its place" {
+    var dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try f.keychain().put("a", "value");
+    }
+    var key_buf: sys.PathBuf = undefined;
+    const key_path = try dir.file(&key_buf, File.key_name);
+    const key = try dir.read(File.key_name);
+    defer testing.allocator.free(key);
+    try sys.unlink(key_path);
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try testing.expectError(error.Unavailable, f.keychain().put("b", "new"));
+        try testing.expectEqual(File.Problem.key_missing, f.problem);
+        try testing.expectError(error.NotFound, sys.stat(key_path));
+    }
+    // Put back, it opens the vault again.
+    try testing.expectEqual(sys.Created.written, try sys.writeFileNew(dir.path(), File.key_name, key));
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    try f.keychain().put("b", "new");
+}
+
+test "a key another start makes, and its vault, after this one found none is not called missing" {
+    var dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    try testing.expect(!try f.readKey());
+    {
+        var other = try File.init(testing.allocator, dir.path(), none.env());
+        defer other.deinit();
+        try other.keychain().put("a", "value");
+        try f.keyNotFound();
+        try testing.expectEqualSlices(u8, &other.key, &f.key);
+    }
+    try f.keychain().put("b", "new");
 }
