@@ -1386,3 +1386,30 @@ test "every case of the parity corpus is read as the app reads it" {
         }
     }
 }
+
+test "no text of a manifest holds a character that is not seen" {
+    // Every character Unicode says is ignored when it is shown (Default_Ignorable_Code_Point),
+    // and the separators and annotations beside them: the list of `io/printable.zig`.
+    const unseen = [_][2]u21{
+        .{ 0xad, 0xad },       .{ 0x34f, 0x34f },     .{ 0x61c, 0x61c },   .{ 0x115f, 0x1160 }, .{ 0x17b4, 0x17b5 },
+        .{ 0x180b, 0x180f },   .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e }, .{ 0x2060, 0x206f }, .{ 0x3164, 0x3164 },
+        .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xfeff },   .{ 0xffa0, 0xffa0 }, .{ 0xfff0, 0xfffb }, .{ 0x1bca0, 0x1bca3 },
+        .{ 0x1d173, 0x1d17a }, .{ 0xe0000, 0xe0fff },
+    };
+    var taken: usize = 0;
+    for (unseen) |range| for (range[0]..@as(usize, range[1]) + 1) |cp| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(@intCast(cp), &buf);
+        if (!manifest.validText(buf[0..n], 80)) continue;
+        if (taken == 0) std.debug.print("U+{X} is taken\n", .{cp});
+        taken += 1;
+    };
+    try testing.expectEqual(@as(usize, 0), taken);
+
+    // One imported before such a character was looked for still loads.
+    const before = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Ac\u{180f}me\"}";
+    try testing.expectError(error.BadText, manifest.parseAndValidate(testing.allocator, before, null));
+    var kept = try manifest.parseKept(testing.allocator, before);
+    kept.deinit();
+    try testing.expectError(error.BadText, manifest.parseKept(testing.allocator, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Ac\u{200b}me\"}"));
+}
