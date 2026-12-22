@@ -219,6 +219,36 @@ import Testing
         ])
     }
 
+    /// A server that needs a change says what is missing, and gives a command only when it does all of
+    /// that; a refused uninstall says why.
+    @Test func aServerThatNeedsAChangeOrRefusesOneSaysWhatToDo() {
+        let command = "ssh -t me@devbox 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
+        let noKvm = OnboardingCopy.rootStep(
+            ServerCheckResult(outcome: .rootNeeded, kvmOk: false, kvmDetail: "/dev/kvm not found: this server cannot run computers"),
+            hostName: "devbox", version: "0.2.0")
+        #expect(noKvm.title == "devbox needs a change first" && noKvm.command == nil)
+        #expect(noKvm.lines == ["Virtualization must be turned on for this server: it has no /dev/kvm.", "Then check again."])
+        let ext4 = OnboardingCopy.rootStep(
+            ServerCheckResult(outcome: .rootNeeded, cowOk: false, cowDetail: "ext4 (no reflink)", rootCommand: command),
+            hostName: "devbox", version: "0.2.0")
+        #expect(ext4.command == nil && ext4.lines.first?.contains("XFS or Btrfs") == true)
+        let root = OnboardingCopy.rootStep(
+            ServerCheckResult(outcome: .rootNeeded, kvmOk: false, kvmDetail: "/dev/kvm permission denied", lingerOk: false, rootCommand: command),
+            hostName: "devbox", version: "0.2.0")
+        #expect(root.title == "Root needed on devbox" && root.command == command)
+        #expect(root.lines.count == 2 && root.lines.last == "Run as root on devbox, then check again.")
+
+        #expect(OnboardingCopy.uninstallFailure(ServerUninstallResult(outcome: .failed), hostName: "devbox") == "Uninstall failed on devbox.")
+        #expect(OnboardingCopy.uninstallFailure(
+            ServerUninstallResult(
+                outcome: .failed, detail: "An install is still finishing on this server, so nothing was removed. Try again in a few minutes."),
+            hostName: "devbox")
+            == "Uninstall failed on devbox. An install is still finishing on devbox, so nothing was removed. Try again in a few minutes.")
+        #expect(OnboardingCopy.uninstallFailure(
+            ServerUninstallResult(outcome: .failed, detail: "the engine is still running, so nothing was removed"), hostName: "devbox")
+            == "Uninstall failed on devbox. The engine is still running, so nothing was removed.")
+    }
+
     @Test func hostsPanelAndSidebarRenderAcrossAllRoutesAndStates() async throws {
         let host = HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux")
         let setup = try await makeFleet(sshEnabled: false, hosts: [host])

@@ -202,10 +202,28 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
     public let outcome: ServerUninstallOutcome
     public let keptDataDir: String?
     public let removedService, removedBin, removedLib: Bool
+    /// Why it failed, in the server's sentence; nil when it said nothing of it.
+    public let detail: String?
 
-    public init(outcome: ServerUninstallOutcome, keptDataDir: String? = nil, removedService: Bool = false, removedBin: Bool = false, removedLib: Bool = false) {
+    private enum CodingKeys: String, CodingKey { case outcome, keptDataDir, removedService, removedBin, removedLib, detail }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            outcome: try c.decode(ServerUninstallOutcome.self, forKey: .outcome),
+            keptDataDir: try c.decodeIfPresent(String.self, forKey: .keptDataDir),
+            removedService: try c.decode(Bool.self, forKey: .removedService),
+            removedBin: try c.decode(Bool.self, forKey: .removedBin), removedLib: try c.decode(Bool.self, forKey: .removedLib),
+            detail: try c.decodeIfPresent(String.self, forKey: .detail).map(plain))
+    }
+
+    public init(
+        outcome: ServerUninstallOutcome, keptDataDir: String? = nil, removedService: Bool = false, removedBin: Bool = false,
+        removedLib: Bool = false, detail: String? = nil
+    ) {
         self.outcome = outcome; self.keptDataDir = keptDataDir
         self.removedService = removedService; self.removedBin = removedBin; self.removedLib = removedLib
+        self.detail = detail
     }
 }
 

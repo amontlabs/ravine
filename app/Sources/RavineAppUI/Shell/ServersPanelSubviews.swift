@@ -76,6 +76,29 @@ enum OnboardingCopy {
         }
     }
 
+    /// What a refused uninstall is said with: the server's sentence tells what to do about it.
+    static func uninstallFailure(_ result: ServerUninstallResult, hostName: String) -> String {
+        let failed = "Uninstall failed on \(hostName)."
+        guard let detail = result.detail, let first = detail.first else { return failed }
+        let said = (first.uppercased() + detail.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
+        return "\(failed) \(said)\(said.hasSuffix(".") ? "" : ".")"
+    }
+
+    /// The head of a plan that waits for a change on the server: what is missing, and the command when
+    /// one does all of it. Without one, nobody is told to run something as root.
+    static func rootStep(_ check: ServerCheckResult, hostName: String, version: String) -> (title: String, lines: [String], command: String?) {
+        let need = ServerNeed(check, version: version, hasServerFiles: true)
+        let missing = [need?.missing].compactMap { $0 }.filter { !$0.isEmpty }
+        guard let command = need?.command else {
+            return (
+                CopyTemplate.fill(DesignCopy.Onboarding.changeStepTitle, ["host": hostName]),
+                missing + [DesignCopy.Onboarding.changeStepThen], nil)
+        }
+        return (
+            CopyTemplate.fill(DesignCopy.Onboarding.rootStepTitle, ["host": hostName]),
+            missing + [CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": hostName])], command)
+    }
+
     static func updateFailedNote(
         hostName: String, from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil
     ) -> String {
@@ -888,7 +911,7 @@ struct ServerDetailView: View {
                     }
                 case .failed:
                     if removeAsk == hostName {
-                        removeError = "Uninstall failed on \(hostName)."
+                        removeError = OnboardingCopy.uninstallFailure(result, hostName: hostName)
                     }
                 }
             } catch let error as RavineError {
@@ -1107,14 +1130,10 @@ struct AddServerView: View {
             }
 
         case .planRoot(let check):
-            planHead(
-                tone: .amber,
-                title: CopyTemplate.fill(DesignCopy.Onboarding.rootStepTitle, ["host": resolvedName]),
-                lines: [
-                    CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": resolvedName])
-                ])
-            if let cmd = check.rootCommand, !cmd.isEmpty {
-                OnboardingCmdBox(command: cmd, wrap: true)
+            let step = OnboardingCopy.rootStep(check, hostName: resolvedName, version: fleet.localVersion)
+            planHead(tone: .amber, title: step.title, lines: step.lines)
+            if let command = step.command {
+                OnboardingCmdBox(command: command, wrap: true)
             }
             checkedDisclosure(check: check, highlightFailures: true)
 

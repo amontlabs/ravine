@@ -450,6 +450,16 @@ import Testing
         #expect(result.removedService)
         #expect(result.removedBin)
         #expect(result.removedLib)
+
+        // A refused one comes with the server's sentence, on one line.
+        try Self.writeExecutable(sshScript, contents: """
+            #!/bin/sh
+            cat >/dev/null
+            printf 'RAVINE_WHY busy\\nRAVINE_ERR An install is still\\001 finishing on this server.\\n'
+            exit 1
+            """)
+        let refused = try uninstallServer(sshTarget: "me@gpu-box", sshPath: sshScript.path)
+        #expect(refused.outcome == .failed && refused.detail == "An install is still? finishing on this server.")
     }
 
     @Test func validRemoteDataDirMatchesEngineHostsRule() {

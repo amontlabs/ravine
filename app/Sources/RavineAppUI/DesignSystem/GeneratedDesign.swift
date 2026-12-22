@@ -680,6 +680,8 @@ enum DesignCopy {
         static let installAndAdd = "Install and add"
         static let rootStepTitle = "Root needed on {host}"
         static let rootStepWhy = "Run as root on {host}, then check again."
+        static let changeStepTitle = "{host} needs a change first"
+        static let changeStepThen = "Then check again."
         static let planInstalledTitle = "Ravine {version} is on {host}"
         static let planInstalledDetail = "Signs this Mac's key so ssh reaches existing computers."
         static let addHostOnly = "Add server"

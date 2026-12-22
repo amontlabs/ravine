@@ -92,7 +92,7 @@ public struct ServerNeed: Equatable, Sendable {
     public let command: String?
 
     /// Nil for a server that needs nothing.
-    init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
+    public init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
         if check.platform == .mac {
             missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there."
             command = nil
