@@ -51,4 +51,18 @@ import Testing
         #expect(RecorderModel.wanted(3, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 3))
         #expect(RecorderModel.wanted(8, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 8))
     }
+
+    // MARK: Steps
+
+    /// Return in the filter field goes to the list: its newest line when none is selected.
+    @Test func goingToTheListSelectsItsNewestLine() async throws {
+        let model = try await Self.model([Self.line(1), Self.line(2, ["host": "b.example"])])
+        let newest = RecordLineID(scope: .computer(1), seq: 2), older = RecordLineID(scope: .computer(1), seq: 1)
+        #expect(model.line(from: nil, by: 0) == newest)
+        #expect(model.line(from: older, by: 0) == older)
+        #expect(model.line(from: nil, by: 1) == newest)
+        #expect(model.line(from: newest, by: 1) == older)
+        #expect(model.line(from: older, by: 1) == nil)
+        #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
+    }
 }

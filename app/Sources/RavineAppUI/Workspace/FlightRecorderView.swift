@@ -1399,9 +1399,11 @@ struct RecorderModel: Sendable {
 
     /// The line `step` rows down from `id`, or up from it, past the headers.
     func line(from id: RecordLineID?, by step: Int) -> RecordLineID? {
-        let start = id.flatMap { entryIndex(for: $0) } ?? (step > 0 ? -1 : entries.count)
-        var at = start + step
-        while entries.indices.contains(at), entries[at].isSegment { at += step }
+        let selected = id.flatMap { entryIndex(for: $0) }
+        // A step of none stays on the line selected, and else goes to the newest.
+        let direction = step == 0 ? 1 : step.signum()
+        var at = (selected ?? (direction > 0 ? -1 : entries.count)) + (selected == nil && step == 0 ? 1 : step)
+        while entries.indices.contains(at), entries[at].isSegment { at += direction }
         return entries.indices.contains(at) ? entries[at].primaryLineID : nil
     }
 
