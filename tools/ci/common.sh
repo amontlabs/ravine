@@ -559,10 +559,11 @@ zig_cache_flags() {
   printf '%s %s\n' "--cache-dir" "$cache_dir"
 }
 
-# zig_process_running: returns 0 if any live zig compiler process is currently running.
+# zig_process_running: returns 0 if any live zig process is currently running. `zig build` goes on as
+# a program named `maker`, which is alone while the tests it built run.
 zig_process_running() {
   command -v pgrep >/dev/null 2>&1 || return 1
-  if pgrep -x zig >/dev/null 2>&1; then
+  if pgrep -x zig >/dev/null 2>&1 || pgrep -x maker >/dev/null 2>&1; then
     return 0
   fi
   if [ -n "${ZIG:-}" ]; then

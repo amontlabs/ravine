@@ -23,9 +23,9 @@ function entry(root, rel, age, bytes = 16) {
   if (dirname(rel).includes('/')) utimesSync(dirname(path), when, when);
 }
 
-/** Runs `script` in a shell that sourced common.sh, with no other zig to wait for. */
-function shell(script, env = {}) {
-  const run = spawnSync('bash', ['-c', `source "$0"; zig_process_running() { return 1; }; ${script}`, COMMON], {
+/** Runs `script` in a shell that sourced common.sh and sees one program run: `running`, or none. */
+function shell(script, env = {}, running = '') {
+  const run = spawnSync('bash', ['-c', `source "$0"; pgrep() { [ "$2" = "${running}" ]; }; ${script}`, COMMON], {
     encoding: 'utf8',
     env: { PATH: process.env.PATH, HOME: tmp, RAVINE_NO_TRAPS: '1', ...env },
   });
@@ -49,6 +49,17 @@ test('pruning an old Zig cache keeps every output a surviving manifest may name'
   assert.deepEqual(readdirSync(join(cache, 'h')), ['read-yesterday']);
   assert.deepEqual(readdirSync(join(cache, 'tmp')), []);
   assert.deepEqual(readdirSync(join(cache, 'z')), []);
+});
+
+// While tests run, the compiler is gone and only `zig build` itself is left, as `maker`.
+test('a Zig cache is not pruned while a build runs, nor while that build runs its tests', () => {
+  const cache = join(tmp, 'busy cache');
+  for (const running of ['zig', 'maker']) {
+    entry(cache, 'o/old/exe', 3 * HOUR, 2 * 1024 * 1024);
+    entry(cache, 'h/old', 3 * HOUR - 60);
+    shell(`prune_zig_cache "${cache}"`, { RAVINE_ZIG_CACHE_MAX_MB: '1' }, running);
+    assert.ok(existsSync(join(cache, 'o/old/exe')) && existsSync(join(cache, 'h/old')), running);
+  }
 });
 
 test('pruning a Zig cache over its size leaves no manifest beside the outputs it removed', () => {
