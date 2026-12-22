@@ -310,8 +310,9 @@ fn reflinkAt(dir: c.fd_t, from: [*:0]const u8, to: [*:0]const u8) ShareError!voi
     return error.Failed;
 }
 
-/// Opens `name` under `dir`, again while a signal cuts it short.
-fn openAgain(dir: c.fd_t, name: [*:0]const u8, flags: c.O) error{ NoSpace, NotFound, AlreadyExists, Failed }!c.fd_t {
+/// Opens `name` under `dir` for a clone or its probe, again while a signal cuts it short, a
+/// bounded number of times as the clone itself is tried.
+fn openAgain(dir: c.fd_t, name: [*:0]const u8, flags: c.O) ShareError!c.fd_t {
     for (0..intr_max) |_| {
         const fd = c.openat(dir, name, flags, @as(c.mode_t, 0o600));
         if (fd >= 0) return fd;
@@ -437,16 +438,26 @@ pub const PosixStorageIo = struct {
         const self = of(p);
         var buf: [name_max + 1]u8 = undefined;
         const z = try nameZ(&buf, name);
-        const flags: c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true, .NOFOLLOW = true };
-        return .{ .id = @intCast(try openAgain(self.dir_fd, z, flags)) };
+        return openFile(self.dir_fd, z, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true, .NOFOLLOW = true });
     }
 
     fn open(p: *anyopaque, name: []const u8) Error!Handle {
         const self = of(p);
         var buf: [name_max + 1]u8 = undefined;
         const z = try nameZ(&buf, name);
-        const flags: c.O = .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true };
-        return .{ .id = @intCast(try openAgain(self.dir_fd, z, flags)) };
+        return openFile(self.dir_fd, z, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NOFOLLOW = true });
+    }
+
+    /// Opens a file of the folder, again for as long as signals cut it short.
+    fn openFile(dir: c.fd_t, name: [*:0]const u8, flags: c.O) Error!Handle {
+        while (true) {
+            const fd = c.openat(dir, name, flags, @as(c.mode_t, 0o600));
+            if (fd >= 0) return .{ .id = @intCast(fd) };
+            switch (c.errno(fd)) {
+                .INTR => continue,
+                else => |e| return errorOfErrno(e),
+            }
+        }
     }
 
     fn close(_: *anyopaque, h: Handle) void {
