@@ -85,10 +85,6 @@ export interface Row {
   of: Entry['kind'];
   name: string;
   what: string | null;
-  /** Curated short headline for technical decisions, or null. */
-  headline: string | null;
-  /** Curated short one-line summary for technical decisions, or null. */
-  summary: string | null;
   status: Status;
   stage: string | null;
   part: string | null;
@@ -426,8 +422,6 @@ export function buildPlan(data: BuildData): Plan {
       of: entry.kind,
       name: entry.name,
       what: entry.what,
-      headline: isDecision ? decisionHeadline(entry.id, entry.name) : null,
-      summary: isDecision ? decisionSummary(entry.id, entry.what) : null,
       status,
       stage: entry.stage,
       part: entry.part,
