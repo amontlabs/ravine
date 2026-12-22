@@ -22,7 +22,8 @@ struct GrainKnot: Equatable, Sendable {
 
 /// Where each moment sits across a bench: between two knots time runs evenly, so a bench can
 /// follow an axis that is not linear in time, such as Overview's, whose checkpoints keep a least
-/// step between them, or the spine's, whose checkpoints are evenly spaced.
+/// step between them. The spine's has two knots, its ends: its checkpoints stand at their real
+/// times.
 struct GrainAxis: Equatable, Sendable {
     /// Left to right, time never going back.
     let knots: [GrainKnot]
@@ -196,7 +197,7 @@ struct GrainBenchColumns: Equatable, Sendable {
     var count: Int { xs.count }
 
     /// Projects every source onto `axis`, one column per `columnPitch` points of each interval
-    /// between two knots. A moment on a knot is counted once, in the interval it starts.
+    /// between two knots. A moment on an inner knot counts in the interval it ends.
     static func project(sources: [GrainBenchSource], axis: GrainAxis, columnPitch: CGFloat) -> GrainBenchColumns {
         var out = GrainBenchColumns()
         let knots = axis.knots
