@@ -291,7 +291,11 @@ test "a token or a key over what the kernel reads of the filesystem refuses the 
         image.sealAll(d);
         errdefer std.debug.print("{t}\n", .{case});
         if (!goes) {
-            try testing.expectError(error.Overwritten, scrubbed(d));
+            const in_fields = switch (case) {
+                .map, .times, .key_in_fields => true,
+                else => false,
+            };
+            try testing.expectError(if (in_fields) error.LoginInFields else error.Overwritten, scrubbed(d));
             continue;
         }
         const out = try scrubbed(d);

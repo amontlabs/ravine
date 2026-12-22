@@ -79,6 +79,8 @@ pub const Error = io_mod.Error || ext4.Error || names.Error || error{
     /// A link on a login's path is a user's, not root's, and the file it leads to in the end is not
     /// that user's.
     Owner,
+    /// The size, the times and the other numbers of an inode read as a token or a private key.
+    LoginInFields,
     /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
     /// wrong one: the scrub does not seal what it cannot trust.
     Checksum,
@@ -966,14 +968,20 @@ pub const Fs = struct {
         const listed = names.holdsAttributes(bytes[extra..], .in_inode);
         var changed = false;
         if (target == 0) {
-            try names.refuseOver(bytes, extra, tokens);
+            try refuseFields(bytes, extra, tokens);
         } else {
-            try names.refuseOver(bytes[0..40], 40, tokens);
+            try refuseFields(bytes[0..40], 40, tokens);
             changed = try names.scrubTarget(bytes[40..100], target, tokens);
-            try names.refuseOver(bytes[100..], extra - 100, tokens);
+            try refuseFields(bytes[100..], extra - 100, tokens);
         }
         const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else names.erase(bytes[extra..], tokens);
         return changed or rest;
+    }
+
+    fn refuseFields(bytes: []const u8, starts: usize, tokens: []const []const u8) error{LoginInFields}!void {
+        names.refuseOver(bytes, starts, tokens) catch |err| switch (err) {
+            error.Overwritten => return error.LoginInFields,
+        };
     }
 
     /// The block of the attributes of the inode of bytes `bytes`, 0 for none.

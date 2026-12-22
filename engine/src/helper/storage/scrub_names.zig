@@ -49,7 +49,7 @@ pub fn erase(bytes: []u8, tokens: []const []const u8) bool {
 /// computer puts one there, writing on the disk past the filesystem. In an inode a user can, for
 /// their own file: its size and two of its times are what they say. A prefix alone is a number that
 /// looks like one.
-pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) Error!void {
+pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) error{Overwritten}!void {
     if (token_forms.holdsLong(bytes, starts, tokens)) return error.Overwritten;
     var at: usize = 0;
     // Each turn looks at one header, past the last.

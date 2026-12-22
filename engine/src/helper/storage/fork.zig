@@ -193,6 +193,7 @@ fn scrubReason(err: Error) []const u8 {
         error.Inode => "a name that leads to no file",
         error.Unreadable => "a block cannot be read",
         error.Checksum => "a wrong checksum",
+        error.LoginInFields => "the size and times of this inode read as a login",
         error.Overwritten => "a login or a private key written over the filesystem itself",
         error.KeyInName => "a file, a link or an attribute whose name holds a whole key: rename it",
         error.Orphans => "a broken list of deleted files",
@@ -326,6 +327,11 @@ test "a fork that is not made says at which login and inode and why, and nothing
     try image.makeLink(disk, 16, 41, ".codex", "/secretplace", 0);
     std.mem.writeInt(u16, disk[image.itable_block * image.block_size + 14 * image.inode_size ..][0..2], 0, .little);
     try testing.expectEqualStrings("fork 9 was not made: removing the logins: looking for logins and host keys, .codex/auth.json in a home, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, false, &out));
+    // A file whose times spell a token: its owner may set two of them, and wait for the third.
+    try image.format(disk, true);
+    try image.makeFile(disk, 13, 40, image.root_block, "a.txt", "a text");
+    @memcpy(image.inodeBytes(disk, 13)[8..20], "RAVINETOK-ab");
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: reading the files for tokens and keys, inode 13: the size and times of this inode read as a login\n", try forkLine(disk, false, &out));
     // A file with a key that starts and never ends: the fork is made.
     const big = try testing.allocator.alloc(u8, 140 * image.block_size);
     defer testing.allocator.free(big);
