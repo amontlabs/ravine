@@ -161,7 +161,7 @@ pub const Procs = struct {
         for (args[0..n], 0..) |arg, i| {
             if (!std.mem.endsWith(u8, arg, "/ravine-run")) continue;
             if (i + 3 >= n or !std.mem.eql(u8, args[i + 1], "--token")) {
-                self.forged += 1;
+                self.forged +|= 1;
                 return;
             }
             const value = args[i + 2];
@@ -175,7 +175,7 @@ pub const Procs = struct {
                 self.rooted(serial, run);
                 return;
             }
-            self.forged += 1;
+            self.forged +|= 1;
             return;
         }
     }
@@ -342,6 +342,17 @@ test "a run starts only from a value the helper put in, once" {
     try testing.expectEqual(Author.Of{ .none = .no_run }, p.authorOf(300).of);
     try testing.expectEqual(Author.Of{ .none = .no_run }, p.authorOf(301).of);
     try testing.expectEqual(@as(u32, 2), p.forged);
+}
+
+test "execs that name ravine-run in vain without end stop nothing" {
+    const p = try testProcs();
+    defer testing.allocator.destroy(p);
+    p.forged = std.math.maxInt(u32) - 1;
+    for (0..3) |i| {
+        p.exec(.{ .count = 0, .n = i }, 100, "/tmp/ravine-run\x00A\x00");
+        p.exec(.{ .count = 0, .n = i }, 100, "/tmp/ravine-run\x00--token\x00aaaa\x00A\x00");
+    }
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), p.forged);
 }
 
 test "runs are launched without end, and a launch that never came gives its place" {
