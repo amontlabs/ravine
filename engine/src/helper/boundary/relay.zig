@@ -618,6 +618,29 @@ pub const Shared = struct {
         return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
+    /// Writes into `f` what an ask shows of a held request, or of a held call to a service, and
+    /// what the answers log keeps of it: its method, whole target and the path the rules match,
+    /// with every value of a secret of the computer in them written `*`, in any form a reply is
+    /// searched for, before they are cut to what an ask shows. The rules still match the path as
+    /// sent, kept in memory only: a value with a slash in it, cleared, would change what the path
+    /// names.
+    pub fn clearShown(self: *Shared, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
+        const shown = try self.gpa.alloc(u8, target.len + method.len);
+        defer {
+            std.crypto.secureZero(u8, shown);
+            self.gpa.free(shown);
+        }
+        const t = shown[0..target.len];
+        const m = shown[target.len..];
+        @memcpy(t, target);
+        @memcpy(m, method);
+        if (try self.record.scrubAll(t, .{ .lines = false })) {
+            f.show(t);
+            f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
+        }
+        if (try self.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
+    }
+
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         const version = self.holds.version;
@@ -2940,28 +2963,6 @@ const Exchange = struct {
         return self.conn.reopenUpstream();
     }
 
-    /// Writes into `f` what an ask shows of a held request and what the answers log keeps of it:
-    /// its method, whole target and the path the rules match, with every value of a secret of
-    /// the computer in them written `*`, in any form a reply is searched for, before they are
-    /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
-    /// value with a slash in it, cleared, would change what the path names.
-    fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
-        const shown = try self.gpa.alloc(u8, target.len + method.len);
-        defer {
-            std.crypto.secureZero(u8, shown);
-            self.gpa.free(shown);
-        }
-        const t = shown[0..target.len];
-        const m = shown[target.len..];
-        @memcpy(t, target);
-        @memcpy(m, method);
-        if (try self.conn.shared.record.scrubAll(t, .{ .lines = false })) {
-            f.show(t);
-            f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
-        }
-        if (try self.conn.shared.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
-    }
-
     /// `kind`, a tool's kind as the request sent it, with every value of a secret of the
     /// computer in it written `*`, in any form a reply is searched for, in `out`.
     fn clearKind(self: *Exchange, kind: []const u8, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
@@ -3102,7 +3103,7 @@ const Exchange = struct {
         if (held_by_rule or limited_model) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
-            self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
+            shared.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
             begun = b;

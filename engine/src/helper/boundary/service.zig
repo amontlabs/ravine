@@ -417,6 +417,9 @@ const Channel = struct {
                 }
                 var b = hold.Fingerprint.Begun.ofService(self.port, self.entry.grant, method, request.target.of(head));
                 b.overridesOf(&request, head);
+                self.shared.clearShown(&b.f, method, request.target.of(head)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Closed,
+                };
                 var fp = b.finish(hold.bodyHash(self.wire.items));
                 fp.keepFields(call.fields);
                 fp.heldBy(got.rule, null);
@@ -1878,6 +1881,87 @@ test "a call a rule holds goes on once you allow it once, and is refused when yo
     try testing.expect(std.mem.find(u8, lines, try std.fmt.bufPrint(&want_buf, ",\"service\":{d}", .{service.port})) != null);
     try testing.expect(std.mem.find(u8, lines, "\"verdict\":\"allow\",\"why\":\"\",\"rule\":\"show\",\"rule_version\":1,\"by\":\"you\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"how\":\"you\"") != null);
+}
+
+/// What the hold's hook is told of a held call.
+const HeldTold = struct {
+    path_buf: [hold.path_shown_max]u8 = undefined,
+    path_len: usize = 0,
+
+    fn events(self: *HeldTold) relay.Shared.HoldEvents {
+        return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
+    }
+    fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
+        const self: *HeldTold = @ptrCast(@alignCast(ctx));
+        self.path_len = fp.path().len;
+        @memcpy(self.path_buf[0..self.path_len], fp.path());
+    }
+    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
+};
+
+test "a held call's ask, its lines and the answers log hold no value of a secret its path does, nor a part of one" {
+    const value = "VAL-k-0123456789abcdef";
+    const cleared: [value.len]u8 = @splat('*');
+    const secrets = "{\"name\":\"k\",\"computer\":\"c1\",\"placeholder\":\"PH-k-0123456789abcdef\",\"value\":\"" ++ value ++ "\",\"hosts\":[\"api.example.com\"],\"places\":[\"header:x-api-key\"]}";
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var rules_buf: [512]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    const plain = try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf,
+        \\{"id":"show","action":"hold","host":"","service":PORT,"path_prefix":"/api/show"}
+    , service.port));
+    const with_secret = try std.mem.replaceOwned(u8, testing.allocator, plain, "\"roots\":\"r\",", "\"roots\":\"r\",\"secrets\":[" ++ secrets ++ "],");
+    defer testing.allocator.free(with_secret);
+    try testing.expect(std.mem.find(u8, with_secret, value) != null);
+    var b: Bench = .{ .h = undefined };
+    try b.open(with_secret);
+    defer b.close();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-service-log-{x}", .{rnd}, 0);
+    if (c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = c.unlink(log_path.ptr);
+        _ = c.rmdir(dir.ptr);
+    }
+    try b.h.shared.useHoldLog(dir);
+    var told: HeldTold = .{};
+    b.h.shared.hold_events = told.events();
+    var buf: [4096]u8 = undefined;
+    const start = "/api/show/";
+    // Whole in what an ask shows; across the end of what an ask shows, 256 bytes; across the end of
+    // what the line of a call keeps, 300.
+    inline for (.{ "", @as([240]u8, @splat('a')), @as([280]u8, @splat('a')) }) |fill| {
+        const target = start ++ fill ++ value ++ "/x";
+        const shown = start ++ fill ++ cleared ++ "/x";
+        const p = try b.connect(service.port);
+        defer net.close(p.fd);
+        try p.write("POST " ++ target ++ " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
+        try waitParked(b.h, 1);
+        try testing.expectEqualStrings(shown[0..@min(shown.len, hold.path_shown_max)], told.path_buf[0..told.path_len]);
+        // The hold ends, and the yes that comes after is kept, with the path the rules match.
+        b.h.shared.holds.endAll();
+        try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try p.message(&buf)));
+        var begun = hold.Fingerprint.Begun.ofService(service.port, 1, "POST", target);
+        _ = try b.h.shared.holds.answer(.{ .key = begun.finish(hold.bodyHash("{}")).key, .gen = 1, .answer = .once, .version = 1 });
+    }
+    try testing.expectEqual(@as(usize, 3), b.h.shared.holds.counts().late);
+    const lines = try b.lines();
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, lines, "\"kind\":\"held\""));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, lines, "\"kind\":\"service-call\""));
+    try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
+    var file_buf: [16384]u8 = undefined;
+    const fd = c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = c.close(fd);
+    const file = file_buf[0..@intCast(@max(0, c.read(fd, &file_buf, file_buf.len)))];
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, file, " S"));
+    try testing.expect(std.mem.find(u8, file, std.fmt.comptimePrint("{x}", .{value})) == null);
 }
 
 test "your yes lets a held call go whose rules read more fields than its ask keeps" {
