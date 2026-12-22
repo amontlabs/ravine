@@ -2785,3 +2785,29 @@ test "the gaps of one write of the guest's read its reports once, at the write's
     obs.sink = t.under;
     try run.stop();
 }
+
+test "checkpoints given up while the guest's change lands leave the helper's connections free for a pause" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    const done = hook.done orelse return error.TestUnexpectedResult;
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    // One asked for after the other, each given up: as many as the helper serves at once.
+    for (0..serve.conns_max) |i| {
+        const cl = try send(run.r, .{ .checkpoint = .{ .id = 1 + i } });
+        try awaitHookCallers(run.r, 1);
+        closeClient(cl);
+    }
+    for (0..2000) |_| {
+        if (run.r.server.served() == 0) break;
+        sys.sleepMs(5);
+    }
+    // The change has still not landed.
+    const taken = ask(run.r, .pause);
+    done(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    try expectOk(try taken);
+    try run.stop();
+}

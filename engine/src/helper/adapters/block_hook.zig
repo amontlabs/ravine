@@ -330,16 +330,25 @@ pub const Hook = struct {
         }.yes);
     }
 
-    /// As `takeMoment`, unless `wanted` says otherwise once the change in flight is done, however
-    /// long that took: false then, and nothing is made.
+    /// As `takeMoment`, unless `wanted` says otherwise before the change in flight is done, or as it
+    /// is: false then, and nothing is made. It is asked at each `nudge`.
     pub fn takeMomentIf(self: *Hook, id: u64, ctx: anytype, comptime wanted: fn (@TypeOf(ctx)) bool) delta.Error!bool {
         self.enter();
         defer self.leave();
         if (self.in_flight) self.stats.moments_waited += 1;
-        while (self.in_flight) self.settled.wait(&self.mutex);
-        if (!wanted(ctx)) return false;
+        while (true) {
+            if (!wanted(ctx)) return false;
+            if (!self.in_flight) break;
+            self.settled.wait(&self.mutex);
+        }
         try self.store.moment(id);
         return true;
+    }
+
+    /// Has every call that waits for the change in flight look again whether it is still wanted.
+    /// Takes no lock.
+    pub fn nudge(self: *Hook) void {
+        self.settled.broadcast();
     }
 
     /// `F_FULLFSYNC` of `disk.raw`: the moments it takes, copied into `out`. A flush that fails

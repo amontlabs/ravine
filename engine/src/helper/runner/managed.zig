@@ -72,6 +72,8 @@ pub const root_devs = [_]u32{ 253 << 8, 254 << 8 };
 /// The slots of each ring one drain reads, and the drains one call makes while each fills it.
 const drain_slots = 1024;
 const drain_batches = 64;
+/// How often a checkpoint or a fork that waits for another looks whether its turn has come.
+const disk_turn_ms: u32 = 10;
 /// How long a waited pause or resume may take.
 pub const pause_timeout_ms: u32 = 5000;
 /// Login tokens a fork's scrub overwrites, by the prefix each program gives them: the storage's
@@ -750,6 +752,7 @@ pub const Runner = struct {
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(r.opts.tick_ms);
             if (r.stopping.load(.acquire)) return;
+            if (r.hook_ready) r.hook.nudge();
             r.mutex.lock();
             defer r.mutex.unlock();
             r.restartGvproxy();
@@ -1009,7 +1012,12 @@ pub const Runner = struct {
             },
             .register_launch => |l| return r.registerLaunch(l.run, l.name, l.token),
             .checkpoint, .fork => {
-                r.disk_mutex.lock();
+                // One given up leaves its turn, and its connection, to others: the helper serves few
+                // at once, and the disk may be busy for long.
+                while (!r.disk_mutex.tryLock()) {
+                    if (r.givenUp(conn, cmd)) return refused;
+                    sys.sleepMs(disk_turn_ms);
+                }
                 defer r.disk_mutex.unlock();
                 if (r.givenUp(conn, cmd)) return refused;
                 return switch (cmd.*) {
