@@ -841,6 +841,37 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     return .{ .kind = kind, .address = address };
 }
 
+/// Reads what a socket holds and leaves it there. Bytes left unread keep the socket readable, so
+/// a wait for more of them is a sleep, twice as long each time none came.
+const Peeker = struct {
+    fd: net.Fd,
+    cancel: net.Fd,
+    deadline: i64,
+    have: usize = 0,
+    sleep_ns: c_long = shortest_ns,
+
+    const shortest_ns = 1_000_000;
+    const longest_ns = 50_000_000;
+
+    /// All the socket holds, once more came than the last time. `error.Closed` when the peer
+    /// left before that, `error.TimedOut` past the deadline.
+    fn more(p: *Peeker, buf: []u8) net.Error![]const u8 {
+        while (true) {
+            const n = try net.peekUntil(p.fd, buf, p.deadline, p.cancel);
+            if (n == 0) return error.Closed;
+            if (n != p.have) {
+                p.have = n;
+                p.sleep_ns = shortest_ns;
+                return buf[0..n];
+            }
+            if (peerGone(p.fd, true)) return error.Closed;
+            var ts: c.timespec = .{ .sec = 0, .nsec = p.sleep_ns };
+            _ = c.nanosleep(&ts, null);
+            p.sleep_ns = @min(p.sleep_ns * 2, longest_ns);
+        }
+    }
+};
+
 /// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave, bounded by
 /// one monotonic deadline across the whole request and reply.
 fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_ms: i32) ?[]const u8 {
@@ -848,23 +879,11 @@ fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_m
     var buf: [4096]u8 = undefined;
     const deadline = net.deadlineIn(timeout_ms);
     var scanned: usize = 0;
-    var have: usize = 0;
-    var wait_ns: c_long = 1_000_000;
+    var peeker: Peeker = .{ .fd = fd, .cancel = cancel, .deadline = deadline };
     const end = while (true) {
-        const n = net.peekUntil(fd, &buf, deadline, cancel) catch return null;
-        if (n == 0) return null;
-        if (http1.headEndFrom(buf[0..n], &scanned) catch return null) |e| break e;
-        if (n == buf.len) return null;
-        if (n == have) {
-            if (peerGone(fd, true)) return null;
-            _ = net.leftMs(deadline) catch return null;
-            var ts: c.timespec = .{ .sec = 0, .nsec = wait_ns };
-            _ = c.nanosleep(&ts, null);
-            wait_ns = @min(wait_ns * 2, 50_000_000);
-        } else {
-            have = n;
-            wait_ns = 1_000_000;
-        }
+        const got = peeker.more(&buf) catch return null;
+        if (http1.headEndFrom(got, &scanned) catch return null) |e| break e;
+        if (got.len == buf.len) return null;
     };
     // Drain exactly `end` bytes so nothing after the CONNECT head is taken from the socket.
     if (!readExact(&s, buf[0..end], deadline)) return null;
@@ -1112,74 +1131,35 @@ const Connection = struct {
         self.endClient(false);
     }
 
+    /// The program's hello, left unread for whoever takes the connection next. Null once the
+    /// connection was refused for want of one. With `allow_plain_tcp`, what is no hello is an
+    /// empty one, of a program that does not speak TLS.
     fn peekClientHello(self: *Connection, allow_plain_tcp: bool) ?clienthello.Hello {
-        const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
-        var have: usize = 0;
-        var wait_ns: c_long = 1_000_000;
-        while (true) {
-            _ = net.leftMs(deadline) catch {
-                self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                return null;
-            };
-            const n = net.peekUntil(self.client.fd, &self.hello_buf, deadline, self.cancel) catch |err| {
-                self.refuse(switch (err) {
-                    error.TimedOut => "no-hello-in-time",
-                    error.Closed => "closed-before-hello",
-                }, clienthello.alert_handshake_failure, null);
-                return null;
-            };
-            if (n == 0 and have == 0) {
-                self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
-                return null;
-            }
-            const need = clienthello.recordLength(self.hello_buf[0..n]) catch {
-                if (allow_plain_tcp) {
+        return self.readHello() catch |err| {
+            switch (err) {
+                error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
                     self.send_tls_alert = false;
                     return .{};
-                }
-                self.refuse("no-tls-hello", clienthello.alert_handshake_failure, null);
-                return null;
-            };
-            if (need) |len| {
-                if (n >= len) {
-                    _ = net.leftMs(deadline) catch {
-                        self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                        return null;
-                    };
-                    return clienthello.parse(self.hello_buf[0..len]) catch |err| {
-                        switch (err) {
-                            error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
-                                self.send_tls_alert = false;
-                                return .{};
-                            },
-                            error.SplitAcrossRecords, error.Malformed => {},
-                        }
-                        self.refuse(switch (err) {
-                            error.SplitAcrossRecords => "hello-in-several-records",
-                            error.NotAClientHello, error.NotTls => "no-tls-hello",
-                            error.Malformed => "hello-malformed",
-                        }, clienthello.alert_handshake_failure, null);
-                        return null;
-                    };
-                }
+                },
+                error.TimedOut, error.Closed, error.SplitAcrossRecords, error.Malformed => {},
             }
-            if (n == have) {
-                // Peer closed after a partial ClientHello: stop immediately rather than spinning.
-                if (peerGone(self.client.fd, true)) {
-                    self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
-                    return null;
-                }
-                _ = net.leftMs(deadline) catch {
-                    self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                    return null;
-                };
-                var ts: c.timespec = .{ .sec = 0, .nsec = wait_ns };
-                _ = c.nanosleep(&ts, null);
-                wait_ns = @min(wait_ns * 2, 50_000_000);
-            } else {
-                have = n;
-                wait_ns = 1_000_000;
-            }
+            self.refuse(switch (err) {
+                error.TimedOut => "no-hello-in-time",
+                error.Closed => "closed-before-hello",
+                error.NotTls, error.NotAClientHello => "no-tls-hello",
+                error.SplitAcrossRecords => "hello-in-several-records",
+                error.Malformed => "hello-malformed",
+            }, clienthello.alert_handshake_failure, null);
+            return null;
+        };
+    }
+
+    fn readHello(self: *Connection) (net.Error || clienthello.Error)!clienthello.Hello {
+        var peeker: Peeker = .{ .fd = self.client.fd, .cancel = self.cancel, .deadline = net.deadlineIn(self.shared.timeouts.handshake_ms) };
+        while (true) {
+            const got = try peeker.more(&self.hello_buf);
+            const len = try clienthello.recordLength(got) orelse continue;
+            if (got.len >= len) return clienthello.parse(got[0..len]);
         }
     }
 
@@ -1232,10 +1212,6 @@ const Connection = struct {
         }
         var cfg = &applied.cfg;
 
-        var host_z: [255]u8 = undefined;
-        @memcpy(host_z[0..self.host.len], self.host);
-        host_z[self.host.len] = 0;
-        const host = host_z[0..self.host.len :0];
         // A held connection waits here for your answer, before anything of it goes anywhere
         // (`held-requests-and-asks`): no address is looked up upstream, no byte is sent.
         var yes: ?hold.Yes = null;
@@ -1269,33 +1245,11 @@ const Connection = struct {
             },
             .refuse, .pass, .read => decision,
         };
-        // Where the host is reached. An open computer's, at the address it asked for: a fact.
-        // A limited computer's, at an address Ravine's resolver gave for the host its hello names,
-        // and no other (`name-lookups`). A host the configuration places is reached there. A
-        // placeholder Ravine gave for the host is never dialed: the host is looked up now, which
-        // only a host listed or let go by your yes reaches.
         const held = switch (decision) {
             .hold => true,
             .refuse, .pass, .read => false,
         };
-        // A host a hold let go is looked up within Ravine's limit on that wait: past it, the yes
-        // goes back for the next copy.
-        const address: net.Address = if (held)
-            (cfg.addressOf(self.host) orelse self.lookUpWithin(host, &hello, self.registry().limits().resolve_ms) orelse return self.giveBack(yes))
-        else switch (cfg.mode) {
-            .open => self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(host, &hello) orelse return,
-            .limited, .closed => cfg.addressOf(self.host) orelse if (self.asked) |a| a: {
-                if (placeholders.isPlaceholder(a) and self.shared.placeholders.standsFor(a, self.host)) {
-                    break :a self.lookUpWithin(host, &hello, self.registry().limits().resolve_ms) orelse return;
-                }
-                if (!self.shared.resolvedFor(a, self.host)) {
-                    self.dialed = a;
-                    self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, &hello);
-                    return;
-                }
-                break :a a;
-            } else self.lookUp(host, &hello) orelse return,
-        };
+        const address = self.addressOfHost(cfg, held, &hello) orelse return self.giveBack(yes);
         self.dialed = address;
         if (self.shared.dial.checked() and egress.isDeniedIp(address)) {
             self.giveBack(yes);
@@ -1316,25 +1270,7 @@ const Connection = struct {
                 return;
             }
         }
-        var dial = self.shared.dial;
-        dial.cancel = self.cancel;
-        const up_fd = net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial) catch |err| {
-            self.giveBack(yes);
-            switch (err) {
-                error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
-                error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
-                error.NoRoute => self.refuse("no-default-route", clienthello.alert_internal_error, &hello),
-                error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, &hello),
-            }
-            return;
-        };
-        self.upstream = .{ .fd = up_fd, .cancel = self.cancel };
-        if (!self.registry().attach(&self.entry, upstream_slot, up_fd)) {
-            self.giveBack(yes);
-            self.endUpstream(false);
-            self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
-            return;
-        }
+        if (!self.connectHost(address, yes, &hello)) return;
         switch (then) {
             .pass => {
                 // The yes is written spent before any byte of the connection goes on
@@ -1357,12 +1293,78 @@ const Connection = struct {
                 }
                 self.pass(&hello);
             },
-            .read => self.endTls(applied, &hello, host, yes),
+            .read => self.endTls(applied, &hello, yes),
             .refuse, .hold => {
                 self.endUpstream(false);
                 self.refuse("held", clienthello.alert_access_denied, &hello);
             },
         }
+    }
+
+    /// Where the host is reached. An open computer's, at the address it asked for: a fact. A
+    /// limited computer's, at an address Ravine's resolver gave for the host its hello names, and
+    /// no other (`name-lookups`). A host the configuration places is reached there. A
+    /// placeholder Ravine gave for the host is never dialed: the host is looked up now, which
+    /// only a host listed or let go by your yes reaches. Null once the connection was refused.
+    fn addressOfHost(self: *Connection, cfg: *const config.Config, held: bool, hello: *const clienthello.Hello) ?net.Address {
+        // A host a hold let go, or one a placeholder stands for, is looked up within Ravine's
+        // limit on that wait: past it, the yes goes back for the next copy.
+        const limit = self.registry().limits().resolve_ms;
+        if (held) return cfg.addressOf(self.host) orelse self.lookUp(hello, limit);
+        switch (cfg.mode) {
+            .open => return self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(hello, null),
+            .limited, .closed => {
+                if (cfg.addressOf(self.host)) |a| return a;
+                const asked = self.asked orelse return self.lookUp(hello, null);
+                if (placeholders.isPlaceholder(asked) and self.shared.placeholders.standsFor(asked, self.host)) {
+                    return self.lookUp(hello, limit);
+                }
+                if (self.shared.resolvedFor(asked, self.host)) return asked;
+                self.dialed = asked;
+                self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
+                return null;
+            },
+        }
+    }
+
+    /// Opens the host's side at `address`. When it cannot, gives `yes` back, refuses the
+    /// connection and returns false.
+    fn connectHost(self: *Connection, address: net.Address, yes: ?hold.Yes, hello: *const clienthello.Hello) bool {
+        self.upstream.fd = self.dialHost(address) catch |err| {
+            self.giveBack(yes);
+            switch (err) {
+                error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, hello),
+                error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, hello),
+                error.NoRoute => self.refuse("no-default-route", clienthello.alert_internal_error, hello),
+                error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello),
+            }
+            return false;
+        };
+        self.upstream.cancel = self.cancel;
+        if (self.registry().attach(&self.entry, upstream_slot, self.upstream.fd)) return true;
+        self.giveBack(yes);
+        self.endUpstream(false);
+        self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+        return false;
+    }
+
+    fn dialHost(self: *Connection, address: net.Address) net.DialError!net.Fd {
+        var dial = self.shared.dial;
+        dial.cancel = self.cancel;
+        return net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial);
+    }
+
+    /// Shakes hands with the host as the one the hello names, its certificate checked for that
+    /// name. HTTP/1.1 is the one protocol offered: the one the boundary reads.
+    fn startHostTls(self: *Connection) (net.Error || error{NotSetUp})!*tls.Conn {
+        var host_z: [255:0]u8 = undefined;
+        @memcpy(host_z[0..self.host.len], self.host);
+        host_z[self.host.len] = 0;
+        const alpn_wire = "\x08http/1.1";
+        const conn = tls.stls_client_new(self.shared.client_ctx, self.upstream.fd, &host_z, alpn_wire.ptr, alpn_wire.len) orelse return error.NotSetUp;
+        self.upstream.conn = conn;
+        try self.upstream.handshake(self.shared.timeouts.handshake_ms);
+        return conn;
     }
 
     /// Whether a verdict that denies is only a host no rule allows, on a connection your yes let
@@ -1463,9 +1465,7 @@ const Connection = struct {
         const written_total = self.upstream.written_total;
         self.endUpstream(false);
         if (self.registry().gate(&self.entry) == null) return false;
-        var dial = self.shared.dial;
-        dial.cancel = self.cancel;
-        const fd = net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial) catch |err| switch (err) {
+        const fd = self.dialHost(address) catch |err| switch (err) {
             error.Denied, error.TunnelDefault, error.NoRoute, error.Closed, error.TimedOut => return false,
         };
         self.upstream = .{ .fd = fd, .cancel = self.cancel, .read_total = read_total, .written_total = written_total };
@@ -1473,35 +1473,20 @@ const Connection = struct {
             self.endUpstream(false);
             return false;
         }
-        if (was_tls) {
-            var host_z: [255]u8 = undefined;
-            @memcpy(host_z[0..self.host.len], self.host);
-            host_z[self.host.len] = 0;
-            const alpn_wire = "\x08http/1.1";
-            const up_conn = tls.stls_client_new(self.shared.client_ctx, fd, @ptrCast(&host_z), alpn_wire.ptr, alpn_wire.len) orelse {
-                self.endUpstream(false);
-                return false;
-            };
-            self.upstream.conn = up_conn;
-            self.upstream.handshake(self.shared.timeouts.handshake_ms) catch {
-                self.endUpstream(false);
-                return false;
-            };
-        }
+        if (was_tls) _ = self.startHostTls() catch {
+            self.endUpstream(false);
+            return false;
+        };
         var esc_buf: [300]u8 = undefined;
         self.shared.record.write("\"kind\":\"host-reconnected\",\"id\":{d},\"host\":\"{s}\"", .{ self.id, rec.esc(&esc_buf, self.host) });
         if (builtin.is_test) if (self.shared.test_reconnected) |hook| hook.f(hook.ctx);
         return true;
     }
 
-    /// Looks the host up with Ravine's resolver; refuses the connection and returns null when it
-    /// has no address a connection may reach.
-    fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
-        return self.lookUpWithin(host, hello, null);
-    }
-
-    /// `lookUp`, its waits upstream ending within `limit_ms` in all when given.
-    fn lookUpWithin(self: *Connection, host: []const u8, hello: *const clienthello.Hello, limit_ms: ?u32) ?net.Address {
+    /// Looks the host up with Ravine's resolver, its waits upstream ending within `limit_ms` in
+    /// all when given; refuses the connection and returns null when it has no address a
+    /// connection may reach.
+    fn lookUp(self: *Connection, hello: *const clienthello.Hello, limit_ms: ?u32) ?net.Address {
         var up = self.shared.upstream;
         if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
@@ -1518,7 +1503,7 @@ const Connection = struct {
             }
             up.cut = wake[1];
         }
-        const resolved = dns.resolveHost(up, host, self.port);
+        const resolved = dns.resolveHost(up, self.host, self.port);
         if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
         if (!self.registry().check(&self.entry)) {
             self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
@@ -1553,7 +1538,7 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8, yes: ?hold.Yes) void {
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, yes: ?hold.Yes) void {
         const shared = self.shared;
         // A yes not yet spent when the connection ends goes back for the next copy.
         var keep = yes;
@@ -1562,18 +1547,14 @@ const Connection = struct {
         const host_esc = rec.esc(&esc_buf, self.host);
 
         // The host first: the program gets no answer until the host is known to be the real one.
-        // The boundary reads HTTP/1.1: that is the one protocol it offers the host and selects
-        // for the program.
-        const alpn_wire = "\x08http/1.1";
-        const up_conn = tls.stls_client_new(shared.client_ctx, self.upstream.fd, host_z.ptr, alpn_wire.ptr, alpn_wire.len) orelse {
-            self.endUpstream(false);
-            self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
-            return;
-        };
-        self.upstream.conn = up_conn;
-        self.upstream.handshake(shared.timeouts.handshake_ms) catch {
+        const up_conn = self.startHostTls() catch {
+            const failed = self.upstream.conn orelse {
+                self.endUpstream(false);
+                self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
+                return;
+            };
             var f: tls.Fail = undefined;
-            tls.stls_failure(up_conn, &f);
+            tls.stls_failure(failed, &f);
             var detail: [260]u8 = undefined;
             shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
                 self.id,                                                                 host_esc,                                                           tls.whyHostSide(&f),
@@ -1594,6 +1575,7 @@ const Connection = struct {
             self.refuse("certificate-not-made", clienthello.alert_internal_error, hello);
             return;
         };
+        // The one protocol selected for the program, when it offers any: the one the boundary reads.
         const offers_any = hello.alpn_len > 0;
         const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, if (offers_any) "http/1.1" else null) orelse {
             self.endUpstream(true);
