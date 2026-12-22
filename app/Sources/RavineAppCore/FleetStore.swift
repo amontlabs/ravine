@@ -205,11 +205,13 @@ public final class FleetStore {
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
-    /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files.
+    /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files; absent
+    /// until `firstLocalSetupRead` ends.
     public private(set) var localSshInclude: LocalSshIncludeState
     /// Where the `ravine` command symlink stands on this Mac's `PATH`.
     public private(set) var cliLinkState: LocalCliLinkState
-    /// Last failure when updating local SSH include or CLI link state on this Mac.
+    /// Last failure when reading or changing the local SSH include or CLI link state on this Mac,
+    /// until a change succeeds.
     public private(set) var localSetupError: String?
     /// Current stage of the Add server flow.
     public private(set) var addServerStage: AddServerStage = .target
@@ -261,8 +263,12 @@ public final class FleetStore {
     @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
-    /// Counts the changes made to this Mac's SSH include and CLI link.
+    /// Counts the changes made to this Mac's SSH include and CLI link, each once it is shown.
     @ObservationIgnored private var localSetupChanges: UInt64 = 0
+    /// Ends once the last change asked for is shown: each waits for the one before.
+    @ObservationIgnored private var lastLocalSetupChange: Task<Void, Never>?
+    /// Ends once this Mac's SSH include and CLI link were read for the first time.
+    @ObservationIgnored public private(set) var firstLocalSetupRead: Task<Void, Never> = Task {}
     /// Counts the reads made of them, and holds the number of the last one shown for each.
     @ObservationIgnored private var localSetupReads: UInt64 = 0
     @ObservationIgnored private var localSetupReadShown: [PartialKeyPath<FleetStore>: UInt64] = [:]
@@ -280,12 +286,12 @@ public final class FleetStore {
     }
 
     /// Path of the `ravine` binary inside `Ravine.app` (`Contents/Helpers/ravine`).
-    public static func defaultAppRavinePath(bundle: Bundle = .main) -> String {
+    public nonisolated static func defaultAppRavinePath(bundle: Bundle = .main) -> String {
         bundle.bundleURL.appendingPathComponent("Contents/Helpers/ravine").path
     }
 
     /// Path of the `ravine` binary written into managed SSH ProxyCommand entries.
-    public static func defaultRavineProgramPath() -> String {
+    public nonisolated static func defaultRavineProgramPath() -> String {
         let bundled = defaultAppRavinePath()
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         let homeBin = (resolvedHomeDirectory() as NSString).appendingPathComponent(".local/bin/ravine")
@@ -398,7 +404,8 @@ public final class FleetStore {
         let resolvedHome = Self.resolvedHomeDirectory()
         let resolvedUserSshConfig = userSshConfig
             ?? (resolvedHome as NSString).appendingPathComponent(".ssh/config")
-        let ravinePath = ravineProgramPath ?? Self.defaultRavineProgramPath()
+        // Found when an entry is written: looking for it reads the disk.
+        let ravinePath: @Sendable () -> String = { ravineProgramPath ?? Self.defaultRavineProgramPath() }
         let appRavinePath = ravineProgramPath ?? Self.defaultAppRavinePath()
 
         let fallbackData = resolvedData ?? ""
@@ -407,13 +414,8 @@ public final class FleetStore {
         }
         self.sshIncludeReaderOp = sshReaderOp
 
-        var initialSetupError: String?
-        switch sshReaderOp() {
-        case .success(let state): self.localSshInclude = state
-        case .failure(let error):
-            self.localSshInclude = .absent(dataDirectory: fallbackData)
-            initialSetupError = error.userMessage
-        }
+        self.localSshInclude = sshIncludeReader == nil && dataDirectory == nil
+            ? .installed(dataDirectory: fallbackData) : .absent(dataDirectory: fallbackData)
 
         self.sshIncludeInstallerOp = Self.makeLocalOp(sshIncludeInstaller, fallback: .installed(dataDirectory: fallbackData), arg: dataDirectory) {
             dir throws(RavineError) in try installLocalSshInclude(dataDirectory: dir, userSshConfig: resolvedUserSshConfig)
@@ -428,33 +430,27 @@ public final class FleetStore {
             _ throws(RavineError) in try RavineClient.readCliLinkState(appRavinePath: appRavinePath, homeDir: resolvedHome)
         }
         self.cliLinkReaderOp = cliReaderOp
-        switch cliReaderOp() {
-        case .success(let state): self.cliLinkState = state
-        case .failure(let error):
-            self.cliLinkState = fallbackCliState
-            if initialSetupError == nil { initialSetupError = error.userMessage }
-        }
+        self.cliLinkState = fallbackCliState
         self.cliLinkInstallerOp = Self.makeLocalOp(cliLinkInstaller, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.installCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
         }
         self.cliLinkRemoverOp = Self.makeLocalOp(cliLinkRemover, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.removeCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
         }
-        self.localSetupError = initialSetupError
 
         // Sync spawns SSH to the remote host, so enable the default live syncer only when an
         // explicit dataDirectory was given or a syncer was passed.
         self.hostSshSyncer = Self.makeHostSshOp(
             hostSshSyncer, dataDir: dataDirectory,
             call: { dir, host throws(RavineError) in
-                try syncHostSsh(dataDirectory: dir, hostName: host, ravinePath: ravinePath, userSshConfig: resolvedUserSshConfig)
+                try syncHostSsh(dataDirectory: dir, hostName: host, ravinePath: ravinePath(), userSshConfig: resolvedUserSshConfig)
             },
             onFailure: { HostSshSyncResult(ok: false, error: "sync_failed", message: $0) })
         // Drop is purely local filesystem work, so run it whenever the data directory is known.
         self.hostSshDropper = Self.makeHostSshOp(
             hostSshDropper, dataDir: resolvedData,
             call: { dir, host throws(RavineError) in
-                try dropHostSsh(dataDirectory: dir, hostName: host, ravinePath: ravinePath, userSshConfig: resolvedUserSshConfig)
+                try dropHostSsh(dataDirectory: dir, hostName: host, ravinePath: ravinePath(), userSshConfig: resolvedUserSshConfig)
             },
             onFailure: { HostSshDropResult(ok: false, error: "drop_failed", message: $0) })
 
@@ -469,7 +465,12 @@ public final class FleetStore {
         self.bundleDirectoryProvider = bundleDirectoryProvider ?? { FleetStore.defaultLinuxBundleDirectory() }
 
         self.nowNs = nowNs
-        refreshRavineConfCacheAsync()
+        // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
+        let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
+        firstLocalSetupRead = Task {
+            await sshRead.value
+            await cliRead.value
+        }
         observe(local, as: .local)
         if let registry {
             do {
@@ -1108,12 +1109,28 @@ public final class FleetStore {
         }
     }
 
-    @discardableResult
-    private func applyLocalSetupOp<T>(
-        _ op: () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
-    ) -> T {
-        localSetupChanges += 1
-        return keepLocalSetup(op(), into: path, clearErrorOnSuccess: true)
+    /// Changes a part of this Mac's setup off the main actor, after the changes asked for before
+    /// it. The task ends once the state shows how it went, and gives that state.
+    private func changeLocalSetup<T: Sendable>(
+        _ change: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
+    ) -> Task<T, Never> {
+        let before = lastLocalSetupChange
+        let task = Task {
+            await before?.value
+            let outcome = await Self.runBlockingIO(change)
+            localSetupChanges += 1
+            switch outcome {
+            case .success(let next):
+                self[keyPath: path] = next
+                localSetupError = nil
+            case .failure(let error):
+                localSetupError = error.userMessage
+            }
+            refreshRavineConfCacheAsync()
+            return self[keyPath: path]
+        }
+        lastLocalSetupChange = Task { _ = await task.value }
+        return task
     }
 
     /// Reads a part of this Mac's setup off the main actor. A read that a change overtook may
@@ -1133,36 +1150,30 @@ public final class FleetStore {
         } while changes != localSetupChanges
         guard number > localSetupReadShown[path, default: 0] else { return }
         localSetupReadShown[path] = number
-        keepLocalSetup(found, into: path, clearErrorOnSuccess: false)
-    }
-
-    @discardableResult
-    private func keepLocalSetup<T>(
-        _ found: Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>, clearErrorOnSuccess: Bool
-    ) -> T {
         switch found {
         case .success(let next):
             self[keyPath: path] = next
-            if clearErrorOnSuccess { localSetupError = nil }
-            return next
         case .failure(let error):
             localSetupError = error.userMessage
-            return self[keyPath: path]
         }
     }
 
-    @discardableResult public func enableLocalSsh() -> LocalSshIncludeState {
-        let next = applyLocalSetupOp(sshIncludeInstallerOp, into: \.localSshInclude); refreshRavineConfCacheAsync(); return next
+    @discardableResult public func enableLocalSsh() -> Task<LocalSshIncludeState, Never> {
+        changeLocalSetup(sshIncludeInstallerOp, into: \.localSshInclude)
     }
-    @discardableResult public func disableLocalSsh() -> LocalSshIncludeState {
-        let next = applyLocalSetupOp(sshIncludeUninstallerOp, into: \.localSshInclude); refreshRavineConfCacheAsync(); return next
+    @discardableResult public func disableLocalSsh() -> Task<LocalSshIncludeState, Never> {
+        changeLocalSetup(sshIncludeUninstallerOp, into: \.localSshInclude)
     }
     /// Re-reads the CLI link of this Mac; the task ends once the state shows it.
     @discardableResult public func refreshCliLinkState() -> Task<Void, Never> {
         Task { await rereadLocalSetup(cliLinkReaderOp, into: \.cliLinkState) }
     }
-    @discardableResult public func installCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkInstallerOp, into: \.cliLinkState) }
-    @discardableResult public func removeCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkRemoverOp, into: \.cliLinkState) }
+    @discardableResult public func installCliLink() -> Task<LocalCliLinkState, Never> {
+        changeLocalSetup(cliLinkInstallerOp, into: \.cliLinkState)
+    }
+    @discardableResult public func removeCliLink() -> Task<LocalCliLinkState, Never> {
+        changeLocalSetup(cliLinkRemoverOp, into: \.cliLinkState)
+    }
 
     /// Coalesces and serializes `HostRegistry.noteSeen` writes on `fleetIO` off `@MainActor`.
     private final class SeenWriter: Sendable {

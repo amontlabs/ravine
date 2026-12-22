@@ -1733,8 +1733,8 @@ final class FleetHarness {
         }
     }
 
-    /// Reading `~/.ssh/config` and the CLI link can block, so after the fleet is made neither a
-    /// view's refresh nor the one after a sync does it on the main thread; and a read that a
+    /// Reading and changing `~/.ssh/config` and the CLI link can block, so neither the fleet being
+    /// made, a view's refresh, a sync nor a click does it on the main thread; and a read that a
     /// change overtook never puts back what was there before the change.
     @Test func thisMacsSetupIsReadOffTheMainThreadAndNeverUndoesAChange() async throws {
         let ssh = Setup()
@@ -1749,13 +1749,18 @@ final class FleetHarness {
             transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
             sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
             sshIncludeUninstaller: {
-                ssh.state.withLock { $0.enabled = false }
+                ssh.state.withLock {
+                    $0.enabled = false
+                    if Thread.isMainThread { $0.onMain += 1 }
+                }
                 return .absent(dataDirectory: "/d")
             },
             cliLinkReader: {
                 LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
             },
             hostSshSyncer: { _ in HostSshSyncResult(ok: true) })
+        await fleet.refreshLocalSshInclude().value
+        #expect(ssh.state.withLock { $0.onMain } == 0 && cli.state.withLock { $0.onMain } == 0)
         ssh.state.withLock { $0 = (0, 0, true, false) }
         cli.state.withLock { $0 = (0, 0, false, false) }
 
@@ -1767,12 +1772,43 @@ final class FleetHarness {
         ssh.state.withLock { $0.holdNext = true }
         let overtaken = fleet.refreshLocalSshInclude()
         try await waitUntil("the read is under way") { ssh.entered.wait(timeout: .now()) == .success }
-        fleet.disableLocalSsh()
+        _ = await fleet.disableLocalSsh().value
         ssh.release.signal()
         await overtaken.value
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(ssh.state.withLock { $0.onMain } == 0 && cli.state.withLock { $0.onMain } == 0)
         await fleet.stopRemoteHosts()
+    }
+
+    /// Changes of this Mac's setup are made one at a time, in the order asked: turning SSH off right
+    /// after turning it on leaves it off, however long turning it on takes.
+    @Test func thisMacsSetupIsChangedInTheOrderAsked() async throws {
+        let turningOn = DispatchSemaphore(value: 0)
+        let turnedOn = DispatchSemaphore(value: 0)
+        let order = Mutex<[String]>([])
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            sshIncludeReader: { .absent(dataDirectory: "/d") },
+            sshIncludeInstaller: {
+                turningOn.signal()
+                turnedOn.wait()
+                order.withLock { $0.append("on") }
+                return .installed(dataDirectory: "/d")
+            },
+            sshIncludeUninstaller: {
+                order.withLock { $0.append("off") }
+                return .absent(dataDirectory: "/d")
+            },
+            cliLinkReader: FleetHarness.noCliLink)
+        let on = fleet.enableLocalSsh()
+        try await waitUntil("SSH is being turned on") { turningOn.wait(timeout: .now()) == .success }
+        let off = fleet.disableLocalSsh()
+        turnedOn.signal()
+        #expect(await on.value.isEnabled)
+        #expect(await !off.value.isEnabled)
+        #expect(!fleet.localSshInclude.isEnabled && order.withLock { $0 } == ["on", "off"])
     }
 
     /// Of two reads that overlap, the one asked for last is what the state keeps, whichever ends last.
@@ -1858,7 +1894,7 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
-    @Test func enableDisableLocalSshAndCliLinkWorkThroughFleetStore() throws {
+    @Test func enableDisableLocalSshAndCliLinkWorkThroughFleetStore() async throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-thismac-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1897,20 +1933,21 @@ final class FleetHarness {
                     ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
             })
 
+        await fleet.firstLocalSetupRead.value
         // Before enabling SSH, `ravine.conf` does not exist yet so local falls back to `ssh/config`
         // and remote falls back to `ssh/remote.conf` (matching `helper.zig:449-456`).
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api").contains("ssh/config"))
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api").contains("ssh/remote.conf"))
 
-        let enabled = fleet.enableLocalSsh()
+        let enabled = await fleet.enableLocalSsh().value
         #expect(enabled.isEnabled)
         #expect(fleet.localSshInclude.isEnabled)
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api") == "ssh api")
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api") == "ssh api.devbox")
 
         // After enabling once, `ravine.conf` exists on disk, so disabling falls back to `ravine.conf`.
-        let disabled = fleet.disableLocalSsh()
+        let disabled = await fleet.disableLocalSsh().value
         #expect(!disabled.isEnabled)
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(fleet.sshCommandFor(host: .local, bareAlias: "api").contains("ravine.conf"))
@@ -1928,7 +1965,7 @@ final class FleetHarness {
             dataDirectory: dataDir.path,
             userSshConfig: symCfg.path,
             cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true) })
-        let symEnable = symFleet.enableLocalSsh()
+        let symEnable = await symFleet.enableLocalSsh().value
         #expect(symEnable.isSymlink)
         #expect(symEnable.needsManualEdit)
         let symDetails = symFleet.sshDetails(FleetComputerRef(host: devbox, computer: 1), computerName: "api", sshInfo: nil)
@@ -1937,15 +1974,15 @@ final class FleetHarness {
 
         // CLI link: install, remove, and fileInWay contrast.
         #expect(fleet.cliLinkState.status == .absent)
-        let linked = fleet.installCliLink()
+        let linked = await fleet.installCliLink().value
         #expect(linked.status == .linked)
         #expect(fleet.cliLinkState.targetPath == appRavine.path)
-        let removedCli = fleet.removeCliLink()
+        let removedCli = await fleet.removeCliLink().value
         #expect(removedCli.status == .absent)
 
         let existing = binDir.appendingPathComponent("ravine")
         try Data("existing-cli".utf8).write(to: existing)
-        let blocked = fleet.installCliLink()
+        let blocked = await fleet.installCliLink().value
         #expect(blocked.status == .fileInWay)
         #expect(try String(contentsOf: existing, encoding: .utf8) == "existing-cli")
 
@@ -1972,8 +2009,9 @@ final class FleetHarness {
             userSshConfig: userCfg.path,
             cliLinkReader: { existingCli },
             ravineProgramPath: "")
+        await throwingFleet.firstLocalSetupRead.value
         #expect(throwingFleet.cliLinkState == existingCli)
-        let afterFailedInstall = throwingFleet.installCliLink()
+        let afterFailedInstall = await throwingFleet.installCliLink().value
         #expect(afterFailedInstall == existingCli)
         #expect(throwingFleet.cliLinkState == existingCli)
         #expect(throwingFleet.localSetupError != nil)
