@@ -711,7 +711,7 @@ fn readPatterns(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, opts: *con
 }
 
 /// The repository a folder is the top of, as Git tells one (`is_git_directory`): its Git
-/// directory has a `HEAD`, and `objects` and `refs` where its `commondir` says or in itself. A
+/// directory has a `HEAD` Git takes (`headOf`), and `objects` and `refs` where its `commondir` says or in itself. A
 /// `.git` that leads to none makes no repository: the one above goes on through it.
 const Repository = struct {
     /// The Git directory: the `.git` folder, or the folder a `.git` file names.
@@ -726,7 +726,8 @@ const Repository = struct {
         if (hasKind(found.gitdir, "commondir", .file, .followed)) {
             found.common = (try openCommonDir(gpa, found.gitdir, opts)) orelse return null;
         }
-        if (!hasHead(found.gitdir) or !hasObjects(found.shared())) return null;
+        var head_buf: [head_max]u8 = undefined;
+        if (headOf(found.gitdir, &head_buf) == null or !hasObjects(found.shared())) return null;
         kept = true;
         return found;
     }
@@ -1053,9 +1054,41 @@ fn hasKind(dir: Fd, name: [*:0]const u8, kind: Kind, links: Links) bool {
     return kindIndex(m.kind) == kindIndex(kind);
 }
 
-/// Whether a Git directory's `HEAD` is in `fd`: a file, or the link older versions of Git made.
+/// Whether a `HEAD` is in `fd`, a file or a link, whatever it holds.
 fn hasHead(fd: Fd) bool {
     return hasKind(fd, "HEAD", .file, .not_followed) or hasKind(fd, "HEAD", .symlink, .not_followed);
+}
+
+/// The most bytes of a `HEAD` that Git looks at.
+const head_max = 255;
+
+/// The ref the `HEAD` of the Git directory open on `fd` names, empty for one that names a commit;
+/// null when it is no head for Git (`validate_headref`): a link must lead into `refs/`, a file
+/// must say `ref: refs/…` or begin with a commit's id.
+fn headOf(fd: Fd, buf: *[head_max]u8) ?[]const u8 {
+    const m = statAt(fd, "HEAD") catch return null;
+    switch (m.kind) {
+        .symlink => {
+            const n = c.readlinkat(fd, "HEAD", buf, buf.len);
+            const to = buf[0 .. std.math.cast(usize, n) orelse return null];
+            return if (std.mem.startsWith(u8, to, "refs/")) to else null;
+        },
+        .file => {},
+        .directory, .other => return null,
+    }
+    const file = openAt(fd, "HEAD", .file) catch return null;
+    defer sys.close(file);
+    const text = buf[0 .. sys.preadFull(file, buf, 0) catch return null];
+    if (std.mem.startsWith(u8, text, "ref:")) {
+        const ref = std.mem.trim(u8, text["ref:".len..], " \t\r\n");
+        return if (std.mem.startsWith(u8, ref, "refs/")) ref else null;
+    }
+    const id_len = 40;
+    if (text.len < id_len) return null;
+    for (text[0..id_len]) |ch| {
+        if (!std.ascii.isHex(ch)) return null;
+    }
+    return "";
 }
 
 /// Whether `objects` and `refs` are in `fd`, or their links there: the projects of an Android
@@ -1067,7 +1100,8 @@ fn hasObjects(fd: Fd) bool {
 /// Whether the folder open on `fd` is laid out as a Git directory, as Git's `is_git_directory`
 /// tells one: a `HEAD`, with `objects` and `refs` folders or a `commondir` that says where they
 /// are. A bare repository, a submodule's under `modules/` and a worktree's under `worktrees/`
-/// are such folders, whatever their names.
+/// are such folders, whatever their names. A damaged `HEAD` still makes one here: its config may
+/// hold credentials all the same.
 fn isGitDir(fd: Fd) bool {
     if (!hasHead(fd)) return false;
     return hasKind(fd, "commondir", .file, .followed) or hasObjects(fd);
