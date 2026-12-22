@@ -433,6 +433,12 @@ const Logged = struct {
     fn of(tag: jbd2.Tag, seq: u32) Logged {
         return .{ .at = .{ .pos = @intCast(tag.pos), .escaped = tag.escaped }, .seq = seq };
     }
+
+    /// Reads the copy, which lies at block `at` of the filesystem, as the block it is of.
+    fn read(l: Logged, reader: ext4.Reader, at: u64, out: *Block) ext4.Error!void {
+        try reader.get(at, out);
+        if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
+    }
 };
 /// What a transaction does to the inodes of a block of an inode table, a bit each.
 const Marks = struct {
@@ -568,8 +574,8 @@ pub const Observer = struct {
     jslot: []u32,
     jcache: []Slot,
     jfree: std.ArrayList(u32) = .empty,
-    /// The transaction seen to start at each position of the journal, or `none`, until something
-    /// is written there.
+    /// The transaction seen to start at each position of the journal, or `none`. What the log keeps no
+    /// more stays here: a superblock that names a transaction older than its tail is not believed.
     starts: []u32,
     following: Following = .off,
     /// The oldest transaction the log keeps, as the journal's superblock on the disk says; at
@@ -992,7 +998,6 @@ pub const Observer = struct {
     fn journalWritten(self: *Observer, pos: u32, data: *const Block) void {
         const sup = self.sup orelse return;
         if (pos == 0) return self.superWritten(data);
-        self.starts[pos] = none;
         // What the names' reader read there is not what it holds.
         const read = dist(&sup, self.step.from, pos) < self.step.len;
         if (read) self.epoch +%= 1;
@@ -1426,10 +1431,7 @@ pub const Observer = struct {
     fn readNewest(self: *Observer, b: u64, out: *Block) bool {
         switch (self.newest(b)) {
             .kept => |s| out.* = s.data,
-            .log => |l| {
-                self.reader.get(self.fsBlockOf(l.at.pos), out) catch return false;
-                if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
-            },
+            .log => |l| l.read(self.reader, self.fsBlockOf(l.at.pos), out) catch return false,
             .place => self.reader.get(b, out) catch return false,
         }
         return true;
@@ -2571,12 +2573,10 @@ pub const NameReader = struct {
                 self.kept = c.data;
                 self.letGo();
             },
-            .log => |l| {
-                const at = self.obs.fsBlockOf(l.at.pos);
-                const escaped = l.at.escaped;
+            .log => |held| {
+                const l = held.*;
                 self.letGo();
-                try self.obs.reader.get(at, &self.kept);
-                if (escaped) std.mem.writeInt(u32, self.kept[0..4], jbd2.magic, .big);
+                try l.read(self.obs.reader, self.obs.fsBlockOf(l.at.pos), &self.kept);
             },
             .place => {
                 self.letGo();
@@ -3766,6 +3766,113 @@ test "copies older than a transaction missed leave once their blocks are written
         r.feed(&obs, &.{});
     }
     try testing.expectEqual(@as(usize, 8), obs.shadow_free.items.len);
+}
+
+/// The kernel that starts writes `some` in place and empties the log it found.
+fn writeBack(r: *Rig, obs: *Observer, j: *image.Journal, some: []const u64) !void {
+    j.seq += 1;
+    try j.checkpoint(r.logical, r.disk, some, &r.touched, testing.allocator);
+    r.feed(obs, &.{});
+}
+
+test "a found log whose transaction takes a third of it is written back with one line" {
+    const r = try Rig.init(64 + 1200 + 900, true);
+    defer r.deinit();
+    var j = try bigJournal(r, 1200);
+    var blocks: [400]u64 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = 64 + 1200 + i;
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try writeBack(r, &obs, &j, &blocks);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
+test "a block the found log frees again is not waited for, and one it gives is" {
+    for ([_]bool{ true, false }) |whole| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ 45, 46 }, &r.touched, testing.allocator);
+        try j.revoke(r.disk, &.{45}, &r.touched, testing.allocator);
+        try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.touched.clearRetainingCapacity();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        // The kernel writes back all but 45. When 46 does not come either, that is not said as whole.
+        const some = [_]u64{ image.bbitmap_block, 46 };
+        try writeBack(r, &obs, &j, some[0..if (whole) 2 else 1]);
+        try testing.expectEqual(@as(usize, @intFromBool(whole)), r.gapsOf(.written_back));
+        try testing.expectEqual(@as(usize, @intFromBool(!whole)), r.gapsOf(.journal));
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    }
+}
+
+test "a found log that gives more blocks than there is room for is not said as whole" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ 45, 46, 47 }, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+    var obs = try r.observer(.{ .logged = 2 });
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try writeBack(r, &obs, &j, &.{ 45, 46, 47 });
+    try testing.expectEqual(@as(usize, 0), r.gapsOf(.written_back));
+    try testing.expect(r.rec.gaps() > 0);
+}
+
+test "a block that starts as one of the journal's own is known by its copy in the log" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .shadows = 1 });
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    std.mem.writeInt(u32, r.logical[45 * block_size ..][0..4], jbd2.magic, .big);
+    const some = [_]u64{ 44, 45 };
+    try j.commit(r.logical, r.disk, &some, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expect(obs.newest(45) == .log);
+    try j.checkpoint(r.logical, r.disk, &some, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "what a write that is not read was over is believed no more" {
+    // A block whose newest bytes are kept, one whose are in the log, the log, and a directory's.
+    for ([_]enum { kept, logged, log, names }{ .kept, .logged, .log, .names }) |over| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{ .shadows = 1 });
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ 44, 45 }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        const b: u64 = switch (over) {
+            .kept => 44,
+            .logged => 45,
+            .log => image.journal_block + 2,
+            .names => image.root_block,
+        };
+        obs.unread(.zeroes_unread, b, 1);
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        switch (over) {
+            // The kernel's own bytes over it change the disk back.
+            .kept, .logged => {
+                r.write(&obs, b, r.logical[@intCast(b * block_size)..][0..block_size]);
+                try testing.expectEqual(@as(usize, 2), r.rec.gaps());
+            },
+            .log => try testing.expect(obs.following == .again),
+            .names => try testing.expect(obs.names.of(11) == null),
+        }
+    }
 }
 
 test "what the kernel writes in place from the log it found is one line, and no write of anything" {
