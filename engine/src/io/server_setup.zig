@@ -924,7 +924,8 @@ const script_head: []const u8 =
     \\  flush() { sync "$@" 2>/dev/null || sync; }
     \\  # The mark of an install that is under way, or was cut: a directory with the unit it puts in place
     \\  # and its link, `tried` and `tried-link`; those they replace, `unit` and `link`, when there are
-    \\  # some; and `started`, once the new one was. It goes once an engine answers.
+    \\  # some; `elsewhere`, when the service was one whose unit is in another place; and `started`, once the
+    \\  # new one was. It goes once an engine answers.
     \\  KEPT="$HOME_CLEAN/.local/lib/.ravine-before"
     \\  # Removes what is left of such a mark under another name, and of what was to take its place.
     \\  clear_kept() {
@@ -933,7 +934,7 @@ const script_head: []const u8 =
     \\    done
     \\    for left in "$KEPT".*; do
     \\      if [ ! -d "$left" ] || [ -L "$left" ]; then continue; fi
-    \\      for file in tried tried-link unit link started; do rm -f "$left/$file" "$left/$file.new"; done
+    \\      for file in tried tried-link unit link elsewhere started; do rm -f "$left/$file" "$left/$file.new"; done
     \\      rmdir "$left" 2>/dev/null || true
     \\    done
     \\  }
@@ -1201,7 +1202,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\      see_main
     \\    fi
     \\    MAY_RUN=yes
-    \\    if cmp -s "$UNIT" "$KEPT/tried"; then : 2>/dev/null >"$KEPT/started" || true; fi
+    \\    if cmp -s "$UNIT" "$KEPT/tried"; then true 2>/dev/null >"$KEPT/started" || true; fi
     \\    step
     \\    FIRST="$MAIN"
     \\    TURN=0
@@ -1264,12 +1265,24 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  place() {
     \\    put "$KEPT/$1" "$UNIT" "$UNIT_DIR/.ravine-engine.service.tmp.$$" || return 1
     \\    flush "$UNIT_DIR"
-    \\    if [ -L "$KEPT/$2" ]; then
-    \\      put "$KEPT/$2" "$BIN" "$HOME_CLEAN/.local/bin/.ravine.tmp.$$" || return 1
+    \\    place_link "$2"
+    \\  }
+    \\  place_link() {
+    \\    if [ -L "$KEPT/$1" ]; then
+    \\      put "$KEPT/$1" "$BIN" "$HOME_CLEAN/.local/bin/.ravine.tmp.$$" || return 1
     \\    elif [ -L "$BIN" ] && leads_in "$BIN"; then
     \\      rm -f "$BIN" || return 1
     \\    fi
     \\    flush "$HOME_CLEAN/.local/bin"
+    \\  }
+    \\  # Whether the mark has something to go back to.
+    \\  has_before() { [ -e "$KEPT/unit" ] || [ -L "$KEPT/unit" ] || [ -e "$KEPT/elsewhere" ]; }
+    \\  # Puts what was there before in place. A unit elsewhere counts again once none is in this place.
+    \\  place_before() {
+    \\    if [ ! -e "$KEPT/elsewhere" ]; then place unit link; return; fi
+    \\    rm -f "$UNIT" || return 1
+    \\    flush "$UNIT_DIR"
+    \\    place_link link
     \\  }
     \\  # Has what ran before the install of the mark run again, started as $1 says. Leaves in WENT `back`
     \\  # when it does. When it does not, or there was none, nothing runs: `none`. The new unit is then in
@@ -1279,10 +1292,10 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  go_back() {
     \\    WENT=none
     \\    STATE=""
-    \\    if [ ! -e "$KEPT/unit" ] && [ ! -L "$KEPT/unit" ]; then return 0; fi
+    \\    if ! has_before; then return 0; fi
     \\    WENT=cut
     \\    say RAVINE_BACK
-    \\    place unit link || return 0
+    \\    place_before || return 0
     \\    start_engine "$1"
     \\    case "$STATE" in
     \\      refused) return 0 ;;
@@ -1332,7 +1345,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\        refused) systemd_failed "$STEP" "$RELEASE" ;;
     \\        *) go_back restart ;;
     \\      esac
-    \\    elif same "$UNIT" "$KEPT/unit"; then
+    \\    elif same "$UNIT" "$KEPT/unit" || { [ -e "$KEPT/elsewhere" ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; }; then
     \\      go_back look
     \\    else
     \\      # An uninstall, or somebody, took its unit away.
@@ -1611,7 +1624,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    # Of an install whose engine does not answer, or of a first one that never ran: this one takes its
     \\    # place, and goes back to what that one was to replace. This has its place back first, so that the
     \\    # unit there is always one of the two of the mark.
-    \\    if [ -e "$KEPT/unit" ] || [ -L "$KEPT/unit" ]; then place unit link || cannot; fi
+    \\    if has_before; then place_before || cannot; fi
     \\    rm -f "$KEPT/started"
     \\    for file in tried-link tried; do
     \\      if [ ! -L "$MARK/$file" ]; then flush "$MARK/$file"; fi
@@ -1621,7 +1634,8 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  else
     \\    if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! copy "$UNIT" "$MARK/unit"; then cannot; fi
     \\    if [ -L "$BIN" ] && ! copy "$BIN" "$MARK/link"; then cannot; fi
-    \\    for file in tried unit; do
+    \\    if [ "$FIRST_ONE" = yes ] && [ -n "$(show_service -p FragmentPath --value 9>&-)" ] && ! true 2>/dev/null >"$MARK/elsewhere"; then cannot; fi
+    \\    for file in tried unit elsewhere; do
     \\      if [ -f "$MARK/$file" ]; then flush "$MARK/$file"; fi
     \\    done
     \\    flush "$MARK"
@@ -2765,7 +2779,7 @@ fn dropMark(arena: std.mem.Allocator, home: []const u8) UninstallError!void {
         const mark = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ lib, entry }, 0);
         if (try kindAt(mark) != .directory) continue;
         // The unit it put in place goes last: a mark without the others says that there was none.
-        for ([_][]const u8{ "started", "link", "unit", "tried-link", "tried" }) |file| {
+        for ([_][]const u8{ "started", "elsewhere", "link", "unit", "tried-link", "tried" }) |file| {
             for ([_][]const u8{ "", ".new" }) |end| {
                 const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}{s}", .{ mark, file, end }, 0);
                 const kind = try kindAt(path) orelse continue;
@@ -3219,6 +3233,7 @@ const fake_systemd =
     \\echo "$*" >> "$T/systemctl.log"
     \\if [ -f "$T/systemctl.rc" ]; then . "$T/systemctl.rc"; fi
     \\UNIT="$HOME/.config/systemd/user/ravine-engine.service"
+    \\if [ ! -f "$UNIT" ] && [ -f "$HOME/.local/share/systemd/user/ravine-engine.service" ]; then UNIT="$HOME/.local/share/systemd/user/ravine-engine.service"; fi
     \\if [ ! -f "$T/loaded" ] && [ -f "$UNIT" ]; then cat "$UNIT" > "$T/loaded"; fi
     \\RUNS=$(sed -n 's/^ExecStart=//p' "$T/loaded" 2>/dev/null | sed "s|%h|$HOME|g")
     \\stops() {{
@@ -3249,6 +3264,7 @@ const fake_systemd =
     \\        LoadState) echo LoadState=loaded ;;
     \\        ActiveState) echo "ActiveState=$IS" ;;
     \\        SubState) echo "SubState=$SUB" ;;
+    \\        FragmentPath) if [ -f "$UNIT" ]; then echo "$UNIT"; fi ;;
     \\        MainPID) echo "MainPID=$(cat "$T/main" 2>/dev/null || echo 0)" ;;
     \\        ExecStart) if [ -n "$RUNS" ]; then echo "{{ path=${{RUNS%% *}} ; argv[]=$RUNS ; ignore_errors=no ; start_time=[n/a] ; pid=0 }}"; fi ;;
     \\      esac
@@ -4545,6 +4561,46 @@ test "an engine that ends once started gives its place back" {
         var after = try rig.check(gpa);
         defer after.deinit(gpa);
         try testing.expect(!after.cut_install);
+    }
+}
+
+test "a service of the person's own that is set up elsewhere gets its place back" {
+    const gpa = testing.allocator;
+    const elsewhere = ".local/share/systemd/user";
+    for ([_]enum { ends, cut, starts }{ .ends, .cut, .starts }) |how| {
+        errdefer std.debug.print("{t}\n", .{how});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try writeRelease(&rig, "own", "ravine 0.1.4, protocol 9");
+        const unit = "# mine\n[Service]\nExecStart=%h/own/ravine-engine --data /d\n";
+        try rig.write(elsewhere, "ravine-engine.service", unit);
+        try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service", .{});
+        if (how != .starts) try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+        // Cut as the person's is started again: the next install has that to do.
+        if (how == .cut) try rig.onSystemctl("if [ \"$2\" = restart ] && [ ! -f \"$HOME/" ++ unit_path ++ "\" ]; then kill -9 \"$(cat \"$T/script\")\"; exit 1; fi\n");
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        var runs_buf: [64]u8 = undefined;
+        if (how == .starts) {
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+            continue;
+        }
+        if (how == .cut) {
+            try rig.onSystemctl("");
+            var next = try rig.install(gpa);
+            defer next.deinit(gpa);
+            try testing.expectEqual(Reason.went_back, next.reason.?);
+        } else {
+            try testing.expectEqual(Reason.went_back, res.reason.?);
+            try testing.expectEqualStrings("Ravine 0.2.0 did not start on this server, so 0.1.4 runs there again.", res.detail.?);
+        }
+        try testing.expectEqualStrings("own", try runsThere(&rig, &runs_buf));
+        try rig.expectFile(elsewhere ++ "/ravine-engine.service", unit);
+        try rig.expectNone(unit_path);
+        try rig.expectNone(bin_path);
+        try rig.expectNone(kept_path);
     }
 }
 
