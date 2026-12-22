@@ -157,6 +157,8 @@ const Key = struct {
     lines: []Run = &.{},
     /// The first line is that end, and goes.
     part: bool = false,
+    /// The lines of a whole key show one another's ends.
+    block: bool = false,
 
     fn find(key: *Key) void {
         const text = key.text;
@@ -173,14 +175,33 @@ const Key = struct {
             key.lines = key.runs[0..n];
         };
         // The last line of a key is as short as it comes.
-        if (text.tail and key.lines.len > 0) if (lastRun(key.window, key.lines[key.lines.len - 1].to, text.to)) |run| {
+        const between = if (text.head and key.lines.len > 1) key.gap(key.lines.len - 1) else null;
+        if (text.tail and key.lines.len > 0) if (lastRun(key.window, key.lines[key.lines.len - 1].to, text.to, between)) |run| {
             key.runs[n] = run;
             n += 1;
             key.lines.len += 1;
         };
+        key.block = key.isBlock();
         if (start == null) return;
         key.part = key.isPart();
         if (!key.part and key.lines[0].chars < line_min) key.lines = key.runs[1..n];
+    }
+
+    /// Whether the lines between a header and an end line are as wide as programs make them, with like
+    /// marks between them. The marks beside the header and the end line may then be others, as in
+    /// source code that goes on after each line with a backslash.
+    fn isBlock(key: *const Key) bool {
+        const n = key.lines.len;
+        if (!key.text.head or !key.text.tail or n < 2) return false;
+        const width = key.lines[0].chars;
+        if (std.mem.indexOfScalar(usize, &usual_widths, width) == null or key.lines[n - 1].chars > width) return false;
+        const mark = key.gap(1);
+        for (1..n) |i| {
+            const between = key.gap(i);
+            if (i + 1 < n and key.lines[i].chars != width) return false;
+            if (between.len > mark_max or like(mark, between, .start) == null or like(mark, between, .end) == null) return false;
+        }
+        return true;
     }
 
     /// Whether the text's first run is the end of a line, by what follows it: the mark that follows
@@ -217,7 +238,7 @@ const Key = struct {
     /// In a key that is cut anywhere, a line that is not the last before the end line is as wide as
     /// a line is: a time behind a title's end may hold the byte of a line end.
     fn goes(key: *const Key, i: usize) bool {
-        if (i == 0 and key.part) return true;
+        if (key.block or (i == 0 and key.part)) return true;
         const before = key.gap(i);
         const after = key.gap(i + 1);
         const no_start = (i == 0 and !key.text.head) or before.len > mark_max;
@@ -335,14 +356,17 @@ fn textAt(b: []const u8) usize {
 }
 
 /// The last run of a key, which is shorter than a line, between its last line, which ends at
-/// `from`, and its end line at `to`: the one with like marks on both sides.
-fn lastRun(window: []const u8, from: usize, to: usize) ?Run {
+/// `from`, and its end line at `to`: the one with like marks on both sides, or with the mark before it
+/// that stands `between` the lines of a whole key.
+fn lastRun(window: []const u8, from: usize, to: usize, between: ?[]const u8) ?Run {
     if (to - from > 2 * mark_max + sure_min) return null;
     var at = from;
     while (nextRun(window, at, to)) |run| : (at = run.to) {
         // The number of the end line's own line.
         if (isNumber(window[run.from..run.to])) continue;
-        if (like(window[run.to..to], window[from..run.from], .end) != null) return run;
+        const before = window[from..run.from];
+        if (like(window[run.to..to], before, .end) != null) return run;
+        if (between) |mark| if (like(mark, before, .start) != null and like(mark, before, .end) != null) return run;
     }
     return null;
 }

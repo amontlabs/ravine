@@ -447,6 +447,35 @@ test "a title that stops inside a line of a key loses nothing behind it when the
     };
 }
 
+test "a whole key goes when the marks beside its header and its end line are not those between its lines" {
+    var bytes: [64][64]u8 = undefined;
+    // What follows the header, stands between the lines, and precedes the end line: a string that
+    // goes on after each line, and one that is joined from its lines.
+    const forms = [_][3][]const u8{
+        .{ "\n", " \\\n", "\n" },
+        .{ "\n", " \\\n", " \\\n" },
+        .{ "\\n\" +\n  \"", "\" +\n  \"", "\\n" },
+    };
+    for (forms, 0..) |form, f| for ([_][2]usize{ .{ 26, 24 }, .{ 7, 44 }, .{ 2, 64 } }) |size| {
+        const body = makeBody(size[0], size[1], &bytes);
+        var t: Text = .{};
+        defer t.deinit();
+        try t.put("key = \"", .{});
+        try t.putKey("-----BEGIN PRIVATE KEY-----");
+        for (body, 0..) |line, l| {
+            try t.put("{s}", .{form[@min(l, 1)]});
+            try t.putKey(line);
+        }
+        try t.put("{s}", .{form[2]});
+        try t.putKey("-----END PRIVATE KEY-----");
+        try t.put("\"\n", .{});
+        const out = try scrubbed(t.has.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("form {d}, {d} lines\n", .{ f, size[0] });
+        try testing.expectEqualStrings(t.want.written(), out);
+    };
+}
+
 test "base64 near a text that only names a key's lines stays" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(40, 40, &bytes);
