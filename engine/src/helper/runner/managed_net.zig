@@ -613,7 +613,6 @@ fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.deinitLeaves();
     s.deinitHolds();
     std.crypto.secureZero(u8, std.mem.asBytes(&s.leaf_key));
-    std.crypto.secureZero(u8, &s.leaf_key_der);
     boundary.tls.stls_ctx_free(s.server_ctx);
     boundary.tls.stls_ctx_free(s.client_ctx);
     gpa.destroy(s);
