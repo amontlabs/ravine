@@ -366,6 +366,10 @@ public struct RecordLog: Equatable, Sendable {
         return x.elementsEqual(y)
     }
 
+    private static func saysOrigin(_ line: RecordLine) -> Bool {
+        line.kind == .event(.computerAdded) && line.is == .fact
+    }
+
     @discardableResult
     public mutating func merge(_ new: [RecordLine]) -> Bool {
         merge(entries: new.map(RecordEntry.line))
@@ -379,9 +383,15 @@ public struct RecordLog: Equatable, Sendable {
     @discardableResult
     public mutating func merge(entries new: [RecordEntry]) -> Bool {
         guard !new.isEmpty else { return false }
-        for case .line(let line) in new where line.kind == .event(.computerAdded) && line.is == .fact {
-            if let held = added, held.seq < line.seq { continue }
-            added = ReceiptCut.AddedLine(line)
+        var addedReplaced = false
+        for entry in new {
+            if case .line(let line) = entry, Self.saysOrigin(line) {
+                if let held = added, held.seq < line.seq { continue }
+                added = ReceiptCut.AddedLine(line)
+            } else if let seq = entry.seq, seq == added?.seq {
+                added = nil
+                addedReplaced = true
+            }
         }
 
         // O(k) fast path: `new` is strictly increasing and lies strictly past every held entry.
@@ -479,6 +489,10 @@ public struct RecordLog: Equatable, Sendable {
             }
         }
         timestampsMonotonic = mono
+        // The line that said it is another one now: the first that still does, if any, among those held.
+        if addedReplaced, let line = lines.first(where: Self.saysOrigin), added.map({ line.seq < $0.seq }) ?? true {
+            added = ReceiptCut.AddedLine(line)
+        }
         return changed
     }
 

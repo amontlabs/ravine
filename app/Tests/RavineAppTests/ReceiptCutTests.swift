@@ -322,6 +322,39 @@ import Testing
         #expect(ReceiptCut.origin(record: paged, of: 2) == .fork(computer: 1, checkpoint: 11))
     }
 
+    /// A line read again in place of the one that named the origin takes it away, read or not; the
+    /// origin is then what the lines left say, whatever the order they came in.
+    @Test func anOriginFollowsTheLinesAReplacementLeaves() {
+        func added(_ computer: UInt64, seq: UInt64, from parent: UInt64) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Self.h, eventSeq: seq, computer: computer, timeNs: 1_764_000_000_000_000_000 + Int64(seq),
+                kind: "computer_added", fields: [
+                    "computer_id": computer, "name": "c", "state": "setting_up", "network_mode": "open",
+                    "parent_computer": parent, "parent_checkpoint": 11, "op": NSNull()])
+        }
+        var plain = Builder(2)
+        for _ in 0..<4 { plain.work() }
+        let first = added(2, seq: 1, from: 1), again = added(2, seq: 3, from: 5)
+        let unread = RecordEntry.unreadable(UnreadableRecordLine(seq: 1, after: nil, raw: "{", reason: "cut"))
+        let taking: [([RecordEntry], ReceiptCut.Origin)] = [
+            ([.line(plain.lines[0])], .unknown),
+            ([unread], .unknown),
+            ([.line(first), .line(plain.lines[0])], .unknown),
+            ([.line(plain.lines[0]), .line(first)], .fork(computer: 1, checkpoint: 11)),
+            ([.line(plain.lines[0]), .line(again)], .fork(computer: 5, checkpoint: 11)),
+        ]
+        for (index, (new, origin)) in taking.enumerated() {
+            var log = RecordLog(lines: [first] + plain.lines.dropFirst())
+            #expect(ReceiptCut.origin(record: log, of: 2) == .fork(computer: 1, checkpoint: 11))
+            log.merge(entries: new)
+            #expect(ReceiptCut.origin(record: log, of: 2) == origin, "\(index)")
+        }
+        // One left behind it, held already.
+        var two = RecordLog(lines: [first, plain.lines[1], again])
+        two.merge([plain.lines[0]])
+        #expect(ReceiptCut.origin(record: two, of: 2) == .fork(computer: 5, checkpoint: 11))
+    }
+
     /// The record's `computer_added` line is read by its two parent fields alone, as the
     /// engine's `originOf` reads it (`engine/src/loop/server.zig`).
     @Test func aComputersOriginIsReadFromItsRecordAsTheEngineReadsIt() {
