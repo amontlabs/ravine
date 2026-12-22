@@ -111,6 +111,40 @@ import Testing
         await h.stop()
     }
 
+    /// A pause on a server is told whichever server the window shows, and resumed from there.
+    @Test func aPauseOnAServerThatIsNotSelectedIsTold() async throws {
+        let h = try FleetHarness()
+        let devbox = HostID.remote("devbox")
+        let remote = h.remote()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.settle(devbox, remote, "devbox live")
+        try await h.run(.setUpComputer(name: "build", networkMode: .limited), on: devbox, remote)
+        let c = try #require(remote.currentState.computers.first?.id)
+        try await h.run(.start(computer: c), on: devbox, remote)
+        #expect(h.fleet.selectedHost == .local)
+        remote.pauseForDisk(c, .diskFull)
+        try await h.settle(devbox, remote, "build paused")
+        let notice = try #require(h.fleet.notices.first)
+        #expect(h.fleet.notices.count == 1)
+        #expect(notice.host == devbox)
+        #expect(notice.item.message == "build was paused: the disk of devbox was full. Resume it once there is room.")
+        let row = try #require(h.fleet.groups.flatMap(\.computers).first { $0.ref.host == devbox })
+        #expect(row.spokenLabel == "build.devbox, Paused: disk full")
+
+        // Its server selected, it is told once all the same. What else that server's store says is
+        // told only there.
+        h.fleet.select(host: devbox)
+        #expect(h.fleet.notices == [notice])
+        await h.fleet.selectedStore.submitAnswered(.resume(computer: 999_999))
+        #expect(h.fleet.notices.count == 2)
+        h.fleet.select(host: .local)
+        #expect(h.fleet.notices == [notice])
+        try await h.run(.resume(computer: c), on: devbox, remote)
+        #expect(h.fleet.notices.isEmpty)
+        await h.cleanUp()
+    }
+
     @Test func aServersPauseNamesTheServer() {
         #expect(UserText.paused("work", for: .diskFull, on: .remote("mini"))
             == "work was paused: the disk of mini was full. Resume it once there is room.")

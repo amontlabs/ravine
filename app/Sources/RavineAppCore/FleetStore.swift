@@ -155,6 +155,25 @@ public struct FleetComputerRef: Hashable, Sendable {
     }
 }
 
+/// A notice and the server whose store holds it.
+public struct FleetNotice: Hashable, Identifiable, Sendable {
+    /// Each store numbers its own notices.
+    public struct ID: Hashable, Sendable {
+        let host: HostID
+        let number: UInt64
+    }
+
+    public let host: HostID
+    public let item: ToastItem
+
+    public init(host: HostID, item: ToastItem) {
+        self.host = host
+        self.item = item
+    }
+
+    public var id: ID { ID(host: host, number: item.id) }
+}
+
 /// One computer as the host list shows it: its bare name, and the name `ravine` and SSH know it by.
 public struct FleetComputerRow: Identifiable, Equatable, Sendable {
     public let ref: FleetComputerRef
@@ -601,6 +620,17 @@ public final class FleetStore {
 
     /// The store of the host selected: every screen of a computer reads and acts on it.
     public var selectedStore: RavineStore { store(for: selectedHost) ?? local }
+
+    /// The notices the window shows: those of the selected server, newest last, and before them
+    /// every other server's notice of a computer paused for its disk. Such a notice names its server
+    /// and asks for a resume, which nobody would know of until they chose that server.
+    public var notices: [FleetNotice] {
+        let shown = store(for: selectedHost) == nil ? .local : selectedHost
+        let elsewhere = hosts.filter { $0 != shown }.flatMap { host in
+            (store(for: host)?.toasts.items ?? []).filter { $0.about != nil }.map { FleetNotice(host: host, item: $0) }
+        }
+        return elsewhere + selectedStore.toasts.items.map { FleetNotice(host: shown, item: $0) }
+    }
 
     public func entry(for host: HostID) -> HostEntry? {
         guard case .remote(let name) = host else { return nil }

@@ -209,7 +209,16 @@ private struct FleetComputerRowView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
         .help(row.qualifiedName)
-        .accessibilityLabel(row.actionsEnabled ? row.qualifiedName : "\(row.qualifiedName), server offline")
+        .accessibilityLabel(row.spokenLabel)
+    }
+}
+
+extension FleetComputerRow {
+    /// What VoiceOver reads for its row in the sidebar, whose own label takes the place of the
+    /// mark's words.
+    var spokenLabel: String {
+        let state = state.workbenchWord(pauseCause)
+        return actionsEnabled ? "\(qualifiedName), \(state)" : "\(qualifiedName), \(state), server offline"
     }
 }
 
