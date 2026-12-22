@@ -1,3 +1,4 @@
+import Foundation
 import RavineClient
 import SwiftUI
 import Testing
@@ -71,6 +72,40 @@ import Testing
             try await h.eventually("the steps stopped") { store.text(of: store.sequences[steps]) != nil }
             #expect(store.text(of: store.sequences[steps]) == why)
         }
+        await h.cleanUp()
+    }
+
+    /// A list of servers that cannot be read is no empty list: the panel says so, and what to do.
+    @Test func aListOfServersThatCannotBeReadIsSaidInTheServersPanel() async throws {
+        let h = try FleetHarness()
+        func fleet() -> FleetStore {
+            FleetStore(
+                local: FleetHarness.store(of: h.localEngine), registry: h.registry,
+                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+                userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
+                cliLinkReader: FleetHarness.noCliLink)
+        }
+        let path = "~/Ravine/hosts.json"
+        #expect(ServersListView.problem(fleet().registryError, path: path) == nil)
+
+        try Data("{".utf8).write(to: h.registry.fileURL)
+        let broken = fleet()
+        #expect(broken.remoteHosts.isEmpty)
+        #expect(!ServersListView.saysNoServer(broken))
+        let unread = try #require(ServersListView.problem(broken.registryError, path: path))
+        #expect(unread.text == "Ravine cannot read its list of servers.")
+        #expect(unread.fix.contains(path))
+        #expect(unread.fix.contains("open it again"))
+
+        let unsaved = try #require(ServersListView.problem(.writeFailed("The disk is full."), path: path))
+        #expect(unsaved.text == "Ravine could not save its list of servers.")
+        #expect(unsaved.fix.hasPrefix("hosts.json was not written: The disk is full. "))
+        #expect(unsaved.fix.contains("~/Ravine"))
+
+        try FileManager.default.removeItem(at: h.registry.fileURL)
+        let none = fleet()
+        #expect(ServersListView.saysNoServer(none))
+        #expect(ServersListView.problem(none.registryError, path: path) == nil)
         await h.cleanUp()
     }
 }

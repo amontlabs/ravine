@@ -408,6 +408,38 @@ struct ServersListView: View {
 
     @Environment(\.palette) private var palette
 
+    /// What is wrong with the list of servers itself, `hosts.json` at `path`.
+    struct ListProblem: Equatable {
+        let text: String
+        let fix: String
+    }
+
+    /// What `error` keeps from being read or saved, and what the person can do about it.
+    static func problem(_ error: HostRegistryError?, path: String) -> ListProblem? {
+        guard let error else { return nil }
+        let said = error.errorDescription ?? ""
+        let why = said.hasSuffix(".") ? String(said.dropLast()) : said
+        if case .unreadable = error {
+            return ListProblem(
+                text: DesignCopy.Onboarding.listUnread,
+                fix: CopyTemplate.fill(DesignCopy.Onboarding.listUnreadFix, ["why": why, "path": path]))
+        }
+        return ListProblem(
+            text: DesignCopy.Onboarding.listUnsaved,
+            fix: CopyTemplate.fill(
+                DesignCopy.Onboarding.listUnsavedFix, ["why": why, "folder": (path as NSString).deletingLastPathComponent]))
+    }
+
+    /// Whether the list is empty because no server was added: one that cannot be read may name some.
+    static func saysNoServer(_ fleet: FleetStore) -> Bool {
+        if case .unreadable = fleet.registryError { return false }
+        return fleet.remoteHosts.isEmpty
+    }
+
+    /// The file the app and `ravine` keep the servers in.
+    private static let listPath = (HostRegistry(dataDirectory: RavinePaths.defaultDataDirectory()).fileURL.path as NSString)
+        .abbreviatingWithTildeInPath
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             FittingPanelScroll(minHeight: 132) {
@@ -466,6 +498,13 @@ struct ServersListView: View {
                     }
                     .padding(5)
 
+                    if let problem = Self.problem(fleet.registryError, path: Self.listPath) {
+                        OnboardingNoteBox(tone: .amber, text: problem.text, detail: problem.fix)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 10)
+                    }
+
                     if let uninstallFeedback {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "checkmark")
@@ -489,7 +528,7 @@ struct ServersListView: View {
                         .overlay(alignment: .top) { Hairline() }
                     }
 
-                    if fleet.remoteHosts.isEmpty {
+                    if Self.saysNoServer(fleet) {
                         Text(DesignCopy.Onboarding.hostsEmpty)
                             .font(.ravine(.body))
                             .foregroundStyle(palette.ink3)
