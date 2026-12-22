@@ -255,3 +255,30 @@ test "two hosts never share a placeholder, however full the table" {
     const ip = p.give("one-more.example").?;
     try testing.expect(p.standsFor(address(ip, 443), "one-more.example"));
 }
+
+test "names that come and go for long keep an address each, and one that made room stands for no other" {
+    var p: Placeholders = .{};
+    defer p.deinit();
+    var name_buf: [32]u8 = undefined;
+    const rounds = 5 * capacity;
+    var ips: [rounds]u32 = undefined;
+    for (0..rounds) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "n{d}.example", .{i});
+        ips[i] = p.give(name).?;
+        try testing.expect(p.standsFor(address(ips[i], 443), name));
+    }
+    const kept = rounds - capacity;
+    for (kept..rounds) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "N{d}.example", .{i});
+        try testing.expect(p.standsFor(address(ips[i], 443), name));
+        try testing.expectEqual(ips[i], p.give(name).?);
+    }
+    var taken = std.AutoHashMap(u32, void).init(testing.allocator);
+    defer taken.deinit();
+    for (ips[kept..]) |ip| try taken.put(ip, {});
+    try testing.expectEqual(@as(u32, capacity), taken.count());
+    for (0..kept) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "n{d}.example", .{i});
+        if (taken.contains(ips[i])) try testing.expect(!p.standsFor(address(ips[i], 443), name));
+    }
+}

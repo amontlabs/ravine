@@ -8893,3 +8893,42 @@ test "an event of a compressed stream reaches the program at once, whatever come
     try t.host.write(try std.fmt.bufPrint(&chunk_buf, "{x}\r\n\x00\x16\x00\xe9\xffVAL-k-0123456789abcdef\r\n", .{22 + 5}));
     try testing.expect(try t.program.ended());
 }
+
+test "requests sent before the reply to the first came are each answered, a large one included" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const size = 1024 * 1024;
+    const first = "GET /1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const third = "GET /3 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const All = struct {
+        fn run(p: Peer) void {
+            p.write(first ++ comptime uploadHead(size)) catch return;
+            Sender.run(.{ .peer = p, .total = size });
+            p.write(third) catch return;
+        }
+    };
+    const sender = try std.Thread.spawn(.{}, All.run, .{t.program});
+    defer sender.join();
+    defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+    try expectNext(t.host, first);
+    // Long enough for what comes after it to be there.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+    try expectNext(t.host, uploadHead(size));
+    var buf: [16 * 1024]u8 = undefined;
+    var got: usize = 0;
+    while (got < size) {
+        const n = try t.host.readSome(buf[0..@min(buf.len, size - got)]);
+        try testing.expect(n > 0 and std.mem.allEqual(u8, buf[0..n], 'x'));
+        got += n;
+    }
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2");
+    try expectNext(t.host, third);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+}
