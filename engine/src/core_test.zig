@@ -1082,6 +1082,70 @@ test "a report that changes nothing is damage when it names what the state has n
     }
 }
 
+fn operationOf(h: *const Harness, id: ids.OperationId) ?*const core.Operation {
+    for (h.state.operations.constSlice()) |*op| {
+        if (op.id == id) return op;
+    }
+    return null;
+}
+
+// Two callback ports are open and their time passes at the clock that also passes the wait of two
+// binds asked again, whose ports finished. The clock ends one wait at a time. An engine that
+// started meanwhile handed both binds out, so the one still waiting is answered.
+test "a log of this build replays to its state when a bind the clock left waiting is answered" {
+    // The tiny limits give a computer fewer ports than the four this takes.
+    if (limits.ports_per_computer < 4) return;
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    var number = m.next;
+    const urls = [_][]const u8{
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8086/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8087/cb",
+        "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8088/cb",
+    };
+    var binds: [2]core.EffectRow = undefined;
+    var ports: [2]ids.PortId = undefined;
+    for (urls, 0..) |url, i| {
+        if (i == 2) try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns - limits.retry_first_ns } });
+        try h.run(try asked(m.base, url));
+        const links = h.state.links.constSlice();
+        const approved = try acceptedOf(try h.call(m.session, number, .{ .links = .{ .approve = .{ .link = links[links.len - 1].id } } }));
+        number += 1;
+        if (i < 2) {
+            try h.driverOk();
+            try h.driverOk();
+        } else {
+            binds[i - 2] = h.lastEffect();
+            ports[i - 2] = approved.link_callback.port;
+        }
+    }
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try codec.encodeState(h.state, 1, saved_buf);
+
+    var log: Log = .{};
+    for (binds) |row| try log.write(&h, 1, .{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .gave_up } });
+    for (ports) |port| try log.write(&h, 1, .{ .observation = .{ .port_finished = .{ .port = port } } });
+    try log.write(&h, 1, .{ .clock = .{ .awake_ns = limits.link_ttl_ns + limits.retry_first_ns } });
+    try testing.expect(operationOf(&h, binds[0].op) == null);
+    const left = operationOf(&h, binds[1].op).?.*;
+    try testing.expect(left.waitingUntil() != null);
+    try log.write(&h, 1, .{ .driver = .{ .effect = left.effect, .op = left.id, .outcome = .ok } });
+    try testing.expect(operationOf(&h, binds[1].op) == null);
+
+    for (0..log.len + 1) |n| {
+        const r = try codec.replay(.none, back, save, log.view()[0..n]);
+        try testing.expectEqual(n, r.applied);
+    }
+    try testing.expectEqual(h.state.ring.last, back.ring.last);
+    try testing.expectEqual(h.state.next, back.next);
+    try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+}
+
 test "a slot or a state of another format is refused by name, and damage is never read as one" {
     var h = try Harness.init();
     defer h.deinit();

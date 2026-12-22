@@ -607,13 +607,18 @@ fn helperGivenOut(state: *const State, computer: ids.ComputerId, gen: u32) bool 
 const AskedAgain = api.List(ids.OperationId, limits.operations);
 
 /// The binds and closes of `state` whose wait passed at the awake time `now`, their port finished,
-/// and that the engine which wrote the log did ask again: `later`, the slots after the clock's,
-/// hold an answer to the effect that waits. Builds up to 0.1.0-preview.1 asked them again when the
-/// clock passed their wait; this one ends them there, so it never hands that effect out and none
-/// of its logs holds an answer to it. They replay as asked, so what follows is numbered as it was.
+/// when the engine which wrote the log asked them again at that clock; none when it ended them.
+/// Builds up to 0.1.0-preview.1 asked them all again, and they replay so, so what follows is
+/// numbered as it was. This build ends them there, one a tick (`limits.waits_ended_per_tick`).
 ///
-/// An engine that stopped before the answer left nothing in its log that tells the two apart: the
-/// bind or the close then ends at the clock.
+/// `later`, the slots after the clock's, tells the two apart: the engine asked them again when it
+/// holds an answer to the effect of every one. This build leaves one without: the first the clock
+/// reached is over, so no answer to it is logged. The others can have one, for an engine that
+/// starts hands out every effect under way, those that wait too. When the clock reached none, for
+/// its effects were spent, both builds leave them waiting.
+///
+/// An older engine that stopped before one of the answers reads as this one: the clock then ends
+/// what that engine had asked again.
 fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *AskedAgain) void {
     for (state.operations.constSlice()) |*op| {
         if (op.waitingUntil()) |wait| {
@@ -628,7 +633,12 @@ fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => false,
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => false,
         };
-        if (finished and answeredIn(later, op.id, op.effect)) asked.appendAssumeCapacity(op.id);
+        if (!finished) continue;
+        if (!answeredIn(later, op.id, op.effect)) {
+            asked.len = 0;
+            return;
+        }
+        asked.appendAssumeCapacity(op.id);
     }
 }
 
