@@ -25,4 +25,24 @@ import Testing
             #expect(shell.highlightedBoundaryHost(for: 7) == BoundarySeenHost.bare(host), "\(host)")
         }
     }
+
+    @Test func jumpToSaysWhenCheckpointsCouldNotBeRead() async throws {
+        let h = Harness()
+        try await h.start()
+        let id = try await h.setUpComputer("worker")
+        h.engine.locked { h.engine.failNextRead["checkpoints:\(id)"] = .failed(.recordBehind, message: "") }
+        await h.store.loadCheckpoints(computer: id)
+        #expect(h.store.checkpointsByComputer[id]?.error != nil)
+        #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "checkpoints could not be read")
+
+        let hosted = HostedView(JumpToPalette(store: h.store, shell: ShellState()))
+        // Opening Jump to reads again what could not be read.
+        #expect(await hosted.settle {
+            let state = h.store.checkpointsByComputer[id]
+            return state?.value != nil && state?.error == nil && state?.isLoading == false
+        })
+        hosted.close()
+        #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "no checkpoint #9")
+        await h.stop()
+    }
 }

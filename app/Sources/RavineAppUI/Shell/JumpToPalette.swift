@@ -185,7 +185,7 @@ struct JumpToPalette: View {
     @ViewBuilder
     private func results(_ items: [JumpItem], picked: String?) -> some View {
         if items.isEmpty {
-            let reads = checkpointReads
+            let reads = Self.checkpointReads(in: store)
             Text(Self.nothingMatches(reading: reads.reading, failed: reads.failed))
                 .font(.ravine(.body))
                 .foregroundStyle(palette.ink3)
@@ -321,12 +321,11 @@ struct JumpToPalette: View {
             store.checkpointsByComputer[computer.id]?.value?.contains { $0.id == to } == true
         }
         guard let owner else {
-            let loadingAny = computers.contains { store.checkpointsByComputer[$0.id]?.value == nil }
             return JumpItem(
                 id: "receipt-span-missing-\(from)-\(to)",
                 title: span.spanText,
                 section: .receipt,
-                detail: loadingAny ? "reading checkpoints…" : "no checkpoint #\(to)",
+                detail: Self.noOwner(of: to, in: store),
                 isDisabled: true
             ) {}
         }
@@ -348,6 +347,13 @@ struct JumpToPalette: View {
             shell.close(.jumpTo)
             _ = store.openReceipt(computer: owner.id, span: span)
         }
+    }
+
+    /// Why no computer is found for checkpoint `to`.
+    static func noOwner(of to: UInt64, in store: RavineStore) -> String {
+        let reads = checkpointReads(in: store)
+        if reads.reading > 0 { return "reading checkpoints…" }
+        return reads.failed > 0 ? "checkpoints could not be read" : "no checkpoint #\(to)"
     }
 
     private func isCausalAncestor(from: UInt64, to: UInt64, ownerId: UInt64) -> Bool {
@@ -418,7 +424,7 @@ struct JumpToPalette: View {
         return ([lead] + parts).joined(separator: " ")
     }
 
-    private var checkpointReads: (reading: Int, failed: Int) {
+    static func checkpointReads(in store: RavineStore) -> (reading: Int, failed: Int) {
         var reading = 0
         var failed = 0
         for computer in store.peerComputers {
@@ -427,8 +433,9 @@ struct JumpToPalette: View {
                 reading += 1
             } else if state?.error != nil || state?.unsupportedReason != nil {
                 failed += 1
-            } else if state?.value == nil, !store.connectionState.isConnected {
-                failed += 1
+            } else if state?.value == nil {
+                // Not asked for yet: it is as the palette opens, while there is an engine to ask.
+                if store.connectionState.isConnected { reading += 1 } else { failed += 1 }
             }
         }
         return (reading, failed)
@@ -766,7 +773,10 @@ struct JumpToPalette: View {
     private func loadCheckpoints() {
         guard store.connectionState.isLive else { return }
         let store = store
-        for computer in store.fleetSummary.computers where store.checkpointsByComputer[computer.id] == nil {
+        for computer in store.fleetSummary.computers {
+            // Not read yet, or not read the last time.
+            let state = store.checkpointsByComputer[computer.id]
+            guard state == nil || state?.error != nil, state?.isLoading != true else { continue }
             Task { await store.loadCheckpoints(computer: computer.id) }
         }
     }
