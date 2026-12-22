@@ -275,8 +275,18 @@ const Fact = struct {
             } else {
                 const later = shape.keys[i + 1].key;
                 const marker = std.fmt.bufPrint(&marker_buf, " {s}=", .{later}) catch return;
-                to = std.mem.indexOfPos(u8, text, pos, marker) orelse return;
-                if (std.mem.indexOfPos(u8, text, to + 1, marker) != null) return;
+                switch (k.kind) {
+                    // Neither holds a space: it ends at the first, where the next field begins,
+                    // whatever the texts after it hold.
+                    .digits, .word => {
+                        to = std.mem.indexOfScalarPos(u8, text, pos, ' ') orelse return;
+                        if (!std.mem.startsWith(u8, text[to..], marker)) return;
+                    },
+                    .free => {
+                        to = std.mem.indexOfPos(u8, text, pos, marker) orelse return;
+                        if (std.mem.indexOfPos(u8, text, to + 1, marker) != null) return;
+                    },
+                }
                 next = to + 1;
             }
             if (!holds(k.kind, text[pos..to])) return;
@@ -981,3 +991,33 @@ pub const Evaluator = struct {
         try jw.endObject();
     }
 };
+
+test "a tool's name that holds the marks of the fields before it takes none of them from the panel" {
+    const cases = [_]struct { text: []const u8, index: ?[]const u8 = "0", runs: ?[]const u8 = "provider", kind: ?[]const u8 = "mcp", name: ?[]const u8 }{
+        .{ .text = "tool_declared index=0 runs=provider kind=mcp name=files", .name = "files" },
+        .{ .text = "tool_declared index=0 runs=provider kind=mcp name=files kind=x", .name = "files kind=x" },
+        .{ .text = "tool_declared index=0 runs=provider kind=mcp name=files runs=x", .name = "files runs=x" },
+        .{ .text = "tool_declared index=0 runs=provider kind=mcp name=files index=3 runs=x kind=y", .name = "files index=3 runs=x kind=y" },
+        // Where a kind ends, and its name begins, is not known when the mark comes twice.
+        .{ .text = "tool_declared index=0 runs=provider kind=mcp name=files name=x", .kind = null, .name = null },
+        // Digits and a word hold nothing else, and end at the next field.
+        .{ .text = "tool_declared index=0x runs=provider kind=mcp name=files", .index = null, .runs = null, .kind = null, .name = null },
+        .{ .text = "tool_declared index=0 runs=pro vider kind=mcp name=files", .runs = null, .kind = null, .name = null },
+        .{ .text = "tool_declared index=0 more runs=provider kind=mcp name=files", .index = null, .runs = null, .kind = null, .name = null },
+        .{ .text = "tool_declared index=0", .index = null, .runs = null, .kind = null, .name = null },
+    };
+    for (cases) |c| {
+        const f = Fact.of(c.text);
+        for ([_]struct { []const u8, ?[]const u8 }{
+            .{ "tool_declared.index", c.index }, .{ "tool_declared.runs", c.runs },
+            .{ "tool_declared.kind", c.kind },   .{ "tool_declared.name", c.name },
+        }) |want| {
+            std.testing.expectEqualDeep(want[1], f.at(want[0])) catch |err| {
+                std.debug.print("{s} of: {s}\n", .{ want[0], c.text });
+                return err;
+            };
+        }
+    }
+    const result = Fact.of("program.tool_result id=a bytes=7 bytes=12");
+    try std.testing.expect(result.at("program.tool_result.id") == null);
+}
