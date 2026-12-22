@@ -60,32 +60,30 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   const lastScrolledKeyRef = useRef<string | null>(null);
   const lastScrolledTargetRef = useRef<string | null>(null);
 
+  // Takes the page's address as the route, opening the row it names.
+  const readAddress = useCallback(() => {
+    const parsed = parseRoute(window.location.hash, plan);
+    lastScrolledTargetRef.current = null;
+    setRoute(parsed);
+    const key = parsed.openKey;
+    if (key) setOpenRows((cur) => (cur.has(key) ? cur : new Set(cur).add(key)));
+  }, [plan]);
+
   // Re-sync route state synchronously when returning to Workshop via client navigation.
   const prevNavTickRef = useRef(navTick);
   useIsoLayoutEffect(() => {
     if (!active) return;
     if (navTick === prevNavTickRef.current) return;
     prevNavTickRef.current = navTick;
-    if (typeof window === 'undefined') return;
-    const parsed = parseRoute(window.location.hash, plan);
-    lastScrolledTargetRef.current = null;
-    setRoute(parsed);
-    if (parsed.openKey) {
-      setOpenRows((cur) => (cur.has(parsed.openKey!) ? cur : new Set(cur).add(parsed.openKey!)));
-    }
-  }, [active, navTick, plan]);
+    if (typeof window !== 'undefined') readAddress();
+  }, [active, navTick, readAddress]);
 
   // Keep route synchronized with browser Back/Forward and hash changes while active.
   useEffect(() => {
     if (!active) return;
     const sync = () => {
       if (window.location.pathname === '/' && document.querySelector('.page-shell')) return;
-      const parsed = parseRoute(window.location.hash, plan);
-      lastScrolledTargetRef.current = null;
-      setRoute(parsed);
-      if (parsed.openKey) {
-        setOpenRows((cur) => (cur.has(parsed.openKey!) ? cur : new Set(cur).add(parsed.openKey!)));
-      }
+      readAddress();
     };
     window.addEventListener('hashchange', sync);
     window.addEventListener('popstate', sync);
@@ -93,7 +91,7 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
       window.removeEventListener('hashchange', sync);
       window.removeEventListener('popstate', sync);
     };
-  }, [active, plan]);
+  }, [active, readAddress]);
 
   useEffect(() => {
     if (!active || typeof document === 'undefined') return;
