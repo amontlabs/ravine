@@ -903,6 +903,134 @@ test "more open reports than the table holds: the oldest go, and what they could
     try testing.expectEqual(@as(u32, 1), tally.gaps);
 }
 
+/// What the disk source says of a file's inode or of a directory's when a name or an attribute
+/// changes: the inode's own change, with nothing of the act that made it.
+fn inodeChange(file: FileKey, what: types.What, size: u64) FileFact {
+    var f: FileFact = .{ .op = .change, .file = file, .what = what, .mode = 0o644, .size = size, .metadata = true };
+    f.ranges[0] = .{ .start = 900, .len = 1 };
+    f.range_count = 1;
+    return f;
+}
+
+/// A block of the filesystem's own (a bitmap, a group descriptor) in a commit.
+fn ownBlock(block: u64) FileFact {
+    var f: FileFact = .{ .op = .unowned, .metadata = true };
+    f.ranges[0] = .{ .start = block, .len = 1 };
+    f.range_count = 1;
+    return f;
+}
+
+test "making, linking, renaming and removing a file accounts for what each leaves on its inode and its directories" {
+    var w = try W.init();
+    defer w.deinit();
+    const dir: FileKey = .{ .dev = root_dev, .ino = 500, .gen = 3 };
+    const other: FileKey = .{ .dev = root_dev, .ino = 600, .gen = 3 };
+    const key: FileKey = .{ .dev = root_dev, .ino = 2200, .gen = 1 };
+    const a = try entry(500, "a");
+    const b = try entry(600, "b");
+    const c = try entry(600, "c");
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = a } });
+    const made = try w.commit(20, &.{
+        .{ .op = .create, .file = key, .mode = 0o644, .entry = a },
+        inodeChange(dir, .{ .mtime = true }, 4096),
+        ownBlock(3),
+    });
+    try w.expect(made, .{ .matched = run_a });
+    try w.expect(made + 1, .{ .matched = run_a });
+    // A bitmap's block names no file: no report could be held against it.
+    try w.expect(made + 2, .{ .unattributed = .no_key });
+    try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = b } });
+    const linked = try w.commit(21, &.{ .{ .op = .link, .file = key, .mode = 0o644, .entry = b }, inodeChange(key, .{}, 0), inodeChange(other, .{ .mtime = true, .size = true }, 8192) });
+    for (0..3) |i| try w.expect(linked + @as(u32, @intCast(i)), .{ .matched = run_a });
+    // A rename changes both directories.
+    try w.rep(100, .{ .name = .{ .op = .rename, .file = key, .tid = 22, .entry = c, .old = a } });
+    const moved = try w.commit(22, &.{ .{ .op = .link, .file = key, .mode = 0o644, .entry = c }, .{ .op = .unlink, .file = key, .entry = a }, inodeChange(key, .{}, 0), inodeChange(dir, .{ .mtime = true }, 4096), inodeChange(other, .{ .mtime = true }, 8192) });
+    for (0..5) |i| try w.expect(moved + @as(u32, @intCast(i)), .{ .matched = run_a });
+    // Its last names removed, its inode is freed.
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 23, .entry = b } });
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 23, .entry = c } });
+    const gone = try w.commit(23, &.{ .{ .op = .unlink, .file = key, .entry = b }, .{ .op = .unlink, .file = key, .entry = c }, inodeChange(key, .{ .size = true, .mtime = true }, 0), inodeChange(other, .{ .mtime = true }, 8192) });
+    for (0..4) |i| try w.expect(gone + @as(u32, @intCast(i)), .{ .matched = run_a });
+}
+
+test "an owner, a time or an attribute set accounts for the inode's change" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 20, .mode = 0o644 } });
+    const owner = try w.commit(20, &.{inodeChange(notes, .{}, 10)});
+    try w.expect(owner, .{ .matched = run_a });
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 21, .mode = 0o644 } });
+    const time = try w.commit(21, &.{inodeChange(notes, .{ .mtime = true }, 10)});
+    try w.expect(time, .{ .matched = run_a });
+    // With no report of it: a time that changed is the sign of a hidden act. A change of nothing
+    // the disk source names (a file read, whose time of access moves) is not.
+    const touched = try w.commit(22, &.{inodeChange(notes, .{ .mtime = true }, 10)});
+    try w.expect(touched, .{ .unattributed = .no_report });
+    const read = try w.commit(23, &.{inodeChange(notes, .{}, 10)});
+    try w.expect(read, .{ .unattributed = .no_key });
+}
+
+test "two runs that make files in one directory in one commit: its change is several runs'" {
+    var w = try W.init();
+    defer w.deinit();
+    const dir: FileKey = .{ .dev = root_dev, .ino = 500, .gen = 3 };
+    var facts: [3]FileFact = undefined;
+    for ([_]types.Serial{ 100, 200 }, facts[0..2], 0..) |p, *f, i| {
+        const key: FileKey = .{ .dev = root_dev, .ino = 2300 + i, .gen = 1 };
+        const name = try entry(500, if (i == 0) "f" else "g");
+        try w.rep(p, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = name } });
+        f.* = .{ .op = .create, .file = key, .mode = 0o644, .entry = name };
+    }
+    facts[2] = inodeChange(dir, .{ .mtime = true }, 4096);
+    const f = try w.commit(20, &facts);
+    try w.expect(f, .{ .matched = run_a });
+    try w.expect(f + 1, .{ .matched = run_b });
+    try w.expect(f + 2, .{ .unattributed = .several_runs });
+    // A directory's mode is no name's doing.
+    const key: FileKey = .{ .dev = root_dev, .ino = 2310, .gen = 1 };
+    const name = try entry(500, "h");
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 21, .entry = name } });
+    const mode = try w.commit(21, &.{ .{ .op = .create, .file = key, .mode = 0o644, .entry = name }, inodeChange(dir, .{ .mode = true, .mtime = true }, 4096) });
+    try w.expect(mode + 1, .{ .unattributed = .no_report });
+}
+
+test "a file removed while a program holds it open: the freeing of its inode later is its remover's" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const key: FileKey = .{ .dev = root_dev, .ino = 2400, .gen = 1 };
+    const tmp = try entry(500, "tmp");
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = tmp } });
+    _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o600, .entry = tmp }});
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 21, .entry = tmp } });
+    _ = try w.commit(21, &.{.{ .op = .unlink, .file = key, .entry = tmp }});
+    try w.take(&tally);
+    // Closed three commits later.
+    const freed = try w.commit(24, &.{inodeChange(key, .{ .size = true, .mtime = true }, 0)});
+    try w.expect(freed, .{ .matched = run_a });
+    // One from before the helper started may have another name: cut to nothing, it is not known
+    // whether it was freed.
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = notes, .tid = 25, .entry = try entry(500, "notes") } });
+    _ = try w.commit(25, &.{.{ .op = .unlink, .file = notes, .entry = try entry(500, "notes") }});
+    try w.take(&tally);
+    const maybe = try w.commit(28, &.{inodeChange(notes, .{ .size = true, .mtime = true }, 0)});
+    try w.expect(maybe, .{ .unattributed = .gap });
+}
+
+test "data that lands with no change of size changes the inode too: both are the writer's" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(100, write(notes, 20));
+    _ = try w.commit(20, &.{inodeChange(notes, .{ .mtime = true, .size = true }, 9000)});
+    // The blocks are allocated at the writeback, three commits later.
+    var lands: FileFact = .{ .op = .change, .file = notes, .what = .{ .blocks = true }, .mode = 0o644, .size = 9000 };
+    lands.ranges[0] = .{ .start = 5000, .len = 3 };
+    lands.range_count = 1;
+    const f = try w.commit(23, &.{ inodeChange(notes, .{}, 9000), lands });
+    try w.expect(f, .{ .matched = run_a });
+    try w.expect(f + 1, .{ .matched = run_a });
+}
+
 test "a file with more names than four keeps its opinions, and so does everything after it" {
     var w = try W.init();
     defer w.deinit();

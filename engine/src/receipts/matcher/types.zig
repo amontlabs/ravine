@@ -325,7 +325,8 @@ pub const Reason = enum {
     /// The process had no serial.
     no_serial,
     /// The fact names nothing a report could be held against: a connection whose line has no
-    /// initial sequence number, or no source port.
+    /// initial sequence number, or no source port; a block of the filesystem's own; a change of an
+    /// inode in nothing the disk source names, such as the time a file was read.
     no_key,
 };
 
