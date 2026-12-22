@@ -4912,6 +4912,39 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try waitFor(&f, statusAsked);
     f.pauseForFault("no_space");
     try waitSeen(b.sink, &b.seen, isPaused);
+    // The connection, the start's end and the pause each had it asked: the last answer is in too.
+    const Port = struct {
+        fn at(comptime port: u64) fn (*const Seen) bool {
+            return struct {
+                fn has(s: *const Seen) bool {
+                    for (s.all()) |o| switch (o) {
+                        .port_finished => |p| if (@backingInt(p.port) == port) return true,
+                        else => {},
+                    };
+                    return false;
+                }
+            }.has;
+        }
+    };
+    try waitFor(b.driver, struct {
+        fn idle(d: *HelperDriver) bool {
+            d.mutex.lock();
+            defer d.mutex.unlock();
+            for (d.busy) |e| if (e != null) return false;
+            return true;
+        }
+    }.idle);
+    try f.emit(.{ .port_finished = .{ .port_id = 49 } });
+    try waitSeen(b.sink, &b.seen, Port.at(49));
+    try waitFor(b.driver, struct {
+        fn quiet(d: *HelperDriver) bool {
+            d.watch_mutex.lock();
+            defer d.watch_mutex.unlock();
+            for (&d.watched) |*w| if (w.used and w.computer == 1) return !w.look and !w.asked;
+            return false;
+        }
+    }.quiet);
+    while (b.sink.take()) |_| {}
     b.seen = .{};
     {
         f.mutex.lock();
@@ -4938,22 +4971,7 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     // Two whole turns of the monitor, each woken and ended by a line of the helper's.
     for (0..2) |n| {
         try f.emit(.{ .port_finished = .{ .port_id = 50 + n } });
-        const Port = struct {
-            fn seen50(s: *const Seen) bool {
-                return has(s, 50);
-            }
-            fn seen51(s: *const Seen) bool {
-                return has(s, 51);
-            }
-            fn has(s: *const Seen, port: u64) bool {
-                for (s.all()) |o| switch (o) {
-                    .port_finished => |p| if (@backingInt(p.port) == port) return true,
-                    else => {},
-                };
-                return false;
-            }
-        };
-        try if (n == 0) waitSeen(b.sink, &b.seen, Port.seen50) else waitSeen(b.sink, &b.seen, Port.seen51);
+        try if (n == 0) waitSeen(b.sink, &b.seen, Port.at(50)) else waitSeen(b.sink, &b.seen, Port.at(51));
     }
     try testing.expectEqual(before, f.asked(.status_why));
     try testing.expect(b.seen.pausedOf(1) == null);
