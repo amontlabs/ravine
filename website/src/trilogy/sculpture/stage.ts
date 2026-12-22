@@ -222,10 +222,38 @@ function makeMarkSwarmSnap(m: MarkSnap): SwarmSnap {
   return { x, y, size, alpha: m.alpha, uniform: 1, sn, baseColor: null };
 }
 
-function pairSwarms(from: SwarmSnap, to: SwarmSnap): Int16Array {
+/** Which of the places (x, y) each of `from`'s agents travels to. */
+function pairSwarms(from: SwarmSnap, x: Float32Array, y: Float32Array): Int16Array {
   const targets: Pt[] = new Array(NP);
-  for (let i = 0; i < NP; i++) targets[i] = { x: to.x[i], y: to.y[i] };
+  for (let i = 0; i < NP; i++) targets[i] = { x: x[i], y: y[i] };
   return assignByX(from.x, from.y, targets);
+}
+
+/** A transition starting now; `parts` are what its kind carries over from the outgoing frame. */
+function startTransition(
+  kind: ActiveTransition['kind'],
+  dur: number,
+  fromFilm: SculptureFilm,
+  fromPose: SculpturePose,
+  parts: Partial<ActiveTransition> = {},
+): ActiveTransition {
+  return {
+    kind,
+    startSec: nowSec(),
+    dur,
+    fromFilm,
+    fromPose,
+    pair: null,
+    extraPairs: [],
+    fromBaseX: null,
+    fromBaseY: null,
+    fromMarkSwarm: null,
+    toMarkSwarm: null,
+    hasSnap: false,
+    hasOutChrome: false,
+    lastInChromeA: 0,
+    ...parts,
+  };
 }
 
 function paintMemSnap(P: Painter, m: MemSnap) {
@@ -493,6 +521,27 @@ export function createSculptureStage(
     }
   };
 
+  /** Lays a whole offscreen layer over the stage, in backing pixels. */
+  const blit = (layer: HTMLCanvasElement, alpha: number) => {
+    const c = painter.ctx;
+    c.save();
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.globalAlpha = alpha;
+    c.drawImage(layer, 0, 0, canvas.width, canvas.height);
+    c.restore();
+  };
+
+  const clearOutChrome = () => {
+    outChromeCtx?.setTransform(1, 0, 0, 1, 0, 0);
+    outChromeCtx?.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+  };
+
+  /** Drops the running transition and the in-between pose it last drew. */
+  const endTransition = () => {
+    transition = null;
+    lastMorphedPose = null;
+  };
+
   const captureSnap = (): boolean => {
     if (!snapCtx || canvas.width <= 0 || canvas.height <= 0) return false;
     snapCanvas.width = canvas.width;
@@ -657,19 +706,9 @@ export function createSculptureStage(
           controlFocus: rxn.controlFocus * outP,
         });
       } else if (tr.hasOutChrome && outChromeCanvas.width > 0) {
-        const c = painter.ctx;
-        c.save();
-        c.setTransform(1, 0, 0, 1, 0, 0);
-        c.globalAlpha = 1 - eO(seg(u, 0, 0.34));
-        c.drawImage(outChromeCanvas, 0, 0, canvas.width, canvas.height);
-        c.restore();
+        blit(outChromeCanvas, 1 - eO(seg(u, 0, 0.34)));
       } else if (tr.hasSnap && snapCanvas.width > 0) {
-        const c = painter.ctx;
-        c.save();
-        c.setTransform(1, 0, 0, 1, 0, 0);
-        c.globalAlpha = (1 - eO(seg(u, 0, 0.36))) * 0.85;
-        c.drawImage(snapCanvas, 0, 0, canvas.width, canvas.height);
-        c.restore();
+        blit(snapCanvas, (1 - eO(seg(u, 0, 0.36))) * 0.85);
       }
     }
 
@@ -1000,12 +1039,7 @@ export function createSculptureStage(
     // 2. Outgoing chrome recedes crisply right as the geometry launches (zero ghost membranes/particles).
     const outChromeA = 1 - eO(seg(u, 0, 0.36));
     if (outChromeA > 0.004 && outChromeCanvas.width > 0) {
-      const c = painter.ctx;
-      c.save();
-      c.setTransform(1, 0, 0, 1, 0, 0);
-      c.globalAlpha = outChromeA;
-      c.drawImage(outChromeCanvas, 0, 0, canvas.width, canvas.height);
-      c.restore();
+      blit(outChromeCanvas, outChromeA);
     }
 
     // 3. Primary swarm + secondary swarms morphing smoothly in place (including unfolding/folding the closing mark).
@@ -1250,12 +1284,7 @@ export function createSculptureStage(
     const inChromeA = eO(seg(u, 0.44, 0.96));
     tr.lastInChromeA = inChromeA;
     if (inChromeA > 0.004 && inChromeCanvas.width > 0) {
-      const c = painter.ctx;
-      c.save();
-      c.setTransform(1, 0, 0, 1, 0, 0);
-      c.globalAlpha = inChromeA;
-      c.drawImage(inChromeCanvas, 0, 0, canvas.width, canvas.height);
-      c.restore();
+      blit(inChromeCanvas, inChromeA);
     }
 
     // 8. Closing Overhang r mark folding in or unfolding out cleanly.
@@ -1484,18 +1513,12 @@ export function createSculptureStage(
         } else if (transition.kind === 'film-dissolve' && !last.poster) {
           film.draw(painter, last.t, field, last.motionT);
           if (transition.hasSnap && snapCanvas.width > 0) {
-            const c = painter.ctx;
-            c.save();
-            c.setTransform(1, 0, 0, 1, 0, 0);
-            c.globalAlpha = 1 - eO(u);
-            c.drawImage(snapCanvas, 0, 0, canvas.width, canvas.height);
-            c.restore();
+            blit(snapCanvas, 1 - eO(u));
           }
           return;
         }
       }
-      transition = null;
-      lastMorphedPose = null;
+      endTransition();
     }
 
     if (last.poster) {
@@ -1527,8 +1550,7 @@ export function createSculptureStage(
     ensureChromeBacking();
     if (prevTr && prevTr.kind === 'seek-morph' && inChromeCanvas.width > 0) {
       const prevInA = prevTr.lastInChromeA;
-      outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-      outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+      clearOutChrome();
       if (prevInA > 0.02) {
         outChromeCtx.globalAlpha = prevInA;
         outChromeCtx.drawImage(inChromeCanvas, 0, 0);
@@ -1554,8 +1576,7 @@ export function createSculptureStage(
       prevFilm.draw(outChromePainter, prevLast.t, null, prevLast.motionT, { skipHero: true });
       return true;
     }
-    outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-    outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+    clearOutChrome();
     return false;
   };
 
@@ -1576,29 +1597,14 @@ export function createSculptureStage(
     const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
     const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
     const effToSwarm = toPose.swarm ?? toMarkSwarm;
-    const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
+    const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm.x, effToSwarm.y) : null;
     const extraPairs: Array<Int16Array | null> = [];
     for (let j = 0; j < 2; j++) {
       const fa = prevPose.extraSwarms?.[j] ?? null;
       const tb = toPose.extraSwarms?.[j] ?? null;
-      extraPairs.push(fa && tb ? pairSwarms(fa, tb) : null);
+      extraPairs.push(fa && tb ? pairSwarms(fa, tb.x, tb.y) : null);
     }
-    return {
-      kind: 'seek-morph',
-      startSec: nowSec(),
-      dur: transitionDur,
-      fromFilm: prevFilm,
-      fromPose: prevPose,
-      pair,
-      extraPairs,
-      fromBaseX: null,
-      fromBaseY: null,
-      fromMarkSwarm,
-      toMarkSwarm,
-      hasSnap: false,
-      hasOutChrome,
-      lastInChromeA: 0,
-    };
+    return startTransition('seek-morph', transitionDur, prevFilm, prevPose, { pair, extraPairs, fromMarkSwarm, toMarkSwarm, hasOutChrome });
   };
 
   // If the shared optical chamber is already warm (e.g. arriving from Workshop), attach it now so
@@ -1618,8 +1624,7 @@ export function createSculptureStage(
     ready,
     renderAt(t: number, motionT?: number) {
       if (transition && transition.kind === 'poster-morph') {
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
       }
       if (!transition) resetPointer();
       last = { poster: false, t, motionT: motionT ?? t };
@@ -1627,8 +1632,7 @@ export function createSculptureStage(
     },
     renderPoster(motionT: number) {
       if (transition && transition.kind !== 'poster-morph') {
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
       }
       last = { poster: true, t: motionT, motionT };
       paint();
@@ -1647,8 +1651,7 @@ export function createSculptureStage(
 
       next.setCalm(reduced);
       film = next;
-      transition = null;
-      lastMorphedPose = null;
+      endTransition();
 
       if (canAnimate && prevPose) {
         if (opts.showPoster && next.evalPosterPose && next.drawPosterChrome) {
@@ -1661,9 +1664,7 @@ export function createSculptureStage(
             const prevPtrPresence = ptr.presence;
             const prevMotionT = prevLast?.motionT ?? opts.motionT;
             next.evalPosterPose(opts.motionT, toX, toY, prevPtrPresence);
-            const targets: Pt[] = new Array(NP);
-            for (let i = 0; i < NP; i++) targets[i] = { x: toX[i], y: toY[i] };
-            pair = assignByX(effFromSwarm.x, effFromSwarm.y, targets);
+            pair = pairSwarms(effFromSwarm, toX, toY);
             // prevPose.swarm already bakes in any live pointer offsets at u = 0; clear offsets so we never double-apply.
             pointerState.clearOffsets();
             if (prevPose.kind === 'poster' && prevFilm.evalPosterPose) {
@@ -1674,48 +1675,22 @@ export function createSculptureStage(
           } else {
             pointerState.reset();
           }
-          transition = {
-            kind: 'poster-morph',
-            startSec: nowSec(),
-            dur: opts.transitionDur,
-            fromFilm: prevFilm,
-            fromPose: prevPose,
+          transition = startTransition('poster-morph', opts.transitionDur, prevFilm, prevPose, {
             pair,
-            extraPairs: [],
             fromBaseX,
             fromBaseY,
             fromMarkSwarm,
-            toMarkSwarm: null,
             hasSnap,
             hasOutChrome,
-            lastInChromeA: 0,
-          };
+          });
         } else if (!opts.showPoster && next.capturePose && outChromePainter && inChromePainter && outChromeCtx) {
           resetPointer();
           ensureChromeBacking();
-          if (!hasOutChrome) {
-            outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-            outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
-          }
+          if (!hasOutChrome) clearOutChrome();
           transition = makeSeekMorphTransition(prevFilm, prevPose, next, opts.t, opts.motionT, opts.transitionDur, hasOutChrome);
         } else if (!opts.showPoster && hasSnap) {
           resetPointer();
-          transition = {
-            kind: 'film-dissolve',
-            startSec: nowSec(),
-            dur: opts.transitionDur,
-            fromFilm: prevFilm,
-            fromPose: prevPose,
-            pair: null,
-            extraPairs: [],
-            fromBaseX: null,
-            fromBaseY: null,
-            fromMarkSwarm: null,
-            toMarkSwarm: null,
-            hasSnap: true,
-            hasOutChrome: false,
-            lastInChromeA: 0,
-          };
+          transition = startTransition('film-dissolve', opts.transitionDur, prevFilm, prevPose, { hasSnap: true });
         }
       } else {
         if (!opts.showPoster) resetPointer();
@@ -1739,32 +1714,14 @@ export function createSculptureStage(
         let pair: Int16Array | null = null;
         if (prevPose.swarm) {
           film.evalLaunchTarget(t, motionT, toX, toY);
-          const targets: Pt[] = new Array(NP);
-          for (let i = 0; i < NP; i++) targets[i] = { x: toX[i], y: toY[i] };
-          pair = assignByX(prevPose.swarm.x, prevPose.swarm.y, targets);
+          pair = pairSwarms(prevPose.swarm, toX, toY);
         }
         resetPointer();
-        transition = {
-          kind: 'launch',
-          startSec: nowSec(),
-          dur: transitionDur,
-          fromFilm: film,
-          fromPose: prevPose,
-          pair,
-          extraPairs: [],
-          fromBaseX: null,
-          fromBaseY: null,
-          fromMarkSwarm: null,
-          toMarkSwarm: null,
-          hasSnap: false,
-          hasOutChrome: false,
-          lastInChromeA: 0,
-        };
+        transition = startTransition('launch', transitionDur, film, prevPose, { pair });
       } else {
         film.setLaunchedFromPoster?.(false);
         resetPointer();
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
       }
       last = { poster: false, t, motionT };
       paint();
@@ -1790,22 +1747,17 @@ export function createSculptureStage(
         captureOutgoingChrome(film, prevPose, prevLast, prevTr, motionT, true);
         transition = makeSeekMorphTransition(film, prevPose, film, t, motionT, transitionDur, true);
       } else {
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
       }
 
       last = { poster: false, t, motionT };
       paint();
     },
-    cancelTransition() {
-      transition = null;
-      lastMorphedPose = null;
-    },
+    cancelTransition: endTransition,
     clearLaunchContinuity() {
       film.setLaunchedFromPoster?.(false);
       if (transition && transition.kind === 'launch') {
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
       }
     },
     isTransitioning() {
@@ -1826,8 +1778,7 @@ export function createSculptureStage(
       reduced = nextReduced;
       film.setCalm(nextReduced);
       if (nextReduced) {
-        transition = null;
-        lastMorphedPose = null;
+        endTransition();
         resetPointer();
         releaseOptics(true);
       }
@@ -1854,8 +1805,7 @@ export function createSculptureStage(
     dispose() {
       disposed = true;
       releaseOptics(false);
-      transition = null;
-      lastMorphedPose = null;
+      endTransition();
       canvas.width = 0;
       canvas.height = 0;
       field.width = 0;
