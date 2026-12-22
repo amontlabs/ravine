@@ -106,7 +106,7 @@ const EXT: readonly Geo[] = [
 /** The small computer a check runs in, outside the boundary. */
 const CHK: Geo = { x: 1240, y: 348, R: 74 };
 const MC: Pt = { x: 960, y: 430 };
-/** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
+/** Where the core of the closing mark stands. */
 const MC_CORE: Pt = { x: MC.x + MARK_CORE_OFF.x * MARK_S, y: MC.y + MARK_CORE_OFF.y * MARK_S };
 const POSTER: Geo = { x: 720, y: 452, R: 278 };
 

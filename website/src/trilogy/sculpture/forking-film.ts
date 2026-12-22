@@ -14,7 +14,7 @@ import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markSlots } from './mark';
 import { MemBuf, SwarmBuf, lerpGeo, polar, track, type Amber, type Geo, type GeoKey } from './primitives';
 import { NP, SwarmClock, evalSwarm, makeSeeds, type SwarmFrame } from './swarm';
 
-/** Units a unit of the mark takes on the stage. */
+/** Pixels per unit of the mark a film closes on (the Overhang r, 48 units across). */
 export const MARK_S = 5.4;
 export const MARK_R = MARK_HALF * MARK_S;
 
