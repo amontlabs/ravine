@@ -559,6 +559,9 @@ pub const Observer = struct {
     tail_base: [block_size - 2048]u8,
     reader: ext4.Reader,
     sup: ?jbd2.Super,
+    /// The block of the journal's superblock as it was at the start: what the kernel's own writes of it
+    /// are held to.
+    sup_base: Block = undefined,
     /// The journal's runs, sorted by filesystem block.
     jruns: []JRun,
     /// Kept journal blocks, by position: an index into `jcache`, or `none` (`maxInt(u32)`).
@@ -817,6 +820,7 @@ pub const Observer = struct {
         self.starts = try self.gpa.alloc(u32, sup.maxlen);
         @memset(self.starts, none);
         self.sup = sup;
+        self.sup_base = jsb;
     }
 
     /// A call of the write hook begins: all that is written until `endCall` has one budget.
@@ -1162,12 +1166,9 @@ pub const Observer = struct {
     /// that was not seen is a gap, and the log is then followed from there.
     fn superWritten(self: *Observer, data: *const Block) void {
         const cur = self.sup orelse return;
-        // The kernel never changes the journal's shape while it is mounted. The one that starts goes by
-        // whatever is written, so until a superblock has the shape read at the start again nothing is
-        // known of the log.
-        const same = if (jbd2.Super.parse(data)) |s| s.maxlen == cur.maxlen and s.first == cur.first and
-            s.is64 == cur.is64 and s.csum_v2 == cur.csum_v2 and s.csum_v3 == cur.csum_v3 and s.seed == cur.seed else false;
-        const s = (if (same) jbd2.Super.parse(data) else null) orelse {
+        // The kernel that starts goes by whatever is written, or does not start on it, so after one that is
+        // not the running kernel's own nothing is known of the log until the next.
+        const s = (if (self.isSuper(data)) jbd2.Super.parse(data) else null) orelse {
             self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
             return switch (self.following) {
                 .off => {},
@@ -1199,6 +1200,26 @@ pub const Observer = struct {
         self.tail = x;
         self.version +%= 1;
         self.epoch +%= 1;
+    }
+
+    /// Whether `data` is the running kernel's own write of the journal's superblock: it says where the log
+    /// starts, hints where it goes on, and sets the revoke feature at the first revoke of the disk's life
+    /// (`jbd2_journal_update_sb_log_tail()`, `jbd2_mark_journal_empty()`, `jbd2_journal_revoke()`). All
+    /// else is as it was at the start, with the right checksum when the journal keeps them. A kernel that
+    /// writes an error there has given up the journal.
+    fn isSuper(self: *const Observer, data: *const Block) bool {
+        const sup = self.sup orelse return false;
+        for (data, self.sup_base, 0..) |now, was, i| {
+            if (now == was) continue;
+            switch (i) {
+                // s_sequence, s_start; s_head; s_checksum
+                0x18...0x1F, 0x58...0x5B, 0xFC...0xFF => {},
+                // The low byte of s_feature_incompat
+                0x2B => if ((now ^ was) & ~@as(u8, jbd2.incompat_revoke) != 0) return false,
+                else => return false,
+            }
+        }
+        return !sup.checksummed() or meta_csum.journalSuperOk(data[0..1024]);
     }
 
     /// Whether what a superblock says is what was seen: each block committed before its oldest
@@ -1416,6 +1437,12 @@ pub const Observer = struct {
     }
 
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
+        // A kernel empties the log before it says that the disk needs no recovery. The one that starts
+        // on such a disk wipes the log, and writes nothing of it back.
+        if (b == 0 and self.tail.pos != 0 and !self.needsRecovery(data)) {
+            self.settle(b);
+            return self.outside(b, pending);
+        }
         const n = self.newest(b);
         if (n.waits()) {
             // The bytes a commit gave the block, written in its place: the copy is let go. When
@@ -1514,6 +1541,11 @@ pub const Observer = struct {
             } else return false;
         }
         return true;
+    }
+
+    /// Whether block 0, as `data`, says that the journal is to be written back at the next start.
+    fn needsRecovery(self: *const Observer, data: *const Block) bool {
+        return self.geo.first_data != 0 or ext4.le32(data, 1024 + 0x60) & ext4.incompat_recover != 0;
     }
 
     fn isMetadata(self: *Observer, b: u64) bool {
@@ -1707,6 +1739,7 @@ pub const Observer = struct {
                 self.inodeBlock(seq, tag.fs_block, ~m.removed, m.made);
             }
         }
+        for (tags) |tag| self.listed(seq, tag.fs_block);
         // Each name that goes before any that comes: a file saved over another has its name last.
         for ([_]Way{ .goes, .comes }) |way| {
             for (tags, 0..) |tag, i| {
@@ -1738,6 +1771,16 @@ pub const Observer = struct {
                 if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents]);
             }
         }
+    }
+
+    /// When block `b`, which the transaction gives, lists the blocks of a file or a directory whose inode
+    /// does not change with it, which those are is read again. The kernel gives one alone when blocks it
+    /// had set aside for a file are written.
+    fn listed(self: *Observer, seq: u32, b: u64) void {
+        const f = self.owners.lookup(b) orelse self.dirs.lookup(b) orelse return;
+        if (!f.lists or self.isMarked(f.ino, "changed")) return;
+        const n = self.inode(f.ino) catch return self.gap(.{ .reason = .structure, .commit = seq, .ino = f.ino });
+        _ = self.learn(seq, f.ino, &n);
     }
 
     fn directoryOf(self: *Observer, b: u64) ?u32 {
@@ -3789,6 +3832,7 @@ test "a copy the log holds past the last commit seen, written over once it was l
         var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
         std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
         std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
+        image.sealJournal(&js);
         r.write(&obs, image.journal_block, &js);
         try testing.expect(r.gapsOf(.journal) + r.gapsOf(.resync) > 0);
         try r.readNames(&obs);
@@ -3831,6 +3875,7 @@ test "a copy of the log written over while it is looked up is said at once, and 
         var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
         std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
         std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
+        image.sealJournal(&js);
         r.write(&obs, image.journal_block, &js);
         try testing.expect(r.gapsOf(.journal) + r.gapsOf(.resync) > 0);
         r.rec.events.clearRetainingCapacity();
@@ -3877,11 +3922,13 @@ test "a copy past where a superblock said the empty log starts, written over onc
     var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
     std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
     std.mem.writeInt(u32, js[0x1C..0x20], 4, .big);
+    image.sealJournal(&js);
     r.write(&obs, image.journal_block, &js);
     try testing.expectEqual(@as(usize, 0), r.rec.events.items.len);
     // Then one that says the log starts at position 1, with root's first transaction: a gap.
     std.mem.writeInt(u32, js[0x18..0x1C], seq + 3, .big);
     std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
+    image.sealJournal(&js);
     r.write(&obs, image.journal_block, &js);
     try testing.expectEqual(@as(usize, 1), r.rec.gaps());
     try r.readNames(&obs);
@@ -3911,6 +3958,7 @@ test "after a journal superblock that is not taken, every write to the journal i
         var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
         std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
         std.mem.writeInt(u32, js[0x1C..0x20], 9, .big);
+        image.sealJournal(&js);
         const at: usize = image.journal_block * block_size;
         switch (how) {
             // Its first 512 bytes alone, as a write of one sector.
@@ -4083,6 +4131,104 @@ test "a directory removed with the blocks it had, each revoked as the bitmap fre
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 
+test "a journal superblock that changes more than a running kernel does is a gap, and one that does not is none" {
+    const Change = struct { at: usize, xor: u8, sealed: bool = true, honest: bool = false };
+    for ([_]Change{
+        // Where the log's next block goes, which the kernel hints as it empties the log, and the revoke
+        // feature, set at the first revoke of the disk's life.
+        .{ .at = 0x5B, .xor = 7, .honest = true },
+        .{ .at = 0x2B, .xor = 1, .honest = true },
+        // The journal's last error, its features, its user's UUID, its checksum type, its users.
+        .{ .at = 0x23, .xor = 5 },
+        .{ .at = 0x27, .xor = 1 },
+        .{ .at = 0x2A, .xor = 1 },
+        .{ .at = 0x30, .xor = 1 },
+        .{ .at = 0x50, .xor = 7 },
+        .{ .at = 0x103, .xor = 1 },
+        // Past the 1024 bytes the checksum covers, and the checksum itself.
+        .{ .at = 0x800, .xor = 1 },
+        .{ .at = 0xFC, .xor = 0xFF, .sealed = false },
+    }) |c| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.rec.events.clearRetainingCapacity();
+        var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+        js[c.at] ^= c.xor;
+        if (c.sealed) image.sealJournal(&js);
+        r.write(&obs, image.journal_block, &js);
+        testing.expectEqual(@as(usize, @intFromBool(!c.honest)), r.gapsOf(.journal)) catch |err| {
+            std.debug.print("byte {x}\n", .{c.at});
+            return err;
+        };
+        try testing.expectEqual(r.gapsOf(.journal), r.rec.gaps());
+    }
+}
+
+test "the filesystem's superblock written in place with no recovery needed is a gap while the log holds anything" {
+    const r = try ubuntuRig();
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    const at = 1024 + 0x60;
+    std.mem.writeInt(u32, r.logical[at..][0..4], ext4.le32(r.logical, at) | ext4.incompat_recover, .little);
+    meta_csum.sealSuper(r.logical[1024..2048]);
+    r.write(&obs, 0, r.logical[0..block_size]);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // The kernel that starts on a disk that needs no recovery wipes the log.
+    var clean = r.logical[0..block_size].*;
+    std.mem.writeInt(u32, clean[at..][0..4], ext4.le32(&clean, at) & ~@as(u32, ext4.incompat_recover), .little);
+    meta_csum.sealSuper(clean[1024..2048]);
+    r.write(&obs, 0, &clean);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    // Read-only, or frozen, the kernel empties the log first.
+    r.write(&obs, 0, r.logical[0..block_size]);
+    try j.checkpoint(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    r.write(&obs, 0, &clean);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a transaction that gives only the block that lists a file's tells what the file holds from then on" {
+    const r = try Rig.init(100, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 40);
+    var runs: [5]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = 40 + 2 * i, .len = 1 };
+    image.writeInodeTree(r.logical, 11, 0x81A4, 5 * block_size, 1, 60, &runs, 11);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block, 60 }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    const data: Block = @splat(1);
+    r.write(&obs, 42, &data);
+    try testing.expectEqual(@as(usize, 1), r.facts(.write));
+    // The second run is block 70 now, and the inode does not change.
+    runs[1].start = 70;
+    image.writeInodeTree(r.logical, 11, 0x81A4, 5 * block_size, 1, 60, &runs, 11);
+    try j.commit(r.logical, r.disk, &.{60}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    r.write(&obs, 42, &data);
+    try testing.expectEqual(@as(usize, 0), r.facts(.write));
+    r.write(&obs, 70, &data);
+    try testing.expectEqual(@as(u64, 11), r.rec.find(.write).?.file.?.ino);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
 test "a commit block and a block it gives, in one write, are told: the block is not compared with itself" {
     for ([_]bool{ true, false }) |one_write| {
         const r = try Rig.init(64, true);
@@ -4227,6 +4373,7 @@ test "a journal superblock that moves the tail past what was not written in plac
             var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
             std.mem.writeInt(u32, js[0x18..0x1C], j.seq, .big);
             std.mem.writeInt(u32, js[0x1C..0x20], j.head, .big);
+            image.sealJournal(&js);
             r.write(&obs, image.journal_block, &js);
             j.start = j.head;
         }
@@ -4256,6 +4403,7 @@ test "a journal superblock that goes back is a gap, and the names come back" {
     const true_js = r.disk[image.journal_block * block_size ..][0..block_size].*;
     var js = true_js;
     std.mem.writeInt(u32, js[0x18..0x1C], 4, .big);
+    image.sealJournal(&js);
     r.write(&obs, image.journal_block, &js);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
     // The kernel's own next superblock, and its next commit.
@@ -4715,6 +4863,7 @@ test "a block of the log that landed before it was looked up, and is told after,
     const js = r.disk[image.journal_block * block_size ..][0..block_size].*;
     var other = js;
     std.mem.writeInt(u32, other[0x1C..0x20], 9, .big);
+    image.sealJournal(&other);
     r.write(&obs, image.journal_block, &other);
     r.write(&obs, image.journal_block, &js);
     // It writes over the transaction's first block. The disk is read once that landed, and the
@@ -4894,6 +5043,7 @@ test "a journal superblock that moves the next sequence of a fresh log is a gap"
     defer obs.deinit();
     var jsb = r.disk[image.journal_block * block_size ..][0..block_size].*;
     std.mem.writeInt(u32, jsb[0x18..0x1C], 500, .big);
+    image.sealJournal(&jsb);
     r.write(&obs, image.journal_block, &jsb);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
 }

@@ -106,6 +106,13 @@ pub fn format(img: []u8, csum: bool) Error!void {
     putBe32(js, 0x1C, 0);
     putBe32(js, 0x28, if (csum) jbd2.incompat_csum_v3 | jbd2.incompat_revoke else jbd2.incompat_revoke);
     @memcpy(js[0x30..0x40], "ravine-test-uuid");
+    sealJournal(js);
+}
+
+/// The journal's superblock with the checksum the kernel gives it, when the journal keeps them.
+pub fn sealJournal(js: *[block_size]u8) void {
+    if (std.mem.readInt(u32, js[0x28..0x2C], .big) & (jbd2.incompat_csum_v2 | jbd2.incompat_csum_v3) != 0)
+        meta_csum.sealJournalSuper(js[0..1024]);
 }
 
 pub fn setBlockUsed(img: []u8, b: u64, used: bool) void {
@@ -318,6 +325,7 @@ pub fn placeJournal(img: []u8, csum: bool, start: u64, len: u16, maxlen: u32) Er
     js.* = old;
     putBe32(js, 0x10, maxlen);
     putBe32(js, 0x28, if (csum) jbd2.incompat_csum_v3 | jbd2.incompat_revoke else jbd2.incompat_revoke);
+    sealJournal(js);
 }
 
 /// The journal as the guest writes it, at any place and of any length: a transaction takes any
@@ -349,6 +357,7 @@ pub const Journal = struct {
         const js = self.at(disk, 0);
         putBe32(js, 0x18, self.seq);
         putBe32(js, 0x1C, self.start);
+        sealJournal(js);
         try touched.append(gpa, self.base);
     }
 
@@ -443,6 +452,7 @@ pub const Journal = struct {
         const js = self.at(disk, 0);
         putBe32(js, 0x18, self.seq);
         putBe32(js, 0x1C, 0);
+        sealJournal(js);
         try touched.append(gpa, self.base);
         self.start = 0;
     }

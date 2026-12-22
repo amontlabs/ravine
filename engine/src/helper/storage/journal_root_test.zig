@@ -377,6 +377,7 @@ const World = struct {
         w.j.start = if (w.txns.items.len > 0) w.txns.items[0].start else 0;
         std.mem.writeInt(u32, js[0x18..0x1C], if (w.txns.items.len > 0) w.txns.items[0].seq else w.j.seq, .big);
         std.mem.writeInt(u32, js[0x1C..0x20], w.j.start, .big);
+        image.sealJournal(js);
         try w.put(journal, js);
     }
 
@@ -432,6 +433,7 @@ const World = struct {
             const js = w.own.of(journal);
             std.mem.writeInt(u32, js[0x18..0x1C], w.j.seq, .big);
             std.mem.writeInt(u32, js[0x1C..0x20], 0, .big);
+            image.sealJournal(js);
             try w.put(journal, js);
         }
         w.busy = w.rand.boolean();
@@ -466,6 +468,7 @@ const World = struct {
                     .{ .start = pos, .seq = w.j.seq -% 2 +% rand.uintLessThan(u32, 4) };
                 std.mem.writeInt(u32, spare[0x18..0x1C], t.seq, .big);
                 std.mem.writeInt(u32, spare[0x1C..0x20], if (rand.uintLessThan(u8, 4) == 0) 0 else t.start, .big);
+                image.sealJournal(spare);
                 try w.put(journal, spare);
             },
             // A transaction of its own, whole and sealed, where the next one goes or anywhere.
