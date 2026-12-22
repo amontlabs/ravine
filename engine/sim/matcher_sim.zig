@@ -30,7 +30,58 @@ const sim_args = @import("args.zig");
 const sim_threads = @import("threads.zig");
 
 const T = matcher.types;
-const Planted = matcher.Planted;
+
+/// A fault planted on purpose: in the matcher (`matcher.Planted`), or in the engine's side of the
+/// world, which writes the record and cuts its receipts. Each law has one of its own.
+pub const Planted = enum {
+    none,
+    window_at_line,
+    one_count_across_restore,
+    opinion_before_drain,
+    smear_onto_latest_run,
+    gap_reaches_everything,
+    report_settled_at_once,
+    opinion_given_twice,
+    last_fact_waits,
+    nothing_is_sure,
+    /// A receipt is cut by the place of its lines, as the trial's first planted fault: it holds the
+    /// branch a restore left.
+    receipt_by_place,
+    /// The gap a restart writes takes the place of the last line.
+    gap_over_last_line,
+    /// A fact lands before the last checkpoint's line, not at the end.
+    fact_before_checkpoint_line,
+    /// A checkpoint's line waits for every fact in flight, those of acts after its moment too,
+    /// which wait for the line.
+    line_waits_for_later_acts,
+
+    fn ofMatcher(comptime p: Planted) matcher.Planted {
+        return switch (p) {
+            .none, .receipt_by_place, .gap_over_last_line, .fact_before_checkpoint_line, .line_waits_for_later_acts => .none,
+            .window_at_line => .window_at_line,
+            .one_count_across_restore => .one_count_across_restore,
+            .opinion_before_drain => .opinion_before_drain,
+            .smear_onto_latest_run => .smear_onto_latest_run,
+            .gap_reaches_everything => .gap_reaches_everything,
+            .report_settled_at_once => .report_settled_at_once,
+            .opinion_given_twice => .opinion_given_twice,
+            .last_fact_waits => .last_fact_waits,
+            .nothing_is_sure => .nothing_is_sure,
+        };
+    }
+
+    /// The one law looked at, for a fault another law always sees first: an act not its run's with
+    /// no fault breaks `honest_exact` as its opinion comes, before `attributed_if_no_fault` is asked
+    /// at the end, and a receipt that changed no longer holds the acts on its way (`books_balance`)
+    /// before `receipts_stable` compares it.
+    fn watched(p: Planted) ?Law {
+        return switch (p) {
+            .nothing_is_sure => .attributed_if_no_fault,
+            .fact_before_checkpoint_line => .receipts_stable,
+            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts => null,
+        };
+    }
+};
 const Count = T.Count;
 const Number = T.Number;
 
@@ -71,6 +122,15 @@ pub fn catchers(p: Planted) []const Law {
         .one_count_across_restore => &.{ .epistemic_separation, .innocent_not_framed, .honest_attributed },
         .opinion_before_drain => &.{.epistemic_separation},
         .smear_onto_latest_run => &.{ .epistemic_separation, .innocent_not_framed },
+        .gap_reaches_everything => &.{.honest_exact},
+        .report_settled_at_once => &.{.opinions_timeless},
+        .opinion_given_twice => &.{.opinions_final},
+        .last_fact_waits => &.{.all_matched},
+        .nothing_is_sure => &.{.attributed_if_no_fault},
+        .receipt_by_place => &.{.books_balance},
+        .gap_over_last_line => &.{.append_only},
+        .fact_before_checkpoint_line => &.{.receipts_stable},
+        .line_waits_for_later_acts => &.{.ops_finish},
     };
 }
 
@@ -292,9 +352,9 @@ pub const Coverage = struct {
 pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
     return struct {
         const Self = @This();
-        const M = matcher.MatcherSized(planted, size);
+        const M = matcher.MatcherSized(planted.ofMatcher(), size);
         /// A twin with room for every history, which lets nothing go.
-        const Once = matcher.MatcherOf(planted);
+        const Once = matcher.MatcherOf(planted.ofMatcher());
         const is_tight = size.reports < roomy.reports;
 
         m: *M,
@@ -533,7 +593,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .decide => self.up,
                 .cp_moment => self.up and self.op == .none and self.cp_len < max_cps,
                 .cp_line => switch (self.op) {
-                    .cp => |c| self.up and self.flushedBefore(self.cps[c].acts),
+                    .cp => |c| self.up and if (planted == .line_waits_for_later_acts) self.flushed() else self.flushedBefore(self.cps[c].acts),
                     .none, .restore => false,
                 },
                 .restore_begin => |t| self.up and self.op == .none and self.restores < self.opts.max_restores and
@@ -763,6 +823,14 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             act.fact = self.given_len;
             std.debug.assert(is_tight or index == self.given_len);
             self.given_len += 1;
+            if (planted == .fact_before_checkpoint_line and self.rec[self.rec_len - 1] == .cp) {
+                self.append(self.rec[self.rec_len - 1]);
+                self.rec[self.rec_len - 2] = .{ .fact = a };
+                for (self.cps[0..self.cp_len]) |*c| if (c.taken_line) |*t| if (t.* == self.rec_len - 2) {
+                    t.* += 1;
+                };
+                return;
+            }
             self.append(.{ .fact = a });
         }
 
@@ -961,7 +1029,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 },
                 .restart => {
                     self.up = true;
-                    if (self.lostf_len > 0) self.append(.gap);
+                    if (self.lostf_len > 0) {
+                        if (planted == .gap_over_last_line) self.rec_len -= 1;
+                        self.append(.gap);
+                    }
                     try self.helper();
                 },
             }
@@ -1029,6 +1100,17 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             };
         }
 
+        /// The checkpoint whose line was written last before checkpoint `c`'s.
+        fn takenBefore(self: *const Self, c: u8) ?u8 {
+            const line = self.cps[c].taken_line orelse return null;
+            var last: ?u8 = null;
+            for (self.cps[0..self.cp_len], 0..) |*x, i| {
+                const at = x.taken_line orelse continue;
+                if (at < line and (last == null or at > self.cps[last.?].taken_line.?)) last = @intCast(i);
+            }
+            return last;
+        }
+
         /// The receipt from `from` to `to`, by the parents checkpoint lines name.
         fn receipt(self: *const Self, from: u8, to: u8, lines: *u32) ActSet {
             var set: ActSet = .empty;
@@ -1037,9 +1119,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             while (cur) |c| : (hops += 1) {
                 if (c == from or hops > max_cps) break;
                 self.segment(c, &set, lines);
-                cur = self.cps[c].par;
+                cur = if (planted == .receipt_by_place) self.takenBefore(c) else self.cps[c].par;
             }
             return set;
+        }
+
+        /// A violation of the law looked at, or of any when the fault is not one others see first.
+        fn seen(v: Violation) ?Violation {
+            const only = comptime planted.watched();
+            return if (only == null or v.law == only.?) v else null;
         }
 
         /// Checks every safety and step law, then remembers what it saw for the next step.
@@ -1049,29 +1137,29 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             var in_rec: ActSet = .empty;
             for (self.rec[0..self.rec_len]) |l| switch (l) {
                 .fact => |a| {
-                    if (a >= self.act_len) return fail(.epistemic_separation, step, "a fact of no act", .{});
-                    if (in_rec.isSet(a)) return fail(.epistemic_separation, step, "act {d} has two facts", .{a});
+                    if (a >= self.act_len) if (seen(fail(.epistemic_separation, step, "a fact of no act", .{}))) |v| return v;
+                    if (in_rec.isSet(a)) if (seen(fail(.epistemic_separation, step, "act {d} has two facts", .{a}))) |v| return v;
                     in_rec.set(a);
                 },
                 .add, .cp, .gap => {},
             };
-            if (self.wrong) |v| return v;
+            if (self.wrong) |w| if (seen(w)) |v| return v;
             for (0..self.act_len) |ii| {
                 const a: u8 = @intCast(ii);
                 const act = &self.acts[a];
                 const o = self.opinionOfAct(a) orelse continue;
                 if (act.kind == .meta and !o.eql(.{ .unattributed = .gap }))
-                    return fail(.epistemic_separation, step, "act {d}, a raw write of an inode block, shown as {any}, not a gap", .{ a, o });
+                    if (seen(fail(.epistemic_separation, step, "act {d}, a raw write of an inode block, shown as {any}, not a gap", .{ a, o }))) |v| return v;
                 if (act.lost and !o.eql(.{ .unattributed = .gap }))
-                    return fail(.epistemic_separation, step, "act {d}'s report was lost and it is shown as {any}, not a gap", .{ a, o });
-                if (!self.sound(a, o)) return fail(.epistemic_separation, step, "act {d} of run {d} shown as {any} with no report of that run about it", .{ a, act.run, o });
+                    if (seen(fail(.epistemic_separation, step, "act {d}'s report was lost and it is shown as {any}, not a gap", .{ a, o }))) |v| return v;
+                if (!self.sound(a, o)) if (seen(fail(.epistemic_separation, step, "act {d} of run {d} shown as {any} with no report of that run about it", .{ a, act.run, o }))) |v| return v;
                 if (o.eql(.{ .unattributed = .no_report }) and !act.hidden)
-                    return fail(.epistemic_separation, step, "act {d} of run {d}, made in the open, shown as no report", .{ a, act.run });
+                    if (seen(fail(.epistemic_separation, step, "act {d} of run {d}, made in the open, shown as no report", .{ a, act.run }))) |v| return v;
             }
             // A fact, once in the matcher, never changes: read in the twin, which keeps them all.
             for (self.seen_facts[0..self.seen_fact_len], self.once.factsSlice()[0..self.seen_fact_len], 0..) |*f, *g, i| {
                 if (f.line != g.line or f.count != g.count or f.mark != g.mark or f.commit != g.commit or !std.meta.eql(f.body, g.body))
-                    return fail(.epistemic_separation, step, "fact {d} changed", .{i});
+                    if (seen(fail(.epistemic_separation, step, "fact {d} changed", .{i}))) |v| return v;
             }
             // HonestAttributed, HonestExact, InnocentNotFramed.
             for (0..self.act_len) |ii| {
@@ -1082,12 +1170,12 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     // A touched process's acts are unverified, never its run's.
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
-                        return fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o });
+                        if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                     if (!is_tight and !self.gapIn(a) and !o.eql(own))
-                        return fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o });
+                        if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
                 if (act.run == run_b and o.eql(.{ .matched = run_a }))
-                    return fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a});
+                    if (seen(fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a}))) |v| return v;
             }
             // BooksBalance and ReceiptsStable, for every checkpoint and every one it leads from.
             for (0..self.cp_len) |tt| {
@@ -1099,37 +1187,40 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (hops > max_cps) break;
                     var lines: u32 = 0;
                     const facts = self.receipt(f, to, &lines);
-                    if (lines != facts.count()) return fail(.books_balance, step, "a fact twice in the receipt from {d} to {d}", .{ f, to });
+                    if (lines != facts.count()) if (seen(fail(.books_balance, step, "a fact twice in the receipt from {d} to {d}", .{ f, to }))) |v| return v;
                     var want = self.cps[to].hist;
                     var gone = self.cps[f].hist;
                     gone.toggleAll();
                     want.setIntersection(gone);
-                    if (!facts.eql(want)) return fail(.books_balance, step, "the receipt from {d} to {d} holds other acts than those on the way", .{ f, to });
+                    if (!facts.eql(want)) if (seen(fail(.books_balance, step, "the receipt from {d} to {d} holds other acts than those on the way", .{ f, to }))) |v| return v;
                     var it = facts.iterator(.{});
                     while (it.next()) |ai| {
                         const a: u8 = @intCast(ai);
                         if (self.opinionOfAct(a)) |o| {
-                            if (!self.sound(a, o)) return fail(.books_balance, step, "act {d} in a receipt shown as {any} unsoundly", .{ a, o });
+                            if (!self.sound(a, o)) if (seen(fail(.books_balance, step, "act {d} in a receipt shown as {any} unsoundly", .{ a, o }))) |v| return v;
                         }
                     }
                     if (self.receipts[to][f]) |before| {
-                        if (!before.eql(facts)) return fail(.receipts_stable, step, "the receipt from {d} to {d} changed", .{ f, to });
+                        if (!before.eql(facts)) if (seen(fail(.receipts_stable, step, "the receipt from {d} to {d} changed", .{ f, to }))) |v| return v;
                     } else self.receipts[to][f] = facts;
                     from = self.cps[f].par;
                 }
             }
             // AppendOnly.
-            if (self.rec_len < self.seen_rec_len) return fail(.append_only, step, "the record shrank", .{});
+            if (self.rec_len < self.seen_rec_len) if (seen(fail(.append_only, step, "the record shrank", .{}))) |v| return v;
             for (self.seen_rec[0..self.seen_rec_len], 0..) |l, i| {
-                if (!std.meta.eql(l, self.rec[i])) return fail(.append_only, step, "record line {d} changed", .{i});
+                if (!std.meta.eql(l, self.rec[i])) if (seen(fail(.append_only, step, "record line {d} changed", .{i}))) |v| return v;
             }
             // OpinionsFinal.
             for (0..self.act_len) |ii| {
                 const f = self.acts[ii].fact orelse continue;
                 const now = self.taken[f];
                 if (self.seen_opinions[f]) |was| {
-                    const still = now orelse return fail(.opinions_final, step, "fact {d}'s opinion went away", .{f});
-                    if (!still.eql(was)) return fail(.opinions_final, step, "fact {d}'s opinion changed", .{f});
+                    const still = now orelse {
+                        if (seen(fail(.opinions_final, step, "fact {d}'s opinion went away", .{f}))) |v| return v;
+                        continue;
+                    };
+                    if (!still.eql(was)) if (seen(fail(.opinions_final, step, "fact {d}'s opinion changed", .{f}))) |v| return v;
                 }
                 self.seen_opinions[f] = now;
             }
@@ -1459,11 +1550,24 @@ pub fn script(p: Planted) []const Action {
         // B hides a write; A's next report fills the ring and the one after is lost; B's fact,
         // with the gap in its window, is given to the run of the latest report.
         .smear_onto_latest_run => &.{ b_hidden, a_file, a_file, .emit_fact, .drain, .decide },
+        // A report is lost, then a checkpoint, then A writes: the gap is before its window.
+        .gap_reaches_everything => &.{ a_file, a_net, .drain, .emit_fact, .emit_net, .cp_moment, .cp_line, a_file, .drain, .emit_fact, .decide },
+        // A's report is looked at before its fact lands.
+        .report_settled_at_once => &.{ a_file, .drain, .decide, .emit_fact, .decide },
+        .opinion_given_twice => &.{ a_file, .drain, .emit_fact, .decide, .decide },
+        .last_fact_waits, .nothing_is_sure => &.{ a_file, .drain, .emit_fact, .decide },
+        // A writes after checkpoint 0; a restore to it saves 1 and goes back; checkpoint 2 then
+        // follows 0, and not 1.
+        .receipt_by_place => &.{ .cp_moment, .cp_line, a_file, .drain, .emit_fact, .{ .restore_begin = 0 }, .restore_save, .restore_commit, .cp_moment, .cp_line },
+        // The recorder has A's first file when it crashes with the second in flight.
+        .gap_over_last_line => &.{ a_file, .drain, .emit_fact, a_file, .crash, .restart },
+        .fact_before_checkpoint_line => &.{ .cp_moment, .cp_line, .cp_moment, .cp_line, a_file, .drain, .emit_fact },
+        .line_waits_for_later_acts => &.{ .cp_moment, a_file, .drain },
     };
 }
 
 pub fn runScript(comptime planted: Planted, gpa: std.mem.Allocator) !?Violation {
-    const w = try World(planted, roomy).init(gpa, .{ .ring = 1 });
+    const w = try World(planted, roomy).init(gpa, if (planted == .nothing_is_sure) .{ .ring = max_ring, .no_fault = true } else .{ .ring = 1 });
     defer w.deinit(gpa);
     return w.runScript(script(planted));
 }

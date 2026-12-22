@@ -124,6 +124,16 @@ pub const Planted = enum {
     opinion_before_drain,
     /// A fact with no report and a gap in its window is given to the run of the latest report.
     smear_onto_latest_run,
+    /// A gap reaches every fact of its count, in its window or not.
+    gap_reaches_everything,
+    /// A report no fact accounts for when it is first looked at has no opinion for good.
+    report_settled_at_once,
+    /// The last opinion taken is given again.
+    opinion_given_twice,
+    /// The last fact waits for one more.
+    last_fact_waits,
+    /// Every fact is a gap.
+    nothing_is_sure,
 };
 
 /// The tables whose size a history can reach: `matcher-sim` runs the matcher with small ones too.
@@ -1219,7 +1229,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.joinLeftOut();
             var n: u32 = 0;
             var ready: ?struct { count: Count, upto: Tid } = null;
-            while (self.decided < self.fact_len) {
+            while (self.decided + @intFromBool(planted == .last_fact_waits) < self.fact_len) {
                 const i = self.decided;
                 const f = &self.facts[i];
                 if (planted != .opinion_before_drain and !try self.counts.drainedPast(f.count, f.mark)) break;
@@ -1312,7 +1322,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const lo = try self.counts.windowStart(f.count, place, planted == .window_at_line);
             // A report from before the moment that accounts for the fact reaches the window back
             // to itself: a gap after it could hold another run's report of the same act.
-            const gap = sum.gap or self.counts.gapIn(f.count, lo, f.mark) or
+            const gap = sum.gap or planted == .nothing_is_sure or
+                self.counts.gapIn(f.count, if (planted == .gap_reaches_everything) 0 else lo, f.mark) or
                 (sum.lowest < lo and self.counts.gapIn(f.count, sum.lowest, lo));
             if (gap) {
                 if (planted == .smear_onto_latest_run and !sum.any) {
@@ -1888,7 +1899,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (!closed and self.tids[j] > ready[c].? and !self.counts.diskGapUpTo(c, self.tids[j])) break :blk null;
                         break :blk try self.settleName(j, ready[c].?, closed);
                     },
-                    .write => if (self.flags[j].accounted) .matched else if (closed) .{ .none = .count_closed } else null,
+                    .write => if (self.flags[j].accounted) .matched else if (closed or planted == .report_settled_at_once) .{ .none = .count_closed } else null,
                     .raw => if (self.flags[j].accounted) .matched else if (closed or self.isSpent(j)) .{ .none = .nothing_to_compare } else null,
                     .connection => if (self.flags[j].accounted) .matched else try self.settleConnection(j, closed),
                 };
@@ -2091,7 +2102,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// The opinions before `at` are where they are kept: they are never given again.
         pub fn took(self: *Self, at: Cursor) void {
-            self.taken_facts = at.fact;
+            self.taken_facts = at.fact - @intFromBool(planted == .opinion_given_twice and at.fact > 0);
             self.taken_lines = at.line;
             for (self.untaken_reports..at.report) |j| {
                 if (self.flags[j].settled) self.flags[j].taken = true;
