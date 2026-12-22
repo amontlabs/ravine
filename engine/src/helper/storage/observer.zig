@@ -1725,16 +1725,32 @@ test "a transaction that revokes more blocks than the cache holds is followed" {
     var obs = try r.observer(limits);
     defer obs.deinit();
     var jl: image.Journal = .{};
-    // A large tree removed: each block of names and extents it had is revoked.
+    // Two blocks the observer keeps a committed copy of, and one it keeps through the removal.
+    const kept = 47;
+    try jl.commit(r.logical, r.disk, &.{ 45, 46, kept }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    for ([_]u64{ 45, 46, kept }) |b| try testing.expect(obs.shadow_at.get(b) != null);
+    // A large tree removed: each block of names and extents it had is revoked. The two copied are
+    // named by the first revoke block and by the last.
     var freed: [3000]u32 = undefined;
     for (&freed, 0..) |*b, i| b.* = @intCast(1000 + i);
+    freed[0] = 45;
+    freed[freed.len - 1] = 46;
     try jl.revoke(r.disk, &freed, &r.touched, testing.allocator);
     try r.makeFile(11, "a", 30);
     try jl.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block, image.bbitmap_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
-    for (r.rec.events.items) |e| try testing.expect(e != .gap);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
     try testing.expectEqual(@as(usize, limits.journal_blocks), obs.jfree.items.len);
+    // The blocks freed hold a file's data next: written in place, that is no metadata astray, as
+    // it is for the block not revoked.
+    var data: Block = @splat(0x61);
+    obs.written(45, &data);
+    obs.written(46, &data);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    obs.written(kept, &data);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
 }
 
 test "an extent tree is read from the transaction that writes it, and every extent is said" {
