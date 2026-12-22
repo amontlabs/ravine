@@ -555,7 +555,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         // its own number for the build that wrote it, and nothing for this one; any other input
         // that changes nothing now is not the input that was written.
         if (!outputs.changed) {
-            if (!isReport(&body)) return error.LogDamaged;
+            if (!reportsOnWhatIsGivenOut(out, &body)) return error.LogDamaged;
             out.last_input = slot.input;
         }
         if (out.last_input != slot.input) return error.LogDamaged;
@@ -566,13 +566,33 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
     return result;
 }
 
-/// Whether `body` is what a driver reports: its answer to an effect, or what it saw unasked. What
-/// one tells the core that it holds already is for each build to say.
-fn isReport(body: *const input.Body) bool {
-    return switch (body.*) {
-        .driver, .observation => true,
-        .register, .request, .clock, .extension_part => false,
-    };
+/// Whether `body` is a driver's answer or what it saw unasked, of an operation, an effect, a
+/// computer, a helper, a port and a line `state` has given out. What one tells the core that it
+/// holds already is for each build to say; one of a number not given out yet was told to another
+/// state than this one, so the log and the state have parted.
+fn reportsOnWhatIsGivenOut(state: *const State, body: *const input.Body) bool {
+    switch (body.*) {
+        .driver => |*r| return ids.raw(r.op) < state.next.operation and ids.raw(r.effect) < state.next.effect,
+        .observation => |*o| switch (o.*) {
+            .port_finished => |ref| return ids.raw(ref.port) < state.next.port,
+            .yes_spent => |*y| return y.line < state.next_ask_line and helperGivenOut(state, y.computer, y.helper_gen),
+            .link_requested => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .computer_exited => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
+            .held => |*h| return helperGivenOut(state, h.computer, h.helper_gen),
+            .hold_ended => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
+            .helper_listening => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .listeners_seen => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+        },
+        .register, .request, .clock, .extension_part => return false,
+    }
+}
+
+/// Whether `state` has given out `computer`, and `gen` to a helper of it. A computer dropped
+/// since keeps no generations.
+fn helperGivenOut(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+    if (ids.raw(computer) >= state.next.computer) return false;
+    const at = state_mod.indexOf(&state.computer_marks, computer) orelse return true;
+    return gen <= state.computer_marks.items[at].last_helper_gen;
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot

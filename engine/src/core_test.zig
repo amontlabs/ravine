@@ -1042,6 +1042,46 @@ test "a report an older build logged and this one takes as nothing new replays, 
     try testing.expectError(error.LogDamaged, codec.replay(.none, back, save, log.view()));
 }
 
+test "a report that changes nothing is damage when it names what the state has not given out" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try codec.encodeState(h.state, 1, saved_buf);
+    const next = &h.state.next;
+    const no_computer = ids.make(ids.ComputerId, next.computer);
+    const last_op = ids.make(ids.OperationId, next.operation - 1);
+    const last_effect = ids.make(ids.EffectId, next.effect - 1);
+    const slot: codec.Slot = .{ .input = h.state.last_input + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 };
+
+    const Told = struct { body: input.Body, given_out: bool };
+    for (&[_]Told{
+        .{ .body = .{ .driver = .{ .op = last_op, .effect = last_effect, .outcome = .ok } }, .given_out = true },
+        .{ .body = .{ .driver = .{ .op = ids.make(ids.OperationId, next.operation), .effect = last_effect, .outcome = .ok } }, .given_out = false },
+        .{ .body = .{ .driver = .{ .op = last_op, .effect = ids.make(ids.EffectId, next.effect), .outcome = .ok } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .held = (try heldOf(m.base, gen, 1, "api.example.com", 0, 1)).observation.held } }, .given_out = true },
+        .{ .body = .{ .observation = .{ .helper_listening = .{ .computer = no_computer, .helper_gen = 1 } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = gen + 1 } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen + 1, .fingerprint = @splat(1), .how = .limit } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = h.state.next_ask_line } } }, .given_out = false },
+        .{ .body = .{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, next.port) } } }, .given_out = false },
+    }) |*told| {
+        var bytes: [limits.log_slot_size]u8 = undefined;
+        const written = try codec.encodeSlot(slot, &told.body, &bytes);
+        const replayed = codec.replay(.none, back, save, &.{written});
+        if (told.given_out) {
+            try testing.expectEqual(@as(usize, 1), (try replayed).applied);
+            try testing.expectEqual(slot.input, back.last_input);
+        } else try testing.expectError(error.LogDamaged, replayed);
+    }
+}
+
 test "a slot or a state of another format is refused by name, and damage is never read as one" {
     var h = try Harness.init();
     defer h.deinit();
