@@ -922,8 +922,10 @@ pub const HelperDriver = struct {
             break :noted true;
         };
         // The engine's own thread comes here: it waits for no helper. What the monitor does not
-        // watch, the stop of the stale computer cuts.
+        // watch, the stop of the stale computer cuts, which the monitor starts: with nothing to
+        // watch it sleeps until it is woken.
         _ = self.cutWatched(n.computer);
+        self.wakeMonitor();
         if (!noted) {
             _ = self.stale_overflow.fetchAdd(1, .monotonic);
             self.killWatched(n.computer);

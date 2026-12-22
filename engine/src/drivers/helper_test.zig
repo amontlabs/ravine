@@ -3862,6 +3862,25 @@ test "a computer whose lease is behind is dropped while the monitor looks at it 
     }
 }
 
+test "a helper nothing watches is stopped at once when a narrowing reaches neither it nor its lease" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    // As after a stop that the engine before began, and that gave up.
+    b.computerRow(0).state = .stopping;
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.watching(1) == null);
+    // The monitor has nothing to watch, and sleeps.
+    sys.sleepMs(50);
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expect(stoppedWithin(&f, 3_000));
+}
+
 /// How many more connections the helper of computer 1 has room for, up to `want`: each is made, and
 /// closed once they are counted.
 fn roomLeft(b: *Bench, want: usize) !usize {
