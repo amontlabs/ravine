@@ -423,6 +423,14 @@ struct WindowKeyEventMonitor: NSViewRepresentable {
         return responder is NSText || responder is NSTextField
     }
 
+    /// The event, for whoever comes after; nil when `handle` took it, or when it is a repeat of a held
+    /// key that would act. AppKit can call this monitor before the one that drops those for the app.
+    @MainActor
+    static func take(_ event: NSEvent, in window: NSWindow, handle: @MainActor (NSEvent, NSWindow) -> Bool) -> NSEvent? {
+        if KeyRepeat.acts(KeyRepeat.Press(event), focus: KeyRepeat.focus(in: window)) { return nil }
+        return handle(event, window) ? nil : event
+    }
+
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView(frame: .zero)
         view.isActive = isEnabled
@@ -456,9 +464,9 @@ struct WindowKeyEventMonitor: NSViewRepresentable {
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, self.isActive, let window = self.window, window.isKeyWindow, event.window === window,
-                      self.handle?(event, window) == true
+                      let handle = self.handle
                 else { return event }
-                return nil
+                return WindowKeyEventMonitor.take(event, in: window, handle: handle)
             }
         }
 

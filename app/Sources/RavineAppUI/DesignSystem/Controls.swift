@@ -81,7 +81,8 @@ final class KeyboardFocusTracker {
 
     private init() {}
 
-    /// Starts watching events. The root view calls it as the window opens, so the first Tab of
+    /// Starts watching events, and drops every repeat of a held key that would act (`KeyRepeat`)
+    /// before a button, a field or a menu sees it. The app calls it as it starts, so the first Tab of
     /// a fresh window already counts; calling it again does nothing.
     func install() {
         guard monitor == nil else { return }
@@ -90,11 +91,13 @@ final class KeyboardFocusTracker {
         ) { event in
             // Only plain values leave the event: it is not Sendable.
             let (type, keyCode) = Self.values(of: event)
+            let press = type == .keyDown ? KeyRepeat.Press(event) : nil
             // A local monitor runs on the main thread, where AppKit delivers events.
-            MainActor.assumeIsolated {
+            let dropped = MainActor.assumeIsolated {
                 KeyboardFocusTracker.shared.note(type: type, keyCode: keyCode)
+                return press.map { KeyRepeat.acts($0, focus: KeyRepeat.focus(in: NSApp.window(withWindowNumber: $0.windowNumber))) } ?? false
             }
-            return event
+            return dropped ? nil : event
         }
     }
 
@@ -512,7 +515,7 @@ struct RavineTextField: View {
                     .tint(palette.ink)
                     .focused(focusBinding)
                     .onSubmit { onSubmit?() }
-                    .onKeyPress(.delete) {
+                    .onKeyPress(.delete, phases: .down) { _ in
                         guard text.isEmpty, let onDeleteWhenEmpty else { return .ignored }
                         onDeleteWhenEmpty()
                         return .handled

@@ -14,6 +14,53 @@ import Testing
             eventNumber: 0, clickCount: 1, pressure: 1)!
     }
 
+    /// A key held down acts once: what repeats is moving, and typing.
+    @Test func aHeldKeyMovesAndTypesButNeverActs() {
+        func press(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = [], held: Bool = true) -> KeyRepeat.Press {
+            KeyRepeat.Press(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+                characters: text, charactersIgnoringModifiers: text, isARepeat: held, keyCode: code)!)
+        }
+        let everywhere: [KeyRepeat.Focus] = [.nothing, .field, .text, .page]
+        // Command-Return answers, whatever has the focus; so do the shortcuts of the menus.
+        for (code, text) in [(36, "\r"), (76, "\u{3}"), (45, "n"), (12, "q"), (40, "k")] as [(UInt16, String)] {
+            for focus in everywhere {
+                #expect(KeyRepeat.acts(press(code, text, .command), focus: focus), "\(text) \(focus)")
+                #expect(!KeyRepeat.acts(press(code, text, .command, held: false), focus: focus), "pressed once")
+            }
+        }
+        // Return, Space and Escape press what has the focus; Return submits a field.
+        for focus in [KeyRepeat.Focus.nothing, .field] { #expect(KeyRepeat.acts(press(36, "\r"), focus: focus)) }
+        #expect(!KeyRepeat.acts(press(36, "\r"), focus: .text) && !KeyRepeat.acts(press(36, "\r"), focus: .page))
+        #expect(KeyRepeat.acts(press(49, " "), focus: .nothing) && !KeyRepeat.acts(press(49, " "), focus: .field))
+        #expect(KeyRepeat.acts(press(53, "\u{1B}"), focus: .nothing) && KeyRepeat.acts(press(53, "\u{1B}"), focus: .field))
+        // T takes a checkpoint, V verifies, Delete deletes: in a field they type.
+        for (code, text) in [(17, "t"), (9, "v"), (15, "r"), (51, "\u{7F}")] as [(UInt16, String)] {
+            #expect(KeyRepeat.acts(press(code, text), focus: .nothing))
+            #expect(!KeyRepeat.acts(press(code, text), focus: .field))
+        }
+        for code: UInt16 in [123, 124, 125, 126, 116, 121, 48] {
+            for focus in everywhere { #expect(!KeyRepeat.acts(press(code, ""), focus: focus)) }
+        }
+        for text in ["j", "k", "h", "l"] { #expect(!KeyRepeat.acts(press(38, text), focus: .nothing)) }
+        #expect(!KeyRepeat.acts(press(51, "\u{7F}", .command), focus: .field) && !KeyRepeat.acts(press(6, "z", .command), focus: .field))
+    }
+
+    /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.
+    @Test func aHeldCommandReturnReachesNoShortcut() {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 10, height: 10), styleMask: .titled, backing: .buffered, defer: true)
+        var handled = 0
+        func take(held: Bool, _ code: UInt16 = 36, _ modifiers: NSEvent.ModifierFlags = .command) -> NSEvent? {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+                characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: code)!
+            return WindowKeyEventMonitor.take(event, in: window) { _, _ in handled += 1; return true }
+        }
+        #expect(take(held: false) == nil && handled == 1)
+        #expect(take(held: true) == nil && handled == 1)
+        #expect(take(held: true, 125, []) == nil && handled == 2, "an arrow goes on moving")
+    }
+
     static func key(_ code: UInt16, _ text: String) -> NSEvent {
         NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,

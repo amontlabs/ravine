@@ -93,6 +93,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.applicationIconImage = RavineIconRenderer.appIconImage()
         NSApp.activate()
+        KeyboardFocusTracker.shared.install()
         fleet.start()
     }
 
