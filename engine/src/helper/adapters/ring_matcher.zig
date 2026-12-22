@@ -193,9 +193,6 @@ const Batch = struct {
     tid: Tid,
     from: usize,
     len: usize,
-    /// Additional `commit == 0` events absorbed by merging into `in_place` entries of this commit,
-    /// so `next_line` stays aligned with the lines emitted to `.disk_tap`.
-    merged: u64 = 0,
     /// The observer said the commit was applied: no more facts of it come.
     closed: bool = false,
 };
@@ -234,12 +231,15 @@ pub const Bridge = struct {
     stats: Stats = .{},
     seqs: Seqs = .{},
     facts: [facts_held]FileFact = undefined,
+    /// The record line of each fact held.
+    lines: [facts_held]u64 = undefined,
     fact_len: usize = 0,
     batches: [commits_held]Batch = undefined,
     batch_len: usize = 0,
     in_place: [in_place_held]FileFact = undefined,
+    /// The record line of each, the first of them for writes merged into one.
+    in_place_lines: [in_place_held]u64 = undefined,
     in_place_len: usize = 0,
-    in_place_merged: u64 = 0,
     /// A fact of data written in place was not kept: the next commit has a hole.
     in_place_lost: bool = false,
     /// The last commit the observer said was applied in this count.
@@ -248,7 +248,8 @@ pub const Bridge = struct {
     deliver_hold: ?Tid = null,
     /// The newest commit lost that the matcher was told of: delivered, as a gap.
     gap_through: ?Tid = null,
-    /// The record line of the next fact: facts take lines in the order `flushFacts` feeds them.
+    /// The record line the next event of the disk takes: a fact and a gap take one each, a commit
+    /// none. Whoever numbers the lines for the record sets it before an event whose line it knows.
     next_line: u64,
     /// The root disk the disk source reads: what a raw write must change to account for a fact.
     disk: Disk,
@@ -553,12 +554,17 @@ pub const Bridge = struct {
     // --- Facts of the disk.
 
     pub fn onDiskEvent(self: *Bridge, ev: observer.Event) void {
+        const line = self.next_line;
+        self.next_line += switch (ev) {
+            .fact, .gap => 1,
+            .commit => 0,
+        };
         switch (ev) {
             .fact => |f| {
                 self.stats.disk_facts += 1;
                 if (f.checksum_unchecked) self.stats.disk_unchecked += 1;
                 if (f.commit == 0) {
-                    if (self.mergeInPlace(f.fact)) return;
+                    if (self.mergeInPlace(f.fact, line)) return;
                     if (self.in_place_len == in_place_held) {
                         // Its commit is not known yet: the next one has a hole.
                         self.stats.disk_dropped += 1;
@@ -566,10 +572,11 @@ pub const Bridge = struct {
                         return;
                     }
                     self.in_place[self.in_place_len] = f.fact;
+                    self.in_place_lines[self.in_place_len] = line;
                     self.in_place_len += 1;
                     return;
                 }
-                self.hold(f.commit, f.fact);
+                self.hold(f.commit, f.fact, line);
             },
             .commit => |t| self.close(t),
             .gap => |g| {
@@ -628,7 +635,7 @@ pub const Bridge = struct {
         return &self.batches[self.batch_len - 1];
     }
 
-    fn hold(self: *Bridge, tid: Tid, fact: FileFact) void {
+    fn hold(self: *Bridge, tid: Tid, fact: FileFact, line: u64) void {
         const b = self.batchFor(tid) orelse {
             self.stats.disk_dropped += 1;
             return self.lostCommit(tid, false);
@@ -638,28 +645,30 @@ pub const Bridge = struct {
             return self.lostCommit(tid, false);
         }
         self.facts[self.fact_len] = fact;
+        self.lines[self.fact_len] = line;
         self.fact_len += 1;
         b.len += 1;
     }
 
     /// Merges an in-place file write into an existing `in_place` entry for the same file when at
     /// least one range is adjacent or overlapping and the compacted ranges fit in one `FileFact`.
-    fn mergeInPlace(self: *Bridge, fact: FileFact) bool {
+    fn mergeInPlace(self: *Bridge, fact: FileFact, line: u64) bool {
         const fk = inPlaceFile(&fact) orelse return false;
         var k = self.in_place_len;
         while (k > 0) {
             k -= 1;
             const dfk = inPlaceFile(&self.in_place[k]) orelse continue;
             if (!dfk.eql(fk) or !mergeFactRanges(&self.in_place[k], &fact)) continue;
-            self.in_place_merged += 1;
+            self.in_place_lines[k] = @min(self.in_place_lines[k], line);
             var idx = k;
             var j: usize = 0;
             while (j < self.in_place_len) {
                 if (j != idx) if (inPlaceFile(&self.in_place[j])) |ofk| {
                     if (fk.eql(ofk) and mergeFactRanges(&self.in_place[idx], &self.in_place[j])) {
+                        self.in_place_lines[idx] = @min(self.in_place_lines[idx], self.in_place_lines[j]);
                         std.mem.copyForwards(FileFact, self.in_place[j .. self.in_place_len - 1], self.in_place[j + 1 .. self.in_place_len]);
+                        std.mem.copyForwards(u64, self.in_place_lines[j .. self.in_place_len - 1], self.in_place_lines[j + 1 .. self.in_place_len]);
                         self.in_place_len -= 1;
-                        self.in_place_merged += 1;
                         if (j < idx) idx -= 1;
                         continue;
                     }
@@ -679,7 +688,6 @@ pub const Bridge = struct {
         const b = self.batchFor(tid) orelse {
             self.stats.disk_dropped += self.in_place_len;
             self.in_place_len = 0;
-            self.in_place_merged = 0;
             self.in_place_lost = false;
             return self.lostCommit(tid, true);
         };
@@ -688,12 +696,11 @@ pub const Bridge = struct {
             self.in_place_lost = true;
         } else {
             @memcpy(self.facts[self.fact_len..][0..self.in_place_len], self.in_place[0..self.in_place_len]);
+            @memcpy(self.lines[self.fact_len..][0..self.in_place_len], self.in_place_lines[0..self.in_place_len]);
             self.fact_len += self.in_place_len;
             b.len += self.in_place_len;
-            b.merged += self.in_place_merged;
         }
         self.in_place_len = 0;
-        self.in_place_merged = 0;
         b.closed = true;
         if (self.in_place_lost) {
             self.in_place_lost = false;
@@ -711,8 +718,12 @@ pub const Bridge = struct {
         while (done < self.batch_len and self.batches[done].closed) : (done += 1) {
             const b = self.batches[done];
             const facts = self.facts[b.from..][0..b.len];
-            if (self.m.commit(self.count, b.tid, self.next, self.next_line, facts)) |_| {
-                self.next_line += facts.len + b.merged;
+            const lines = self.lines[b.from..][0..b.len];
+            const first_line = if (lines.len > 0) lines[0] else self.next_line;
+            if (self.m.commit(self.count, b.tid, self.next, first_line, facts)) |_| {
+                // The matcher numbers a commit's facts one after the other; each has its own line,
+                // since a gap takes one between two and data written in place came before.
+                for (self.m.facts[self.m.fact_len - lines.len ..][0..lines.len], lines) |*f, line| f.line = line;
                 self.stats.disk_commits += 1;
             } else |err| switch (err) {
                 error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
@@ -726,6 +737,7 @@ pub const Bridge = struct {
         const kept_from = if (done < self.batch_len) self.batches[done].from else self.fact_len;
         const kept = self.fact_len - kept_from;
         std.mem.copyForwards(FileFact, self.facts[0..kept], self.facts[kept_from..self.fact_len]);
+        std.mem.copyForwards(u64, self.lines[0..kept], self.lines[kept_from..self.fact_len]);
         self.fact_len = kept;
         var i: usize = 0;
         while (done + i < self.batch_len) : (i += 1) {
@@ -786,7 +798,6 @@ pub const Bridge = struct {
         if (self.in_place_len > 0 or self.in_place_lost) {
             self.stats.disk_orphans += self.in_place_len;
             self.in_place_len = 0;
-            self.in_place_merged = 0;
             self.in_place_lost = false;
             self.lostCommit(self.nextCommit(), false);
         }

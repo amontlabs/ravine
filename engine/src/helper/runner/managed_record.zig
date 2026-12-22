@@ -585,32 +585,36 @@ pub const Link = struct {
         return true;
     }
 
-    /// One event of the journal's observer; `obs` names a fact's paths.
-    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) void {
-        {
+    /// One event of the journal's observer; `obs` names a fact's paths. Returns the number of the
+    /// line the event takes, or, for a commit, which takes none, the next one's.
+    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) u64 {
+        const line = blk: {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.disk_tap)];
+            const n = s.next_n;
             switch (ev) {
                 .fact => |f| {
                     const fields = fileChange(l.fields_buf, f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
                         s.skip(1);
-                        return;
+                        break :blk n;
                     };
                     s.put("file_change", fields);
                 },
                 .gap => |g| {
                     const fields = diskGap(l.fields_buf, g) orelse {
                         s.skip(1);
-                        return;
+                        break :blk n;
                     };
                     s.putAs("disk_gap", fields, .kept);
                 },
                 // A commit applied changes no line of its own.
-                .commit => return,
+                .commit => return n,
             }
-        }
+            break :blk n;
+        };
         l.notify();
+        return line;
     }
 
     /// Records a storage fault pause as a `disk_gap` fact so the immutable record shows why the

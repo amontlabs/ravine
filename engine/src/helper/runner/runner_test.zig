@@ -2497,6 +2497,28 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     try run.stop();
 }
 
+fn caseFactLineAfterFaultGap(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // The pause's own gap is the disk tap's first line, which the observer never gave.
+    run.r.hook.mutex.lock();
+    run.r.hook.paused_by_fault = true;
+    run.r.hook.mutex.unlock();
+    run.r.pauseOnFault();
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, changed(24, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    try testing.expectEqual(@as(u64, 2), m.facts[0].line);
+    try run.stop();
+}
+
 test "managed helper scenarios run concurrently across isolated fake machines" {
     const CaseFn = *const fn (usize) anyerror!void;
     const cases = [_]CaseFn{
@@ -2526,6 +2548,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         casePolicyTimedOutRetry,
         caseAttachTimedOutDetach,
         caseB20fPauseOnFault,
+        caseFactLineAfterFaultGap,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,

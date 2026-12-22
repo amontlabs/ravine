@@ -618,8 +618,9 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 4), facts.len);
-    for (facts, 0..) |f, i| {
-        try testing.expectEqual(@as(u64, 100 + i), f.line);
+    // Each fact keeps the line it was given as it came: the one written in place came first.
+    for (facts, [_]u64{ 101, 102, 100, 103 }) |f, line| {
+        try testing.expectEqual(line, f.line);
         try testing.expectEqual(@as(types.Number, 1), f.mark);
     }
     try testing.expectEqual(@as(types.Tid, 5), facts[2].body.file.commit);
@@ -1063,4 +1064,33 @@ test "a drain and a flush with nothing new never make the matcher look at its op
     r.b.flushFacts();
     try testing.expect(r.m.unsettled);
     try testing.expectEqual(@as(types.Tid, 5), (try r.m.counts.infoConst(0)).delivered);
+}
+
+test "a fact's line is the one it took on the disk tap, whatever took lines before it" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    // Line 100: a gap, which is a line of the tap like a fact.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 3, .ino = 9 } });
+    // Line 101 is written in place and joins commit 5 after line 102.
+    r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(ev(5, fileFact(.change, 11, 4)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    // Lines 103 to 1127 are facts of one commit, one more than the bridge holds.
+    for (0..rm.facts_held + 1) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.b.flushFacts();
+    r.b.onDiskEvent(ev(7, fileFact(.change, 12, 4)));
+    r.b.onDiskEvent(.{ .commit = 7 });
+    r.b.flushFacts();
+    const facts = r.m.factsSlice();
+    try testing.expectEqual(@as(usize, 2 + rm.facts_held + 1), facts.len);
+    try testing.expectEqual(types.FileOp.change, facts[0].body.file.fact.op);
+    try testing.expectEqual(@as(u64, 102), facts[0].line);
+    try testing.expectEqual(types.FileOp.write, facts[1].body.file.fact.op);
+    try testing.expectEqual(@as(u64, 101), facts[1].line);
+    try testing.expectEqual(@as(u64, 103), facts[2].line);
+    try testing.expectEqual(@as(u64, 103 + rm.facts_held + 1), facts[facts.len - 1].line);
 }

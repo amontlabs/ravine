@@ -394,7 +394,9 @@ pub const Runner = struct {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
-        if (r.link) |l| l.diskEvent(ev, r.obs);
+        // The link numbers the disk tap's lines, the pause's own gap among them: the matcher's fact
+        // names the line the link gave it.
+        if (r.link) |l| r.bridge.next_line = l.diskEvent(ev, r.obs);
         r.bridge.onDiskEvent(ev);
         switch (ev) {
             // libkrun ends the process when the guest powers off, and nothing of the helper runs
