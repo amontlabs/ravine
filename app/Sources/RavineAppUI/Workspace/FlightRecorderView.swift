@@ -104,7 +104,12 @@ enum WorkspaceRecordText {
     /// Fields that say most about a line, shown first and without their name.
     static let leadKeys = ["path", "host", "model", "provider", "tool", "name", "status", "state", "mode", "text", "message", "reason"]
 
+    /// The line in words, or its fields for a kind that has none.
     static func summary(_ line: RecordLine) -> String {
+        RecordLineWords.text(of: line) ?? fieldText(line)
+    }
+
+    private static func fieldText(_ line: RecordLine) -> String {
         var parts: [String] = []
         switch line.kind {
         case .event(let e): parts.append(e.rawValue.replacingOccurrences(of: "_", with: " "))
@@ -363,15 +368,15 @@ enum WorkbenchRecordFormatter {
             let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)
             return "\(text) unverified report"
         case .gap:
-            let src = f["source"]?.stringValue ?? ""
-            let why = f["why"]?.stringValue ?? ""
-            return "record gap \(src) \(why)".trimmingCharacters(in: .whitespaces)
+            return "record gap \(WorkspaceRecordText.summary(line))"
         case .unreadable:
             return "unreadable \(f["bytes"]?.stringValue ?? line.raw)"
         case .fact, .opinion:
             break
         }
         switch line.kind {
+        case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
+            return WorkspaceRecordText.summary(line) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
@@ -403,7 +408,7 @@ enum WorkbenchRecordFormatter {
         case .report:
             return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
         case .gap:
-            return "record gap \(f["source"]?.stringValue ?? "") \(f["why"]?.stringValue ?? "")"
+            return "record gap \(WorkspaceRecordText.summary(line))"
         }
     }
 
@@ -460,6 +465,11 @@ enum WorkbenchRecordFormatter {
         }
 
         switch line.kind {
+        case .modelCall where f["fact"] != nil:
+            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
+        case .toolCall where f["fact"] != nil:
+            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)

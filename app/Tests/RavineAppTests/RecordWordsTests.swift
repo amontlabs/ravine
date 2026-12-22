@@ -36,6 +36,111 @@ import Testing
             ["id": connection, "request": request, "side": side, "fact": fact], seq: seq, outside: "boundary")
     }
 
+    // MARK: Changes of a computer
+
+    @Test func aRuleIsSaidInWords() {
+        #expect(Self.words("rule_added", Self.rule([:])) == "Added a rule that holds for your answer api.example.com")
+        #expect(Self.words("rule_added", Self.rule(["action": "deny", "method": "GET", "path": "/v1"]))
+            == "Added a rule that denies GET /v1 on api.example.com")
+        #expect(Self.words("rule_added", Self.rule(["action": "allow", "host": "", "service": 11434]))
+            == "Added a rule that allows all calls of port 11434 on this Mac")
+        #expect(Self.words("rule_added", Self.rule(["action": "deny", "tool": ["kind": "any"]]))
+            == "Added a rule that denies every tool api.example.com runs itself")
+        #expect(Self.words("rule_removed", ["computer_id": 1, "id": "r1"]) == "Removed rule r1")
+        #expect(Self.words("ask_unlisted", ["computer_id": 1, "on": true]) == "Turned asking on unlisted hosts on")
+    }
+
+    /// No kind of line Ravine writes shows as names of fields and JSON.
+    @Test func noLineOfRavineShowsRaw() {
+        let ask: [String: Any] = [
+            "computer_id": 1, "fingerprint": String(repeating: "a", count: 64), "line": 1, "host": "api.example.com", "port": 0,
+            "method": "GET", "path": "/a", "body_sha256": NSNull(), "rule_version": 1, "status": "held", "answer": NSNull(),
+            "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 0,
+        ]
+        let engine: [(String, [String: Any])] = [
+            ("rule_added", Self.rule([:])), ("rule_removed", ["computer_id": 1, "id": "r1"]),
+            ("ask_unlisted", ["computer_id": 1, "on": false]), ("ask_line", ask),
+            ("ask_line_closed", ["computer_id": 1, "fingerprint": "aa", "line": 1, "revision": 2]),
+            ("secret_added", ["secret": 3, "name": "GH"]), ("secret_deleted", ["secret": 3]),
+            ("secret_host", ["secret": 3, "host": "api.github.com"]),
+            ("link_requested", ["id": 4, "computer_id": 1, "url": "https://x.example/", "callback_port": NSNull(), "requested_awake_ns": 5]),
+            ("port_state", ["port": 4, "state": "open", "computer_id": 1]),
+            ("port_granted", ["computer_id": 1, "first": 3000, "last": 3010]),
+            ("port_revoked", ["computer_id": 1, "first": 3000, "last": 3000]),
+            ("extension_row", ["computer_id": 1, "id": "anthropic", "digest": "ab", "enabled": true]),
+            ("extension_row_removed", ["computer_id": 1, "id": "anthropic"]),
+            ("listeners_changed", ["computer_id": 1, "rows": [["computer": 1, "port": 3000, "loopback_only": false, "passed": true]]]),
+            ("session_registered", ["session": 2]), ("session_evicted", ["session": 2]),
+            ("call_refused", ["session": 2, "number": 1, "code": "unknown_computer"]),
+        ]
+        let boundary: [(String, [String: Any])] = [
+            ("first_seen_host", ["host": "a.example"]),
+            ("lookup", ["name": "a.example", "type": 1, "answer": "forwarded"]),
+            ("lookup", ["name": "a.example", "type": 1, "answer": "denied", "rule": "r1", "reason": "no", "rule_version": 2]),
+            ("handshake_failed", ["id": 1, "host": "a.example", "side": "host", "why": "certificate-out-of-date", "detail": "x"]),
+            ("request_refused", ["why": "denied-by-rule", "rule": "r1", "rule_version": 1, "id": 1, "request": 1, "host": "a.example"]),
+            ("request_refused", ["why": "host-out-of-reach", "id": 1, "request": 1, "host": "a.example"]),
+            ("foreign_credential", ["place": "authorization", "id": 1, "request": 1, "host": "a.example"]),
+            ("secret_swapped", ["secret": "GH", "place": "header", "id": 1, "request": 1, "host": "a.example"]),
+            ("placeholder_seen", ["secret": "GH", "of": "", "where": "query", "header": "", "why": "not_a_declared_place", "id": 1, "request": 1, "host": "a.example"]),
+            ("placeholder_seen", ["where": "body", "more": 3, "id": 1, "request": 1, "host": "a.example"]),
+            ("request", ["method": "GET", "path": "/v1", "path_bytes": 3, "swaps": 0, "format": "", "decision": "allow", "rule": "", "rule_version": 1, "id": 1, "request": 1, "host": "a.example"]),
+            ("reply_refused", ["why": "bad-status-line", "id": 1, "request": 1, "host": "a.example"]),
+            ("request_body_not_read", ["why": "coding", "coding": "br", "id": 1, "request": 1, "host": "a.example"]),
+            ("reply_cut", ["id": 1, "call": 1, "port": 11434, "why": "grant-revoked"]),
+            ("secret_removed", ["secret": "GH", "from": "body", "form": "plain", "at": 3, "bytes": 20, "id": 1, "request": 1, "host": "a.example"]),
+            ("reply", ["status": 200, "coding": "identity", "body": "length", "id": 1, "request": 1, "host": "a.example"]),
+            ("reply_rewritten", ["why": "value-in-a-compressed-reply", "length_was": 10, "length_is": 9, "id": 1, "request": 1, "host": "a.example"]),
+            ("websocket", ["sent_not_read": 0, "received_not_read": 2, "id": 1, "request": 1, "host": "a.example"]),
+            ("held", ["host": "a.example", "port": 0, "method": "GET", "path": "/a", "body_sha256": "aa", "fingerprint": "bb", "rule_version": 1]),
+            ("held", ["host": "a.example", "port": 5432, "method": "", "path": "", "fingerprint": "bb", "rule_version": 1]),
+            ("hold_ended", ["id": 1, "how": "limit", "fingerprint": "bb"]), ("yes_spent", ["fingerprint": "bb", "line": 1]),
+            ("host_reconnected", ["id": 1, "host": "a.example"]),
+        ]
+        let recorder: [(String, [String: Any])] = [
+            ("mark", ["mark": "count_open", "count": ["id": 5, "source": ["outside": "disk_tap"]], "process": 1, "source_version": 1]),
+            ("mark", ["mark": "count_end", "count": ["id": 5, "n": 1200]]),
+            ("gap", ["count": ["id": 5], "first": 3, "missing": 12]), ("gap", ["count": ["id": 5], "after": 3, "missing": NSNull(), "cause": "source_died"]),
+            ("silence", ["count": ["id": 5], "after": 3]),
+            ("disk_gap", ["reason": "table_full", "block": 0, "commit": 0, "ino": 0]),
+            ("caller", ["session": 2, "caller_known": true, "pid": 3, "path": "/usr/local/bin/ravine", "signing": "adhoc", "identifier": NSNull(), "team_id": NSNull(), "signature_valid": true]),
+            ("keychain_store", ["store": "memory", "why": "the engine's memory alone, lost when it stops"]),
+        ]
+        let all = engine.map { ($0, nil as String?) } + boundary.map { ($0, "boundary") } + recorder.map { ($0, "recorder") }
+        for ((kind, fields), outside) in all {
+            let text = Self.words(kind, fields, outside: outside)
+            #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  "), "\(kind): \(text)")
+        }
+    }
+
+    @Test func aMissingStretchIsCounted() {
+        let gap = PresentedRecordLine(Self.line("gap", ["count": ["id": 5], "first": 3, "missing": 12], outside: "recorder"))
+        #expect(WorkspaceRecordText.summary(gap.line) == "12 lines missing from the record")
+        #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what the search reads")
+    }
+
+    // MARK: Model calls
+
+    @MainActor
+    static func shown(_ line: RecordLine) -> String {
+        let font = NSFont.systemFont(ofSize: 12)
+        return WorkbenchRecordFormatter.attributedSummary(
+            PresentedRecordLine(line), sans: font, sansMedium: font, sansItalic: font, mono: font, palette: Palette(scheme: .dark)
+        ).string
+    }
+
+    @MainActor
+    @Test func aFactOfAModelCallIsSaidInWords() {
+        #expect(Self.shown(Self.call("model_asked=claude-sonnet-5-6", seq: 1, side: "request")) == "claude-sonnet-5-6 · request 1")
+        #expect(Self.shown(Self.call("tokens.cache_read=800", seq: 1)) == "800 cache read tokens · request 1")
+        #expect(Self.shown(Self.call("stop=end_turn", seq: 1)) == "stop: end_turn · request 1")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file", seq: 1)) == "read file")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=provider kind=server_tool_use id=s1 name=web_search", seq: 1))
+            == "web_search, run by the provider")
+        #expect(Self.shown(Self.call("tool_declared index=0 runs=program kind= name=bash", seq: 1, side: "request"))
+            == "offers bash · request 1")
+    }
+
     // MARK: Tools
 
     /// The name of a tool is the engine's: its last field, the whole rest, without the mark that
