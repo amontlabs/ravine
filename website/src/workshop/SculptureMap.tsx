@@ -603,7 +603,7 @@ export function SculptureMap({
     let spotAmt = 0;
     let spotX = DESKTOP_GEO.w / 2;
     let spotY = DESKTOP_GEO.h / 2;
-    const opticsMoats = [
+    const moats = [
       { x: 0, y: 0, r: 0, a: 1 },
       { x: 0, y: 0, r: 0, a: 1 },
       { x: 0, y: 0, r: 0, a: 1 },
@@ -949,12 +949,11 @@ export function SculptureMap({
         }
         ctx.setTransform(scale, 0, 0, scale, offX, offY);
 
-        const moats = [
-          { x: vm.x, y: vm.y, r: g.collarR + (g.compact ? 12 : 18) },
-          { x: g.ext.x, y: g.ext.y, r: g.ext.R + (g.compact ? 11 : 15) },
-          { x: g.core.x, y: g.core.y, r: g.core.R + (g.compact ? 14 : 20) },
-          { x: g.fork.x, y: g.fork.y, r: g.fork.R + (g.compact ? 10 : 13) },
-        ];
+        // Where the field is held clear around each vessel: here on the 2D canvas, then in the chamber.
+        moats[0].x = vm.x; moats[0].y = vm.y; moats[0].r = g.collarR + (g.compact ? 12 : 18);
+        moats[1].x = g.ext.x; moats[1].y = g.ext.y; moats[1].r = g.ext.R + (g.compact ? 11 : 15);
+        moats[2].x = g.core.x; moats[2].y = g.core.y; moats[2].r = g.core.R + (g.compact ? 14 : 20);
+        moats[3].x = g.fork.x; moats[3].y = g.fork.y; moats[3].r = g.fork.R + (g.compact ? 10 : 13);
         ctx.save();
         ctx.globalCompositeOperation = 'destination-out';
         ctx.fillStyle = '#000';
@@ -1400,17 +1399,12 @@ export function SculptureMap({
           offX: (bw - g.w * scale) / 2,
           offY: (bh - g.h * scale) / 2,
         });
-        const vm = g.vm;
-        opticsMoats[0].x = vm.x; opticsMoats[0].y = vm.y; opticsMoats[0].r = g.collarR + (g.compact ? 12 : 18);
-        opticsMoats[1].x = g.ext.x; opticsMoats[1].y = g.ext.y; opticsMoats[1].r = g.ext.R + (g.compact ? 11 : 15);
-        opticsMoats[2].x = g.core.x; opticsMoats[2].y = g.core.y; opticsMoats[2].r = g.core.R + (g.compact ? 14 : 20);
-        opticsMoats[3].x = g.fork.x; opticsMoats[3].y = g.fork.y; opticsMoats[3].r = g.fork.R + (g.compact ? 10 : 13);
         optics.render({
           time: now,
           depth: 1,
           dust: 0.55,
           field: { cx: g.w / 2, cy: g.h / 2, pitch: g.pitch, rx: g.w * 0.5, ry: g.h * 0.54, alpha: 0.92, dot: 1.4 },
-          moats: opticsMoats,
+          moats,
           pointer: ptr.presence > 0.002 ? { x: ptr.x, y: ptr.y, presence: ptr.presence, focus: 0 } : null,
           tiltX,
           tiltY,
@@ -1425,16 +1419,18 @@ export function SculptureMap({
       }
     };
 
+    const stopLoop = () => {
+      if (!rafId) return;
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    };
     const scheduleSingle = () => {
       if (!shouldRun() || rafId) return;
       rafId = requestAnimationFrame(renderFrame);
     };
     const syncRunState = () => {
       if (!shouldRun()) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
+        stopLoop();
         return;
       }
       lastT = null;
@@ -1550,10 +1546,7 @@ export function SculptureMap({
       rebuildField = true;
       lastT = null;
       cancelColdOptics();
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
+      stopLoop();
       // Attach an already-compiled optical chamber synchronously so frame 0 paints complete 3D optics.
       if (!reducedMotion && !optics && opticsAllowed(false)) {
         const warm = acquireOpticsSync(stage, canvas, 'ws-map-optics', onOpticsLost);
@@ -1575,10 +1568,7 @@ export function SculptureMap({
       if (next === isActive) return;
       isActive = next;
       if (!next) {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
+        stopLoop();
         resetSmoothedPointer(pointer);
         if (canvasHit !== null) {
           canvasHit = null;
