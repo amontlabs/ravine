@@ -291,77 +291,50 @@ pub fn syncHost(
     key_line: []const u8,
 ) error{OutOfMemory}!HostSyncResult {
     var words: [6][]const u8 = undefined;
-    var cert_signed = false;
-    const auth_text: []u8 = switch (try signKeyOnHost(gpa, opts, real_data, h, key_line)) {
-        .signed => blk: {
-            cert_signed = true;
-            break :blk try gpa.dupe(u8, "Signed SSH key with server CA.\n");
-        },
+    // What the host said of the key: handed to the caller with a sync that is done.
+    var auth_text: ?[]u8 = null;
+    defer if (auth_text) |text| gpa.free(text);
+    const signing = try signKeyOnHost(gpa, opts, real_data, h, key_line);
+    switch (signing) {
+        .signed => auth_text = try gpa.dupe(u8, "Signed SSH key with server CA.\n"),
         .spawn_failed => return .spawn_failed,
         .unreachable_host => return .unreachable_host,
         .refused => return .authorize_failed,
         .write_failed => return .write_failed,
-        .unsupported => blk: {
-            const auth_said = try runOn(gpa, opts, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096) orelse {
-                return .spawn_failed;
-            };
-            errdefer gpa.free(auth_said.text);
-            switch (wentOf(&auth_said)) {
-                .done => {
-                    fleet.removeCert(real_data, h.name) catch |err| switch (err) {
-                        error.BadHost, error.WriteFailed, error.NameTooLong => {
-                            gpa.free(auth_said.text);
-                            return .write_failed;
-                        },
-                    };
-                    break :blk auth_said.text;
-                },
-                .unreachable_host => {
-                    gpa.free(auth_said.text);
-                    return .unreachable_host;
-                },
-                .failed => {
-                    gpa.free(auth_said.text);
-                    return .authorize_failed;
-                },
+        .unsupported => {
+            const said = try runOn(gpa, opts, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096) orelse return .spawn_failed;
+            auth_text = said.text;
+            switch (wentOf(&said)) {
+                .done => {},
+                .unreachable_host => return .unreachable_host,
+                .failed => return .authorize_failed,
             }
-        },
-    };
-    errdefer gpa.free(auth_text);
-
-    const entries_said = try runOn(gpa, opts, h, commandOn(&words, h, &.{"ssh-entries"}), "", fleet.listing_max) orelse {
-        gpa.free(auth_text);
-        return .spawn_failed;
-    };
-    defer gpa.free(entries_said.text);
-    switch (wentOf(&entries_said)) {
-        .done => {},
-        .unreachable_host => {
-            gpa.free(auth_text);
-            return .unreachable_host;
-        },
-        .failed => {
-            gpa.free(auth_text);
-            return .entries_failed;
+            fleet.removeCert(real_data, h.name) catch |err| switch (err) {
+                error.BadHost, error.WriteFailed, error.NameTooLong => return .write_failed,
+            };
         },
     }
-    const kept = fleet.keep(gpa, real_data, h.name, entries_said.text) catch |err| {
-        gpa.free(auth_text);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.UnknownForm => .unknown_form,
-            error.Damaged, error.TooMany => .damaged_listing,
-            error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => .write_failed,
-        };
+
+    const entries = try runOn(gpa, opts, h, commandOn(&words, h, &.{"ssh-entries"}), "", fleet.listing_max) orelse return .spawn_failed;
+    defer gpa.free(entries.text);
+    switch (wentOf(&entries)) {
+        .done => {},
+        .unreachable_host => return .unreachable_host,
+        .failed => return .entries_failed,
+    }
+    const kept = fleet.keep(gpa, real_data, h.name, entries.text) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnknownForm => .unknown_form,
+        error.Damaged, error.TooMany => .damaged_listing,
+        error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => .write_failed,
     };
-    include.ensureRavineConf(gpa, real_data) catch |err| {
-        gpa.free(auth_text);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.BadPath, error.WriteFailed, error.NameTooLong => .write_failed,
-        };
+    include.ensureRavineConf(gpa, real_data) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadPath, error.WriteFailed, error.NameTooLong => .write_failed,
     };
-    return .{ .done = .{ .kept = kept, .authorize_text = auth_text, .cert_signed = cert_signed } };
+    const authorize_text = auth_text.?;
+    auth_text = null;
+    return .{ .done = .{ .kept = kept, .authorize_text = authorize_text, .cert_signed = signing == .signed } };
 }
 
 /// Writes `{real_data}/ssh/remote.conf` for every registered host of `registry` (optionally
@@ -669,6 +642,16 @@ test "syncHost falls back to host authorize-key on older servers without server 
     }
     var pbuf: sys.PathBuf = undefined;
     try testing.expectEqual(@as(?[:0]const u8, null), try fleet.certPathIfPresent(&pbuf, mac_data, "legacy"));
+
+    // Out of memory at any of the last steps, each thing held is freed, and once.
+    var counted: testing.FailingAllocator = .init(gpa, .{});
+    const again = try syncHost(counted.allocator(), .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
+    gpa.free(again.done.authorize_text);
+    const all = counted.alloc_index;
+    for (all -| 12..all) |fail_index| {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        try testing.expectError(error.OutOfMemory, syncHost(failing.allocator(), .{ .ssh_path = fake_ssh }, mac_data, &h, key_line));
+    }
 }
 
 test "syncHost surfaces real CA errors (exit 2) without silently downgrading to host authorize-key" {
