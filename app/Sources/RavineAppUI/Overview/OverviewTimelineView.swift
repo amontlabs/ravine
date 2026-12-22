@@ -868,12 +868,9 @@ struct OverviewWorkbenchModel: Equatable {
     /// Validates whether two checkpoints form a causal span along one computer or through a fork
     /// lineage (`validSpan` in `design/workbench/index.html`).
     func causalSpan(between a: TimelineNodeKey, and b: TimelineNodeKey) -> TimelineSpan? {
-        guard a != b, a.checkpoint != b.checkpoint,
-              let ca = checkpoint(a), let cb = checkpoint(b)
-        else { return nil }
-
-        let (from, to) = (ca.createdAtNs, ca.id) <= (cb.createdAtNs, cb.id) ? (a, b) : (b, a)
-        if isCausalAncestor(from, of: to) {
+        guard a != b, a.checkpoint != b.checkpoint, checkpoint(a) != nil, checkpoint(b) != nil else { return nil }
+        // Which comes first is what their parents say: the Mac's clock may have gone back between them.
+        for (from, to) in [(a, b), (b, a)] where isCausalAncestor(from, of: to) {
             return TimelineSpan(computer: to.lane, span: ReceiptSpan(from: from.checkpoint, to: to.checkpoint))
         }
         return nil

@@ -105,4 +105,25 @@ import Testing
             #expect(HistoryDisplayKind.of(Self.entry(title)) == .link, "\(title)")
         }
     }
+
+    // MARK: The way
+
+    /// The Mac's clock went back between #1 and #2: #1 is still on the way to #2.
+    @Test func theWayBetweenCheckpointsIsTheirParentsNotTheirClock() {
+        func checkpoint(_ id: UInt64, at ns: Int64, parent: UInt64?) -> CheckpointRow {
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": ns, "trigger": "asked", "label": NSNull(), "parent": Wire.null(parent),
+            ])
+        }
+        let lane = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "web", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 0, endNs: 10_000, parentComputerId: nil, parentCheckpointId: nil, waitingLinkCount: 0,
+            checkpoints: [checkpoint(1, at: 5_000, parent: nil), checkpoint(2, at: 1_000, parent: 1)],
+            restoreArcs: [], grainVersion: 0)
+        let model = OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 10_000))
+        let a = TimelineNodeKey(lane: 1, checkpoint: 1), b = TimelineNodeKey(lane: 1, checkpoint: 2)
+        let span = TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 2))
+        #expect(model.causalSpan(between: a, and: b) == span)
+        #expect(model.causalSpan(between: b, and: a) == span)
+    }
 }
