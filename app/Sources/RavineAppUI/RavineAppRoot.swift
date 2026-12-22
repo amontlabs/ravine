@@ -234,11 +234,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         // Prevent any reconnect loop in the store from respawning `ravine-engine` once it exits.
         launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
-            let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
-            await store.stop()
-            // Remote engines are their hosts' own: only the connections and relays end.
-            await fleet.stopRemoteHosts()
-            if stopError == nil {
+            await QuitWork.stopEngine(store: store, fleet: fleet) {
                 _ = await launcher.waitForEngineExit(timeout: Self.engineExitLimit)
             }
             self?.replyOnce()
@@ -255,8 +251,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         let fleet = fleet
         engineLauncher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
-            await store.stop()
-            await fleet.stopRemoteHosts()
+            await QuitWork.leaveEngine(store: store, fleet: fleet)
             self?.replyOnce()
         }
         quitTimeoutTask?.cancel()

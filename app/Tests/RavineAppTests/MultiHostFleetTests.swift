@@ -90,7 +90,10 @@ final class FleetHarness {
         LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
     }
 
-    init(remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil) throws {
+    init(
+        remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
+        localFactory: EngineSessionController.ClientFactory? = nil, hostSshDropper: FleetStore.HostSshDropper? = nil
+    ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         registry = HostRegistry(dataDirectory: folder.path)
@@ -104,7 +107,9 @@ final class FleetHarness {
         let box = TransportBox()
         transports = box
         let local = localEngine
-        let localStore = FleetHarness.store(of: local)
+        let localStore = localFactory.map {
+            RavineStore(clientFactory: $0, followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+        } ?? FleetHarness.store(of: local)
         let platforms = remotes
         fleet = FleetStore(
             local: localStore, registry: registry,
@@ -117,7 +122,7 @@ final class FleetHarness {
             },
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: FleetHarness.noCliLink,
+            cliLinkReader: FleetHarness.noCliLink, hostSshDropper: hostSshDropper,
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
     }
 
@@ -492,6 +497,77 @@ final class FleetHarness {
         try await adding.value
         try await removing.value
         #expect(h.fleet.hosts == [.local] && h.transport("mini") == nil)
+        await h.cleanUp()
+    }
+
+    /// Quitting waits for the engine it stopped to exit even while `ravine` holds the lock of
+    /// `hosts.json` and an add waits for it.
+    @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        let lock = try HostsLock(folder: h.folder)
+        var asked = false
+        let adding = Task {
+            asked = true
+            try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+        }
+        try await waitUntil("the add is asked for") { asked }
+        var waitedForExit = false
+        var quit = false
+        let quitting = Task {
+            await QuitWork.stopEngine(store: h.fleet.local, fleet: h.fleet) { waitedForExit = true }
+            quit = true
+        }
+        try await h.eventually("the engine's exit is waited for", timeout: .seconds(2)) { waitedForExit }
+        #expect(h.localEngine.engineStopped && !quit)
+        lock.release()
+        await quitting.value
+        try await adding.value
+        #expect(try h.registry.load().map(\.name) == ["devbox", "mini"])
+        await h.cleanUp()
+    }
+
+    /// Quitting while this Mac's engine does not answer still ends the remote connections and
+    /// waits for the changes of `hosts.json`.
+    @Test func aQuitClosesTheRemoteHostsWhileThisMacsEngineDoesNotAnswer() async throws {
+        let opening = DispatchSemaphore(value: 0)
+        let answer = DispatchSemaphore(value: 0)
+        let h = try FleetHarness(localFactory: { () throws(RavineError) -> any RavineClientProtocol in
+            opening.signal()
+            answer.wait()
+            throw .failed(.engineUnreachable, message: "")
+        })
+        h.fleet.start()
+        try await waitUntil("this Mac's engine is asked") { opening.wait(timeout: .now()) == .success }
+        let quitting = Task { await QuitWork.leaveEngine(store: h.fleet.local, fleet: h.fleet) }
+        try? await h.eventually("devbox's connection ended", timeout: .seconds(2)) { h.transport("devbox")?.shutDownCount == 1 }
+        #expect(h.transport("devbox")?.shutDownCount == 1)
+        answer.signal()
+        await quitting.value
+        await h.cleanUp()
+    }
+
+    /// Quitting waits for the SSH entries of a host taken out to go, not only for `hosts.json`.
+    @Test func stoppingTheRemoteHostsWaitsForARemovedHostsSshEntriesToGo() async throws {
+        let dropping = DispatchSemaphore(value: 0)
+        let dropped = DispatchSemaphore(value: 0)
+        let h = try FleetHarness(hostSshDropper: { _ in
+            dropping.signal()
+            dropped.wait()
+            return HostSshDropResult(ok: true)
+        })
+        let removing = Task { try await h.fleet.removeHost("devbox") }
+        try await waitUntil("the entries are being dropped") { dropping.wait(timeout: .now()) == .success }
+        var stopped = false
+        let stopping = Task {
+            await h.fleet.stopRemoteHosts()
+            stopped = true
+        }
+        #expect(try await !poll(timeout: .milliseconds(50), step: .milliseconds(2)) { stopped })
+        dropped.signal()
+        await stopping.value
+        try await removing.value
         await h.cleanUp()
     }
 

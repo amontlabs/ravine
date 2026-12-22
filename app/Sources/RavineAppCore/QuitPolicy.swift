@@ -399,3 +399,28 @@ public enum QuitStopCoordinator {
         }
     }
 }
+
+/// What a quit does once nothing is left to ask. This Mac's engine and the remote hosts end side by
+/// side: either can wait on another process for as long as the caller lets the quit last, and
+/// neither may take the other's time. Remote engines are their hosts' own and go on running.
+@MainActor
+public enum QuitWork {
+    /// Stops an engine this app launched if it is idle, waits for its exit, and closes every
+    /// connection.
+    public static func stopEngine(
+        store: RavineStore, fleet: FleetStore, waitForEngineExit: @MainActor () async -> Void
+    ) async {
+        async let remoteHosts: Void = fleet.stopRemoteHosts()
+        let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
+        await store.stop()
+        if stopError == nil { await waitForEngineExit() }
+        await remoteHosts
+    }
+
+    /// Closes every connection and leaves every engine running.
+    public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
+        async let remoteHosts: Void = fleet.stopRemoteHosts()
+        await store.stop()
+        await remoteHosts
+    }
+}
