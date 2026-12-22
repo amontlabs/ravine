@@ -672,6 +672,7 @@ pub const Engine = struct {
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
+        if (self.kept_diff) |*k| if (k.reader == c) self.dropKeptDiff();
         if (c.fd >= 0) {
             socket.close(c.fd);
             // A descriptor is free again: a connection waiting to be taken may be.
@@ -1597,6 +1598,15 @@ pub const Engine = struct {
         const how = self.answerFor(call_value, c.negotiated_version) catch |err| switch (err) {
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
+        switch (call_value.*) {
+            .checkpoints => |q| switch (q) {
+                .diff => if (self.kept_diff) |*k| {
+                    k.reader = c;
+                },
+                .list => {},
+            },
+            else => {},
+        }
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
@@ -2920,7 +2930,7 @@ pub const Engine = struct {
     }
 
     /// The rows of a diff a page of which was handed out and whose last was not, so that its next
-    /// pages read no line again. The lines between two checkpoints never change, so neither do
+    /// pages read no line again, kept while the client that reads them is connected. The lines between two checkpoints never change, so neither do
     /// the rows; what the vault searches for may, and a value it did not search for when the
     /// lines were read may be in any of them.
     const KeptDiff = struct {
@@ -2932,6 +2942,8 @@ pub const Engine = struct {
         /// Holds `rows` and their paths.
         arena: std.heap.ArenaAllocator,
         rows: []const DiffFold,
+        /// The connection handed the last page: when it closes, nothing asks for the next one.
+        reader: ?*const Conn = null,
 
         fn answers(k: *const KeptDiff, d: *const api.Diff, vault: *const secret_vault.Vault) bool {
             return k.computer == d.computer and k.from == d.from and k.to == d.to and k.values_kept == vault.values_kept;
@@ -4964,6 +4976,7 @@ test "a follower that takes its events is active, and one that stopped reading i
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
+    e.kept_diff = null;
     e.now_ns = 0;
     var peers: [followers_max + 1]sys.Fd = @splat(-1);
     defer for (peers) |fd| if (fd >= 0) sys.close(fd);
@@ -5010,6 +5023,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
+    e.kept_diff = null;
     e.now_ns = 0;
     e.out_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(e.out_buf);
@@ -6227,6 +6241,7 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;
+    e.kept_diff = null;
 
     var fds: [2]sys.Fd = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -6665,6 +6680,91 @@ fn silences(e: *Engine) !usize {
     defer out.deinit(std.testing.allocator);
     _ = try e.rt.recording.existingScope(1).?.query(std.testing.allocator, .{}, &out);
     return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
+}
+
+test "the rows of a diff go with the client that reads it, whichever page it leaves at, and not with another" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    e.stats = .{};
+    e.stop_requested = .init(false);
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    e.read_request = try gpa.create(api.Read);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.out_buf);
+        gpa.destroy(e.read_request);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    for (0..100) |i| {
+        var buf: [64]u8 = undefined;
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = try std.fmt.bufPrint(&buf, "op=\"create\";path=\"/f{d:0>3}\";size=1", .{i}) });
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+    const peer_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(peer_buf);
+    const Client = struct {
+        conn: Conn,
+        fd: sys.Fd,
+        nonce: @FieldType(api.Welcome, "nonce"),
+
+        fn open(c: *@This(), eng: *Engine, buf: *socket.FrameBuf) !void {
+            var fds: [2]sys.Fd = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            c.* = .{ .conn = .{ .fd = fds[0], .in = try std.testing.allocator.create(socket.FrameBuf) }, .fd = fds[1], .nonce = undefined };
+            try socket.setNonBlocking(fds[0]);
+            var hello: api.Hello = .{ .versions = .{}, .role = .command };
+            try hello.versions.append(api.version);
+            try socket.sendMessageVersioned(c.fd, buf, api.version, .hello, 0, 0, &socket.no_nonce, &hello);
+            try eng.onReadable(&c.conn);
+            var count: u64 = 0;
+            const got = socket.readFrame(c.fd, buf, &count);
+            var w: api.Welcome = undefined;
+            try socket.decodeBody(.welcome, &got.message, &w);
+            c.nonce = w.nonce;
+        }
+
+        fn ask(c: *@This(), eng: *Engine, buf: *socket.FrameBuf, after: ?u32) !void {
+            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } };
+            const body = try api.encodeRead(eng.rt.store.state.history, &call, buf[api.header_size..]);
+            try socket.sendRawVersioned(c.fd, buf, api.version, .read, 0, 0, &c.nonce, body.len);
+            try eng.onReadable(&c.conn);
+            try std.testing.expect(c.conn.live());
+        }
+
+        fn leave(c: *@This(), eng: *Engine) !void {
+            sys.close(c.fd);
+            try eng.onReadable(&c.conn);
+            try std.testing.expect(!c.conn.live());
+        }
+    };
+    var one: Client = undefined;
+    try one.open(e, peer_buf);
+    defer e.closeConn(&one.conn);
+    var other: Client = undefined;
+    try other.open(e, peer_buf);
+    defer e.closeConn(&other.conn);
+    // Another client leaves: the pages go on. The one that reads them does: nothing is kept.
+    try one.ask(e, peer_buf, null);
+    try std.testing.expect(e.kept_diff != null);
+    try other.leave(e);
+    try std.testing.expect(e.kept_diff != null);
+    try one.ask(e, peer_buf, 48);
+    try std.testing.expect(e.kept_diff != null);
+    try one.leave(e);
+    try std.testing.expect(e.kept_diff == null);
 }
 
 /// The changes of a diff's test, each `op path`, with `old>new` for a rename, and the size after
