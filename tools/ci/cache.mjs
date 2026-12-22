@@ -1782,6 +1782,32 @@ function collectAtStrings(value, out) {
 }
 
 /**
+ * Classifies one path for scopes that hash only that it exists, without reading it. Reuses the session's full
+ * inspection when there is one. A directory not inspected yet is `dir`, so that only a caller that must tell a
+ * gitlink apart pays for the git call.
+ * @param {string} realRoot @param {string} absPath @param {string} rel @param {CacheSession} [session]
+ * @returns {CachedFsEntry | { kind: 'dir' }
+ *   | { kind: 'symlink', ok: true, linkTarget: string, targetKind: 'present' | 'dangling' } | { kind: 'file' }}
+ */
+function classifyPath(realRoot, absPath, rel, session) {
+  const inspected = session?.entryCache.get(absPath);
+  if (inspected) return inspected;
+  const st = cachedLstat(absPath, session);
+  if (!st) return { kind: 'missing' };
+  if (st.isSymbolicLink()) {
+    const sym = inspectSymlink(realRoot, absPath, session);
+    if (!sym.ok) return { kind: 'symlink', ok: false, linkTarget: sym.linkTarget, reason: `${sym.reason}: ${rel}` };
+    return { kind: 'symlink', ok: true, linkTarget: sym.linkTarget, targetKind: sym.exists ? 'present' : 'dangling' };
+  }
+  const parentReal = resolveRealDir(dirname(absPath), session);
+  if (!parentReal) return { kind: 'unsupported', reason: `unresolvable file path in scope: ${rel}` };
+  if (!isWithinRoot(realRoot, parentReal)) {
+    return { kind: 'unsupported', reason: `file path escapes repository root via symlinked parent: ${rel}` };
+  }
+  return st.isDirectory() ? { kind: 'dir' } : { kind: 'file' };
+}
+
+/**
  * @param {{ hash: import('node:crypto').Hash, absRoot: string, realRoot: string, env: NodeJS.ProcessEnv, uncacheableReasons: string[], session?: CacheSession }} opts
  */
 function hashPlanAtExistence({ hash, absRoot, realRoot, env, uncacheableReasons, session }) {
@@ -1818,52 +1844,22 @@ function hashPlanAtExistence({ hash, absRoot, realRoot, env, uncacheableReasons,
       chunks.push(`plan-at:${relPath}\0outside\0`);
       continue;
     }
-    const abs = join(absRoot, relPath);
-    const cachedEntry = session?.entryCache.get(abs);
-    if (cachedEntry) {
-      if (cachedEntry.kind === 'missing') chunks.push(`plan-at:${relPath}\0exists:0\0`);
-      else if (cachedEntry.kind === 'file' || cachedEntry.kind === 'gitlink' || cachedEntry.kind === 'unexpected-dir') {
-        chunks.push(`plan-at:${relPath}\0exists:1\0`);
-      } else if (cachedEntry.kind === 'symlink') {
-        if (!cachedEntry.ok) {
-          reasons.push(cachedEntry.reason);
-          chunks.push(`plan-at:${relPath}\0unsafe-symlink\0`);
-        } else {
-          chunks.push(`plan-at:${relPath}\0symlink:${cachedEntry.targetKind !== 'dangling' ? '1' : '0'}\0target:${cachedEntry.linkTarget}\0`);
-        }
-      } else {
-        const unsafe = cachedEntry.reason.includes('escapes repository root');
-        reasons.push((unsafe ? 'plan-at path escapes repository root via symlinked parent: ' : 'unresolvable plan-at path: ') + relPath);
-        chunks.push(`plan-at:${relPath}\0${unsafe ? 'unsafe-path' : 'unresolvable'}\0`);
-      }
-      continue;
-    }
-    const st = cachedLstat(abs, session);
-    if (st && st.isSymbolicLink()) {
-      const sym = inspectSymlink(realRoot, abs, session);
-      if (!sym.ok) {
-        reasons.push(`${sym.reason}: ${relPath}`);
+    const entry = classifyPath(realRoot, join(absRoot, relPath), relPath, session);
+    if (entry.kind === 'missing') {
+      chunks.push(`plan-at:${relPath}\0exists:0\0`);
+    } else if (entry.kind === 'symlink') {
+      if (!entry.ok) {
+        reasons.push(entry.reason);
         chunks.push(`plan-at:${relPath}\0unsafe-symlink\0`);
       } else {
-        chunks.push(`plan-at:${relPath}\0symlink:${sym.exists ? '1' : '0'}\0target:${sym.linkTarget}\0`);
+        chunks.push(`plan-at:${relPath}\0symlink:${entry.targetKind !== 'dangling' ? '1' : '0'}\0target:${entry.linkTarget}\0`);
       }
-      continue;
-    }
-    if (st) {
-      const parentReal = resolveRealDir(dirname(abs), session);
-      if (!parentReal) {
-        reasons.push(`unresolvable plan-at path: ${relPath}`);
-        chunks.push(`plan-at:${relPath}\0unresolvable\0`);
-        continue;
-      }
-      if (!isWithinRoot(realRoot, parentReal)) {
-        reasons.push(`plan-at path escapes repository root via symlinked parent: ${relPath}`);
-        chunks.push(`plan-at:${relPath}\0unsafe-path\0`);
-        continue;
-      }
-      chunks.push(`plan-at:${relPath}\0exists:1\0`);
+    } else if (entry.kind === 'unsupported') {
+      const unsafe = entry.reason.includes('escapes repository root');
+      reasons.push((unsafe ? 'plan-at path escapes repository root via symlinked parent: ' : 'unresolvable plan-at path: ') + relPath);
+      chunks.push(`plan-at:${relPath}\0${unsafe ? 'unsafe-path' : 'unresolvable'}\0`);
     } else {
-      chunks.push(`plan-at:${relPath}\0exists:0\0`);
+      chunks.push(`plan-at:${relPath}\0exists:1\0`);
     }
   }
 
@@ -2053,60 +2049,29 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
     const trackedSet = new Set(trackedAll);
     const repoManifestPaths = session?.allClosureFiles ?? [...new Set([...trackedAll, ...untrackedAll])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const rel of repoManifestPaths) {
-      const abs = join(absRoot, rel);
       const trackTag = trackedSet.has(rel) ? 'tracked' : 'untracked';
-      const cachedEntry = session?.entryCache.get(abs);
-      if (cachedEntry) {
-        if (cachedEntry.kind === 'missing') continue;
-        if (cachedEntry.kind === 'file') hash.update(`repo-path:${trackTag}:file:${rel}\0`);
-        else if (cachedEntry.kind === 'gitlink') hash.update(`repo-path:${trackTag}:gitlink:${rel}\0sha:${cachedEntry.sha}\0`);
-        else if (cachedEntry.kind === 'unexpected-dir') {
-          uncacheableReasons.push(`unexpected directory in repo manifest: ${rel}`);
-          hash.update(`repo-path:${trackTag}:unexpected-dir:${rel}\0`);
-        } else if (cachedEntry.kind === 'symlink') {
-          if (!cachedEntry.ok) {
-            uncacheableReasons.push(cachedEntry.reason);
-            hash.update(`repo-path:${trackTag}:unsafe-symlink:${rel}\0`);
-          } else {
-            const resolvedExists = cachedEntry.targetKind !== 'dangling' ? '1' : '0';
-            hash.update(`repo-path:${trackTag}:symlink:${rel}\0target:${cachedEntry.linkTarget}\0exists:${resolvedExists}\0`);
-          }
-        } else {
-          const unsafe = cachedEntry.reason.includes('escapes repository root');
-          uncacheableReasons.push((unsafe ? 'path escapes repository root via symlinked parent: ' : 'unresolvable path in repo manifest: ') + rel);
-          hash.update(`repo-path:${trackTag}:${unsafe ? 'unsafe-path' : 'unresolvable'}:${rel}\0`);
-        }
-        continue;
+      let entry = classifyPath(realRoot, join(absRoot, rel), rel, session);
+      if (entry.kind === 'dir') {
+        const gitlink = inspectCleanGitlink(absRoot, rel, env);
+        entry = gitlink ? { kind: 'gitlink', sha: gitlink.sha } : { kind: 'unexpected-dir', reason: `unexpected directory in scope: ${rel}` };
       }
-      const st = cachedLstat(abs, session);
-      if (!st) continue;
-      if (st.isSymbolicLink()) {
-        const sym = inspectSymlink(realRoot, abs, session);
-        if (!sym.ok) {
-          uncacheableReasons.push(`${sym.reason}: ${rel}`);
+      if (entry.kind === 'file') hash.update(`repo-path:${trackTag}:file:${rel}\0`);
+      else if (entry.kind === 'gitlink') hash.update(`repo-path:${trackTag}:gitlink:${rel}\0sha:${entry.sha}\0`);
+      else if (entry.kind === 'unexpected-dir') {
+        uncacheableReasons.push(`unexpected directory in repo manifest: ${rel}`);
+        hash.update(`repo-path:${trackTag}:unexpected-dir:${rel}\0`);
+      } else if (entry.kind === 'symlink') {
+        if (!entry.ok) {
+          uncacheableReasons.push(entry.reason);
           hash.update(`repo-path:${trackTag}:unsafe-symlink:${rel}\0`);
         } else {
-          const resolvedExists = sym.exists ? '1' : '0';
-          hash.update(`repo-path:${trackTag}:symlink:${rel}\0target:${sym.linkTarget}\0exists:${resolvedExists}\0`);
+          const resolvedExists = entry.targetKind !== 'dangling' ? '1' : '0';
+          hash.update(`repo-path:${trackTag}:symlink:${rel}\0target:${entry.linkTarget}\0exists:${resolvedExists}\0`);
         }
-      } else if (st.isDirectory()) {
-        const gitlink = inspectCleanGitlink(absRoot, rel, env);
-        if (gitlink) hash.update(`repo-path:${trackTag}:gitlink:${rel}\0sha:${gitlink.sha}\0`);
-        else {
-          uncacheableReasons.push(`unexpected directory in repo manifest: ${rel}`);
-          hash.update(`repo-path:${trackTag}:unexpected-dir:${rel}\0`);
-        }
-      } else {
-        const parentReal = resolveRealDir(dirname(abs), session);
-        if (!parentReal) {
-          uncacheableReasons.push(`unresolvable path in repo manifest: ${rel}`);
-          hash.update(`repo-path:${trackTag}:unresolvable:${rel}\0`);
-        } else if (!isWithinRoot(realRoot, parentReal)) {
-          uncacheableReasons.push(`path escapes repository root via symlinked parent: ${rel}`);
-          hash.update(`repo-path:${trackTag}:unsafe-path:${rel}\0`);
-        } else {
-          hash.update(`repo-path:${trackTag}:file:${rel}\0`);
-        }
+      } else if (entry.kind === 'unsupported') {
+        const unsafe = entry.reason.includes('escapes repository root');
+        uncacheableReasons.push((unsafe ? 'path escapes repository root via symlinked parent: ' : 'unresolvable path in repo manifest: ') + rel);
+        hash.update(`repo-path:${trackTag}:${unsafe ? 'unsafe-path' : 'unresolvable'}:${rel}\0`);
       }
     }
 
