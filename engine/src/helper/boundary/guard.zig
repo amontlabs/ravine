@@ -106,6 +106,13 @@ pub const Guard = struct {
     detectors: SecretDetectors,
     scratch: []u8,
     cut: Cut = .none,
+    /// Whether the reply is a stream of events. One that ended goes on at once, whatever the
+    /// next could make of its last bytes: its program would wait for the rest of it for as long
+    /// as the host sends nothing more. The search goes on over it: a value that ends in what
+    /// comes next still cuts the reply.
+    events: bool = false,
+    /// The last bytes decoded.
+    end: [4]u8 = @splat(0),
 
     pub const scratch_len = 64 * 1024;
 
@@ -139,7 +146,7 @@ pub const Guard = struct {
     /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
         if (g.isCut()) return;
-        var tee: Tee(@TypeOf(sink)) = .{ .detectors = &g.detectors, .sink = sink };
+        var tee: Tee(@TypeOf(sink)) = .{ .g = g, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
                 error.TooLarge => .too_large,
@@ -153,10 +160,14 @@ pub const Guard = struct {
 
     fn Tee(comptime Sink: type) type {
         return struct {
-            detectors: *SecretDetectors,
+            g: *Guard,
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
-                t.detectors.feedPlain(bytes);
+                t.g.detectors.feedPlain(bytes);
+                const end = &t.g.end;
+                const n = @min(bytes.len, end.len);
+                std.mem.copyForwards(u8, end[0 .. end.len - n], end[n..]);
+                @memcpy(end[end.len - n ..], bytes[bytes.len - n ..]);
                 t.sink.plain(bytes);
             }
         };
@@ -164,6 +175,7 @@ pub const Guard = struct {
 
     pub fn verdict(g: *const Guard) Verdict {
         if (g.isCut()) return .cut;
+        if (g.events and redact.endsEventText(&g.end)) return .forward;
         return if (g.detectors.pending()) .hold else .forward;
     }
 

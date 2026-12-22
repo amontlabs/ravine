@@ -122,6 +122,11 @@ fn mayStartAt(m: *const match.Matcher) u64 {
     return from;
 }
 
+/// Whether `text` ends with an empty line, which ends an event of a stream.
+pub fn endsEventText(text: []const u8) bool {
+    return std.mem.endsWith(u8, text, "\n\n") or std.mem.endsWith(u8, text, "\r\n\r\n") or std.mem.endsWith(u8, text, "\r\r");
+}
+
 pub const Redactor = struct {
     set: *const Set,
     m: match.Matcher,
@@ -416,10 +421,9 @@ pub const Redactor = struct {
         r.n_ext = 0;
     }
 
-    /// Whether the content so far ends with an empty line, which ends an event of a stream.
+    /// Whether the content so far ends with an event of a stream.
     pub fn endsEvent(r: *const Redactor) bool {
-        const end = r.recent[0..r.recent_len];
-        return std.mem.endsWith(u8, end, "\n\n") or std.mem.endsWith(u8, end, "\r\n\r\n") or std.mem.endsWith(u8, end, "\r\r");
+        return endsEventText(r.recent[0..r.recent_len]);
     }
 
     /// Nothing more comes: everything held is final.
