@@ -1743,6 +1743,22 @@ pub const Engine = struct {
         chunks: struct { bytes: []u8, kind: ChunkKind },
     };
 
+    /// Why a read of the records has no answer, as its steps return it: `answerFor` refuses the
+    /// read with the protocol's code for it.
+    const RecordError = recorder.QueryError || error{ UnknownComputer, UnknownCheckpoint, UnknownReceipt };
+
+    /// The code a read that failed with `err` is refused with. A want of memory is no refusal.
+    fn codeOf(err: RecordError) error{OutOfMemory}!api.ErrorCode {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong => .log_damaged,
+            error.VersionUnsupported => .version_unsupported,
+            error.UnknownComputer => .unknown_computer,
+            error.UnknownCheckpoint => .unknown_checkpoint,
+            error.UnknownReceipt => .unknown_receipt,
+        };
+    }
+
     fn read(self: *Engine, c: *Conn, msg: *const socket.Message) void {
         defer std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         // A mutating call sent as a read does not decode as one: it is refused, by name.
@@ -1848,6 +1864,10 @@ pub const Engine = struct {
     }
 
     fn answerFor(self: *Engine, call_value: *const api.ReadCall, negotiated_version: u16) error{OutOfMemory}!Answered {
+        return self.answerRead(call_value, negotiated_version) catch |err| self.refuse(try codeOf(err));
+    }
+
+    fn answerRead(self: *Engine, call_value: *const api.ReadCall, negotiated_version: u16) RecordError!Answered {
         const st = self.rt.store.state;
         switch (call_value.*) {
             .engine => |e| switch (e) {
@@ -1987,10 +2007,7 @@ pub const Engine = struct {
                         &self.rt.recording.engine_scope;
                     // Through the scope's writer: its files must end at the line it last wrote, so
                     // a segment or a head taken away while the directory stays shows too.
-                    const rep = scope.verify() catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
-                    };
+                    const rep = try scope.verify();
                     const ok = switch (rep.outcome) {
                         .intact => true,
                         .damaged, .torn_tail => false,
@@ -2036,7 +2053,7 @@ pub const Engine = struct {
     /// Folds a computer's record into a panel, one line at a time as the record is read: no
     /// line is kept past the block it is read in, and the panel holds what it folded in fixed
     /// memory (`panels.eval`). A computer with no record yet shows the panel over no line.
-    fn panelsShow(self: *Engine, s: *const api.PanelShow) error{OutOfMemory}!Answered {
+    fn panelsShow(self: *Engine, s: *const api.PanelShow) RecordError!Answered {
         if (indexOf(&self.rt.store.state.computers, s.computer) == null) return self.refuse(.unknown_computer);
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
@@ -2061,11 +2078,7 @@ pub const Engine = struct {
                 .calls => .{ .sections = calls_sections, .keep_long_lines = true },
                 .lines => .{},
             };
-            scope.walk(self.gpa, 1, filter, ev, foldLine) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
-                error.VersionUnsupported => return self.refuse(.version_unsupported),
-            };
+            try scope.walk(self.gpa, 1, filter, ev, foldLine);
             switch (panel.rows) {
                 .calls => ev.read = scope.next_seq - 1,
                 .lines => {},
@@ -2442,7 +2455,7 @@ pub const Engine = struct {
         return false;
     }
 
-    fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
+    fn recordQuery(self: *Engine, q: *const api.RecordQuery) RecordError!Answered {
         const scope = if (q.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
             if (indexOf(&self.rt.store.state.computers, id) == null) return self.refuse(.unknown_computer);
             self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
@@ -2452,7 +2465,7 @@ pub const Engine = struct {
         defer out.deinit(self.gpa);
         // From the blocks that hold the page, each checked against the hashes the scope's writer
         // holds: never the record from its first line.
-        const page = scope.queryCached(self.gpa, .{
+        const page = try scope.queryCached(self.gpa, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
             .kinds = q.kinds,
@@ -2464,11 +2477,7 @@ pub const Engine = struct {
             .limit = q.limit,
             .after_seq = q.after_seq,
             .byte_budget = api.RecordText.capacity,
-        }, &self.block_cache, &out) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
-            error.VersionUnsupported => return self.refuse(.version_unsupported),
-        };
+        }, &self.block_cache, &out);
         const no_secret = self.rt.vault.isEmpty() or (std.mem.indexOfScalar(u8, out.items, '\\') == null and !self.rt.vault.appearsIn(out.items));
         if (!(page.all_clean_json and no_secret)) {
             if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
@@ -2702,18 +2711,15 @@ pub const Engine = struct {
     };
 
     const no_record: receipt_index.Index = .{};
-    const IndexedRead = union(enum) { ok: Indexed, refused: api.ErrorCode };
-    const LinesRead = union(enum) { ok: []const receipts.Line, refused: api.ErrorCode };
-    const LineRead = union(enum) { ok: *const receipts.Line, refused: api.ErrorCode };
 
     /// The index of `computer`'s record, brought up to its last line: each line is read once,
     /// whatever the number of reads. A record that does not read is said so by name.
-    fn indexed(self: *Engine, arena: std.mem.Allocator, computer: api.ComputerId) error{OutOfMemory}!IndexedRead {
+    fn indexed(self: *Engine, arena: std.mem.Allocator, computer: api.ComputerId) RecordError!Indexed {
         var name_buf: [24]u8 = undefined;
         const name = try arena.dupe(u8, recorder.scopeName(&name_buf, @backingInt(computer)));
         const scope = self.rt.recording.existingScope(@backingInt(computer)) orelse {
-            if (indexOf(&self.rt.store.state.computers, computer) == null) return .{ .refused = .unknown_computer };
-            return .{ .ok = .{ .scope = null, .index = &no_record, .name = name } };
+            if (indexOf(&self.rt.store.state.computers, computer) == null) return error.UnknownComputer;
+            return .{ .scope = null, .index = &no_record, .name = name };
         };
         const index = self.indexes.get(@backingInt(computer)) orelse made: {
             try self.indexes.ensureUnusedCapacity(self.gpa, 1);
@@ -2722,70 +2728,48 @@ pub const Engine = struct {
             self.indexes.putAssumeCapacityNoClobber(@backingInt(computer), made);
             break :made made;
         };
-        index.refresh(self.gpa, scope) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
-            error.VersionUnsupported => .{ .refused = .version_unsupported },
-        };
-        if (index.unreadable) return .{ .refused = .log_damaged };
-        return .{ .ok = .{ .scope = scope, .index = index, .name = name } };
+        try index.refresh(self.gpa, scope);
+        if (index.unreadable) return error.Damaged;
+        return .{ .scope = scope, .index = index, .name = name };
     }
 
     /// Lines `after + 1` to `upto` of the record of `p`, read from the blocks that hold them, their
     /// text held by `loaded`.
-    fn spanOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, after: u64, upto: u64) error{OutOfMemory}!LinesRead {
-        const scope = p.scope orelse return .{ .ok = &.{} };
-        if (upto <= after) return .{ .ok = &.{} };
+    fn spanOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, after: u64, upto: u64) RecordError![]const receipts.Line {
+        const scope = p.scope orelse return &.{};
+        if (upto <= after) return &.{};
         try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
         var span: SpanText = .{ .gpa = self.gpa, .upto = upto };
         defer span.text.deinit(self.gpa);
-        scope.walk(self.gpa, after + 1, .{}, &span, SpanText.take) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
-            error.VersionUnsupported => .{ .refused = .version_unsupported },
-        };
+        try scope.walk(self.gpa, after + 1, .{}, &span, SpanText.take);
         const text = try span.text.toOwnedSlice(self.gpa);
         loaded.texts.appendAssumeCapacity(text);
-        const lines = receipts.parseLines(arena, text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return .{ .refused = .log_damaged },
-        };
-        return .{ .ok = lines };
+        return receipts.parseLines(arena, text);
     }
 
     /// The line `at` of the record of `p`, read again and checked against its hash, its text held
     /// by `loaded`. Reuses `seg_fd` when given so list reads keep the active segment open.
-    fn lineAt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located) error{OutOfMemory}!LineRead {
+    fn lineAt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located) RecordError!*const receipts.Line {
         return self.lineAtWith(arena, loaded, p, at, null);
     }
 
-    fn lineAtWith(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located, seg_fd: ?*recorder.SegmentFd) error{OutOfMemory}!LineRead {
+    fn lineAtWith(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located, seg_fd: ?*recorder.SegmentFd) RecordError!*const receipts.Line {
         // Only a record holds a line.
-        const scope = p.scope orelse return .{ .refused = .log_damaged };
+        const scope = p.scope orelse return error.Damaged;
         try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
-        const text = (if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at)) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
-            error.VersionUnsupported => .{ .refused = .version_unsupported },
-        };
+        const text = try if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at);
         loaded.texts.appendAssumeCapacity(text);
-        const lines = receipts.parseLines(arena, text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return .{ .refused = .log_damaged },
-        };
-        if (lines.len != 1) return .{ .refused = .log_damaged };
-        return .{ .ok = &lines[0] };
+        const lines = try receipts.parseLines(arena, text);
+        if (lines.len != 1) return error.Damaged;
+        return &lines[0];
     }
 
-    fn checkpointList(self: *Engine, q: *const api.CheckpointsQuery) error{OutOfMemory}!Answered {
+    fn checkpointList(self: *Engine, q: *const api.CheckpointsQuery) RecordError!Answered {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
-        const p = switch (try self.indexed(arena.allocator(), q.computer)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |p| p,
-        };
+        const p = try self.indexed(arena.allocator(), q.computer);
         var seg_fd: recorder.SegmentFd = .{};
         defer seg_fd.close();
         self.reply.* = .{ .read = .{ .checkpoints_list = .{ .rows = .{}, .next = null } } };
@@ -2798,10 +2782,7 @@ pub const Engine = struct {
                 break;
             }
             // Only the line of each checkpoint listed is read, reusing the open segment fd.
-            const line = switch (try self.lineAtWith(arena.allocator(), &loaded, &p, m.at, &seg_fd)) {
-                .refused => |code| return self.refuse(code),
-                .ok => |l| l,
-            };
+            const line = try self.lineAtWith(arena.allocator(), &loaded, &p, m.at, &seg_fd);
             // A label is text from outside, recorded as it was before any secret whose value it
             // holds was added: a page that would hand one out is refused, as a page of the
             // record is.
@@ -2811,9 +2792,7 @@ pub const Engine = struct {
                 .created_at_ns = m.time_ns,
                 .trigger = triggerOf(line),
                 .label = labelOf(line),
-                .parent = switch (idField(line, "parent") catch |err| switch (err) {
-                    error.Damaged => return self.refuse(.log_damaged),
-                }) {
+                .parent = switch (try idField(line, "parent")) {
                     .id => |parent| @fromBackingInt(parent),
                     .none => null,
                     // A line written before lines named their parent: the checkpoint taken
@@ -2871,7 +2850,7 @@ pub const Engine = struct {
         return .reply;
     }
 
-    fn listHosts(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answered {
+    fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
         // The hosts are text of the record: while a secret has no value in the vault, nothing
@@ -2879,10 +2858,7 @@ pub const Engine = struct {
         if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const p = switch (try self.indexed(arena.allocator(), computer)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |p| p,
-        };
+        const p = try self.indexed(arena.allocator(), computer);
         self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{}, .services = st.computers.items[i].services } } };
         const out = &self.reply.read.network_list_hosts;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
@@ -2905,16 +2881,12 @@ pub const Engine = struct {
         p: Indexed,
         mark: receipt_index.Taken,
     };
-    const LineageRead = union(enum) { ok: []const LineageNode, refused: api.ErrorCode };
 
-    const ForkStep = union(enum) {
-        none,
-        refused: api.ErrorCode,
-        parent: struct { computer: api.ComputerId, indexed: Indexed, held: u64 },
-    };
+    const ForkParent = struct { computer: api.ComputerId, indexed: Indexed, held: u64 };
 
     /// Steps one level up a fork lineage: reads `child`'s origin, enforces `through <= fork.checkpoint`,
     /// checks for parent cycles in `walked`, ensures the parent's scope exists, and indexes it.
+    /// Null at the top of the lineage, a computer set up and not forked.
     fn stepForkParent(
         self: *Engine,
         arena: std.mem.Allocator,
@@ -2923,40 +2895,28 @@ pub const Engine = struct {
         child_id: api.ComputerId,
         child: *const Indexed,
         through: ?u64,
-        through_gt_err: api.ErrorCode,
-    ) error{OutOfMemory}!ForkStep {
-        const fork = switch (try self.originOf(arena, loaded, child_id, child)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |origin| switch (origin) {
-                .none => return .none,
-                .fork => |f| f,
-            },
-        };
+        through_gt_err: RecordError,
+    ) RecordError!?ForkParent {
+        const fork = try self.originOf(arena, loaded, child_id, child) orelse return null;
         const held = if (through) |cp| blk: {
-            if (cp > fork.checkpoint) return .{ .refused = through_gt_err };
+            if (cp > fork.checkpoint) return through_gt_err;
             break :blk cp;
         } else fork.checkpoint;
         const parent_id: u64 = @backingInt(fork.computer);
-        for (walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
+        for (walked.items) |w| if (w == parent_id) return error.Damaged;
         try walked.append(arena, parent_id);
-        if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
-        const parent = switch (try self.indexed(arena, fork.computer)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |p| p,
-        };
-        return .{ .parent = .{ .computer = fork.computer, .indexed = parent, .held = held } };
+        if (self.rt.recording.existingScope(parent_id) == null) return error.Damaged;
+        const parent = try self.indexed(arena, fork.computer);
+        return .{ .computer = fork.computer, .indexed = parent, .held = held };
     }
 
     /// Resolves the causal checkpoint chain from the root of `computer`'s lineage down to
     /// `target_cp` (oldest first). `target_cp` may be any checkpoint taken on `computer` itself
     /// (including sibling branches after restores), or a checkpoint on the causal ancestry of a
     /// fork ancestor at or before the fork point.
-    fn lineageOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, target_cp: u64) error{OutOfMemory}!LineageRead {
-        if (target_cp == 0) return .{ .refused = .unknown_checkpoint };
-        const start_p = switch (try self.indexed(arena, computer)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |p| p,
-        };
+    fn lineageOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, target_cp: u64) RecordError![]const LineageNode {
+        if (target_cp == 0) return error.UnknownCheckpoint;
+        const start_p = try self.indexed(arena, computer);
         var walked: std.ArrayList(u64) = .empty;
         try walked.append(arena, @backingInt(computer));
 
@@ -2971,11 +2931,7 @@ pub const Engine = struct {
             var child = start_p;
             var through: ?u64 = null;
             while (true) {
-                const step = switch (try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, .unknown_checkpoint)) {
-                    .none => return .{ .refused = .unknown_checkpoint },
-                    .refused => |code| return .{ .refused = code },
-                    .parent => |s| s,
-                };
+                const step = try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, error.UnknownCheckpoint) orelse return error.UnknownCheckpoint;
                 if (step.indexed.index.takenOf(step.held)) |fork_at| {
                     var cur: ?receipt_index.Taken = step.indexed.taken()[fork_at];
                     var found: ?receipt_index.Taken = null;
@@ -2986,9 +2942,9 @@ pub const Engine = struct {
                             break;
                         }
                         steps += 1;
-                        if (steps > step.indexed.taken().len) return .{ .refused = .log_damaged };
+                        if (steps > step.indexed.taken().len) return error.Damaged;
                         const prev = step.indexed.parentOfTaken(m);
-                        if (prev) |pv| if (pv.at.seq >= m.at.seq) return .{ .refused = .log_damaged };
+                        if (prev) |pv| if (pv.at.seq >= m.at.seq) return error.Damaged;
                         cur = prev;
                     }
                     if (found) |m| {
@@ -2997,10 +2953,10 @@ pub const Engine = struct {
                         target_mark = m;
                         break;
                     }
-                    if (step.indexed.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    if (step.indexed.index.takenOf(target_cp) != null) return error.UnknownCheckpoint;
                     through = null;
                 } else {
-                    if (step.indexed.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    if (step.indexed.index.takenOf(target_cp) != null) return error.UnknownCheckpoint;
                     through = step.held;
                 }
                 child_id = step.computer;
@@ -3023,17 +2979,13 @@ pub const Engine = struct {
                 while (m) |node| {
                     try rev.append(arena, .{ .computer_id = @backingInt(cur_id), .p = cur_p, .mark = node });
                     steps += 1;
-                    if (steps > cur_p.taken().len) return .{ .refused = .log_damaged };
+                    if (steps > cur_p.taken().len) return error.Damaged;
                     const prev = cur_p.parentOfTaken(node);
-                    if (prev) |pv| if (pv.at.seq >= node.at.seq) return .{ .refused = .log_damaged };
+                    if (prev) |pv| if (pv.at.seq >= node.at.seq) return error.Damaged;
                     m = prev;
                 }
             }
-            const step = switch (try self.stepForkParent(arena, loaded, &origin_walked, cur_id, &cur_p, through, .log_damaged)) {
-                .none => break,
-                .refused => |code| return .{ .refused = code },
-                .parent => |s| s,
-            };
+            const step = try self.stepForkParent(arena, loaded, &origin_walked, cur_id, &cur_p, through, error.Damaged) orelse break;
             cur_id = step.computer;
             cur_p = step.indexed;
             if (step.indexed.index.takenOf(step.held)) |fork_at| {
@@ -3046,10 +2998,10 @@ pub const Engine = struct {
         }
 
         std.mem.reverse(LineageNode, rev.items);
-        return .{ .ok = rev.items };
+        return rev.items;
     }
 
-    fn piecesForRange(arena: std.mem.Allocator, chain: []const LineageNode, lo: usize, hi: usize) error{OutOfMemory}!PiecesRead {
+    fn piecesForRange(arena: std.mem.Allocator, chain: []const LineageNode, lo: usize, hi: usize) RecordError![]const Piece {
         var pieces: std.ArrayList(Piece) = .empty;
         var idx = lo;
         while (idx < hi) {
@@ -3057,14 +3009,11 @@ pub const Engine = struct {
             var end_idx = idx + 1;
             while (end_idx < hi and chain[end_idx].computer_id == comp) : (end_idx += 1) {}
             const prev_mark: ?receipt_index.Taken = if (idx > 0 and chain[idx - 1].computer_id == comp) chain[idx - 1].mark else null;
-            const part = switch (try causalPieces(arena, &chain[idx].p, prev_mark, chain[end_idx - 1].mark)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |pp| pp,
-            };
+            const part = try causalPieces(arena, &chain[idx].p, prev_mark, chain[end_idx - 1].mark);
             try pieces.appendSlice(arena, part);
             idx = end_idx;
         }
-        return .{ .ok = pieces.items };
+        return pieces.items;
     }
 
     fn branchDiffRows(arena: std.mem.Allocator, base: *const DiffFolder, from_side: *const DiffFolder, to_side: *const DiffFolder) error{OutOfMemory}![]const DiffFold {
@@ -3119,21 +3068,15 @@ pub const Engine = struct {
     /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
     /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
     /// restore, reverse order, or across forks; `mvp-api-v3`).
-    fn checkpointDiff(self: *Engine, d: *const api.Diff) error{OutOfMemory}!Answered {
+    fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
 
-        const from_chain = switch (try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.from))) {
-            .refused => |code| return self.refuse(code),
-            .ok => |chain| chain,
-        };
-        const to_chain = switch (try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.to))) {
-            .refused => |code| return self.refuse(code),
-            .ok => |chain| chain,
-        };
+        const from_chain = try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.from));
+        const to_chain = try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.to));
 
         var lca_len: usize = 0;
         while (lca_len < from_chain.len and lca_len < to_chain.len and
@@ -3143,28 +3086,16 @@ pub const Engine = struct {
             lca_len += 1;
         }
 
-        const base_pieces = switch (try piecesForRange(arena, from_chain, 0, lca_len)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |pieces| pieces,
-        };
-        const from_pieces = switch (try piecesForRange(arena, from_chain, lca_len, from_chain.len)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |pieces| pieces,
-        };
-        const to_pieces = switch (try piecesForRange(arena, to_chain, lca_len, to_chain.len)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |pieces| pieces,
-        };
+        const base_pieces = try piecesForRange(arena, from_chain, 0, lca_len);
+        const from_pieces = try piecesForRange(arena, from_chain, lca_len, from_chain.len);
+        const to_pieces = try piecesForRange(arena, to_chain, lca_len, to_chain.len);
 
         var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
         defer base_fold.deinit();
         {
             var src: PieceSource = .{ .engine = self, .pieces = base_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
             defer src.deinit();
-            while (src.next() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Damaged => return self.refuse(.log_damaged),
-            }) |l| {
+            while (try src.next()) |l| {
                 if (!isFileChange(l)) continue;
                 try base_fold.before(l);
             }
@@ -3173,10 +3104,7 @@ pub const Engine = struct {
         const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
             var src: PieceSource = .{ .engine = self, .pieces = to_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
             defer src.deinit();
-            while (src.next() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Damaged => return self.refuse(.log_damaged),
-            }) |l| {
+            while (try src.next()) |l| {
                 if (!isFileChange(l)) continue;
                 if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
                 try base_fold.inSpan(l);
@@ -3190,10 +3118,7 @@ pub const Engine = struct {
             for ([_]struct { []const Piece, *DiffFolder }{ .{ from_pieces, &from_side }, .{ to_pieces, &to_side } }) |branch| {
                 var src: PieceSource = .{ .engine = self, .pieces = branch[0], .section_mask = receipts.sectionBit(.file_diffs) };
                 defer src.deinit();
-                while (src.next() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Damaged => return self.refuse(.log_damaged),
-                }) |l| {
+                while (try src.next()) |l| {
                     if (!isFileChange(l)) continue;
                     if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
                     try branch[1].inSpan(l);
@@ -3223,15 +3148,12 @@ pub const Engine = struct {
         return .reply;
     }
 
-    fn receiptsList(self: *Engine, l: *const api.ReceiptsList) error{OutOfMemory}!Answered {
+    fn receiptsList(self: *Engine, l: *const api.ReceiptsList) RecordError!Answered {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
-        const p = switch (try self.indexed(arena.allocator(), l.computer)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |p| p,
-        };
+        const p = try self.indexed(arena.allocator(), l.computer);
         var seg_fd: recorder.SegmentFd = .{};
         defer seg_fd.close();
         self.reply.* = .{ .read = .{ .receipts_list = .{ .rows = .{}, .next = null } } };
@@ -3256,10 +3178,7 @@ pub const Engine = struct {
                 out.next = out.rows.items[out.rows.len - 1].id;
                 break;
             }
-            const line = switch (try self.lineAtWith(arena.allocator(), &loaded, &p, to.at, &seg_fd)) {
-                .refused => |code| return self.refuse(code),
-                .ok => |line| line,
-            };
+            const line = try self.lineAtWith(arena.allocator(), &loaded, &p, to.at, &seg_fd);
             // The title holds the label: refused as `checkpointList` refuses it, and as the
             // receipt that ends at this checkpoint is.
             if (self.linesLeak(line[0..1])) return self.refuse(.not_allowed);
@@ -3294,11 +3213,10 @@ pub const Engine = struct {
     const Resolved = struct { receipt: receipts.Receipt, computer: api.ComputerId, pieces: []const Piece };
     /// Whether a receipt's lines are read and kept, or left in the record for a `PieceSource`.
     const LinesWanted = enum { kept, left };
-    const Resolution = union(enum) { ok: Resolved, refused: api.ErrorCode };
 
     /// The receipt `target` names, for `receipts.get` and `receipts.export` alike: the one that
     /// ends at a checkpoint, or the span between two.
-    fn resolveReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, target: api.ReceiptGet, wanted: LinesWanted) error{OutOfMemory}!Resolution {
+    fn resolveReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, target: api.ReceiptGet, wanted: LinesWanted) RecordError!Resolved {
         return switch (target) {
             .by_id => |id| self.findReceipt(arena, loaded, id, wanted),
             .between => |b| self.receiptAcross(arena, loaded, b, wanted),
@@ -3307,24 +3225,18 @@ pub const Engine = struct {
 
     /// The receipt named `id`, searched for in every computer's record of this history. A record
     /// that does not read is said so by name, never taken for one without the receipt.
-    fn findReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, id: api.ReceiptId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
+    fn findReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, id: api.ReceiptId, wanted: LinesWanted) RecordError!Resolved {
         for (self.rt.recording.computers.keys()) |computer| {
-            const p = switch (try self.indexed(arena, @fromBackingInt(computer))) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |p| p,
-            };
+            const p = try self.indexed(arena, @fromBackingInt(computer));
             const at = p.index.takenOf(@backingInt(id)) orelse continue;
             const taken = p.taken();
             return self.receiptOfSpan(arena, loaded, &p, p.parentOfTaken(taken[at]), taken[at], @fromBackingInt(computer), wanted);
         }
-        return .{ .refused = .unknown_receipt };
+        return error.UnknownReceipt;
     }
 
-    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
-        const pieces = switch (try causalPieces(arena, p, from, to)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |pieces| pieces,
-        };
+    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) RecordError!Resolved {
+        const pieces = try causalPieces(arena, p, from, to);
         return self.receiptOf(arena, loaded, p, from, p, to, computer, pieces, wanted);
     }
 
@@ -3344,21 +3256,20 @@ pub const Engine = struct {
             return if (pc.cut) |c| c.look_after else pc.after;
         }
     };
-    const PiecesRead = union(enum) { ok: []const Piece, refused: api.ErrorCode };
 
     /// The stretches of `p`'s record on the path from `from` to `to`, oldest first. A restore
     /// begins a new stretch at the line that says so, which names both the checkpoint left and
     /// the one gone back to.
-    fn causalPieces(arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
+    fn causalPieces(arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) RecordError![]const Piece {
         var pieces: std.ArrayList(Piece) = .empty;
         const start_seq = if (from) |f| f.at.seq else 0;
         var end = to;
         while (end.at.seq != start_seq) {
-            if (end.at.seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            if (end.at.seq < start_seq) return error.UnknownCheckpoint;
             const previous = p.parentOfTaken(end);
             const previous_seq = if (previous) |parent| parent.at.seq else 0;
-            if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
-            if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            if (previous_seq >= end.at.seq) return error.Damaged;
+            if (previous_seq < start_seq) return error.UnknownCheckpoint;
             const after = @max(previous_seq, end.restored_at -| 1);
             // Skip reading checkpoint lines from disk when neither boundary carries source cutoffs.
             const has_cut = end.has_cutoffs or (if (previous) |pv| pv.has_cutoffs else false);
@@ -3379,56 +3290,38 @@ pub const Engine = struct {
             end = previous orelse break;
         }
         std.mem.reverse(Piece, pieces.items);
-        return .{ .ok = pieces.items };
+        return pieces.items;
     }
 
-    const CutsRead = union(enum) { ok: receipts.Cutoffs, refused: api.ErrorCode };
-
     /// The cutoffs the checkpoint line `at` of `scope` names, its text read, checked and let go.
-    fn cutsAtScope(self: *Engine, scope: *const recorder.Scope, at: recorder.Located, seg_fd: ?*recorder.SegmentFd, scratch_opt: ?*std.heap.ArenaAllocator) error{OutOfMemory}!CutsRead {
-        const text = (if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at)) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
-            error.VersionUnsupported => .{ .refused = .version_unsupported },
-        };
+    fn cutsAtScope(self: *Engine, scope: *const recorder.Scope, at: recorder.Located, seg_fd: ?*recorder.SegmentFd, scratch_opt: ?*std.heap.ArenaAllocator) recorder.QueryError!receipts.Cutoffs {
+        const text = try if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at);
         defer self.gpa.free(text);
         var local_scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer local_scratch.deinit();
         const scratch = scratch_opt orelse &local_scratch;
         _ = scratch.reset(.retain_capacity);
-        const lines = receipts.parseLines(scratch.allocator(), text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return .{ .refused = .log_damaged },
-        };
-        if (lines.len != 1) return .{ .refused = .log_damaged };
-        return .{ .ok = .of(&lines[0]) };
+        const lines = try receipts.parseLines(scratch.allocator(), text);
+        if (lines.len != 1) return error.Damaged;
+        return .of(&lines[0]);
     }
 
     /// Every line `pieces` hold, read and kept: for `receipts.get`, whose answer holds its first
     /// facts. An export reads them a part at a time (`PieceSource`).
-    fn linesOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, pieces: []const Piece) error{OutOfMemory}!LinesRead {
+    fn linesOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, pieces: []const Piece) RecordError![]const receipts.Line {
         var spans: std.ArrayList([]const receipts.Line) = .empty;
         var count: usize = 0;
         for (pieces) |*pc| {
-            const window = switch (try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.upto)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |lines| lines,
-            };
+            const window = try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.upto);
             const lines = if (pc.cut) |c| blk: {
-                const scope = pc.p.scope orelse return .{ .refused = .log_damaged };
-                const end_cuts = switch (try self.cutsAtScope(scope, c.end, null, null)) {
-                    .refused => |code| return .{ .refused = code },
-                    .ok => |cuts| cuts,
-                };
-                const from_cuts: receipts.Cutoffs = if (c.from) |f| switch (try self.cutsAtScope(scope, f, null, null)) {
-                    .refused => |code| return .{ .refused = code },
-                    .ok => |cuts| cuts,
-                } else .{};
+                const scope = pc.p.scope orelse return error.Damaged;
+                const end_cuts = try self.cutsAtScope(scope, c.end, null, null);
+                const from_cuts: receipts.Cutoffs = if (c.from) |f| try self.cutsAtScope(scope, f, null, null) else .{};
                 var kept: std.ArrayList(receipts.Line) = .empty;
                 for (window) |*l| if (receipts.inStretch(l, pc.after, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
                 break :blk kept.items;
             } else window;
-            if (pieces.len == 1) return .{ .ok = lines };
+            if (pieces.len == 1) return lines;
             try spans.append(arena, lines);
             count += lines.len;
         }
@@ -3438,28 +3331,19 @@ pub const Engine = struct {
             @memcpy(lines[at..][0..span.len], span);
             at += span.len;
         }
-        return .{ .ok = lines };
+        return lines;
     }
 
     /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start, to `to`, one
     /// of `p`'s, that holds `lines`. The times of the two checkpoints are read from their lines.
-    fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, pieces: []const Piece, wanted: LinesWanted) error{OutOfMemory}!Resolution {
+    fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, pieces: []const Piece, wanted: LinesWanted) RecordError!Resolved {
         const lines: []const receipts.Line = switch (wanted) {
-            .kept => switch (try self.linesOf(arena, loaded, pieces)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |lines| lines,
-            },
+            .kept => try self.linesOf(arena, loaded, pieces),
             .left => &.{},
         };
-        const from_line: ?*const receipts.Line = if (from) |f| switch (try self.lineAt(arena, loaded, from_p, f.at)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |line| line,
-        } else null;
-        const to_line = switch (try self.lineAt(arena, loaded, p, to.at)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |line| line,
-        };
-        return .{ .ok = .{ .computer = computer, .pieces = pieces, .receipt = .{
+        const from_line: ?*const receipts.Line = if (from) |f| try self.lineAt(arena, loaded, from_p, f.at) else null;
+        const to_line = try self.lineAt(arena, loaded, p, to.at);
+        return .{ .computer = computer, .pieces = pieces, .receipt = .{
             .id = to.checkpoint,
             .computer = p.name,
             .from_checkpoint = if (from) |f| f.checkpoint else null,
@@ -3469,7 +3353,7 @@ pub const Engine = struct {
             .from_time_ns = if (from) |f| f.time_ns else null,
             .to_time_ns = to.time_ns,
             .lines = lines,
-        } } };
+        } };
     }
 
     /// The receipt from `b.from` to `b.to`, a checkpoint taken of `b.computer`. `from` is taken
@@ -3482,16 +3366,13 @@ pub const Engine = struct {
     /// up to the checkpoint it was left at, and those of `b.computer` up to `to`. A checkpoint
     /// of a sibling, or one taken of an ancestor after the way down left it, is on no such way:
     /// `unknown_checkpoint`. Parents that go round are damage: `log_damaged`.
-    fn receiptAcross(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, b: api.ReceiptBetween, wanted: LinesWanted) error{OutOfMemory}!Resolution {
-        const target = switch (try self.indexed(arena, b.computer)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |p| p,
-        };
+    fn receiptAcross(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, b: api.ReceiptBetween, wanted: LinesWanted) RecordError!Resolved {
+        const target = try self.indexed(arena, b.computer);
         const from = @backingInt(b.from);
         const to = @backingInt(b.to);
         // No checkpoint is numbered 0.
-        if (from == 0) return .{ .refused = .unknown_checkpoint };
-        const to_at = target.index.takenOf(to) orelse return .{ .refused = .unknown_checkpoint };
+        if (from == 0) return error.UnknownCheckpoint;
+        const to_at = target.index.takenOf(to) orelse return error.UnknownCheckpoint;
         const to_mark = target.taken()[to_at];
         if (target.index.takenOf(from)) |from_at| {
             return self.receiptOfSpan(arena, loaded, &target, target.taken()[from_at], to_mark, b.computer, wanted);
@@ -3510,12 +3391,8 @@ pub const Engine = struct {
         var through: ?u64 = null;
         const First = struct { p: Indexed, mark: receipt_index.Taken };
         const first: First = while (true) {
-            const step = switch (try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, .unknown_checkpoint)) {
-                // The top of the lineage, and `from` was not on the way.
-                .none => return .{ .refused = .unknown_checkpoint },
-                .refused => |code| return .{ .refused = code },
-                .parent => |s| s,
-            };
+            // At the top of the lineage, `from` was not on the way.
+            const step = try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, error.UnknownCheckpoint) orelse return error.UnknownCheckpoint;
             const from_at = step.indexed.index.takenOf(from);
             if (step.indexed.index.takenOf(step.held)) |fork_at| {
                 const fork_mark = step.indexed.taken()[fork_at];
@@ -3529,7 +3406,7 @@ pub const Engine = struct {
                 through = null;
             } else {
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
-                if (from_at != null) return .{ .refused = .unknown_checkpoint };
+                if (from_at != null) return error.UnknownCheckpoint;
                 through = step.held;
             }
             child_id = step.computer;
@@ -3541,56 +3418,41 @@ pub const Engine = struct {
         while (i > 0) {
             i -= 1;
             const part = &parts.items[i];
-            const part_pieces = switch (try causalPieces(arena, &part.p, part.from, part.to)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |pp| pp,
-            };
+            const part_pieces = try causalPieces(arena, &part.p, part.from, part.to);
             try pieces.appendSlice(arena, part_pieces);
         }
         // `first` is checkpoint `from`, taken of the computer the way starts at.
         return self.receiptOf(arena, loaded, &first.p, first.mark, &target, to_mark, b.computer, pieces.items, wanted);
     }
 
-    const Origin = union(enum) {
-        /// Set up, not forked.
-        none,
-        fork: struct { computer: api.ComputerId, checkpoint: u64 },
-    };
-    const OriginRead = union(enum) { ok: Origin, refused: api.ErrorCode };
+    const Fork = struct { computer: api.ComputerId, checkpoint: u64 };
 
     /// Where `computer`, whose record is `p`, was forked from, as the `computer_added` line of
     /// its record says. A line written before lines named the parent computer names only the
     /// checkpoint: the parent is then the one the state names, or the computer whose record took
     /// that checkpoint. A record with neither falls back on the state. A parent named in part,
-    /// one that is the computer itself, or one that is not a number is damage.
-    fn originOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, p: *const Indexed) error{OutOfMemory}!OriginRead {
-        const damaged: OriginRead = .{ .refused = .log_damaged };
+    /// one that is the computer itself, or one that is not a number is damage. Null for a
+    /// computer set up, not forked.
+    fn originOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, p: *const Indexed) RecordError!?Fork {
         const added = p.index.added orelse return self.liveOrigin(computer);
-        const line = switch (try self.lineAt(arena, loaded, p, added)) {
-            .refused => |code| return .{ .refused = code },
-            .ok => |line| line,
-        };
-        const parent = idField(line, "parent_computer") catch |err| switch (err) {
-            error.Damaged => return damaged,
-        };
-        const checkpoint = idField(line, "parent_checkpoint") catch |err| switch (err) {
-            error.Damaged => return damaged,
-        };
+        const line = try self.lineAt(arena, loaded, p, added);
+        const parent = try idField(line, "parent_computer");
+        const checkpoint = try idField(line, "parent_checkpoint");
         switch (checkpoint) {
             .absent => switch (parent) {
                 .absent => return self.liveOrigin(computer),
-                .none, .id => return damaged,
+                .none, .id => return error.Damaged,
             },
             .none => switch (parent) {
-                .absent, .none => return .{ .ok = .none },
-                .id => return damaged,
+                .absent, .none => return null,
+                .id => return error.Damaged,
             },
             .id => |cp| switch (parent) {
-                .none => return damaged,
+                .none => return error.Damaged,
                 .id => |pc| {
                     const own: u64 = @backingInt(computer);
-                    if (pc == own) return damaged;
-                    return .{ .ok = .{ .fork = .{ .computer = @fromBackingInt(pc), .checkpoint = cp } } };
+                    if (pc == own) return error.Damaged;
+                    return .{ .computer = @fromBackingInt(pc), .checkpoint = cp };
                 },
                 .absent => return self.legacyParent(arena, computer, cp),
             },
@@ -3598,51 +3460,49 @@ pub const Engine = struct {
     }
 
     /// Where `computer` was forked from, as its row in the state says.
-    fn liveOrigin(self: *const Engine, computer: api.ComputerId) OriginRead {
+    fn liveOrigin(self: *const Engine, computer: api.ComputerId) RecordError!?Fork {
         const st = self.rt.store.state;
-        const i = indexOf(&st.computers, computer) orelse return .{ .refused = .log_damaged };
+        const i = indexOf(&st.computers, computer) orelse return error.Damaged;
         const row = &st.computers.items[i];
-        const pc = row.parent_computer orelse return if (row.parent_checkpoint == null) .{ .ok = .none } else .{ .refused = .log_damaged };
-        const cp = row.parent_checkpoint orelse return .{ .refused = .log_damaged };
-        if (pc == computer) return .{ .refused = .log_damaged };
-        return .{ .ok = .{ .fork = .{ .computer = pc, .checkpoint = @backingInt(cp) } } };
+        const pc = row.parent_computer orelse return if (row.parent_checkpoint == null) null else error.Damaged;
+        const cp = row.parent_checkpoint orelse return error.Damaged;
+        if (pc == computer) return error.Damaged;
+        return .{ .computer = pc, .checkpoint = @backingInt(cp) };
     }
 
     /// The computer `computer` was forked from at `checkpoint`, for a record whose line names
     /// only the checkpoint: the one the state names, or else the computer whose record took it.
     /// A record that does not read is passed over; if it was the real parent, no other record
     /// took `checkpoint`, so the scan still ends with `log_damaged`.
-    fn legacyParent(self: *Engine, arena: std.mem.Allocator, computer: api.ComputerId, checkpoint: u64) error{OutOfMemory}!OriginRead {
+    fn legacyParent(self: *Engine, arena: std.mem.Allocator, computer: api.ComputerId, checkpoint: u64) RecordError!?Fork {
         const st = self.rt.store.state;
         if (indexOf(&st.computers, computer)) |i| {
             const row = &st.computers.items[i];
             if (row.parent_computer) |pc| if (row.parent_checkpoint) |cp| {
                 const at: u64 = @backingInt(cp);
-                if (at == checkpoint and pc != computer) return .{ .ok = .{ .fork = .{ .computer = pc, .checkpoint = checkpoint } } };
+                if (at == checkpoint and pc != computer) return .{ .computer = pc, .checkpoint = checkpoint };
             };
         }
         const own: u64 = @backingInt(computer);
         for (self.rt.recording.computers.keys()) |other| {
             if (other == own) continue;
-            const q = switch (try self.indexed(arena, @fromBackingInt(other))) {
-                .refused => continue,
-                .ok => |q| q,
+            const q = self.indexed(arena, @fromBackingInt(other)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => continue,
+                error.UnknownComputer, error.UnknownCheckpoint, error.UnknownReceipt => continue,
             };
-            if (q.index.takenOf(checkpoint) != null) return .{ .ok = .{ .fork = .{ .computer = @fromBackingInt(other), .checkpoint = checkpoint } } };
+            if (q.index.takenOf(checkpoint) != null) return .{ .computer = @fromBackingInt(other), .checkpoint = checkpoint };
         }
-        return .{ .refused = .log_damaged };
+        return error.Damaged;
     }
 
-    fn receiptGet(self: *Engine, g: *const api.ReceiptGet) error{OutOfMemory}!Answered {
+    fn receiptGet(self: *Engine, g: *const api.ReceiptGet) RecordError!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
-        const found = switch (try self.resolveReceipt(arena, &loaded, g.*, .kept)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |f| f,
-        };
+        const found = try self.resolveReceipt(arena, &loaded, g.*, .kept);
         return self.putReceipt(arena, &found.receipt, found.computer);
     }
 
@@ -3673,7 +3533,7 @@ pub const Engine = struct {
         return .reply;
     }
 
-    fn receiptExport(self: *Engine, e: *const api.ReceiptExport) error{OutOfMemory}!Answered {
+    fn receiptExport(self: *Engine, e: *const api.ReceiptExport) RecordError!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -3687,10 +3547,7 @@ pub const Engine = struct {
         defer loaded.deinit(self.gpa);
         // The lines stay in the record: the export reads them a part at a time, once for each
         // part of what it writes, and holds a part of its span, never all of it.
-        const found = switch (try self.resolveReceipt(arena, &loaded, e.target, .left)) {
-            .refused => |code| return self.refuse(code),
-            .ok => |f| f,
-        };
+        const found = try self.resolveReceipt(arena, &loaded, e.target, .left);
         var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
         defer src.deinit();
         // Pass 1: check every line whole before a byte is written, piggybacking `sections_present`
@@ -3702,20 +3559,13 @@ pub const Engine = struct {
         var host_acc: receipts.HostAcc = .{};
         while (true) {
             if (src.chunk_pos >= src.chunk.items.len) {
-                const more = src.refill() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Damaged => return self.refuse(.log_damaged),
-                };
-                if (!more) break;
+                if (!try src.refill()) break;
                 if (src.trySkipCleanChunk()) |mask| {
                     sections_present |= mask;
                     continue;
                 }
             }
-            const item = (src.nextRawWithMeta() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Damaged => return self.refuse(.log_damaged),
-            }) orelse break;
+            const item = try src.nextRawWithMeta() orelse break;
             const is_hosts = switch (item.section) {
                 .hosts => true,
                 .model_calls, .tool_calls, .file_diffs, .gaps, .boundary, .engine, .reports => false,
@@ -3742,8 +3592,7 @@ pub const Engine = struct {
                     var w: std.Io.Writer = .fixed(buf);
                     job.text(&w) catch |err| switch (err) {
                         error.WriteFailed => return self.refuse(.source_full),
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.Damaged => return self.refuse(.log_damaged),
+                        error.OutOfMemory, error.Damaged => |x| return x,
                     };
                     return .{ .chunks = .{ .bytes = try self.gpa.dupe(u8, w.buffered()), .kind = .export_text } };
                 };
@@ -3751,15 +3600,13 @@ pub const Engine = struct {
                 const dir = sys.pathZ(&dir_buf, "{s}", .{std.fs.path.dirname(path).?}) catch return self.refuse(.write_failed);
                 self.ops.writeFileAtomicWith(dir, std.fs.path.basename(path), &job, ExportJob.text) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Damaged => return self.refuse(.log_damaged),
+                    error.OutOfMemory, error.Damaged => |x| return x,
                 };
             },
             .bundle => writeBundleWith(self.ops, dest.?, &job) catch |err| switch (err) {
                 error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
                 error.NotAllowed => return self.refuse(.not_allowed),
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Damaged => return self.refuse(.log_damaged),
+                error.OutOfMemory, error.Damaged => |x| return x,
             },
         }
         self.reply.* = .{ .read = .{ .receipts_export = .{ .written = e.dest_path.? } } };
@@ -4606,16 +4453,15 @@ const PieceSource = struct {
         src.end_cuts = .{};
         const c = pc.cut orelse return;
         const scope = pc.p.scope orelse return error.Damaged;
-        src.end_cuts = switch (try src.engine.cutsAtScope(scope, c.end, &src.seg_fd, src.arena())) {
-            .ok => |cuts| cuts,
-            .refused => return error.Damaged,
+        src.end_cuts = try src.cutsOf(scope, c.end);
+        if (c.from) |f| src.from_cuts = try src.cutsOf(scope, f);
+    }
+
+    fn cutsOf(src: *PieceSource, scope: *const recorder.Scope, at: recorder.Located) Error!receipts.Cutoffs {
+        return src.engine.cutsAtScope(scope, at, &src.seg_fd, src.arena()) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
         };
-        if (c.from) |f| {
-            src.from_cuts = switch (try src.engine.cutsAtScope(scope, f, &src.seg_fd, src.arena())) {
-                .ok => |cuts| cuts,
-                .refused => return error.Damaged,
-            };
-        }
     }
 };
 
@@ -5376,24 +5222,19 @@ test "a follow told to resync takes no follower's place, and one that follows ta
 
 /// The receipt `target` names, which must be one.
 fn receiptFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !receipts.Receipt {
-    return switch (try e.resolveReceipt(arena, loaded, target, .kept)) {
-        .ok => |found| found.receipt,
-        .refused => |code| {
-            std.debug.print("{any} refused: {t}\n", .{ target, code });
-            return error.TestUnexpectedResult;
-        },
+    const found = e.resolveReceipt(arena, loaded, target, .kept) catch |err| {
+        std.debug.print("{any} refused: {t}\n", .{ target, err });
+        return err;
     };
+    return found.receipt;
 }
 
 /// Why `target` names no receipt.
 fn refusalFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !api.ErrorCode {
-    return switch (try e.resolveReceipt(arena, loaded, target, .kept)) {
-        .ok => {
-            std.debug.print("{any} is a receipt\n", .{target});
-            return error.TestUnexpectedResult;
-        },
-        .refused => |code| code,
-    };
+    if (e.resolveReceipt(arena, loaded, target, .kept)) |_| {
+        std.debug.print("{any} is a receipt\n", .{target});
+        return error.TestUnexpectedResult;
+    } else |err| return Engine.codeOf(err);
 }
 
 fn expectReply(a: Engine.Answered) !void {
@@ -5429,15 +5270,9 @@ fn scopesOf(arena: std.mem.Allocator, r: *const receipts.Receipt) ![]const u8 {
 /// The lines of `computer`'s record after checkpoint `after`, or from its start, up to and with
 /// checkpoint `upto`.
 fn recordSpan(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, computer: u64, after: ?u64, upto: u64) ![]const receipts.Line {
-    const p = switch (try e.indexed(arena, @fromBackingInt(computer))) {
-        .ok => |p| p,
-        .refused => return error.TestUnexpectedResult,
-    };
+    const p = try e.indexed(arena, @fromBackingInt(computer));
     const start = if (after) |a| p.taken()[p.index.takenOf(a).?].at.seq else 0;
-    return switch (try e.spanOf(arena, loaded, &p, start, p.taken()[p.index.takenOf(upto).?].at.seq)) {
-        .ok => |lines| lines,
-        .refused => error.TestUnexpectedResult,
-    };
+    return e.spanOf(arena, loaded, &p, start, p.taken()[p.index.takenOf(upto).?].at.seq);
 }
 
 fn expectSameLines(want: []const []const receipts.Line, got: []const receipts.Line) !void {
@@ -6479,12 +6314,7 @@ test "across a restore: a receipt from 1 to 4 holds nothing of the branch the re
 test "across a restore: no receipt runs to 4 from 2, which is not on its way" {
     try withAcrossRestore(struct {
         fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
-            switch (try e.resolveReceipt(arena, loaded, spanOf(1, 2, 4), .kept)) {
-                .refused => |code| try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, code),
-                .ok => {
-                    return error.TestUnexpectedResult;
-                },
-            }
+            try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, loaded, spanOf(1, 2, 4)));
         }
     }.run);
 }
@@ -6575,11 +6405,7 @@ test "the index takes a checkpoint, goes back to one, and finds a computer's fir
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const read = try e.indexed(arena, @fromBackingInt(80));
-    const p = switch (read) {
-        .ok => |p| p,
-        .refused => return error.TestUnexpectedResult,
-    };
+    const p = try e.indexed(arena, @fromBackingInt(80));
     try std.testing.expectEqual(@as(usize, 1), p.index.taken.items.len);
     const only = p.index.taken.items[0];
     try std.testing.expectEqual(@as(u64, 802), only.checkpoint);
@@ -6590,10 +6416,7 @@ test "the index takes a checkpoint, goes back to one, and finds a computer's fir
     // The engine's own `computer_added` line is the computer's first.
     try scope.append(t, "computer_added", engineSource(e), RawFields{ .text = "computer_id=80" });
     try scope.commit();
-    const again = switch (try e.indexed(arena, @fromBackingInt(80))) {
-        .ok => |q| q,
-        .refused => return error.TestUnexpectedResult,
-    };
+    const again = try e.indexed(arena, @fromBackingInt(80));
     try std.testing.expectEqual(@as(u64, 7), again.index.added.?.seq);
 }
 
