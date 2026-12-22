@@ -642,7 +642,9 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * "file_in_way" (something no install made is at ~/.local/bin/ravine), "tar_failed" (the files did not
  * unpack), "bad_manifest" (the list of them did not arrive whole), "missing_args" (the home folder is not known),
  * "went_back" (the engine did not start and "found_version" runs there again) and "none_runs" (it did
- * not start and no other runs), both with "outcome" "service_start_failed", "still_starting" (its
+ * not start and no other runs), both with "outcome" "service_start_failed", "systemd_failed" (the user's
+ * systemd did not do a step, and what ran before runs on or the next install ends this one; with that
+ * "outcome" when the engine did not start either), "still_starting" (its
  * engine runs and does not answer yet),
  * "unfinished" (the install may still be going on there) and "putting_back" (what ran before is
  * being put back there), both with "outcome" "failed".

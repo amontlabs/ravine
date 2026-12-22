@@ -173,7 +173,7 @@ public enum ServerInstallReason: String, Equatable, Sendable {
     case newerInstalled = "newer_installed", engineUnknown = "engine_unknown", changedMeanwhile = "changed_meanwhile"
     case noFlock = "no_flock", noSystemd = "no_systemd", wrongFiles = "wrong_files"
     case fileInWay = "file_in_way", tarFailed = "tar_failed", badManifest = "bad_manifest", missingArgs = "missing_args"
-    case wentBack = "went_back", noneRuns = "none_runs", stillStarting = "still_starting", puttingBack = "putting_back"
+    case wentBack = "went_back", noneRuns = "none_runs", systemdFailed = "systemd_failed", stillStarting = "still_starting", puttingBack = "putting_back"
 }
 
 public struct ServerInstallResult: Equatable, Sendable, Decodable {

@@ -981,6 +981,7 @@ public final class FleetStore {
         case .badManifest: "The list of files did not reach \(hostName) whole"
         case .missingArgs: "The home folder on \(hostName) is not known"
         case .wentBack, .noneRuns: "Ravine did not start on \(hostName)"
+        case .systemdFailed: "systemd did not do as asked on \(hostName)"
         case .stillStarting: "Ravine on \(hostName) is still starting"
         case .unfinished: "The install on \(hostName) may still be finishing"
         case .puttingBack: "Ravine on \(hostName) is being put back"
@@ -1239,7 +1240,7 @@ public final class FleetStore {
             case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
             case .unfinished, .puttingBack, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
             case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
-                 .wentBack, .noneRuns, nil:
+                 .wentBack, .noneRuns, .systemdFailed, nil:
                 addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
             }
         }
@@ -1490,7 +1491,7 @@ public final class FleetStore {
                 return
             }
         case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
-             .wentBack, .noneRuns, nil: break
+             .wentBack, .noneRuns, .systemdFailed, nil: break
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {

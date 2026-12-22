@@ -427,6 +427,9 @@ pub const Reason = enum {
     went_back,
     /// The engine did not start, and no other runs.
     none_runs,
+    /// The user's systemd did not do a step of the install. The release from before runs on, or the
+    /// next install ends this one.
+    systemd_failed,
     /// The engine of an install, this one or one that was cut before it, runs and does not answer yet.
     still_starting,
     /// See `InstallOutcome.unfinished`.
@@ -452,6 +455,7 @@ pub const Reason = enum {
             .missing_args => "The home folder of this user is not known on this server, so nothing was changed. Set HOME there, then run this again.",
             .went_back => "Ravine did not start on this server, so what ran before runs there again.",
             .none_runs => "Ravine did not start on this server, and no other release runs there now. The computers and their data are kept.",
+            .systemd_failed => "The systemd of this user did not do as asked on this server, so the install is not finished. Look there at systemctl --user status, then run this again.",
             .still_starting => "Ravine is on this server and its engine started, but it does not answer yet. Check again in a few minutes.",
             .unfinished => unfinished_detail,
             .putting_back => "The server stopped answering while what ran there before was being put back, after an install that did not start or was cut. This server goes on with it. Check it again in a few minutes.",
@@ -564,6 +568,14 @@ const release_lib: []const u8 =
     \\  limited() {
     \\    if command -v timeout >/dev/null 2>&1; then timeout 10 "$@" </dev/null; else "$@" </dev/null; fi
     \\  }
+    \\  # What systemd says of ravine-engine.service, asked for with the options $@, and once more when it
+    \\  # fails to say.
+    \\  show_service() {
+    \\    if ! command -v systemctl >/dev/null 2>&1; then return 1; fi
+    \\    systemctl --user show "$@" ravine-engine.service 2>/dev/null && return 0
+    \\    sleep 1
+    \\    systemctl --user show "$@" ravine-engine.service 2>/dev/null
+    \\  }
     \\  # The first line of what it reads: $1 bytes of it at most, each one `|` or not printable made `?`.
     \\  one_line() { head -n 1 | tr -d '\n' | LC_ALL=C tr -c ' -{}~' '?' | head -c "$1"; }
     \\  # Prints where the `ravine` beside the engine of ravine-engine.service is, then what it says of
@@ -607,7 +619,7 @@ const release_lib: []const u8 =
     \\        [ $# -gt 0 ] && shift
     \\      done
     \\    }
-    \\    systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null | {
+    \\    show_service -p ExecStart --value | {
     \\      engine=""
     \\      several=""
     \\      while IFS= read -r line; do
@@ -651,7 +663,7 @@ const release_lib: []const u8 =
     \\  # Leaves in ITS_DATA the data directory of the engine the service starts, and in SAME_DATA whether
     \\  # it is $1. A service that tells no release has none that is known.
     \\  see_data() {
-    \\    ITS_DATA=$(systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null)
+    \\    ITS_DATA=$(show_service -p ExecStart --value)
     \\    case "$ITS_DATA" in
     \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%[ \;]*} ;;
     \\      *) ITS_DATA="${HOME%/}/.local/share/ravine" ;;
@@ -1065,11 +1077,14 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # has the data directory this install is asked for. The Mac judges them, as no version is compared
     \\  # here but for being the same text.
     \\  see() {
+    \\    see_main
     \\    ACTIVE=no
     \\    if service is-active --quiet ravine-engine.service 2>/dev/null; then ACTIVE=yes; fi
     \\    see_served 9>&-
     \\    see_found 9>&-
     \\    see_data "$DATA_DIR" 9>&-
+    \\    # One that says nothing any more told nothing of the service: no release may be judged by that.
+    \\    if [ -z "$(show_service -p ActiveState 9>&-)" ]; then refuse no_systemd; fi
     \\    ANSWERS=no
     \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ] && answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
     \\    say "RAVINE_AT $SERVED_AT"
@@ -1083,55 +1098,124 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    NAMED=$(sed -n 's|^ExecStart=%h/\.local/lib/ravine/\([^/ ]*\)/ravine-engine .*|\1|p' "$1" 2>/dev/null | head -n 1)
     \\    RELEASE=${NAMED%%"~"*}
     \\  }
-    \\  # Leaves the state of the service in SUB, and its process in MAIN.
+    \\  # Leaves the state of the service in SUB, and its process in MAIN: nothing when systemd does not
+    \\  # say. LAST is the last process it told of.
+    \\  LAST=""
     \\  see_main() {
     \\    SUB=""
     \\    MAIN=""
-    \\    SHOWN=$(service show -p SubState -p MainPID ravine-engine.service 2>/dev/null)
+    \\    SHOWN=$(show_service -p SubState -p MainPID 9>&-)
     \\    for shown in $SHOWN; do
     \\      case "$shown" in SubState=*) SUB=${shown#*=} ;; MainPID=*) MAIN=${shown#*=} ;; esac
     \\    done
+    \\    case "$MAIN" in ''|0) ;; *) LAST="$MAIN" ;; esac
+    \\  }
+    \\  # Prints the program that the process $1 was started as, when it is known.
+    \\  program_of() {
+    \\    if [ -r /proc/self/cmdline ]; then
+    \\      tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline" | head -n 1
+    \\    else
+    \\      ps -o args= -p "$1" 2>/dev/null | sed 's/ -.*//'
+    \\    fi
+    \\  }
+    \\  # Leaves in ITS whether the process of the service runs the engine $1: `yes`; `no`, for another
+    \\  # engine; nothing when it is none yet, or one that something else runs for it, as `sudo` does.
+    \\  whose() {
+    \\    ITS=""
+    \\    case "$MAIN" in ''|0) return ;; esac
+    \\    PROGRAM=$(program_of "$MAIN")
+    \\    case "$PROGRAM" in
+    \\      */ravine-engine) if one_place "$PROGRAM" "$1"; then ITS=yes; else ITS=no; fi ;;
+    \\    esac
+    \\  }
+    \\  # Of the programs it reads, one a line, prints the engines of the programs' directory.
+    \\  installed_engines() {
+    \\    while IFS= read -r at; do
+    \\      case "$at" in "$LIB/"*/ravine-engine|"$LIB_REAL/"*/ravine-engine) printf '%s\n' "$at" ;; esac
+    \\    done
+    \\  }
+    \\  # Leaves in AT the engine that runs, by its process and not by what systemd says, and in RUNS its
+    \\  # release: nothing when none is found, or it does not tell.
+    \\  still_runs() {
+    \\    RUNS=""
+    \\    AT=""
+    \\    if [ -n "$LAST" ] && kill -0 "$LAST" 2>/dev/null; then AT=$(program_of "$LAST"); fi
+    \\    case "$AT" in
+    \\      */ravine-engine) ;;
+    \\      *)
+    \\        if [ -r /proc/self/cmdline ]; then ALL=$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n'); else ALL=$(ps -A -o args= 2>/dev/null | sed 's/ -.*//'); fi
+    \\        AT=$(printf '%s\n' "$ALL" | installed_engines | head -n 1)
+    \\        if [ -z "$AT" ]; then return; fi
+    \\        ;;
+    \\    esac
+    \\    RUNS=$(limited "${AT%/*}/ravine" --version 2>/dev/null 9>&- | one_line 200)
+    \\    RUNS=${RUNS#ravine }
+    \\    RUNS=${RUNS%%,*}
     \\  }
     \\  # Starts what the unit in place names, and waits for its engine. With $1 `look`, one that runs
-    \\  # already is only waited for. Leaves in STATE what came of it: `answers`; `ended`, when it was not
-    \\  # started, or ended since; `slow`, when it did neither for two minutes. It is that unit's engine
-    \\  # that answers, and not another in its place: systemd starts the one from before when it could not
-    \\  # read the unit again.
+    \\  # already is only waited for. With $2 `must`, it is this start that has the service enabled. Leaves
+    \\  # in STATE what came of it: `answers`; `ended`, when it did not start, or ended since; `slow`, when
+    \\  # it did neither for two minutes; `refused`, when systemd did not do the step STEP, or says nothing
+    \\  # any more. MAY_RUN then tells whether the engine may have been started all the same. It is that
+    \\  # unit's engine that answers, and not another in its place: systemd starts the one from before when
+    \\  # it could not read the unit again.
     \\  start_engine() {
-    \\    STATE=ended
+    \\    STATE=refused
+    \\    MAY_RUN=no
+    \\    STEP=daemon-reload
     \\    step
     \\    service daemon-reload >/dev/null 2>&1 || return 0
+    \\    STEP=enable
     \\    step
-    \\    service enable ravine-engine.service >/dev/null 2>&1 || return 0
+    \\    if ! service enable ravine-engine.service >/dev/null 2>&1 && [ "$2" = must ]; then return 0; fi
     \\    step
-    \\    see_main
-    \\    if [ "$1" != look ] || [ "$SUB" != running ]; then
-    \\      # Many starts within a few seconds are else refused, whatever unit they were of.
-    \\      service reset-failed ravine-engine.service >/dev/null 2>&1 || true
-    \\      service restart ravine-engine.service >/dev/null 2>&1 || return 0
-    \\      see_main
-    \\    fi
-    \\    if cmp -s "$UNIT" "$KEPT/tried"; then : 2>/dev/null >"$KEPT/started" || true; fi
-    \\    step
-    \\    FIRST="$MAIN"
     \\    named_by "$UNIT"
     \\    see_served 9>&-
     \\    see_data "$DATA_DIR" 9>&-
     \\    ASKED="$SERVED_PATH"
     \\    if [ -n "$NAMED" ]; then ASKED="$LIB/$NAMED/ravine"; fi
-    \\    TURN=0
-    \\    while [ "$TURN" -lt 120 ]; do
-    \\      case "$SUB" in failed*|dead*|auto-restart*|stop*|final*|exited|condition) return 0 ;; esac
-    \\      if [ -n "$SUB" ] && { [ "$MAIN" = 0 ] || [ "$MAIN" != "$FIRST" ]; }; then return 0; fi
-    \\      ITS="$SUB"
-    \\      if [ -n "$NAMED" ] && [ -r /proc/self/cmdline ]; then
-    \\        RUNS=$(tr '\0' '\n' 2>/dev/null <"/proc/$MAIN/cmdline" | head -n 1)
-    \\        case "$RUNS" in
-    \\          */ravine-engine) if [ "$(readlink -f "$RUNS")" != "$(readlink -f "$LIB/$NAMED/ravine-engine")" ]; then return 0; fi ;;
-    \\          *) ITS="" ;;
-    \\        esac
+    \\    OWN="${ASKED%/ravine}/ravine-engine"
+    \\    see_main
+    \\    whose "$OWN"
+    \\    if [ "$1" != look ] || [ "$SUB" != running ] || [ "$ITS" = no ]; then
+    \\      STEP=restart
+    \\      RAN="$MAIN"
+    \\      if [ -z "$RAN" ]; then RAN="$LAST"; fi
+    \\      # Many starts within a few seconds are else refused, whatever unit they were of.
+    \\      service reset-failed ravine-engine.service >/dev/null 2>&1 || true
+    \\      if ! service restart ravine-engine.service >/dev/null 2>&1; then
+    \\        # It fails too for an engine that cannot start. Then the one from before is gone, and the
+    \\        # service is `failed`, or about to be started again; `dead` is one that was not started.
+    \\        see_main
+    \\        case "$RAN" in ''|0) ;; *) if kill -0 "$RAN" 2>/dev/null; then return 0; fi ;; esac
+    \\        case "$SUB" in dead) return 0 ;; '') MAY_RUN=yes; return 0 ;; esac
     \\      fi
-    \\      if [ -z "$ITS" ]; then
+    \\      see_main
+    \\    fi
+    \\    MAY_RUN=yes
+    \\    if cmp -s "$UNIT" "$KEPT/tried"; then : 2>/dev/null >"$KEPT/started" || true; fi
+    \\    step
+    \\    FIRST="$MAIN"
+    \\    TURN=0
+    \\    SILENT=0
+    \\    while [ "$TURN" -lt 120 ]; do
+    \\      case "$SUB" in
+    \\        failed*|dead*|auto-restart*|stop*|final*|exited|condition) STATE=ended; return 0 ;;
+    \\        '')
+    \\          SILENT=$((SILENT + 1))
+    \\          if [ "$SILENT" -ge 5 ]; then STEP=show; return 0; fi
+    \\          ;;
+    \\        *)
+    \\          SILENT=0
+    \\          if [ -z "$FIRST" ]; then FIRST="$MAIN"; fi
+    \\          if [ "$MAIN" = 0 ] || [ "$MAIN" != "$FIRST" ]; then STATE=ended; return 0; fi
+    \\          ;;
+    \\      esac
+    \\      whose "$OWN"
+    \\      if [ "$ITS" = no ]; then STATE=ended; return 0; fi
+    \\      # An engine of the person's own may be run by something else.
+    \\      if [ -z "$NAMED" ]; then ITS=yes; fi
+    \\      if [ -z "$SUB" ] || [ -z "$ITS" ]; then
     \\        :
     \\      elif [ -z "$ASKED" ]; then
     \\        # An engine of the person's own, with no `ravine` beside it, answers by going on.
@@ -1179,40 +1263,55 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # Has what ran before the install of the mark run again, started as $1 says. Leaves in WENT `back`
     \\  # when it does. When it does not, or there was none, nothing runs: `none`. The new unit is then in
     \\  # place again, as it may start once what it lacks is there, and the one before may never, with data
-    \\  # the new one wrote. `cut`: a step could not be done, and the next install does it.
+    \\  # the new one wrote. `cut`: a step could not be done, and the next install does it. The unit from
+    \\  # before is then the one in place, unless it could not be written.
     \\  go_back() {
     \\    WENT=none
+    \\    STATE=""
     \\    if [ ! -e "$KEPT/unit" ] && [ ! -L "$KEPT/unit" ]; then return 0; fi
     \\    WENT=cut
     \\    say RAVINE_BACK
     \\    place unit link || return 0
     \\    start_engine "$1"
-    \\    if [ "$STATE" != ended ]; then
-    \\      WENT=back
-    \\    else
-    \\      place tried tried-link || return 0
-    \\      service daemon-reload >/dev/null 2>&1 || true
-    \\      service restart ravine-engine.service >/dev/null 2>&1 || true
-    \\      WENT=none
-    \\    fi
+    \\    case "$STATE" in
+    \\      refused) return 0 ;;
+    \\      ended)
+    \\        place tried tried-link || return 0
+    \\        service daemon-reload >/dev/null 2>&1 || true
+    \\        service restart ravine-engine.service >/dev/null 2>&1 || true
+    \\        WENT=none
+    \\        ;;
+    \\      *) WENT=back ;;
+    \\    esac
     \\    drop_kept
+    \\  }
+    \\  # Stops as systemd did not do the step $1 for the install of $2, and says what runs.
+    \\  systemd_failed() {
+    \\    still_runs
+    \\    DID_NOT="The systemd of this user did not do as asked on this server (systemctl --user $1 failed), so"
+    \\    if [ "$WENT" = back ]; then refuse systemd_failed "$DID_NOT Ravine $2 was not installed. ${RUNS:-What ran before} runs there as before."; fi
+    \\    THEN="Look there at systemctl --user status, then run this again."
+    \\    if [ -n "$AT" ]; then refuse systemd_failed "$DID_NOT the install of Ravine $2 is not finished. ${RUNS:-Another engine} runs there now. $THEN"; fi
+    \\    refuse systemd_failed "$DID_NOT the install of Ravine $2 is not finished, and no engine is known to run there. The computers and their data are kept. $THEN"
     \\  }
     \\  still_starting() {
     \\    refuse still_starting "Ravine $1 is on this server and its engine started, but it does not answer yet. Check again in a few minutes."
     \\  }
     \\  # Ends what an install that was cut began, with the lock: its engine answers, or what ran before
-    \\  # does. The mark of a first one whose engine does not start stays, as nothing can go back.
+    \\  # does. The mark of a first one whose engine does not start stays, as nothing can go back. So does
+    \\  # any mark, and the unit in place, when systemd does not do as asked: the engine of that unit may
+    \\  # have answered since it was cut, and then nothing older may take its place.
     \\  settle() {
+    \\    WENT=""
     \\    if same "$UNIT" "$KEPT/tried"; then
     \\      # It may have been cut before its unit was on the disk, or its link was there.
     \\      flush "$UNIT"
     \\      place tried tried-link || stop "the link to the programs could not be written, so the install that was cut on this server could not be ended"
-    \\      HOW=restart
-    \\      if [ -e "$KEPT/started" ]; then HOW=look; fi
-    \\      start_engine "$HOW"
+    \\      if [ -e "$KEPT/started" ]; then start_engine look; else start_engine restart must; fi
     \\      case "$STATE" in
     \\        answers) drop_kept ;;
     \\        slow) still_starting "$RELEASE" ;;
+    \\        refused) systemd_failed "$STEP" "$RELEASE" ;;
     \\        *) go_back restart ;;
     \\      esac
     \\    elif same "$UNIT" "$KEPT/unit"; then
@@ -1220,6 +1319,10 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    else
     \\      # An uninstall, or somebody, took its unit away.
     \\      drop_kept
+    \\    fi
+    \\    if [ "$WENT" = cut ] && [ "$STATE" = refused ]; then
+    \\      named_by "$KEPT/tried"
+    \\      systemd_failed "$STEP" "$RELEASE"
     \\    fi
     \\  }
     \\  VER="$1"
@@ -1230,7 +1333,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    refuse no_flock
     \\  }
     \\  if ! command -v flock >/dev/null 2>&1; then no_flock; fi
-    \\  if [ -z "$(service show -p ActiveState ravine-engine.service 2>/dev/null)" ]; then
+    \\  if [ -z "$(show_service -p ActiveState)" ]; then
     \\    refuse no_systemd
     \\  fi
     \\  LIB_EXISTED=0
@@ -1506,6 +1609,8 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  clear_kept
     \\  flush "$HOME_CLEAN/.local/lib"
     \\  say 'RAVINE_PHASE service'
+    \\  # The step that systemd did not do.
+    \\  REFUSED=""
     \\  if ! place tried tried-link; then
     \\    if [ "$FIRST_ONE" = yes ]; then
     \\      rm -f "$UNIT"
@@ -1514,9 +1619,11 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    fi
     \\    go_back look
     \\    if [ "$WENT" = back ]; then cannot; fi
+    \\    CAME=ended
     \\  else
-    \\    start_engine restart
-    \\    case "$STATE" in
+    \\    start_engine restart must
+    \\    CAME="$STATE"
+    \\    case "$CAME" in
     \\      answers)
     \\        drop_kept
     \\        # The new version runs: the copies it replaced go, and what older installs kept of one.
@@ -1526,16 +1633,28 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\        exit 0
     \\        ;;
     \\      slow) still_starting "$VER" ;;
+    \\      ended) go_back restart ;;
+    \\      refused)
+    \\        REFUSED="$STEP"
+    \\        # What ran before runs on where nothing was restarted. An engine that may have been started may
+    \\        # have answered, and written its data: its unit stays, and the next install settles it. What a
+    \\        # first install put there stays for the next one too.
+    \\        WENT=cut
+    \\        if [ "$MAY_RUN" = no ]; then go_back look; fi
+    \\        ;;
     \\    esac
-    \\    go_back restart
     \\  fi
-    \\  say RAVINE_SERVICE_FAILED
+    \\  if [ "$CAME" = ended ]; then
+    \\    say RAVINE_SERVICE_FAILED
+    \\    if [ "$STATE" = refused ]; then REFUSED="$STEP"; fi
+    \\  fi
     \\  if [ "$WENT" = back ]; then
     \\    named_by "$UNIT"
     \\    clear_copies "$NAMED"
-    \\    see
-    \\    RUNS=${SERVED#ravine }
-    \\    RUNS=${RUNS%%,*}
+    \\  fi
+    \\  if [ -n "$REFUSED" ]; then systemd_failed "$REFUSED" "$VER"; fi
+    \\  if [ "$WENT" = back ]; then
+    \\    still_runs
     \\    refuse went_back "Ravine $VER did not start on this server, so ${RUNS:-what ran before} runs there again."
     \\  fi
     \\  if [ "$WENT" = none ]; then
@@ -2223,7 +2342,7 @@ const Push = struct {
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
-                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .still_starting => self.reason = reason,
+                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .engine_unknown, .unfinished, .putting_back => {},
             };
@@ -2348,7 +2467,7 @@ const Push = struct {
                         res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .still_starting, .unfinished, .putting_back => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => {},
                 };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null) {
@@ -3089,6 +3208,7 @@ const fake_systemd =
     \\    echo $! > "$T/main"
     \\    echo running > "$T/sub"
     \\    ;;
+    \\  reset-failed) if [ "$(cat "$T/sub" 2>/dev/null)" = failed ]; then echo dead > "$T/sub"; fi ;;
     \\  stop|disable) if [ "$2" = stop ] || [ "$3" = --now ]; then stops dead; fi ;;
     \\  is-active) [ "$(cat "$T/sub" 2>/dev/null)" = running ] || exit 3 ;;
     \\  show)
@@ -4419,6 +4539,144 @@ test "an engine that ends once started keeps its place over data only it reads" 
     try rig.expectNone(kept_path);
 }
 
+/// What runs on the server of `rig`: the release of the engine whose process is alive, or nothing.
+fn runsThere(rig: *const Rig, buf: []u8) ![]const u8 {
+    try rig.shell("rm -f '{0s}/runs'; if [ -f '{0s}/main' ] && kill -0 \"$(cat '{0s}/main')\" 2>/dev/null; then ps -o args= -p \"$(cat '{0s}/main')\" | sed 's|/ravine-engine .*||; s|.*/||' > '{0s}/runs'; else : > '{0s}/runs'; fi", .{rig.td.path()});
+    const text = try rig.log("runs");
+    defer testing.allocator.free(text);
+    const name = std.mem.trimEnd(u8, text, "\n");
+    @memcpy(buf[0..name.len], name);
+    return buf[0..name.len];
+}
+
+/// What an install that systemd did not do as asked says is so: what runs is named, and a release
+/// that starts here is in place, or kept beside the one that is.
+fn expectTold(rig: *const Rig, res: *const InstallResult) !void {
+    var runs_buf: [64]u8 = undefined;
+    const runs = try runsThere(rig, &runs_buf);
+    const says = res.detail orelse "";
+    errdefer std.debug.print("runs: {s}, reason: {?t}, says: {s}\n", .{ runs, res.reason, says });
+    if (std.mem.eql(u8, runs, "0.2.0")) {
+        // It may have written its data: nothing older is what the machine starts next.
+        var unit_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try unitNames(rig, &unit_buf));
+    }
+    if (res.outcome == .ok) return testing.expectEqualStrings("0.2.0", runs);
+    // It was silent before anything was changed.
+    if (res.reason) |reason| if (reason == .no_systemd) return testing.expectEqualStrings("0.1.4", runs);
+    var named_buf: [96]u8 = undefined;
+    if (std.mem.indexOf(u8, says, "no engine is known to run there") != null or std.mem.indexOf(u8, says, "no other release runs there now") != null) {
+        try testing.expectEqualStrings("", runs);
+    } else if (runs.len > 0) {
+        try testing.expect(std.mem.indexOf(u8, says, try std.fmt.bufPrint(&named_buf, "{s} runs there", .{runs})) != null);
+    }
+    try rig.shell("for unit in \"$HOME/" ++ unit_path ++ "\" \"$HOME/" ++ kept_path ++ "/unit\"; do" ++
+        " engine=$(sed -n 's|^ExecStart=%h/||p' \"$unit\" 2>/dev/null | sed 's| .*||'); if [ -n \"$engine\" ] && [ -x \"$HOME/$engine\" ] && ! grep -q ENDS \"$HOME/$engine\"; then exit 0; fi; done; exit 1", .{});
+}
+
+test "a step that systemd refuses every time is no engine that ended" {
+    const gpa = testing.allocator;
+    for ([_]struct { step: []const u8, starts: bool }{
+        .{ .step = "daemon-reload", .starts = true }, .{ .step = "daemon-reload", .starts = false },
+        .{ .step = "enable", .starts = true },        .{ .step = "enable", .starts = false },
+        .{ .step = "restart", .starts = true },       .{ .step = "restart", .starts = false },
+    }) |row| {
+        errdefer std.debug.print("{s} fails, the new engine starts: {}\n", .{ row.step, row.starts });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        if (!row.starts) try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        var lines_buf: [128]u8 = undefined;
+        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, "if [ \"$2\" = {s} ]; then exit 1; fi\n", .{row.step}));
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqualStrings("systemd_failed", @tagName(res.reason.?));
+        var says_buf: [128]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, res.detail.?, try std.fmt.bufPrint(&says_buf, "systemctl --user {s}", .{row.step})) != null);
+        // The one from before was not touched, and it is what the machine starts again.
+        try expectTold(&rig, &res);
+        try rig.expectFile(unit_path, unit);
+        var runs_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.1.4", try runsThere(&rig, &runs_buf));
+        // Once systemd does as asked, the next install does what this one was for.
+        try rig.onSystemctl("");
+        var next = try rig.install(gpa);
+        defer next.deinit(gpa);
+        if (row.starts) try testing.expectEqual(InstallOutcome.ok, next.outcome) else try testing.expectEqual(Reason.went_back, next.reason.?);
+        try testing.expectEqualStrings(if (row.starts) "0.2.0" else "0.1.4", try runsThere(&rig, &runs_buf));
+        try rig.expectNone(kept_path);
+    }
+}
+
+test "a systemd that is silent from any call on leaves an engine, and the install says which runs" {
+    const calls = 36;
+    try testdir.runCasesParallel(2 * calls, {}, struct {
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) !void {
+            const starts = idx % 2 == 0;
+            const n = idx / 2 + 1;
+            errdefer std.debug.print("silent from call {d} on, the new engine starts: {}\n", .{ n, starts });
+            var rig: Rig = undefined;
+            try rig.make();
+            defer rig.remove();
+            try rig.serveRelease("0.1.4", false);
+            if (!starts) try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+            var lines_buf: [256]u8 = undefined;
+            try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, "N=$(($(cat \"$T/calls\" 2>/dev/null || echo 0) + 1))\necho $N > \"$T/calls\"\nif [ $N -ge {d} ]; then exit 1; fi\n", .{n}));
+            var res = try rig.install(gpa);
+            defer res.deinit(gpa);
+            try rig.onSystemctl("");
+            try expectTold(&rig, &res);
+            // The last of them is past the last call of a whole install.
+            if (n == calls) try testing.expect(res.outcome == .ok or res.reason.? == .went_back);
+            var next = try rig.install(gpa);
+            defer next.deinit(gpa);
+            errdefer std.debug.print("then: {t} {?t} {?s}\n", .{ next.outcome, next.reason, next.detail });
+            if (starts) try testing.expectEqual(InstallOutcome.ok, next.outcome) else try testing.expectEqual(Reason.went_back, next.reason.?);
+            var runs_buf: [64]u8 = undefined;
+            try testing.expectEqualStrings(if (starts) "0.2.0" else "0.1.4", try runsThere(&rig, &runs_buf));
+            try rig.expectNone(kept_path);
+        }
+    }.run);
+}
+
+test "an install that was cut stays as it is while systemd refuses to settle it" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "daemon-reload", "restart" }) |step| {
+        errdefer std.debug.print("{s} fails\n", .{step});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        // Cut once its engine runs, and may have answered since. It ended by the time it is restarted.
+        try rig.onSystemctl("if [ \"$2\" = show ] && grep -q ' restart ' \"$T/systemctl.log\"; then kill -9 \"$(cat \"$T/script\")\"; exit 1; fi\n");
+        try rig.shell("rm -f '{s}/systemctl.log'", .{rig.td.path()});
+        var cut = try rig.install(gpa);
+        defer cut.deinit(gpa);
+        try testing.expect(cut.outcome != .ok);
+        if (std.mem.eql(u8, step, "restart")) {
+            try rig.onSystemctl("");
+            try rig.shell("systemctl --user stop ravine-engine.service", .{});
+        }
+        var lines_buf: [128]u8 = undefined;
+        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, "if [ \"$2\" = {s} ]; then exit 1; fi\n", .{step}));
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqualStrings("systemd_failed", @tagName(res.reason.?));
+        try expectTold(&rig, &res);
+        var named_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try unitNames(&rig, &named_buf));
+        try rig.onSystemctl("");
+        var next = try rig.install(gpa);
+        defer next.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.ok, next.outcome);
+        try rig.expectNone(kept_path);
+    }
+}
+
 test "an engine that is slow is settled by the next install, and not restarted" {
     const gpa = testing.allocator;
     for ([_]bool{ true, false }) |answers_later| {
@@ -4497,18 +4755,27 @@ test "an install that cannot write the service leaves what ran, and none of its 
 
 test "a service systemd did not read again is not told as started" {
     const gpa = testing.allocator;
-    var rig: Rig = undefined;
-    try rig.make();
-    defer rig.remove();
-    try rig.serveRelease("0.1.4", false);
-    // It keeps the unit from before, whose engine starts and answers.
-    try rig.onSystemctl("if [ \"$2\" = daemon-reload ] && [ ! -e \"$T/failed\" ]; then : > \"$T/failed\"; exit 1; fi\n");
-    var res = try rig.install(gpa);
-    defer res.deinit(gpa);
-    try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);
-    try testing.expectEqual(Reason.went_back, res.reason.?);
-    var named_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("0.1.4", try unitNames(&rig, &named_buf));
+    // It keeps the unit from before, whose engine starts and answers: once it says so, once it does not.
+    for ([_]struct { exit: u8, outcome: InstallOutcome, reason: Reason }{
+        .{ .exit = 1, .outcome = .failed, .reason = .systemd_failed },
+        .{ .exit = 0, .outcome = .service_start_failed, .reason = .went_back },
+    }) |row| {
+        errdefer std.debug.print("daemon-reload ends with {d}\n", .{row.exit});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        var lines_buf: [128]u8 = undefined;
+        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, "if [ \"$2\" = daemon-reload ] && [ ! -e \"$T/failed\" ]; then : > \"$T/failed\"; exit {d}; fi\n", .{row.exit}));
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(row.outcome, res.outcome);
+        try testing.expectEqual(row.reason, res.reason.?);
+        try expectTold(&rig, &res);
+        var named_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.1.4", try unitNames(&rig, &named_buf));
+        try rig.expectNone(kept_path);
+    }
 }
 
 test "an uninstall after an install that was cut leaves none to end" {
