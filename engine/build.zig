@@ -58,7 +58,7 @@ const modules = [_]Mod{
     .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
     // The helper's decoders of model calls: no libc, no system, no other module. The reading maps
     // of the extensions Ravine ships are embedded from `extensions/` (`shipped_files`).
-    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls, read with the shipped reading maps: their facts, the program's account, the tools the provider runs, the readings of the decoders they replaced, and their fuzz targets" },
+    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .test_safe = true, .step = "test-decoders", .about = "The decoders of model calls, read with the shipped reading maps: their facts, the program's account, the tools the provider runs, the readings of the decoders they replaced, and their fuzz targets" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
     // manifests of `extensions/` that Ravine ships and their files embedded. Its tests compile
     // the shipped reading maps with the decoders and fold the record into the shipped panels. The
