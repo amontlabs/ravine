@@ -1004,6 +1004,32 @@ test "files imported: a folder is a repository of its own where Git takes it for
     }
 }
 
+test "files imported: a repository whose config places its files higher up ends the import" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const home = try tmp.mkdir("home");
+    const outer = try tmp.mkdir("outer");
+    const sub = try tmp.mkdir("outer/sub");
+    for ([_][]const u8{ outer, sub }) |repo| try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    // Read from `outer`, as the config of `sub` has Git read it, each names a file of `sub`.
+    _ = try tmp.writeFile("outer/.gitignore", "secret.txt\n");
+    _ = try tmp.writeFile("outer/sub/.git/info/exclude", "/sub/second.txt\n");
+    for ([_][]const u8{ "secret.txt", "second.txt", "keep.txt" }) |name| {
+        _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "outer/sub/{s}", .{name}), "KEPT-FILE");
+    }
+    try fixture.expectRun(&.{ "git", "-C", sub, "config", "core.worktree", "../.." });
+    try testing.expect(try gitIgnoresFor(home, sub, "secret.txt") and try gitIgnoresFor(home, sub, "second.txt"));
+    for ([_][]const u8{ outer, sub }) |root| try expectStopped(root, home, &.{ "Line ", "outer/sub/.git/config", "start at " });
+    // One that names the folder itself, as a submodule's does, or one that is no part of the way
+    // to it changes nothing.
+    for ([_][]const u8{ "..", home }) |place| {
+        try fixture.expectRun(&.{ "git", "-C", sub, "--work-tree=.", "config", "core.worktree", place });
+        var walked = try walkTo(sub, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(walked.holds("KEPT-FILE"));
+    }
+}
+
 test "files imported: every excludes file a config that came with the folder sets is read, whatever its HEAD names" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();

@@ -1257,8 +1257,25 @@ const Config = struct {
                 if (g.doubted or says != false) g.folded = true;
             } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
                 g.worktree_config = boolean(e.value) orelse true;
+            } else if (is(section, "core") and is(e.key, "worktree") and g.depth == 1) {
+                try g.checkWorktree(e.value orelse continue, by);
             }
         }
+    }
+
+    /// Ends the walk when `core.worktree` puts the repository's files in a folder above the one that
+    /// holds its `.git`: Git then reads its patterns from there, and those between the two. The
+    /// repository a linked worktree belongs to says it for itself alone.
+    fn checkWorktree(g: *const Config, value: []const u8, by: Asked) Error!void {
+        const gitdir = g.where.gitdir orelse return;
+        const folder = std.fs.path.dirnamePosix(by.config) orelse return;
+        if (g.reach == null or !std.mem.eql(u8, folder, gitdir)) return;
+        var path_buf: sys.PathBuf = undefined;
+        const path = if (value.len > 0 and value[0] == '/') value else sys.pathZ(&path_buf, "{s}/{s}", .{ gitdir, value }) catch return;
+        var real_buf: [sys.path_max]u8 = undefined;
+        const at = realPath(path, &real_buf) orelse return;
+        const top = g.where.top orelse return;
+        if (at.len < top.len and Reach.isIn(top, at)) return stop(g.opts, "Line {d} of {s} says that the files of the repository in {s} start at {s}, above it, and Ravine reads what Git ignores from the folder of the .git alone. Take the line out, then import again.", .{ by.line, by.config, top, at });
     }
 
     fn is(got: []const u8, key: []const u8) bool {
