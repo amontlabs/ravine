@@ -2735,3 +2735,53 @@ test "a checkpoint given up while it waits for the guest's change is never made"
     try testing.expectEqual(@as(?u64, 2), st.openId());
     try run.stop();
 }
+
+/// The observer's events passed on, each with a report of the guest's kernel put in the ring just
+/// before it, as a guest that never stops reporting would; and how many gaps read the ring at once.
+const Reporting = struct {
+    r: *managed.Runner,
+    rings: *Rings,
+    under: storage.observer.Sink,
+    gaps: u32 = 0,
+    read_at_once: u32 = 0,
+
+    fn emit(ctx: *anyopaque, ev: storage.observer.Event) void {
+        const t: *Reporting = @ptrCast(@alignCast(ctx));
+        const m = t.r.matcher orelse return;
+        switch (ev) {
+            .gap => {
+                t.rings.write(100 + t.gaps, managed.root_devs[0], 1);
+                t.gaps += 1;
+                const before = m.report_len;
+                t.under.emit(t.under.ctx, ev);
+                t.read_at_once += @intFromBool(m.report_len != before);
+            },
+            .fact, .commit => t.under.emit(t.under.ctx, ev),
+        }
+    }
+};
+
+test "the gaps of one write of the guest's read its reports once, at the write's end" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    var t: Reporting = .{ .r = run.r, .rings = &rings, .under = obs.sink };
+    run.r.region = rings.buf;
+    obs.sink = .{ .ctx = &t, .emit = Reporting.emit };
+    // Blocks of the filesystem's own written outside its journal: a gap each.
+    const table = obs.geo.groups[0].itable;
+    const junk: [8 * storage.ext4.block_size]u8 = @splat(0xA5);
+    try Fake.guestWrite(table * storage.ext4.block_size, &junk);
+    try testing.expect(t.gaps > 1);
+    try testing.expectEqual(@as(u32, 0), t.read_at_once);
+    // The guest was still held in its write when they were read: a power-off after it loses none.
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(t.gaps, m.report_len);
+    obs.sink = t.under;
+    try run.stop();
+}

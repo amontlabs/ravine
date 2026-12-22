@@ -105,7 +105,12 @@ pub const Hook = struct {
     callers: std.atomic.Value(u32) = .init(0),
     /// Signalled when the change in flight is done, and when a control thread leaves.
     settled: io.sys.Cond = .{},
+    /// Called at the end of each `written` and `done`, once the observer said all it had to of it,
+    /// while the guest still waits on its change.
+    after: ?After = null,
     stats: Stats = .{},
+
+    pub const After = struct { ctx: *anyopaque, call: *const fn (*anyopaque) void };
 
     /// Frees the hook's condition, once the machine stopped and no thread calls it.
     pub fn deinit(self: *Hook) void {
@@ -224,6 +229,7 @@ pub const Hook = struct {
         defer self.mutex.unlock();
         self.stats.written_calls += 1;
         if (self.observer) |obs| self.observe(obs, offset, data);
+        if (self.after) |a| a.call(a.ctx);
     }
 
     /// The change in flight is over. The zeros of a write of zeroes or a discard that succeeded
@@ -240,6 +246,7 @@ pub const Hook = struct {
                 if (self.observer) |obs| self.zeroesLanded(obs, offset, len);
             },
         }
+        if (self.after) |a| a.call(a.ctx);
         self.in_flight = false;
         self.settled.broadcast();
     }

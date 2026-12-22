@@ -209,6 +209,8 @@ pub const Runner = struct {
     bridge: ring_matcher.Bridge = undefined,
     bridge_ready: bool = false,
     bridge_mutex: sys.Mutex = .{},
+    /// The observer said a gap since the rings were last drained for one.
+    gap_undrained: std.atomic.Value(bool) = .init(false),
     /// Held while the guest's SSH host key is pinned: one pin at a time, and never `mutex`, so a
     /// pause or a stop never waits on the guest's SSH.
     ssh_pin_mutex: sys.Mutex = .{},
@@ -390,7 +392,7 @@ pub const Runner = struct {
         } else |err| switch (err) {
             else => r.gpa.destroy(obs),
         }
-        r.hook = .{ .store = st, .observer = r.obs };
+        r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
         r.hook_ready = true;
         r.block = r.hook.blockHook();
     }
@@ -404,14 +406,22 @@ pub const Runner = struct {
         switch (ev) {
             // libkrun ends the process when the guest powers off, and nothing of the helper runs
             // after: a commit or a gap, which the guest's last writes give before it can power
-            // off, drains the rings and gives the facts here, while the guest waits on the write.
-            .commit, .gap => {
-                r.drainRingsLocked();
-                r.bridge.flushFacts();
-                r.noteOpinions();
+            // off, drains the rings and gives the facts while the guest waits on the write. One
+            // write may give thousands of gaps, and the guest fill the rings again after each
+            // drain: they share one, at the write's end.
+            .commit => {
+                r.gap_undrained.store(false, .release);
+                r.drainLocked();
             },
+            .gap => r.gap_undrained.store(true, .release),
             .fact => {},
         }
+    }
+
+    /// The write hook's `after`: what the gaps of the write owe.
+    fn afterDiskCall(ctx: *anyopaque) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        if (r.gap_undrained.swap(false, .acq_rel)) r.drain();
     }
 
     fn onBoundaryConnection(ctx: *anyopaque, conn: matcher_mod.types.Connection, line_n: u64) void {
