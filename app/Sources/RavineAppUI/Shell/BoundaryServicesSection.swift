@@ -64,9 +64,7 @@ struct BoundaryServicesSection: View {
         }
         .onChange(of: confirming) { oldValue, newValue in
             if oldValue == nil, newValue != nil {
-                ShellState.releaseDismissedPanelFocus()
-                ShellState.releaseOrphanedResponder()
-                Task { @MainActor in ShellState.releaseOrphanedResponder() }
+                ShellState.releaseFocusOfClosedForm()
             }
         }
     }

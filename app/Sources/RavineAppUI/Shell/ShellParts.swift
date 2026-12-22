@@ -256,34 +256,27 @@ struct DockColumn<Content: View>: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(content.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
             .accessibilityLabel(content.isSecrets ? "Secrets" : "Boundary")
-            .onAppear {
-                if isPresented, !reportedMounted {
-                    reportedMounted = true
-                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true)
-                }
-            }
+            .onAppear { report(mounted: isPresented) }
             .onDisappear {
                 ShellState.releaseOrphanedResponder()
-                if reportedMounted {
-                    reportedMounted = false
-                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
-                }
+                report(mounted: false)
             }
             .onChange(of: isPresented) { _, presented in
-                if presented, !reportedMounted {
-                    reportedMounted = true
-                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true)
-                } else if !presented, reportedMounted {
-                    reportedMounted = false
-                    ShellState.releaseOrphanedResponder()
-                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
-                }
+                if !presented, reportedMounted { ShellState.releaseOrphanedResponder() }
+                report(mounted: presented)
             }
             .onChange(of: content) { previous, next in
                 guard reportedMounted else { return }
                 AppKitTracerBridge.shared.noteDockMounted(host: host, content: previous, mounted: false)
                 AppKitTracerBridge.shared.noteDockMounted(host: host, content: next, mounted: true)
             }
+    }
+
+    /// Tells the tracer once each time the dock comes or goes.
+    private func report(mounted: Bool) {
+        guard mounted != reportedMounted else { return }
+        reportedMounted = mounted
+        AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: mounted)
     }
 }
 

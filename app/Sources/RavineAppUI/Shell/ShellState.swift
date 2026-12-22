@@ -378,6 +378,14 @@ final class ShellState {
         releaseDismissedPanelFocus(in: window, preservingLiveResponder: true)
     }
 
+    /// A form gives way to something else inside a dock that stays: its field lets the keyboard go
+    /// now, and again on the next turn, once SwiftUI has taken the field away.
+    static func releaseFocusOfClosedForm() {
+        releaseDismissedPanelFocus()
+        releaseOrphanedResponder()
+        Task { @MainActor in releaseOrphanedResponder() }
+    }
+
     /// Where `firstResponder` lives relative to `window`.
     struct ResponderStatus {
         let isLive: Bool

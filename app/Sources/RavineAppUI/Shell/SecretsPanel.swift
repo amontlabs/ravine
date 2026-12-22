@@ -115,9 +115,7 @@ struct SecretsDockContent: View {
         .onChange(of: secretHandle.characterCount) { if !sendingOwn { mine = nil } }
         .onChange(of: mode) { oldMode, newMode in
             if (oldMode.isAdding && !newMode.isAdding) || (oldMode.confirmingDelete == nil && newMode.confirmingDelete != nil) {
-                ShellState.releaseDismissedPanelFocus()
-                ShellState.releaseOrphanedResponder()
-                Task { @MainActor in ShellState.releaseOrphanedResponder() }
+                ShellState.releaseFocusOfClosedForm()
             }
         }
         .ravineAnimation(Motion.select, value: mode.isAdding)
