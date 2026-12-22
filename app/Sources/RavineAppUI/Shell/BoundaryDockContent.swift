@@ -912,7 +912,7 @@ private struct BoundarySecretsSection: View {
         guard mine.flatMap({ store.sequences[$0] })?.isBusy != true, let secret = pick(in: free, history: history),
               !trimmed.isEmpty
         else { return }
-            mine = store.submitAttach(
+        mine = store.submitAttach(
             secret: secret, computer: computer.id, envVar: trimmed, allow: allowTicked, read: readTicked, history: history)
     }
 }

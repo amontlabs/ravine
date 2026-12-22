@@ -263,7 +263,6 @@ struct Palette: Equatable, Sendable {
     var nsE3: NSColor { nsColor(.e3) }
     var nsE4: NSColor { nsColor(.e4) }
     var nsLine2: NSColor { nsColor(.line2) }
-    var nsClay: NSColor { nsColor(.clay) }
     var nsCarmine: NSColor { nsColor(.carmine) }
     var nsFocusRing: NSColor { nsColor(.focusRing) }
     var nsInk: NSColor { nsColor(.ink) }
