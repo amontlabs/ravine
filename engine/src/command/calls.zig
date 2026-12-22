@@ -2182,7 +2182,8 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     while (true) {
         const update = switch (try pollNext(s, f, look_ms, &tries)) {
             .stopped => {
-                try world.err.writeAll("Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.\n");
+                const left = "Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.";
+                if (s.json) try jsonl.noticeLine(world.err, "not_waited_for", left) else try world.err.writeAll(left ++ "\n");
                 return null;
             },
             .retry => continue,

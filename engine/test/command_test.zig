@@ -3349,6 +3349,32 @@ test "no text a server says over ssh reaches the terminal raw, whatever command 
     }
 }
 
+test "an import no longer waited for says so, with --json as a line of JSON" {
+    var tmp = try support.TmpDir.make("cmd-import-left");
+    defer tmp.remove();
+    try sys.writeFileAtomic(tmp.path(), "notes.txt", "x");
+    var file_buf: sys.PathBuf = undefined;
+    const file = try tmp.sub(&file_buf, "notes.txt");
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), fake_history, &.{});
+    defer fake.stop();
+    const taken: support.RequestAnswer = .{ .reply = .{ .accepted = .{ .op = @fromBackingInt(4) } } };
+    fake.answerRequests(&.{ taken, taken });
+    // Asked to stop from the start, as by Ctrl-C while it waits.
+    const stop: std.atomic.Value(bool) = .init(true);
+    const text = try runIn(tmp.path(), &.{ "computers", "import", "7", file }, .{ .stop = &stop });
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectHolds(text.err, "Stopped waiting. The copy goes on in the engine");
+    const json = try runIn(tmp.path(), &.{ "computers", "import", "7", file, "--json" }, .{ .stop = &stop });
+    defer json.deinit();
+    try json.expectCode(0);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const said = try jsonLines(arena_state.allocator(), json.err);
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("not_waited_for", str(said[0], "warning"));
+}
+
 test "no text of a state, an event or an import's line is printed raw, whatever it holds" {
     // The client takes no state whose texts break the engine's rules: this holds the printers to
     // it all the same, on values nothing checked.
