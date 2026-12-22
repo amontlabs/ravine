@@ -359,6 +359,29 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         }
     }
 
+    /// What a preview asks for, as the engine writes it. A key of another form is refused, and
+    /// neither the refusal nor the key as it prints holds any of it.
+    @Test func aPreviewsKeyIsReadAndNeverPrinted() throws {
+        let text = String(repeating: "0123456789abcdef", count: 4)
+        func answer(_ body: String) throws -> PreviewKey { try RavineJSON.decode(PreviewKey.self, from: json("{\"v\":9,\(body)}")) }
+        let key = try answer(#""kind":"key","data":"\#(text)""#)
+        #expect(key == .key(try #require(PreviewKeyText(text))))
+        #expect(try answer(#""kind":"none""#) == .none)
+        #expect(try answer(#""kind":"forgotten""#) == .forgotten)
+        for printed in ["\(key)", String(reflecting: key), "\(Optional(key) as Any)"] { #expect(!printed.contains("0123")) }
+        for bad in [String(text.dropLast()), text + "0", text.uppercased(), String(text.dropLast()) + "g", String(text.dropLast()) + "é", ""] {
+            do {
+                _ = try answer(#""kind":"key","data":"\#(bad)""#)
+                Issue.record("read a key of \(bad.utf8.count) bytes")
+            } catch {
+                #expect(!"\(error)".contains("0123"), "\(error)")
+            }
+        }
+        for body in [#""kind":"key""#, #""kind":"key","data":null"#, #""kind":"other""#, #""data":"\#(text)""#] {
+            #expect(throws: RavineError.self, "\(body)") { try answer(body) }
+        }
+    }
+
     /// A fork names both the computer and the checkpoint it came from, and a computer set up
     /// from nothing names neither: one without the other is refused.
     @Test func aParentIsBothFieldsOrNeither() throws {

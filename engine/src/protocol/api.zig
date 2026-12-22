@@ -368,6 +368,7 @@ pub const TextKind = enum {
     service_name,
     field_key,
     field_value,
+    preview_key,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -894,6 +895,12 @@ pub const ComputerFilter = struct { computer: ?ComputerId };
 pub const SecretRef = struct { secret: SecretId };
 pub const LinkRef = struct { link: LinkId };
 pub const PortRef = struct { port: PortId };
+/// The key a preview's proxy asks for, as its helper made it.
+pub const PreviewKeyText = Text(64, .preview_key);
+/// What the engine says of an open preview's key. `none`: its helper is of before keys, and the
+/// proxy serves any program of the Mac. `forgotten`: the engine started again since the preview
+/// opened, and no longer knows; closed and opened again, it has a key the engine knows.
+pub const PreviewKey = union(enum(u8)) { key: PreviewKeyText = 1, none: void = 2, forgotten: void = 3 };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };
@@ -1187,7 +1194,9 @@ pub const CheckpointsRead = union(enum(u8)) { list: CheckpointsQuery = 2, diff: 
 pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef = 3 };
 pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3, grant: PortRange = 4, revoke: PortRange = 5 };
-pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
+/// `preview_key`: what an open preview asks for before it serves anyone, for who shows it. It is in
+/// no row, event or snapshot: this read is the one way out of the engine for a key.
+pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1, preview_key: PortRef = 6 };
 /// A null computer reads the engine's own record, which holds every event.
 pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
 pub const ReceiptsRead = union(enum(u8)) {
@@ -1773,6 +1782,7 @@ pub const ReadReply = union(enum(u8)) {
     panels_list: Chunk = 23,
     /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
     panels_show: Chunk = 24,
+    ports_preview_key: PreviewKey = 26,
 };
 
 /// An extension imported: its id, and the digest of its manifest, which installing it shows.
@@ -2309,7 +2319,7 @@ fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
         .ports_list => .ports_list,
         .computers_list => .computers_list,
         .computers_get => .computers_get,
-        .engine_status, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2469,7 +2479,7 @@ fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody)
                             .imported => {},
                             .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,
                         },
-                        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
+                        .engine_status, .ports_preview_key, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
                     };
                 },
             }

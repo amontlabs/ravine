@@ -74,6 +74,30 @@ extension RavineE2ETests {
             }
         }
 
+        /// A preview's key comes from the engine by its own read, and by no row; a forward has none,
+        /// and nor has a preview that closed.
+        @MainActor @Test func aPreviewsKeyIsAskedForByItsPort() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let store = env.store
+                let main = try await env.setUp("e2e-preview")
+                try await env.act(.start(computer: main), "start") { env.computer(main)?.state == .running }
+                _ = store.submitPreview(computer: main, guestPort: 3000, history: store.projection?.history)
+                try await env.waitUntil("what the preview needs") {
+                    store.projection.flatMap { PortPreview.target(computer: main, guestPort: 3000, in: $0) } != nil && store.actions.isEmpty
+                }
+                let proxy = try #require(try env.projection.previewPort(of: main))
+                let forward = try #require(PortPreview.forward(computer: main, guestPort: 3000, in: try env.projection))
+                let key = try #require(PreviewKeyText(String(repeating: "a", count: 64)))
+                #expect(await store.previewKey(port: proxy.id) == .success(.key(key)))
+                #expect(!String(describing: try env.projection).contains(key.text))
+                guard case .failure(let refused) = await store.previewKey(port: forward.id) else { throw E2EFailure("a forward has a key") }
+                #expect(refused.code == .unknownPort)
+                try await env.act(.closePort(port: proxy.id), "close the preview") { (try? env.projection.previewPort(of: main)) == .some(nil) }
+                guard case .failure(let gone) = await store.previewKey(port: proxy.id) else { throw E2EFailure("a closed preview has a key") }
+                #expect(gone.code == .unknownPort)
+            }
+        }
+
         /// One action under way per key, against the real loop: two submits of one computer in
         /// one turn start one call, one of another key starts its own, and each ends `done` once
         /// the state shown holds it. A secret's value is wiped once its call returned, and the
@@ -976,6 +1000,7 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
         try inner.portsOpen(computer: computer, guestPort: guestPort, kind: kind)
     }
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.portsClose(port: port) }
+    func portsPreviewKey(port: UInt64) throws(RavineError) -> PreviewKey { try inner.portsPreviewKey(port: port) }
     func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
         try inner.portsGrant(computer: computer, first: first, last: last)
     }

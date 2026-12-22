@@ -1835,6 +1835,22 @@ pub const Engine = struct {
                     appendByComputer(&list.grants, st.port_grants.constSlice(), f.computer);
                     return .reply;
                 },
+                .preview_key => |r| {
+                    const i = indexOf(&st.ports, r.port) orelse return self.refuse(.unknown_port);
+                    const row = &st.ports.items[i];
+                    switch (row.kind) {
+                        // A client of protocol v8 is told of no preview.
+                        .preview => if (negotiated_version == 8) return self.refuse(.unknown_port),
+                        .oneshot_callback, .forward => return self.refuse(.unknown_port),
+                    }
+                    switch (row.state) {
+                        .open => {},
+                        .opening, .closing => return self.refuse(.operation_under_way),
+                    }
+                    const d = &self.opts.driver;
+                    self.reply.* = .{ .read = .{ .ports_preview_key = if (d.preview_key_fn) |of| of(d.ctx, row.computer, row.id) else .none } };
+                    return .reply;
+                },
             },
             .record => |r| switch (r) {
                 .query => |q| {

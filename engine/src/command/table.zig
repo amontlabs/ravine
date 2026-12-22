@@ -654,7 +654,7 @@ pub const specs = [_]Spec{
     .{
         .action = .ports_open,
         .kind = "granting",
-        .about = "Opens a port of a computer on your Mac, at http://<port>.c<computer>.localhost:<port on your Mac>. A forward reaches the port inside the computer; the preview reaches the computer's preview, and takes port 0. With --server, the port opens on that server, which alone reaches it, and not on your Mac.",
+        .about = "Opens a port of a computer on your Mac, at http://<port>.c<computer>.localhost:<port on your Mac>. A forward reaches the port inside the computer; the preview takes port 0, and only Ravine's preview window can use it: its proxy asks for a key this command does not print. With --server, the port opens on that server, which alone reaches it, and not on your Mac.",
         .params = &.{
             computer,
             arg("guest_port", .{ .number = .{ .min = 0, .max = std.math.maxInt(u16) } }, "The port inside the computer: 0 for the preview."),
@@ -1091,6 +1091,11 @@ pub const Exit = enum(u8) {
     }
 };
 
+/// The reads the command has no action for, each for its reason.
+/// `ports_preview_key`: the key lets whoever holds it go out as the computer, with its secrets. It
+/// is for the window that shows the preview, and a terminal's text is kept, copied and piped.
+const not_said = [_][]const u8{"ports_preview_key"};
+
 /// Which half of the protocol an action's call is in: a mutating call, a read, or an engine
 /// control/stream message of its own (`engine follow`, `engine stop`).
 pub const Half = enum { mutation, read, follow, control };
@@ -1116,12 +1121,20 @@ comptime {
     for (specs, 0..) |s, i| {
         if (@backingInt(s.action) != i) @compileError("the table is not in the order of Action at " ++ @tagName(s.action));
     }
-    // Every call of the protocol is an action of the command.
+    // Every call of the protocol is an action of the command, but for the reads of `not_said`.
+    for (not_said) |name| {
+        if (@hasField(Action, name)) @compileError("said to have no action in the command, and has one: " ++ name);
+        const group, const action = std.mem.cutScalar(u8, name, '_') orelse @compileError("not a read of the protocol: " ++ name);
+        if (!@hasField(api.ReadCall, group) or !@hasField(@FieldType(api.ReadCall, group), action)) @compileError("not a read of the protocol: " ++ name);
+    }
     for (.{ api.MutationCall, api.ReadCall }) |Half_| {
         const half = @typeInfo(Half_).@"union";
         for (half.field_names, half.field_types) |group, Actions| {
             for (@typeInfo(Actions).@"union".field_names) |a| {
-                if (!@hasField(Action, group ++ "_" ++ a)) @compileError("the call " ++ group ++ "." ++ a ++ " has no action in the command");
+                const said = for (not_said) |name| {
+                    if (std.mem.eql(u8, name, group ++ "_" ++ a)) break false;
+                } else true;
+                if (said and !@hasField(Action, group ++ "_" ++ a)) @compileError("the call " ++ group ++ "." ++ a ++ " has no action in the command");
             }
         }
     }

@@ -226,8 +226,15 @@ pub const registry = [_]Artifact{
         .pattern = "computers/<id>/boundary.log",
         .kind = .diagnostic_log,
         .writer = "src/helper/runner/managed_net.zig (boundary.record)",
-        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig dumps its tail",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
         .purpose = "The boundary's own lines, also sent to the recorder",
+    },
+    .{
+        .pattern = "computers/<id>/boundary.log.1",
+        .kind = .diagnostic_log,
+        .writer = "src/helper/runner/managed_net.zig (boundary.record), once boundary.log is full",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
+        .purpose = "The lines before those of boundary.log",
     },
     .{
         .pattern = "computers/<id>/gvproxy.log",
@@ -239,9 +246,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/helper.log",
         .kind = .diagnostic_log,
-        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig",
+        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
         .consumer = "operator diagnostics",
-        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope",
+        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope, why a fork of the computer was not made, and which file of one held a private key that is cut",
     },
     .{
         .pattern = "computers/<id>/helper.plist",

@@ -23,8 +23,8 @@ struct BoundaryPortsSection: View {
     @State private var copied: UInt64?
     @State private var range = ""
     @State private var refusal: PortGrantInput.Refusal?
-    /// The previews asked for here that wait for their forward or proxy to open.
-    @State private var previews: [SequenceID: UInt16] = [:]
+    /// The previews asked for here that do not show yet.
+    @State private var previews = PreviewRequests(windows: PreviewWindows.shared)
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
@@ -155,7 +155,7 @@ struct BoundaryPortsSection: View {
         .onChange(of: range) { refusal = nil }
         .onChange(of: computer.id) { previews.removeAll() }
         .onChange(of: ObjectIdentifier(store)) { previews.removeAll() }
-        .onChange(of: PreviewWatch(store: store, ids: Array(previews.keys))) { showReadyPreviews() }
+        .onChange(of: previews.awaited(in: store)) { previews.advance(in: store) }
         .resetCopyFlash($copied)
     }
 
@@ -283,15 +283,15 @@ struct BoundaryPortsSection: View {
     }
 
     /// The preview's button of `guestPort`: under way, with no click, while what it needs is
-    /// opening or closing, or while a preview asked for here waits for it.
+    /// opening or closing, or while a preview asked for here does not show yet.
     @ViewBuilder
     private func previewButton(_ guestPort: UInt16, paused: Bool, live: Bool, history: String?, why: String? = nil) -> some View {
-        let busy = previews.values.contains(guestPort) || store.previewIsBusy(computer: computer.id, guestPort: guestPort)
+        let busy = previews.isBusy(guestPort) || store.previewIsBusy(computer: computer.id, guestPort: guestPort)
         let title = paused ? DesignCopy.Ports.paused
             : busy ? DesignCopy.Ports.previewBusy
             : "\(DesignCopy.Ports.preview) \(guestPort)"
         IconButton(symbol: "eye", title: title, compact: true, isBusy: busy) {
-            preview(guestPort, history: history)
+            previews.ask(guestPort, of: computer.id, history: history, in: store)
         }
         .help(busy || paused ? title : why ?? title)
         .disabled(paused || !live)
@@ -324,30 +324,6 @@ struct BoundaryPortsSection: View {
             refusal = nil
             store.submit(.grantPorts(computer: computer.id, first: r.lowerBound, last: r.upperBound), history: history)
             range = ""
-        }
-    }
-
-    /// Opens what the preview needs, then the preview window once its forward and the
-    /// computer's preview proxy are open.
-    private func preview(_ guestPort: UInt16, history: String?) {
-        guard !previews.values.contains(guestPort), !store.previewIsBusy(computer: computer.id, guestPort: guestPort) else { return }
-        let id = store.submitPreview(computer: computer.id, guestPort: guestPort, history: history)
-        previews[id] = guestPort
-        showReadyPreviews()
-    }
-
-    private func showReadyPreviews() {
-        for (id, guestPort) in previews {
-            guard let sequence = store.sequences[id] else {
-                previews[id] = nil
-                continue
-            }
-            if sequence.isBusy { continue }
-            previews[id] = nil
-            guard sequence.isDone, let p = store.projection,
-                  let target = PortPreview.target(computer: computer.id, guestPort: guestPort, in: p)
-            else { continue }
-            PreviewWindows.shared.show(target, computerName: computer.name, store: store)
         }
     }
 
@@ -395,18 +371,5 @@ private struct ReportRail: Shape {
         p.move(to: CGPoint(x: rect.midX, y: rect.minY))
         p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
         return p
-    }
-}
-
-/// What a preview waits on: the store, the sequences asked for and the state shown.
-private struct PreviewWatch: Equatable {
-    let storeId: ObjectIdentifier
-    let phases: [ActionSequence.Phase?]
-    let seq: UInt64?
-
-    @MainActor init(store: RavineStore, ids: [SequenceID]) {
-        storeId = ObjectIdentifier(store)
-        phases = ids.sorted().map { store.sequences[$0]?.phase }
-        seq = store.projection?.seq
     }
 }

@@ -2461,7 +2461,7 @@ const exported = [_][]const u8{
     "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",
     "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",          "ravine_host_sync_ssh",
     "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",             "ravine_server_install",
-    "ravine_server_uninstall",
+    "ravine_server_uninstall",      "ravine_ports_preview_key",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2486,7 +2486,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 93), exported.len);
+    try testing.expectEqual(@as(usize, 94), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3006,7 +3006,15 @@ fn everyFunction() !void {
         defer gpa.free(of_main);
         try expectHolds(of_main, "\"kind\":\"forward\",\"state\":\"open\"");
         try expectHolds(of_main, "\"kind\":\"preview\",\"state\":\"open\"");
+        // The list names no key: it is the answer to a read of its own, for a preview alone.
+        try testing.expect(std.mem.indexOf(u8, of_main, &drivers.MockDriver.preview_key) == null);
+        const key = try takeText(lib("ravine_ports_preview_key")(a, preview_port, &out), &out);
+        defer gpa.free(key);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"kind\":\"key\",\"data\":\"" ++ drivers.MockDriver.preview_key ++ "\"}", key);
     }
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_preview_key")(a, forward_port, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_preview_key")(a, 99, &out));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), lib("ravine_ports_preview_key")(a, preview_port, null));
     // Pre-grants: kept as given, one overlapping refused, revoked only as granted.
     try expectOk(lib("ravine_ports_grant")(a, main, 3000, 3001));
     try expectCode(@backingInt(api.ErrorCode.port_grant_overlaps), lib("ravine_ports_grant")(a, main, 3001, 3005));

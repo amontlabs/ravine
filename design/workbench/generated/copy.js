@@ -337,6 +337,7 @@ window.RAVINE_COPY = Object.freeze({
     "previewWhy": "Preview through the computer's rules",
     "previewBusy": "Preview opening or closing",
     "previewUnguarded": "Some lookups may skip this computer's rules",
+    "previewShared": "Other programs on this Mac can use this preview until the computer restarts",
     "loopback": "loopback",
     "loopbackWhy": "Loopback only; bridged once open",
     "gone": "no listener",

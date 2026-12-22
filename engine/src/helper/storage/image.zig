@@ -267,6 +267,26 @@ pub fn makeFile(img: []u8, ino: u32, b: u64, dir: u64, name: []const u8, content
     try addEntry(img, dir, ino, name, 1);
 }
 
+/// Makes inode `ino` a symbolic link to `target`, named `name` in directory block `dir`. A target
+/// of 60 bytes or more lies in block `held`; a shorter one in the inode itself.
+pub fn makeLink(img: []u8, ino: u32, dir: u64, name: []const u8, target: []const u8, held: u64) Error!void {
+    const in_block = target.len >= 60;
+    writeInode(img, ino, 0xA1FF, target.len, 1, held, if (in_block) 1 else 0, 1);
+    const b = img[itable_block * block_size + (ino - 1) * inode_size ..][0..inode_size];
+    if (in_block) {
+        put32(b, 28, block_size / 512);
+        @memset(block(img, held), 0);
+        @memcpy(block(img, held)[0..target.len], target);
+        setBlockUsed(img, held, true);
+    } else {
+        put32(b, 32, 0);
+        @memset(b[40..100], 0);
+        @memcpy(b[40..][0..target.len], target);
+    }
+    setInodeUsed(img, ino, true);
+    try addEntry(img, dir, ino, name, 7);
+}
+
 /// Turns on `metadata_csum` and writes the superblock's and the journal superblock's
 /// checksums.
 pub fn sealChecksums(img: []u8) void {
@@ -274,6 +294,93 @@ pub fn sealChecksums(img: []u8) void {
     put32(sb, 0x64, std.mem.readInt(u32, sb[0x64..0x68], .little) | meta_csum.ro_metadata_csum);
     meta_csum.sealSuper(sb);
     meta_csum.sealJournalSuper(block(img, journal_block)[0..1024]);
+}
+
+pub fn inodeBytes(img: []u8, ino: u32) *[inode_size]u8 {
+    return img[itable_block * block_size + (ino - 1) * inode_size ..][0..inode_size];
+}
+
+/// The blocks of folder `ino`, by its extents or by ext2's block map, up to twelve.
+fn folderBlocks(img: []u8, ino: u32, out: *[12]u64) []u64 {
+    const b = inodeBytes(img, ino);
+    var n: usize = 0;
+    if (ext4.le32(b, 32) & ext4.extents_flag == 0) {
+        for (0..12) |i| {
+            if (ext4.le32(b, 40 + 4 * i) == 0) break;
+            out[n] = ext4.le32(b, 40 + 4 * i);
+            n += 1;
+        }
+        return out[0..n];
+    }
+    if (ext4.le16(b, 46) != 0) return out[0..0];
+    for (0..ext4.le16(b, 42)) |i| {
+        for (0..ext4.le16(b, 56 + 12 * i)) |k| {
+            if (n == out.len) return out;
+            out[n] = ext4.le32(b, 60 + 12 * i) + k;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+/// Turns on `metadata_csum` and writes every checksum of the filesystem again, as the kernel would
+/// have: the superblocks', and those of each inode in use, of its attributes and of its folder's
+/// blocks. A folder's blocks with no room for one are given it: their last record gives up 12
+/// bytes.
+pub fn sealAll(img: []u8) void {
+    const seed = meta_csum.seed(img[1024..2048]);
+    for (1..inodes + 1) |i| {
+        const ino: u32 = @intCast(i);
+        const b = inodeBytes(img, ino);
+        if (std.mem.allEqual(u8, b, 0)) continue;
+        if (ext4.le32(b, 104) != 0) meta_csum.sealAttributes(seed, ext4.le32(b, 104), block(img, ext4.le32(b, 104)));
+        if (b[1] & 0xF0 == 0x40) {
+            var blocks: [12]u64 = undefined;
+            for (folderBlocks(img, ino, &blocks)) |x| sealFolderBlock(block(img, x), meta_csum.inodeSeed(seed, ino, ext4.le32(b, 100)));
+        }
+        meta_csum.sealInode(seed, ino, b);
+    }
+    sealChecksums(img);
+}
+
+fn sealFolderBlock(b: []u8, seed: u32) void {
+    if (meta_csum.indexOf(b) != null) return meta_csum.sealIndexBlock(seed, b);
+    if (!meta_csum.hasDirTail(b)) {
+        var at: usize = 0;
+        for (0..block_size / 8) |_| {
+            const rec = ext4.le16(b, at + 4);
+            if (at + rec == block_size) {
+                put16(b, at + 4, rec - 12);
+                break;
+            }
+            at += rec;
+        }
+        const t = b[block_size - 12 ..];
+        @memset(t, 0);
+        put16(t, 4, 12);
+        t[7] = 0xDE;
+    }
+    meta_csum.sealDirBlock(seed, b);
+}
+
+/// That every checksum `sealAll` writes holds.
+pub fn expectSealed(img: []u8) !void {
+    const seed = meta_csum.seed(img[1024..2048]);
+    try testing.expect(meta_csum.superOk(img[1024..2048]));
+    try testing.expect(meta_csum.journalSuperOk(block(img, journal_block)[0..1024]));
+    for (1..inodes + 1) |i| {
+        const ino: u32 = @intCast(i);
+        const b = inodeBytes(img, ino);
+        if (std.mem.allEqual(u8, b, 0)) continue;
+        try testing.expect(meta_csum.inodeOk(seed, ino, b));
+        if (ext4.le32(b, 104) != 0) try testing.expect(meta_csum.attributesOk(seed, ext4.le32(b, 104), block(img, ext4.le32(b, 104))));
+        if (b[1] & 0xF0 != 0x40) continue;
+        var blocks: [12]u64 = undefined;
+        for (folderBlocks(img, ino, &blocks)) |x| {
+            const dir_seed = meta_csum.inodeSeed(seed, ino, ext4.le32(b, 100));
+            try testing.expect(if (meta_csum.indexOf(block(img, x)) != null) meta_csum.indexBlockOk(dir_seed, block(img, x)) else meta_csum.dirBlockOk(dir_seed, block(img, x)));
+        }
+    }
 }
 
 /// One run of blocks of a file.
