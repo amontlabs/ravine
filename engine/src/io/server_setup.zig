@@ -1046,10 +1046,13 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\        if [ "$TURN" -ge 5 ]; then STATE=answers; return 0; fi
     \\      else
     \\        ASK=0
+    \\        BEGAN=$(date +%s)
     \\        answers "$ASKED" "$ITS_DATA" || ASK=$?
     \\        if [ "$ASK" -eq 0 ]; then STATE=answers; return 0; fi
-    \\        # It was asked for as long as one is.
-    \\        if [ "$ASK" -eq 124 ]; then TURN=$((TURN + 10)); fi
+    \\        # The time it was asked counts: ten seconds at most, whatever a clock that was set says.
+    \\        TOOK=$(($(date +%s) - BEGAN))
+    \\        if [ "$ASK" -eq 124 ] || [ "$TOOK" -gt 10 ]; then TOOK=10; fi
+    \\        if [ "$TOOK" -gt 0 ]; then TURN=$((TURN + TOOK)); fi
     \\      fi
     \\      TURN=$((TURN + 1))
     \\      sleep 1
@@ -1354,40 +1357,56 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  BEFORE=${SERVED_PATH%/ravine}
     \\  BEFORE=${BEFORE##*/}
     \\  CANNOT="the service or the link to it could not be written, so what the server ran before was left there"
-    \\  mkdir -p "$HOME_CLEAN/.local/bin" "$UNIT_DIR" || stop "$CANNOT"
+    \\  cannot() {
+    \\    clear_kept
+    \\    # Its files are of no use to anybody, and the disk may be full.
+    \\    clear_copies "$BEFORE"
+    \\    stop "$CANNOT"
+    \\  }
+    \\  FIRST_ONE=no
+    \\  if [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; then
+    \\    FIRST_ONE=yes
+    \\    CANNOT="the service or the link to it could not be written, so nothing was installed"
+    \\  fi
+    \\  mkdir -p "$HOME_CLEAN/.local/bin" "$UNIT_DIR" || cannot
     \\  # The mark, whole before it has its name.
     \\  clear_kept
     \\  MARK="$KEPT.$$"
-    \\  mkdir -m 0700 "$MARK" || stop "$CANNOT"
+    \\  mkdir -m 0700 "$MARK" || cannot
     \\  if [ -n "$DATA_ARG" ]; then
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$NAME/ravine-engine --driver helper --systemd-scope --data $DATA_ARG --helper %h/.local/lib/ravine/$NAME/ravine-helper --libkrun %h/.local/lib/ravine/$NAME/libkrun.so --gvproxy %h/.local/lib/ravine/$NAME/gvproxy --kernel %h/.local/lib/ravine/$NAME/vmlinux --base-disk $DATA_ARG/base/disk.raw"
     \\  else
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$NAME/ravine-engine --driver helper --systemd-scope --helper %h/.local/lib/ravine/$NAME/ravine-helper --libkrun %h/.local/lib/ravine/$NAME/libkrun.so --gvproxy %h/.local/lib/ravine/$NAME/gvproxy --kernel %h/.local/lib/ravine/$NAME/vmlinux --base-disk %h/.local/share/ravine/base/disk.raw"
     \\  fi
-    \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$MARK/tried" && chmod 0644 "$MARK/tried" && ln -s "$DEST/ravine" "$MARK/tried-link" || { clear_kept; stop "$CANNOT"; }
+    \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$MARK/tried" && chmod 0644 "$MARK/tried" && ln -s "$DEST/ravine" "$MARK/tried-link" || cannot
     \\  if [ -d "$KEPT" ]; then
     \\    # Of a first install that never ran: this one takes its place, and still has nothing to go back to.
     \\    rm -f "$KEPT/started"
     \\    for file in tried-link tried; do
     \\      if [ ! -L "$MARK/$file" ]; then flush "$MARK/$file"; fi
-    \\      mv -f "$MARK/$file" "$KEPT/$file" || stop "$CANNOT"
+    \\      mv -f "$MARK/$file" "$KEPT/$file" || cannot
     \\    done
     \\    flush "$KEPT"
     \\  else
-    \\    if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! copy "$UNIT" "$MARK/unit"; then clear_kept; stop "$CANNOT"; fi
-    \\    if [ -L "$BIN" ] && ! copy "$BIN" "$MARK/link"; then clear_kept; stop "$CANNOT"; fi
+    \\    if { [ -e "$UNIT" ] || [ -L "$UNIT" ]; } && ! copy "$UNIT" "$MARK/unit"; then cannot; fi
+    \\    if [ -L "$BIN" ] && ! copy "$BIN" "$MARK/link"; then cannot; fi
     \\    for file in tried unit; do
     \\      if [ -f "$MARK/$file" ]; then flush "$MARK/$file"; fi
     \\    done
     \\    flush "$MARK"
-    \\    mv "$MARK" "$KEPT" || { clear_kept; stop "$CANNOT"; }
+    \\    mv "$MARK" "$KEPT" || cannot
     \\  fi
     \\  clear_kept
     \\  flush "$HOME_CLEAN/.local/lib"
     \\  say 'RAVINE_PHASE service'
     \\  if ! place tried tried-link; then
+    \\    if [ "$FIRST_ONE" = yes ]; then
+    \\      rm -f "$UNIT"
+    \\      drop_kept
+    \\      cannot
+    \\    fi
     \\    go_back look
-    \\    if [ "$WENT" = back ]; then stop "$CANNOT"; fi
+    \\    if [ "$WENT" = back ]; then cannot; fi
     \\  else
     \\    start_engine restart
     \\    case "$STATE" in
@@ -1403,7 +1422,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    esac
     \\    go_back restart
     \\  fi
-    \\  printf 'RAVINE_SERVICE_FAILED\n'
+    \\  say RAVINE_SERVICE_FAILED
     \\  if [ "$WENT" = back ]; then
     \\    named_by "$UNIT"
     \\    clear_copies "$NAMED"
@@ -4141,6 +4160,38 @@ test "an engine that is slow is settled by the next install, and not restarted" 
         defer after.deinit(gpa);
         try testing.expect(!after.cut_install);
     }
+}
+
+test "an install that cannot write the service leaves what ran, and none of its files" {
+    const gpa = testing.allocator;
+    // The disk is full once the files are there: for the mark, for the unit, or for the link.
+    for ([_][]const u8{ "*before.*", "*service.tmp*", "*ravine.tmp*" }) |at| for ([_]bool{ true, false }) |first| {
+        errdefer std.debug.print("at: {s}, a first install: {}\n", .{ at, first });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        if (!first) try rig.serveRelease("0.1.4", false);
+        try rig.mkdirs(".local/bin");
+        if (!first) try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/0.1.4/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
+        const unit = if (first) try gpa.dupe(u8, "") else try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        inline for (.{ "cp", "ln" }) |name| try rig.program(name, "case \"$*\" in {s}) exit 1 ;; esac\nexec /bin/{s} \"$@\"\n", .{ at, name });
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        if (first) {
+            try testing.expectEqualStrings("the service or the link to it could not be written, so nothing was installed", res.detail.?);
+            for ([_][]const u8{ unit_path, bin_path, lib_path ++ "/0.2.0", kept_path }) |path| try rig.expectNone(path);
+            continue;
+        }
+        try testing.expectEqualStrings("the service or the link to it could not be written, so what the server ran before was left there", res.detail.?);
+        try rig.expectFile(unit_path, unit);
+        var link_buf: [sys.path_max]u8 = undefined;
+        try rig.expectPath(lib_path ++ "/0.1.4/ravine", try rig.linkAt(bin_path, &link_buf));
+        try rig.shell("systemctl --user is-active", .{});
+        try rig.expectNone(lib_path ++ "/0.2.0");
+        try rig.expectNone(kept_path);
+    };
 }
 
 test "a service systemd did not read again is not told as started" {
