@@ -652,3 +652,57 @@ test "a resolve computer that could not be handed its script says why" {
     try testing.expect(report.detail().len != 0);
     try testing.expect(std.mem.indexOf(u8, report.logTail(), "did not answer on SSH") != null);
 }
+test "what a resolve that was killed left is removed by the next, and one under way is left alone" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = try sys.pathZ(&base_buf, "{s}/base.raw", .{tmp.path()});
+    try fixtures.writeFile(base_path, "base");
+    var dir_buf: sys.PathBuf = undefined;
+    const recipes_dir = try sys.pathZ(&dir_buf, "{s}/recipes", .{tmp.path()});
+    try sys.mkdirPrivate(recipes_dir);
+    var resolve_buf: sys.PathBuf = undefined;
+    const resolve_dir = try sys.pathZ(&resolve_buf, "{s}/recipes/resolve", .{tmp.path()});
+    try sys.mkdirPrivate(resolve_dir);
+    // As an earlier version leaves them, with no lock beside them.
+    for ([_][]const u8{ "run-00000000deadbeef.raw", "run-00000000deadbeef.sh", "run-00000000deadbeef.log" }) |name| {
+        var buf: sys.PathBuf = undefined;
+        try fixtures.writeFile(try sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }), "left");
+    }
+
+    const Nested = struct {
+        cfg: *const builder.Config,
+        recipe: *const toml.Recipe,
+        depth: u8 = 0,
+        kept: bool = false,
+        stale_gone: bool = false,
+
+        fn spawn(ctx: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.depth == 0) {
+                self.depth = 1;
+                // A second resolve runs, whole, while this one's computer is under way.
+                var report: resolve.Report = .{};
+                if (resolve.resolveInVm(gpa, self.cfg, self.recipe, null, .add, .all, &report)) |_| {} else |_| {}
+                self.kept = store.nonEmptyFile(&sys.real, launch.disk_path);
+                var buf: sys.PathBuf = undefined;
+                const dir = std.fs.path.dirname(launch.disk_path).?;
+                const stale = sys.pathZ(&buf, "{s}/run-00000000deadbeef.raw", .{dir}) catch return error.RunnerFailed;
+                self.stale_gone = !store.nonEmptyFile(&sys.real, stale);
+            }
+            return error.RunnerFailed;
+        }
+    };
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var nested: Nested = .{ .cfg = undefined, .recipe = recipe };
+    const cfg: builder.Config = .{ .data_dir = tmp.path(), .base_disk_path = base_path, .runner = .{ .ctx = &nested, .spawn_fn = Nested.spawn } };
+    nested.cfg = &cfg;
+    var report: resolve.Report = .{};
+    try testing.expectError(error.ResolveFailed, resolve.resolveInVm(gpa, &cfg, recipe, null, .add, .all, &report));
+    try testing.expect(nested.stale_gone);
+    try testing.expect(nested.kept);
+    const left = try sys.listDir(gpa, resolve_dir);
+    defer sys.freeNames(gpa, left);
+    try testing.expectEqual(@as(usize, 0), left.len);
+}

@@ -102,6 +102,22 @@ pub const FileLock = struct {
     }
 };
 
+/// Whether the file at `path`, which what one process makes and removes is marked by, is held by
+/// none: that process ended, or an earlier version made no such file. One that cannot be looked at
+/// counts as held.
+pub fn unheld(s: *const Sys, path: [:0]const u8) bool {
+    const fd = s.open(path, .write_existing) catch |err| return switch (err) {
+        error.NotFound => true,
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => false,
+    };
+    // Found free, the lock is let go at once: closing the descriptor does it.
+    defer s.close(fd);
+    s.lockExclusive(fd) catch |err| return switch (err) {
+        error.AlreadyLocked, error.LockFailed => false,
+    };
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The registry of recipes
 // ---------------------------------------------------------------------------------------------

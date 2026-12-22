@@ -845,3 +845,38 @@ test "the runner hands its build computer to the real delivery: the helper is st
     child.killAndWait();
     try testing.expectEqual(@as(usize, 0), try setup.folders());
 }
+
+test "the folder and disk of a build whose process was killed are removed by the next build, and those of a build under way are not" {
+    if (!spawns_helpers) return;
+    var setup = try Setup.init(helper_hangs);
+    defer setup.deinit();
+    var delivered: Delivered = .{ .data_dir = setup.dataDir() };
+    const cfg: helper_build.Config = .{ .build_data_dir = setup.dataDir(), .helper_bin = setup.helper(), .deliver = delivered.deliver() };
+    // A build under way, as another `ravine`'s.
+    var other: helper_build.HelperBuildRunner = .{ .cfg = cfg };
+    const other_launch = setup.launch(&build_hosts);
+    const under_way = try other.runner().spawn(&other_launch);
+    defer under_way.killAndWait();
+    // What a killed one left, and one whose helper runs on without it.
+    var bufs: [4]sys.PathBuf = undefined;
+    const left = try sys.pathZ(&bufs[0], "{s}/computers/c-00000000000000aa", .{setup.dataDir()});
+    const runs_on = try sys.pathZ(&bufs[1], "{s}/computers/c-00000000000000bb", .{setup.dataDir()});
+    for ([_][:0]const u8{ left, runs_on }) |dir| {
+        try sys.mkdirPrivate(dir);
+        var buf: sys.PathBuf = undefined;
+        try fixtures.writeFile(try sys.pathZ(&buf, "{s}/disk.raw", .{dir}), "gigabytes");
+    }
+    var held = (try helper_daemon.lock.tryTake(try sys.pathZ(&bufs[2], "{s}/{s}", .{ runs_on, helper_daemon.lock.file_name }))).?;
+    defer held.release();
+
+    var mine: helper_build.HelperBuildRunner = .{ .cfg = cfg };
+    try fixtures.writeFile(setup.disk(), "a disk");
+    const launch = setup.launch(&build_hosts);
+    const child = try mine.runner().spawn(&launch);
+    try testing.expect(!fixtures.exists(left));
+    try testing.expect(fixtures.exists(runs_on));
+    try testing.expectEqual(@as(usize, 3), try setup.folders());
+    try testing.expectEqual(builder.ChildStatus.running, under_way.poll());
+    child.killAndWait();
+    try testing.expectEqual(@as(usize, 2), try setup.folders());
+}

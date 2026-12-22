@@ -890,6 +890,24 @@ pub fn resolveInVm(
     var log_buf: sys.PathBuf = undefined;
     const log_path = sys.pathZ(&log_buf, "{s}/{s}.log", .{ resolve_dir, run_name }) catch return error.IoFailed;
 
+    // Held for as long as this resolve runs: its files are its own, and are left once it is free.
+    var own_buf: sys.PathBuf = undefined;
+    const own_path = sys.pathZ(&own_buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run_name }) catch return error.IoFailed;
+    var own = own: {
+        // One at a time marks its files and removes those of others, so none is taken for left
+        // between its making and its lock.
+        var turn_buf: sys.PathBuf = undefined;
+        const turn_path = sys.pathZ(&turn_buf, "{s}/recipes/resolve.lock", .{cfg.data_dir}) catch return error.IoFailed;
+        var turn = try takeLock(cfg, turn_path);
+        defer turn.release();
+        sweepRuns(gpa, s, resolve_dir);
+        break :own try takeLock(cfg, own_path);
+    };
+    defer own.release();
+    defer s.unlink(own_path) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+
     const script = try resolveScriptAlloc(gpa, recipe, previous, mode, scope, nix.default_nix_version);
     defer gpa.free(script);
 
@@ -949,6 +967,34 @@ pub fn resolveInVm(
     defer gpa.free(raw_json);
 
     return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
+}
+
+const run_lock_suffix = ".lock";
+
+fn takeLock(cfg: *const builder.Config, path: [:0]const u8) Error!store.FileLock {
+    return store.FileLock.acquire(cfg.s, path, 10_000, 10, cfg.stopping) catch |err| switch (err) {
+        error.Cancelled => error.Cancelled,
+        error.Busy, error.IoFailed => error.IoFailed,
+    };
+}
+
+/// Removes the disks, scripts and logs of resolves whose process ended without removing them. The
+/// caller has the turn. What cannot be removed stays for the next.
+fn sweepRuns(gpa: std.mem.Allocator, s: *const Sys, resolve_dir: [:0]const u8) void {
+    const names = s.listDir(gpa, resolve_dir) catch return;
+    defer sys.freeNames(gpa, names);
+    // A run's lock goes last: until then its other files are known for left.
+    for ([_]bool{ false, true }) |locks| {
+        for (names) |name| {
+            if (!std.mem.startsWith(u8, name, "run-") or std.mem.endsWith(u8, name, run_lock_suffix) != locks) continue;
+            const run = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+            var buf: sys.PathBuf = undefined;
+            if (!store.unheld(s, sys.pathZ(&buf, "{s}/{s}" ++ run_lock_suffix, .{ resolve_dir, run }) catch continue)) continue;
+            s.unlink(sys.pathZ(&buf, "{s}/{s}", .{ resolve_dir, name }) catch continue) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
+    }
 }
 
 fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const u8, host_log_path: [:0]const u8, report: *Report) void {
