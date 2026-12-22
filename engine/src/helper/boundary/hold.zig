@@ -43,8 +43,10 @@ pub const monotonicMs = net.monotonicMs;
 
 pub const Key = [32]u8;
 
-/// The most fields of a held call to a service its fingerprint keeps.
-pub const fields_kept = 4;
+/// The most fields of a held call to a service its fingerprint keeps: every key its rules can
+/// name. One left out would be unclear, and a rule that denies by it would refuse the call your
+/// yes let go.
+pub const fields_kept = rules.rules_max;
 
 /// One field of a held call to a service: its key, and its one value when it read as one.
 pub const KeptField = struct {

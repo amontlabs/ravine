@@ -1520,6 +1520,32 @@ test "a call a rule holds goes on once you allow it once, and is refused when yo
     try testing.expect(std.mem.find(u8, lines, "\"how\":\"you\"") != null);
 }
 
+test "your yes lets a held call go whose rules read more fields than its ask keeps" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    // Each deny reads a field of its own: none of them names this call's.
+    try b.openFor(&service, "limited",
+        \\{"id":"show","action":"hold","host":"","service":PORT,"path_prefix":"/api/show"},
+        \\{"id":"a","action":"deny","host":"","service":PORT,"field":{"key":"a","op":"equals","values":["x"]}},
+        \\{"id":"b","action":"deny","host":"","service":PORT,"field":{"key":"b","op":"equals","values":["x"]}},
+        \\{"id":"c","action":"deny","host":"","service":PORT,"field":{"key":"c","op":"equals","values":["x"]}},
+        \\{"id":"d","action":"deny","host":"","service":PORT,"field":{"key":"d","op":"equals","values":["x"]}},
+        \\{"id":"e","action":"deny","host":"","service":PORT,"field":{"key":"e","op":"equals","values":["x"]}}
+    );
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const body = "{\"a\":\"1\",\"b\":\"1\",\"c\":\"1\",\"d\":\"1\",\"e\":\"1\"}";
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write(std.fmt.comptimePrint("POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    try waitParked(b.h, 1);
+    var begun = hold.Fingerprint.Begun.ofService(service.port, 1, "POST", "/api/show");
+    _ = try b.h.shared.holds.answer(.{ .key = begun.finish(hold.bodyHash(body)).key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try p.message(&buf)));
+}
+
 test "in a closed computer the channel still serves a granted call, while the network stays closed" {
     var service: FakeService = .{};
     try service.start();
