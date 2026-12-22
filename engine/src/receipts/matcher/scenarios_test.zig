@@ -1922,6 +1922,36 @@ test "a file whose removal there was no room for is not taken to have its name s
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(freed).?);
 }
 
+test "the last remover of a file is not known past a removal there was no room for" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    const key: FileKey = .{ .dev = root_dev, .ino = 40, .gen = 1 };
+    const a = try entry(500, "a");
+    const b = try entry(500, "b");
+    try m.commit(0, 20, 0, 1, &.{ .{ .op = .create, .file = key, .mode = 0o644, .entry = a }, .{ .op = .link, .file = key, .entry = b } });
+    // One name goes with no report, and the other in a transaction that fills the table first.
+    try m.commit(0, 21, 0, 3, &.{.{ .op = .unlink, .file = key, .entry = a }});
+    for (0..5) |i| try m.fact(0, 22, 4 + i, &.{ .op = .change, .file = .{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 });
+    try m.fact(0, 22, 9, &.{ .op = .unlink, .file = key, .entry = b });
+    try m.applied(0, 22);
+    try m.flush(0, 0, null, 22);
+    try m.delivered(0, 22);
+    for (0..2) |_| {
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |_| {}
+        m.took(at);
+        try m.letGo();
+    }
+    const freed = m.nextFact();
+    try m.commit(0, 23, 0, 10, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+    try m.delivered(0, 23);
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(freed).?);
+}
+
 test "a raw write whose fact there was no room for does not account for the next write of its block" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
     const m = try testing.allocator.create(M);

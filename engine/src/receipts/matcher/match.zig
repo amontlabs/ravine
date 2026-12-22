@@ -2327,6 +2327,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 sum.gap = true;
                 return;
             };
+            // A fact left out since can have been of a later removal, unless the freeing began with this one.
+            if (self.forgotten[f.count].left_out) |x| if (removed < names.freed_at and removed <= x.hi and x.lo <= f.commit) {
+                sum.gap = true;
+                return;
+            };
             // Of a file from before anything was seen, a name could have been in a directory not seen,
             // and removed since: unless the freeing began with the removal.
             if (planted != .names_left_ignored and !names.whole and removed < names.freed_at and self.anyBlind(f.count, f.commit)) {
