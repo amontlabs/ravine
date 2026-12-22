@@ -571,12 +571,13 @@ zig_process_running() {
   return 1
 }
 
-# prune_zig_cache [CACHE_DIR]: when the local shared Zig cache is active (CI unset and
-# RAVINE_ISOLATED_ZIG_CACHE != 1) and no live zig compiler process is running, safely prunes oldest
-# entries under o/, z/, h/, c/, tmp/ when total size exceeds RAVINE_ZIG_CACHE_MAX_MB (default 6144
-# = 6 GiB) or entries have been untouched for more than 7 days. Uses a non-blocking lock, skips
-# symlinked subdir roots, and re-checks lstat/mtime before deleting so recently touched entries are
-# never removed.
+# prune_zig_cache [CACHE_DIR]: keeps the local shared Zig cache bounded when it is active (CI unset
+# and RAVINE_ISOLATED_ZIG_CACHE != 1) and no live zig compiler process is running. A manifest in h/
+# names outputs under o/ that only Zig can tell, and Zig fails on a manifest whose output is gone,
+# so no output is removed while a manifest stays. Manifests, z/, c/ and tmp/ entries untouched for
+# more than 7 days are removed on their own. Once the total exceeds RAVINE_ZIG_CACHE_MAX_MB
+# (default 6144 = 6 GiB), every manifest goes, then every output not touched in the last hour.
+# Uses a non-blocking lock, skips symlinked subdir roots, and re-checks lstat/mtime before deleting.
 prune_zig_cache() {
   [ -z "${CI:-}" ] || return 0
   [ "${RAVINE_ISOLATED_ZIG_CACHE:-0}" != "1" ] || return 0
@@ -649,6 +650,7 @@ prune_zig_cache() {
           }
           $total_bytes += $size;
           push @entries, {
+            sub    => $sub,
             path   => $path,
             size   => $size,
             mtime  => $newest,
@@ -694,7 +696,7 @@ prune_zig_cache() {
 
       my @kept;
       for my $e (@entries) {
-        if ($e->{mtime} < $age_cutoff && $e->{mtime} <= $protect_cutoff) {
+        if ($e->{sub} ne "o" && $e->{mtime} < $age_cutoff && $e->{mtime} <= $protect_cutoff) {
           push @kept, $e unless $delete_entry->($e, 1);
         } else {
           push @kept, $e;
@@ -702,11 +704,21 @@ prune_zig_cache() {
       }
 
       if ($total_bytes > $max_bytes) {
-        my @eligible = sort { $a->{mtime} <=> $b->{mtime} }
-          grep { $_->{mtime} <= $protect_cutoff } @kept;
-        for my $e (@eligible) {
-          last if $total_bytes <= $max_bytes;
-          $delete_entry->($e, 0);
+        my $manifests = "$root/h";
+        my $kept_manifests = 0;
+        if (!-l $manifests && opendir(my $dh, $manifests)) {
+          while (defined(my $name = readdir($dh))) {
+            next if $name eq "." || $name eq "..";
+            $kept_manifests = 1 unless unlink("$manifests/$name") || !lstat("$manifests/$name");
+          }
+          closedir($dh);
+        } elsif (-l $manifests) {
+          $kept_manifests = 1;
+        }
+        if (!$kept_manifests) {
+          for my $e (grep { $_->{sub} ne "h" && $_->{mtime} <= $protect_cutoff } @kept) {
+            $delete_entry->($e, 0);
+          }
         }
       }
     ' "$cache_dir" "$max_mb" "$max_age_days" 2>/dev/null || true

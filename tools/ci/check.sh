@@ -386,7 +386,7 @@ ci_checks_suite() {
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
-    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" "$ROOT/tools/ci/ci-router.test.mjs" "$ROOT/tools/ci/install-zig.test.mjs" 2>&1 | tee "$log"
+    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" "$ROOT/tools/ci/ci-router.test.mjs" "$ROOT/tools/ci/install-zig.test.mjs" "$ROOT/tools/ci/common.test.mjs" 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
     if [ "$status" -eq 0 ]; then
       if verdict=$(node_tests_verdict "$log" 1); then
