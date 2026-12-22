@@ -1891,3 +1891,38 @@ test "every yes used up while the disk took nothing is written as soon as its ow
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
     t.endAll();
 }
+
+test "a yes an older helper kept for a held connection lets no connection go: it did not say whether the host was read" {
+    var dir: TmpDir = .{};
+    try dir.make("older");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    // The key an older helper gave the connection to new.example on port 443, and its log.
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_][]const u8{ "connection", "new.example" }) |part| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, part.len, .little);
+        h.update(&len);
+        h.update(part);
+    }
+    h.update(&.{ 0x01, 0xbb });
+    const key = h.finalResult();
+    {
+        var buf: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "A {x} 1 allow-once 1\nL {x} 1 1 C x{x} x x\n", .{ key, key, "new.example" });
+        var p: [300]u8 = undefined;
+        const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try testing.expectEqual(@as(isize, @intCast(text.len)), std.c.write(fd, text.ptr, text.len));
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    // It is read, and kept under its own key.
+    try testing.expect(t.findLate(key, 1) != null);
+    var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443) };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
+    t.endAll();
+}
