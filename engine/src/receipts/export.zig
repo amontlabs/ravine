@@ -137,7 +137,14 @@ pub const Receipt = struct {
     /// The lines after `from_checkpoint`, up to and with `to_checkpoint`; none when they are
     /// handed to a writer by a source of their own, a line at a time.
     lines: []const Line,
+    /// Lines of the disk tap from before `to_checkpoint` are still on their way to the record:
+    /// file changes may be missing, and no gap says so yet.
+    waiting: bool = false,
 };
+
+/// What a receipt says, among its gaps, while `Receipt.waiting`: a gap of unknown size, in the
+/// fields the record's own gaps have.
+pub const waiting_text = "{\"missing\":null,\"cause\":\"not_yet_recorded\"}";
 
 pub const BoundsError = error{ UnknownCheckpoint, UnknownReceipt };
 
@@ -254,6 +261,197 @@ pub fn inStretch(l: *const Line, after_seq: u64, from_cuts: *const Cutoffs, end_
     return l.seq > after_seq;
 }
 
+/// What the lines of the disk tap say of a computer's checkpoints, read a line at a time in the
+/// order of its record.
+///
+/// A file change comes to the record by another road than the line of the checkpoint that holds
+/// it, so where its line is says nothing. A disk tap of version `tagged_version` names, in each
+/// line, the checkpoint its change came after (`since`), the newest the disk then held; the
+/// stretch of a checkpoint holds the changes from the checkpoint taken just before it, on the same
+/// computer, up to it. The mark of a moment, a `control` line, goes in before the first line after
+/// that moment: once a mark names a checkpoint or a newer one, every line from before it has come.
+///
+/// A gap names no checkpoint, for nobody read its lines. It may hold lines of any stretch from the
+/// mark before it to the mark after it: up to the moment of that mark when the mark is of the same
+/// count and was put in at once, and past it when the mark says it came `late`, or begins the
+/// count of a helper started later. It is told in each of those stretches: twice is said, never
+/// missing without a word.
+pub const DiskTap = struct {
+    /// The count of the disk tap open now.
+    open: ?struct { count: u64, tagged: bool } = null,
+    /// The process that opened the last count, and the line that opened its first.
+    process: u64 = 0,
+    process_from: u64 = 0,
+    /// The line that opened the first count whose lines name checkpoints; 0 before it.
+    tagged_from: u64 = 0,
+    marks: std.ArrayList(Moment) = .empty,
+    gaps: std.ArrayList(Gap) = .empty,
+    /// The first of `gaps` with no mark after it yet.
+    unsettled: usize = 0,
+
+    /// The version from which a disk tap's lines name checkpoints
+    /// (`helper/runner/managed_record.zig`, `disk_moments_version`).
+    pub const tagged_version = 2;
+    /// What a mark's `control` says.
+    pub const moment_control = "checkpoint_moment";
+
+    /// A mark's line, the checkpoint it names, and the newest named up to it: lines sent again in
+    /// a new count name older ones after newer.
+    const Moment = struct { seq: u64, since: u64, newest: u64 };
+    const Gap = struct {
+        seq: u64,
+        count: u64,
+        tagged: bool,
+        /// The checkpoints the marks before and after it name; no mark after it: null.
+        from: u64,
+        to: ?u64 = null,
+        /// It may hold lines from after the moment of the mark after it.
+        past: bool = false,
+    };
+
+    pub fn deinit(t: *DiskTap, gpa: std.mem.Allocator) void {
+        t.marks.deinit(gpa);
+        t.gaps.deinit(gpa);
+        t.* = .{};
+    }
+
+    /// Whether a line of this kind may say something here: the others need not be read for it.
+    pub fn reads(kind: []const u8) bool {
+        for ([_][]const u8{ "mark", "gap", "control" }) |k| if (std.mem.eql(u8, k, kind)) return true;
+        return false;
+    }
+
+    pub fn take(t: *DiskTap, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        if (fromOutside(l, "disk_tap")) {
+            if (!std.mem.eql(u8, l.kind, "control")) return;
+            if (!std.mem.eql(u8, strField(l.object, "control") orelse return, moment_control)) return;
+            const since = intField(l.object, "since") orelse return;
+            const count = (countedOf(l) orelse return).count;
+            const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
+            const newest = if (t.marks.getLastOrNull()) |m| @max(m.newest, since) else since;
+            try t.marks.append(gpa, .{ .seq = l.seq, .since = since, .newest = newest });
+            for (t.gaps.items[t.unsettled..]) |*g| {
+                g.to = since;
+                g.past = late or g.count != count;
+            }
+            t.unsettled = t.gaps.items.len;
+            return;
+        }
+        if (!fromOutside(l, "recorder")) return;
+        const count_o = switch (l.object.get("count") orelse return) {
+            .object => |o| o,
+            else => return,
+        };
+        const count = intField(count_o, "id") orelse return;
+        if (std.mem.eql(u8, l.kind, "gap")) {
+            const o = t.open orelse return;
+            if (o.count != count) return;
+            const from = if (t.marks.getLastOrNull()) |m| m.since else 0;
+            try t.gaps.append(gpa, .{ .seq = l.seq, .count = count, .tagged = o.tagged, .from = from });
+            // A gap of unknown size is its count's end.
+            if (l.object.get("missing")) |v| if (v == .null) {
+                t.open = null;
+            };
+        } else if (std.mem.eql(u8, l.kind, "mark")) {
+            const mark = strField(l.object, "mark") orelse return;
+            if (std.mem.eql(u8, mark, "count_end")) {
+                if (t.open) |o| if (o.count == count) {
+                    t.open = null;
+                };
+            } else if (std.mem.eql(u8, mark, "count_open")) {
+                const who = switch (count_o.get("source") orelse return) {
+                    .object => |o| strField(o, "outside") orelse return,
+                    else => return,
+                };
+                if (!std.mem.eql(u8, who, "disk_tap")) return;
+                const tagged = (intField(l.object, "source_version") orelse 0) >= tagged_version;
+                t.open = .{ .count = count, .tagged = tagged };
+                const process = processOf(l) orelse 0;
+                if (process == 0 or process != t.process) t.process_from = l.seq;
+                t.process = process;
+                if (tagged and t.tagged_from == 0) t.tagged_from = l.seq;
+            }
+        }
+    }
+
+    /// Whether the stretch of checkpoint `to`, whose line is `to_seq`, may hold lines that name
+    /// checkpoints. One whose line came before the first of them is cut as all others are.
+    pub fn cuts(t: *const DiskTap, to_seq: u64) bool {
+        return t.tagged_from != 0 and t.tagged_from < to_seq;
+    }
+
+    /// Whether `l` belongs to the stretch of checkpoint `to`, `before` being the checkpoint taken
+    /// just before it on the same computer, or 0, and `older_seq` the line of the one taken before
+    /// that, or 0; null for a line that is cut as all others are. A line up to that one was made
+    /// before `before` was asked for: it is of no stretch after it. One past the mark that says
+    /// every line has come is a line sent again, which the record holds already.
+    pub fn holds(t: *const DiskTap, l: *const Line, before: u64, older_seq: u64, to: u64) ?bool {
+        if (fromOutside(l, "disk_tap")) {
+            const since = intField(l.object, "since") orelse return null;
+            return since >= before and since < to and t.placed(l, older_seq, to);
+        }
+        const g = t.gapOf(l) orelse return null;
+        if (!g.tagged) return null;
+        if (g.from >= to or !t.placed(l, older_seq, to)) return false;
+        const next = g.to orelse return true;
+        return next > before or (g.past and next == before);
+    }
+
+    fn placed(t: *const DiskTap, l: *const Line, older_seq: u64, to: u64) bool {
+        const settled = t.settledAt(to) orelse return l.seq > older_seq;
+        return l.seq > older_seq and l.seq < settled;
+    }
+
+    fn gapOf(t: *const DiskTap, l: *const Line) ?*const Gap {
+        if (!std.mem.eql(u8, l.kind, "gap") or !fromOutside(l, "recorder")) return null;
+        const i = std.sort.binarySearch(Gap, t.gaps.items, l.seq, struct {
+            fn order(seq: u64, g: Gap) std.math.Order {
+                return std.math.order(seq, g.seq);
+            }
+        }.order) orelse return null;
+        return &t.gaps.items[i];
+    }
+
+    /// The first line by which every line of the disk tap from before checkpoint `to` has come;
+    /// null when no mark says so.
+    pub fn settledAt(t: *const DiskTap, to: u64) ?u64 {
+        const i = std.sort.partitionPoint(Moment, t.marks.items, to, struct {
+            fn older(cp: u64, m: Moment) bool {
+                return m.newest < cp;
+            }
+        }.older);
+        return if (i < t.marks.items.len) t.marks.items[i].seq else null;
+    }
+
+    /// Whether lines from before checkpoint `to`, whose line is `to_seq`, may still come with no
+    /// gap to say so: a count is open, of a process that had one before that line, and no mark says
+    /// they have. A helper started later owes nothing from before it.
+    pub fn waits(t: *const DiskTap, to: u64, to_seq: u64) bool {
+        const o = t.open orelse return false;
+        return o.tagged and t.process_from < to_seq and t.settledAt(to) == null;
+    }
+};
+
+/// The process a count's opening names: any number of 64 bits, which JSON's reader gives as text
+/// past what a signed one holds.
+fn processOf(l: *const Line) ?u64 {
+    return switch (l.object.get("process") orelse return null) {
+        .integer => |i| std.math.cast(u64, i),
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
+/// Whether `l` is a fact seen by `who` from outside the computer.
+fn fromOutside(l: *const Line, who: []const u8) bool {
+    if (!l.is_fact) return false;
+    const source = switch (l.object.get("source") orelse return false) {
+        .object => |o| o,
+        else => return false,
+    };
+    return std.mem.eql(u8, strField(source, "outside") orelse return false, who);
+}
+
 /// Whether a stretch is cut by numbers: either of its checkpoints names a cutoff.
 pub fn cutByNumbers(from_cuts: *const Cutoffs, end_cuts: *const Cutoffs) bool {
     return from_cuts.len > 0 or end_cuts.len > 0;
@@ -318,6 +516,9 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         causalOf(all, f) orelse return error.UnknownCheckpoint
     else if (end.parent) |p| causalOf(all, p) else null;
     const start_at: ?usize = if (start) |s| s.mark.index else null;
+    var tap: DiskTap = .{};
+    for (lines) |*l| if (DiskTap.reads(l.kind)) try tap.take(arena, l);
+    var waiting = false;
     var stretches: std.ArrayList([]const Line) = .empty;
     var count: usize = 0;
     var at = end;
@@ -330,7 +531,33 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         const first = @max(after_previous, at.restored_at orelse 0);
         const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
         const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
-        if (!cutByNumbers(&from_cuts, &end_cuts)) {
+        const own = &lines[at.mark.index];
+        if (tap.cuts(own.seq)) {
+            waiting = waiting or tap.waits(at.mark.checkpoint, own.seq);
+            const older = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
+            const by_number = @max(if (cutByNumbers(&from_cuts, &end_cuts)) older else first, at.restored_at orelse 0);
+            const after_seq: u64 = if (first == 0) 0 else lines[first - 1].seq;
+            var before: u64 = 0;
+            var before_seq: u64 = 0;
+            var older_seq: u64 = 0;
+            for (all) |c| {
+                if (c.mark.checkpoint >= at.mark.checkpoint) break;
+                older_seq = before_seq;
+                before_seq = lines[c.mark.index].seq;
+                before = c.mark.checkpoint;
+            }
+            var kept: std.ArrayList(Line) = .empty;
+            for (lines, 0..) |*l, i| {
+                if (i == at.mark.index) continue;
+                const belongs = tap.holds(l, before, older_seq, at.mark.checkpoint) orelse
+                    (i >= by_number and i < at.mark.index and inStretch(l, after_seq, &from_cuts, &end_cuts));
+                if (belongs) try kept.append(arena, l.*);
+            }
+            // Its own line ends it: what came later is from before its moment.
+            try kept.append(arena, own.*);
+            try stretches.append(arena, kept.items);
+            count += kept.items.len;
+        } else if (!cutByNumbers(&from_cuts, &end_cuts)) {
             try stretches.append(arena, lines[first .. at.mark.index + 1]);
             count += at.mark.index + 1 - first;
         } else {
@@ -366,6 +593,7 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
         .from_time_ns = if (start) |s| s.mark.time_ns else null,
         .to_time_ns = end.mark.time_ns,
         .lines = out,
+        .waiting = waiting,
     };
 }
 
@@ -733,6 +961,13 @@ pub fn writeReceiptJsonFrom(jw: *json.Stringify, r: *const Receipt, src: anytype
     try jw.endObject();
     try jw.objectField("reports");
     try writeSection(jw, src, .reports);
+    // Only while it is so: the gaps above are lines of the record, and no line says this one.
+    if (r.waiting) {
+        try jw.objectField("waiting");
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(waiting_text);
+        jw.endWriteRaw();
+    }
     try jw.endObject();
 }
 
@@ -1187,6 +1422,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         }
     }
     try writeMdSection(w, &scratch_buf, src, "Gaps in the record", .gaps);
+    if (r.waiting) try w.writeAll("\nLines about files from before this checkpoint are still on their way to the record: file changes may be missing.\n");
     try writeMdSection(w, &scratch_buf, src, "Boundary", .boundary);
     try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
@@ -1974,6 +2210,144 @@ test "a receipt cuts a source's lines at the numbers its checkpoints name, not a
     const both = try receiptAlong(arena, "c1", lines, all, 1, 3);
     try std.testing.expectEqualStrings("abc", try hosts.of(arena, &both));
     try std.testing.expectEqual(@as(usize, 6), both.lines.len);
+}
+
+/// The lines a disk tap and the recorder write for it, by what they say: for a test of `DiskTap`.
+const TapRow = union(enum) {
+    /// A count opened by a process, whose lines name checkpoints or not.
+    open: struct { count: u64, process: []const u8, version: u8 = 2 },
+    end: u64,
+    /// A file made, named by a letter, after a checkpoint; null: its line names none.
+    file: struct { count: u64, name: u8, since: ?u64 },
+    moment: struct { count: u64, since: u64, late: bool = false },
+    gap: struct { count: u64, missing: ?u64 },
+    taken: struct { id: u64, parent: ?u64 },
+    back: u64,
+
+    fn write(row: TapRow, arena: std.mem.Allocator, seq: usize) ![]const u8 {
+        const by_recorder = "{\"outside\":\"recorder\"}";
+        const by_tap = "{\"outside\":\"disk_tap\"}";
+        const by_engine = "{\"engine_event\":1}";
+        const source: []const u8, const kind: []const u8, const fields: []const u8 = switch (row) {
+            .open => |o| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{s},\"source_version\":{d}", .{ o.count, by_tap, o.process, o.version }) },
+            .end => |count| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_end\",\"count\":{{\"id\":{d},\"n\":9}}", .{count}) },
+            .file => |f| .{ by_tap, "file_change", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
+            .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "" }) },
+            .gap => |g| .{ by_recorder, "gap", if (g.missing) |n|
+                try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d}}},\"first\":2,\"missing\":{d}", .{ g.count, n })
+            else
+                try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d}}},\"after\":1,\"missing\":null,\"cause\":\"source_died\"", .{g.count}) },
+            .taken => |t| .{ by_engine, "computer_checkpoint", try std.fmt.allocPrint(arena, "\"checkpoint\":{d},\"parent\":{?d},\"taken\":true", .{ t.id, t.parent }) },
+            .back => |id| .{ by_engine, "computer_checkpoint", try std.fmt.allocPrint(arena, "\"checkpoint\":{d},\"taken\":false", .{id}) },
+        };
+        return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"fact\",\"kind\":\"{s}\",{s}}}\n", .{ seq, source, kind, fields });
+    }
+};
+
+test "a checkpoint's receipt holds the files made in its span wherever their lines are, and says a gap wherever one may be" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A process's id is any number of 64 bits.
+    const p1 = "18446744073709551615";
+    const p2 = "7";
+    // What each receipt says: its files, `-` for a gap, and `?` while lines may still come.
+    const cases = [_]struct { rows: []const TapRow, want: []const []const u8 }{
+        .{
+            .rows = &.{
+                // Lines after the checkpoint's own: before its moment, and after it.
+                .{ .open = .{ .count = 1, .process = p1 } }, .{ .moment = .{ .count = 1, .since = 0 } },
+                .{ .taken = .{ .id = 1, .parent = null } },  .{ .file = .{ .count = 1, .name = 'a', .since = 0 } },
+                .{ .moment = .{ .count = 1, .since = 1 } },  .{ .file = .{ .count = 1, .name = 'b', .since = 1 } },
+                .{ .taken = .{ .id = 2, .parent = 1 } },
+            },
+            .want = &.{ "a", "b?" },
+        },
+        // After a restore, what was made since the checkpoint it saved, though before the line
+        // that says the computer went back.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } },           .{ .moment = .{ .count = 1, .since = 0 } },
+            .{ .taken = .{ .id = 1, .parent = null } },            .{ .moment = .{ .count = 1, .since = 1 } },
+            .{ .file = .{ .count = 1, .name = 'a', .since = 1 } }, .{ .end = 1 },
+            .{ .taken = .{ .id = 2, .parent = 1 } },               .{ .open = .{ .count = 2, .process = p2 } },
+            .{ .moment = .{ .count = 2, .since = 2 } },            .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+            .{ .back = 1 },                                        .{ .moment = .{ .count = 2, .since = 3 } },
+            .{ .taken = .{ .id = 3, .parent = 1 } },
+        }, .want = &.{ "", "a", "b" } },
+        // A gap up to a mark put in at the moment is of the span before it alone; one up to a
+        // mark that came late is of both.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } },              .{ .moment = .{ .count = 1, .since = 0 } },
+            .{ .gap = .{ .count = 1, .missing = 3 } },                .{ .moment = .{ .count = 1, .since = 1 } },
+            .{ .taken = .{ .id = 1, .parent = null } },               .{ .gap = .{ .count = 1, .missing = 3 } },
+            .{ .moment = .{ .count = 1, .since = 2, .late = true } }, .{ .taken = .{ .id = 2, .parent = 1 } },
+            .{ .moment = .{ .count = 1, .since = 3 } },               .{ .taken = .{ .id = 3, .parent = 2 } },
+        }, .want = &.{ "-", "-", "-" } },
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } }, .{ .moment = .{ .count = 1, .since = 0 } },
+            .{ .gap = .{ .count = 1, .missing = 3 } },   .{ .moment = .{ .count = 1, .since = 1 } },
+            .{ .taken = .{ .id = 1, .parent = null } },  .{ .moment = .{ .count = 1, .since = 2 } },
+            .{ .taken = .{ .id = 2, .parent = 1 } },
+        }, .want = &.{ "-", "" } },
+        // A helper that died may have made the moment first; the one after it says where the disk
+        // was, and no span begun later is said to miss anything.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } },  .{ .moment = .{ .count = 1, .since = 0 } },
+            .{ .gap = .{ .count = 1, .missing = null } }, .{ .taken = .{ .id = 1, .parent = null } },
+            .{ .open = .{ .count = 2, .process = p2 } },  .{ .moment = .{ .count = 2, .since = 1 } },
+            .{ .moment = .{ .count = 2, .since = 2 } },   .{ .taken = .{ .id = 2, .parent = 1 } },
+            .{ .moment = .{ .count = 2, .since = 3 } },   .{ .taken = .{ .id = 3, .parent = 2 } },
+        }, .want = &.{ "-", "-", "" } },
+        // Lines the recorder held and did not acknowledge come again in a new count.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } },           .{ .moment = .{ .count = 1, .since = 0 } },
+            .{ .file = .{ .count = 1, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 1, .since = 1 } },
+            .{ .taken = .{ .id = 1, .parent = null } },            .{ .taken = .{ .id = 2, .parent = 1 } },
+            .{ .gap = .{ .count = 1, .missing = null } },          .{ .open = .{ .count = 2, .process = p1 } },
+            .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } },
+        }, .want = &.{ "a", "-?" } },
+        // The same process still owes lines in its new count; another owes none.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } }, .{ .taken = .{ .id = 1, .parent = null } },
+            .{ .taken = .{ .id = 2, .parent = 1 } },     .{ .gap = .{ .count = 1, .missing = null } },
+            .{ .open = .{ .count = 2, .process = p1 } }, .{ .moment = .{ .count = 2, .since = 0 } },
+        }, .want = &.{ "-?", "?" } },
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1 } }, .{ .end = 1 },
+            .{ .taken = .{ .id = 1, .parent = null } },  .{ .taken = .{ .id = 2, .parent = 1 } },
+            .{ .open = .{ .count = 2, .process = p2 } },
+        }, .want = &.{ "", "" } },
+        // A helper from before its lines named checkpoints: by their places, as they always were.
+        .{ .rows = &.{
+            .{ .open = .{ .count = 1, .process = p1, .version = 1 } }, .{ .taken = .{ .id = 1, .parent = null } },
+            .{ .file = .{ .count = 1, .name = 'a', .since = null } },  .{ .gap = .{ .count = 1, .missing = 2 } },
+            .{ .taken = .{ .id = 2, .parent = 1 } },
+        }, .want = &.{ "", "a-" } },
+    };
+    for (cases, 0..) |case, n| {
+        var text: std.ArrayList(u8) = .empty;
+        for (case.rows, 1..) |row, seq| try text.appendSlice(arena, try row.write(arena, seq));
+        const lines = try parseLines(arena, text.items);
+        const all = try causalMarks(arena, lines);
+        for (case.want, 1..) |want, id| {
+            const r = try receiptAlong(arena, "c1", lines, all, null, id);
+            var said: std.ArrayList(u8) = .empty;
+            for (r.lines) |*l| {
+                if (strField(l.object, "path")) |path| try said.appendSlice(arena, path);
+                if (std.mem.eql(u8, l.kind, "gap")) try said.append(arena, '-');
+            }
+            if (r.waiting) try said.append(arena, '?');
+            errdefer std.debug.print("case {d}, checkpoint {d}\n", .{ n, id });
+            try std.testing.expectEqualStrings(want, said.items);
+            // Its own line is the last.
+            try std.testing.expectEqual(id, intField(r.lines[r.lines.len - 1].object, "checkpoint").?);
+            // While lines may still come, the exports say so, and only then.
+            const md = try render(arena, &r, .markdown, false, false);
+            try std.testing.expectEqual(r.waiting, std.mem.indexOf(u8, md, "still on their way to the record") != null);
+            const jsonl = try render(arena, &r, .jsonl, false, false);
+            try std.testing.expectEqual(r.waiting, std.mem.indexOf(u8, jsonl, ",\"waiting\":" ++ waiting_text ++ "}") != null);
+        }
+    }
 }
 
 test "a count that closes between two checkpoints loses no line between their receipts" {

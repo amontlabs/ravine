@@ -1033,6 +1033,20 @@ fn caseCheckpointAndFork(slot: usize) !void {
     try testing.expectEqualSlices(u8, &after, &now);
     // A checkpoint's id must be newer than the last.
     try expectErr(.failed, try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    // The disk tap's lines, which no recorder took yet: where the disk was at the start, then the
+    // moment, once. A change after it names it.
+    {
+        const link = run.r.link orelse return error.TestUnexpectedResult;
+        _ = link.diskEvent(.{ .gap = .{ .reason = .journal } }, null);
+        link.mutex.lock();
+        defer link.mutex.unlock();
+        const kept = link.streams[1].bytes[0..@intCast(link.streams[1].byte_hi)];
+        const start = std.mem.indexOf(u8, kept, "{\"control\":\"checkpoint_moment\",\"since\":0}") orelse return error.TestUnexpectedResult;
+        const moment = std.mem.indexOf(u8, kept, "{\"control\":\"checkpoint_moment\",\"since\":1}") orelse return error.TestUnexpectedResult;
+        try testing.expect(start < moment);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, kept, "checkpoint_moment"));
+        try testing.expect(std.mem.endsWith(u8, kept, "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":1}"));
+    }
 
     var dest_buf: sys.PathBuf = undefined;
     const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e01", .{w.data()});
@@ -3137,17 +3151,18 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     var run: Running = undefined;
     try run.startIn(slot, &w, 1);
     defer run.end();
-    // The pause's own gap is the disk tap's first line, which the observer never gave.
+    // The disk tap's first line is the mark of where the disk is, and its second the pause's own
+    // gap: the observer gave neither.
     run.r.hook.fault(false);
     run.r.pauseOnFault();
     const link = run.r.link orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
+    try testing.expectEqual(@as(u64, 3), link.snapshot(.disk_tap).next_n);
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, changed(24, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 1), m.fact_len);
-    try testing.expectEqual(@as(u64, 2), m.facts[0].line);
+    try testing.expectEqual(@as(u64, 3), m.facts[0].line);
     try run.stop();
 }
 

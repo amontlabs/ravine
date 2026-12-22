@@ -3373,14 +3373,55 @@ pub const Engine = struct {
     /// with `cut`, for a checkpoint that names cutoffs of its sources' counts, those read from
     /// `cut.look_after`, one stretch further back and never across a restore, that
     /// `receipts.inStretch` keeps, by the cutoffs the lines at `cut.end` and `cut.from` name.
+    /// With `disk`, for a checkpoint whose disk tap's lines name checkpoints, those lines are the
+    /// ones `receipts.DiskTap` keeps, read from `disk.after` to `disk.upto`: they come before or
+    /// after the checkpoint's own line, `disk.end`, which a piece after this one holds.
     const Piece = struct {
         p: Indexed,
         after: u64,
         upto: u64,
         cut: ?struct { look_after: u64, end: recorder.Located, from: ?recorder.Located } = null,
+        disk: ?struct {
+            after: u64,
+            upto: u64,
+            end: u64,
+            /// The checkpoint the stretch ends at, and the one taken just before it, or 0.
+            checkpoint: u64,
+            before: u64,
+        } = null,
 
-        fn readAfter(pc: *const Piece) u64 {
+        fn placedAfter(pc: *const Piece) u64 {
             return if (pc.cut) |c| c.look_after else pc.after;
+        }
+
+        /// The lines read for the piece: after this one, up to `readUpto`.
+        fn readAfter(pc: *const Piece) u64 {
+            return if (pc.disk) |d| @min(d.after, pc.placedAfter()) else pc.placedAfter();
+        }
+
+        fn readUpto(pc: *const Piece) u64 {
+            return if (pc.disk) |d| @max(d.upto, pc.upto) else pc.upto;
+        }
+
+        /// Whether a line read for the piece may not be of it.
+        fn sifts(pc: *const Piece) bool {
+            return pc.cut != null or pc.disk != null;
+        }
+
+        /// Whether `l`, a line read for the piece, is of it; the cutoffs are those `cut` names.
+        fn holds(pc: *const Piece, l: *const receipts.Line, from_cuts: *const receipts.Cutoffs, end_cuts: *const receipts.Cutoffs) bool {
+            if (pc.disk) |d| {
+                if (l.seq == d.end) return false;
+                if (pc.p.index.disk.holds(l, d.before, d.after, d.checkpoint)) |held| return held;
+                if (l.seq <= pc.placedAfter() or l.seq > pc.upto) return false;
+            }
+            return receipts.inStretch(l, pc.after, from_cuts, end_cuts);
+        }
+
+        /// Whether lines of the disk tap from before the piece's checkpoint may still come.
+        fn waits(pc: *const Piece) bool {
+            const d = pc.disk orelse return false;
+            return pc.p.index.disk.waits(d.checkpoint, d.end);
         }
     };
 
@@ -3401,14 +3442,38 @@ pub const Engine = struct {
             // Skip reading checkpoint lines from disk when neither boundary carries source cutoffs.
             const has_cut = end.has_cutoffs or (if (previous) |pv| pv.has_cutoffs else false);
             const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
-            if (has_cut) {
+            const tagged = p.index.disk.cuts(end.at.seq);
+            if (has_cut or tagged) {
                 const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
-                try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .cut = .{
+                var piece: Piece = .{ .p = p.*, .after = after, .upto = end.at.seq };
+                if (has_cut) piece.cut = .{
                     .look_after = @max(before_previous, end.restored_at -| 1),
                     .end = end.at,
                     .from = if (previous) |pv| pv.at else null,
-                } });
-            } else if (last != null and last.?.after == end.at.seq and last.?.cut == null) {
+                };
+                if (tagged) {
+                    // The checkpoints taken before this one, whatever its parent: a change after
+                    // a restore comes after the checkpoint the restore saved. A line from after
+                    // the newer of the two was written after the line of the older.
+                    var before: ?receipt_index.Taken = null;
+                    var older: ?receipt_index.Taken = null;
+                    for (p.taken()) |t| {
+                        if (t.checkpoint >= end.checkpoint) break;
+                        older = before;
+                        before = t;
+                    }
+                    piece.disk = .{
+                        .after = if (older) |o| o.at.seq else 0,
+                        .upto = p.index.disk.settledAt(end.checkpoint) orelse p.index.upto,
+                        .end = end.at.seq,
+                        .checkpoint = end.checkpoint,
+                        .before = if (before) |b| b.checkpoint else 0,
+                    };
+                    // The stretch ends with the checkpoint's own line.
+                    try pieces.append(arena, .{ .p = p.*, .after = end.at.seq - 1, .upto = end.at.seq });
+                }
+                try pieces.append(arena, piece);
+            } else if (last != null and last.?.after == end.at.seq and !last.?.sifts()) {
                 // Adjacent stretches share one record read.
                 last.?.after = after;
             } else {
@@ -3436,13 +3501,14 @@ pub const Engine = struct {
         var spans: std.ArrayList([]const receipts.Line) = .empty;
         var count: usize = 0;
         for (pieces) |*pc| {
-            const window = try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.upto);
-            const lines = if (pc.cut) |c| blk: {
+            const window = try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.readUpto());
+            const lines = if (pc.sifts()) blk: {
                 const scope = pc.p.scope orelse return error.Damaged;
-                const end_cuts = try self.cutsAt(arena, &loaded.seg_fd, scope, c.end);
-                const from_cuts: receipts.Cutoffs = if (c.from) |f| try self.cutsAt(arena, &loaded.seg_fd, scope, f) else .{};
+                const end_cuts: receipts.Cutoffs = if (pc.cut) |c| try self.cutsAt(arena, &loaded.seg_fd, scope, c.end) else .{};
+                const from: ?recorder.Located = if (pc.cut) |c| c.from else null;
+                const from_cuts: receipts.Cutoffs = if (from) |f| try self.cutsAt(arena, &loaded.seg_fd, scope, f) else .{};
                 var kept: std.ArrayList(receipts.Line) = .empty;
-                for (window) |*l| if (receipts.inStretch(l, pc.after, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
+                for (window) |*l| if (pc.holds(l, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
                 break :blk kept.items;
             } else window;
             if (pieces.len == 1) return lines;
@@ -3477,7 +3543,13 @@ pub const Engine = struct {
             .from_time_ns = if (from) |f| f.time_ns else null,
             .to_time_ns = to.time_ns,
             .lines = lines,
+            .waiting = anyWaits(pieces),
         } };
+    }
+
+    fn anyWaits(pieces: []const Piece) bool {
+        for (pieces) |*pc| if (pc.waits()) return true;
+        return false;
     }
 
     /// The receipt from `b.from` to `b.to`, a checkpoint taken of `b.computer`. `from` is taken
@@ -3658,22 +3730,24 @@ pub const Engine = struct {
         const held = self.guard();
         const guarded = if (held) |*g| g else null;
         const out = &self.reply.read.receipts_get;
+        // First, so that no flood of facts leaves it out.
+        if (r.waiting) putFact(out, .gap, receipts.waiting_text);
         for (r.lines) |*l| {
             const kind = factKind(l) orelse continue;
-            if (out.facts.len == out.facts.items.len) {
-                out.omitted_facts +|= 1;
-                continue;
-            }
-            const text = try receipts.factText(arena, l, guarded);
-            out.facts.appendAssumeCapacity(.{
-                .kind = kind,
-                .text = api.FactText.init(io.printable.cut(text, api.FactText.capacity)) catch |err| switch (err) {
-                    // `cut` gives at most the bound.
-                    error.TooLong => unreachable,
-                },
-            });
+            if (out.facts.isFull()) out.omitted_facts +|= 1 else putFact(out, kind, try receipts.factText(arena, l, guarded));
         }
         return .reply;
+    }
+
+    /// One more fact of a receipt with room for it, its text cut to fit where a character ends.
+    fn putFact(out: *api.Receipt, kind: api.FactKind, text: []const u8) void {
+        out.facts.appendAssumeCapacity(.{
+            .kind = kind,
+            .text = api.FactText.init(io.printable.cut(text, api.FactText.capacity)) catch |err| switch (err) {
+                // `cut` gives at most the bound.
+                error.TooLong => unreachable,
+            },
+        });
     }
 
     fn receiptExport(self: *Engine, e: *const api.ReceiptExport) RecordError!Answered {
@@ -4532,7 +4606,8 @@ const PieceSource = struct {
                 try src.begin(pc);
                 break :blk pc.readAfter() + 1;
             };
-            if (from > pc.upto or pc.p.scope == null) {
+            const upto = pc.readUpto();
+            if (from > upto or pc.p.scope == null) {
                 src.piece += 1;
                 src.next_seq = null;
                 continue;
@@ -4541,7 +4616,7 @@ const PieceSource = struct {
             src.chunk_secs.clearRetainingCapacity();
             src.chunk_pos = 0;
             src.chunk_line_idx = 0;
-            var reader: ChunkText = .{ .gpa = src.engine.gpa, .text = &src.chunk, .secs = &src.chunk_secs, .upto = pc.upto };
+            var reader: ChunkText = .{ .gpa = src.engine.gpa, .text = &src.chunk, .secs = &src.chunk_secs, .upto = upto };
             pc.p.scope.?.walkWith(src.engine.gpa, from, .{ .sections = src.section_mask }, &src.seg_fd, null, &reader, ChunkText.take) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
@@ -4555,10 +4630,10 @@ const PieceSource = struct {
             // Walk reached `upto` or end of scope without hitting chunk cap.
             if (src.section_mask == receipts.all_sections) {
                 const last_seq = reader.last orelse return error.Damaged;
-                if (last_seq < pc.upto) return error.Damaged;
+                if (last_seq < upto) return error.Damaged;
             }
             if (src.chunk.items.len > 0) {
-                src.next_seq = pc.upto + 1;
+                src.next_seq = upto + 1;
                 src.chunk_all_clean = reader.all_clean;
                 src.chunk_sections_mask = reader.sections_mask;
                 return true;
@@ -4571,7 +4646,7 @@ const PieceSource = struct {
     fn trySkipCleanChunk(src: *PieceSource) ?u8 {
         if (src.chunk_pos != 0 or src.chunk.items.len == 0) return null;
         const pc = &src.pieces[src.piece];
-        if (pc.cut != null or !src.chunk_all_clean) return null;
+        if (pc.sifts() or !src.chunk_all_clean) return null;
         if ((src.chunk_sections_mask & recorder.sectionBit(.hosts)) != 0) return null;
         if (!src.engine.clearOfSecrets(src.chunk.items)) return null;
         src.chunk_pos = src.chunk.items.len;
@@ -4583,7 +4658,7 @@ const PieceSource = struct {
         while (true) {
             if (src.chunk_pos < src.chunk.items.len) {
                 const pc = &src.pieces[src.piece];
-                if (pc.cut != null) {
+                if (pc.sifts()) {
                     const l = try src.nextFromChunk() orelse continue;
                     return .{ .raw = l.raw, .section = @fromBackingInt(@intCast(@backingInt(receipts.sectionOf(l)))) };
                 }
@@ -4622,7 +4697,7 @@ const PieceSource = struct {
         const parsed = try receipts.parseLines(src.arena().allocator(), raw);
         if (parsed.len != 1) return error.Damaged;
         const pc = &src.pieces[src.piece];
-        if (pc.cut != null and !receipts.inStretch(&parsed[0], pc.after, &src.from_cuts, &src.end_cuts)) return null;
+        if (pc.sifts() and !pc.holds(&parsed[0], &src.from_cuts, &src.end_cuts)) return null;
         src.line = parsed[0];
         return &src.line;
     }
