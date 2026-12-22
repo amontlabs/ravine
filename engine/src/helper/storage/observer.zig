@@ -962,7 +962,9 @@ pub const Observer = struct {
         const kind = ext4.be32(data, 4);
         const seq = ext4.be32(data, 8);
         const commit = tagged and kind == jbd2.block_commit;
-        const rewritten: Gap = .{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos), .commit = if (tagged) seq else 0 };
+        // What is in doubt starts at the next transaction at the latest, whatever the guest numbered this
+        // one: the matcher takes all before the one named as told.
+        const rewritten: Gap = .{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos), .commit = if (tagged) @min(seq, self.next.seq) else 0 };
         const looking = switch (self.following) {
             .off => return,
             // The kernel writes its superblock before anything of a log of its own.
@@ -4197,6 +4199,29 @@ test "a transaction completed while the log is looked up is a gap at the next su
     std.mem.writeInt(u32, js[0x1C..0x20], 4, .big);
     r.write(&obs, image.journal_block, &js);
     try testing.expect(r.rec.gaps() > 0);
+}
+
+test "a gap of the log names the next transaction at the latest, whatever the guest numbers its own" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    for (0..2) |_| try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var far = r.disk[(image.journal_block + 6) * block_size ..][0..block_size].*;
+    for ([_]u32{ 1, 3, 4_000_000_000 }, [_]u32{ 1, 3, 3 }) |seq, named| {
+        r.rec.events.clearRetainingCapacity();
+        std.mem.writeInt(u32, far[8..12], seq, .big);
+        r.write(&obs, image.journal_block + 6, &far);
+        for (r.rec.events.items) |e| switch (e) {
+            .gap => |g| if (g.reason == .replayed_transaction) {
+                try testing.expectEqual(named, g.commit);
+                break;
+            },
+            .fact, .commit => {},
+        } else return error.TestUnexpectedResult;
+    }
 }
 
 test "a false commit block makes the log no shorter" {
