@@ -1565,17 +1565,6 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
-    /// Blocks until a read of `key` waits at the gate, for at most `seconds`, and returns it.
-    func waitForGatedRead(_ key: String, seconds: Double = 30) -> GatedRead? {
-        locked {
-            let deadline = Date().addingTimeInterval(seconds)
-            while true {
-                if let g = gatedReads.first(where: { $0.key == key }) { return g }
-                if !cond.wait(until: deadline) { return gatedReads.first { $0.key == key } }
-            }
-        }
-    }
-
     /// How many reads of `key` client `session` made, or every client when nil.
     func reads(of key: String, session: UInt64? = nil) -> [ReadCall] {
         locked { readLog.filter { $0.key == key && (session == nil || $0.session == session) } }

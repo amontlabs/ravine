@@ -92,7 +92,6 @@ final class HostileEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var accepted = 0
-    private var threads: [Thread] = []
     private let done = DispatchGroup()
     private let answer: @Sendable (_ kind: UInt16, _ connection: Int) -> HostileStep
 

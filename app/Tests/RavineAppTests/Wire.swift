@@ -6,10 +6,6 @@ import RavineClient
 /// Builds the values the engine hands out from their JSON, as `libravine_client` does: the rows of
 /// `RavineClient` have no initializer of their own.
 enum Wire {
-    struct Failure: Error, CustomStringConvertible {
-        let description: String
-    }
-
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
@@ -129,16 +125,6 @@ enum Wire {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("RavineClientTests/Fixtures").appendingPathComponent(name)
         return try Data(contentsOf: url)
-    }
-
-    struct Events: Decodable { let events: [EventRecord] }
-
-    static func fixtureEvents(_ name: String) throws -> [EventRecord] {
-        try decoder().decode(Events.self, from: fixture(name)).events
-    }
-
-    static func fixtureProjection(_ name: String) throws -> RavineProjection {
-        try decoder().decode(RavineProjection.self, from: fixture(name))
     }
 
     /// A line of the record for an engine event, as `engine/src/recorder/recorder.zig` writes it.

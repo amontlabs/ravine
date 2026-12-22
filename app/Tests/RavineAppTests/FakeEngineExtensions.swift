@@ -11,8 +11,6 @@ struct FakeExtensionStore: @unchecked Sendable {
     var imported: [[String: Any]] = []
     /// Whether the store of imported extensions was read, and why not.
     var refused: String?
-    /// Each panel's folded view, by `extension/panel`, in place of the fixture's.
-    var panelOverrides: [String: [String: Any]] = [:]
     private var lastDigest = 0
 
     init() {
@@ -104,12 +102,11 @@ extension FakeEngine {
 
     /// A panel over the record of computer `c`: the real engine's fold of the Anthropic panel,
     /// with `read` set to how many lines the computer's record holds now, so a fold of a record
-    /// that grew differs. A test may put a view of its own in its place.
+    /// that grew differs.
     func panelView(computer c: UInt64, extension ext: String, panel: String) throws(RavineError) -> PanelView {
         guard index(c) != nil else { throw .failed(.unknownComputer, message: "") }
         guard extensionStore.summary(ext) != nil else { throw .failed(.unknownExtension, message: "") }
-        var object = extensionStore.panelOverrides["\(ext)/\(panel)"]
-            ?? ((try? JSONSerialization.jsonObject(with: Wire.fixture("panels_show.json"))) as? [String: Any]) ?? [:]
+        var object = ((try? JSONSerialization.jsonObject(with: Wire.fixture("panels_show.json"))) as? [String: Any]) ?? [:]
         object["id"] = panel
         object["read"] = recordLines(c).count
         return Wire.decode(PanelView.self, object)
