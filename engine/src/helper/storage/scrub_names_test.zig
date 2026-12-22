@@ -344,7 +344,7 @@ test "a private key that runs into a block of names is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);
     // In a block in use that no file names, before the folder's.
-    const cut = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0";
+    const cut = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
     @memcpy(blockOf(d, 39)[block_size - cut.len ..], cut);
     image.setBlockUsed(d, 39, true);
     image.sealAll(d);

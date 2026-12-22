@@ -98,14 +98,21 @@ test "a private key on one line with a password's lines, escaped slashes, or cut
         if (i + 1 == line.len) try w.writeAll("\\n");
     };
     try w.writeAll("-----END PRIVATE KEY-----\\n\"}\nkept two\n");
-    // A program that keeps the first characters of a long output, twice.
+    // A program that keeps the first characters of a long output. Nothing shows that the part of a
+    // line is no word: it stays.
     try w.print("{{\"out\":\"-----BEGIN PRIVATE KEY-----\\n{s}\\n{s}\",\"more\":\"kept three\"}}\n", .{ body[0], body[1][0..30] });
     try w.print("{{\"out\":\"-----BEGIN PRIVATE KEY-----\\n{s}\\n{s}... [cut]\\nkept four\"}}\n", .{ body[2], body[3][0..30] });
     try w.print("{{\"out\":\"-----BEGIN PRIVATE KEY-----\\n{s}\\n{s}\u{2026} kept five\"}}\n", .{ body[4], body[5][0..30] });
     const out = try scrubbed(text.written());
     defer gpa.free(out);
-    try expectGone(body, out);
-    for ([_][]const u8{ "NEXT=kept one", "\"}\nkept two\n", "\",\"more\":\"kept three\"}", "... [cut]\\nkept four\"}", "\u{2026} kept five\"}" }) |kept| {
+    try expectGone(&.{ body[0], body[2], body[4], body[1][32..], body[3][32..], body[5][32..] }, out);
+    for ([_][]const []const u8{
+        &.{"NEXT=kept one"},                                        &.{"\"}\nkept two\n"},
+        &.{ "\\n", body[1][0..30], "\",\"more\":\"kept three\"}" }, &.{ "\\n", body[3][0..30], "... [cut]\\nkept four\"}" },
+        &.{ "\\n", body[5][0..30], "\u{2026} kept five\"}" },
+    }) |parts| {
+        const kept = try std.mem.concat(gpa, u8, parts);
+        defer gpa.free(kept);
         errdefer std.debug.print("gone: {s}\n", .{kept});
         try testing.expect(std.mem.indexOf(u8, out, kept) != null);
     }
@@ -272,7 +279,7 @@ test "of a private key that a page of a database cuts, both ends go, and nothing
             const has = text.written();
             const out = try gpa.dupe(u8, has);
             defer gpa.free(out);
-            try testing.expect(files.scrubWindow(out, 0, out.len, &scrub.login_token_prefixes, &.{}).cut);
+            const found = files.scrubWindow(out, 0, out.len, &scrub.login_token_prefixes, &.{});
             errdefer std.debug.print("{d} lines, line end {any}, cut after {d} of {d}\n", .{ size[0], end, cut, k.len });
             // Where the two parts of the key lie.
             const one = std.mem.indexOf(u8, has, k[0..cut]).?;
@@ -287,8 +294,11 @@ test "of a private key that a page of a database cuts, both ends go, and nothing
                 if (in_key < lines_from or in_key >= lines_to) continue;
                 if (!of_line[in_key]) try testing.expectEqual(was, is) else if (is != 0 and is != '+') left += 1;
             }
-            // A few characters at the cut may stay: no login.
-            try testing.expect(left < 40);
+            // One line at the cut may stay, as nothing shows where it ends, and the last and shorter
+            // one when what is left before it is a digit or two.
+            try testing.expect(left <= 64 + if (body.len > 1) size[1] else 0);
+            // Of a key that is one line, that is all.
+            if (body.len > 1 and cut > lines_from and cut < lines_to) try testing.expect(found.cut);
         }
     };
 }
@@ -315,5 +325,159 @@ test "a text about private keys that holds none is left as it is" {
         const out = try scrubbed(text);
         defer gpa.free(out);
         try testing.expectEqualStrings(text, out);
+    }
+}
+
+/// What `sqlite3` prints for `command` on the database `name` in `dir`, which the caller frees.
+fn sqlite(dir: std.Io.Dir, name: []const u8, command: []const u8) ![]u8 {
+    const run = std.process.run(gpa, testing.io, .{ .argv = &.{ "sqlite3", name, command }, .cwd = .{ .dir = dir } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer gpa.free(run.stderr);
+    errdefer gpa.free(run.stdout);
+    errdefer std.debug.print("sqlite3 says: {s}{s}\n", .{ run.stderr, run.stdout[0..@min(run.stdout.len, 400)] });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    try testing.expectEqualStrings("", run.stderr);
+    return run.stdout;
+}
+
+test "a title that holds the first characters of a key loses them only, and its database is read whole" {
+    const titles = [_]usize{ 40, 60, 80, 120, 200 };
+    const orders = [_][]const u8{ "created_at, model", "model, created_at" };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var prng = std.Random.DefaultPrng.init(0x71713);
+    const r = prng.random();
+    var sql: std.Io.Writer.Allocating = .init(gpa);
+    defer sql.deinit();
+    var read: std.Io.Writer.Allocating = .init(gpa);
+    defer read.deinit();
+    const w = &sql.writer;
+    try w.writeAll("pragma page_size=4096; begin;\n");
+    for (0..4) |seed| for (titles) |title| for (orders, 0..) |order, o| for ([_]bool{ false, true }) |indexed| {
+        var nb: [40]u8 = undefined;
+        const name = try std.fmt.bufPrint(&nb, "chats_{d}_{d}_{d}_{}", .{ title, seed, o, indexed });
+        // One key in each table: of two, an index would hold the titles in the order they had.
+        const with_key = 1 + r.uintLessThan(usize, 40);
+        try w.print("create table {s}(id integer primary key, title, {s}, body);\n", .{ name, order });
+        if (indexed) try w.print("create index {s}_title on {s}(title);\n", .{ name, name });
+        for (1..41) |id| {
+            var bytes: [64][64]u8 = undefined;
+            const body = makeBody(26, 24, &bytes);
+            for (&bytes) |*line| for (line) |*c| {
+                c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            };
+            // One of base64 at its start, as a row's number and its times often are.
+            const created = 1798300000 + r.uintLessThan(u32, 40000);
+            try w.print("insert into {s}(id, title, created_at, model, body) select {d}, substr(b, 1, {d}), {d}, 'claude-opus-5-6', b from (select '", .{ name, id, title, created });
+            if (id == with_key) {
+                try w.writeAll("-----BEGIN PRIVATE KEY-----\n");
+                for (body) |line| try w.print("{s}\n", .{line});
+                try w.writeAll("-----END PRIVATE KEY-----");
+            } else try w.print("Chat {d} about the server", .{id});
+            try w.writeAll("' as b);\n");
+        }
+        try read.writer.print("select '{s} '||id||' '||created_at||' '||model||' '||hex(title)||' '||hex(body) from {s} not indexed order by id;", .{ name, name });
+        if (indexed) try read.writer.print("select '{s}_title '||id||' '||hex(title) from {s} indexed by {s}_title where title > '' or title <= '' order by title, id;", .{ name, name, name });
+    };
+    try w.writeAll("commit;\n");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "make.sql", .data = sql.written() });
+    gpa.free(try sqlite(tmp.dir, "chats.db", ".read make.sql"));
+    const was = try sqlite(tmp.dir, "chats.db", read.written());
+    defer gpa.free(was);
+
+    const file = try tmp.dir.readFileAlloc(testing.io, "chats.db", gpa, .unlimited);
+    defer gpa.free(file);
+    try testing.expect(files.scrubWindow(file, 0, file.len, &scrub.login_token_prefixes, &.{}).changed);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "chats.db", .data = file });
+
+    const sound = try sqlite(tmp.dir, "chats.db", "pragma integrity_check;");
+    defer gpa.free(sound);
+    try testing.expectEqualStrings("ok\n", sound);
+    const is = try sqlite(tmp.dir, "chats.db", read.written());
+    defer gpa.free(is);
+    try testing.expectEqual(was.len, is.len);
+    // A character of the key differs, never a line end or another column.
+    var i: usize = 0;
+    while (i < was.len) {
+        if (was[i] == is[i]) {
+            i += 1;
+            continue;
+        }
+        errdefer std.debug.print("was: {s}\nis:  {s}\n", .{ was[i -| 60..@min(was.len, i + 60)], is[i -| 60..@min(was.len, i + 60)] });
+        // Two digits for each byte, from the end of what holds it on.
+        const digits = i - (std.mem.lastIndexOfScalar(u8, was[0..i], ' ').? + 1);
+        const at = i - digits % 2;
+        try testing.expect(std.fmt.charToDigit(was[at], 16) catch 0 >= 2);
+        try testing.expectEqualStrings("00", is[at..][0..2]);
+        i = at + 2;
+    }
+    // A key goes where a line of it is shown: from each body, and from the longer titles.
+    var rows = std.mem.tokenizeScalar(u8, is, '\n');
+    while (rows.next()) |row| {
+        const long = std.mem.startsWith(u8, row, "chats_120") or std.mem.startsWith(u8, row, "chats_200");
+        const begins = std.mem.count(u8, row, "2D2D2D424547494E");
+        try testing.expect(begins == 0 or (begins == 1 and !long));
+        try testing.expect(std.mem.indexOf(u8, row, "2D2D2D454E44") == null);
+    }
+}
+
+test "base64 near a text that only names a key's lines stays" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(40, 40, &bytes);
+    const blob = try std.mem.concat(gpa, u8, body);
+    defer gpa.free(blob);
+    const begin = "-----BEGIN PRIVATE KEY-----";
+    const end = "-----END PRIVATE KEY-----";
+    const texts = [_][]const []const u8{
+        // A public key right after a sentence, an image, a package's checksum.
+        &.{ "Never paste a file that starts with -----BEGIN OPENSSH PRIVATE KEY-----\nssh-rsa ", blob[0..372], " ana@example.org\n" },
+        &.{ "It starts with ", begin, "\n<img src=\"data:image/png;base64,", blob[0..2000], "\">\nand ends with ", end, "\n" },
+        &.{ begin, "\n  \"integrity\": \"sha512-", blob[0..88], "\",\n", end, "\n" },
+        // Three messages of a transcript, and one with its signature.
+        &.{ "{\"text\":\"it starts with ", begin, "\"}\n{\"thinking\":\"\",\"signature\":\"", blob[0..560], "\"}\n{\"text\":\"and it ends with ", end, "\"}\n" },
+        &.{ "{\"type\":\"thinking\",\"thinking\":\"it starts with ", begin, "\",\"signature\":\"", blob[0..560], "\"}\n" },
+        // Go source, minified JavaScript, a log.
+        &.{ "const begin = \"", begin, "\"\nfunc ", "TestThatTheServerReadsAPrivateKeyInPKCS8AndRefusesItInPKCS1", "(t *testing.T) {}\nconst end = \"", end, "\"\n" },
+        &.{ "const a=\"", begin, "\";//# sourceMappingURL=data:application/json;base64,", blob[0..800], "\nconst b=\"", end, "\";" },
+        &.{ "Authorization: Bearer ", blob[0..340], "\nthe key has no line that reads ", end, "\n" },
+    };
+    for (texts, 0..) |parts, i| {
+        const text = try std.mem.concat(gpa, u8, parts);
+        defer gpa.free(text);
+        const out = try scrubbed(text);
+        defer gpa.free(out);
+        errdefer std.debug.print("text {d}\n", .{i});
+        try testing.expectEqualStrings(text, out);
+    }
+}
+
+test "of a key in Docker's log that a page of a database cuts, what stands between its lines stays" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(6, 40, &bytes);
+    var t: Text = .{};
+    defer t.deinit();
+    for (body, 1..) |line, n| {
+        try putBefore(&t, .docker, n);
+        try t.putKey(line);
+        try putAfter(&t, .docker, n, line.len);
+    }
+    try putBefore(&t, .docker, 7);
+    try t.putKey("-----END PRIVATE KEY-----");
+    try t.put("\\n\"}}", .{});
+    // The page starts at each byte of the first two lines of the log.
+    const has = t.has.written();
+    const want = t.want.written();
+    for (0..2 * 146) |cut| {
+        const page = try std.mem.concat(gpa, u8, &.{ "\x00\x00\x00\x4d", has[cut..], "\x03\x03" });
+        defer gpa.free(page);
+        const out = try gpa.dupe(u8, page);
+        defer gpa.free(out);
+        try testing.expect(files.scrubWindow(out, 0, out.len, &scrub.login_token_prefixes, &.{}).changed);
+        errdefer std.debug.print("the page starts at {d}: {s}\n", .{ cut, has[cut..][0..40] });
+        for (page[4..][0 .. has.len - cut], out[4..][0 .. has.len - cut], want[cut..]) |was, is, w| {
+            if (is != was) try testing.expectEqual(w, is);
+        }
     }
 }

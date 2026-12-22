@@ -1,12 +1,14 @@
 //! What a private key in PEM is to a fork's scrub (`scrub.zig`), in whatever a program wrote it: a
 //! key file, JSON, an .env file, source code, a log, or a transcript that puts a number, a time or
-//! a quote before each line. Its header and its end line are found, and what goes is these two and
-//! the lines of the key between them. What a program put between the lines stays, and so does every
-//! byte that is no text: no key holds one, and in a database those bytes say where a text goes on.
+//! a quote before each line. What goes is its header, its end line and its lines, which are runs of
+//! base64. What a program put between them stays, and so does every byte that is no text: no key
+//! holds one, and in a database those bytes say where a text goes on.
 //!
-//! A key whose two ends stand in one text is whole. Of one that is cut, as when a page of a database
-//! ends in it, each end is found by itself: the lines that follow the header, and those before the
-//! end line, as far as each stands behind the same mark as the one next to it.
+//! A run says nothing of where it ends: the next field of a row in a database stands right behind
+//! it, and may read as base64 too. So the marks around it say it. From the header on, and from the
+//! end line back, each line goes that has like marks on both sides, close to its neighbour. Where a
+//! key is cut, as a page of a database or a title of its first characters cuts it, its last line
+//! has no such end and stays.
 
 const std = @import("std");
 const token_forms = @import("scrub_tokens.zig");
@@ -20,20 +22,21 @@ pub const span_max = 16384;
 pub const look = span_max + marker_max;
 /// The longest header or end line.
 const marker_max = 80;
-/// The fewest characters of base64 that are a line of a key by themselves. OpenSSL breaks its lines
-/// at 64, OpenSSH at 70 and Java at 76, and an Ed25519 key is one line of 64. A path or a name in
+/// The fewest characters of base64 that are a line of a key by themselves. A path or a name in
 /// source code that holds a capital, a small letter and a digit is not that long.
 const line_min = 40;
+/// How OpenSSL, OpenSSH and Java break the lines of a key. An Ed25519 key is one line of 64.
+const usual_widths = [_]usize{ 64, 70, 76 };
 /// From this length on, a line of a key needs no digit to be one: in 50,000 lines of 64 one has none.
 const sure_min = 64;
-/// The fewest that are the part of a line which a cut leaves. The first 16 of nearly every key are
-/// the same.
-const part_min = 16;
-/// The fewest that a cut and the last run hold together, with nothing else before the end line.
-const two_min = 24;
-/// The most bytes of text between the end of a cut key and its nearest line, and between two lines:
-/// as many as Docker's log puts there, or a password's two header lines.
+/// The fewest characters that are no word when they are mixed as a line's are, right before an end
+/// line at the start of a page.
+const part_min = 8;
+/// The most bytes of text between a key's header, its lines and its end line: as many as Docker's
+/// log puts there, or a password's two header lines.
 const mark_max = 160;
+/// The most runs in the text of one key.
+const runs_max = look / line_min + 3;
 
 /// SQLite's smallest page, which divides the others, and the bytes of the number each page of a long
 /// row starts with. The first of them is zero in a database of fewer than 16 million pages.
@@ -60,10 +63,12 @@ pub fn isMarker(b: []const u8) bool {
     return std.mem.startsWith(u8, b, begin_marker) or std.mem.startsWith(u8, b, end_marker);
 }
 
-/// Whether the header of a private key with a key after it is at `at`.
+/// Whether the header of a private key with a key after it is at `at`. The end of what follows need
+/// not be shown.
 pub fn keyAt(b: []const u8, at: usize) bool {
     const header = markerEnd(b, at, begin_marker) orelse return false;
-    return keyAfter(b, at, header) != null;
+    const run = nextLine(b, header, b.len) orelse return false;
+    return run.from - header <= mark_max;
 }
 
 /// Erases every private key whose header or end line starts in `window[first..starts]`, where
@@ -77,30 +82,15 @@ pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
     while (nextMarker(window, at, starts)) |m| {
         at = m + end_marker.len;
         if (markerEnd(window, m, begin_marker)) |header| {
-            floor = header;
-            at = header;
-            const key = keyAfter(window, m, header) orelse {
-                // The end line of a text with no key in it is no end of another.
-                if (endOf(window, m, header).end_line) |line| {
-                    at = line.to;
-                    floor = at;
-                }
-                continue;
-            };
-            wipe(window, .{ .from = m, .to = header }, dirty);
-            key.wipeLines(window, dirty);
-            found.changed = true;
-            if (key.end_line) |line| {
-                wipe(window, line, dirty);
-                at = line.to;
-            } else found.cut = true;
+            const end = endOf(window, m, header);
+            if (end.line) |line| at = line.to else at = header;
+            floor = at;
+            const text: Text = .{ .from = header, .to = end.text, .head = true, .tail = end.tail };
+            found = found.with(eraseLines(window, text, .{ .from = m, .to = header }, end.line, dirty));
         } else if (markerEnd(window, m, end_marker)) |to| {
-            defer floor = to;
-            const from = startOf(window, @max(floor, (m + 1) -| span_max), m) orelse continue;
-            const key = linesOf(window, from, m, .end) orelse continue;
-            key.wipeLines(window, dirty);
-            wipe(window, .{ .from = m, .to = to }, dirty);
-            found = .{ .changed = true, .cut = true };
+            const text = textBefore(window, @max(floor, (m + 1) -| span_max), m);
+            floor = to;
+            if (text) |t| found = found.with(eraseLines(window, t, null, .{ .from = m, .to = to }, dirty));
         } else floor = at;
     }
     return found;
@@ -117,24 +107,142 @@ pub fn wipe(window: []u8, span: Span, dirty: []bool) void {
 
 pub const Span = struct { from: usize, to: usize };
 
-/// The lines of a key in a window.
-const Key = struct {
-    /// Every line in here goes: `cut` says what counts for one.
-    lines: Span,
-    cut: Cut,
-    /// The runs of base64 too short to be lines that are part of the key all the same.
-    shorter: [2]Span = @splat(.{ .from = 0, .to = 0 }),
-    end_line: ?Span = null,
+/// A run of base64 and its characters: an escaped one takes more bytes, and a plus before the run
+/// counts, which is one of the line's or a mark that every line has.
+const Run = struct { from: usize, to: usize, chars: usize };
 
-    fn wipeLines(key: *const Key, window: []u8, dirty: []bool) void {
-        for (key.shorter) |s| wipe(window, s, dirty);
-        var at = key.lines.from;
-        while (nextLine(window, at, key.lines, key.cut)) |line| : (at = line.to) wipe(window, line, dirty);
-    }
+/// The text that a key's lines are looked for in, and what stands at its ends.
+const Text = struct {
+    from: usize,
+    to: usize,
+    /// A header ends at `from`, or starts there.
+    head: bool,
+    /// An end line starts at `to`.
+    tail: bool,
+    /// It starts where a page of a database goes on with a long text, with nothing of another field.
+    page: bool = false,
 };
 
-/// Which end of a key the text holds: both, its header, or its end line.
-const Cut = enum { none, header, end };
+/// Erases the lines of the key in `text` whose ends are shown, and with them the header or the end
+/// line they are found from.
+fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, dirty: []bool) Found {
+    var key: Key = .{ .window = window, .text = text };
+    key.find();
+    const n = key.lines.len;
+    var from_header: usize = 0;
+    if (text.head) {
+        while (from_header < n and key.near(from_header) and key.goes(from_header)) from_header += 1;
+    }
+    var from_end = n;
+    while (text.tail and from_end > 0 and key.near(from_end) and key.goes(from_end - 1)) from_end -= 1;
+    // One short run before an end line is a word as often as the end of a key.
+    if (from_end + 1 == n and !key.part and key.lines[from_end].chars < line_min) from_end = n;
+    // Judged whole before the first byte goes: the marks are read from the same text.
+    for (key.lines, 0..) |line, i| {
+        if (i < from_header or i >= from_end) wipe(window, .{ .from = line.from, .to = line.to }, dirty);
+    }
+    if (from_header > 0) if (header) |h| wipe(window, h, dirty);
+    if (from_end < n) if (end_line) |e| wipe(window, e, dirty);
+    const changed = from_header > 0 or from_end < n;
+    return .{ .changed = changed, .cut = changed and !(text.head and text.tail) };
+}
+
+/// The runs of a text that may be a key's lines.
+const Key = struct {
+    window: []const u8,
+    text: Text,
+    /// The first is free for the end of a line, which a page starts with.
+    runs: [runs_max]Run = undefined,
+    lines: []Run = &.{},
+    /// The first line is that end, and goes.
+    part: bool = false,
+
+    fn find(key: *Key) void {
+        const text = key.text;
+        var n: usize = 1;
+        var at = text.from;
+        while (nextLine(key.window, at, text.to)) |run| : (at = run.to) {
+            key.runs[n] = run;
+            n += 1;
+        }
+        key.lines = key.runs[1..n];
+        const start = if (text.page) nextRun(key.window, text.from, text.to) else null;
+        if (start) |run| if (n == 1 or run.from < key.runs[1].from) {
+            key.runs[0] = run;
+            key.lines = key.runs[0..n];
+        };
+        // The last line of a key is as short as it comes.
+        if (text.tail and key.lines.len > 0) if (lastRun(key.window, key.lines[key.lines.len - 1].to, text.to)) |run| {
+            key.runs[n] = run;
+            n += 1;
+            key.lines.len += 1;
+        };
+        if (start == null) return;
+        key.part = key.isPart();
+        if (!key.part and key.lines[0].chars < line_min) key.lines = key.runs[1..n];
+    }
+
+    /// Whether the text's first run is the end of a line, by what follows it: the mark that follows
+    /// the next one, and by one run that is no word. What of a mark the page starts with is taken off
+    /// the run.
+    fn isPart(key: *Key) bool {
+        const first = key.lines[0];
+        const after = key.gap(1);
+        const mark = if (key.lines.len > 1) key.gap(2) else after;
+        var in_mark = @min(mark.len, first.to - key.text.from - 1);
+        while (!std.mem.endsWith(u8, mark, key.window[key.text.from..][0..in_mark])) in_mark -= 1;
+        const run = nextRun(key.window, key.text.from + in_mark, first.to) orelse return false;
+        if (key.lines.len > 1 and like(after, mark, .start) == null) return false;
+        if (key.lines.len == 1 and after.len > 0 and after[0] != '\n' and after[0] != '\r' and escapeAt(after) == 0) return false;
+        if (isNumber(key.window[run.from..run.to])) return false;
+        key.lines[0] = run;
+        for (key.lines) |l| if (l.chars >= part_min and isMixed(key.window, l)) return true;
+        key.lines[0] = first;
+        return false;
+    }
+
+    /// The text before line `i`, which is the one after the last for as many as there are.
+    fn gap(key: *const Key, i: usize) []const u8 {
+        const from = if (i == 0) key.text.from else key.lines[i - 1].to;
+        return key.window[from..if (i == key.lines.len) key.text.to else key.lines[i].from];
+    }
+
+    fn near(key: *const Key, i: usize) bool {
+        return key.gap(i).len <= mark_max;
+    }
+
+    /// Whether both ends of line `i` are shown: the marks before it and after it are alike. At an
+    /// end of the text where the key is cut, only as much of the mark is there as the cut leaves,
+    /// and the line is as wide as a line is.
+    fn goes(key: *const Key, i: usize) bool {
+        if (i == 0 and key.part) return true;
+        const before = key.gap(i);
+        const after = key.gap(i + 1);
+        const no_start = (i == 0 and !key.text.head) or before.len > mark_max;
+        const no_end = (i + 1 == key.lines.len and !key.text.tail) or after.len > mark_max;
+        if (no_start and no_end) return false;
+        if (no_start or no_end) {
+            const cut = if (no_start) before else after;
+            if (cut.len == 0 or !key.isWide(i, cut)) return false;
+        }
+        const as_far = like(before, after, if (no_end) .start else .end) orelse return false;
+        if (no_start or no_end) return true;
+        if (like(before, after, .start) == null) return false;
+        // A sentence between a line of base64 and the only marker says that it is no key's.
+        return (key.text.head and key.text.tail) or !hasWord(as_far);
+    }
+
+    /// Whether line `i` is as wide as the lines of a key: as its neighbour, or as programs make
+    /// them. One that is the whole key is as long as it comes, beside what the cut leaves of the
+    /// header or the end line.
+    fn isWide(key: *const Key, i: usize, cut: []const u8) bool {
+        const chars = key.lines[i].chars;
+        if (std.mem.indexOfScalar(usize, &usual_widths, chars) != null) return true;
+        if (i > 0 and key.lines[i - 1].chars == chars) return true;
+        if (i + 1 < key.lines.len and key.lines[i + 1].chars == chars) return true;
+        return std.mem.indexOf(u8, cut, "KEY-----") != null or std.mem.indexOf(u8, cut, "-----E") != null;
+    }
+};
 
 fn nextMarker(window: []const u8, from: usize, starts: usize) ?usize {
     var at = from;
@@ -159,43 +267,48 @@ fn markerEnd(window: []const u8, at: usize, marker: []const u8) ?usize {
 }
 
 /// Where the text after the header at `at` stops, which ends at `header`: at a byte that is no
-/// text, at another marker, or `span_max` bytes on. With the key's end line when that is what stops
-/// it.
-fn endOf(window: []const u8, at: usize, header: usize) struct { text: usize, end_line: ?Span } {
-    const limit = @min(window.len, at + span_max);
+/// text, at another marker, or as far on as a key and one line more. `tail` says whether an end line
+/// stops it, which a cut may leave a part of, and `line` is the whole one of a private key.
+fn endOf(window: []const u8, at: usize, header: usize) struct { text: usize, tail: bool = false, line: ?Span = null } {
+    const limit = @min(window.len, at + look);
     var i = header;
     while (i < limit) {
         const n = textAt(window[i..]);
         if (n == 0) break;
         if (window[i] == '-' and isMarker(window[i..])) {
-            const to = markerEnd(window, i, end_marker) orelse break;
-            return .{ .text = i, .end_line = .{ .from = i, .to = to } };
+            if (i >= at + span_max or !std.mem.startsWith(u8, window[i..], end_marker)) break;
+            const to = markerEnd(window, i, end_marker) orelse return .{ .text = i, .tail = true };
+            return .{ .text = i, .tail = true, .line = .{ .from = i, .to = to } };
         }
         i += n;
     }
-    return .{ .text = @min(i, limit), .end_line = null };
+    return .{ .text = @min(i, limit) };
 }
 
-/// Where the text that runs up to the end line at `end` starts, from `from` on; null when it starts
-/// with a private key's header, which was judged with this end line. What a page of a database cuts
-/// starts after the number of the next page, whose last bytes may read as text, and it may start
-/// with the letter of an escape or a plus that no run starts with: none is the key's.
-fn startOf(window: []const u8, from: usize, end: usize) ?usize {
-    var start = from;
-    var judged = false;
+/// The text that runs up to the end line at `end`, from `from` on; null when it starts with a
+/// private key's header, which was judged with this end line. A page of a database that goes on with
+/// a long text starts with the number of the next page, whose last bytes may read as text.
+fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
+    var text: Text = .{ .from = from, .to = end, .head = false, .tail = true };
     var i = from;
     while (i < end) {
         const n = textAt(window[i..]);
-        const marker = n != 0 and window[i] == '-' and isMarker(window[i..]);
+        if (n == 0) {
+            text.from = i + 1;
+            text.head = false;
+        } else if (window[i] == '-' and isMarker(window[i..])) {
+            text.from = i;
+            text.head = std.mem.startsWith(u8, window[i..], begin_marker);
+        }
         i += @max(n, 1);
-        if (n != 0 and !marker) continue;
-        judged = marker and markerEnd(window, i - 1, begin_marker) != null;
-        start = i;
     }
-    if (judged) return null;
-    if (start % page_min != 0) start = @max(start, std.mem.alignBackward(usize, start, page_min) + page_number);
-    if (start < end and std.mem.indexOfScalar(u8, "nrt+", window[start]) != null) start += 1;
-    return if (start < end) start else null;
+    if (text.head) return if (markerEnd(window, text.from, begin_marker) == null) text else null;
+    const page = std.mem.alignBackward(usize, text.from -| 1, page_min);
+    if (text.from > page and text.from <= page + page_number and window[page] == 0) {
+        text.from = @min(end, page + page_number);
+        text.page = true;
+    }
+    return text;
 }
 
 /// The length of the character of text `b` starts with, or 0: what ASCII prints, white space, the
@@ -207,136 +320,76 @@ fn textAt(b: []const u8) usize {
     };
 }
 
-/// The key after the header at `at`, which ends at `header`; null when none follows.
-fn keyAfter(window: []const u8, at: usize, header: usize) ?Key {
-    const end = endOf(window, at, header);
-    var key = linesOf(window, header, end.text, if (end.end_line == null) .header else .none) orelse return null;
-    key.end_line = end.end_line;
-    return key;
-}
-
-/// The lines of the key in the text `window[from..to]`, of which `cut` says what stands around it;
-/// null when it holds none.
-fn linesOf(window: []const u8, from: usize, to: usize, cut: Cut) ?Key {
-    const text: Span = .{ .from = from, .to = to };
-    const first = nextLine(window, from, text, cut) orelse return switch (cut) {
-        .none, .header => null,
-        .end => lastTwo(window, text),
-    };
-    var key: Key = .{ .lines = .{ .from = first.from, .to = first.to }, .cut = cut };
-    switch (cut) {
-        .none => {
-            while (nextLine(window, key.lines.to, text, cut)) |line| key.lines.to = line.to;
-            key.shorter[0] = lastRun(window, key.lines.to, to);
-        },
-        .header => {
-            const mark = window[from..first.from];
-            if (mark.len > mark_max) return null;
-            while (nextLine(window, key.lines.to, text, cut)) |line| {
-                if (!endsLike(mark, window[key.lines.to..line.from])) break;
-                key.lines.to = line.to;
-            }
-            const part = nextRun(window, key.lines.to, to) orelse return key;
-            const whole = part.to - part.from >= part_min or part.to == to;
-            if (whole and endsLike(mark, window[key.lines.to..part.from])) key.shorter[0] = part;
-        },
-        .end => {
-            var last = first;
-            while (nextLine(window, last.to, text, cut)) |line| last = line;
-            // The last run of the key and the marks on both sides of it.
-            const mark = window[last.to..to];
-            if (mark.len > 2 * mark_max + line_min) return null;
-            key.shorter[0] = lastRun(window, last.to, to);
-            while (nextLine(window, key.lines.to, text, cut)) |line| {
-                if (!endsLike(mark, window[key.lines.to..line.from])) key.lines.from = line.from;
-                key.lines.to = line.to;
-            }
-            const part = nextRun(window, from, to) orelse return key;
-            const is_part = part.from == from and part.to < key.lines.from and !isNumber(window[part.from..part.to]);
-            if (is_part and endsLike(mark, window[part.to..key.lines.from])) key.shorter[1] = part;
-        },
-    }
-    return key;
-}
-
-/// The key of which a cut leaves the end of a line, the last run and the end line; null when `text`
-/// is something else.
-fn lastTwo(window: []const u8, text: Span) ?Key {
-    const part = nextRun(window, text.from, text.to) orelse return null;
-    const last = lastRun(window, part.to, text.to);
-    if (part.from != text.from or isNumber(window[part.from..part.to]) or last.to == last.from) return null;
-    if (part.to - part.from + last.to - last.from < two_min) return null;
-    return .{ .lines = .{ .from = text.from, .to = text.from }, .cut = .end, .shorter = .{ part, last } };
-}
-
 /// The last run of a key, which is shorter than a line, between its last line, which ends at
-/// `from`, and its end line at `to`: the one with the same mark on both sides. Empty when there is
-/// none.
-fn lastRun(window: []const u8, from: usize, to: usize) Span {
-    const none: Span = .{ .from = 0, .to = 0 };
-    if (to - from > 2 * mark_max + sure_min) return none;
+/// `from`, and its end line at `to`: the one with like marks on both sides.
+fn lastRun(window: []const u8, from: usize, to: usize) ?Run {
+    if (to - from > 2 * mark_max + sure_min) return null;
     var at = from;
     while (nextRun(window, at, to)) |run| : (at = run.to) {
         // The number of the end line's own line.
         if (isNumber(window[run.from..run.to])) continue;
-        if (run.to == to or endsLike(window[run.to..to], window[from..run.from])) return run;
+        if (like(window[run.to..to], window[from..run.from], .end) != null) return run;
     }
-    return none;
+    return null;
 }
 
 fn isNumber(run: []const u8) bool {
     return std.mem.indexOfNone(u8, run, "0123456789") == null;
 }
 
-/// The next line of a key from `at` on in `text`: a run of base64 as long as one, or the part of
-/// one that the cut leaves at an end of the text.
-fn nextLine(window: []const u8, at: usize, text: Span, cut: Cut) ?Span {
+/// The next run from `at` on that is a line of a key by itself.
+fn nextLine(window: []const u8, at: usize, to: usize) ?Run {
     var from = at;
-    while (nextRun(window, from, text.to)) |run| : (from = run.to) {
-        const is_part = switch (cut) {
-            .none => false,
-            .header => run.to == text.to,
-            .end => run.from == text.from,
-        };
-        const len = run.to - run.from;
-        if (len < @as(usize, if (is_part) part_min else line_min)) continue;
-        var kinds: struct { small: bool = false, capital: bool = false, digit: bool = false, slashes: usize = 0 } = .{};
-        for (window[run.from..run.to]) |c| switch (c) {
-            'a'...'z' => kinds.small = true,
-            'A'...'Z' => kinds.capital = true,
-            '0'...'9' => kinds.digit = true,
-            '/' => kinds.slashes += 1,
-            else => {},
-        };
-        // One character of base64 in 64 is a slash, and one of a path in 8 or fewer.
-        if (kinds.small and kinds.capital and (kinds.digit or len >= sure_min) and kinds.slashes <= len / 8) return run;
+    while (nextRun(window, from, to)) |run| : (from = run.to) {
+        if (run.chars >= line_min and isMixed(window, run)) return run;
     }
     return null;
 }
 
+/// Whether `run` holds what base64 of a key does and no name, number or path.
+fn isMixed(window: []const u8, run: Run) bool {
+    var small = false;
+    var capital = false;
+    var digit = run.chars >= sure_min;
+    var slashes: usize = 0;
+    for (window[run.from..run.to]) |c| switch (c) {
+        'a'...'z' => small = true,
+        'A'...'Z' => capital = true,
+        '0'...'9' => digit = true,
+        '/' => slashes += 1,
+        else => {},
+    };
+    // One character of base64 in 64 is a slash, and one of a path in 8 or fewer.
+    return small and capital and digit and slashes <= run.chars / 8;
+}
+
 /// The next run of base64 from `at` on. The letters of an escape and of a terminal's colour are not
 /// in one, nor is a plus before it, which is the mark of a line that a diff adds.
-fn nextRun(window: []const u8, at: usize, to: usize) ?Span {
+fn nextRun(window: []const u8, at: usize, to: usize) ?Run {
     var from = at;
+    var pluses: usize = 0;
     while (from < to) {
         const b = window[from..to];
         // All of them at once: a guest may write a file of nothing else.
         if (b[0] == '+') {
-            from += std.mem.indexOfNone(u8, b, "+") orelse b.len;
+            pluses = std.mem.indexOfNone(u8, b, "+") orelse b.len;
+            from += pluses;
             continue;
         }
-        const len = runAt(b);
-        if (len > 0) return .{ .from = from, .to = from + len };
+        const run = runAt(b);
+        if (run.len > 0) return .{ .from = from, .to = from + run.len, .chars = pluses + run.chars };
+        pluses = 0;
         from += @max(1, escapeAt(b));
     }
     return null;
 }
 
-/// The length of the run of base64 `b` starts with: its slashes may be escaped, as JSON may, and its
-/// signs written with a percent, as an address does.
-fn runAt(b: []const u8) usize {
+/// The length of the run of base64 `b` starts with and its characters: its slashes may be escaped,
+/// as JSON may, and its signs written with a percent, as an address does.
+fn runAt(b: []const u8) struct { len: usize, chars: usize } {
     var n: usize = 0;
-    while (n < b.len) switch (b[n]) {
+    var chars: usize = 0;
+    while (n < b.len) : (chars += 1) switch (b[n]) {
         'a'...'z', 'A'...'Z', '0'...'9', '+', '/' => n += 1,
         '\\' => {
             const slash = std.mem.indexOfNonePos(u8, b, n, "\\") orelse break;
@@ -346,11 +399,12 @@ fn runAt(b: []const u8) usize {
         '%' => n += percentAt(b[n..], &.{ "%2B", "%2b", "%2F", "%2f" }) orelse break,
         else => break,
     };
-    if (n == 0) return 0;
+    if (n == 0) return .{ .len = 0, .chars = 0 };
     for (0..2) |_| {
         if (n < b.len and b[n] == '=') n += 1 else n += percentAt(b[n..], &.{ "%3D", "%3d" }) orelse break;
+        chars += 1;
     }
-    return n;
+    return .{ .len = n, .chars = chars };
 }
 
 fn percentAt(b: []const u8, signs: []const []const u8) ?usize {
@@ -393,24 +447,44 @@ fn digitsAt(b: []const u8, count: usize, base: u8) bool {
     return true;
 }
 
-/// Whether the mark `long` ends like the mark `short`. The numbers and the times in two marks of one
-/// text differ, and so does the room around them: digits and spaces do not count, nor a plus, which
-/// is one of base64 as often as a mark.
-fn endsLike(long: []const u8, short: []const u8) bool {
-    var l = long.len;
-    var s = short.len;
-    var same: usize = 0;
-    while (before(short, &s)) |c| : (same += 1) if (before(long, &l) != c) return false;
-    return same > 0 or before(long, &l) == null;
+const Side = enum { start, end };
+
+/// What one of the marks `a` and `b` holds more, when they are alike from their `side` on as far as
+/// the shorter goes; null when they are not. The numbers and the times in two marks of one text
+/// differ, and so does the room around them: digits and spaces do not count, nor a plus, which is one
+/// of base64 as often as a mark.
+fn like(a: []const u8, b: []const u8, side: Side) ?[]const u8 {
+    var rest_a = a;
+    var rest_b = b;
+    var same = false;
+    while (true) : (same = true) {
+        const more_a = rest_a;
+        const more_b = rest_b;
+        const ca = nextOf(&rest_a, side);
+        const cb = nextOf(&rest_b, side);
+        if (ca == null and cb == null) return "";
+        if (ca == null or cb == null) return if (same) (if (ca == null) more_b else more_a) else null;
+        if (ca != cb) return null;
+    }
 }
 
-/// The last character that counts before `at`, which goes back past it.
-fn before(mark: []const u8, at: *usize) ?u8 {
-    while (at.* > 0) {
-        at.* -= 1;
-        switch (mark[at.*]) {
+/// Whether `mark` holds a word, other than those of the two lines of a key with a password.
+fn hasWord(mark: []const u8) bool {
+    if (std.mem.indexOf(u8, mark, "DEK-Info: ") != null) return false;
+    var at: usize = 0;
+    while (nextRun(mark, at, mark.len)) |run| : (at = run.to) if (!isNumber(mark[run.from..run.to])) return true;
+    return false;
+}
+
+/// The next character of `mark` that counts, from its `side` on.
+fn nextOf(mark: *[]const u8, side: Side) ?u8 {
+    while (mark.len > 0) {
+        const m = mark.*;
+        const c = if (side == .start) m[0] else m[m.len - 1];
+        mark.* = if (side == .start) m[1..] else m[0 .. m.len - 1];
+        switch (c) {
             '0'...'9', ' ', '+' => {},
-            else => |c| return c,
+            else => return c,
         }
     }
     return null;

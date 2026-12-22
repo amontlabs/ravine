@@ -1068,7 +1068,7 @@ test "a private key with punctuation in its body goes whole, in one block or acr
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(testing.allocator);
         try text.appendNTimes(testing.allocator, 'n', at);
-        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone" ++ rsa_line ++ "!\n# comment; (x)\n" ++ rsa_line ++ "?\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
+        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone" ++ rsa_line ++ "\n# comment; (x)!?\n" ++ rsa_line ++ "\nAAAAtwo\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         try bigFile(d, text.items);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
         for ([_][]const u8{ "AAAAone", "TUlJ", "AAAAtwo", "PRIVATE KEY" }) |left| {
@@ -1078,7 +1078,7 @@ test "a private key with punctuation in its body goes whole, in one block or acr
             }
         }
         // It is no part of the key.
-        try testing.expect(std.mem.indexOf(u8, out, "# comment; (x)") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "# comment; (x)!?") != null);
         try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
     }
 }
@@ -1251,7 +1251,8 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         "-----BEGIN RSA PRIVATE KEY-----\r\n" ++ rsa_line ++ "\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
         "-----BEGIN PRIVATE KEY-----\n\n" ++ rsa_line ++ "\n-----END PRIVATE KEY-----\n",
         "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n" ++ rsa_line ++ "\n-----END RSA PRIVATE KEY-----\n",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nTUlJ\x00" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
+        // Nothing shows where the lines beside the NUL start and end: they stay.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nAAAA\x00" ++ "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5" ++ "\n" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
     };
     for (keys) |key| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
