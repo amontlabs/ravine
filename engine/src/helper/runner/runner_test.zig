@@ -2794,6 +2794,31 @@ fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     try run.stop();
 }
 
+fn caseBoundaryLogLastCount(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // A burst over the file's budget, no time after it, and then the computer's stop.
+    const Clock = struct {
+        fn stopped() u64 {
+            return 1;
+        }
+    };
+    const out = &run.r.net.record;
+    _ = c.pthread_mutex_lock(&out.mutex);
+    out.clock = Clock.stopped;
+    out.budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 1, .lines_ns = 1 };
+    _ = c.pthread_mutex_unlock(&out.mutex);
+    for (0..3) |_| out.write("\"kind\":\"lookup\"", .{});
+    try run.stop();
+    var pb: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/boundary.log", .{w.dir()}), 1 << 20);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"why\":\"over-budget\",\"lines\":3,") != null);
+}
+
 fn caseConsoleLastLine(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
@@ -2874,6 +2899,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseAnswerDuringFaultPause,
         caseCheckpointPastMatcherMoments,
         caseConsoleLastLine,
+        caseBoundaryLogLastCount,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,

@@ -68,6 +68,12 @@ pub const Budget = struct {
     }
 };
 
+fn wallMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
 fn monotonicNs() u64 {
     var ts: c.timespec = undefined;
     if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
@@ -115,9 +121,7 @@ pub const Record = struct {
     }
 
     fn line(r: *Record, must: bool, comptime fmt: []const u8, args: anytype) bool {
-        var ts: c.timespec = undefined;
-        _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
-        const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        const ms = wallMs();
         var buf: [8192]u8 = undefined;
         var heap: ?[]u8 = null;
         const made = r.format(&buf, &heap, "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n", .{ ms, r.computer } ++ args);
@@ -180,8 +184,8 @@ pub const Record = struct {
         if (r.budget) |*b| {
             // What was left out is said by a line of its own, charged like any other: it goes out
             // with the next line that fits, or neither does.
-            var left_buf: [160]u8 = undefined;
-            const left: []const u8 = if (b.out_lines == 0) "" else std.fmt.bufPrint(&left_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"over-budget\",\"lines\":{d},\"bytes\":{d}}}\n", .{ ms, b.out_lines, b.out_bytes }) catch "";
+            var left_buf: [left_max]u8 = undefined;
+            const left = leftLine(&left_buf, ms, b);
             const fits = b.take(@as(u64, 1) + @intFromBool(left.len > 0), left.len + out.len, r.clock());
             if (!fits and !must) {
                 b.out_lines += 1;
@@ -194,6 +198,30 @@ pub const Record = struct {
             }
         }
         return r.writeAll(out) and gap == null;
+    }
+
+    const left_max = 160;
+
+    /// The line that counts what `b` left out; empty when it left out nothing.
+    fn leftLine(buf: *[left_max]u8, ms: i64, b: *const Budget) []const u8 {
+        if (b.out_lines == 0) return "";
+        return std.fmt.bufPrint(buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"over-budget\",\"lines\":{d},\"bytes\":{d}}}\n", .{ ms, b.out_lines, b.out_bytes }) catch "";
+    }
+
+    /// Says what was left out since the last line, when no line may come after it: once the budget
+    /// has room for it, or, at the `end` of the file's writing, whatever it holds.
+    pub fn tellLeftOut(r: *Record, end: bool) void {
+        _ = c.pthread_mutex_lock(&r.mutex);
+        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        const b = if (r.budget) |*x| x else return;
+        if (r.fd < 0) return;
+        var buf: [left_max]u8 = undefined;
+        const left = leftLine(&buf, wallMs(), b);
+        if (left.len == 0) return;
+        if (!b.take(1, left.len, r.clock()) and !end) return;
+        if (!r.writeAll(left)) return;
+        b.out_lines = 0;
+        b.out_bytes = 0;
     }
 
     fn writeAll(r: *Record, bytes: []const u8) bool {
@@ -289,6 +317,40 @@ test "a computer that makes lines without end fills no file, and what it left ou
     try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.bufPrint(&want, "\"why\":\"over-budget\",\"lines\":{d},", .{20_000 - lookups})) != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"kind\":\"service-call\",\"id\":7}") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "\"kind\":\"connection\",\"id\":8}\n"));
+}
+
+test "what was left out is counted though no line comes after it: by a tick with room, or as the file ends" {
+    const Clock = struct {
+        var ns: u64 = 5;
+        fn now() u64 {
+            return ns;
+        }
+    };
+    var pipe: [2]c.fd_t = undefined;
+    if (c.pipe(&pipe) != 0) return error.PipeFailed;
+    defer _ = c.close(pipe[0]);
+    var r: Record = .{ .fd = pipe[1], .gpa = std.testing.allocator, .computer = "00aa", .budget = .{}, .clock = Clock.now };
+    defer _ = c.close(r.fd);
+    const none: Budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 5, .lines_ns = 5 };
+    var got: [512]u8 = undefined;
+    for ([_]bool{ false, true }) |end| {
+        r.budget = none;
+        for (0..3) |_| r.write("\"kind\":\"lookup\"", .{});
+        const b = &r.budget.?;
+        // Full: a tick says nothing yet, and the end does all the same.
+        r.tellLeftOut(false);
+        try std.testing.expectEqual(@as(u64, 3), b.out_lines);
+        if (!end) Clock.ns += std.time.ns_per_s;
+        r.tellLeftOut(end);
+        try std.testing.expectEqual(@as(u64, 0), b.out_lines);
+        const n: usize = @intCast(c.read(pipe[0], &got, got.len));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, got[0..n], "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, got[0..n], "\"why\":\"over-budget\",\"lines\":3,") != null);
+        // Said once.
+        r.tellLeftOut(true);
+        try std.testing.expectEqual(@as(u64, 0), r.budget.?.out_lines);
+        Clock.ns = 5;
+    }
 }
 
 /// `text` as the inside of a JSON string, in `buf`. What does not fit is cut, never inside a

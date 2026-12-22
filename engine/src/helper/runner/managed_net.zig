@@ -401,8 +401,11 @@ pub const Net = struct {
         return buf[0..n.subscription_count];
     }
 
-    /// Lets go of every older policy the boundary holds that no connection holds any more.
+    /// Lets go of every older policy the boundary holds that no connection holds any more, and says
+    /// in `boundary.log` what it left out: a guest that powers off ends this process with no other
+    /// moment to say it.
     pub fn sweep(n: *Net) void {
+        if (n.record_open) n.record.tellLeftOut(false);
         const shared = n.shared orelse return;
         shared.policies.sweep() catch |err| switch (err) {
             // Let go at the next sweep.
@@ -497,7 +500,10 @@ pub const Net = struct {
         n.dns_running = false;
         if (n.shared) |s| freeShared(n.gpa, s);
         n.shared = null;
-        if (n.record_open) sys.close(n.record.fd);
+        if (n.record_open) {
+            n.record.tellLeftOut(true);
+            sys.close(n.record.fd);
+        }
         n.record_open = false;
         for ([_]*Fd{ &n.krun_link, &n.gv_link, &n.lifeline_read }) |fd| {
             if (fd.* >= 0) sys.close(fd.*);
