@@ -241,31 +241,55 @@ struct TrafficGroup: Identifiable {
     }
 }
 
-/// Parses one-fact-per-line strings emitted by the real boundary decoder
-/// (`engine/src/helper/decoders/facts.zig`), such as `model_asked="claude-sonnet-4"`,
-/// `tokens.input=120`, `conversation="conv_1"`, or `tool_call ... name="bash"`, so TrafficLens
-/// renders real engine traffic alongside direct fixture fields (`B8`).
+/// Reads the one fact each line of a model call holds, as the boundary writes it
+/// (`engine/src/helper/decoders/facts.zig`): `model_asked=claude-sonnet-5-6`, `tokens.input=120`, or
+/// `tool_call index=0 runs=program kind=tool_use id=toolu_1 name=bash`. A text in quotes is read
+/// without them.
 enum TrafficFactParser {
+    /// The value of the fact that begins with `prefix`: the whole rest, spaces too.
     static func stringValue(prefix: String, in fact: String) -> String? {
         guard fact.hasPrefix(prefix) else { return nil }
-        let rest = fact.dropFirst(prefix.count)
-        if rest.first == "\"", let close = rest.dropFirst().firstIndex(of: "\"") {
-            return String(rest[rest.index(after: rest.startIndex)..<close])
+        return unquoted(fact.dropFirst(prefix.count))
+    }
+
+    private static func unquoted(_ text: Substring) -> String {
+        guard text.count >= 2, text.first == "\"", text.last == "\"" else { return String(text) }
+        return String(text.dropFirst().dropLast())
+    }
+
+    /// A field of a fact about a tool. Its texts are written as they are, so one can hold what looks
+    /// like a later field: a text ends at the next field's mark only when that mark comes once in
+    /// the rest, and a field that could be read two ways is not read, as the engine's panels do.
+    static func toolField(_ key: String, in fact: String) -> String? {
+        let keys: [String]
+        if fact.hasPrefix("tool_call ") {
+            keys = ["index", "runs", "kind", "id", "name"]
+        } else if fact.hasPrefix("tool_declared ") {
+            keys = ["index", "runs", "kind", "name"]
+        } else {
+            return nil
         }
-        return String(rest.prefix { !$0.isWhitespace })
+        var rest = fact.drop { $0 != " " }
+        for (at, name) in keys.enumerated() where rest.hasPrefix(" \(name)=") {
+            rest = rest.dropFirst(name.count + 2)
+            let next = keys[(at + 1)...].lazy.map { " \($0)=" }.first { rest.contains($0) }
+            var value = rest
+            if let next, let mark = rest.range(of: next) {
+                guard !rest[mark.upperBound...].contains(next) else { return nil }
+                value = rest[..<mark.lowerBound]
+                rest = rest[mark.lowerBound...]
+            } else if value.hasSuffix(" cut=true") {
+                value = value.dropLast(" cut=true".count)
+            }
+            if name == key { return unquoted(value) }
+        }
+        return nil
     }
 
     static func uintValue(prefix: String, in fact: String) -> UInt64? {
         guard fact.hasPrefix(prefix) else { return nil }
         let digits = fact.dropFirst(prefix.count).prefix { $0.isNumber }
         return UInt64(digits)
-    }
-
-    static func toolName(in fact: String) -> String? {
-        guard let range = fact.range(of: "name=\"") else { return nil }
-        let tail = fact[range.upperBound...]
-        guard let end = tail.firstIndex(of: "\"") else { return nil }
-        return String(tail[..<end])
     }
 
     static func conversation(in fields: [String: JSONValue]) -> String? {
@@ -315,7 +339,7 @@ enum TrafficFactParser {
     static func tool(in fields: [String: JSONValue]) -> String? {
         if let direct = fields["tool"]?.stringValue { return direct }
         guard let fact = fields["fact"]?.stringValue else { return nil }
-        return toolName(in: fact)
+        return toolField("name", in: fact).flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
