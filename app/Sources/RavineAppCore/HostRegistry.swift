@@ -198,6 +198,15 @@ public struct HostRegistry: Sendable {
         if let path = entry.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) { throw .invalidRemoteDataDir(path) }
     }
 
+    /// Whether `ravine` reads `word` as what a server says it is, such as `x86_64` (`validMeta` in
+    /// `engine/src/io/hosts.zig`): it refuses the whole file for any other.
+    static func validMeta(_ word: String) -> Bool {
+        (1...32).contains(word.utf8.count) && word.utf8.allSatisfy {
+            ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)
+                || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-")
+        }
+    }
+
     private struct File: Codable {
         var v: Int
         var hosts: [HostEntry]
@@ -241,8 +250,14 @@ public struct HostRegistry: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data: Data
+        let kept = hosts.sorted { $0.name < $1.name }.map { host in
+            var host = host
+            host.arch = host.arch.flatMap { Self.validMeta($0) ? $0 : nil }
+            host.os = host.os.flatMap { Self.validMeta($0) ? $0 : nil }
+            return host
+        }
         do {
-            data = try encoder.encode(File(v: 1, hosts: hosts.sorted { $0.name < $1.name }))
+            data = try encoder.encode(File(v: 1, hosts: kept))
         } catch {
             throw .writeFailed("encode")
         }
@@ -319,8 +334,8 @@ public struct HostRegistry: Sendable {
             var hosts = try loadToChange()
             guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
             hosts[index].lastSeenNs = nowNs
-            if let os, hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
-            if let arch { hosts[index].arch = arch }
+            if let os, Self.validMeta(os), hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
+            if let arch, Self.validMeta(arch) { hosts[index].arch = arch }
             try save(hosts)
         }
     }

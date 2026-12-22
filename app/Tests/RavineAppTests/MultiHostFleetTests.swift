@@ -254,6 +254,22 @@ final class FleetHarness {
         }
     }
 
+    /// What a server says it is goes into `hosts.json` only as a word `ravine` reads there: any
+    /// other would make it refuse the whole file.
+    @Test func aWordAServerSaysOfItselfIsKeptOnlyWhenRavineReadsIt() throws {
+        for word in ["x86;64", "", "a b", "é", String(repeating: "a", count: 33)] {
+            try withRegistry { registry in
+                try registry.add(HostEntry(name: "devbox", sshTarget: "h", arch: word, os: word), nowNs: 1)
+                try registry.noteSeen(name: "devbox", nowNs: 2, os: word, arch: word)
+                let kept = try #require(try registry.load().first)
+                #expect(kept.lastSeenNs == 2 && kept.arch == nil && kept.os == nil, "\(word)")
+                try registry.noteSeen(name: "devbox", nowNs: 3, os: "linux", arch: "x86_64")
+                try registry.noteSeen(name: "devbox", nowNs: 4, os: word, arch: word)
+                #expect(try registry.load().first?.arch == "x86_64" && registry.load().first?.os == "linux")
+            }
+        }
+    }
+
     @Test func aHostNameIsAnAliasThatNeverNamesThisMac() {
         for ok in ["devbox", "a", "box-2", "x-", String(repeating: "a", count: 32)] {
             #expect(HostRegistry.validName(ok), "\(ok)")
