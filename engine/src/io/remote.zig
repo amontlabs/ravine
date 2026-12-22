@@ -155,53 +155,30 @@ fn makeSocketPair() error{SpawnFailed}![2]Fd {
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair, and returns the other end. No shell reads `argv`.
 pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
-    const ends = try makeSocketPair();
-    const pid = proc.spawn(.{
-        .path = path,
-        .argv = argv,
-        .stdin = .{ .fd = ends[1] },
-        .stdout = .{ .fd = ends[1] },
-        .stderr = .inherit,
-    }) catch {
-        sys.close(ends[0]);
-        sys.close(ends[1]);
-        return error.SpawnFailed;
-    };
-    sys.close(ends[1]);
-    return .{ .fd = ends[0], .pid = pid };
+    return runWith(path, argv, .inherit);
 }
 
-/// Runs the program at `path` with `argv`, its standard input and output one end of a socket
-/// pair and its standard error on a separate pipe. No shell reads `argv`.
-pub fn runWithStderr(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!ChildWithStderr {
+/// As `run`, its standard error on a pipe.
+fn runWithStderr(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!ChildWithStderr {
+    const read_end, const write_end = sys.pipe() catch return error.SpawnFailed;
+    defer sys.close(write_end);
+    errdefer sys.close(read_end);
+    const child = try runWith(path, argv, .{ .fd = write_end });
+    return .{ .fd = child.fd, .stderr_fd = read_end, .pid = child.pid };
+}
+
+fn runWith(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, stderr: proc.Stdio) error{SpawnFailed}!Child {
     const ends = try makeSocketPair();
-    errdefer {
-        sys.close(ends[0]);
-        sys.close(ends[1]);
-    }
-    var err_pipe: [2]Fd = undefined;
-    if (c.pipe(&err_pipe) != 0) return error.SpawnFailed;
-    for (err_pipe) |fd| {
-        if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
-            sys.close(err_pipe[0]);
-            sys.close(err_pipe[1]);
-            return error.SpawnFailed;
-        }
-    }
+    defer sys.close(ends[1]);
+    errdefer sys.close(ends[0]);
     const pid = proc.spawn(.{
         .path = path,
         .argv = argv,
         .stdin = .{ .fd = ends[1] },
         .stdout = .{ .fd = ends[1] },
-        .stderr = .{ .fd = err_pipe[1] },
-    }) catch {
-        sys.close(err_pipe[0]);
-        sys.close(err_pipe[1]);
-        return error.SpawnFailed;
-    };
-    sys.close(ends[1]);
-    sys.close(err_pipe[1]);
-    return .{ .fd = ends[0], .stderr_fd = err_pipe[0], .pid = pid };
+        .stderr = stderr,
+    }) catch return error.SpawnFailed;
+    return .{ .fd = ends[0], .pid = pid };
 }
 
 /// How long a session asked to stop is waited for before it is killed.

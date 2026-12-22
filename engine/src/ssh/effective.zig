@@ -56,46 +56,32 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
     }
     argv[args.len + 2] = null;
 
-    var pipe_fds: [2]c.fd_t = undefined;
-    if (c.pipe(&pipe_fds) != 0) return error.SpawnFailed;
-    const read_end = pipe_fds[0];
-    const write_end = pipe_fds[1];
-    for (pipe_fds) |end| {
-        if (c.fcntl(end, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
-            sys.close(read_end);
-            sys.close(write_end);
-            return error.SpawnFailed;
-        }
-    }
-    const pid = proc.spawn(.{
+    const read_end, const write_end = sys.pipe() catch return error.SpawnFailed;
+    defer sys.close(read_end);
+    const started = proc.spawn(.{
         .path = ssh_path,
         .argv = @ptrCast(argv.ptr),
         .stdin = .dev_null,
         .stdout = .{ .fd = write_end },
         .stderr = .dev_null,
-    }) catch |err| {
-        sys.close(read_end);
-        sys.close(write_end);
+    });
+    sys.close(write_end);
+    const pid = started catch |err| return switch (err) {
+        error.ExecFailed => error.Failed,
+        error.SpawnFailed => error.SpawnFailed,
+    };
+
+    const collected = proc.collectFixed(read_end, out, wait_ms) catch |err| {
+        _ = c.kill(pid, c.SIG.KILL);
+        _ = proc.wait(pid);
         return switch (err) {
-            error.ExecFailed => error.Failed,
-            error.SpawnFailed => error.SpawnFailed,
+            error.OutputTooLarge => error.OutputTooLarge,
+            error.TimedOut => error.TimedOut,
+            error.ReadFailed => error.SpawnFailed,
         };
     };
-    sys.close(write_end);
-    defer sys.close(read_end);
-
-    const collected = proc.collectFixed(read_end, out, wait_ms);
-    if (collected) |_| {} else |_| {
-        _ = c.kill(pid, c.SIG.KILL);
-    }
-    const ended = proc.wait(pid);
-    const slice = collected catch |err| return switch (err) {
-        error.OutputTooLarge => error.OutputTooLarge,
-        error.TimedOut => error.TimedOut,
-        error.ReadFailed => error.SpawnFailed,
-    };
-    return switch (ended) {
-        .exited => |code| if (code == 0) slice else error.Failed,
+    return switch (proc.wait(pid)) {
+        .exited => |code| if (code == 0) collected else error.Failed,
         .signalled, .gone => error.Failed,
     };
 }

@@ -157,7 +157,7 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
     defer _ = c.posix_spawnattr_destroy(&attr);
 
-    var flags: c.POSIX_SPAWN = .{
+    const flags: c.POSIX_SPAWN = .{
         .CLOEXEC_DEFAULT = true,
         .SETSIGDEF = true,
         .SETSIGMASK = true,
@@ -176,7 +176,6 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     }
     if (posix_spawnattr_setsigdefault(&attr, &sigdef) != 0) return error.SpawnFailed;
 
-    _ = &flags;
     var pid: Pid = -1;
     const envp = opts.env orelse c.environ;
     const rc = c.posix_spawn(&pid, opts.path.ptr, &actions, &attr, opts.argv, envp);
