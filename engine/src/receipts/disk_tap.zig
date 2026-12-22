@@ -96,8 +96,9 @@ pub const DiskTap = struct {
     /// A helper heard: its process, the checkpoint its first mark named, the line its first count
     /// opened at, that its time began at, and the newest mark read of it.
     const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64 };
-    /// A count of a disk tap, and its helper, null when its lines name no checkpoint.
-    const Count = struct { id: u64, helper: ?u32 };
+    /// A count of a disk tap; its helper, null when its lines name no checkpoint; and the newest
+    /// mark read of the helper before the count opened: an older line in it is one sent again.
+    const Count = struct { id: u64, helper: ?u32, held: ?u64 = null };
     /// The first and the last line that name a checkpoint.
     const Span = struct { since: u64, first: u64, last: u64 };
 
@@ -394,7 +395,8 @@ pub const DiskTap = struct {
             });
             break :new @intCast(t.helpers.items.len - 1);
         };
-        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h });
+        const helper = &t.helpers.items[h];
+        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h, .held = if (helper.born != null) helper.newest else null });
         if (!mine) {
             t.gone(t.time.helper);
             t.time = .{ .on = true, .from = seq, .floor = t.lastTaken(), .helper = h, .count = id, .stands = .open };
@@ -548,6 +550,10 @@ pub const DiskTap = struct {
             if (since < s.before or since >= s.id) return false;
             const counted = receipts.countedOf(l) orelse return true;
             const c = t.countOf(counted.count) orelse return true;
+            // One sent again in a new count names an older checkpoint than a mark the record held
+            // of an earlier one, and so held the line before it. Within a count no line is sent
+            // twice, and each is taken at its word whatever its place.
+            if (c.held) |held| if (since < held) return false;
             // What a helper from before the save wrote after it was put away.
             const h = c.helper orelse return true;
             if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;

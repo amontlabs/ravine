@@ -2258,6 +2258,12 @@ const tap_cases = [_]TapCase{
         .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } }, .{ .ask = create },                           .{ .moment = .{ .count = 2, .since = 3 } },
         .{ .taken = .{ .id = 3, .parent = 2 } },
     }, .want = &.{ "-", "-", "" } },
+    .{ .what = "lines the record held and did not acknowledge come again in a new count: they are of no other checkpoint", .rows = &.{
+        .{ .state = "running" },                    .{ .open = .{ .count = 1 } },                          .{ .moment = .{ .since = 0 } },             .{ .ask = create },
+        .{ .file = .{ .name = 'a', .since = 0 } },  .{ .moment = .{ .since = 1 } },                        .{ .taken = .{ .id = 1, .parent = null } }, .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2 } },               .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } }, .{ .ask = create },
+        .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a", "-" } },
     .{ .what = "a helper from before its lines named checkpoints: by their places, as they always were", .rows = &.{
         .{ .state = "running" },                      .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
         .{ .file = .{ .name = 'a', .since = null } }, .{ .gap = .{ .missing = 2 } },              .{ .ask = create }, .{ .taken = .{ .id = 2, .parent = 1 } },
