@@ -1295,14 +1295,23 @@ final class OverviewTimelineCanvasNSView: NSView {
     private let crosshairLineLayer = CALayer()
     private let crosshairDotLayer = CAShapeLayer()
 
-    private struct LaneStaticKey: Equatable {
+    /// Everything a lane's strip is drawn from, but for the grain of its computer, whose version is
+    /// in `lane`.
+    private struct LaneStrip: Equatable {
         let lane: OverviewWorkbenchModel.Lane
         let range: OverviewTimeRange
+        /// The fork this lane comes from.
         let childFork: OverviewForkCurve?
+        /// Every fork that crosses the lane.
         let intersectingForks: [OverviewForkCurve]
-        let forkSourceIds: [UInt64]
+        /// The checkpoints of the lane that others were forked from.
+        let forkSources: Set<UInt64>
         let isFirst: Bool
         let isLast: Bool
+    }
+
+    private struct LaneStaticKey: Equatable {
+        let strip: LaneStrip
         let width: Int
         let scale: CGFloat
         let palette: Palette
@@ -1348,6 +1357,20 @@ final class OverviewTimelineCanvasNSView: NSView {
                 sources[parentCid, default: []].insert(parentCpId)
             }
             return ForkPlan(allForks: allForks, childForks: childForks, forkSourceCheckpoints: sources)
+        }
+
+        func strip(of index: Int, in model: OverviewWorkbenchModel) -> LaneStrip {
+            let lane = model.lanes[index]
+            let y0 = CGFloat(index) * TimelineLayout.laneHeight
+            let y1 = y0 + TimelineLayout.laneHeight
+            return LaneStrip(
+                lane: lane,
+                range: model.range,
+                childFork: childForks[index],
+                intersectingForks: allForks.filter { min($0.fy, $0.ty) - 4 <= y1 && max($0.fy, $0.ty) + 4 >= y0 },
+                forkSources: lane.computerId.flatMap { forkSourceCheckpoints[$0] } ?? [],
+                isFirst: index == 0,
+                isLast: index == model.lanes.count - 1)
         }
     }
 
@@ -1504,25 +1527,8 @@ final class OverviewTimelineCanvasNSView: NSView {
 
         var didRasterAny = false
         for i in visible {
-            let lane = model.lanes[i]
-            let y0 = CGFloat(i) * laneH
-            let y1 = y0 + laneH
-            let intersecting = forkPlan.allForks.filter {
-                min($0.fy, $0.ty) - 4 <= y1 && max($0.fy, $0.ty) + 4 >= y0
-            }
-            let sources = lane.computerId.flatMap { forkPlan.forkSourceCheckpoints[$0] } ?? []
-            let key = LaneStaticKey(
-                lane: lane,
-                range: model.range,
-                childFork: forkPlan.childForks[i],
-                intersectingForks: intersecting,
-                forkSourceIds: sources.sorted(),
-                isFirst: i == 0,
-                isLast: i == laneCount - 1,
-                width: intW,
-                scale: sc,
-                palette: palette
-            )
+            let strip = forkPlan.strip(of: i, in: model)
+            let key = LaneStaticKey(strip: strip, width: intW, scale: sc, palette: palette)
             let layer: CALayer
             if let existing = laneLayers[i] {
                 layer = existing
@@ -1534,25 +1540,15 @@ final class OverviewTimelineCanvasNSView: NSView {
                 laneLayers[i] = created
                 layer = created
             }
-            layer.frame = CGRect(x: 0, y: y0, width: W, height: laneH)
+            layer.frame = CGRect(x: 0, y: CGFloat(i) * laneH, width: W, height: laneH)
             layer.contentsScale = sc
 
             if laneKeys[i] != key {
                 laneKeys[i] = key
-                layer.contents = Self.renderLaneStripImage(
-                    laneIndex: i,
-                    lane: lane,
-                    laneCount: laneCount,
-                    range: model.range,
-                    childFork: forkPlan.childForks[i],
-                    intersectingForks: intersecting,
-                    forkSources: sources,
-                    store: store,
-                    width: W,
-                    scale: sc,
-                    palette: palette,
-                    monoFont: monoFont
-                )
+                layer.contents = Self.image(width: W, height: laneH, scale: sc) { ctx in
+                    ctx.translateBy(x: 0, y: -CGFloat(i) * laneH)
+                    Self.drawLane(strip, at: i, store: store, width: W, palette: palette, monoFont: monoFont, in: ctx)
+                }
                 didRasterAny = true
             }
         }
@@ -1563,23 +1559,10 @@ final class OverviewTimelineCanvasNSView: NSView {
         }
     }
 
-    private static func renderLaneStripImage(
-        laneIndex: Int,
-        lane: OverviewWorkbenchModel.Lane,
-        laneCount: Int,
-        range: OverviewTimeRange,
-        childFork: OverviewForkCurve?,
-        intersectingForks: [OverviewForkCurve],
-        forkSources: Set<UInt64>,
-        store: RavineStore?,
-        width W: CGFloat,
-        scale: CGFloat,
-        palette: Palette,
-        monoFont: NSFont
-    ) -> CGImage? {
-        let laneH = TimelineLayout.laneHeight
-        let pixelW = Int((W * scale).rounded(.up))
-        let pixelH = Int((laneH * scale).rounded(.up))
+    /// A bitmap drawn by `draw` in points from its top left corner.
+    private static func image(width: CGFloat, height: CGFloat, scale: CGFloat, draw: (CGContext) -> Void) -> CGImage? {
+        let pixelW = Int((width * scale).rounded(.up))
+        let pixelH = Int((height * scale).rounded(.up))
         guard pixelW > 0, pixelH > 0,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
@@ -1587,29 +1570,13 @@ final class OverviewTimelineCanvasNSView: NSView {
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               )
         else { return nil }
-
-        let y0 = CGFloat(laneIndex) * laneH
         ctx.translateBy(x: 0, y: CGFloat(pixelH))
         ctx.scaleBy(x: scale, y: -scale)
-        ctx.translateBy(x: 0, y: -y0)
-
-        drawLane(
-            laneIndex: laneIndex,
-            lane: lane,
-            laneCount: laneCount,
-            range: range,
-            childFork: childFork,
-            intersectingForks: intersectingForks,
-            forkSources: forkSources,
-            store: store,
-            width: W,
-            palette: palette,
-            monoFont: monoFont,
-            in: ctx
-        )
+        draw(ctx)
         return ctx.makeImage()
     }
 
+    /// Every lane in one image, as the strips show them one under the other, for the tests.
     static func renderStaticImage(
         model: OverviewWorkbenchModel,
         store: RavineStore?,
@@ -1618,66 +1585,32 @@ final class OverviewTimelineCanvasNSView: NSView {
         scale: CGFloat,
         palette: Palette
     ) -> CGImage? {
-        let pixelW = Int((W * scale).rounded(.up))
-        let pixelH = Int((Hh * scale).rounded(.up))
-        guard pixelW > 0, pixelH > 0,
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
-                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else { return nil }
-
-        ctx.translateBy(x: 0, y: CGFloat(pixelH))
-        ctx.scaleBy(x: scale, y: -scale)
-
         let laneH = TimelineLayout.laneHeight
-        let lanes = model.lanes
         let forkPlan = ForkPlan.build(model: model, width: W)
         let monoFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
-
-        for (i, lane) in lanes.enumerated() {
-            let y0 = CGFloat(i) * laneH
-            let y1 = y0 + laneH
-            let intersecting = forkPlan.allForks.filter {
-                min($0.fy, $0.ty) - 4 <= y1 && max($0.fy, $0.ty) + 4 >= y0
+        return image(width: W, height: Hh, scale: scale) { ctx in
+            for i in model.lanes.indices {
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: 0, y: CGFloat(i) * laneH, width: W, height: laneH))
+                drawLane(
+                    forkPlan.strip(of: i, in: model), at: i, store: store, width: W, palette: palette,
+                    monoFont: monoFont, in: ctx)
+                ctx.restoreGState()
             }
-            let sources = lane.computerId.flatMap { forkPlan.forkSourceCheckpoints[$0] } ?? []
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: 0, y: y0, width: W, height: laneH))
-            drawLane(
-                laneIndex: i,
-                lane: lane,
-                laneCount: lanes.count,
-                range: model.range,
-                childFork: forkPlan.childForks[i],
-                intersectingForks: intersecting,
-                forkSources: sources,
-                store: store,
-                width: W,
-                palette: palette,
-                monoFont: monoFont,
-                in: ctx
-            )
-            ctx.restoreGState()
         }
-        return ctx.makeImage()
     }
 
     private static func drawLane(
-        laneIndex: Int,
-        lane: OverviewWorkbenchModel.Lane,
-        laneCount: Int,
-        range: OverviewTimeRange,
-        childFork: OverviewForkCurve?,
-        intersectingForks: [OverviewForkCurve],
-        forkSources: Set<UInt64>,
+        _ strip: LaneStrip,
+        at laneIndex: Int,
         store: RavineStore?,
         width W: CGFloat,
         palette: Palette,
         monoFont: NSFont,
         in ctx: CGContext
     ) {
+        let lane = strip.lane
+        let range = strip.range
         let laneH = TimelineLayout.laneHeight
         let railOffset = DesignGeometry.OverviewTimeline.railOffset
         let maxRidgeH = railOffset - DesignGeometry.OverviewTimeline.ridgeTopInset
@@ -1689,10 +1622,10 @@ final class OverviewTimelineCanvasNSView: NSView {
 
         // 1. Horizontal 1px lane dividers straddling lane boundaries (0.5pt inside each strip)
         ctx.setFillColor(palette.swatch(.line).cgColor)
-        if laneIndex > 0 {
+        if !strip.isFirst {
             ctx.fill(CGRect(x: 0, y: y0 - 0.5, width: W, height: 1))
         }
-        if laneIndex + 1 < laneCount {
+        if !strip.isLast {
             ctx.fill(CGRect(x: 0, y: y0 + laneH - 0.5, width: W, height: 1))
         }
 
@@ -1782,14 +1715,14 @@ final class OverviewTimelineCanvasNSView: NSView {
         }
 
         // 3. Fork branching curve knockout halo (transparent clear so e2 row hover shines through)
-        if !intersectingForks.isEmpty {
+        if !strip.intersectingForks.isEmpty {
             ctx.saveGState()
             ctx.setBlendMode(.clear)
             ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
             ctx.setLineWidth(DesignGeometry.OverviewTimeline.forkHaloWidth)
             ctx.setLineCap(.butt)
             ctx.setLineJoin(.round)
-            for fork in intersectingForks {
+            for fork in strip.intersectingForks {
                 ctx.beginPath()
                 fork.addPath(to: ctx)
                 ctx.strokePath()
@@ -1809,27 +1742,27 @@ final class OverviewTimelineCanvasNSView: NSView {
             ctx.stroke(CGRect(x: a + 0.5, y: y0 + 11.5, width: max(4, railEnd - a), height: railOffset - 11.5))
             ctx.restoreGState()
         } else {
-            let railStart = childFork.map { min(railEnd, $0.railStartX) } ?? a
-            if childFork == nil || railEnd > railStart {
+            let railStart = strip.childFork.map { min(railEnd, $0.railStartX) } ?? a
+            if strip.childFork == nil || railEnd > railStart {
                 ctx.saveGState()
                 ctx.setStrokeColor(ink2.opacity(OverviewRidgeProfile.laneAlpha(for: lane.state)).cgColor)
                 ctx.setLineWidth(DesignGeometry.OverviewTimeline.railStrokeWidth)
                 ctx.setLineCap(.butt)
                 ctx.move(to: CGPoint(x: railStart, y: ry))
-                ctx.addLine(to: CGPoint(x: childFork == nil ? max(railStart + 1, railEnd) : railEnd, y: ry))
+                ctx.addLine(to: CGPoint(x: strip.childFork == nil ? max(railStart + 1, railEnd) : railEnd, y: ry))
                 ctx.strokePath()
                 ctx.restoreGState()
             }
         }
 
         // 5. Clear branching curves on top of baselines
-        if !intersectingForks.isEmpty {
+        if !strip.intersectingForks.isEmpty {
             ctx.saveGState()
             ctx.setLineWidth(DesignGeometry.OverviewTimeline.forkStrokeWidth)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             let ink3 = palette.swatch(.ink3)
-            for fork in intersectingForks {
+            for fork in strip.intersectingForks {
                 ctx.setStrokeColor(ink3.opacity(fork.dashed ? 0.72 : 0.85).cgColor)
                 ctx.setLineDash(phase: 0, lengths: fork.dashed ? [3, 3] : [])
                 ctx.beginPath()
@@ -1969,7 +1902,7 @@ final class OverviewTimelineCanvasNSView: NSView {
             let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
             return isRing ? (sx - 3, sx + 4, mk.id) : (sx - 1.5, sx + 1.5, mk.id)
         }
-        for fork in intersectingForks {
+        for fork in strip.intersectingForks {
             if let cx = fork.crossX(atY: labelY) {
                 stemBlocks.append((cx - 3.5, cx + 3.5, nil))
             }
@@ -1986,7 +1919,7 @@ final class OverviewTimelineCanvasNSView: NSView {
             let offset = numberOffset(of: mk)
             let label = OverviewLabel("#\(mk.id)", font: monoFont)
             let tw = label.width
-            let candidates = forkSources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
+            let candidates = strip.forkSources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
             guard let r0 = candidates.first(where: { left in
                 let right = left + tw
                 guard left >= 2, right <= W - 2 else { return false }
