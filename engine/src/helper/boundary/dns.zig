@@ -381,9 +381,9 @@ pub const placeholder_ttl_s: u32 = 60;
 
 /// A local answer of one address record, `ip`, to the question of `q`.
 fn localA(q: *const Query, ip: u32, out: []u8) []const u8 {
-    const head = local(q, rcode_noerror, out);
-    var n = 12 + q.question.len;
-    // The answer goes before any OPT record, which `local` wrote after the question.
+    var n = local(q, rcode_noerror, out).len;
+    // The answer goes before any OPT record, which is the last thing `local` wrote.
+    if (q.has_opt) n -= opt_len;
     writeU16(out, 6, 1);
     out[n] = 0xc0;
     out[n + 1] = 12;
@@ -394,9 +394,10 @@ fn localA(q: *const Query, ip: u32, out: []u8) []const u8 {
     std.mem.writeInt(u32, out[n + 12 ..][0..4], ip, .big);
     n += 16;
     if (q.has_opt) n += writeOpt(out[n..]);
-    _ = head;
     return out[0..n];
 }
+
+const opt_len = 11;
 
 /// An OPT record with no option: Ravine passes none of the computer's on, and none back.
 fn writeOpt(out: []u8) usize {
@@ -405,7 +406,7 @@ fn writeOpt(out: []u8) usize {
     writeU16(out, 3, edns_size);
     @memset(out[5..9], 0);
     writeU16(out, 9, 0);
-    return 11;
+    return opt_len;
 }
 
 /// The query Ravine asks upstream: its own id, recursion desired, the question as the computer
@@ -916,33 +917,36 @@ pub const Resolver = struct {
         return r.answerBy(msg, tcp, out, net.monotonicMs() + r.upstream.budgetMs(), r.upstream.cancel);
     }
 
-    const LocalResult = union(enum) {
+    /// What the policy and the query itself say, before anything is asked upstream.
+    const Local = union(enum) {
+        /// Not a query to answer.
         drop,
         answered: []const u8,
+        /// To ask upstream. `canonical` is the question to ask in place of the computer's own;
+        /// empty when its own goes as it came.
         upstream: struct { q: Query, canonical: [255 + 4]u8, canonical_len: usize },
     };
 
-    /// Evaluates every local verdict without touching any upstream socket: malformed, non-zero
-    /// opcode, refused/denied/not_found/placeholder, HTTPS/SVCB, non-standard listed types.
-    fn tryLocal(r: *Resolver, msg: []const u8, out: []u8) LocalResult {
+    /// Records `outcome` and answers `q` with `rcode` and no record.
+    fn answered(r: *Resolver, q: *const Query, outcome: Outcome, rcode: u4, out: []u8) Local {
+        r.fact(q.name.text(), q.qtype, outcome);
+        return .{ .answered = local(q, rcode, out) };
+    }
+
+    /// Answers `msg` by the policy in force when that takes no other server.
+    fn answerLocal(r: *Resolver, msg: []const u8, out: []u8) Local {
         const q = parseQuery(msg) orelse return .drop;
         if (q.malformed) {
             r.fact("", 0, .malformed);
             return .{ .answered = local(&q, rcode_formerr, out) };
         }
         const name = q.name.text();
-        if (q.opcode != 0) {
-            r.fact(name, q.qtype, .refused);
-            return .{ .answered = local(&q, rcode_notimp, out) };
-        }
-        // A closed computer looks nothing up, a name inside or not.
+        if (q.opcode != 0) return r.answered(&q, .refused, rcode_notimp, out);
         var rule_text: policy.RuleText = undefined;
         const looked = r.policy.lookupFn(r.policy.ptr, name, &rule_text);
         switch (looked.how) {
-            .refuse => {
-                r.fact(name, q.qtype, .refused);
-                return .{ .answered = local(&q, rcode_refused, out) };
-            },
+            // A closed computer looks nothing up, a name inside or not.
+            .refuse => return r.answered(&q, .refused, rcode_refused, out),
             // A host a deny rule names: no such name, and the record says which rule.
             .denied => {
                 if (r.facts) |f| f.deniedFn(f.ptr, name, q.qtype, looked.rule, rule_text.reasonText(), looked.version);
@@ -950,67 +954,43 @@ pub const Resolver = struct {
             },
             .not_found, .forward, .listed, .placeholder => {},
         }
-        if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
-            r.fact(name, q.qtype, .refused);
-            return .{ .answered = local(&q, rcode_refused, out) };
-        }
-        // Names inside, and reverse lookups of addresses inside, are answered here in every mode;
-        // in a limited computer, every name not on its lists.
-        const not_listed = switch (looked.how) {
-            .not_found => true,
-            .refuse, .forward, .listed, .placeholder, .denied => false,
+        if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) return r.answered(&q, .refused, rcode_refused, out);
+        // Names inside, and reverse lookups of addresses inside, are answered here in every mode.
+        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name)) return r.answered(&q, .not_found, rcode_nxdomain, out);
+        const listed = switch (looked.how) {
+            .listed => true,
+            .forward => false,
+            // In a limited computer, every name not on its lists is answered here too.
+            .placeholder => return r.answerPlaceholder(&q, out),
+            .refuse, .denied, .not_found => return r.answered(&q, .not_found, rcode_nxdomain, out),
         };
-        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or not_listed) {
-            r.fact(name, q.qtype, .not_found);
-            return .{ .answered = local(&q, rcode_nxdomain, out) };
-        }
-        // A name not on the list, while the computer asks on unlisted hosts: a placeholder of
-        // Ravine's own, and nothing asked of any other server.
-        switch (looked.how) {
-            .placeholder => {
-                const reverse = std.ascii.endsWithIgnoreCase(name, ".arpa");
-                const table = if (reverse) null else r.placeholders orelse null;
-                const t = table orelse {
-                    r.fact(name, q.qtype, .not_found);
-                    return .{ .answered = local(&q, rcode_nxdomain, out) };
-                };
-                if (q.qtype != type_a) {
-                    r.fact(name, q.qtype, .empty);
-                    return .{ .answered = local(&q, rcode_noerror, out) };
-                }
-                const ip = t.give(name) orelse {
-                    r.fact(name, q.qtype, .not_found);
-                    return .{ .answered = local(&q, rcode_nxdomain, out) };
-                };
-                r.firstSeen(name);
-                r.fact(name, q.qtype, .placeholder);
-                return .{ .answered = localA(&q, ip, out) };
-            },
-            .listed, .forward, .refuse, .not_found, .denied => {},
-        }
         // The keys that would hide the host's name in the handshake: never given.
-        if (q.qtype == type_https or q.qtype == type_svcb) {
-            r.fact(name, q.qtype, .empty);
-            return .{ .answered = local(&q, rcode_noerror, out) };
+        if (q.qtype == type_https or q.qtype == type_svcb) return r.answered(&q, .empty, rcode_noerror, out);
+        var ask: Local = .{ .upstream = .{ .q = q, .canonical = undefined, .canonical_len = 0 } };
+        // A limited computer's host is asked in one form: its name lowercase, a standard type.
+        if (listed) {
+            if (!isStandardType(q.qtype)) return r.answered(&q, .empty, rcode_noerror, out);
+            const question = &ask.upstream.canonical;
+            const w = wireOf(name, question[0..255]) orelse return .{ .answered = local(&q, rcode_formerr, out) };
+            writeU16(question, w.len, q.qtype);
+            writeU16(question, w.len + 2, q.qclass);
+            ask.upstream.canonical_len = w.len + 4;
         }
-        var canonical: [255 + 4]u8 = undefined;
-        var canonical_len: usize = 0;
-        switch (looked.how) {
-            .listed => {
-                if (!isStandardType(q.qtype)) {
-                    r.fact(name, q.qtype, .empty);
-                    return .{ .answered = local(&q, rcode_noerror, out) };
-                }
-                var wire: [255]u8 = undefined;
-                const w = wireOf(name, &wire) orelse return .{ .answered = local(&q, rcode_formerr, out) };
-                @memcpy(canonical[0..w.len], w);
-                writeU16(&canonical, w.len, q.qtype);
-                writeU16(&canonical, w.len + 2, q.qclass);
-                canonical_len = w.len + 4;
-            },
-            .forward, .refuse, .not_found, .placeholder, .denied => {},
-        }
-        return .{ .upstream = .{ .q = q, .canonical = canonical, .canonical_len = canonical_len } };
+        return ask;
+    }
+
+    /// A name not on the lists of a limited computer that asks on unlisted hosts: a placeholder
+    /// of Ravine's own, and nothing asked of any other server.
+    fn answerPlaceholder(r: *Resolver, q: *const Query, out: []u8) Local {
+        const name = q.name.text();
+        // A reverse name stands for no host a program connects to by name.
+        const table = if (std.ascii.endsWithIgnoreCase(name, ".arpa")) null else r.placeholders;
+        const t = table orelse return r.answered(q, .not_found, rcode_nxdomain, out);
+        if (q.qtype != type_a) return r.answered(q, .empty, rcode_noerror, out);
+        const ip = t.give(name) orelse return r.answered(q, .not_found, rcode_nxdomain, out);
+        r.firstSeen(name);
+        r.fact(name, q.qtype, .placeholder);
+        return .{ .answered = localA(q, ip, out) };
     }
 
     fn answerUpstream(r: *Resolver, q_in: *const Query, canonical: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) []const u8 {
@@ -1040,7 +1020,7 @@ pub const Resolver = struct {
     /// `answer`, by `deadline` on the monotonic clock, its waits on the upstream ended as soon
     /// as `cancel` is readable.
     pub fn answerBy(r: *Resolver, msg: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) ?[]const u8 {
-        return switch (r.tryLocal(msg, out)) {
+        return switch (r.answerLocal(msg, out)) {
             .drop => null,
             .answered => |reply| reply,
             .upstream => |u| r.answerUpstream(&u.q, u.canonical[0..u.canonical_len], tcp, out, deadline, cancel),
@@ -1310,9 +1290,9 @@ pub const Server = struct {
                 error.Closed => return,
             };
             const msg = in_buf[0..got.n];
-            // Answer all local verdicts (malformed, refused, denied, not_found, placeholder,
-            // HTTPS/SVCB, non-standard listed types) inline with zero thread dispatch.
-            switch (s.resolver.tryLocal(msg, &out_buf)) {
+            // Only a query that waits on the upstream takes a worker, which decides it again by
+            // the policy in force by then.
+            switch (s.resolver.answerLocal(msg, &out_buf)) {
                 .drop => continue,
                 .answered => |reply| {
                     net.sendTo(s.udp, reply, got.from) catch |err| switch (err) {
