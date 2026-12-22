@@ -285,9 +285,27 @@ const Flags = packed struct(u8) {
     _pad: u2 = 0,
 };
 
+/// How many names a file has.
+const Left = union(enum) {
+    known: i32,
+    /// It was there before anything was seen of it.
+    before: void,
+    /// One can stand, or have been removed, in a directory whose names the disk source did not see.
+    unseen: void,
+
+    fn isNone(self: Left) bool {
+        return switch (self) {
+            .known => |n| n <= 0,
+            .before, .unseen => false,
+        };
+    }
+};
+
 /// What of a fact of a file the rules read.
 const HeldFile = struct {
     file: ?FileKey,
+    /// The directory a name was made in.
+    made_in: u64,
     change: Change,
     size: u64,
     mode: u16,
@@ -323,6 +341,10 @@ const HeldFile = struct {
         }
         return .{
             .file = f.file,
+            .made_in = switch (f.op) {
+                .create, .link, .rename => if (f.entry) |*e| e.parent else 0,
+                .change, .write, .unowned, .unlink => 0,
+            },
             .change = change,
             .size = f.size,
             .mode = f.mode,
@@ -350,14 +372,21 @@ const HeldFile = struct {
         return self.ranges[0..self.range_count];
     }
 
-    /// How many names the file has more after it.
-    fn links(self: *const HeldFile) i32 {
-        return switch (self.op) {
-            .create => @intFromBool(!self.change.isNone()),
-            .link => 1,
-            .unlink => -1,
-            .rename, .change, .write, .unowned => 0,
-        };
+    /// Counts what the fact of commit `commit` did to the file's names.
+    fn count(self: *const HeldFile, names: *files_mod.Names, commit: Tid) void {
+        switch (self.op) {
+            .create => {
+                names.whole = true;
+                if (!self.change.isNone()) names.make(self.made_in, commit);
+            },
+            .link => names.make(self.made_in, commit),
+            .unlink => names.remove(),
+            .rename => {
+                names.count -|= 1;
+                names.make(self.made_in, commit);
+            },
+            .change, .write, .unowned => {},
+        }
     }
 };
 
@@ -1664,7 +1693,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     f.raw_only = self.rawOnly(f, h);
                     if (h.file) |key| {
                         const l = self.listOf(f.count, key);
-                        f.ends = endsAccount(h, f.raw_only, if (h.op == .unlink) self.namesUpTo(l, f.commit) else null);
+                        f.ends = endsAccount(h, f.raw_only, if (h.op == .unlink) self.leftUpTo(l, f.commit) else .before);
                         if (f.ends) f.ends_below = self.endsBelow(l, f);
                     }
                     try self.accountsFile(i, &sum);
@@ -1833,7 +1862,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (h.is.name and self.tids[j] == c) {
                     try self.accountFolded(sum, j, f, .all);
                 } else if (data and creates(r.body.name.op) and self.reaches(j, c, ended)) {
-                    try self.accountFolded(sum, j, f, .content);
+                    if (self.tids[j] > self.doubtBefore(l, c)) {
+                        try self.accountFolded(sum, j, f, .content);
+                        continue;
+                    }
+                    var part: Summary = .{ .told = sum.told };
+                    try self.accountFolded(&part, j, f, .content);
+                    sum.addAll(&part, .content);
+                    if (part.any or part.gap) sum.gap = true;
                 }
             };
             if (h.op == .change) for (self.within(l.attributes, c, c)) |j| {
@@ -1954,11 +1990,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const known = self.files.find(l.count, l.key);
             var last: lists_mod.Shown = .{
                 .commit = 0,
-                .links = if (known) |x| x.links else 0,
-                .whole = if (known) |x| x.whole else false,
+                .known = if (known) |x| x.names else .{},
+                .doubt_at = if (known) |x| x.doubt_at else 0,
                 .state = if (known) |x| x.state else null,
                 .state_at = if (known) |x| x.state_at else 0,
             };
+            const names = self.lists.idsOf(l.names);
+            var told: usize = 0;
             var from: u32 = 0;
             while (from < n) {
                 const commit_n = self.facts[all[from]].commit;
@@ -1971,8 +2009,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 var to = from;
                 while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
                     const h = &self.facts[all[to]].body.file;
-                    if (h.op == .create) last.whole = true;
-                    last.links +|= h.links();
+                    h.count(&last.known, commit_n);
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
@@ -1986,7 +2023,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     }
                 }
                 const here = l.shown.len;
-                const left: ?i32 = if (last.whole) last.links else null;
+                if (self.forgotten[l.count].blocks) while (told < names.len and self.tids[names[told]] <= commit_n) : (told += 1) {
+                    if (self.madeUnseen(names[told])) last.known.unseen = true;
+                };
+                const left = self.leftOf(l.count, &last.known);
                 for (all[from..to]) |i| {
                     const g = &self.facts[i];
                     const h = &g.body.file;
@@ -1995,6 +2035,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (h.is.content and !raw_only) {
                         last.did.content = true;
                         if (taken) last.taken.content = true;
+                    }
+                    if (h.op == .unlink and left == .unseen) {
+                        last.did.doubt = true;
+                        if (taken) last.taken.doubt = true;
+                        last.doubt_at = commit_n;
                     }
                     if (if (g.opinion != null) g.ends else endsAccount(h, raw_only, left)) {
                         const below = if (g.opinion != null) g.ends_below else self.endsBelow(l, g);
@@ -2055,17 +2100,30 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             const to = if (c == never) ids.len else self.tidPlace(ids, c + 1);
             if (from >= to) return;
-            const q: Question = .{ .sum = sum, .i = i, .l = l, .ids = ids, .from = @intCast(from), .to = @intCast(to), .c_time = c_time, .covers = covers };
+            // Of those from before a removal that may have ended their account, that one made the data
+            // is not known.
+            const doubt = self.doubtBefore(l, c);
+            const sure = if (doubt > 0) @max(from, @min(to, self.tidPlace(ids, doubt + 1))) else from;
+            var part: Summary = .{};
+            self.ask(.{ .sum = &part, .i = i, .l = l, .ids = ids, .from = @intCast(from), .to = @intCast(sure), .c_time = c_time, .covers = covers });
+            sum.addAll(&part, covers);
+            if (part.any) sum.gap = true;
+            self.ask(.{ .sum = sum, .i = i, .l = l, .ids = ids, .from = @intCast(sure), .to = @intCast(to), .c_time = c_time, .covers = covers });
+        }
+
+        fn ask(self: *Self, q: Question) void {
+            const l = q.l;
+            if (q.from >= q.to) return;
             // A few, and those the first question of a file is about, are taken one by one; many commits
             // that ask for the same take them together.
-            if (to - from <= few) return self.askEach(&q, q.from, q.to);
+            if (q.to - q.from <= few) return self.askEach(&q, q.from, q.to);
             if (!l.asked) {
                 l.asked = true;
                 return self.askEach(&q, q.from, q.to);
             }
-            self.joinSyncs(l, f.mark);
+            self.joinSyncs(l, self.facts[q.i].mark);
             const runs = self.lists.runsOf(l);
-            if (!runs.made) _ = self.makeRuns(ids, runs.all, 0, Lists.leavesOf(l));
+            if (!runs.made) _ = self.makeRuns(q.ids, runs.all, 0, Lists.leavesOf(l));
             self.askRuns(&q, runs.all, 0, Lists.leavesOf(l));
         }
 
@@ -2191,6 +2249,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// its names is said of it.
         fn accountsFreeing(self: *Self, i: u32, l: *List, sum: *Summary) Error!void {
             const f = &self.facts[i];
+            switch (self.leftUpTo(l, f.commit)) {
+                // A name of it is still there by what the disk showed: who removed that one was not said.
+                .known => |n| if (n > 0) return,
+                .before => {},
+                .unseen => {
+                    sum.gap = true;
+                    return;
+                },
+            }
             const known = self.files.find(f.count, l.key);
             var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
             var said = if (known) |x| x.removed else null;
@@ -2200,10 +2267,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 said = self.facts[g].opinion;
             };
             const removed = at orelse {
-                // No removal was seen: it was let go, or was before the count began, unless every
-                // name it was given is known and still there.
-                const left = self.namesUpTo(l, f.commit);
-                if (left == null or left.? <= 0) sum.gap = true;
+                // No removal was seen: it was let go, or was before the count began.
+                sum.gap = true;
                 return;
             };
             if (removed < f.commit) if (said) |o| return sum.as(o);
@@ -2335,18 +2400,46 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Whether a fact ended the account of its file's writes, `left` names of it left after its
         /// commit when they are all known: it cut the file to nothing, removed its last name, or landed
         /// data that is not wholly raw writes. A hard link's name removed leaves the write in place.
-        fn endsAccount(h: *const HeldFile, raw_only: bool, left: ?i32) bool {
+        fn endsAccount(h: *const HeldFile, raw_only: bool, left: Left) bool {
             if (h.is.truncate) return true;
-            if (h.op == .unlink and left != null and left.? <= 0) return true;
+            if (h.op == .unlink and left.isNone()) return true;
             return h.is.lands and !raw_only;
         }
 
-        /// How many names the file has once commit `upto` was applied; null when it was there
-        /// before anything was seen of it, and its names are not all known.
-        fn namesUpTo(self: *Self, l: *const List, upto: Tid) ?i32 {
-            if (self.lists.upTo(l, upto)) |x| return if (x.whole) x.links else null;
-            const x = self.files.find(l.count, l.key) orelse return null;
-            return if (x.whole) x.links else null;
+        /// How many names the file has once commit `upto` was applied.
+        fn leftUpTo(self: *Self, l: *const List, upto: Tid) Left {
+            if (self.lists.upTo(l, upto)) |x| return self.leftOf(l.count, &x.known);
+            return self.leftOf(l.count, &(self.files.find(l.count, l.key) orelse return .before).names);
+        }
+
+        fn leftOf(self: *const Self, c: Count, names: *const files_mod.Names) Left {
+            if (!names.whole) return .before;
+            if (names.unseen) return .unseen;
+            for (names.dirs[0..names.dir_len], names.since[0..names.dir_len]) |dir, since| {
+                if (self.isBlind(c, dir, since)) return .unseen;
+            }
+            if (names.more) |since| if (self.forgotten[c].blocks and (c != self.current or self.blind.any(since))) return .unseen;
+            return .{ .known = names.count };
+        }
+
+        /// Whether report `j` made a name where the disk source did not see it.
+        fn madeUnseen(self: *const Self, j: u32) bool {
+            const r = &self.kept[j];
+            const nm = &r.body.name;
+            return switch (nm.op) {
+                .create, .link, .rename => self.isBlind(r.count, nm.parent, self.tids[j]),
+                .tmpfile, .unlink, .rename_over => false,
+            };
+        }
+
+        /// The last commit before `c` that removed a name of the file while one more could stand
+        /// unseen, or be gone unseen: whether it ended the account of a write from before it is not
+        /// known. 0 for none.
+        fn doubtBefore(self: *Self, l: *const List, c: Tid) Tid {
+            if (c == 0) return 0;
+            if (self.lists.upTo(l, c - 1)) |x| return x.doubt_at;
+            const at = (self.files.find(l.count, l.key) orelse return 0).doubt_at;
+            return if (at < c) at else 0;
         }
 
         /// Whether every block of a `write` or `unowned` fact is covered by raw writes the
@@ -2516,7 +2609,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (!all and !told_seen.eql(shown)) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
-                if (only_removed and !seen and self.namesUpTo(l, tid) == null) return .nothing;
+                if (only_removed and !seen and self.leftUpTo(l, tid) == .before) return .nothing;
                 return .mismatch;
             }
             if (attributes and st == null and !names) return .nothing;
@@ -2896,6 +2989,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // No fact of a commit past the settled one is let go.
             var all = self.lists.shownOf(l);
             while (all.len > 0 and all[all.len - 1].commit > self.settled[l.count]) all.len -= 1;
+            for (all) |*x| if (x.taken.doubt) {
+                const at = &self.files.get(l.count, l.key).doubt_at;
+                at.* = @max(at.*, x.commit);
+            };
             for ([_]lists_mod.Span{ l.writes_by_tid, l.names }) |s| {
                 var end: usize = 0;
                 var after: usize = 0;
@@ -2928,8 +3025,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const c = f.commit;
             const content = h.is.content and !f.raw_only;
             const x = self.files.get(f.count, key);
-            if (h.op == .create) x.whole = true;
-            x.links +|= h.links();
+            h.count(&x.names, c);
             if (h.op == .unlink and (x.removed == null or c >= x.removed_at)) {
                 x.removed_at = c;
                 x.removed = f.opinion;
@@ -2986,6 +3082,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         .name => {
                             if (tid > s) continue;
                             if (creates(r.body.name.op) and s -| tid < create_window and r.closed_at > s) continue;
+                            if (self.madeUnseen(j)) {
+                                // A fact kept can still ask it.
+                                if (self.listOf(r.count, r.body.name.file).shown.len > 0) continue;
+                                if (self.files.find(r.count, r.body.name.file) != null) self.files.get(r.count, r.body.name.file).names.unseen = true;
+                            }
                         },
                         .write => {
                             if (tid > s) continue;
@@ -3126,8 +3227,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.report_live - open <= want) return;
                 if (self.classes[j] != .write or self.tids[j] > s) continue;
                 const r = &self.kept[j];
-                const left = self.namesUpTo(self.listOf(r.count, r.body.write.file), s);
-                const over = self.isOver(j) or (left != null and left.? <= 0) or self.isExpired(j, s, latest);
+                const left = self.leftUpTo(self.listOf(r.count, r.body.write.file), s);
+                const over = self.isOver(j) or left.isNone() or self.isExpired(j, s, latest);
                 if (!over) continue;
                 const x = self.files.get(r.count, r.body.write.file);
                 x.waiting = true;

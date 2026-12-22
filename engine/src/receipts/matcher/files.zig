@@ -96,16 +96,60 @@ pub const Change = struct {
 
 pub const State = struct { mode: u16, size: u64 };
 
+/// The names of a file: one count for all that ask.
+pub const Names = struct {
+    /// Its creation was seen, so `count` is of every name it has that the disk source said.
+    whole: bool = false,
+    /// A report made one where the disk source did not see it.
+    unseen: bool = false,
+    dir_len: u8 = 0,
+    /// Names made less names removed.
+    count: i32 = 0,
+    /// The directories they can stand in, each with the first commit one was made there in; and the
+    /// first one was made in a directory there was no place for.
+    dirs: [2]u64 = @splat(0),
+    since: [2]Tid = @splat(0),
+    more: ?Tid = null,
+
+    /// One was made in directory `dir`, in commit `commit`.
+    pub fn make(self: *Names, dir: u64, commit: Tid) void {
+        self.count +|= 1;
+        if (self.count <= 1) self.none();
+        for (self.dirs[0..self.dir_len], self.since[0..self.dir_len]) |d, *t| {
+            if (d != dir) continue;
+            t.* = @min(t.*, commit);
+            return;
+        }
+        if (self.dir_len == self.dirs.len) {
+            self.more = @min(self.more orelse commit, commit);
+            return;
+        }
+        self.dirs[self.dir_len] = dir;
+        self.since[self.dir_len] = commit;
+        self.dir_len += 1;
+    }
+
+    pub fn remove(self: *Names) void {
+        self.count -|= 1;
+        if (self.count <= 0) self.none();
+    }
+
+    fn none(self: *Names) void {
+        self.dir_len = 0;
+        self.more = null;
+    }
+};
+
 /// What the facts let go said of one file of one count, and its reports let go.
 pub const File = struct {
     key: FileKey,
     count: Count,
     /// When it was last used.
     used: u32 = 0,
-    /// Its creation was seen, so `links` counts every name it has.
-    whole: bool = false,
-    /// Names made less names removed.
-    links: i32 = 0,
+    names: Names = .{},
+    /// The last commit that removed one of its names while one more could stand unseen, or be gone
+    /// unseen; 0 when none did.
+    doubt_at: Tid = 0,
     /// Its mode and size after commit `state_at`; null when no fact said them.
     state: ?State = null,
     state_at: Tid = 0,

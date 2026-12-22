@@ -663,6 +663,92 @@ test "a socket's report let go before its connection's line is a gap up to the n
     try w.expect(hidden, .{ .unattributed = .no_report });
 }
 
+/// A file of A's with a name in directory 500 and one of B's in 700, A's removed by A in commit 23.
+fn twoNames(w: *W, tally: *Tally, forgotten: ?types.Tid) !FileKey {
+    const key: FileKey = .{ .dev = root_dev, .ino = 2400, .gen = 1 };
+    const a = try entry(500, "a");
+    const b = try entry(700, "b");
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = a } });
+    _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = a }});
+    try w.rep(200, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = b } });
+    _ = try w.commit(21, &.{.{ .op = .link, .file = key, .mode = 0o644, .entry = b }});
+    try w.take(tally);
+    if (forgotten) |t| w.m.forgetBlocks(700, t);
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 23, .entry = a } });
+    try w.expect(try w.commit(23, &.{.{ .op = .unlink, .file = key, .entry = a }}), .{ .matched = run_a });
+    return key;
+}
+
+test "an inode freed with a name left is not its last remover's, and is a gap where the name could have gone unseen" {
+    for ([_]bool{ false, true }) |taken| for ([_]?types.Tid{ null, 22 }) |forgotten| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const key = try twoNames(&w, &tally, forgotten);
+        if (taken) try w.take(&tally);
+        // The directory changed since: what was removed from it before that was never said.
+        if (forgotten != null) _ = try w.commit(24, &.{inodeChange(.{ .dev = root_dev, .ino = 700, .gen = 1 }, .{ .mtime = true }, 4096)});
+        if (taken) try w.take(&tally);
+        const freed = try w.commit(25, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+        try w.expect(freed, .{ .unattributed = if (forgotten == null) .no_report else .gap });
+    };
+}
+
+test "an inode freed once its names in every directory were removed is its last remover's" {
+    for ([_]bool{ false, true }) |taken| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const key = try twoNames(&w, &tally, null);
+        if (taken) try w.take(&tally);
+        const b = try entry(700, "b");
+        try w.rep(200, .{ .name = .{ .op = .unlink, .file = key, .tid = 24, .entry = b } });
+        try w.expect(try w.commit(24, &.{.{ .op = .unlink, .file = key, .entry = b }}), .{ .matched = run_b });
+        if (taken) try w.take(&tally);
+        // One forgotten once no name of the file was in it any more.
+        w.m.forgetBlocks(700, 25);
+        try w.expect(try w.commit(26, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), .{ .matched = run_b });
+    }
+}
+
+test "mail delivered by a link into a directory the disk source forgot: its data is a gap, never a hidden act" {
+    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const key: FileKey = .{ .dev = root_dev, .ino = 3100, .gen = 1 };
+        const tmp = try entry(500, "tmp.1");
+        const new = try entry(700, "new.1");
+        try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = tmp } });
+        try w.rep(100, write(key, 20));
+        _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o600, .entry = tmp }});
+        if (forgotten) w.m.forgetBlocks(700, 20);
+        try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = new } });
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 21, .entry = tmp } });
+        const link: FileFact = .{ .op = .link, .file = key, .mode = 0o600, .entry = new };
+        const rest = [_]FileFact{ .{ .op = .unlink, .file = key, .entry = tmp }, inodeChange(key, .{}, 0) };
+        _ = try w.commit(21, if (forgotten) &rest else &.{ link, rest[0], rest[1] });
+        if (taken) try w.take(&tally);
+        const size = try w.commit(24, &.{ inodeChange(key, .{ .size = true }, 9000), blocksFact(key, 9000, 6200, 3) });
+        const want: FactOpinion = if (forgotten) .{ .unattributed = .gap } else .{ .matched = run_a };
+        try w.expect(size, want);
+        try w.expect(size + 1, want);
+        // What is written after it is its writer's again.
+        try w.rep(200, write(key, 26));
+        if (taken) try w.take(&tally);
+        const after = try w.commit(26, &.{ inodeChange(key, .{ .size = true }, 9500), blocksFact(key, 9500, 6300, 3) });
+        try w.expect(after, .{ .matched = run_b });
+        try w.expect(after + 1, .{ .matched = run_b });
+    };
+}
+
+fn blocksFact(file: FileKey, size: u64, start: u64, len: u64) FileFact {
+    var f: FileFact = .{ .op = .change, .file = file, .what = .{ .blocks = true }, .mode = 0o644, .size = size };
+    f.ranges[0] = .{ .start = start, .len = len };
+    f.range_count = @intFromBool(len > 0);
+    return f;
+}
+
 test "a hidden connection is one however many came before it" {
     try testing.expectEqual(FactOpinion{ .unattributed = .no_report }, try hiddenAfter(10, .mismatch));
     // One was let go by then, and the packet could be of it.

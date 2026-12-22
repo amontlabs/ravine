@@ -46,8 +46,9 @@ pub const Shown = struct {
     /// The same of those of its facts whose opinion was taken: they are let go next.
     taken: Did = .{},
     // From here on, what all the facts up to this commit come to.
-    links: i32,
-    whole: bool,
+    known: files_mod.Names,
+    /// The last that removed a name while one more could stand unseen, or be gone unseen; 0 for none.
+    doubt_at: Tid,
     state: ?files_mod.State,
     state_at: Tid,
     /// The last fact that removed a name, and the last commits that ended the account and changed
@@ -64,6 +65,9 @@ pub const Shown = struct {
         ends: bool = false,
         below: Number = 0,
         content: bool = false,
+        /// It removed a name while one more could stand unseen, or be gone unseen: it may have ended
+        /// the account.
+        doubt: bool = false,
 
         pub fn end(self: *Did, below: Number) void {
             self.ends = true;
