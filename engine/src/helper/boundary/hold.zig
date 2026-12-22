@@ -527,11 +527,22 @@ const Late = struct {
     version: u64,
     fp: ?Fingerprint = null,
     logged: bool = false,
+    /// Read back from the line of a helper that named requests and connections in another way: no
+    /// request matches its key any more.
+    ended: bool = false,
+
+    /// What stands before the version in its line when the line says what it is for: a line without
+    /// it was written by a helper whose keys no request or connection has any more. Read as a
+    /// number's sign, it changes nothing for such a helper.
+    fn mark(l: *const Late) []const u8 {
+        return if (l.fp != null) key_mark else "";
+    }
 
     fn yes(l: *const Late) Yes {
         return .{ .key = l.key, .gen = l.gen, .version = l.version };
     }
 };
+const key_mark = "+";
 const Spent = struct { key: Key, gen: u32 };
 
 pub const Error = error{ Full, LogFailed };
@@ -748,7 +759,14 @@ pub const Table = struct {
         for (lates.items) |l| {
             if (t.isSpent(l.key, l.gen) or t.findLate(l.key, l.gen) != null) continue;
             try t.reserveYes();
-            if (damaged or t.late.items.len >= late_max) {
+            // One that can let nothing go is spent, so that its ask line closes: it would take the
+            // place of another for good. The engine is told now, and each time it connects.
+            if (l.ended) {
+                const sp: Spent = .{ .key = l.key, .gen = l.gen };
+                t.spent.putAssumeCapacity(sp, {});
+                t.owed.appendAssumeCapacity(sp);
+                t.hooks.spent(t.hooks.ctx, l.key, l.gen);
+            } else if (damaged or t.late.items.len >= late_max) {
                 t.letGo(l.key, l.gen);
                 let_go = true;
             } else t.late.appendAssumeCapacity(l);
@@ -778,6 +796,7 @@ pub const Table = struct {
         if (let_go or damaged or t.log_bytes > log_compact_bytes) t.compact() catch |err| switch (err) {
             error.LogFailed, error.Full => {},
         };
+        t.settleOwed();
         t.compacted_bytes = t.log_bytes;
     }
 
@@ -794,8 +813,12 @@ pub const Table = struct {
             const version = std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10) catch return error.Bad;
             try answers.append(t.gpa, .{ .key = key, .gen = gen, .answer = given, .version = version });
         } else if (std.mem.eql(u8, kind, "L")) {
-            const version = std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10) catch return error.Bad;
-            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = try fpRead(key, &it), .logged = true });
+            const text = it.next() orelse return error.Bad;
+            const version = std.fmt.parseInt(u64, text, 10) catch return error.Bad;
+            const fp = try fpRead(key, &it);
+            // The key of a call to a service is made as it always was.
+            const ended = if (fp) |*f| f.service == 0 and !std.mem.startsWith(u8, text, key_mark) else false;
+            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = fp, .logged = true, .ended = ended });
         } else return error.Bad;
     }
 
@@ -938,10 +961,10 @@ pub const Table = struct {
         defer text.deinit(t.gpa);
         for (t.spent.keys()) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
         var fp_buf: [fp_text_max]u8 = undefined;
-        for (t.late.items) |*l| try t.addLine(&text, "L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) });
+        for (t.late.items) |*l| try t.addLine(&text, "L {x} {d} {s}{d}{s}", .{ l.key, l.gen, l.mark(), l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) });
         // A yes a released request carries comes back as a late yes if the helper crashes
         // before it is spent: the answer that gave it is not written again.
-        for (t.going.items) |*y| try t.addLine(&text, "L {x} {d} {d}{s}", .{ y.key, y.gen, y.version, fpText(if (y.fp) |*f| f else null, &fp_buf) });
+        for (t.going.items) |*y| try t.addLine(&text, "L {x} {d} {s}{d}{s}", .{ y.key, y.gen, y.mark(), y.version, fpText(if (y.fp) |*f| f else null, &fp_buf) });
         for (t.pending.items) |a| try t.addLine(&text, "A {x} {d} {s} {d}", .{ a.key, a.gen, a.answer.name(), a.version });
         var tmp_buf: [1024]u8 = undefined;
         var path_buf: [1024]u8 = undefined;
@@ -1025,7 +1048,7 @@ pub const Table = struct {
         const l = &t.late.items[t.late.items.len - 1];
         if (l.logged) return;
         var fp_buf: [fp_text_max]u8 = undefined;
-        t.append("L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) }) catch |err| switch (err) {
+        t.append("L {x} {d} {s}{d}{s}", .{ l.key, l.gen, l.mark(), l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) }) catch |err| switch (err) {
             error.LogFailed, error.Unsure => return,
         };
         l.logged = true;

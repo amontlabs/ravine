@@ -1971,20 +1971,12 @@ test "a yes an older helper kept for a held connection lets no connection go: it
     }
     h.update(&.{ 0x01, 0xbb });
     const key = h.finalResult();
-    {
-        var buf: [256]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "A {x} 1 allow-once 1\nL {x} 1 1 C x{x} x x\n", .{ key, key, "new.example" });
-        var p: [300]u8 = undefined;
-        const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
-        try testing.expect(fd >= 0);
-        defer _ = std.c.close(fd);
-        try testing.expectEqual(@as(isize, @intCast(text.len)), std.c.write(fd, text.ptr, text.len));
-    }
+    var buf: [256]u8 = undefined;
+    try writeLog(&dir, try std.fmt.bufPrint(&buf, "A {x} 1 allow-once 1\nL {x} 1 1 C x{x} x x\n", .{ key, key, "new.example" }));
     var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
     defer t.deinit();
-    // It is read, and kept under its own key.
-    try testing.expect(t.findLate(key, 1) != null);
+    // It is read, and ended under its own key.
+    try testing.expect(t.spentYes(key, 1));
     var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443) };
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
     t.endAll();
@@ -2152,7 +2144,8 @@ test "the log written again while a helper starts keeps the answers it has yet t
     const first = request("api.example.com", "x");
     const second = request("other.example", "y");
     const waits = request("third.example", "z");
-    try writeLog(&dir, &.{ .{ .f = &first, .version = 1 }, .{ .f = &second, .version = 1 }, .{ .f = &waits, .version = 5 } });
+    var buf: [512]u8 = undefined;
+    try writeLog(&dir, try std.fmt.bufPrint(&buf, "A {x} 1 allow-once 1\nA {x} 1 allow-once 1\nA {x} 1 allow-once 5\n", .{ first.key, second.key, waits.key }));
     {
         // The first yes's line is not durable and cannot be cut off, so the second's writes the log
         // again.
@@ -2169,15 +2162,66 @@ test "the log written again while a helper starts keeps the answers it has yet t
     try testing.expectEqual(@as(usize, 1), t.counts().pending);
 }
 
-/// Writes a log of Allow once answers, each as line 1 of its fingerprint.
-fn writeLog(dir: *const TmpDir, answers: []const struct { f: *const Fingerprint, version: u64 }) !void {
-    var buf: [1024]u8 = undefined;
-    var n: usize = 0;
-    for (answers) |a| n += (try std.fmt.bufPrint(buf[n..], "A {x} 1 allow-once {d}\n", .{ a.f.key, a.version })).len;
+/// Writes `text` as the log of a helper that ended.
+fn writeLog(dir: *const TmpDir, text: []const u8) !void {
     var p: [300]u8 = undefined;
     const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return error.OpenFailed;
     defer _ = std.c.close(fd);
-    try testing.expectEqual(@as(isize, @intCast(n)), std.c.write(fd, &buf, n));
+    try testing.expectEqual(@as(isize, @intCast(text.len)), std.c.write(fd, text.ptr, text.len));
+}
+
+test "a yes an older helper kept for a request or a connection ends at the start, for the engine too, though the helper stops before it is written" {
+    var dir: TmpDir = .{};
+    try dir.make("older-ends");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const a_request = numbered(1).key;
+    const a_connection = numbered(2).key;
+    // The key of a call to a service is made as before, and nothing says what the last is for.
+    const a_service_call = numbered(3).key;
+    const not_told = numbered(4).key;
+    const kept = request("kept.example", "x");
+    var buf: [1024]u8 = undefined;
+    try writeLog(&dir, try std.fmt.bufPrint(&buf,
+        \\A {x} 7 allow-once 1
+        \\L {x} 7 1 R x{x} x{x} x{x}
+        \\L {x} 8 1 C x{x} x x
+        \\L {x} 9 1 R x x{x} x{x} S11434
+        \\A {x} 10 allow-once 1
+        \\
+    , .{ a_request, a_request, "api.example.com", "POST", "/v1/x", a_connection, "new.example", a_service_call, "POST", "/api/show", not_told }));
+    // The disk takes nothing, then the helper stops.
+    for ([_]hold.Faults{ .{ .disk = .dead }, .{} }) |faults| {
+        var t: Table = undefined;
+        try t.initWith(testing.allocator, rules.hooks(), 1, dir.path, faults);
+        defer t.deinit();
+        try testing.expect(t.spentYes(a_request, 7));
+        try testing.expect(t.spentYes(a_connection, 8));
+        try testing.expect(t.findLate(a_service_call, 9) != null);
+        try testing.expect(t.findLate(not_told, 10) != null);
+        try testing.expectEqual(@as(usize, 2), t.counts().late);
+        // The engine hears it once it is there.
+        rules.spent_told = 0;
+        t.reraise();
+        try testing.expectEqual(@as(usize, 2), rules.spent_told);
+        if (t.faults.disk != .ok) continue;
+        // One this helper keeps is known for its own at the next start.
+        var w: Waiter = .{ .fp = kept };
+        _ = try t.admit(&w, .hold);
+        _ = t.wait(&w, 0, {}, never, 1);
+        _ = try t.answer(once(&kept, 1));
+    }
+    rules.spent_told = 0;
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    // Read as spent now: nothing ends a second time.
+    try testing.expectEqual(@as(usize, 0), rules.spent_told);
+    try testing.expectEqual(@as(usize, 0), t.owed.items.len);
+    try testing.expect(t.spentYes(a_request, 7));
+    try testing.expect(t.spentYes(a_connection, 8));
+    try testing.expect(t.findLate(kept.key, 1) != null);
+    try testing.expectEqual(@as(usize, 3), t.counts().late);
 }
