@@ -72,52 +72,18 @@ pub fn runOn(
     input: []const u8,
     max: usize,
 ) error{OutOfMemory}!?Said {
-    const ran = (try remote.runBounded(gpa, opts.ssh_path, h.ssh_target, command, .{
-        .connect_timeout_s = opts.connect_timeout_s,
-        .total_timeout_ms = opts.total_timeout_ms,
-        .input = input,
-        .stdout_max = max,
-    })) orelse return null;
-    gpa.free(ran.stderr);
-    return .{
-        .text = ran.stdout,
-        .cut = ran.cut,
-        .sent = ran.sent and !ran.timed_out,
-        .ended = ran.ended,
-    };
+    const ran = try session(gpa, opts, h.ssh_target, command, .{ .input = input, .stdout_max = max }) orelse return null;
+    // Nothing of its standard error was asked for: only the output is held.
+    std.debug.assert(ran.stderr.len == 0);
+    return .{ .text = ran.stdout, .cut = ran.cut, .sent = ran.sent and !ran.timed_out, .ended = ran.ended };
 }
 
-const SaidWithStderr = struct {
-    text: []u8,
-    stderr: []u8,
-    cut: bool,
-    sent: bool,
-    ended: remote.Ended,
-};
-
-fn runOnWithStderr(
-    gpa: std.mem.Allocator,
-    opts: RunOpts,
-    h: *const hosts.Host,
-    command: []const []const u8,
-    input: []const u8,
-    max: usize,
-    stderr_max: usize,
-) error{OutOfMemory}!?SaidWithStderr {
-    const ran = (try remote.runBounded(gpa, opts.ssh_path, h.ssh_target, command, .{
-        .connect_timeout_s = opts.connect_timeout_s,
-        .total_timeout_ms = opts.total_timeout_ms,
-        .input = input,
-        .stdout_max = max,
-        .stderr_max = stderr_max,
-    })) orelse return null;
-    return .{
-        .text = ran.stdout,
-        .stderr = ran.stderr,
-        .cut = ran.cut,
-        .sent = ran.sent and !ran.timed_out,
-        .ended = ran.ended,
-    };
+/// `remote.runBounded` with the ssh and the times of `opts`.
+fn session(gpa: std.mem.Allocator, opts: RunOpts, target: []const u8, command: []const []const u8, bounds: remote.BoundedOpts) error{OutOfMemory}!?remote.BoundedResult {
+    var timed = bounds;
+    timed.connect_timeout_s = opts.connect_timeout_s;
+    timed.total_timeout_ms = opts.total_timeout_ms;
+    return remote.runBounded(gpa, opts.ssh_path, target, command, timed);
 }
 
 /// What `uname -sm` answered on a host: the first two words, in lowercase.
@@ -146,11 +112,7 @@ pub const Uname = struct {
 pub fn probePlatform(opts: RunOpts, ssh_target: []const u8) ?Uname {
     var stack_buf: [512]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    const ran = (remote.runBounded(fba.allocator(), opts.ssh_path, ssh_target, &.{ "uname", "-sm" }, .{
-        .connect_timeout_s = opts.connect_timeout_s,
-        .total_timeout_ms = opts.total_timeout_ms,
-        .stdout_max = 128,
-    }) catch return null) orelse return null;
+    const ran = (session(fba.allocator(), opts, ssh_target, &.{ "uname", "-sm" }, .{ .stdout_max = 128 }) catch return null) orelse return null;
     if (ran.timed_out) return null;
     switch (ran.ended) {
         .exited => |code| if (code != 0) return null,
@@ -186,31 +148,23 @@ pub const SignKeyResult = enum {
     write_failed,
 };
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 /// Returns true only when `ravine server sign-key` failed because the remote server runs an
 /// older `ravine` without `server sign-key` (or exited 127). Real CA errors (damaged/untrusted/
 /// busy CA or generic exit 2) return false so sync never silently downgrades to `authorize-key`.
 fn isUnsupportedSignKey(code: u8, stderr: []const u8) bool {
     if (code == 127) return true;
-    if (containsIgnoreCase(stderr, "there is no group")) return true;
-    if (containsIgnoreCase(stderr, "has no action")) return true;
-    if (containsIgnoreCase(stderr, "unknown command")) return true;
-    if (containsIgnoreCase(stderr, "unknown subcommand")) return true;
-    if (containsIgnoreCase(stderr, "unrecognized command")) return true;
-    if (containsIgnoreCase(stderr, "unrecognized subcommand")) return true;
-    if (containsIgnoreCase(stderr, "takes one of:") and !containsIgnoreCase(stderr, "sign-key")) {
-        return true;
+    const has = std.ascii.findIgnoreCase;
+    for ([_][]const u8{
+        "there is no group",
+        "has no action",
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized command",
+        "unrecognized subcommand",
+    }) |said| {
+        if (has(stderr, said) != null) return true;
     }
-    return false;
+    return has(stderr, "takes one of:") != null and has(stderr, "sign-key") == null;
 }
 
 /// Signs `key_line` via `ravine server sign-key [--data <remote_data>]` on `h`, strictly verifies
@@ -224,16 +178,17 @@ pub fn signKeyOnHost(
     key_line: []const u8,
 ) error{OutOfMemory}!SignKeyResult {
     var words: [6][]const u8 = undefined;
-    const said = try runOnWithStderr(gpa, opts, h, commandOn(&words, h, &.{ "server", "sign-key" }), key_line, cert.cert_line_max, 4096) orelse {
-        return .spawn_failed;
-    };
-    defer gpa.free(said.text);
-    defer gpa.free(said.stderr);
+    const said = try session(gpa, opts, h.ssh_target, commandOn(&words, h, &.{ "server", "sign-key" }), .{
+        .input = key_line,
+        .stdout_max = cert.cert_line_max,
+        .stderr_max = 4096,
+    }) orelse return .spawn_failed;
+    defer said.deinit(gpa);
     switch (said.ended) {
         .exited => |code| switch (code) {
             0 => {
                 if (said.cut or !said.sent) return .refused;
-                cert.verifyClientCert(gpa, said.text, key_line, null) catch |err| switch (err) {
+                cert.verifyClientCert(gpa, said.stdout, key_line, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.BadCert,
                     error.BadSubjectKey,
@@ -248,7 +203,7 @@ pub fn signKeyOnHost(
                     error.BadSignature,
                     => return .refused,
                 };
-                fleet.saveCert(gpa, real_data, h.name, said.text) catch |err| switch (err) {
+                fleet.saveCert(gpa, real_data, h.name, said.stdout) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.BadHost, error.BadCert, error.WriteFailed, error.NameTooLong => return .write_failed,
                 };
