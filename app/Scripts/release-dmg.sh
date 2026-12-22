@@ -129,7 +129,8 @@ if [[ "$skip_notarize" -eq 0 ]]; then
     [[ -n "$notary_err" ]] && echo "$notary_err" >&2
     if [[ "${notary_auth[0]}" == "--keychain-profile" ]]; then
       echo "release-dmg.sh: store credentials once with:" >&2
-      echo "  xcrun notarytool store-credentials \"$notary_profile\" --apple-id <email> --team-id <TEAM_ID> --password <app-specific-password>" >&2
+      echo "  xcrun notarytool store-credentials \"$notary_profile\" --apple-id <email> --team-id <TEAM_ID>" >&2
+      echo "It asks for the app-specific password, which stays out of the shell's history." >&2
     fi
     exit 1
   fi
