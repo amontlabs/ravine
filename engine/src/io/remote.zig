@@ -40,6 +40,9 @@ pub const fixed_options = [_][]const u8{
     "ForwardAgent=no",
     "-o",
     "ClearAllForwardings=yes",
+    // A command the user's settings run on the host would be a second one: ssh takes one.
+    "-o",
+    "RemoteCommand=none",
 };
 
 /// The most words of a command, and the most bytes of the whole command line.
@@ -407,6 +410,8 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "-o",
         "ClearAllForwardings=yes",
         "-o",
+        "RemoteCommand=none",
+        "-o",
         "ConnectTimeout=10",
         "me@devbox",
         "ravine",
@@ -444,6 +449,21 @@ test "what a hostile host's program says on its standard error reaches the user 
     try testing.expectEqual(Ended{ .exited = 255 }, wait(session.pid));
     try testing.expectEqualStrings("Permission denied (publickey).\r\n", buf[0..try sys.readSome(ends[0], &buf)]);
     try testing.expect(talks == null);
+}
+
+test "the user's own settings for a host change nothing of what a session needs" {
+    var td = try testdir.make();
+    defer td.remove();
+    // What the system's ssh, with these settings of the user, would do with a session's arguments.
+    try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n");
+    var body_buf: [sys.path_max + 64]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nexec /usr/bin/ssh -F '{s}/config' -G \"$@\"\n", .{td.path()}), 0o755, &ssh_buf);
+    const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
+    defer said.deinit(testing.allocator);
+    try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
+    for ([_][]const u8{"\nforwardagent no\n"}) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
 }
 
 test "a target ssh would read as an option, or a word a shell would read as more, runs nothing" {
