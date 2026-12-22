@@ -3570,17 +3570,15 @@ const Exchange = struct {
             std.crypto.secureZero(u8, wire);
             gpa.free(wire);
         }
-        var have: usize = 0;
+        var have = @min(rest.len, wire.len);
+        @memcpy(wire[0..have], rest.*[0..have]);
+        rest.* = rest.*[have..];
+        // Read where it is kept: `head` still lies in `ubuf`, and goes on only once the body was
+        // searched.
         while (have < wire.len) {
-            if (rest.len == 0) {
-                const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
-                if (n == 0) return error.Cut;
-                rest.* = self.ubuf[0..n];
-            }
-            const n = @min(rest.len, wire.len - have);
-            @memcpy(wire[have..][0..n], rest.*[0..n]);
+            const n = try self.conn.upstream.read(wire[have..], self.idleMs());
+            if (n == 0) return error.Cut;
             have += n;
-            rest.* = rest.*[n..];
         }
         var plain_list: std.ArrayList(u8) = .empty;
         defer {
@@ -6918,4 +6916,43 @@ test "the host a connection names is still what its hello says once other code r
     };
     Below.overwrite();
     try testing.expectEqualStrings("api.example.com", hello.server_name.?);
+}
+
+/// A policy that reads `api.example.com` and gives it the secret `k`.
+const reads_with_secret =
+    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
+++ secret_k ++ "]}";
+
+test "a compressed reply whose body comes after its head reaches the program with its head whole" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    // More than one read of the boundary takes, so the body is read more than once.
+    const plain = try gpa.alloc(u8, 3 * read_max);
+    defer gpa.free(plain);
+    var prng = std.Random.DefaultPrng.init(0x4ead);
+    for (plain) |*b| b.* = 'a' + prng.random().uintLessThan(u8, 26);
+    const with_value = try std.mem.concat(gpa, u8, &.{ plain, " VAL-k-0123456789abcdef" });
+    defer gpa.free(with_value);
+    const head_fmt = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nX-Kept: as-it-was\r\nContent-Length: {d}\r\n\r\n";
+    for ([_][]const u8{ plain, with_value }, [_]bool{ false, true }) |content, holds| {
+        const coded = try stored.encode(gpa, .gzip, content);
+        defer gpa.free(coded);
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        try t.program.write(request_k);
+        _ = try t.host.message(&hb);
+        var head_buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, head_fmt, .{coded.len});
+        try t.host.write(head);
+        try t.host.write(coded);
+        const back = try gpa.alloc(u8, coded.len + 1024);
+        defer gpa.free(back);
+        const got = try t.program.message(back);
+        try testing.expect(std.mem.startsWith(u8, got, head[0 .. head.len - 4]));
+        if (holds) {
+            try testing.expect(std.mem.find(u8, got, "VAL-k-0123456789abcdef") == null);
+        } else try testing.expectEqualSlices(u8, coded, got[head.len..]);
+    }
 }
