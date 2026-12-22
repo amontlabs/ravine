@@ -1995,6 +1995,7 @@ final class FleetHarness {
         let ext4 = rootless(
             kvm: nil, cow: "ext4 (no reflink); mount an XFS/Btrfs store or run linux-setup-xfs-store.sh init",
             command: "ssh -t me@devbox 'sudo loginctl enable-linger $USER && sudo linux-setup-xfs-store.sh init /d 64G'")
+        let noReflink = rootless(kvm: nil, cow: "XFS without reflink; mount an XFS/Btrfs store or run linux-setup-xfs-store.sh init", command: nil)
         let lingering = "Ravine would stop there as you log out: lingering is off for your user."
         let promised = "Your user there may not use /dev/kvm. \(lingering) Run this in a terminal, and Ravine updates it."
         let mac = ServerCheckResult(
@@ -2005,6 +2006,9 @@ final class FleetHarness {
             ([missing], "Virtualization must be turned on for this server: it has no /dev/kvm. \(lingering)", nil),
             ([ext4], "The data directory must be on an XFS or Btrfs disk. The script that makes one is "
                 + "engine/scripts/linux-setup-xfs-store.sh, at github.com/amontlabs/ravine. \(lingering)", nil),
+            ([noReflink], "The XFS disk of the data directory was made without a feature Ravine needs (reflink), and must be "
+                + "made again, which erases it. The script that makes one is engine/scripts/linux-setup-xfs-store.sh, "
+                + "at github.com/amontlabs/ravine. \(lingering)", nil),
             ([mac], "Ravine updates no Mac over ssh. Install Ravine 0.2.0 there.", nil),
         ] as [([ServerCheckResult], String, String?)] {
             try await updating(checked, unsupported: true) { fleet, _, checks, installs in

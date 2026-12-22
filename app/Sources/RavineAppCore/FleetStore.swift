@@ -101,7 +101,10 @@ public struct ServerNeed: Equatable, Sendable {
                 said.append("Your user there may not use /dev/kvm.")
             }
             if !check.cowOk {
-                said.append("The data directory must be on an XFS or Btrfs disk. "
+                said.append((check.cowDetail.hasPrefix("XFS without reflink")
+                    ? "The XFS disk of the data directory was made without a feature Ravine needs (reflink), and must be "
+                        + "made again, which erases it. "
+                    : "The data directory must be on an XFS or Btrfs disk. ")
                     + "The script that makes one is engine/scripts/linux-setup-xfs-store.sh, at github.com/amontlabs/ravine.")
             }
             if !check.lingerOk { said.append("Ravine would stop there as you log out: lingering is off for your user.") }
