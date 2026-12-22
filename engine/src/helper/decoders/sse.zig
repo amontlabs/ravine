@@ -6,6 +6,7 @@
 //! the data of several `data:` lines of one event is joined by a line feed, as the format says.
 
 const std = @import("std");
+const json = @import("json.zig");
 
 const name_max = 8;
 
@@ -103,7 +104,7 @@ pub const Reader = struct {
                     if (c == ' ') i += 1;
                 },
                 .value => {
-                    const j = std.mem.indexOfAnyPos(u8, bytes, i, "\r\n") orelse bytes.len;
+                    const j = json.findStop(bytes, i, "\r\n", false);
                     if (r.is_data and j > i) sink.data(bytes[i..j]);
                     i = j;
                     if (j < bytes.len) {

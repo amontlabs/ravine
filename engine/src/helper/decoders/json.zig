@@ -62,6 +62,26 @@ pub fn hexValue(c: u8) ?u4 {
     };
 }
 
+/// The index of the first byte of `bytes` from `from` on that is one of `stops`, or a control
+/// character when `controls`; their length when there is none.
+pub fn findStop(bytes: []const u8, from: usize, comptime stops: []const u8, comptime controls: bool) usize {
+    const lanes = 16;
+    const V = @Vector(lanes, u8);
+    var i = from;
+    while (i + lanes <= bytes.len) : (i += lanes) {
+        const v: V = bytes[i..][0..lanes].*;
+        var hit: @Vector(lanes, bool) = if (controls) v < @as(V, @splat(0x20)) else @splat(false);
+        inline for (stops) |b| hit = hit | (v == @as(V, @splat(b)));
+        const bits: u16 = @bitCast(hit);
+        if (bits != 0) return i + @ctz(bits);
+    }
+    while (i < bytes.len) : (i += 1) {
+        if (controls and bytes[i] < 0x20) return i;
+        inline for (stops) |b| if (bytes[i] == b) return i;
+    }
+    return i;
+}
+
 const State = enum {
     /// Before a value.
     value,
@@ -281,18 +301,7 @@ pub const Tokenizer = struct {
                 },
                 .string => {
                     // As many plain bytes as there are, in one piece.
-                    var j = i;
-                    const V = @Vector(16, u8);
-                    while (j + 16 <= bytes.len) : (j += 16) {
-                        const v: V = bytes[j..][0..16].*;
-                        const hit = @intFromBool(v == @as(V, @splat('"'))) | @intFromBool(v == @as(V, @splat('\\'))) |
-                            @intFromBool(v < @as(V, @splat(0x20)));
-                        if (@reduce(.Or, hit) != 0) break;
-                    }
-                    while (j < bytes.len) : (j += 1) {
-                        const b = bytes[j];
-                        if (b == '"' or b == '\\' or b < 0x20) break;
-                    }
+                    const j = findStop(bytes, i, "\"\\", true);
                     if (j == bytes.len) {
                         if (j > i) t.emitString(sink, bytes[i..j], false);
                         i = j;
