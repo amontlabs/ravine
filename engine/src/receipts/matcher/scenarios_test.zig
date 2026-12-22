@@ -667,6 +667,40 @@ test "a socket's report let go before its connection's line is a gap up to the n
     try w.expect(hidden, .{ .unattributed = .no_report });
 }
 
+/// What the next line of a UDP socket says after a checkpoint, its report from its first send let go for
+/// want of room, or refused.
+fn udpPastCheckpoint(refused: bool) !FactOpinion {
+    var w = try WorldSized(.none, .{ .reports = 64 }).init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const flow: types.Flow = .{ .dst = ip4(203, 0, 113, 9), .dport = 123, .sport = 4000 };
+    var ino: u64 = 300_000;
+    if (refused) {
+        while (w.m.report_len < 64) : (ino += 1) try w.rep(200, write(.{ .dev = root_dev, .ino = ino, .gen = 1 }, 20));
+        const send: Body = .{ .udp_send = .{ .flow = flow } };
+        try testing.expectError(error.TooMany, w.m.report(.{ .count = 0, .n = w.n, .pser = 100, .body = send }));
+        try w.lostAct();
+    } else {
+        try w.rep(100, .{ .udp_send = .{ .flow = flow } });
+        const first = try w.conn(.{ .proto = .udp, .flow = flow, .boundary_n = 1 });
+        try w.expect(first, .{ .matched = run_a });
+        try w.take(&tally);
+        for (0..50) |_| {
+            try w.rep(200, write(.{ .dev = root_dev, .ino = ino, .gen = 1 }, 20));
+            ino += 1;
+        }
+    }
+    _ = try w.commitAt(20, 2 * second, &.{});
+    try w.take(&tally);
+    try w.take(&tally);
+    try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 22, .boundary = 1 });
+    return w.m.ofFact(try w.conn(.{ .proto = .udp, .flow = flow, .boundary_n = 2 })).?;
+}
+
+test "a UDP socket whose report there was no room for is a gap past every checkpoint, never hidden" {
+    for ([_]bool{ false, true }) |refused| try testing.expectEqual(FactOpinion{ .unattributed = .gap }, try udpPastCheckpoint(refused));
+}
+
 test "a freeing seen before the making of its file, given back after a crash, says what the making does" {
     var w = try W.init();
     defer w.deinit();

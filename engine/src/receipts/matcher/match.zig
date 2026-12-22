@@ -1181,7 +1181,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         self.forgotten[r.count].noteFile(tid, self.timeOf(r.count, tid));
                         if (class == .write) self.waitFor(r.count, k.body.write.file, tid);
                     },
-                    .plain, .sync, .raw, .connection => {},
+                    .connection => self.noteSocket(&k, false),
+                    .plain, .sync, .raw => {},
                 }
                 return error.TooMany;
             }
@@ -2643,10 +2644,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
         }
 
-        /// Whether a socket's report let go for room is one of those the connection could have had.
+        /// Whether a socket's report let go for room is one of those the connection could have had. A UDP
+        /// socket reports its first send alone, and the boundary can say its port again however long after:
+        /// no checkpoint between the two ends that doubt.
         fn lostSocket(self: *const Self, f: *const KeptFact, lo: Number) bool {
-            const x = self.forgotten[f.count].sockets[@backingInt(f.body.connection.proto)] orelse return false;
-            return x.hi >= lo and x.lo < f.mark;
+            const proto = f.body.connection.proto;
+            const x = self.forgotten[f.count].sockets[@backingInt(proto)] orelse return false;
+            return x.lo < f.mark and switch (proto) {
+                .tcp => x.hi >= lo,
+                .udp => true,
+            };
         }
 
         /// Folds the name and attribute reports of `key` in transaction `tid`, numbered below
@@ -3183,14 +3190,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (content) x.content_at = @max(x.content_at, c);
         }
 
-        /// Report `j` of a socket goes for want of room: what a connection to come could have asked of
-        /// it.
-        fn noteSocket(self: *Self, j: u32) void {
-            const r = &self.kept[j];
+        /// Report `r` of a socket goes for want of room: what a connection to come could have asked of
+        /// it. `accounted`: its line came.
+        fn noteSocket(self: *Self, r: *const Kept, accounted: bool) void {
             const x = &self.forgotten[r.count];
             switch (r.body) {
                 // A TCP socket has one first packet, so one line.
-                .tcp_syn => if (!self.flags[j].accounted) x.noteSocket(.tcp, r.n),
+                .tcp_syn => if (!accounted) x.noteSocket(.tcp, r.n),
                 // The boundary can say a UDP socket's port again.
                 .udp_send => x.noteSocket(.udp, r.n),
                 // The port the socket had before Docker changed it goes with it.
@@ -3211,7 +3217,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const flags = self.flags[j];
                 if (!flags.settled or !flags.taken or flags.gone) continue;
                 const r = &self.kept[j];
-                if (flags.leaving) self.noteSocket(j);
+                if (flags.leaving) self.noteSocket(r, flags.accounted);
                 if (r.count == self.current and !self.finished and !flags.leaving) {
                     const s = self.settled[r.count];
                     const tid = self.tids[j];
@@ -3349,7 +3355,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .connection or !flags.taken) continue;
                 self.forgotten[self.kept[j].count].room = true;
-                self.noteSocket(j);
+                self.noteSocket(&self.kept[j], flags.accounted);
                 self.leave(j);
             }
             for (0..self.report_len) |jj| {
