@@ -373,3 +373,55 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
         Cases.gitFileNotCounted,
     });
 }
+
+test "a folder whose .git is no repository is under the patterns of the one that holds it, as Git has it" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", "secret*\n/half/deep/only-here\n");
+    const broken = [_][]const u8{ "empty", "elsewhere", "half" };
+    for (broken) |name| {
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "repo/{s}", .{name}));
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "repo/{s}/deep", .{name}));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}/secret.txt", .{name}), try std.fmt.allocPrint(a, "SECRET-{s}", .{name}));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}/deep/only-here", .{name}), try std.fmt.allocPrint(a, "DEEP-{s}", .{name}));
+    }
+    _ = try tmp.mkdir("repo/empty/.git");
+    _ = try tmp.writeFile("repo/elsewhere/.git", "gitdir: /nowhere/at/all\n");
+    _ = try tmp.mkdir("repo/half/.git");
+    _ = try tmp.writeFile("repo/half/.git/HEAD", "ref: refs/heads/main\n");
+    // One that is a repository keeps patterns of its own alone.
+    const inner = try tmp.mkdir("repo/inner");
+    try fixture.expectRun(&.{ "git", "init", "-q", inner });
+    _ = try tmp.writeFile("repo/inner/secret.txt", "SECRET-inner");
+    {
+        var walked = try walkTo(repo, &.{});
+        defer walked.deinit();
+        for (broken) |name| try testing.expect(!walked.holds(try std.fmt.allocPrint(a, "SECRET-{s}", .{name})));
+        try testing.expect(!walked.holds("DEEP-half"));
+        try testing.expect(walked.holds("DEEP-empty"));
+        try testing.expect(walked.holds("SECRET-inner"));
+    }
+    // A `.git` that is a link to its folder is one, whose own excludes hold.
+    const linked = try tmp.mkdir("linked");
+    try fixture.expectRun(&.{ "git", "init", "-q", linked });
+    try fixture.rename(try tmp.path("linked/.git"), try tmp.path("linked-git"));
+    try fixture.symlink("../linked-git", try tmp.path("linked/.git"));
+    _ = try tmp.writeFile("linked-git/info/exclude", "secret*\n");
+    _ = try tmp.writeFile("linked/secret.txt", "SECRET-linked");
+    try fixture.expectRun(&.{ "git", "-C", linked, "check-ignore", "-q", "secret.txt" });
+    {
+        var walked = try walkTo(linked, &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("SECRET-linked"));
+    }
+    // Chosen as the root itself, or a folder below it.
+    for (broken) |name| {
+        var walked = try walkTo(try tmp.path(try std.fmt.allocPrint(a, "repo/{s}", .{name})), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("SECRET-"));
+        try testing.expectEqual(std.mem.eql(u8, name, "half"), !walked.holds("DEEP-half") and !walked.holds("DEEP-e"));
+    }
+}
