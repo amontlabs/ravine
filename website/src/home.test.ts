@@ -590,6 +590,18 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('keeps the keyboard on the chapter button after a chapter is chosen', () => {
+    const { controller } = setup();
+    controller.play();
+    const button = document.querySelector<HTMLElement>('[data-stage-chapter-btn]')!;
+    button.click();
+    const item = document.querySelectorAll<HTMLElement>('.stage-chapter-item')[2];
+    item.focus();
+    item.click();
+    expect(document.activeElement).toBe(button);
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

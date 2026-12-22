@@ -557,7 +557,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         titleSpan.textContent = s.title;
         btn.append(timeSpan, titleSpan);
         btn.addEventListener('click', () => {
-          closeChapterMenu();
+          closeChapterMenu(chapterMenu.contains(document.activeElement));
           seek(s.start);
           if (state !== 'playing') play();
         });
