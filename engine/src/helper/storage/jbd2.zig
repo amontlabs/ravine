@@ -38,10 +38,7 @@ pub fn seqBefore(a: u32, b: u32) bool {
 
 /// The longest journal read: 1 GiB of 4 KiB blocks, the largest journal `mke2fs` makes.
 pub const journal_max = 1 << 18;
-/// The most blocks one transaction writes, and revokes, that the reader keeps. A transaction
-/// reads at most one pass round the log, so no transaction of a journal the reader follows has
-/// more tags than this; revokes past it are a `too_long`.
-pub const tags_max = journal_max;
+/// The most blocks one transaction revokes that the reader takes; more are a `too_long`.
 pub const revokes_max = journal_max;
 
 pub const Reason = enum {
@@ -158,9 +155,9 @@ pub const Super = struct {
 /// journal, and whether its first four bytes were escaped.
 pub const Tag = struct { fs_block: u64, pos: u32, escaped: bool };
 
-/// Borrowed-slice transaction view: callers size `tags` and `revoked` to their journal cache
-/// (e.g. 24 KiB in `Observer` instead of 6 MiB inline arrays).
-pub const TxnView = struct {
+/// One transaction as `parseTxn` reads it, its lists in the caller's memory: a transaction with
+/// more tags or revokes than they hold is a `too_long`.
+pub const Txn = struct {
     seq: u32 = 0,
     start: u32 = 0,
     /// The position after its commit block.
@@ -168,35 +165,6 @@ pub const TxnView = struct {
     tags: []Tag = &.{},
     tag_count: usize = 0,
     revoked: []u64 = &.{},
-    revoke_count: usize = 0,
-    commit_sec: u64 = 0,
-    commit_nsec: u32 = 0,
-    /// Every block it read: descriptor, data, revoke and commit, in order.
-    blocks_read: u32 = 0,
-
-    pub fn tagSlice(self: *const TxnView) []const Tag {
-        return self.tags[0..self.tag_count];
-    }
-
-    pub fn revokeSlice(self: *const TxnView) []const u64 {
-        return self.revoked[0..self.revoke_count];
-    }
-
-    /// The bytes the filesystem block gets: the journal's copy, its magic put back if escaped.
-    pub fn dataOf(tag: Tag, copy: *const Block, out: *Block) void {
-        out.* = copy.*;
-        if (tag.escaped) std.mem.writeInt(u32, out[0..4], magic, .big);
-    }
-};
-
-pub const Txn = struct {
-    seq: u32 = 0,
-    start: u32 = 0,
-    /// The position after its commit block.
-    end: u32 = 0,
-    tags: [tags_max]Tag = undefined,
-    tag_count: usize = 0,
-    revoked: [revokes_max]u64 = undefined,
     revoke_count: usize = 0,
     commit_sec: u64 = 0,
     commit_nsec: u32 = 0,
@@ -211,7 +179,11 @@ pub const Txn = struct {
         return self.revoked[0..self.revoke_count];
     }
 
-    pub const dataOf = TxnView.dataOf;
+    /// The bytes the filesystem block gets: the journal's copy, its magic put back if escaped.
+    pub fn dataOf(tag: Tag, copy: *const Block, out: *Block) void {
+        out.* = copy.*;
+        if (tag.escaped) std.mem.writeInt(u32, out[0..4], magic, .big);
+    }
 };
 
 pub const Parse = union(enum) {
@@ -230,8 +202,9 @@ pub const Source = struct {
     get: *const fn (*anyopaque, u32) ?*const Block,
 };
 
-/// Reads transaction `seq` from position `start` into caller-supplied slices on `t`.
-pub fn parseTxnInto(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag, revoked: []u64, t: *TxnView) Parse {
+/// Reads transaction `seq` from position `start` into `t`, its tags in `tags` and its
+/// revokes in `revoked`.
+pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag, revoked: []u64, t: *Txn) Parse {
     t.* = .{ .seq = seq, .start = start, .end = start, .tags = tags, .revoked = revoked };
     if (start < j.first or start >= j.maxlen) return .{ .bad = .superblock };
     const tag_bytes = j.tagBytes();
@@ -303,21 +276,6 @@ pub fn parseTxnInto(j: *const Super, src: Source, start: u32, seq: u32, tags: []
         }
         pos = j.next(pos);
     }
-}
-
-/// Reads transaction `seq` from position `start` into `t` without zeroing/copying its 6 MiB arrays.
-pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Parse {
-    var view: TxnView = .{};
-    const res = parseTxnInto(j, src, start, seq, &t.tags, &t.revoked, &view);
-    t.seq = view.seq;
-    t.start = view.start;
-    t.end = view.end;
-    t.tag_count = view.tag_count;
-    t.revoke_count = view.revoke_count;
-    t.commit_sec = view.commit_sec;
-    t.commit_nsec = view.commit_nsec;
-    t.blocks_read = view.blocks_read;
-    return res;
 }
 
 const testing = std.testing;

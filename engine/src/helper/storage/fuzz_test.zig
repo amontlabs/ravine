@@ -114,9 +114,9 @@ fn fuzzJournal(_: void, smith: *Smith) anyerror!void {
     const rev_cap = @min(@as(usize, sup.maxlen) * (bs / 4), 24 * (bs / 4));
     const revoked = try gpa.alloc(u64, rev_cap);
     defer gpa.free(revoked);
-    var t: jbd2.TxnView = .{};
+    var t: jbd2.Txn = .{};
     const start: u32 = @intCast(in.knob % sup.maxlen);
-    const r = jbd2.parseTxnInto(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, &tags, revoked, &t);
+    const r = jbd2.parseTxn(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, &tags, revoked, &t);
     switch (r) {
         .done => {
             try testing.expect(t.tag_count <= tags.len and t.revoke_count <= revoked.len);

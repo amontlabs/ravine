@@ -466,7 +466,7 @@ pub const Observer = struct {
     /// The filesystem's own blocks, sorted and merged.
     meta: []ext4.Range,
     itables: []ITable,
-    txn: jbd2.TxnView = .{},
+    txn: jbd2.Txn = .{},
     txn_tags: []jbd2.Tag = &.{},
     txn_revoked: []u64 = &.{},
     /// The tag of each block of the transaction being applied.
@@ -888,7 +888,7 @@ pub const Observer = struct {
                 if (resyncs == resyncs_max or !self.resync()) return;
                 resyncs += 1;
             }
-            switch (jbd2.parseTxnInto(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revoked, &self.txn)) {
+            switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revoked, &self.txn)) {
                 .done => {
                     self.apply(&self.txn);
                     self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
@@ -911,7 +911,7 @@ pub const Observer = struct {
     fn tryClean(self: *Observer, sup: *const jbd2.Super) bool {
         const tries = [_][2]u32{ .{ self.next_start, self.next_seq +% 1 }, .{ sup.first, self.next_seq }, .{ sup.first, self.next_seq +% 1 } };
         for (tries) |t| {
-            switch (jbd2.parseTxnInto(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revoked, &self.txn)) {
+            switch (jbd2.parseTxn(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revoked, &self.txn)) {
                 .done => {
                     self.next_start = t[0];
                     self.next_seq = t[1];
@@ -1119,7 +1119,7 @@ pub const Observer = struct {
 
     // --- Transactions.
 
-    fn apply(self: *Observer, t: *const jbd2.TxnView) void {
+    fn apply(self: *Observer, t: *const jbd2.Txn) void {
         self.created_count = 0;
         // A block revoked was freed: its committed copy is no longer the filesystem's.
         for (t.revokeSlice()) |r| self.dropShadow(r);

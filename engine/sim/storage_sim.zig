@@ -809,11 +809,12 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
         };
         const journal = try a.dupe(u8, out);
         var src: Src = .{ .img = journal };
-        const t = try a.create(storage.jbd2.Txn);
+        var tags: [image.journal_blocks]storage.jbd2.Tag = undefined;
+        var t: storage.jbd2.Txn = .{};
         var pos = sup.start;
         var seq = sup.sequence;
         for (0..image.journal_blocks) |_| {
-            switch (storage.jbd2.parseTxn(&sup, .{ .ctx = &src, .get = Src.get }, pos, seq, t)) {
+            switch (storage.jbd2.parseTxn(&sup, .{ .ctx = &src, .get = Src.get }, pos, seq, &tags, &.{}, &t)) {
                 .done => {},
                 .missing, .not_here, .bad => break,
             }

@@ -235,13 +235,13 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     defer gpa.free(tags_buf);
     const rev_buf = try gpa.alloc(u64, rev_cap);
     defer gpa.free(rev_buf);
-    var t: jbd2.TxnView = .{};
+    var t: jbd2.Txn = .{};
     // Pass one: the revokes, and where the log ends.
     var pos = sup.start;
     var seq = sup.sequence;
     var count: u32 = 0;
     for (0..sup.maxlen) |_| {
-        switch (jbd2.parseTxnInto(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
+        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
             .done => {},
             .missing, .not_here, .bad => break,
         }
@@ -259,7 +259,7 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     seq = sup.sequence;
     var data: jbd2.Block = undefined;
     for (0..count) |_| {
-        switch (jbd2.parseTxnInto(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
+        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
             .done => {},
             .missing, .not_here, .bad => return error.Journal,
         }
@@ -269,7 +269,7 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
             }
             if (!geo.within(tag.fs_block, 1)) return error.Journal;
             const copy = Journal.get(j, tag.pos) orelse return error.Journal;
-            jbd2.TxnView.dataOf(tag, copy, &data);
+            jbd2.Txn.dataOf(tag, copy, &data);
             try s.pwrite(h, &data, tag.fs_block * block_size);
         }
         pos = t.end;
