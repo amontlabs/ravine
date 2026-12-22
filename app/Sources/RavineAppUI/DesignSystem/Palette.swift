@@ -273,6 +273,23 @@ struct Palette: Equatable, Sendable {
     var nsOpinionText: NSColor { nsColor(.opinionText) }
 }
 
+extension NSView {
+    /// `given`, the palette of the SwiftUI environment, or without one the palette of the view's
+    /// own appearance and the Mac's Increase Contrast setting.
+    func palette(or given: Palette?) -> Palette {
+        if let given { return given }
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return Palette(
+            scheme: dark ? .dark : .light,
+            highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+    }
+
+    /// Pixels to a point where the view is shown, or on the main screen before it is.
+    var pixelScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+}
+
 /// The machined edges of `design/tokens.json`: a specular hairline, a lip, a contact shadow, the
 /// edge of a primary button, a recess, a pressed recess, a window and a popover.
 enum MachinedEdge: Sendable, CaseIterable {

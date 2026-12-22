@@ -105,6 +105,16 @@ struct GrainBenchSource: Sendable {
     var fromNs: Int64?
     var throughNs: Int64?
     var isAncestor = false
+
+    /// The source without its grain: what a bench compares, beside the grain's version, to know
+    /// whether to count again.
+    struct Stretch: Equatable {
+        let fromNs: Int64?
+        let throughNs: Int64?
+        let isAncestor: Bool
+    }
+
+    var stretch: Stretch { Stretch(fromNs: fromNs, throughNs: throughNs, isAncestor: isAncestor) }
 }
 
 // MARK: - Style
@@ -271,21 +281,27 @@ enum GrainBenchRaster {
         return count == 1 ? heights[0] : count <= 3 ? heights[1] : heights[2]
     }
 
-    /// The image of stratum `stratum`, `width` points wide at `scale`, or nil when it is empty
-    /// of size. Drawn with the top of the image at the top of the stratum.
-    static func image(
-        stratum: Int, columns: GrainBenchColumns, style: GrainBenchStyle, palette: Palette, width: CGFloat, scale: CGFloat
-    ) -> CGImage? {
+    /// A bitmap `width` by `height` points at `scale`, or nil when it is empty of size. Its origin
+    /// is at the top left, in points, as the layers of a bench are laid out.
+    static func context(width: CGFloat, height: CGFloat, scale: CGFloat) -> CGContext? {
         let pixelWidth = Int((width * scale).rounded(.up))
-        let pixelHeight = Int((style.pitch * scale).rounded(.up))
+        let pixelHeight = Int((height * scale).rounded(.up))
         guard pixelWidth > 0, pixelHeight > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                 data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        // Top-left origin in points, as the bench's layers are laid out.
         ctx.translateBy(x: 0, y: CGFloat(pixelHeight))
         ctx.scaleBy(x: scale, y: -scale)
+        return ctx
+    }
+
+    /// The image of stratum `stratum`, `width` points wide at `scale`, or nil when it is empty
+    /// of size. Drawn with the top of the image at the top of the stratum.
+    static func image(
+        stratum: Int, columns: GrainBenchColumns, style: GrainBenchStyle, palette: Palette, width: CGFloat, scale: CGFloat
+    ) -> CGImage? {
+        guard let ctx = context(width: width, height: style.pitch, scale: scale) else { return nil }
         let mid = style.pitch / 2
         let ink = palette.swatch(.ink)
 
@@ -550,18 +566,6 @@ final class GrainBenchNSView: NSView {
     let nowLayer = CAShapeLayer()
     let verifyFailLayer = CAShapeLayer()
 
-    private struct SourceKey: Equatable {
-        let fromNs: Int64?
-        let throughNs: Int64?
-        let isAncestor: Bool
-
-        init(_ source: GrainBenchSource) {
-            fromNs = source.fromNs
-            throughNs = source.throughNs
-            isAncestor = source.isAncestor
-        }
-    }
-
     private struct RasterKey: Equatable {
         let grainVersion: UInt64
         let axis: GrainAxis
@@ -569,7 +573,7 @@ final class GrainBenchNSView: NSView {
         let width: CGFloat
         let scale: CGFloat
         let palette: Palette
-        let sources: [SourceKey]
+        let sources: [GrainBenchSource.Stretch]
     }
 
     private var rasterKey: RasterKey?
@@ -613,15 +617,8 @@ final class GrainBenchNSView: NSView {
     /// The pointer goes to the view under the bench.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    var effectivePalette: Palette {
-        if let palette { return palette }
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return Palette(scheme: dark ? .dark : .light, highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-    }
-
-    private var scale: CGFloat {
-        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-    }
+    var effectivePalette: Palette { palette(or: palette) }
+    private var scale: CGFloat { pixelScale }
 
     // MARK: Content
 
@@ -632,8 +629,8 @@ final class GrainBenchNSView: NSView {
         let old = content
         content = next
         hasContent = true
-        let oldSources = old.sources.map(SourceKey.init)
-        let nextSources = next.sources.map(SourceKey.init)
+        let oldSources = old.sources.map(\.stretch)
+        let nextSources = next.sources.map(\.stretch)
         let scheduleInputsChanged =
             !wasInitialized || next.isLive != old.isLive || next.liveEndX != old.liveEndX || next.axis != old.axis
         if !wasInitialized || next.grainVersion != old.grainVersion || next.axis != old.axis || next.style != old.style
@@ -686,7 +683,7 @@ final class GrainBenchNSView: NSView {
         let width = bounds.width
         let key = RasterKey(
             grainVersion: content.grainVersion, axis: axis, style: content.style, width: width, scale: scale,
-            palette: effectivePalette, sources: content.sources.map(SourceKey.init))
+            palette: effectivePalette, sources: content.sources.map(\.stretch))
         guard needsRaster || key != rasterKey else { return false }
         needsRaster = false
         rasterKey = key

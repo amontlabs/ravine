@@ -230,13 +230,7 @@ final class ApertureNSView: NSView {
 
     // MARK: Drawing
 
-    var effectivePalette: Palette {
-        if let palette { return palette }
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return Palette(
-            scheme: dark ? .dark : .light,
-            highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-    }
+    var effectivePalette: Palette { palette(or: palette) }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let model, let ctx = NSGraphicsContext.current?.cgContext else { return }

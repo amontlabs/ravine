@@ -450,18 +450,6 @@ final class OpticalSpineCanvasNSView: NSView {
         ]
     }
 
-    private struct SourceKey: Equatable {
-        let fromNs: Int64?
-        let throughNs: Int64?
-        let isAncestor: Bool
-
-        init(_ s: GrainBenchSource) {
-            fromNs = s.fromNs
-            throughNs = s.throughNs
-            isAncestor = s.isAncestor
-        }
-    }
-
     // What each image is drawn from: one is drawn again only when its key changed.
 
     private struct BackdropKey: Equatable {
@@ -501,7 +489,7 @@ final class OpticalSpineCanvasNSView: NSView {
         let computerId: UInt64
         let grainVersion: UInt64
         let axis: SpineAxis
-        let sources: [SourceKey]
+        let sources: [GrainBenchSource.Stretch]
     }
 
     private enum DragMode { case a, b, slide, sweep }
@@ -610,17 +598,7 @@ final class OpticalSpineCanvasNSView: NSView {
         return CGPoint(x: raw.x, y: bounds.height - raw.y)
     }
 
-    private var effectivePalette: Palette {
-        if let palette { return palette }
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return Palette(
-            scheme: dark ? .dark : .light,
-            highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-    }
-
-    private var backingScale: CGFloat {
-        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-    }
+    private var effectivePalette: Palette { palette(or: palette) }
 
     func apply(_ next: OpticalSpineModel) {
         let old = model
@@ -686,14 +664,14 @@ final class OpticalSpineCanvasNSView: NSView {
 
     private func updateAllLayers() {
         guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
-        let scale = backingScale
+        let scale = pixelScale
         let palette = effectivePalette
         let axis = axis(for: m)
         let span = previewSpan ?? m.activeSpan
         drawnAxis = axis
 
         let columnsKey = ColumnsKey(
-            computerId: m.computerId, grainVersion: m.grainVersion, axis: axis, sources: m.sources.map(SourceKey.init))
+            computerId: m.computerId, grainVersion: m.grainVersion, axis: axis, sources: m.sources.map(\.stretch))
         if columnsKey != self.columnsKey {
             self.columnsKey = columnsKey
             columns = GrainBenchColumns.project(sources: m.sources, axis: axis.grainAxis, columnPitch: 2)
@@ -738,23 +716,10 @@ final class OpticalSpineCanvasNSView: NSView {
         layer.contents = image
     }
 
-    private func makeBitmapContext(width: CGFloat, height: CGFloat, scale: CGFloat) -> CGContext? {
-        let pxW = Int((width * scale).rounded(.up))
-        let pxH = Int((height * scale).rounded(.up))
-        guard pxW > 0, pxH > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
-                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        ctx.translateBy(x: 0, y: CGFloat(pxH))
-        ctx.scaleBy(x: scale, y: -scale)
-        return ctx
-    }
-
     private func renderBackdrop(
         m: OpticalSpineModel, on axis: SpineAxis, scale: CGFloat, palette: Palette
     ) -> CGImage? {
-        guard let ctx = makeBitmapContext(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
+        guard let ctx = GrainBenchRaster.context(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
         if m.lineage.count > 1 {
             ctx.setFillColor(palette.swatch(.e0).opacity(0.55).cgColor)
             for i in 0..<(m.lineage.count - 1) {
@@ -771,7 +736,7 @@ final class OpticalSpineCanvasNSView: NSView {
     private func renderChrome(
         m: OpticalSpineModel, columns: GrainBenchColumns, span: ReceiptSpan?, on axis: SpineAxis, scale: CGFloat, palette: Palette
     ) -> CGImage? {
-        guard let ctx = makeBitmapContext(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
+        guard let ctx = GrainBenchRaster.context(width: axis.width, height: Self.benchHeight, scale: scale) else { return nil }
         SpineChromePen(ctx: ctx, model: m, columns: columns, span: span, axis: axis, palette: palette).draw()
         return ctx.makeImage()
     }
@@ -917,7 +882,7 @@ final class OpticalSpineCanvasNSView: NSView {
         CATransaction.setDisableActions(true)
         layoutDynamicOverlays(
             m: m, span: previewSpan ?? m.activeSpan, on: axis,
-            scale: backingScale, palette: effectivePalette)
+            scale: pixelScale, palette: effectivePalette)
         CATransaction.commit()
     }
 
