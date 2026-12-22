@@ -134,13 +134,16 @@ pub const Fs = struct {
     }
 
     /// Calls `visit` with each live entry of directory `dir`, and the block that holds it,
-    /// until it returns true.
+    /// until it returns true. A plain file has no entry: nothing lies under it. Anything else
+    /// that is no directory fails the scrub: a symbolic link may lead to the secrets it looks
+    /// for, and links are not followed.
     fn entries(self: *Fs, dir: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, ext4.Dirent) Error!bool) Error!void {
         var raw: Block = undefined;
         const d = try self.load(dir, &raw);
         switch (d.inode.kind()) {
             .dir => {},
-            .file, .link, .other => return,
+            .file => return,
+            .link, .other => return error.Dirent,
         }
         var tree: [64]u64 = undefined;
         var exts: [64]ext4.Extent = undefined;
@@ -163,8 +166,7 @@ pub const Fs = struct {
     const Found = struct { ino: u32, block: u64 };
 
     /// The entry named `name` in directory `dir`, of inode `ino` when that is given, and the block
-    /// that holds it. Null when there is none, or when `dir` is no directory: the guest may have
-    /// a file or a symbolic link where the scrub looks for a directory.
+    /// that holds it. Null when there is none, or when `dir` is a plain file.
     fn find(self: *Fs, dir: u32, name: []const u8, ino: ?u32) Error!?Found {
         const Find = struct {
             name: []const u8,

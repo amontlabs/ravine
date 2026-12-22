@@ -555,20 +555,17 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     try testing.expectEqual(@as(usize, 1), names);
 }
 
-test "the scrub passes over a file or a symbolic link where it looks for a directory" {
+test "the scrub passes over a file where it looks for a directory" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testImage();
     defer testing.allocator.free(d);
     const root = image.root_block;
-    // `/etc/ssh` a file; `/root/.codex` a link to a directory of dotfiles; a file among the homes.
+    // `/etc/ssh` a file, `/root/.codex` another, and one more among the homes.
     try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
     try image.makeFile(d, 14, 41, 40, "ssh", "no directory");
     try image.makeDir(d, 15, 42, image.root_ino, root, "root");
-    image.writeInode(d, 16, 0xA1FF, 13, 1, 0, 0, 1);
-    @memcpy(inodeBytes(d, 16)[40..53], "dotfiles/.cdx");
-    image.setInodeUsed(d, 16, true);
-    try image.addEntry(d, 42, 16, ".codex", 7);
+    try image.makeFile(d, 16, 48, 42, ".codex", "no folder");
     try image.makeFile(d, 17, 43, 42, ".claude.json", "{\"k\":\"claudejsonsecret\"}");
     try image.makeDir(d, 18, 44, image.root_ino, root, "home");
     try image.makeFile(d, 19, 45, 44, "README", "the homes");
@@ -576,7 +573,58 @@ test "the scrub passes over a file or a symbolic link where it looks for a direc
     try image.makeFile(d, 21, 47, 46, ".claude.json", "{\"k\":\"anasecret\"}");
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     for ([_][]const u8{ "claudejsonsecret", "anasecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
-    for ([_][]const u8{ "no directory", "the homes", "dotfiles/.cdx" }) |kept| try testing.expect(std.mem.indexOf(u8, out, kept) != null);
+    for ([_][]const u8{ "no directory", "no folder", "the homes" }) |kept| try testing.expect(std.mem.indexOf(u8, out, kept) != null);
+}
+
+/// Makes inode `ino` a symbolic link to `target`, named `name` in directory block `dir`.
+fn makeLink(d: []u8, ino: u32, dir: u64, name: []const u8, target: []const u8) !void {
+    image.writeInode(d, ino, 0xA1FF, target.len, 1, 0, 0, 1);
+    const inode = inodeBytes(d, ino);
+    // A short target lies in the inode itself, which then has no extents.
+    std.mem.writeInt(u32, inode[32..36], 0, .little);
+    @memset(inode[40..100], 0);
+    @memcpy(inode[40..][0..target.len], target);
+    image.setInodeUsed(d, ino, true);
+    try image.addEntry(d, dir, ino, name, 7);
+}
+
+test "the scrub refuses a disk with a link, or anything but a file, where it looks for a directory" {
+    const Case = enum { login_folder, a_home, root_home, homes, etc, ssh, pipe };
+    for (std.enums.values(Case)) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        const root = image.root_block;
+        // What the link leads to: a login file, whose token has no prefix the scrub knows, and a
+        // host key.
+        try image.makeDir(d, 13, 40, image.root_ino, root, "srv");
+        try image.makeDir(d, 14, 41, 13, 40, ".codex");
+        try image.makeFile(d, 15, 42, 41, "auth.json", "{\"refresh_token\":\"rt_codexsecret\"}");
+        try image.makeFile(d, 16, 43, 40, "ssh_host_ed25519_key", "a host key");
+        switch (case) {
+            .login_folder, .pipe => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+                try makeLink(d, 18, 44, ".codex", "/srv/.codex");
+                if (case == .pipe) std.mem.writeInt(u16, inodeBytes(d, 18)[0..2], 0x1180, .little);
+            },
+            .a_home => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "home");
+                try makeLink(d, 18, 44, "ana", "/srv");
+            },
+            .root_home => try makeLink(d, 18, root, "root", "/srv"),
+            .homes => try makeLink(d, 18, root, "home", "/"),
+            .etc => try makeLink(d, 18, root, "etc", "/srv"),
+            .ssh => {
+                try image.makeDir(d, 17, 44, image.root_ino, root, "etc");
+                try makeLink(d, 18, 44, "ssh", "/srv");
+            },
+        }
+        testing.expectError(error.Dirent, scrubbed(&sim, d, &.{"RAVINETOK-"})) catch |err| {
+            std.debug.print("not refused: {t}\n", .{case});
+            return err;
+        };
+    }
 }
 
 test "the scrub finds a token split across a file's blocks that are not next to each other" {
