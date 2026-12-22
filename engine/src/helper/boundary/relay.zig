@@ -3769,7 +3769,10 @@ const Exchange = struct {
         while (done < bytes.len) {
             _ = try net.leftMs(limit.at);
             switch (try client.tryWrite(bytes[done..])) {
-                .moved => |n| done += n,
+                .moved => |n| {
+                    done += n;
+                    limit.moved();
+                },
                 .ended => return error.Closed,
                 .want_read => try self.waitWith(client, c.POLL.IN, &limit),
                 .want_write => try self.waitWith(client, c.POLL.OUT, &limit),
@@ -8929,4 +8932,39 @@ test "requests sent before the reply to the first came are each answered, a larg
     try expectNext(t.host, third);
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
     try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+}
+
+test "a program that reads a large reply slowly gets the whole of it, as long as it reads" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 400;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [64 * 1024]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+    const plain = try gpa.alloc(u8, 900 * 1024);
+    defer gpa.free(plain);
+    var prng = std.Random.DefaultPrng.init(7);
+    for (plain) |*b| b.* = 'a' + prng.random().uintLessThan(u8, 26);
+    // Kept whole while it is searched, then sent.
+    const coded = try stored.encode(gpa, .gzip, plain);
+    defer gpa.free(coded);
+    var head_buf: [128]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{coded.len});
+    try t.host.write(head);
+    try t.host.write(coded);
+    var got: usize = 0;
+    while (got < head.len + coded.len) {
+        // A tenth of the reply each time: all of it takes more than twice the idle limit.
+        var ts: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+        _ = c.nanosleep(&ts, null);
+        const until = got + coded.len / 10;
+        while (got < @min(until, head.len + coded.len)) {
+            const n = try t.program.readSome(&buf);
+            if (n == 0) return testing.expectEqual(head.len + coded.len, got);
+            got += n;
+        }
+    }
 }
