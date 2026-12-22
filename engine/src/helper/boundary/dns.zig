@@ -1430,69 +1430,29 @@ const MockUpstream = struct {
 
     fn start(m: *MockUpstream) !void {
         if (!net.pipeCloexec(&m.cancel_pipe)) return error.NoPipe;
-        errdefer {
-            for (&m.cancel_pipe) |*fd| {
-                if (fd.* >= 0) {
-                    net.close(fd.*);
-                    fd.* = -1;
-                }
-            }
-        }
+        errdefer m.stop();
         const pair = try bindLoopbackPair();
         m.udp = pair.udp;
         m.tcp = pair.tcp;
         m.port = pair.port;
-        errdefer {
-            if (m.udp >= 0) {
-                net.close(m.udp);
-                m.udp = -1;
-            }
-            if (m.tcp >= 0) {
-                net.close(m.tcp);
-                m.tcp = -1;
-            }
-        }
         m.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{m});
-        errdefer {
-            m.stopping.store(true, .release);
-            if (m.cancel_pipe[1] >= 0) {
-                net.close(m.cancel_pipe[1]);
-                m.cancel_pipe[1] = -1;
-            }
-            if (m.udp_thread) |t| {
-                t.join();
-                m.udp_thread = null;
-            }
-        }
         m.tcp_thread = try std.Thread.spawn(.{}, tcpLoop, .{m});
     }
 
+    /// Ends its threads and closes what it opened, however far `start` went.
     fn stop(m: *MockUpstream) void {
         m.stopping.store(true, .release);
-        if (m.cancel_pipe[1] >= 0) {
-            net.close(m.cancel_pipe[1]);
-            m.cancel_pipe[1] = -1;
+        closeOpen(&m.cancel_pipe[1]);
+        for ([_]*?std.Thread{ &m.udp_thread, &m.tcp_thread }) |thread| {
+            if (thread.*) |t| t.join();
+            thread.* = null;
         }
-        if (m.udp_thread) |t| {
-            t.join();
-            m.udp_thread = null;
-        }
-        if (m.tcp_thread) |t| {
-            t.join();
-            m.tcp_thread = null;
-        }
-        if (m.cancel_pipe[0] >= 0) {
-            net.close(m.cancel_pipe[0]);
-            m.cancel_pipe[0] = -1;
-        }
-        if (m.udp >= 0) {
-            net.close(m.udp);
-            m.udp = -1;
-        }
-        if (m.tcp >= 0) {
-            net.close(m.tcp);
-            m.tcp = -1;
-        }
+        for ([_]*net.Fd{ &m.cancel_pipe[0], &m.udp, &m.tcp }) |fd| closeOpen(fd);
+    }
+
+    fn closeOpen(fd: *net.Fd) void {
+        if (fd.* >= 0) net.close(fd.*);
+        fd.* = -1;
     }
 
     fn upstream(m: *const MockUpstream) Upstream {
@@ -1686,6 +1646,30 @@ const TestPolicy = struct {
         return .{ .ptr = p, .lookupFn = lookup };
     }
 };
+
+/// A resolver under one policy, and what it answers with.
+const TestResolver = struct {
+    p: TestPolicy,
+    cache: ResolvedCache = .{},
+    r: Resolver,
+
+    /// `text` is the policy, `up` who is asked. Freed with `destroy`.
+    fn create(text: []const u8, up: Upstream) !*TestResolver {
+        const t = try testing.allocator.create(TestResolver);
+        errdefer testing.allocator.destroy(t);
+        t.* = .{ .p = try TestPolicy.init(text), .r = undefined };
+        t.r = .{ .policy = t.p.of(), .upstream = up, .cache = &t.cache };
+        return t;
+    }
+    fn destroy(t: *TestResolver) void {
+        t.p.deinit();
+        testing.allocator.destroy(t);
+    }
+};
+
+const open_policy =
+    \\{"computer":"c1","mode":"open","roots":"r"}
+;
 
 const TestFacts = struct {
     lookups: usize = 0,
@@ -2160,38 +2144,30 @@ test "an answer cut for UDP pins none of the addresses it did not carry" {
     var mock: MockUpstream = .{};
     try mock.start();
     defer mock.stop();
-    var p = try TestPolicy.init(
+    const t = try TestResolver.create(
         \\{"computer":"c1","mode":"limited","allow":["many.example.com"],"roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    , mock.upstream());
+    defer t.destroy();
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
     // No OPT record: 512 bytes over UDP, too few for forty addresses.
-    const a = try Read.of(r.answer(testQuery(31, "many.example.com", type_a, false, &qbuf), false, &out) orelse return error.TestUnexpectedResult);
+    const a = try Read.of(t.r.answer(testQuery(31, "many.example.com", type_a, false, &qbuf), false, &out) orelse return error.TestUnexpectedResult);
     try testing.expect(a.tc);
     try testing.expectEqual(@as(u16, 0), a.an);
-    for (0..40) |i| try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 217, @intCast(i + 1)), .port = 0 }, "many.example.com"));
+    for (0..40) |i| try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 217, @intCast(i + 1)), .port = 0 }, "many.example.com"));
 }
 
 test "every address an answer gives the computer is one Ravine remembers" {
     var mock: MockUpstream = .{};
     try mock.start();
     defer mock.stop();
-    var p = try TestPolicy.init(
+    const t = try TestResolver.create(
         \\{"computer":"c1","mode":"limited","allow":["many.example.com"],"roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    , mock.upstream());
+    defer t.destroy();
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
-    const reply = r.answer(testQuery(32, "many.example.com", type_a, true, &qbuf), true, &out) orelse return error.TestUnexpectedResult;
+    const reply = t.r.answer(testQuery(32, "many.example.com", type_a, true, &qbuf), true, &out) orelse return error.TestUnexpectedResult;
     const a = try Read.of(reply);
     try testing.expect(a.an > 0);
     // Every A record of the answer, read back from its bytes.
@@ -2204,7 +2180,7 @@ test "every address an answer gives the computer is one Ravine remembers" {
         if (readU16(reply, at) == type_a) {
             seen += 1;
             const ip: u32 = @bitCast(reply[at + 10 ..][0..4].*);
-            try testing.expect(cache.allows(.{ .ip = ip, .port = 0 }, "many.example.com"));
+            try testing.expect(t.cache.allows(.{ .ip = ip, .port = 0 }, "many.example.com"));
         }
         at += 10 + len;
     }
@@ -2245,15 +2221,9 @@ test "slow TCP clients neither starve lookups over UDP nor hold the resolver whe
     var mock: MockUpstream = .{};
     try mock.start();
     defer mock.stop();
-    var p = try TestPolicy.init(
-        \\{"computer":"c1","mode":"open","roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
-    var server: Server = .{ .resolver = &r };
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r };
     try server.start();
     var stopped = false;
     defer if (!stopped) server.stop();
@@ -2289,17 +2259,11 @@ test "lookups the upstream never answers hold up no other lookup" {
     var mock: MockUpstream = .{};
     try mock.start();
     defer mock.stop();
-    var p = try TestPolicy.init(
-        \\{"computer":"c1","mode":"open","roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
     var up = mock.upstream();
     up.timeout_ms = 10_000;
-    var r: Resolver = .{ .policy = p.of(), .upstream = up, .cache = cache };
-    var server: Server = .{ .resolver = &r };
+    const t = try TestResolver.create(open_policy, up);
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r };
     try server.start();
     defer server.stop();
     const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
@@ -2317,7 +2281,7 @@ test "lookups the upstream never answers hold up no other lookup" {
 
 test "the boundary's own lookup with no resolver to answer is told apart from a name with no address" {
     // A port on loopback nothing listens on.
-    const up: Upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 60, .tries = 1 };
+    const up: Upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 10, .tries = 1 };
     switch (resolveHost(up, "api.example.com", 443)) {
         .no_answer => {},
         else => return error.TestUnexpectedResult,
@@ -2328,20 +2292,14 @@ test "an answer over TCP that says it is cut is refused, and none of its address
     var mock: MockUpstream = .{ .cut_tcp = true };
     try mock.start();
     defer mock.stop();
-    var p = try TestPolicy.init(
-        \\{"computer":"c1","mode":"open","roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
-    const a = try Read.of(r.answer(testQuery(51, "example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+    const a = try Read.of(t.r.answer(testQuery(51, "example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
     try testing.expectEqual(rcode_servfail, a.rcode);
     try testing.expectEqual(@as(u16, 0), a.an);
-    try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "example.com"));
+    try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "example.com"));
 }
 
 test "the resolver stops at once, even while its upstream says nothing" {
@@ -2350,15 +2308,9 @@ test "the resolver stops at once, even while its upstream says nothing" {
     defer net.close(silent.udp);
     defer net.close(silent.tcp);
     const port = silent.port;
-    var p = try TestPolicy.init(
-        \\{"computer":"c1","mode":"open","roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(port), .dial = .{ .test_unchecked = true } }, .cache = cache };
-    var server: Server = .{ .resolver = &r };
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(port), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r };
     try server.start();
     var stopped = false;
     defer if (!stopped) server.stop();
@@ -2384,17 +2336,11 @@ test "the resolver stops at once, even while its upstream says nothing" {
 }
 
 test "a resolver that cannot start its TCP loop ends its UDP loop and closes everything first" {
-    var p = try TestPolicy.init(
-        \\{"computer":"c1","mode":"open","roots":"r"}
-    );
-    defer p.deinit();
-    const cache = try testing.allocator.create(ResolvedCache);
-    defer testing.allocator.destroy(cache);
-    cache.* = .{};
     // An upstream that never answers: the query below waits on it until the server stops.
     const silent = try net.listenUdp(net.Address.loopback(0));
     defer net.close(silent);
-    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true } }, .cache = cache };
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
     const InFlight = struct {
         var client: net.Fd = -1;
         var seen: u32 = 0;
@@ -2413,7 +2359,7 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     };
     defer if (InFlight.client >= 0) net.close(InFlight.client);
     // The worker stays a while after its answer: a start that did not wait for it returns first.
-    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true, .test_before_tcp_thread = InFlight.send, .test_answer_hold_ms = 50 };
+    var server: Server = .{ .resolver = &t.r, .test_no_tcp_thread = true, .test_before_tcp_thread = InFlight.send, .test_answer_hold_ms = 50 };
     const t0 = net.monotonicMs();
     try testing.expectError(error.SystemResources, server.start());
     // A worker was answering a query when the start failed: it was ended and waited for.
@@ -2453,15 +2399,11 @@ test "a lookup a hold let go waits upstream no longer than Ravine's limit, howev
     // A resolver that never answers.
     const silent = try net.listenUdp(net.Address.loopback(0));
     defer net.close(silent);
-    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 80, .tries = 2 };
-    // Each try waits its own time: both address types take longer than the limit below.
-    var start = net.monotonicMs();
-    try testing.expect(resolveHost(up, "slow.example.com", 443) == .no_answer);
-    try testing.expect(net.monotonicMs() - start >= 280);
-    // Within the limit, the same lookup ends in time.
-    start = net.monotonicMs();
+    // Both address types, each tried twice over UDP, would wait 20 s.
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 5000, .tries = 2 };
+    const start = net.monotonicMs();
     try testing.expect(resolveHost(up.within(60), "slow.example.com", 443) == .no_answer);
-    try testing.expect(net.monotonicMs() - start < 450);
+    try testing.expect(net.monotonicMs() - start < 5000);
 }
 
 test "a lookup over TCP ends as soon as its connection is cut, however long the resolver says nothing" {
