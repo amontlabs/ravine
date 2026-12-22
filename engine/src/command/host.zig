@@ -307,8 +307,10 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
             try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
             continue;
         };
+        // A want of memory is said alone, not after half a line.
+        const seen = try res.engine;
         try w.print("{s}: ssh answers ({f} {f}). ", .{ h.name, safeText(uname.os() orelse "unknown"), safeText(uname.arch() orelse "unknown") });
-        switch (try res.engine) {
+        switch (seen) {
             .ok => |e| {
                 try w.print("Its engine answers: protocol {d}, {d} computer{s}.\n", .{ e.version, e.computers, if (e.computers == 1) "" else "s" });
                 if (res.seen_ns != null) answered += 1;
