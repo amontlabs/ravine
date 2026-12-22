@@ -636,7 +636,7 @@ pub const Link = struct {
 
     fn onKernelRecord(ctx: *anyopaque, r: *const ring_drain.Record) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
-        {
+        line: {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.kernel_ring)];
@@ -644,7 +644,12 @@ pub const Link = struct {
             s.skip(@as(u64, r.gap_before) + @intFromBool(r.gap_more) + r.passed_over_before);
             // A record reserved before a restore or a fork belongs to the count before it.
             if (r.stale) return;
-            const m = kernelLine(l.fields_buf, r) orelse return;
+            if (kernelKind(r) == null) return;
+            const m = kernelLine(l.fields_buf, r) orelse {
+                // Its fields do not fit a line: the record says one is missing.
+                s.skip(1);
+                break :line;
+            };
             // A process's life keeps room a flood of file and network reports cannot take.
             const class: Numbered.Class = switch (r.ring) {
                 .proc => .kept,
@@ -1254,19 +1259,26 @@ fn writeDiskGap(jw: *std.json.Stringify, g: observer.Gap) std.Io.Writer.Error!vo
 
 /// A record of the report rings as a line: `process` for a process's life and a touch of one
 /// process by another, `file` for what a process did to a file, `connection` for what it sent
-/// on the network. Null for a record that says none of these (a cgroup, a raw socket, a piece).
+/// on the network. Null for a record that says none of these (`kernelKind`), or whose fields do
+/// not fit `out`.
 pub fn kernelLine(out: []u8, r: *const ring_drain.Record) ?Mapped {
-    const kind: []const u8 = switch (r.kind) {
-        .fork, .exec, .exit, .ptrace, .memwrite => "process",
-        .create, .link, .unlink, .rename, .rename_over, .tmpfile, .setattr, .write, .mmap_write, .mmap_shared, .sync, .blkwrite => "file",
-        .connect, .tcp_syn, .udp_send, .egress => "connection",
-        .cgroup, .rawsock, .piece => return null,
-        _ => return null,
-    };
+    const kind = kernelKind(r) orelse return null;
     var w: std.Io.Writer = .fixed(out);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeKernel(&jw, kind, r) catch return null;
     return .{ .kind = kind, .fields = w.buffered() };
+}
+
+/// The kind of line a record of the report rings makes; null when it makes none (a cgroup, a raw
+/// socket, a piece).
+fn kernelKind(r: *const ring_drain.Record) ?[]const u8 {
+    return switch (r.kind) {
+        .fork, .exec, .exit, .ptrace, .memwrite => "process",
+        .create, .link, .unlink, .rename, .rename_over, .tmpfile, .setattr, .write, .mmap_write, .mmap_shared, .sync, .blkwrite => "file",
+        .connect, .tcp_syn, .udp_send, .egress => "connection",
+        .cgroup, .rawsock, .piece => null,
+        _ => null,
+    };
 }
 
 fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.Record) std.Io.Writer.Error!void {
@@ -1653,6 +1665,24 @@ test "the kernel's records read as process, file and connection reports" {
     try testing.expect(std.mem.indexOf(u8, m.fields, "\"dst\":\"127.0.0.1\",\"dport\":443") != null);
     r.kind = .cgroup;
     try testing.expect(kernelLine(&out, &r) == null);
+}
+
+test "a kernel record too long for a line is a gap, never a line lost unsaid" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{});
+    defer link.destroy();
+    const tap = link.kernelTap();
+    // Each byte takes six in the line: 3,000 of them pass the longest one.
+    const args: [3000]u8 = @splat(1);
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = &args, .text_whole = true, .passed_over_before = 0 };
+    tap.record(tap.ctx, &r);
+    var k = link.snapshot(.kernel_ring);
+    try testing.expectEqual(@as(u64, 2), k.next_n);
+    try testing.expectEqual(@as(u64, 1), k.dropped);
+    // One that says nothing for the record takes no number.
+    r.kind = .cgroup;
+    tap.record(tap.ctx, &r);
+    k = link.snapshot(.kernel_ring);
+    try testing.expectEqual(@as(u64, 2), k.next_n);
 }
 
 test "a name that is not UTF-8 is still a name, each byte that is no character written as U+FFFD" {
