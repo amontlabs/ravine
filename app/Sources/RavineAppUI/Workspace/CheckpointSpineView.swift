@@ -166,10 +166,7 @@ struct CheckpointSpineView: View {
     private func runVerify() {
         guard store.recordVerifyByComputer[computer.id]?.isLoading != true else { return }
         let id = computer.id
-        Task {
-            await store.verifyRecord(computer: id)
-            await store.loadRecordHead(computer: id)
-        }
+        Task { await store.checkRecord(computer: id) }
     }
 
     private func resetReceiptTransfer() {
@@ -1286,8 +1283,8 @@ private struct SpineMorePopover: View {
     private var verifyRow: some View {
         let verify = store.recordVerifyByComputer[computer.id]
         let feed = store.feed(computer.id)
-        let failure = feed.verifyFailure
-        let head = store.recordHeadByComputer[computer.id]?.value
+        let status = RecordVerifyStatus.of(
+            verify, head: store.recordHeadByComputer[computer.id]?.value, pin: feed.verifyFailure)
 
         if verify?.isLoading == true {
             HStack(spacing: 9) {
@@ -1300,27 +1297,16 @@ private struct SpineMorePopover: View {
             }
             .padding(.horizontal, 9)
             .frame(minHeight: DesignTokens.Layout.rowHeight)
-        } else if let failure {
-            let title = failure.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? failure.message
-            MachinedMenuRow(
-                title: title, symbol: "xmark",
-                shortcut: failure.seq != nil ? "Show" : nil,
-                tone: .bad
-            ) {
-                if let seq = failure.seq {
+        } else if case .failed(let text, let seq)? = status {
+            MachinedMenuRow(title: text, symbol: "xmark", shortcut: seq != nil ? "Show" : nil, tone: .bad) {
+                if let seq {
                     onShowVerifyFailure(seq)
                 } else {
                     onVerify()
                 }
             }
-        } else if let result = verify?.value, result.ok {
-            let headPrefix = head.map { "\($0.hash.prefix(8))…" }
-            MachinedMenuRow(
-                title: "Intact · \(WorkbenchFormat.number(result.checkedLines)) lines",
-                symbol: "checkmark",
-                shortcut: headPrefix,
-                tone: .ok
-            ) {
+        } else if case .intact(let text, let head)? = status {
+            MachinedMenuRow(title: text, symbol: "checkmark", shortcut: head, tone: .ok) {
                 onVerify()
             }
         } else {

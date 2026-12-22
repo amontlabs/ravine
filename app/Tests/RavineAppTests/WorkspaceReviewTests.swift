@@ -28,55 +28,34 @@ import Testing
         Wire.decode(RecordHead.self, ["seq": seq, "hash": String(repeating: "ab", count: 32), "time_ns": 1])
     }
 
-    /// A check that failed to answer is said over the older answer its state still holds.
+    /// A check that could not be made is never read as one that found the record whole, even over the
+    /// older answer its state still holds.
     @Test func aFailedRecheckIsNotShownAsIntact() {
         let error = RavineError.decodingFailed("log_damaged")
         let state = LoadState(answer: .failed(error, kept: Self.verify(ok: true, lines: 12)))
-        #expect(RecordVerifyStatus.of(state, head: Self.head(12)) == .unreadable(text: error.userMessage, help: RecordVerifyStatus.unreadableHelp))
+        #expect(RecordVerifyStatus.of(state, head: Self.head(12), pin: nil) == nil)
+        let pin = VerifyPin(seq: nil, message: error.userMessage, checkedLines: nil)
+        #expect(RecordVerifyStatus.of(state, head: Self.head(12), pin: pin) == .failed(text: error.userMessage, seq: nil))
+        let strip = ShellHealthStrip.verifyText(pin)
+        #expect(strip.lead == "Verify failed." && strip.why == error.userMessage, "the strip says why as the menu does")
     }
 
-    /// A check that gave no answer says the engine's message under the row and keeps its
-    /// tooltip to six words, however long that message is.
-    @Test func aCheckWithoutAnAnswerKeepsItsTooltipShort() {
-        let long = String(repeating: "the engine said something long ", count: 8)
-        let unsupported = LoadState<RecordVerify>(answer: .unsupported(reason: long))
-        let failed = LoadState<RecordVerify>(answer: .failed(RavineError.decodingFailed(long), kept: nil))
-        for state in [unsupported, failed] {
-            switch RecordVerifyStatus.of(state, head: nil) {
-            case .unsupported(let text, let help)?, .unreadable(let text, let help)?:
-                #expect(text.count > help.count, "the full message stays on the line")
-                #expect(help.split(separator: " ").count <= 6, "\(help)")
-            default:
-                Issue.record("no status for \(state)")
-            }
-        }
-    }
-
+    /// The head is read after the check, so a computer that writes in between has another one.
     @Test func theHeadIsNamedOnlyWhenTheCheckEndedAtIt() {
         let intact = LoadState(value: Self.verify(ok: true, lines: 12))
-        guard case .intact(let text, let help)? = RecordVerifyStatus.of(intact, head: Self.head(12)) else {
-            Issue.record("not intact")
-            return
-        }
-        #expect(text == "Intact · 12 lines")
-        #expect(help.contains("abababab"))
-        guard case .intact(_, let other)? = RecordVerifyStatus.of(intact, head: Self.head(13)) else {
-            Issue.record("not intact")
-            return
-        }
-        #expect(!other.contains("abab"), "a head read apart from the check is not its head")
-        for status in [RecordVerifyStatus.of(intact, head: Self.head(12)), RecordVerifyStatus.of(intact, head: nil)] {
-            if case .intact(_, let help)? = status { #expect(help.split(separator: " ").count <= 6, "\(help)") }
-        }
+        #expect(RecordVerifyStatus.of(intact, head: Self.head(12), pin: nil) == .intact(text: "Intact · 12 lines", head: "abababab…"))
+        #expect(RecordVerifyStatus.of(intact, head: Self.head(13), pin: nil) == .intact(text: "Intact · 12 lines", head: nil))
+        #expect(RecordVerifyStatus.of(LoadState(value: Self.verify(ok: true, lines: 1)), head: nil, pin: nil)
+            == .intact(text: "Intact · 1 line", head: nil))
     }
 
-    @Test func aFailedCheckIsWordedOneWay() {
-        let atSeven = LoadState(value: Self.verify(ok: false, lines: 12, bad: 7))
-        #expect(RecordVerifyStatus.of(atSeven, head: nil) == .failed(text: "Failed at seq 7", help: "Chain of hashes broken"))
-        #expect(RecordVerifyStatus.of(nil, head: nil) == nil)
-        var loading = LoadState<RecordVerify>()
-        _ = loading.ask(full: false) { ReadNumber(value: 1) }
-        #expect(RecordVerifyStatus.of(loading, head: nil) == nil)
+    @Test func aFailedCheckNamesItsLine() {
+        let state = LoadState(value: Self.verify(ok: false, lines: 1_200, bad: 1_007))
+        let pin = VerifyPin(seq: 1_007, message: "", checkedLines: 1_200)
+        #expect(RecordVerifyStatus.of(state, head: nil, pin: pin) == .failed(text: "Failed at line \(WorkbenchFormat.number(1_007))", seq: 1_007))
+        let strip = ShellHealthStrip.verifyText(pin)
+        #expect(strip.lead == "Verify failed at line \(WorkbenchFormat.number(1_007))" && strip.why == nil)
+        #expect(RecordVerifyStatus.of(nil, head: nil, pin: nil) == nil)
     }
 
     // MARK: Record rows

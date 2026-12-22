@@ -859,7 +859,7 @@ private struct ConfirmationActionButton: View {
 
 /// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome
 /// unknown, and failed record verification on the active computer.
-private struct ShellHealthStrip: View {
+struct ShellHealthStrip: View {
     let store: RavineStore
     let shell: ShellState
 
@@ -887,7 +887,7 @@ private struct ShellHealthStrip: View {
         }
 
         if let activeId = store.activeComputerId, let pin = store.feed(activeId).verifyFailure {
-            rows.append(.verifyFailed(computer: activeId, seq: pin.seq))
+            rows.append(.verifyFailed(computer: activeId, pin))
         }
 
         return rows
@@ -958,16 +958,16 @@ private struct ShellHealthStrip: View {
                 EmptyView()
             }
 
-        case .verifyFailed(let computer, let seq):
+        case .verifyFailed(let computer, let pin):
             HealthStripRow(tone: .bad) {
                 Circle().fill(palette.carmine).frame(width: 7, height: 7)
             } message: {
-                let heading = seq.map { "Verify failed at line \(WorkbenchFormat.number($0))" } ?? "Verify failed"
-                Text(heading)
-                    .fontWeight(.semibold)
+                let says = Self.verifyText(pin)
+                let lead = Text(says.lead).fontWeight(.semibold)
+                Text("\(lead)\(says.why.map { " \($0)" } ?? "")")
                     .foregroundStyle(palette.ink)
             } trailing: {
-                if let seq {
+                if let seq = pin.seq {
                     Button("Show") {
                         shell.requestRecordNavigation(computer: computer, action: .jump(seq))
                         store.selectLens(.record, computer: computer)
@@ -976,6 +976,13 @@ private struct ShellHealthStrip: View {
                 }
             }
         }
+    }
+
+    /// What the row of a check says: the line it failed at, or why there is none, which is also why a
+    /// check that could not be made has no answer.
+    static func verifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        guard let seq = pin.seq else { return ("Verify failed.", pin.message) }
+        return ("Verify failed at line \(WorkbenchFormat.number(seq))", nil)
     }
 
     static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
@@ -994,7 +1001,7 @@ private enum HealthRowModel: Equatable, Identifiable {
     case syncing(String)
     case recorderStopped(lastSeq: UInt64?)
     case outcomeUnknown(String)
-    case verifyFailed(computer: UInt64, seq: UInt64?)
+    case verifyFailed(computer: UInt64, VerifyPin)
 
     var id: String {
         switch self {

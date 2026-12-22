@@ -976,39 +976,24 @@ private struct LensTabButton: View {
     }
 }
 
-/// What the last check of a record's chain of hashes says, as the workspace words it.
+/// What the last check of a record's chain of hashes says, as the More menu words it.
 enum RecordVerifyStatus: Equatable {
-    case intact(text: String, help: String)
-    case failed(text: String, help: String)
-    /// The engine's reason is the text; the tooltip stays a short summary.
-    case unsupported(text: String, help: String)
-    case unreadable(text: String, help: String)
+    /// `head` is how the hash of the last line begins, when the check ended at that line.
+    case intact(text: String, head: String?)
+    /// The line it failed at, or why there is none: also why a check could not be made.
+    case failed(text: String, seq: UInt64?)
 
-    /// Tooltips of a check that did not give an answer.
-    static let unsupportedHelp = "This engine cannot verify records"
-    static let unreadableHelp = "The record could not be checked"
-
-    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?) -> RecordVerifyStatus? {
-        guard let verify else { return nil }
-        if let error = verify.error { return .unreadable(text: error.userMessage, help: unreadableHelp) }
-        if let reason = verify.unsupportedReason { return .unsupported(text: reason, help: unsupportedHelp) }
-        guard let result = verify.value else { return nil }
-        if result.ok {
-            let text = result.checkedLines == 1 ? "Intact · 1 line" : "Intact · \(result.checkedLines.formatted()) lines"
-            let help = head.flatMap { $0.seq == result.checkedLines ? "Chain intact, head \($0.hash.prefix(12))…" : nil }
-                ?? "Chain of hashes intact"
-            return .intact(text: text, help: help)
+    /// Nil for a record not checked, and while its first check runs.
+    static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?, pin: VerifyPin?) -> RecordVerifyStatus? {
+        if let pin {
+            return .failed(text: pin.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? pin.message, seq: pin.seq)
         }
-        return .failed(text: failureText(result), help: "Chain of hashes broken")
-    }
-
-    /// What a failed check says, in the menu and in the recorder alike.
-    static func failureText(_ result: RecordVerify) -> String {
-        result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Record failed verification"
+        guard verify?.error == nil, let result = verify?.value, result.ok else { return nil }
+        let lines = "\(WorkbenchFormat.number(result.checkedLines)) \(result.checkedLines == 1 ? "line" : "lines")"
+        // The head is read after the check: lines written in between make it another line's.
+        return .intact(text: "Intact · \(lines)", head: head.flatMap { $0.seq == result.checkedLines ? "\($0.hash.prefix(8))…" : nil })
     }
 }
-
-
 
 // MARK: - The span a lens shows
 

@@ -534,7 +534,7 @@ struct JumpToPalette: View {
                 isDisabled: !live
             ) {
                 shell.close(.jumpTo)
-                Task { await store.verifyRecord(computer: id) }
+                Task { await store.checkRecord(computer: id) }
             })
             out += actions(on: computer, live: live)
         }
