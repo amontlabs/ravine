@@ -463,6 +463,9 @@ pub const Shared = struct {
     /// Tests only: called once a connection reached its host again, before anything is sent on
     /// it, so a test acts in that window.
     test_reconnected: ?TestHook = null,
+    /// Tests only: called once the whole hello of a connection came, before the clock is read
+    /// again.
+    test_hello_came: ?TestHook = null,
     /// Tests only: called once a connection a hold let go has its address, before it is decided
     /// again and forwarded.
     test_resolved: ?TestHook = null,
@@ -1161,7 +1164,12 @@ const Connection = struct {
         while (true) {
             const got = try peeker.more(&self.hello_buf);
             const len = try clienthello.recordLength(got) orelse continue;
-            if (got.len >= len) return clienthello.parse(got[0..len]);
+            if (got.len < len) continue;
+            if (builtin.is_test) if (self.shared.test_hello_came) |hook| hook.f(hook.ctx);
+            // Past the deadline a hello is refused though it is whole: nothing is decided or
+            // dialed for it.
+            _ = try net.leftMs(peeker.deadline);
+            return clienthello.parse(got[0..len]);
         }
     }
 
@@ -6815,6 +6823,45 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
     th.join();
     if (wr.err) |e| return e;
     try testing.expectEqualSlices(u8, expected.items, got.items);
+}
+
+test "a hello whose last byte came as the deadline passed is refused, and nothing is decided on it" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts.handshake_ms = 300;
+    // The clock passes the deadline between the last look at the socket and the next step.
+    const Late = struct {
+        called: bool = false,
+        ms: i32,
+        fn f(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            const until = net.deadlineIn(self.ms);
+            while (net.monotonicMs() < until) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
+        }
+    };
+    var late: Late = .{ .ms = h.shared.timeouts.handshake_ms };
+    h.shared.test_hello_came = .{ .ctx = &late, .f = Late.f };
+    var pair: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer net.close(pair[1]);
+    try net.setNonBlocking(pair[0]);
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    // A host not on the list: decided on, it would be refused for that instead.
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "other.example.com" });
+    try testing.expectEqual(@as(isize, @intCast(hello.items.len)), c.write(pair[1], hello.items.ptr, hello.items.len));
+
+    var conn: Connection = .{ .shared = h.shared, .id = 1, .client = .{ .fd = pair[0] }, .asked = null, .named = null, .port = 443 };
+    conn.run();
+    conn.leave();
+    try testing.expect(late.called);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-hello-in-time\"") != null);
 }
 
 test "partial ClientHello followed by peer FIN exits immediately as closed-before-hello" {
