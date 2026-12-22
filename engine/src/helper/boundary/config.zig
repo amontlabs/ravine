@@ -197,8 +197,41 @@ fn parsePlace(text: []const u8) Error!swap.Place {
     return error.BadPlace;
 }
 
+/// Wipes every block before it goes back to `inner`. A text that stops being a configuration
+/// part-way leaves the values read so far in blocks nothing points at.
+const Wiping = struct {
+    inner: std.mem.Allocator,
+
+    fn allocator(w: *Wiping) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        return w.inner.rawAlloc(n, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) bool {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        if (n < mem.len) std.crypto.secureZero(u8, mem[n..]);
+        return w.inner.rawResize(mem, alignment, n, ra);
+    }
+
+    /// Moves nothing itself: a block the inner allocator moved would be freed unwiped.
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, mem, alignment, n, ra)) mem.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, mem);
+        w.inner.rawFree(mem, alignment, ra);
+    }
+};
+
 pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    var wiping: Wiping = .{ .inner = gpa };
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
     errdefer arena.deinit();
     const a = arena.allocator();
     // Every string copied: a value never stays in the caller's text, which the caller wipes.
@@ -206,7 +239,6 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadConfig,
     };
-    errdefer for (file.secrets) |s| std.crypto.secureZero(u8, @constCast(s.value));
     const resolve = try a.alloc(Resolve, file.resolve.len);
     for (file.resolve, resolve) |r, *out| {
         out.* = .{ .host = r.host, .address = net.Address.parse(r.address) orelse return error.BadAddress };
@@ -253,6 +285,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
     // Everything is allocated before the arena is handed over: an allocation after would grow
     // the copy left behind, and what it took would never be freed.
     const roots = try a.dupeSentinel(u8, file.roots, 0);
+    // `wiping` ends with this call; the blocks are the inner allocator's own, and `deinit` wipes
+    // the values it can now reach.
+    arena.child_allocator = gpa;
     return .{
         .arena = arena,
         .computer = file.computer,
@@ -387,37 +422,53 @@ test "a configuration carries its services and its service rules, and refuses on
     ));
 }
 
-test "config.parse wipes secret values on validation error before freeing" {
-    const Spy = struct {
-        inner: std.mem.Allocator,
-        secret: []const u8,
-        leaked: bool = false,
+/// Tells when a block is freed with the secret still in it.
+const Spy = struct {
+    inner: std.mem.Allocator,
+    secret: []const u8,
+    leaked: bool = false,
 
-        fn allocator(s: *@This()) std.mem.Allocator {
-            return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-        }
-        fn alloc(ctx: *anyopaque, n: usize, align_val: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            return s.inner.rawAlloc(n, align_val, ra);
-        }
-        fn resize(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) bool {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            return s.inner.rawResize(mem, align_val, n, ra);
-        }
-        fn remap(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            return s.inner.rawRemap(mem, align_val, n, ra);
-        }
-        fn free(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, ra: usize) void {
-            const s: *@This() = @ptrCast(@alignCast(ctx));
-            if (std.mem.find(u8, mem, s.secret) != null) s.leaked = true;
-            s.inner.rawFree(mem, align_val, ra);
-        }
-    };
+    fn allocator(s: *@This()) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, n: usize, align_val: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *@This() = @ptrCast(@alignCast(ctx));
+        return s.inner.rawAlloc(n, align_val, ra);
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) bool {
+        const s: *@This() = @ptrCast(@alignCast(ctx));
+        return s.inner.rawResize(mem, align_val, n, ra);
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const s: *@This() = @ptrCast(@alignCast(ctx));
+        return s.inner.rawRemap(mem, align_val, n, ra);
+    }
+    fn free(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, ra: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, mem, s.secret) != null) s.leaked = true;
+        s.inner.rawFree(mem, align_val, ra);
+    }
+};
+
+test "config.parse wipes secret values on validation error before freeing" {
     var spy: Spy = .{ .inner = std.testing.allocator, .secret = "VAL-secret-wiped-on-err-123456" };
     // Invalid place triggers error.BadPlace after JSON parsing copied the secret value into the arena.
     try std.testing.expectError(error.BadPlace, parse(spy.allocator(),
         \\{"computer":"c1","roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-secret-wiped-on-err-123456","hosts":["a.example"],"places":["unknown:place"]}]}
     ));
     try std.testing.expect(!spy.leaked);
+}
+
+test "a configuration that is not one leaves no secret's value in the memory it frees" {
+    var spy: Spy = .{ .inner = std.testing.allocator, .secret = "VAL-secret-wiped-on-err-123456" };
+    // The value is read before the key the configuration does not know, and before the text ends.
+    for ([_][]const u8{
+        \\{"computer":"c1","roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-secret-wiped-on-err-123456","hosts":["a.example"]}],"later":1}
+        ,
+        \\{"computer":"c1","roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-secret-wiped-on-err-123456"
+        ,
+    }) |bad| {
+        try std.testing.expectError(error.BadConfig, parse(spy.allocator(), bad));
+        try std.testing.expect(!spy.leaked);
+    }
 }

@@ -37,6 +37,7 @@ const escaped = @import("escaped.zig");
 const hold = @import("hold.zig");
 const refusal = @import("refusal.zig");
 const rules = @import("rules.zig");
+const host_names = @import("names.zig");
 const placeholders = @import("placeholders.zig");
 
 /// Limits on each phase of a connection, in milliseconds on the monotonic clock.
@@ -48,6 +49,9 @@ pub const Timeouts = struct {
     request_head_ms: i32 = 15_000,
     /// Total time for the host to finish sending its reply head after the request is sent.
     response_header_ms: i32 = 300_000,
+    /// How long the program may take to send the body of a request read whole before it is sent,
+    /// while the computer's connections keep more than half of what they may (`Shared.kept_max`).
+    slow_body_ms: i32 = 30_000,
     /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
     idle_ms: i32 = 120_000,
 };
@@ -58,14 +62,57 @@ const request_decode_max = 256 * 1024 * 1024;
 const reply_decode_max = 1024 * 1024 * 1024;
 /// How much of a compressed reply may be held while its end could start a value.
 const held_max = 1024 * 1024;
-/// What a reply held whole may decode to. Past it the reply goes through the streaming guard,
-/// which decodes into 64 KiB at a time: a few kilobytes held whole must not cost gigabytes.
+/// What a reply held whole may decode to for a value in it to be replaced. Past it the reply is
+/// cut.
 const held_decode_max = 16 * 1024 * 1024;
 /// What a limited computer's request to a model host may hold, read whole before it is sent.
 const request_hold_max = 32 * 1024 * 1024;
 /// Bounds for in-place `permessage-deflate` WebSocket message decoding (`ending-the-encrypted-connection-v2`).
 const ws_decode_max = 16 * 1024 * 1024;
+/// How much of a WebSocket may wait: of a compressed message until it is searched, and of what came
+/// as it is behind the bytes a value could start in.
 const ws_hold_max = 4 * 1024 * 1024;
+
+/// What a computer's connections may keep at once of what they hold back before it goes on:
+/// requests read whole before they are sent, compressed replies and WebSocket messages searched
+/// before they are forwarded. It fits eight requests of the largest kind a provider takes, 32 MB,
+/// at the same moment, or over a hundred of the size of a full context.
+const kept_max_default = 256 * 1024 * 1024;
+
+/// What one connection counts against `Shared.kept_max`.
+const Share = struct {
+    shared: ?*Shared,
+    n: usize = 0,
+
+    /// Counts `n` more bytes. False, counting nothing, when they do not fit.
+    fn add(s: *Share, n: usize) bool {
+        if (n == 0) return true;
+        const shared = s.shared orelse return true;
+        // Never counted before it is known to fit: another connection would find room taken that
+        // nothing holds.
+        var kept = shared.kept.load(.monotonic);
+        while (n <= shared.kept_max -| kept) {
+            kept = shared.kept.cmpxchgWeak(kept, kept + n, .monotonic, .monotonic) orelse {
+                s.n += n;
+                return true;
+            };
+        }
+        return false;
+    }
+
+    /// Counts `n` bytes in all, whatever was counted before.
+    fn set(s: *Share, n: usize) bool {
+        if (n > s.n) return s.add(n - s.n);
+        const shared = s.shared orelse return true;
+        _ = shared.kept.fetchSub(s.n - n, .release);
+        s.n = n;
+        return true;
+    }
+
+    fn drop(s: *Share) void {
+        std.debug.assert(s.set(0));
+    }
+};
 
 const HostSet = struct {
     host: []const u8,
@@ -376,11 +423,8 @@ pub const Policies = struct {
         self.older = first_list;
         self.older_len = n_first;
         // Every held request is decided again by the new rules, and every answer that waited
-        // for this rule version applied (`AnswerVersionFence`). One the table could not write
-        // down stays waiting, and is sent again by the engine.
-        if (self.holds) |h| h.applyVersion(next.cfg.rule_version) catch |err| switch (err) {
-            error.Full, error.LogFailed => {},
-        };
+        // for this rule version applied (`AnswerVersionFence`).
+        if (self.holds) |h| h.applyVersion(next.cfg.rule_version);
         // Connections cut by `next` may still write lines while they end: searched with the
         // values they hold.
         self.lingering.appendAssumeCapacity(before);
@@ -477,6 +521,9 @@ pub const Shared = struct {
     /// past it a body is not read whole, and only a rule that names no field lets it go on.
     service_bodies: std.atomic.Value(usize) = .init(0),
     service_bodies_max: usize = 64 * 1024 * 1024,
+    /// What the computer's connections keep now, and may at most.
+    kept: std.atomic.Value(usize) = .init(0),
+    kept_max: usize = kept_max_default,
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
     /// The placeholder addresses Ravine's resolver gave names not on the list.
@@ -568,7 +615,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
@@ -606,6 +653,11 @@ pub const Shared = struct {
     fn endedHook(ctx: *anyopaque, fp: *const hold.Fingerprint, why: hold.Ended) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         if (self.hold_events) |e| e.ended(e.ctx, fp.key, why);
+    }
+
+    fn letGoHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        self.record.write("\"kind\":\"yes-not-kept\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
     }
 
     fn decideHook(ctx: *anyopaque, fp: *const hold.Fingerprint) ?hold.Action {
@@ -956,9 +1008,13 @@ pub const HandoffListener = struct {
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
     path_buf: [net.unix_path_max]u8 = undefined,
     path_len: usize = 0,
+    /// Tests only: how many times the loop took no connection from a socket that had one.
+    test_failed_accepts: std.atomic.Value(u32) = .init(0),
 
     pub const max_workers = 1024;
     const poll_ms = 100;
+    /// How long the loop waits after a connection it could not take.
+    const accept_pause_ms = 50;
 
     pub const Options = struct {
         /// Connections served at once; past it one is closed as soon as it is taken.
@@ -966,6 +1022,8 @@ pub const HandoffListener = struct {
         /// What serves each connection: the network stack's handoffs, or another channel of the
         /// computer's that is served the same way, such as a service's (`service.zig`).
         serve: Serve = serveHandoff,
+        /// Tests only: called before the loop starts.
+        test_before_thread: ?*const fn (l: *HandoffListener) void = null,
     };
 
     /// Serves one connection taken on the socket, every wait of which ends once `cancel` is
@@ -985,6 +1043,7 @@ pub const HandoffListener = struct {
         l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
+        if (builtin.is_test) if (options.test_before_thread) |hook| hook(l);
         // The pipe is closed by the `errdefer` above, once.
         l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
             l.listener.close(l.socketPath());
@@ -1017,7 +1076,16 @@ pub const HandoffListener = struct {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            const fd = net.accept(l.listener.fd) orelse continue;
+            const fd = net.accept(l.listener.fd) orelse {
+                if (builtin.is_test) _ = l.test_failed_accepts.fetchAdd(1, .acq_rel);
+                // With no descriptor left, Linux keeps the connection waiting and the socket
+                // readable: without a pause the loop would take a whole core until one is freed.
+                net.waitOr(-1, true, accept_pause_ms, l.cancel_pipe[0]) catch |err| switch (err) {
+                    error.TimedOut => {},
+                    error.Closed => return,
+                };
+                continue;
+            };
             const slot = l.workers.take(fd, l.limit) orelse {
                 net.close(fd);
                 continue;
@@ -1052,7 +1120,7 @@ const Connection = struct {
     named: ?[]const u8,
     /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
     port: u16,
-    host_buf: [254]u8 = undefined,
+    host_buf: [host_names.name_max]u8 = undefined,
     host: []const u8 = "",
     /// The connection in the registry of its computer's policies.
     entry: policy.Entry = .{},
@@ -1064,6 +1132,13 @@ const Connection = struct {
     dialed: ?net.Address = null,
     /// The record the program's hello came in: the names `peekClientHello` returns lie in it.
     hello_buf: [5 + clienthello.record_max]u8 = undefined,
+    /// How much of `hello_buf` was taken from the socket, and is to be read before what it holds.
+    hello_taken: usize = 0,
+    /// Whether nothing of its host was looked up or reached yet: a read host its computer may reach
+    /// only once you let a request to it go (`reachHost`).
+    unreached: bool = false,
+    /// Whether the program's hello hides a name (ECH), for the record.
+    ech: bool = false,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
 
@@ -1094,6 +1169,7 @@ const Connection = struct {
     }
 
     fn endUpstream(self: *Connection, clean: bool) void {
+        if (self.upstream.fd < 0) return;
         self.registry().detach(&self.entry, upstream_slot);
         self.upstream.end(clean);
     }
@@ -1154,13 +1230,31 @@ const Connection = struct {
         while (true) {
             const got = try peeker.more(&self.hello_buf);
             const len = try clienthello.recordLength(got) orelse continue;
-            if (got.len < len) continue;
+            if (got.len < len) {
+                // More than a socket is sure to hold: it is never there whole to look at, and
+                // what sends it waits for room.
+                if (len > hello_peek_max) return self.takeHello(len, peeker.deadline);
+                continue;
+            }
             if (builtin.is_test) if (self.shared.test_hello_came) |hook| hook.f(hook.ctx);
             // Past the deadline a hello is refused though it is whole: nothing is decided or
             // dialed for it.
             _ = try net.leftMs(peeker.deadline);
             return clienthello.parse(got[0..len]);
         }
+    }
+
+    /// The largest hello left in the socket. A Unix socket of macOS holds 8 KiB.
+    const hello_peek_max = 4096;
+
+    /// Takes the hello, `len` bytes, from the socket as it comes, by `deadline`.
+    fn takeHello(self: *Connection, len: usize, deadline: i64) (net.Error || clienthello.Error)!clienthello.Hello {
+        while (self.hello_taken < len) {
+            const n = try self.client.readUntil(self.hello_buf[self.hello_taken..len], deadline);
+            if (n == 0) return error.Closed;
+            self.hello_taken += n;
+        }
+        return clienthello.parse(self.hello_buf[0..len]);
     }
 
     fn run(self: *Connection) void {
@@ -1179,10 +1273,12 @@ const Connection = struct {
         const hello = self.peekClientHello(allow_plain_tcp) orelse return;
 
         const name = hello.server_name orelse "";
-        const valid_name = !hello.name_is_address and mint.isHostName(name);
-        if (valid_name) self.host = std.ascii.lowerString(&self.host_buf, name);
+        const seen: ?[]const u8 = if (hello.name_is_address) null else host_names.asRulesSee(name, &self.host_buf);
+        const valid_name = seen != null;
+        if (seen) |host| self.host = host;
+        self.ech = hello.has_ech;
         if (self.named) |n| {
-            if (!valid_name or !std.ascii.eqlIgnoreCase(n, self.host)) {
+            if (!valid_name or !host_names.same(n, self.host)) {
                 self.refuse("name-differs-from-proxy-request", clienthello.alert_access_denied, &hello);
                 return;
             }
@@ -1212,11 +1308,26 @@ const Connection = struct {
         }
         var cfg = &applied.cfg;
 
+        // A read host is held by its first request, which your ask then shows, not by a connection
+        // that says nothing of it: the program's TLS ends here, and nothing of the host is looked
+        // up or reached before a request is let go.
+        switch (decision) {
+            .hold => |after| switch (after) {
+                .read => {
+                    if (!self.givenAddress(&hello)) return;
+                    self.unreached = true;
+                    return self.endTls(applied, &hello);
+                },
+                .pass => {},
+            },
+            .refuse, .pass, .read => {},
+        }
+
         // A held connection waits here for your answer, before anything of it goes anywhere
         // (`held-requests-and-asks`): no address is looked up upstream, no byte is sent.
         var yes: ?hold.Yes = null;
         const then: policy.Decision = switch (decision) {
-            .hold => |after| then: {
+            .hold => then: {
                 const released = self.holdConnection(&hello) orelse return;
                 yes = released;
                 if (released == null) {
@@ -1238,10 +1349,7 @@ const Connection = struct {
                         },
                     };
                 }
-                break :then switch (after) {
-                    .pass => .pass,
-                    .read => .read,
-                };
+                break :then .pass;
             },
             .refuse, .pass, .read => decision,
         };
@@ -1263,9 +1371,7 @@ const Connection = struct {
             var rule_text: policy.RuleText = undefined;
             const now = self.registry().verdict(.{ .host = self.host }, false, &rule_text);
             if (now.v.denies() and !self.listedOrAllowed(now.v)) {
-                _ = self.shared.holds.spend(y) catch |err| switch (err) {
-                    error.Full, error.LogFailed => false,
-                };
+                self.shared.holds.useUp(y);
                 self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, &hello, now.rule, now.version);
                 return;
             }
@@ -1278,7 +1384,7 @@ const Connection = struct {
                 // nothing through.
                 if (yes) |y| {
                     const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
-                        error.Full, error.LogFailed => {
+                        error.LogFailed => {
                             self.giveBack(yes);
                             self.endUpstream(false);
                             self.refuse("yes-not-written", clienthello.alert_internal_error, &hello);
@@ -1293,7 +1399,7 @@ const Connection = struct {
                 }
                 self.pass(&hello);
             },
-            .read => self.endTls(applied, &hello, yes),
+            .read => self.endTls(applied, &hello),
             .refuse, .hold => {
                 self.endUpstream(false);
                 self.refuse("held", clienthello.alert_access_denied, &hello);
@@ -1327,17 +1433,81 @@ const Connection = struct {
         }
     }
 
+    /// Why a host was not reached, as the record says it, and the TLS alert that says it to a
+    /// program whose TLS did not end here.
+    const Unreached = struct {
+        why: []const u8,
+        alert: u8 = clienthello.alert_internal_error,
+
+        fn ofDial(err: net.DialError) Unreached {
+            return switch (err) {
+                error.Denied => .{ .why = "destination-is-a-private-address", .alert = clienthello.alert_access_denied },
+                error.TunnelDefault => .{ .why = "default-route-is-a-tunnel" },
+                error.NoRoute => .{ .why = "no-default-route" },
+                error.Closed, error.TimedOut => .{ .why = "host-out-of-reach" },
+            };
+        }
+    };
+
+    /// Reaches the host for the first time, once a request to it was let go: looks it up, dials it
+    /// and shakes hands with it, each within its limit. Returns why it could not, or null once it
+    /// is ready.
+    fn reachHost(self: *Connection) ?[]const u8 {
+        const applied = self.applied orelse return "policy-narrowed";
+        const address = applied.cfg.addressOf(self.host) orelse switch (self.find(self.registry().limits().resolve_ms)) {
+            .address => |a| a,
+            .none => |not| return not.why,
+        };
+        self.dialed = address;
+        if (self.shared.dial.checked() and egress.isDeniedIp(address)) return Unreached.ofDial(error.Denied).why;
+        if (builtin.is_test) if (self.shared.test_resolved) |hook| hook.f(hook.ctx);
+        self.upstream.fd = self.dialHost(address) catch |err| return Unreached.ofDial(err).why;
+        self.upstream.cancel = self.cancel;
+        if (!self.registry().attach(&self.entry, upstream_slot, self.upstream.fd)) {
+            self.endUpstream(false);
+            return "policy-narrowed";
+        }
+        const conn = self.startHostTls() catch {
+            self.noteHostHandshake();
+            self.endUpstream(false);
+            return "host-handshake-failed";
+        };
+        self.unreached = false;
+        self.noteEnded(conn);
+        return null;
+    }
+
+    /// Records why the host's TLS handshake failed.
+    fn noteHostHandshake(self: *Connection) void {
+        const failed = self.upstream.conn orelse return;
+        var f: tls.Fail = undefined;
+        tls.stls_failure(failed, &f);
+        var detail: [260]u8 = undefined;
+        var esc_buf: [300]u8 = undefined;
+        self.shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
+            self.id,                                                                 rec.esc(&esc_buf, self.host),                                       tls.whyHostSide(&f),
+            if (f.verify != 0) std.mem.span(tls.stls_verify_text(f.verify)) else "", if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", rec.esc(&detail, f.text()),
+        });
+    }
+
+    /// Records a connection whose TLS ends here on both sides, once both are ready.
+    fn noteEnded(self: *Connection, up_conn: *tls.Conn) void {
+        const client_conn = self.client.conn orelse return;
+        var esc_buf: [300]u8 = undefined;
+        var addr_buf: [64]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
+            self.id,                                     rec.esc(&esc_buf, self.host),               self.dialedText(&addr_buf),              self.ech,
+            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
+        });
+    }
+
     /// Opens the host's side at `address`. When it cannot, gives `yes` back, refuses the
     /// connection and returns false.
     fn connectHost(self: *Connection, address: net.Address, yes: ?hold.Yes, hello: *const clienthello.Hello) bool {
         self.upstream.fd = self.dialHost(address) catch |err| {
             self.giveBack(yes);
-            switch (err) {
-                error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, hello),
-                error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, hello),
-                error.NoRoute => self.refuse("no-default-route", clienthello.alert_internal_error, hello),
-                error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello),
-            }
+            const not = Unreached.ofDial(err);
+            self.refuse(not.why, not.alert, hello);
             return false;
         };
         self.upstream.cancel = self.cancel;
@@ -1382,10 +1552,17 @@ const Connection = struct {
     fn giveBack(self: *Connection, yes: ?hold.Yes) void {
         const y = yes orelse return;
         const fp = hold.Fingerprint.ofConnection(self.host, self.port);
-        self.shared.holds.giveBack(y, &fp) catch |err| switch (err) {
-            // The engine sends the answer again: it was never confirmed spent.
-            error.Full, error.LogFailed => {},
-        };
+        self.shared.holds.giveBack(y, &fp);
+    }
+
+    /// Whether a connection about to be held came by a name, or by an address Ravine gave for this
+    /// host. One that did not is refused.
+    fn givenAddress(self: *Connection, hello: *const clienthello.Hello) bool {
+        const a = self.asked orelse return true;
+        if (if (placeholders.isPlaceholder(a)) self.shared.placeholders.standsFor(a, self.host) else self.shared.resolvedFor(a, self.host)) return true;
+        self.dialed = a;
+        self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
+        return false;
     }
 
     /// Holds the connection for your answer. Returns the yes that let it go, or null once it
@@ -1393,14 +1570,7 @@ const Connection = struct {
     /// a connection that reached Ravine by its address may be held: a placeholder Ravine gave for
     /// this host, or an address it resolved for it.
     fn holdConnection(self: *Connection, hello: *const clienthello.Hello) ??hold.Yes {
-        if (self.asked) |a| {
-            const ours = if (placeholders.isPlaceholder(a)) self.shared.placeholders.standsFor(a, self.host) else self.shared.resolvedFor(a, self.host);
-            if (!ours) {
-                self.dialed = a;
-                self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
-                return null;
-            }
-        }
+        if (!self.givenAddress(hello)) return null;
         var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port) };
         const outcome = self.shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
@@ -1410,7 +1580,7 @@ const Connection = struct {
         };
         switch (outcome) {
             .go => |y| {
-                if (!self.registry().release(&self.entry)) {
+                if (!self.registry().release(&self.entry, y != null)) {
                     self.giveBack(y);
                     self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
                     return null;
@@ -1483,10 +1653,20 @@ const Connection = struct {
         return true;
     }
 
-    /// Looks the host up with Ravine's resolver, its waits upstream ending within `limit_ms` in
-    /// all when given; refuses the connection and returns null when it has no address a
-    /// connection may reach.
+    /// `find`, which refuses the connection and returns null when there is no address.
     fn lookUp(self: *Connection, hello: *const clienthello.Hello, limit_ms: ?u32) ?net.Address {
+        switch (self.find(limit_ms)) {
+            .address => |a| return a,
+            .none => |not| {
+                self.refuse(not.why, not.alert, hello);
+                return null;
+            },
+        }
+    }
+
+    /// Looks the host up with Ravine's resolver, its waits upstream ending within `limit_ms` in
+    /// all when given: an address a connection may reach, or why there is none.
+    fn find(self: *Connection, limit_ms: ?u32) union(enum) { address: net.Address, none: Unreached } {
         var up = self.shared.upstream;
         if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
@@ -1498,38 +1678,27 @@ const Connection = struct {
         defer for (wake) |fd| if (fd >= 0) net.close(fd);
         if (wake[0] >= 0) {
             if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
-                self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
-                return null;
+                return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
             }
             up.cut = wake[1];
         }
         const resolved = dns.resolveHost(up, self.host, self.port);
         if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
         if (!self.registry().check(&self.entry)) {
-            self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
-            return null;
+            return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
         }
         return switch (resolved) {
-            .found => |a| a,
-            .refused => {
-                self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
-                return null;
-            },
-            .not_found => {
-                self.refuse("name-not-found", clienthello.alert_unrecognized_name, hello);
-                return null;
-            },
-            .no_answer => {
-                self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello);
-                return null;
-            },
+            .found => |a| .{ .address = a },
+            .refused => .{ .none = .{ .why = "name-is-a-private-address", .alert = clienthello.alert_access_denied } },
+            .not_found => .{ .none = .{ .why = "name-not-found", .alert = clienthello.alert_unrecognized_name } },
+            .no_answer => .{ .none = .{ .why = "host-out-of-reach" } },
         };
     }
 
     /// Passes the connection unread: the bytes go both ways as they come.
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        tunnel(&self.client, &self.upstream, null, null, self.shared.timeouts.idle_ms);
+        tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
             self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
@@ -1538,28 +1707,21 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, yes: ?hold.Yes) void {
+    /// Ends the TLS of both sides here and relays the requests inside. The host of an `unreached`
+    /// connection is reached once a request to it is let go.
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello) void {
         const shared = self.shared;
-        // A yes not yet spent when the connection ends goes back for the next copy.
-        var keep = yes;
-        defer self.giveBack(keep);
         var esc_buf: [300]u8 = undefined;
         const host_esc = rec.esc(&esc_buf, self.host);
 
         // The host first: the program gets no answer until the host is known to be the real one.
-        const up_conn = self.startHostTls() catch {
-            const failed = self.upstream.conn orelse {
+        const up_conn: ?*tls.Conn = if (self.unreached) null else self.startHostTls() catch {
+            if (self.upstream.conn == null) {
                 self.endUpstream(false);
                 self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
                 return;
-            };
-            var f: tls.Fail = undefined;
-            tls.stls_failure(failed, &f);
-            var detail: [260]u8 = undefined;
-            shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"host\",\"why\":\"{s}\",\"check\":\"{s}\",\"alert_received\":\"{s}\",\"detail\":\"{s}\"", .{
-                self.id,                                                                 host_esc,                                                           tls.whyHostSide(&f),
-                if (f.verify != 0) std.mem.span(tls.stls_verify_text(f.verify)) else "", if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", rec.esc(&detail, f.text()),
-            });
+            }
+            self.noteHostHandshake();
             self.endUpstream(false);
             const bytes = clienthello.alert(clienthello.alert_handshake_failure);
             self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
@@ -1583,6 +1745,11 @@ const Connection = struct {
             return;
         };
         self.client.conn = client_conn;
+        if (self.hello_taken > 0 and tls.stls_read_first(client_conn, &self.hello_buf, self.hello_taken) == 0) {
+            self.endUpstream(true);
+            self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
+            return;
+        }
         self.client.handshake(shared.timeouts.handshake_ms) catch {
             var f: tls.Fail = undefined;
             tls.stls_failure(client_conn, &f);
@@ -1597,36 +1764,14 @@ const Connection = struct {
             return;
         };
         // The library read the same name this boundary decided by.
-        const same_name = if (tls.stls_server_name(client_conn)) |lib_name| std.ascii.eqlIgnoreCase(std.mem.span(lib_name), self.host) else false;
+        const same_name = if (tls.stls_server_name(client_conn)) |lib_name| host_names.same(std.mem.span(lib_name), self.host) else false;
         if (!same_name) {
             shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"name-read-differently\"", .{ self.id, host_esc });
             self.endClient(false);
             self.endUpstream(true);
             return;
         }
-        // The yes is written spent once both sides are ready, before any byte of the program
-        // goes on (`YesSpentOnce`): a handshake that failed keeps it for the next copy. One
-        // already spent, or used up by a deny meanwhile, lets nothing through.
-        if (keep) |y| {
-            keep = null;
-            const fresh = shared.holds.spend(y) catch |err| switch (err) {
-                error.Full, error.LogFailed => no: {
-                    keep = y;
-                    break :no false;
-                },
-            };
-            if (!fresh) {
-                shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\"", .{ self.id, host_esc, if (keep != null) "yes-not-written" else "yes-already-used" });
-                self.endClient(false);
-                self.endUpstream(true);
-                return;
-            }
-        }
-        var addr_buf: [64]u8 = undefined;
-        shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
-            self.id,                                     host_esc,                                   self.dialedText(&addr_buf),              hello.has_ech,
-            std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
-        });
+        if (up_conn) |conn| self.noteEnded(conn);
         self.exchange(applied);
     }
 
@@ -1673,27 +1818,236 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
     return p[0].revents & (c.POLL.HUP | c.POLL.ERR | ended) != 0;
 }
 
-/// Copies bytes both ways until one side ends. `up` and `down`, when given, are told the bytes
-/// of each direction.
-fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, idle_ms: i32) void {
-    var buf: [read_max]u8 = undefined;
-    while (true) {
-        const ready = net.waitEither(client, upstream, idle_ms) catch return;
-        const from, const to, const tap = switch (ready) {
-            .first => .{ client, upstream, up },
-            .second => .{ upstream, client, down },
-        };
-        const n = from.read(&buf, idle_ms) catch return;
-        if (n == 0) return;
-        if (tap) |t| t.bytes(buf[0..n]);
-        to.writeAll(buf[0..n], idle_ms) catch return;
-    }
+/// Copies bytes both ways, unread. A side that ends is told to the other by a half-close, so a
+/// program that closes its writing side after its request still reads the reply, and the
+/// connection ends once both sides did. A side that is reset ends both at once.
+///
+/// A program that is gone and one that only finished sending look alike until something is
+/// written to it, so one that left keeps its connection until its host speaks, which shows it
+/// gone, or ends, or nothing moved for `idle_ms`.
+/// `first` was already taken from the program, and goes before the rest.
+fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, idle_ms: i32) void {
+    var up_buf: [read_max]u8 = undefined;
+    @memcpy(up_buf[0..first.len], first);
+    var down_buf: [read_max]u8 = undefined;
+    var t: Tunnel = .{
+        .up = .{ .from = client, .to = upstream, .buf = &up_buf, .end = first.len },
+        .down = .{ .from = upstream, .to = client, .buf = &down_buf },
+        .half_close = true,
+        .idle_ms = idle_ms,
+    };
+    // Only a host's frames are refused, and none are read here.
+    _ = t.run();
 }
 
+/// One way of a tunnel. It reads only once all it read before was written, so it holds at most
+/// one piece, and each way waits for its own two sockets: a side that does not read never keeps
+/// the tunnel from reading what that side sends.
+const Flow = struct {
+    from: *net.Stream,
+    to: *net.Stream,
+    buf: []u8,
+    /// What of `buf` waits to be written, when no `frames` hold it.
+    start: usize = 0,
+    end: usize = 0,
+    /// Told the bytes that go this way.
+    tap: ?*Tap = null,
+    /// Inspects what comes from a host, and holds what may go on of it.
+    frames: ?*HostFrames = null,
+    state: enum {
+        /// Reads and writes.
+        open,
+        /// The side it reads takes nothing more: what that side already sent is read without
+        /// waiting for more, then it is `ending`.
+        draining,
+        /// Nothing more is read: what is held is still written.
+        ending,
+        /// Nothing more goes this way.
+        done,
+    } = .open,
+    /// Which side is known to be gone, by a reset or because it takes nothing more.
+    lost: enum { none, from, to } = .none,
+    /// The last try to read or to write waits for the other thing than its own, as TLS may.
+    crossed: bool = false,
+
+    fn pending(w: *const Flow) []const u8 {
+        return if (w.frames) |f| f.outgoing() else w.buf[w.start..w.end];
+    }
+
+    fn took(w: *Flow, n: usize) HostFrames.FeedError!void {
+        if (w.frames) |f| return f.feed(w.buf[0..n], net.monotonicMs());
+        if (w.tap) |t| t.bytes(w.buf[0..n]);
+        w.start = 0;
+        w.end = n;
+    }
+
+    fn wrote(w: *Flow, n: usize) void {
+        if (w.frames) |f| f.wrote(n, w.tap) else w.start += n;
+    }
+
+    /// Reads, or writes what is held, as far as the sockets let it without waiting, one piece at
+    /// most. Returns whether anything moved.
+    fn step(w: *Flow, half_close: bool) HostFrames.FeedError!bool {
+        w.crossed = false;
+        var moved = false;
+        while (true) {
+            const held = w.pending();
+            if (held.len > 0) {
+                switch (w.to.tryWrite(held) catch return w.lose(.to, moved)) {
+                    .moved => |n| {
+                        w.wrote(n);
+                        moved = true;
+                        if (w.pending().len > 0) return true;
+                    },
+                    .want_read => {
+                        w.crossed = true;
+                        return moved;
+                    },
+                    .want_write => return moved,
+                    .ended => return w.lose(.to, moved),
+                }
+            }
+            switch (w.state) {
+                .open, .draining => {
+                    // One piece at a time, so that neither way keeps the other waiting.
+                    if (moved) return true;
+                    switch (w.from.tryRead(w.buf) catch return w.lose(.from, moved)) {
+                        .moved => |n| {
+                            try w.took(n);
+                            moved = true;
+                            if (w.pending().len == 0) return true;
+                        },
+                        .want_read => {
+                            if (w.isOpen()) return moved;
+                            w.lost = .from;
+                            w.state = .ending;
+                        },
+                        .want_write => {
+                            w.crossed = true;
+                            return moved;
+                        },
+                        .ended => w.state = .ending,
+                    }
+                },
+                .ending => {
+                    if (w.frames) |f| {
+                        try f.finish();
+                        if (w.pending().len > 0) continue;
+                    }
+                    if (half_close) _ = c.shutdown(w.to.fd, c.SHUT.WR);
+                    w.state = .done;
+                    return true;
+                },
+                .done => return moved,
+            }
+        }
+    }
+
+    fn lose(w: *Flow, side: @FieldType(Flow, "lost"), moved: bool) bool {
+        w.lost = side;
+        w.state = .done;
+        return moved;
+    }
+
+    fn isDone(w: *const Flow) bool {
+        return switch (w.state) {
+            .done => true,
+            .open, .draining, .ending => false,
+        };
+    }
+
+    fn isOpen(w: *const Flow) bool {
+        return switch (w.state) {
+            .open => true,
+            .draining, .ending, .done => false,
+        };
+    }
+};
+
+/// The bytes of a connection going both ways at once.
+const Tunnel = struct {
+    /// From the program to its host.
+    up: Flow,
+    /// From the host to the program.
+    down: Flow,
+    /// Whether the end of one side is told to the other, and the other way goes on. Else the end
+    /// of one side ends both, once what was read is written.
+    half_close: bool,
+    /// How long nothing may move, either way.
+    idle_ms: i32,
+
+    /// Runs until both ways are done, nothing moved for `idle_ms`, or the connection is
+    /// cancelled. Returns why the host's frames could not be read or searched, if that ended it.
+    fn run(t: *Tunnel) ?HostFrames.FeedError {
+        var deadline = net.deadlineIn(t.idle_ms);
+        while (true) {
+            var moved = false;
+            for ([_]*Flow{ &t.up, &t.down }, [_]*Flow{ &t.down, &t.up }) |w, other| {
+                if (w.isDone()) continue;
+                if (w.step(t.half_close) catch |err| return err) moved = true;
+                switch (w.lost) {
+                    .none => if (!t.half_close and !w.isOpen() and other.isOpen()) {
+                        other.state = .ending;
+                    },
+                    // Nothing can be written to the side that is gone.
+                    .from => other.state = .done,
+                    // It may have said why before it left.
+                    .to => if (other.isOpen()) {
+                        other.state = .draining;
+                    },
+                }
+            }
+            if (t.up.isDone() and t.down.isDone()) return null;
+            if (moved) deadline = net.deadlineIn(t.idle_ms);
+            // After what came was read: what waits of a message is searched with it first.
+            if (t.down.frames) |f| if (f.letGo(net.monotonicMs())) continue;
+            t.wait(deadline) catch return null;
+        }
+    }
+
+    /// Whether the host was reset, or left without saying so in TLS: what the program got may be
+    /// cut short.
+    fn wasCut(t: *const Tunnel) bool {
+        return switch (t.down.lost) {
+            .from => true,
+            .none, .to => t.down.from.cut_short,
+        };
+    }
+
+    /// Waits until one of the ways may go on.
+    fn wait(t: *const Tunnel, deadline: i64) net.Error!void {
+        const program = t.up.from;
+        const host = t.up.to;
+        var fds = [3]c.pollfd{
+            .{ .fd = -1, .events = 0, .revents = 0 },
+            .{ .fd = -1, .events = 0, .revents = 0 },
+            .{ .fd = if (program.cancel >= 0) program.cancel else host.cancel, .events = c.POLL.IN, .revents = 0 },
+        };
+        var now = false;
+        for ([_]*const Flow{ &t.up, &t.down }) |w| {
+            if (w.isDone()) continue;
+            const writes = w.pending().len > 0;
+            const s = if (writes) w.to else w.from;
+            // A way that has nothing to write and reads no more goes on at once.
+            if (!writes and (!w.isOpen() or s.buffered())) now = true;
+            const p = &fds[if (s == program) 0 else 1];
+            p.fd = s.fd;
+            p.events |= if (writes != w.crossed) c.POLL.OUT else c.POLL.IN;
+        }
+        const due = if (t.down.frames) |f| f.due() orelse deadline else deadline;
+        net.pollUntil(&fds, if (now) net.monotonicMs() else @min(due, deadline)) catch |err| switch (err) {
+            error.TimedOut => if (!now and due >= deadline) return err,
+            error.Closed => return err,
+        };
+    }
+};
+
 /// The frames a host sends after `101`, inspected frame by frame (`ending-the-encrypted-connection-v2`):
-/// uncompressed payloads are searched/redacted in place when secrets are attached, control frames
-/// are searched whole, and `permessage-deflate` compressed messages are held, decoded in place
-/// (bounded against decompression bombs) and searched for secrets before a single byte is forwarded.
+/// the text of all messages is one text to the search when secrets are attached, however each came,
+/// as a value may be cut over several. What came as it is is changed in place. A
+/// `permessage-deflate` message is held whole, decoded (bounded against decompression bombs) and
+/// searched before a single byte is forwarded, and one with a value in it is refused: it cannot be
+/// changed. Control frames are searched whole.
 const HostFrames = struct {
     r: ?*redact.Redactor,
     set: ?*const match.Set,
@@ -1703,22 +2057,38 @@ const HostFrames = struct {
     control: [14 + 125]u8 = undefined,
     control_len: usize = 0,
     control_removals: redact.Removals = .{},
-    saved_removals: redact.Removals = .{},
-    /// Cleared outbound bytes preceding any bytes still buffered in `r` (strict FIFO order).
-    plain_out: std.ArrayList(u8) = .empty,
-    /// Raw wire bytes held for the compressed message currently being decoded and searched.
-    comp_held: std.ArrayList(u8) = .empty,
+    /// With no search: the bytes to forward, how many were, and how many may be. A compressed
+    /// message goes on once the whole of it was decoded.
+    out: std.ArrayList(u8) = .empty,
+    out_sent: usize = 0,
+    out_ready: usize = 0,
+    /// With a search, the redactor holds them, in a buffer that grows: what it takes past its first
+    /// size, `buf_first`.
+    share: Share = .{ .shared = null },
+    buf_first: usize = 0,
     comp_active: bool = false,
+    /// How many bytes the compressed message under way took so far, or came as they are since the
+    /// last one.
+    taken: usize = 0,
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
-    comp_detectors: ?guard.SecretDetectors = null,
+    /// The search of compressed messages as they came: what the decoder steps over reaches the
+    /// program too.
+    raw: ?redact.Detector = null,
+    /// When the bytes being read came.
+    now: i64 = 0,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
     const CompSink = struct {
         f: *HostFrames,
+        failed: ?FeedError = null,
         pub fn plain(s: *CompSink, bytes: []const u8) void {
-            if (s.f.comp_detectors) |*d| d.feedPlain(bytes);
+            if (s.failed != null) return;
+            const r = s.f.r orelse return;
+            r.coded(bytes) catch |err| {
+                s.failed = err;
+            };
         }
     };
 
@@ -1728,100 +2098,101 @@ const HostFrames = struct {
             f.gpa.free(sc);
             f.comp_scratch = null;
         }
-        std.crypto.secureZero(u8, f.comp_held.items);
-        f.comp_held.deinit(f.gpa);
-        std.crypto.secureZero(u8, f.plain_out.items);
-        f.plain_out.deinit(f.gpa);
+        f.out.deinit(f.gpa);
+        f.share.drop();
         if (f.comp_dec) |*d| d.deinit();
         f.comp_dec = null;
-        if (f.comp_detectors) |*d| d.deinit(f.gpa);
-        f.comp_detectors = null;
+        if (f.raw) |*d| d.deinit(f.gpa);
+        f.raw = null;
     }
 
     fn ensureComp(f: *HostFrames) (decode.Error || error{OutOfMemory})!void {
         if (f.comp_scratch == null) f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
         if (f.comp_dec == null) f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
         if (f.set) |set| {
-            if (f.comp_detectors == null) f.comp_detectors = try guard.SecretDetectors.init(f.gpa, set);
+            if (f.raw == null) f.raw = try redact.Detector.init(f.gpa, set);
         }
     }
 
-    fn resetCompDetectors(f: *HostFrames) void {
-        if (f.comp_detectors) |*d| d.reset();
+    /// Ends the connection once a value was found in a compressed message that waits: none of the
+    /// bytes held for it go on.
+    fn refuseFound(f: *const HostFrames) error{ValueInCompressedFrame}!void {
+        const in_text = if (f.r) |r| r.in_coded else false;
+        const as_sent = if (f.raw) |*d| d.found.count() > 0 else false;
+        if (in_text or as_sent) return error.ValueInCompressedFrame;
     }
 
-    /// Refuses the compressed message under way once a value was found in it: none of the bytes
-    /// held for it go on.
-    fn refuseFound(f: *HostFrames) error{ValueInCompressedFrame}!void {
-        const d = if (f.comp_detectors) |*d| d else return;
-        if (!d.found()) return;
-        f.dropHeld();
-        return error.ValueInCompressedFrame;
+    /// Makes room in the redactor for `n` more bytes.
+    fn makeRoom(f: *HostFrames, r: *redact.Redactor, n: usize) FeedError!void {
+        if (n <= r.buf.len - r.len) return;
+        if (f.buf_first == 0) f.buf_first = r.buf.len;
+        const needed = r.len + n;
+        // Twice as large, so that a large message is not moved each time more of it comes.
+        const size = if (f.share.set(@max(2 * r.buf.len, needed) - f.buf_first)) @max(2 * r.buf.len, needed) else size: {
+            if (!f.share.set(needed - f.buf_first)) return error.HeldTooMuch;
+            break :size needed;
+        };
+        try r.grow(f.gpa, size);
     }
 
-    fn dropHeld(f: *HostFrames) void {
-        std.crypto.secureZero(u8, f.comp_held.items);
-        f.comp_held.clearRetainingCapacity();
-        f.comp_active = false;
+    /// Gives back what a large message took.
+    fn giveBack(f: *HostFrames, r: *redact.Redactor) void {
+        if (f.buf_first == 0 or r.buf.len == f.buf_first or r.len > f.buf_first / 2) return;
+        // With no memory for the smaller one, the larger one stays, and is still counted.
+        r.grow(f.gpa, f.buf_first) catch return;
+        f.share.drop();
     }
 
+    /// Takes bytes that go on as they are, once those before them do.
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
+        f.taken += bytes.len;
+        if (f.comp_active and f.taken > ws_hold_max) return error.HeldTooMuch;
         if (f.r) |r| {
-            try r.framing(bytes);
-        } else {
-            try f.plain_out.appendSlice(f.gpa, bytes);
+            // A host can send without end what adds nothing to the text, so that nothing before it
+            // goes on. A compressed message that still waits before it was counted by itself.
+            const waits = r.waiting();
+            if (waits > 0 and @min(f.taken, waits + bytes.len) > ws_hold_max) return error.HeldTooMuch;
+            try f.makeRoom(r, bytes.len);
+            return r.framing(bytes);
         }
+        if (f.comp_active and !f.share.add(bytes.len)) return error.HeldTooMuch;
+        try f.out.appendSlice(f.gpa, bytes);
+        if (!f.comp_active) f.out_ready = f.out.items.len;
     }
 
-    fn holdBytes(f: *HostFrames, bytes: []const u8) FeedError!void {
-        if (f.comp_held.items.len + bytes.len > ws_hold_max) return error.HeldTooMuch;
-        try f.comp_held.appendSlice(f.gpa, bytes);
-    }
-
-    fn drainIntoPlain(f: *HostFrames, r: *redact.Redactor) error{OutOfMemory}!void {
-        const ready = r.ready();
-        if (ready.len == 0) return;
-        try f.plain_out.appendSlice(f.gpa, ready);
-        r.consume(ready.len);
-    }
-
-    fn emitCompressed(f: *HostFrames, bytes: []const u8) FeedError!void {
-        const r = f.r orelse return f.plain_out.appendSlice(f.gpa, bytes);
-        if (r.len > 0) {
-            if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
-            try f.drainIntoPlain(r);
-            if (r.len > 0) {
-                if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
-                r.finish();
-                try f.drainIntoPlain(r);
-                f.saved_removals.merge(&r.removals);
-                r.reset();
-            }
-        }
-        try f.plain_out.appendSlice(f.gpa, bytes);
+    fn startCompressed(f: *HostFrames) FeedError!void {
+        try f.ensureComp();
+        f.comp_active = true;
+        f.taken = 0;
+        if (f.r) |r| try r.startCoded();
     }
 
     fn finishCompressed(f: *HostFrames) FeedError!void {
         const sc = f.comp_scratch orelse return error.BadCoding;
         var sink: CompSink = .{ .f = f };
         if (f.comp_dec) |*d| {
-            // RFC 7692 Section 7.2.2: append 0x00 0x00 0xff 0xff tail to finish the message.
-            try d.feed("\x00\x00\xff\xff", sc, &sink);
-            // Reset per-message decompression budget while keeping LZ77 dictionary if context takeover is active.
-            d.decoded = 0;
+            try d.endMessage(sc, &sink);
         }
-        if (f.comp_detectors) |*d| d.finish();
         try f.refuseFound();
-        try f.emitCompressed(f.comp_held.items);
-        f.dropHeld();
-        f.resetCompDetectors();
+        if (sink.failed) |err| return err;
+        f.comp_active = false;
+        f.taken = 0;
+        if (f.r) |r| {
+            r.endCoded();
+        } else {
+            f.out_ready = f.out.items.len;
+            f.share.drop();
+        }
+        f.endMessage();
         if (f.server_no_context_takeover) {
             if (f.comp_dec) |*d| d.deinit();
             f.comp_dec = null;
         }
     }
 
-    fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
+    /// Takes the next bytes the host sent, which came at `now`.
+    fn feed(f: *HostFrames, bytes: []const u8, now: i64) FeedError!void {
+        f.now = now;
         var rest = bytes;
         while (rest.len > 0) {
             const seg = try f.split.next(rest);
@@ -1835,32 +2206,31 @@ const HostFrames = struct {
                         @memcpy(f.control[0..h.len], h);
                         f.control_len = h.len;
                         if (seg.end) try f.controlDone();
-                    } else if (seg.compressed) {
-                        if (!f.comp_active) {
-                            f.resetCompDetectors();
-                            try f.ensureComp();
-                            f.comp_active = true;
-                        }
-                        try f.holdBytes(h);
-                        if (seg.message_end) try f.finishCompressed();
                     } else {
+                        if (seg.compressed and !f.comp_active) try f.startCompressed();
                         try f.emitFraming(h);
+                        if (seg.message_end) try f.messageDone(seg.compressed);
                     }
                 },
                 .data => {
                     if (seg.compressed) {
-                        try f.holdBytes(b);
-                        if (f.comp_detectors) |*d| d.feedRaw(b);
+                        try f.emitFraming(b);
+                        if (f.raw) |*d| d.feed(b);
                         const sc = f.comp_scratch orelse return error.BadCoding;
                         var sink: CompSink = .{ .f = f };
                         if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
                         try f.refuseFound();
-                        if (seg.message_end) try f.finishCompressed();
+                        if (sink.failed) |err| return err;
                     } else if (f.r) |r| {
+                        f.taken += b.len;
+                        try f.makeRoom(r, b.len);
                         try r.content(b);
+                        // The value starts in a compressed message that waits: neither goes on.
+                        try f.refuseFound();
                     } else {
-                        try f.plain_out.appendSlice(f.gpa, b);
+                        try f.emitFraming(b);
                     }
+                    if (seg.message_end) try f.messageDone(seg.compressed);
                 },
                 .control => {
                     @memcpy(f.control[f.control_len..][0..b.len], b);
@@ -1871,69 +2241,72 @@ const HostFrames = struct {
         }
     }
 
+    fn messageDone(f: *HostFrames, compressed: bool) FeedError!void {
+        if (compressed) try f.finishCompressed() else f.endMessage();
+    }
+
+    /// The program may have to answer what came before its host says more: what waits of it goes on
+    /// at `letGo` at the latest.
+    fn endMessage(f: *HostFrames) void {
+        if (f.r) |r| r.endMessage(f.now + redact.end_wait_ms);
+    }
+
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
     fn controlDone(f: *HostFrames) FeedError!void {
         const payload = f.control[f.split.headerBytes().len..f.control_len];
         if (f.set) |set| {
             try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});
         }
-        if (f.comp_active) {
-            try f.holdBytes(f.control[0..f.control_len]);
-        } else {
-            try f.emitFraming(f.control[0..f.control_len]);
-        }
+        try f.emitFraming(f.control[0..f.control_len]);
         f.control_len = 0;
+        // A ping between two frames of a message is answered too.
+        f.endMessage();
     }
 
-    /// Sends the program what may go now, and hands the same bytes to `tap`: a reply's reading
-    /// map reads its messages as the program receives them, every value of a secret in them
-    /// replaced (`reading-maps-and-provider-extensions`).
-    fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32, tap: ?*Tap) net.Error!void {
-        if (f.plain_out.items.len > 0) {
-            if (tap) |t| t.bytes(f.plain_out.items);
-            try client.writeAll(f.plain_out.items, idle_ms);
-            if (f.plain_out.capacity > 256 * 1024) {
-                f.plain_out.clearAndFree(f.gpa);
-            } else {
-                f.plain_out.clearRetainingCapacity();
-            }
-        }
+    /// When `letGo` has something to let go of.
+    fn due(f: *const HostFrames) ?i64 {
+        return if (f.r) |r| r.due() else null;
+    }
+
+    /// Lets go of what waited long enough. Returns whether anything did.
+    fn letGo(f: *HostFrames, now: i64) bool {
+        const at = f.due() orelse return false;
+        if (at > now) return false;
+        if (f.r) |r| r.letGo(now);
+        return true;
+    }
+
+    /// What may go to the program now, or its first part. The same bytes until `wrote`, as long
+    /// as nothing is fed.
+    fn outgoing(f: *const HostFrames) []const u8 {
+        return if (f.r) |r| r.ready() else f.out.items[f.out_sent..f.out_ready];
+    }
+
+    /// The first `n` bytes of `outgoing` were sent. `tap` is handed them: a reply's reading map reads
+    /// its messages as the program receives them, every value of a secret in them replaced
+    /// (`reading-maps-and-provider-extensions`).
+    fn wrote(f: *HostFrames, n: usize, tap: ?*Tap) void {
+        if (tap) |t| t.bytes(f.outgoing()[0..n]);
         if (f.r) |r| {
-            const ready = r.ready();
-            if (ready.len == 0) return;
-            if (tap) |t| t.bytes(ready);
-            try client.writeAll(ready, idle_ms);
-            r.consume(ready.len);
+            r.consume(n);
+            return f.giveBack(r);
         }
+        f.out_sent += n;
+        if (f.out_sent < f.out_ready) return;
+        f.out.replaceRangeAssumeCapacity(0, f.out_ready, &.{});
+        f.out_sent = 0;
+        f.out_ready = 0;
+        if (f.out.items.len == 0 and f.out.capacity > 256 * 1024) f.out.clearAndFree(f.gpa);
+    }
+
+    /// Nothing more comes from the host: what the search held back goes too, but for a message in a
+    /// coding that did not end.
+    fn finish(f: *HostFrames) FeedError!void {
+        const r = f.r orelse return;
+        r.finish();
+        try f.refuseFound();
     }
 };
-
-/// `tunnel`, with the host's side inspected by `frames`. Returns why the host's frames could not
-/// be read or searched, or null when the connection ended.
-fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames, idle_ms: i32) ?HostFrames.FeedError {
-    var buf: [read_max]u8 = undefined;
-    while (true) {
-        const ready = net.waitEither(client, upstream, idle_ms) catch break;
-        const from_program = switch (ready) {
-            .first => true,
-            .second => false,
-        };
-        if (from_program) {
-            const n = client.read(&buf, idle_ms) catch break;
-            if (n == 0) break;
-            if (up) |t| t.bytes(buf[0..n]);
-            upstream.writeAll(buf[0..n], idle_ms) catch break;
-        } else {
-            const n = upstream.read(&buf, idle_ms) catch break;
-            if (n == 0) break;
-            frames.feed(buf[0..n]) catch |err| return err;
-            frames.flush(client, idle_ms, down) catch break;
-        }
-    }
-    if (frames.r) |r| r.finish();
-    bestEffort(frames.flush(client, idle_ms, down));
-    return null;
-}
 
 /// `text` with its `%XX` escapes decoded, in `buf`. Null when it does not fit.
 fn percentDecoded(text: []const u8, buf: []u8) ?[]const u8 {
@@ -2029,6 +2402,10 @@ const Tap = struct {
     dec: ?decode.Decoder = null,
     scratch: []u8,
     msg_failed: bool = false,
+    /// Bytes of the message under way were given to the parser.
+    given: bool = false,
+    /// The parser itself counts a document cut short.
+    reader_counts: bool = false,
     /// Messages that could not be read: bad deflate, unnegotiated compression, or bad framing.
     unread: u64 = 0,
 
@@ -2038,69 +2415,74 @@ const Tap = struct {
     }
 
     fn bytes(t: *Tap, b: []const u8) void {
+        // Said once: nothing after frames that broke the format is read.
+        if (t.frames.failed) |_| return;
         t.frames.feed(b, t) catch {
             t.unread += 1;
         };
     }
 
+    const Unwanted = struct {
+        pub fn plain(_: Unwanted, _: []const u8) void {}
+    };
+
     pub fn message(t: *Tap, b: []const u8, info: ws.Reader.Info) void {
-        if (!info.text) return;
         if (!info.compressed) {
-            t.body.plain(b);
-            return;
-        }
-        if (!t.deflate) {
-            t.msg_failed = true;
+            if (info.text) t.give(b);
             return;
         }
         if (t.msg_failed) return;
-        if (t.dec == null) {
-            t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
-                t.msg_failed = true;
-                return;
-            };
-        }
-        if (t.dec) |*d| {
-            d.feed(b, t.scratch, t.body) catch {
-                t.msg_failed = true;
-            };
-        }
+        const d = t.decoder() orelse {
+            t.msg_failed = true;
+            return;
+        };
+        // A message that is not read is decoded all the same: those after it may refer to it.
+        const fed = if (info.text) d.feed(b, t.scratch, TextSink{ .t = t }) else d.feed(b, t.scratch, Unwanted{});
+        fed catch {
+            t.msg_failed = true;
+        };
     }
 
     pub fn messageEnd(t: *Tap, info: ws.Reader.Info) void {
-        if (!info.text) return;
         if (info.compressed) {
-            if (!t.deflate or t.msg_failed) {
-                t.unread += 1;
-                t.msg_failed = false;
-                if (t.dec) |*d| d.deinit();
-                t.dec = null;
-                return;
+            if (!t.msg_failed) {
+                if (t.decoder()) |d| {
+                    const ended = if (info.text) d.endMessage(t.scratch, TextSink{ .t = t }) else d.endMessage(t.scratch, Unwanted{});
+                    ended catch {
+                        t.msg_failed = true;
+                    };
+                } else t.msg_failed = true;
             }
-            if (t.dec == null) {
-                t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
-                    t.unread += 1;
-                    return;
-                };
-            }
-            if (t.dec) |*d| {
-                d.feed("\x00\x00\xff\xff", t.scratch, t.body) catch {
-                    t.unread += 1;
-                    t.msg_failed = false;
-                    d.deinit();
-                    t.dec = null;
-                    return;
-                };
-                d.decoded = 0;
-            }
-            t.body.endDocument();
-            if (t.no_context_takeover) {
-                if (t.dec) |*d| d.deinit();
-                t.dec = null;
-            }
-        } else {
-            t.body.endDocument();
+            if (t.msg_failed or t.no_context_takeover) t.deinit();
         }
+        const failed = t.msg_failed;
+        const given = t.given;
+        t.msg_failed = false;
+        t.given = false;
+        if (!info.text) return;
+        // What was read of a message that could not be read whole is a document of its own, cut
+        // short: no part of the next one. A reader that counts those counts it.
+        if (failed and !(given and t.reader_counts)) t.unread += 1;
+        if (!failed or given) t.body.endDocument();
+    }
+
+    const TextSink = struct {
+        t: *Tap,
+        pub fn plain(s: TextSink, b: []const u8) void {
+            s.t.give(b);
+        }
+    };
+
+    fn give(t: *Tap, b: []const u8) void {
+        if (b.len > 0) t.given = true;
+        t.body.plain(b);
+    }
+
+    /// What decodes the messages, or null when the two sides did not agree to compress them.
+    fn decoder(t: *Tap) ?*decode.Decoder {
+        if (!t.deflate) return null;
+        if (t.dec == null) t.dec = decode.Decoder.initRaw(ws_decode_max) catch return null;
+        return if (t.dec) |*d| d else null;
     }
 };
 
@@ -2203,6 +2585,25 @@ const Exchange = struct {
     /// for. A newer policy that changes what this connection holds cuts it.
     applied: *Applied,
     secrets: []const swap.Secret,
+    /// What is still to be sent of the request's body. It goes on while the reply is waited for,
+    /// read and forwarded: a host may answer before it has all of it, and may need the rest to go
+    /// on answering.
+    upload: ?Upload = null,
+    /// A request read whole before it is sent, as it came, until it is.
+    held: std.ArrayList(u8) = .empty,
+    held_share: Share,
+    /// The program ended what it sends while its reply was waited for.
+    program_ended: bool = false,
+    /// Whether the host was told so: once no whole request is left to send it.
+    host_told: bool = false,
+    /// The host ended a reply that lasts until it closes without saying so in TLS.
+    cut_short: bool = false,
+    /// The last request got a whole reply.
+    reply_whole: bool = false,
+    /// The host's reply ended with what it sends: nothing more is read of it.
+    host_ended: bool = false,
+    /// The program takes nothing more of its reply.
+    program_lost: bool = false,
 
     fn create(conn: *Connection, applied: *Applied) !*Exchange {
         const gpa = conn.shared.gpa;
@@ -2218,7 +2619,7 @@ const Exchange = struct {
         errdefer gpa.free(scratch);
         const dscratch = try gpa.alloc(u8, 64 * 1024);
         errdefer gpa.free(dscratch);
-        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets };
+        self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets, .held_share = .{ .shared = conn.shared } };
         errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
         errdefer if (self.reader_redactor) |*red| red.deinit(gpa);
@@ -2234,6 +2635,8 @@ const Exchange = struct {
         if (self.redactor) |*r| r.deinit(gpa);
         if (self.reader_redactor) |*r| r.deinit(gpa);
         if (self.detector) |*d| d.deinit(gpa);
+        self.dropUpload();
+        self.dropHeld();
         // These held requests with the real values in them.
         std.crypto.secureZero(u8, self.out);
         std.crypto.secureZero(u8, self.scratch);
@@ -2372,9 +2775,7 @@ const Exchange = struct {
         var tool_text: policy.RuleText = undefined;
         const now = self.decidedNow(fp, facts, &http_text, &tool_text);
         if (!now.denied()) return now.version;
-        if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
-            error.Full, error.LogFailed => false,
-        };
+        if (yes) |y| self.conn.shared.holds.useUp(y);
         if (now.byTools()) |t| {
             var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
             const kind = rec.esc(&kind_buf, t.kind orelse "");
@@ -2476,12 +2877,9 @@ const Exchange = struct {
     fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8) bool {
         const shared = self.conn.shared;
         if (!self.upstreamOpen()) {
-            if (yes) |y| shared.holds.giveBack(y, fp) catch |err| switch (err) {
-                // The engine sends the answer again: it was never confirmed spent.
-                error.Full, error.LogFailed => {},
-            };
+            if (yes) |y| shared.holds.giveBack(y, fp);
             self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
-            self.answer("502 Bad Gateway", "its host could not be reached again once it was let go");
+            self.answer("502 Bad Gateway", "its host could not be reached once it was let go");
             return false;
         }
         // Decided again once the host's side is ready: a deny put in force while it was
@@ -2489,10 +2887,8 @@ const Exchange = struct {
         _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
         const y = yes orelse return true;
         const fresh = shared.holds.spend(y) catch |err| switch (err) {
-            error.Full, error.LogFailed => {
-                shared.holds.giveBack(y, fp) catch |e| switch (e) {
-                    error.Full, error.LogFailed => {},
-                };
+            error.LogFailed => {
+                shared.holds.giveBack(y, fp);
                 self.note("\"request-refused\",\"why\":\"yes-not-written\"", .{});
                 self.refuseRequest(route, .held_not_answered);
                 return false;
@@ -2509,9 +2905,36 @@ const Exchange = struct {
         return true;
     }
 
+    /// Whether the host was reached, now if it was not before (`Connection.reachHost`). Records why
+    /// it could not be.
+    fn hostReached(self: *Exchange) bool {
+        if (!self.conn.unreached) return true;
+        const why = self.conn.reachHost() orelse return true;
+        self.note("\"host-not-reached\",\"why\":\"{s}\"", .{why});
+        return false;
+    }
+
+    /// The network setting the request read now is held to: a connection a newer policy no longer
+    /// allows is cut here, and its request goes nowhere (`NoPostRevocationTraffic`).
+    fn modeNow(self: *Exchange) OneError!config.NetworkMode {
+        return self.conn.registry().gate(&self.conn.entry) orelse {
+            self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+            return error.Cut;
+        };
+    }
+
+    /// `hostReached` for a request no rule holds. One whose host cannot be is refused.
+    fn hostReady(self: *Exchange) bool {
+        if (self.hostReached()) return true;
+        self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
+        self.answer("502 Bad Gateway", "its host could not be reached");
+        return false;
+    }
+
     /// Whether the host's side is open and quiet, as an idle connection is, or was opened again.
     fn upstreamOpen(self: *Exchange) bool {
         const up = &self.conn.upstream;
+        if (self.conn.unreached) return self.hostReached();
         if (up.fd >= 0 and self.ulen == 0 and !up.buffered() and !peerGone(up.fd, true)) return true;
         self.ulen = 0;
         return self.conn.reopenUpstream();
@@ -2561,10 +2984,15 @@ const Exchange = struct {
 
     /// Answers the program itself, in place of the host, and ends the connection.
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
+        self.answerWith(status, "", why);
+    }
+
+    /// `answer`, with `lines`, whole header lines, in its head.
+    fn answerWith(self: *Exchange, status: []const u8, lines: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return;
-        const text = http1.formatPlainReply(&buf, status, body) orelse return;
+        const text = http1.formatPlainReplyWith(&buf, status, lines, body) orelse return;
         bestEffort(self.conn.client.writeAll(text, self.idleMs()));
     }
 
@@ -2574,10 +3002,10 @@ const Exchange = struct {
     fn run(self: *Exchange) bool {
         while (true) {
             const more = self.one() catch |err| switch (err) {
-                error.Closed, error.TimedOut => return true,
+                error.Closed, error.TimedOut => return !self.cut_short,
                 error.Cut => return false,
             };
-            if (!more) return true;
+            if (!more) return !self.cut_short;
         }
     }
 
@@ -2593,11 +3021,7 @@ const Exchange = struct {
         // Between keep-alive requests (after the first, with nothing buffered yet), wait up to
         // `idle_ms` for the next request to begin. Once bytes of a request head start arriving
         // (or on the first request), finish reading the head within one monotonic `request_head_ms`.
-        if (self.requests > 0 and self.clen == 0) {
-            const n = try client.read(self.cbuf[0..], timeouts.idle_ms);
-            if (n == 0) return false;
-            self.clen += n;
-        }
+        if (self.requests > 0 and !try self.nextRequest()) return false;
         const head_deadline = net.deadlineIn(timeouts.request_head_ms);
         const head_len = (http1.readHead(client, self.cbuf, &self.clen, head_deadline) catch |err| switch (err) {
             error.Closed => return error.Closed,
@@ -2616,21 +3040,40 @@ const Exchange = struct {
             self.answer("400 Bad Request", http1.refusalName(err));
             return false;
         };
-        // Held to the policy in force now: a connection a newer policy no longer allows is cut
-        // here, and its request goes nowhere (`NoPostRevocationTraffic`).
-        const mode = self.conn.registry().gate(&self.conn.entry) orelse {
-            self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
-            return error.Cut;
-        };
+        var mode = try self.modeNow();
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
         const route: ?model.Route = self.routeOf(path);
         var rule_text: policy.RuleText = undefined;
-        const allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        var allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        // A request the rules let go now, whose host was never reached: reaching it takes as long as
+        // its resolver and the host do, so it is decided again after. One held is reached once your
+        // yes lets it go, and decided again there (`readyAfterHold`).
+        if (!allowed.held and self.conn.unreached) {
+            if (!self.hostReady()) return false;
+            mode = try self.modeNow();
+            allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
+        }
         const held_by_rule = allowed.held;
         var method_copy: [hold.method_max]u8 = undefined;
         const method_len = @min(request.method.of(head).len, method_copy.len);
         @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
+        // What the rules decide it by, kept for as long as it is on its way: the head's bytes make
+        // way for its body.
+        const method_of = request.method.of(head);
+        const words = self.gpa.alloc(u8, method_of.len + path.len) catch return error.Cut;
+        defer self.gpa.free(words);
+        defer std.crypto.secureZero(u8, words);
+        @memcpy(words[0..method_of.len], method_of);
+        @memcpy(words[method_of.len..], path);
+        var on_way: policy.Request = .{ .facts = .{
+            .host = self.conn.host,
+            .method = words[0..method_of.len],
+            .path = words[method_of.len..],
+            .overridden = rules.Overridden.of(request.overrides(head)),
+        } };
+        var tools_buf: [model.tools_max]rules.Tool = undefined;
+        defer self.conn.registry().requestOff(&self.conn.entry);
         // A limited computer reaches what its list says and nothing past it
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
         // host (one the policy names so or the decoders read calls to), on a matched model route
@@ -2657,7 +3100,7 @@ const Exchange = struct {
         // held by its tools, which are known only once its body is read.
         var begun: ?hold.Fingerprint.Begun = null;
         if (held_by_rule or limited_model) {
-            var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
+            var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
             self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
@@ -2706,6 +3149,7 @@ const Exchange = struct {
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
         if (!whole) {
+            try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
@@ -2723,21 +3167,26 @@ const Exchange = struct {
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
         var rest = self.cbuf[head_len..self.clen];
-        var body = http1.Body.init(request.body);
-        // A request read before it is sent is held here, as it came, until it is.
-        var held: std.ArrayList(u8) = .empty;
-        defer {
-            std.crypto.secureZero(u8, held.items);
-            held.deinit(self.gpa);
-        }
+        const body = http1.Body.init(request.body);
+        // Sent or not, nothing of a request read whole is kept past it.
+        defer self.dropHeld();
         if (whole and request.fields.expect_continue and !body.done()) {
             // The program waits to be told to send its body, which the host cannot tell it
             // before it has the head: the boundary tells it. The host's own `100` follows, and
             // HTTP lets a program read several.
             try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
-        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (whole) &held else null, hold_to_parse);
-        const early_reply = sent_body.early;
+        var early_reply = false;
+        var sent_body: BodyEnd = .{};
+        if (whole) {
+            sent_body = try self.holdRequestBody(body, &rest, request_coding, &self.request_body, hold_to_parse);
+            // What is left belongs to the next request.
+            std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
+            self.clen = rest.len;
+        } else {
+            self.upload = .of(body, rest, request_coding);
+            early_reply = try self.sendBody();
+        }
         var tools_past = false;
         var call_read = sent_body.read_whole;
         // What was read of the request: the tools it turns on, for the tool rules.
@@ -2759,9 +3208,6 @@ const Exchange = struct {
                 },
             }
         } else call_read = false;
-        // What is left belongs to the next request.
-        std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
-        self.clen = rest.len;
 
         if (whole) {
             // A request with no content turns nothing on. One with content goes on only when it
@@ -2783,6 +3229,10 @@ const Exchange = struct {
             var tool_text: policy.RuleText = undefined;
             const read_tools: ?model.RequestRead = if (limited_model and tools_past and hold_to_parse and sent_body.content != 0) request_read else null;
             const tools_now: ?ToolsNow = if (read_tools) |*r| self.toolsNow(r.tools(), r.toolsOverflow(), &tool_text) else null;
+            // From what was read of it, which lasts as long as the request does.
+            if (read_tools) |_| if (request_read) |*t| {
+                on_way.tools = .{ .list = model.ruledTools(t.tools(), &tools_buf), .overflow = t.toolsOverflow() };
+            };
             const tools_hold = if (tools_now) |*t| switch (t.v.action) {
                 .deny => {
                     var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
@@ -2801,16 +3251,79 @@ const Exchange = struct {
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
+                switch (try @call(.never_inline, settleHeldRequest, .{ self, b, self.held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) {
+                    .refused => return false,
+                    .by_rule => {},
+                    .by_you => on_way.by_you = true,
+                }
             }
+            try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
-            try upstream.writeAll(held.items, timeouts.idle_ms);
+            self.upload = .ofHeld(self.held.items, self.cbuf[0..self.clen]);
+            early_reply = try self.sendBody();
         }
+        // What it sends may be `held`, let go on return.
+        defer self.dropUpload();
+        // What is still sent is not read for the record: its reader was asked for what it read.
+        if (early_reply) self.request_body.release();
 
-        const keep = try self.relayReplies(is_head, early_reply, route, &upgrade);
+        const keep = self.relayReplies(is_head, early_reply, route, &upgrade) catch |err| {
+            // A program that sent its whole request and left without its reply: what it sent still
+            // goes to a host that answered before it had read it.
+            if (self.upload) |*u| if (early_reply and self.program_lost) {
+                if (!u.isDone() and !u.body.done()) try self.takeLast(u);
+                try self.sendRest(false);
+            };
+            return err;
+        };
+        if (early_reply) {
+            // Never used again: a host that answers a request it has not read may take the rest
+            // of it for another one.
+            // A host that gave no whole reply is not sent the rest: its program is told of it now.
+            if (self.reply_whole) try self.sendRest(request.fields.expect_continue);
+            if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
+            return false;
+        }
         return keep and !request.fields.connection_close;
+    }
+
+    /// Waits for the next request to begin on a connection kept open. False when none comes, or
+    /// none can go on: the program then finds the connection closed before it sends one, as it
+    /// would without Ravine, and opens another.
+    fn nextRequest(self: *Exchange) OneError!bool {
+        const client = &self.conn.client;
+        const upstream = &self.conn.upstream;
+        const deadline = net.deadlineIn(self.idleMs());
+        while (true) {
+            // No request waits for a reply: the host has nothing to say but that it leaves.
+            if (self.ulen == 0) switch (try upstream.tryRead(self.ubuf)) {
+                .moved => |n| self.ulen = n,
+                .ended => return false,
+                .want_read, .want_write => {},
+            };
+            if (self.ulen > 0) {
+                // Taken for the reply to the next request, it would answer something else.
+                self.note("\"reply-refused\",\"why\":\"answers-no-request\"", .{});
+                return false;
+            }
+            if (self.clen > 0) return true;
+            switch (try client.tryRead(self.cbuf)) {
+                .moved => |n| {
+                    self.clen = n;
+                    return true;
+                },
+                .ended => return false,
+                .want_read, .want_write => {},
+            }
+            var fds = [3]c.pollfd{
+                .{ .fd = client.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = upstream.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.conn.cancel, .events = c.POLL.IN, .revents = 0 },
+            };
+            try net.pollUntil(&fds, deadline);
+        }
     }
 
     /// What the rules let through: `held` waits for your answer first.
@@ -2903,14 +3416,16 @@ const Exchange = struct {
     }
 
     /// Reads the host's reply and those before it (`1xx`), and forwards them. Returns whether the
-    /// connection can carry another request. After `early_reply`, a reply that came before the
-    /// request's body ended, it cannot.
+    /// host goes on reading after it. `early_reply`: the reply came before the request's body
+    /// ended.
     fn relayReplies(self: *Exchange, is_head: bool, early_reply: bool, route: ?model.Route, upgrade: *Upgrade) OneError!bool {
         // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
+        self.reply_whole = false;
         const reply_deadline = net.deadlineIn(self.conn.shared.timeouts.response_header_ms);
         while (true) {
-            const reply_head_len = (http1.readHead(&self.conn.upstream, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
+            const reply_head_len = (http1.readHead(HostHead{ .ex = self }, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
                 error.Closed => return error.Closed,
+                error.Cut => return error.Cut,
                 error.TimedOut => return error.TimedOut,
                 else => {
                     self.note("\"reply-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
@@ -2956,8 +3471,12 @@ const Exchange = struct {
                 try self.forwardInterim(reply_head_len, &response);
                 continue;
             }
-            const keep = try self.relayReply(&response, reply_head_len, is_head, route);
-            return keep and !early_reply;
+            const keep = self.relayReply(&response, reply_head_len, is_head, route) catch |err| switch (err) {
+                // Begun and not ended: the program must not take it for whole.
+                error.Closed, error.TimedOut, error.Cut => return error.Cut,
+            };
+            self.reply_whole = true;
+            return keep;
         }
     }
 
@@ -2965,6 +3484,9 @@ const Exchange = struct {
     fn forwardInterim(self: *Exchange, head_len: usize, response: *const http1.Response) OneError!void {
         try self.searchHead(self.ubuf[0..head_len], response);
         try self.sendProgram(self.ubuf[0..head_len]);
+        if (response.status == 100) if (self.upload) |*u| {
+            u.told = true;
+        };
         std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - head_len], self.ubuf[head_len..self.ulen]);
         self.ulen -= head_len;
     }
@@ -2982,8 +3504,18 @@ const Exchange = struct {
         }
     }
 
-    /// Holds the request for your answer, and readies it to be sent once let go. False once it
-    /// was refused.
+    /// Registers a request about to be sent, so that a newer policy whose rules refuse it cuts it
+    /// whatever it still carries. One that came into force since it was decided cuts it here.
+    fn goesOn(self: *Exchange, request: *const policy.Request) OneError!void {
+        if (self.conn.registry().requestOn(&self.conn.entry, request)) return;
+        self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+        return error.Cut;
+    }
+
+    /// What became of a request held for your answer, once it is ready to be sent.
+    const Settled = enum { refused, by_rule, by_you };
+
+    /// Holds the request for your answer, and readies it to be sent once let go.
     fn settleHeldRequest(
         self: *Exchange,
         b: *hold.Fingerprint.Begun,
@@ -2993,7 +3525,7 @@ const Exchange = struct {
         tools_hold_now: ?ToolsNow,
         route: ?model.Route,
         method: []const u8,
-    ) OneError!bool {
+    ) OneError!Settled {
         var fp = b.finish(hold.bodyHash(held_body));
         if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
         fp.heldBy(http_rule, null);
@@ -3008,10 +3540,11 @@ const Exchange = struct {
             error.OutOfMemory => return error.Cut,
         };
         const yes = switch (try self.holdRequest(&fp, route, method)) {
-            .stop => return false,
+            .stop => return .refused,
             .go => |y| y,
         };
-        return self.readyAfterHold(&fp, yes, route, method);
+        if (!self.readyAfterHold(&fp, yes, route, method)) return .refused;
+        return if (yes == null) .by_rule else .by_you;
     }
 
     fn wipeHead(self: *Exchange, len: usize, scratch_used: usize) void {
@@ -3021,111 +3554,457 @@ const Exchange = struct {
 
     /// How a request's body went.
     const BodyEnd = struct {
-        /// The host answered before the body ended: the reply is then forwarded and the
-        /// connection is not used again.
-        early: bool = false,
         /// Every byte of its content was decoded and handed to the reader.
         read_whole: bool = true,
         /// Bytes of content, as they came.
         content: u64 = 0,
     };
 
-    /// Forwards the request's body, or, with `keep`, keeps it there, as it came, for the caller
-    /// to send once it has read it.
-    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, keep: ?*std.ArrayList(u8), hold_to_parse: bool) OneError!BodyEnd {
-        const idle_ms = self.idleMs();
+    /// The body of a request on its way to the host.
+    const Upload = struct {
+        body: http1.Body,
+        /// Read from the program and not taken apart yet, in `cbuf`.
+        rest: []u8,
+        /// Taken apart, and to be written to the host as it came.
+        out: []const u8 = &.{},
+        coding: decode.Coding,
+        /// Reads what the coding hides, for as long as it can.
+        decoder: ?decode.Decoder = null,
+        unread: ?[]const u8 = null,
+        content: u64 = 0,
+        /// The body was read before it is sent: nothing of it is read again.
+        was_held: bool = false,
+        /// The host takes no more of it.
+        refused: bool = false,
+        /// The program was told to send it (`100 Continue`).
+        told: bool = false,
+        /// What a step that could not go on waits for.
+        waits: enum { program_in, program_out, host_in, host_out } = .host_out,
+        /// The last of the body, of a program that is gone (`takeLast`). `rest` lies in it then.
+        last: std.ArrayList(u8) = .empty,
+
+        fn of(body: http1.Body, rest: []u8, coding: decode.Coding) Upload {
+            var u: Upload = .{ .body = body, .rest = rest, .coding = coding };
+            switch (coding) {
+                .identity => {},
+                else => {
+                    u.decoder = decode.Decoder.init(coding, request_decode_max) catch null;
+                    if (u.decoder == null) u.unread = "coding-not-read";
+                },
+            }
+            return u;
+        }
+
+        /// A body read whole before it is sent. `rest` is what came after it.
+        fn ofHeld(bytes: []const u8, rest: []u8) Upload {
+            return .{ .body = .init(.none), .rest = rest, .out = bytes, .coding = .identity, .was_held = true };
+        }
+
+        fn deinit(u: *Upload, gpa: std.mem.Allocator) void {
+            if (u.decoder) |*d| d.deinit();
+            u.decoder = null;
+            u.last.clearAndFree(gpa);
+        }
+
+        fn isDone(u: *const Upload) bool {
+            return u.out.len == 0 and u.body.done();
+        }
+    };
+
+    /// Takes apart what of `rest` belongs to the body: its content is looked through for
+    /// placeholders and given to `reader`. Returns how many bytes that is.
+    fn takeBody(self: *Exchange, u: *Upload, reader: *model.MaybeReader) struct { used: usize, broken: ?anyerror } {
+        var tee: RequestTee = .{ .detector = if (self.detector) |*d| d else null, .body = reader };
+        var used: usize = 0;
+        while (used < u.rest.len and !u.body.done()) {
+            const seg = u.body.next(u.rest[used..]) catch |err| return .{ .used = used, .broken = err };
+            const bytes = u.rest[used..][0..seg.len];
+            switch (seg.kind) {
+                // A placeholder in a request's trailer is noted as anywhere else.
+                .trailer => if (self.detector) |*d| d.feed(bytes),
+                .content => {
+                    u.content += bytes.len;
+                    if (u.unread) |_| {} else if (u.decoder) |*d| {
+                        d.feed(bytes, self.dscratch, &tee) catch |err| {
+                            u.unread = switch (err) {
+                                error.TooLarge => "unpacks-past-the-limit",
+                                else => "not-what-its-coding-says",
+                            };
+                        };
+                    } else tee.plain(bytes);
+                },
+                .framing, .end => {},
+            }
+            used += seg.len;
+        }
+        return .{ .used = used, .broken = null };
+    }
+
+    /// Says what could not be read of a body, and which placeholders it held.
+    fn noteBody(self: *Exchange, u: *Upload) void {
+        if (u.decoder) |*d| {
+            // A coding that stops before the body does leaves bytes nobody read.
+            if (u.unread == null and !d.atEnd()) u.unread = "not-what-its-coding-says";
+        }
+        if (u.unread) |why| self.note("\"request-body-not-read\",\"why\":\"{s}\",\"coding\":\"{s}\"", .{ why, u.coding.name() });
+        const d = if (self.detector) |*d| d else return;
+        for (d.found.slice()) |r| {
+            self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"where\":\"body\",\"form\":\"{s}\",\"at\":{d}", .{ self.placeholderName(r.secret), r.kind.name(), r.at });
+        }
+        if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
+    }
+
+    /// Lets go of a request read whole: the memory, and what it counted.
+    fn dropHeld(self: *Exchange) void {
+        std.crypto.secureZero(u8, self.held.items);
+        self.held.clearAndFree(self.gpa);
+        self.held_share.drop();
+    }
+
+    /// Reads more of a body kept whole. Null once it has to give its room back: it came slowly,
+    /// and the computer's connections keep more than half of what they may, so that programs
+    /// that send a byte now and then never keep the others out.
+    fn readKept(self: *Exchange, began_ms: i64) net.Error!?usize {
+        const client = &self.conn.client;
+        const shared = self.conn.shared;
+        const slow_ms = shared.timeouts.slow_body_ms;
+        const deadline = net.deadlineIn(self.idleMs());
+        while (true) {
+            _ = try net.leftMs(deadline);
+            const for_read = switch (try client.tryRead(self.cbuf[0..read_max])) {
+                .moved => |n| return n,
+                .ended => return 0,
+                .want_read => true,
+                .want_write => false,
+            };
+            if (net.monotonicMs() - began_ms > slow_ms and shared.kept.load(.monotonic) > shared.kept_max / 2) return null;
+            const slice = @min(deadline, net.monotonicMs() + @max(@divTrunc(slow_ms, 4), 1));
+            net.waitUntil(client.fd, for_read, slice, self.conn.cancel) catch |err| switch (err) {
+                error.TimedOut => {},
+                error.Closed => return err,
+            };
+        }
+    }
+
+    /// Reads the request's body whole into `held`, as it came, for the caller to send once it has
+    /// read it.
+    fn holdRequestBody(self: *Exchange, body: http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, hold_to_parse: bool) OneError!BodyEnd {
+        if (self.detector) |*d| d.reset();
+        var u: Upload = .of(body, rest.*, coding);
+        defer u.deinit(self.gpa);
+        const began_ms = net.monotonicMs();
+        while (!u.body.done()) {
+            if (u.rest.len == 0) {
+                const n = try self.readKept(began_ms) orelse {
+                    self.note("\"request-refused\",\"why\":\"too-slow-to-read-before-sending\"", .{});
+                    self.answer("408 Request Timeout", "it is read whole before it is sent, and it came too slowly while other requests waited for room");
+                    return error.Cut;
+                };
+                if (n == 0) return error.Closed;
+                u.rest = self.cbuf[0..n];
+            }
+            const took = self.takeBody(&u, reader);
+            // A request that breaks its framing is not sent at all.
+            if (took.broken) |err| {
+                self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
+                return error.Cut;
+            }
+            if (self.held.items.len + took.used > request_hold_max) {
+                self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
+                self.answer("413 Content Too Large", if (hold_to_parse)
+                    "a limited computer's model call is read before it is sent, and this one is too large"
+                else
+                    "a request held for your answer is read whole first, and this one is too large");
+                return error.Cut;
+            }
+            if (!self.held_share.add(took.used)) {
+                self.note("\"request-refused\",\"why\":\"too-many-read-before-sending\"", .{});
+                // Nothing is wrong with this one: the same request passes once there is room.
+                self.answerWith("503 Service Unavailable", "Retry-After: 1\r\n", "it is read whole before it is sent, and other requests of this computer that are fill the room for that");
+                return error.Cut;
+            }
+            self.held.appendSlice(self.gpa, u.rest[0..took.used]) catch return error.Cut;
+            u.rest = u.rest[took.used..];
+        }
+        rest.* = u.rest;
+        self.noteBody(&u);
+        return .{ .read_whole = u.unread == null, .content = u.content };
+    }
+
+    /// Sends the request's body. Returns true when the host answered before it had all of it, or
+    /// takes no more of it: its reply is then forwarded while what can be sent still is, and the
+    /// connection is not used again.
+    fn sendBody(self: *Exchange) OneError!bool {
+        if (self.detector) |*d| {
+            if (self.upload) |*u| if (!u.was_held) d.reset();
+        }
+        var limit: Limit = .idle(self);
+        while (self.upload) |*u| {
+            if (u.refused) return true;
+            if (u.isDone()) {
+                self.endUpload(u);
+                return false;
+            }
+            // The host may answer before the body ends, with `100 Continue` or with a refusal.
+            if (try self.interimOrEarly()) return true;
+            try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
+        }
+        return false;
+    }
+
+    /// How long a wait for the host goes before the program's side is looked at.
+    const look_ms = 50;
+
+    /// Sends what is left of the body once the host's reply ended, for as long as the host takes
+    /// it: it may still read what it was told it would get, slowly, also after a reply that says
+    /// close, which says only that no further request is taken. It ends once the host refuses
+    /// bytes, or once the body can never be whole, its program gone. With `waits_to_send`, a
+    /// program that has sent none of it was told by the reply not to, unless it was told to send
+    /// it before: a host may say both at once.
+    fn sendRest(self: *Exchange, waits_to_send: bool) OneError!void {
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
-        if (self.detector) |*d| d.reset();
-        var decoder: ?decode.Decoder = null;
-        defer if (decoder) |*d| d.deinit();
-        var unread: ?[]const u8 = null;
-        switch (coding) {
-            .identity => {},
-            else => {
-                decoder = decode.Decoder.init(coding, request_decode_max) catch null;
-                if (decoder) |_| {} else unread = "coding-not-read";
-            },
+        var limit: Limit = .idle(self);
+        // A reply that ends with its connection ends for the program at once.
+        if (self.host_ended) client.endWriting(!self.cut_short);
+        while (self.upload) |*u| {
+            // What is left of a reply no one takes goes nowhere.
+            if (self.program_lost) self.ulen = 0;
+            if (u.refused or self.ulen > 0) return;
+            if (waits_to_send and !u.told and !u.was_held and u.content == 0 and u.rest.len == 0) return;
+            if (u.isDone()) return self.endUpload(u);
+            if (!self.host_ended) switch (try upstream.tryRead(self.ubuf)) {
+                // A second reply answers nothing.
+                .moved => if (self.program_lost) continue else return,
+                // It closed, or only finished sending, with a goodbye in TLS or without: what it
+                // takes tells.
+                .ended => self.host_ended = true,
+                .want_read, .want_write => {},
+            };
+            // While bytes wait for the host nothing is read of the program, which may be gone.
+            const looks = u.out.len > 0 and !u.body.done() and u.last.items.len == 0;
+            var next = limit;
+            if (looks) next.at = @min(limit.at, net.deadlineIn(look_ms));
+            const before = .{ .sent = upstream.written_total, .came = client.read_total };
+            // The end of what a host sends would end every wait for more of it at once.
+            self.waitWith(upstream, if (self.host_ended) 0 else c.POLL.IN, &next) catch |err| switch (err) {
+                error.TimedOut => {
+                    if (!looks or net.monotonicMs() >= limit.at) return err;
+                    if (peerGone(client.fd, true)) try self.takeLast(u);
+                },
+                error.Closed, error.Cut => return err,
+            };
+            if (upstream.written_total != before.sent or client.read_total != before.came) limit.moved();
         }
-        var tee: RequestTee = .{ .detector = if (self.detector) |*d| d else null, .body = reader };
-        var end: BodyEnd = .{};
+    }
 
-        while (!body.done()) {
-            if (rest.len == 0) {
-                // The host may answer before the body ends, with 100 Continue or with a refusal.
-                // It has nothing to answer while the request is held.
-                const from_host = if (keep) |_| false else switch (try net.waitEither(client, upstream, idle_ms)) {
-                    .first => false,
-                    .second => true,
-                };
-                if (from_host) {
-                    if (try self.interimOrEarly()) {
-                        end.early = true;
-                        break;
-                    }
-                    continue;
-                }
-                const n = try client.read(self.cbuf[0..read_max], idle_ms);
-                if (n == 0) return error.Closed;
-                rest.* = self.cbuf[0..n];
-            }
-            // Everything of this piece that belongs to the body goes on in one write, as it came.
-            var used: usize = 0;
-            while (used < rest.len and !body.done()) {
-                const seg = body.next(rest.*[used..]) catch |err| {
-                    // What was well-formed before the break was the program's to send, unless
-                    // the request is held: then none of it goes.
-                    if (keep) |_| {} else try upstream.writeAll(rest.*[0..used], idle_ms);
-                    self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
-                    return error.Cut;
-                };
-                const bytes = rest.*[used..][0..seg.len];
-                switch (seg.kind) {
-                    // A placeholder in a request's trailer is noted as anywhere else.
-                    .trailer => if (self.detector) |*d| d.feed(bytes),
-                    .content => {
-                        end.content += bytes.len;
-                        if (unread) |_| {} else if (decoder) |*d| {
-                            d.feed(bytes, self.dscratch, &tee) catch |err| {
-                                unread = switch (err) {
-                                    error.TooLarge => "unpacks-past-the-limit",
-                                    else => "not-what-its-coding-says",
-                                };
-                            };
-                        } else {
-                            tee.plain(bytes);
-                        }
+    /// Takes what a program that ended its side left in its socket, which is the last of the
+    /// request's body. Ends the exchange when that is not the whole of it: it never can be.
+    fn takeLast(self: *Exchange, u: *Upload) OneError!void {
+        // Not `cbuf`, whose bytes are still on their way to the host.
+        u.last.appendSlice(self.gpa, u.rest) catch return error.Closed;
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) switch (self.conn.client.tryRead(&buf) catch break) {
+            .moved => |n| u.last.appendSlice(self.gpa, buf[0..n]) catch return error.Closed,
+            .want_read, .want_write, .ended => break,
+        };
+        u.rest = u.last.items;
+        // Looked at in a copy: `takeBody` reads it as it goes on.
+        var body = u.body;
+        var at: usize = 0;
+        while (at < u.rest.len and !body.done()) {
+            const seg = body.next(u.rest[at..]) catch return error.Closed;
+            at += seg.len;
+        }
+        if (!body.done()) return error.Closed;
+    }
+
+    /// Sends what can be of the body without waiting, one piece at most. Returns whether anything
+    /// moved.
+    fn stepUpload(self: *Exchange, u: *Upload) OneError!bool {
+        const upstream = &self.conn.upstream;
+        var moved = false;
+        while (!u.refused) {
+            if (u.out.len > 0) {
+                switch (upstream.tryWrite(u.out) catch net.Stream.Step.ended) {
+                    .moved => |n| {
+                        u.out = u.out[n..];
+                        return true;
                     },
-                    .framing, .end => {},
+                    .want_read => u.waits = .host_in,
+                    .want_write => u.waits = .host_out,
+                    // It may have said why first.
+                    .ended => u.refused = true,
                 }
-                used += seg.len;
+                return moved;
             }
-            if (keep) |h| {
-                if (h.items.len + used > request_hold_max) {
-                    self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
-                    self.answer("413 Content Too Large", if (hold_to_parse)
-                        "a limited computer's model call is read before it is sent, and this one is too large"
-                    else
-                        "a request held for your answer is read whole first, and this one is too large");
-                    return error.Cut;
+            if (u.body.done()) return moved;
+            if (u.rest.len == 0) {
+                switch (try self.conn.client.tryRead(self.cbuf[0..read_max])) {
+                    .moved => |n| u.rest = self.cbuf[0..n],
+                    .want_read => {
+                        u.waits = .program_in;
+                        return moved;
+                    },
+                    .want_write => {
+                        u.waits = .program_out;
+                        return moved;
+                    },
+                    .ended => return error.Closed,
                 }
-                h.appendSlice(self.gpa, rest.*[0..used]) catch return error.Cut;
-            } else try upstream.writeAll(rest.*[0..used], idle_ms);
-            rest.* = rest.*[used..];
-        }
-        if (decoder) |*d| {
-            // A coding that stops before the body does leaves bytes nobody read.
-            if (unread == null and !d.atEnd()) unread = "not-what-its-coding-says";
-        }
-        end.read_whole = unread == null;
-        if (unread) |why| self.note("\"request-body-not-read\",\"why\":\"{s}\",\"coding\":\"{s}\"", .{ why, coding.name() });
-        if (self.detector) |*d| {
-            for (d.found.slice()) |r| {
-                self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"where\":\"body\",\"form\":\"{s}\",\"at\":{d}", .{ self.placeholderName(r.secret), r.kind.name(), r.at });
+                moved = true;
             }
-            if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
+            // Everything of this piece that belongs to the body goes on as it came.
+            const took = self.takeBody(u, &self.request_body);
+            if (took.broken) |err| {
+                // What was well-formed before the break was the program's to send.
+                try upstream.writeAll(u.rest[0..took.used], self.idleMs());
+                self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
+                return error.Cut;
+            }
+            u.out = u.rest[0..took.used];
+            u.rest = u.rest[took.used..];
         }
-        return end;
+        return moved;
+    }
+
+    /// The whole body was sent: what came after it belongs to the next request.
+    fn endUpload(self: *Exchange, u: *Upload) void {
+        if (!u.was_held) {
+            self.noteBody(u);
+            // What a program that is gone sent after it is no request: there is no one to answer.
+            const after = if (u.last.items.len > 0) u.rest[0..0] else u.rest;
+            std.mem.copyForwards(u8, self.cbuf[0..after.len], after);
+            self.clen = after.len;
+        }
+        const was_held = u.was_held;
+        self.dropUpload();
+        // Its reply may last for minutes: what was sent is not kept meanwhile.
+        if (was_held) self.dropHeld();
+    }
+
+    fn dropUpload(self: *Exchange) void {
+        if (self.upload) |*u| u.deinit(self.gpa);
+        self.upload = null;
+    }
+
+    /// How long a wait of the exchange may last.
+    const Limit = struct {
+        at: i64,
+        /// Starts again each time something moves; null for a limit on the whole.
+        idle_ms: ?i32 = null,
+
+        fn idle(self: *const Exchange) Limit {
+            return .{ .at = net.deadlineIn(self.idleMs()), .idle_ms = self.idleMs() };
+        }
+
+        fn moved(l: *Limit) void {
+            if (l.idle_ms) |ms| l.at = net.deadlineIn(ms);
+        }
+    };
+
+    /// Whether the head of another request came whole. One that did not, from a program that ended
+    /// its side, never will.
+    fn holdsRequest(self: *const Exchange) bool {
+        return (http1.headEnd(self.cbuf[0..self.clen]) catch null) != null;
+    }
+
+    /// Waits until `s` is ready for `event`, or something else moved meanwhile: what is left of
+    /// the request's body goes on, whatever the exchange waits for, and once none is, the host is
+    /// told when the program ends. The caller tries again.
+    fn waitWith(self: *Exchange, s: *const net.Stream, event: i16, limit: *Limit) OneError!void {
+        const sends: ?*Upload = if (self.upload) |*u| (if (u.refused) null else u) else null;
+        if (sends) |u| {
+            if (try self.stepUpload(u)) {
+                limit.moved();
+                return;
+            }
+        }
+        const client = &self.conn.client;
+        const upstream = &self.conn.upstream;
+        var fds = [3]c.pollfd{
+            .{ .fd = client.fd, .events = 0, .revents = 0 },
+            .{ .fd = upstream.fd, .events = 0, .revents = 0 },
+            .{ .fd = self.conn.cancel, .events = c.POLL.IN, .revents = 0 },
+        };
+        const program = &fds[0];
+        const host = &fds[1];
+        (if (s == client) program else host).events |= event;
+        if (sends) |u| if (!u.refused and !u.isDone()) switch (u.waits) {
+            .program_in => program.events |= c.POLL.IN,
+            .program_out => program.events |= c.POLL.OUT,
+            .host_in => host.events |= c.POLL.IN,
+            .host_out => host.events |= c.POLL.OUT,
+        };
+        const watches = self.upload == null and !self.program_ended and self.clen < self.cbuf.len;
+        if (watches) {
+            // What it sends meanwhile is the start of its next request.
+            switch (try client.tryRead(self.cbuf[self.clen..])) {
+                .moved => |n| self.clen += n,
+                .ended => self.program_ended = true,
+                .want_read, .want_write => {},
+            }
+            if (!self.program_ended) program.events |= c.POLL.IN;
+        }
+        if (self.program_ended and !self.host_told and self.upload == null and !self.holdsRequest()) {
+            // It left, or is only done sending: the host is told what Ravine was told, and stops
+            // its work or answers, as it would without Ravine. A request that is already here is
+            // sent first.
+            self.host_told = true;
+            upstream.endWriting(!client.cut_short);
+            return;
+        }
+        // A socket nothing is asked of would still say that its other side is gone, and end every
+        // wait at once.
+        for (fds[0..2]) |*p| {
+            if (p.events == 0) p.fd = -1;
+        }
+        try net.pollUntil(&fds, limit.at);
+    }
+
+    /// Reads what the host sends into `buf`. 0 at its end.
+    fn readHost(self: *Exchange, buf: []u8, limit: *Limit) OneError!usize {
+        const upstream = &self.conn.upstream;
+        while (true) {
+            _ = try net.leftMs(limit.at);
+            switch (try upstream.tryRead(buf)) {
+                .moved => |n| return n,
+                .ended => return 0,
+                .want_read => try self.waitWith(upstream, c.POLL.IN, limit),
+                .want_write => try self.waitWith(upstream, c.POLL.OUT, limit),
+            }
+        }
+    }
+
+    /// The host's side, for `http1.readHead`.
+    const HostHead = struct {
+        ex: *Exchange,
+
+        pub fn readUntil(h: HostHead, buf: []u8, deadline: i64) OneError!usize {
+            var limit: Limit = .{ .at = deadline };
+            return h.ex.readHost(buf, &limit);
+        }
+    };
+
+    fn sendProgram(self: *Exchange, bytes: []const u8) OneError!void {
+        const client = &self.conn.client;
+        var limit: Limit = .idle(self);
+        var done: usize = 0;
+        while (done < bytes.len) {
+            _ = try net.leftMs(limit.at);
+            switch (client.tryWrite(bytes[done..]) catch |err| {
+                self.program_lost = true;
+                return err;
+            }) {
+                .moved => |n| {
+                    done += n;
+                    limit.moved();
+                },
+                .ended => return error.Closed,
+                .want_read => try self.waitWith(client, c.POLL.IN, &limit),
+                .want_write => try self.waitWith(client, c.POLL.OUT, &limit),
+            }
+        }
     }
 
     /// The headers and query parameters a credential sits in, whatever its format. A header's
@@ -3246,19 +4125,21 @@ const Exchange = struct {
         return "";
     }
 
-    /// The host sent something while the request's body was still coming. An interim reply is
-    /// forwarded; anything else is a reply ahead of time, left for the caller.
+    /// Reads what the host sent while the request's body is still sent, if anything. An interim
+    /// reply is forwarded; anything else is a reply ahead of time, left for the caller.
     fn interimOrEarly(self: *Exchange) OneError!bool {
-        const idle_ms = self.idleMs();
-        const upstream = &self.conn.upstream;
-        const n = try upstream.read(self.ubuf[self.ulen..], idle_ms);
-        if (n == 0) return error.Closed;
-        self.ulen += n;
-        const end = (http1.headEnd(self.ubuf[0..self.ulen]) catch return true) orelse return false;
-        var response: http1.Response = undefined;
-        response.parse(self.ubuf[0..end]) catch return true;
-        if (response.status >= 200 or response.status == 101) return true;
-        try self.forwardInterim(end, &response);
+        // A side that ended or was reset may have said why first: the caller finds out.
+        switch (self.conn.upstream.tryRead(self.ubuf[self.ulen..]) catch return true) {
+            .moved => |n| self.ulen += n,
+            .ended => return true,
+            .want_read, .want_write => return false,
+        }
+        while (http1.headEnd(self.ubuf[0..self.ulen]) catch return true) |end| {
+            var response: http1.Response = undefined;
+            response.parse(self.ubuf[0..end]) catch return true;
+            if (response.status >= 200 or response.status == 101) return true;
+            try self.forwardInterim(end, &response);
+        }
         return false;
     }
 
@@ -3318,7 +4199,7 @@ const Exchange = struct {
         const reader = &self.reply_body;
         if (route) |r| {
             const content_type = if (response.fields.content_type) |s| s.of(head) else "";
-            const framing: model.Framing = if (std.ascii.startsWithIgnoreCase(content_type, "text/event-stream")) .events else .json;
+            const framing: model.Framing = if (isEventStream(content_type)) .events else .json;
             if (shared.decoders) |d| self.reply_body.reader = d.open(r, .reply, framing, self.sink.sink());
             // What the provider says of its limits travels in headers, under each provider's own
             // names: they are recorded as they are.
@@ -3366,19 +4247,28 @@ const Exchange = struct {
                 !decode.codingOf(if (again.fields.content_encoding) |s| s.of(head) else null).same(coding)) return self.cut("value-in-the-framing");
         }
 
+        if (!kind.hasBody()) {
+            // No body follows, whatever coding the head names: a reply to HEAD, or a 304.
+            try self.sendProgram(head);
+            return keep;
+        }
         if (coding.isIdentity()) {
             try self.sendProgram(head);
-            try self.relayIdentity(kind, &rest, reader);
+            const content_type = if (response.fields.content_type) |s| s.of(head) else "";
+            try self.relayIdentity(kind, isEventStream(content_type), &rest, reader);
             return keep;
         }
         switch (coding) {
             .unknown => return self.cut("coding-not-read"),
             else => {},
         }
-        // A compressed reply short enough to hold whole: searched before any of it goes on.
+        // A compressed reply short enough to hold whole: searched before any of it goes on. When
+        // there is no room to keep it, it goes on as one too long is.
+        var share: Share = .{ .shared = self.conn.shared };
+        defer share.drop();
         switch (kind) {
-            .length => |length| if (length <= self.applied.cfg.hold_whole_max) {
-                try self.relayHeldWhole(hs, response, head, length, coding, &rest, reader);
+            .length => |length| if (length <= self.applied.cfg.hold_whole_max and share.add(@intCast(length))) {
+                try self.relayHeldWhole(&share, hs, response, head, length, coding, &rest, reader);
                 return keep;
             },
             .none, .chunked, .until_close => {},
@@ -3388,19 +4278,69 @@ const Exchange = struct {
         return keep;
     }
 
-    fn sendProgram(self: *Exchange, bytes: []const u8) net.Error!void {
-        return self.conn.client.writeAll(bytes, self.idleMs());
+    /// Reads more of a reply's body into `buf`. 0 at the end of what the host sends.
+    fn readReply(self: *Exchange, buf: []u8) OneError!usize {
+        var limit: Limit = .idle(self);
+        return self.readHost(buf, &limit) catch |err| switch (err) {
+            error.TimedOut => self.cut("host-fell-silent"),
+            error.Closed, error.Cut => error.Cut,
+        };
+    }
+
+    /// Whether more of a reply is in `rest`: none in time while the search holds something that is
+    /// to go on by then (`redact.end_wait_ms`), and none at the end of one that lasts until its host
+    /// closes.
+    const More = enum { more, not_in_time, ended };
+
+    /// `moreOfReply`, waiting until `due` at most when there is one.
+    fn moreOfReplyBy(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, due: ?i64) OneError!More {
+        const at = due orelse return if (try self.moreOfReply(kind, rest)) .more else .ended;
+        if (rest.len > 0) return .more;
+        const buf = self.ubuf[0..read_max];
+        var limit: Limit = .{ .at = at };
+        const n = n: {
+            // What came already is read first, however late it is.
+            switch (self.conn.upstream.tryRead(buf) catch return error.Cut) {
+                .moved => |n| break :n n,
+                .ended => break :n 0,
+                .want_read, .want_write => {},
+            }
+            break :n self.readHost(buf, &limit) catch |err| return switch (err) {
+                error.TimedOut => .not_in_time,
+                error.Closed, error.Cut => error.Cut,
+            };
+        };
+        return if (try self.tookOfReply(kind, rest, n)) .more else .ended;
     }
 
     /// Reads more of a reply into `rest` once nothing is left in it. False at the end of a reply
     /// that lasts until its host closes.
     fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
         if (rest.len > 0) return true;
-        const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
-        if (n == 0) return if (kind.isUntilClose()) false else error.Cut;
+        return self.tookOfReply(kind, rest, try self.readReply(self.ubuf[0..read_max]));
+    }
+
+    /// `n` bytes of a reply were read into `ubuf`, 0 at the end of what its host sends.
+    fn tookOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, n: usize) OneError!bool {
+        if (n == 0) {
+            if (!kind.isUntilClose()) return self.cut("host-closed-before-the-end");
+            // As much as Ravine knows: the program is told the same.
+            self.cut_short = self.conn.upstream.cut_short;
+            self.host_ended = true;
+            return false;
+        }
         rest.* = self.ubuf[0..n];
         return true;
     }
+
+    const Told = struct {
+        reader: *model.MaybeReader,
+        any: bool = false,
+        pub fn plain(t: *Told, bytes: []const u8) void {
+            t.any = true;
+            t.reader.plain(bytes);
+        }
+    };
 
     /// Forwards a reply's body as it comes, and gives what it decodes to to `reader`, for as long
     /// as it can be decoded.
@@ -3408,10 +4348,13 @@ const Exchange = struct {
         var body = http1.Body.init(kind);
         var decoder: ?decode.Decoder = null;
         defer if (decoder) |*d| d.deinit();
-        var read = reader.reader != null;
+        var read = reader.reader != null and kind.hasBody();
+        // Whether some of it was given to the reader, which then says itself what is missing.
+        var told: Told = .{ .reader = reader };
         if (read and !coding.isIdentity()) {
             decoder = decode.Decoder.init(coding, reply_decode_max) catch null;
             read = decoder != null;
+            if (!read) reader.not_given += 1;
         }
         while (!body.done()) {
             if (!try self.moreOfReply(kind, rest)) break;
@@ -3425,8 +4368,9 @@ const Exchange = struct {
                 const bytes = rest.*[used..][0..seg.len];
                 if (read and seg.kind.isContent()) {
                     if (decoder) |*d| {
-                        d.feed(bytes, self.dscratch, reader) catch {
+                        d.feed(bytes, self.dscratch, &told) catch {
                             read = false;
+                            if (!told.any) reader.not_given += 1;
                         };
                     } else reader.plain(bytes);
                 }
@@ -3437,8 +4381,14 @@ const Exchange = struct {
         }
     }
 
+    fn isEventStream(content_type: []const u8) bool {
+        return std.ascii.startsWithIgnoreCase(content_type, "text/event-stream");
+    }
+
     /// Forwards the body of a reply in no coding, every value of a secret in it replaced.
-    fn relayIdentity(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+    /// `events`: it is a stream of events, the end of each of which waits for the next one no longer
+    /// than `redact.end_wait_ms`.
+    fn relayIdentity(self: *Exchange, kind: http1.BodyKind, events: bool, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const r = if (self.redactor) |*red| red else return self.cut("not-searched");
         r.reset();
         var body = http1.Body.init(kind);
@@ -3448,15 +4398,20 @@ const Exchange = struct {
         const as_sent = if (chunked) null else reader;
         var red_body: RedactedBody = .of(if (chunked) self.readerRedactor() else null, reader);
         while (!body.done()) {
-            if (!try self.moreOfReply(kind, rest)) break;
+            switch (try self.moreOfReplyBy(kind, rest, r.due())) {
+                .more => {},
+                .ended => break,
+                .not_in_time => r.letGo(net.monotonicMs()),
+            }
+            const now = net.monotonicMs();
             // What this piece lets go goes on in one write, unless the search has no room left.
             while (rest.len > 0 and !body.done()) {
                 const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
                 const bytes = rest.*[0..seg.len];
-                if (r.buf.len - r.len < bytes.len or r.n_ext + 1 >= r.extents.len) try self.sendReady(r, as_sent);
+                if (r.buf.len - r.len < bytes.len or r.n_ext + 2 >= r.extents.len) try self.sendReady(r, as_sent);
                 switch (seg.kind) {
                     .content, .trailer => {
-                        r.content(bytes) catch return self.cut("held-too-much");
+                        (if (events) r.events(bytes, now) else r.content(bytes)) catch return self.cut("held-too-much");
                         if (chunked and seg.kind.isContent()) red_body.plain(bytes);
                     },
                     .framing => r.framing(bytes) catch return self.cut("held-too-much"),
@@ -3464,7 +4419,8 @@ const Exchange = struct {
                 }
                 rest.* = rest.*[seg.len..];
             }
-            try self.sendReady(r, as_sent);
+            // At its end all of it goes, in one write.
+            if (!body.done()) try self.sendReady(r, as_sent);
         }
         r.finish();
         red_body.finish();
@@ -3473,7 +4429,7 @@ const Exchange = struct {
     }
 
     /// Sends the program what `r` may let go, and gives it to `reader` when there is one.
-    fn sendReady(self: *Exchange, r: *redact.Redactor, reader: ?*model.MaybeReader) net.Error!void {
+    fn sendReady(self: *Exchange, r: *redact.Redactor, reader: ?*model.MaybeReader) OneError!void {
         const ready = r.ready();
         if (ready.len == 0) return;
         if (reader) |rd| rd.plain(ready);
@@ -3482,10 +4438,12 @@ const Exchange = struct {
     }
 
     /// Forwards the body of a compressed reply that streams: its bytes go on as they came, behind
-    /// a decoded copy that is searched. A value found cuts it.
+    /// a decoded copy that is searched, `redact.end_wait_ms` late at most. A value found cuts it.
     fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
+        var share: Share = .{ .shared = self.conn.shared };
+        defer share.drop();
         var red_body: RedactedBody = .of(self.readerRedactor(), reader);
         // The trailer, and the framing after it: no coding applies to it. Held, and searched
         // whole as a head is, before it goes.
@@ -3497,7 +4455,12 @@ const Exchange = struct {
         var body = http1.Body.init(kind);
         var ended = false;
         while (!ended) {
-            ended = body.done() or !try self.moreOfReply(kind, rest);
+            if (!body.done()) switch (try self.moreOfReplyBy(kind, rest, relay.g.due())) {
+                .more => {},
+                .ended => ended = true,
+                .not_in_time => {},
+            };
+            const now = net.monotonicMs();
             // One piece as it came from the host, framing and content.
             while (rest.len > 0 and !body.done()) {
                 const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
@@ -3508,12 +4471,21 @@ const Exchange = struct {
                 if (is_trailer or tail.items.len > 0) {
                     tail.appendSlice(self.gpa, rest.*[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest.*[0..seg.len], seg.kind.isContent(), &red_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest.*[0..seg.len], seg.kind.isContent(), now, &red_body) catch return self.cut("out-of-memory");
                 }
                 rest.* = rest.*[seg.len..];
             }
+            // After what came was read: what waits is searched with it first.
+            relay.g.letGo(now);
             ended = ended or body.done();
-            try self.applyGuardDecision(&relay, ended, null);
+            if (ended and relay.content_total == 0) {
+                // A body of no bytes at all: no coding begins in it, and there is nothing to
+                // search.
+                try self.sendProgram(relay.heldBytes());
+                break;
+            }
+            try self.applyGuardDecision(&relay, ended);
+            if (!share.set(relay.heldBytes().len)) return self.cut("held-too-much");
         }
         red_body.finish();
         if (tail.items.len > 0) {
@@ -3524,10 +4496,9 @@ const Exchange = struct {
         }
     }
 
-    fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool, head_first: ?[]const u8) OneError!void {
+    fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool) OneError!void {
         switch (r.decide(ended)) {
             .send => |n| {
-                if (head_first) |h| try self.sendProgram(h);
                 if (n > 0) {
                     try self.sendProgram(r.heldBytes()[0..n]);
                     r.sent(n);
@@ -3535,34 +4506,64 @@ const Exchange = struct {
             },
             .held_too_much => return self.cut("held-too-much"),
             .cut => |why| {
-                self.noteRemovals(&r.g.detectors.det.found, "body");
-                self.noteRemovals(&r.g.detectors.raw.found, "body-as-sent");
-                return self.cut(switch (why) {
-                    .value_found => "value-in-a-compressed-reply",
-                    .not_decodable => "not-what-its-coding-says",
-                    .too_large => "unpacks-past-the-limit",
-                    .none => "cut-for-no-reason",
-                });
+                return switch (why) {
+                    .value_found => self.cutFound(&r.g.detectors),
+                    .not_decodable => self.cut("not-what-its-coding-says"),
+                    .too_large => self.cut("unpacks-past-the-limit"),
+                    .none => self.cut("cut-for-no-reason"),
+                };
             },
         }
     }
 
-    const Plain = struct {
-        list: *std.ArrayList(u8),
-        gpa: std.mem.Allocator,
-        failed: bool = false,
-        pub fn plain(p: *Plain, bytes: []const u8) void {
-            p.list.appendSlice(p.gpa, bytes) catch {
-                p.failed = true;
-            };
+    /// Searches what a reply held whole decodes to, and gives it to its reading map, every value
+    /// in it replaced.
+    const HeldSearch = struct {
+        detectors: *guard.SecretDetectors,
+        body: *RedactedBody,
+        pub fn plain(t: *HeldSearch, bytes: []const u8) void {
+            t.detectors.feedPlain(bytes);
+            t.body.plain(bytes);
         }
     };
+
+    /// Keeps what a reply decodes to, every value in it replaced, in `list`, which has room for it.
+    const Rewritten = struct {
+        r: *redact.Redactor,
+        list: *std.ArrayList(u8),
+        failed: bool = false,
+
+        pub fn plain(t: *Rewritten, bytes: []const u8) void {
+            if (t.failed) return;
+            t.r.content(bytes) catch {
+                t.failed = true;
+                return;
+            };
+            t.take();
+        }
+
+        fn take(t: *Rewritten) void {
+            const ready = t.r.ready();
+            if (ready.len > t.list.capacity - t.list.items.len) {
+                t.failed = true;
+                return;
+            }
+            t.list.appendSliceAssumeCapacity(ready);
+            t.r.consume(ready.len);
+        }
+    };
+
+    fn cutFound(self: *Exchange, d: *const guard.SecretDetectors) OneError {
+        self.noteRemovals(&d.det.found, "body");
+        self.noteRemovals(&d.raw.found, "body-as-sent");
+        return self.cut("value-in-a-compressed-reply");
+    }
 
     /// Holds a compressed reply of a known, small length whole. With no value in it, it goes on
     /// as it came. With one, the value is replaced in the decoded body, which is written again
     /// in the same coding, uncompressed, with its new length: the one change this boundary makes
     /// to a reply's framing, and it is recorded.
-    fn relayHeldWhole(self: *Exchange, hs: *const HostSet, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+    fn relayHeldWhole(self: *Exchange, share: *Share, hs: *const HostSet, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const gpa = self.gpa;
         const wire = gpa.alloc(u8, @intCast(length)) catch return self.cut("out-of-memory");
         defer {
@@ -3570,58 +4571,59 @@ const Exchange = struct {
             std.crypto.secureZero(u8, wire);
             gpa.free(wire);
         }
-        var have: usize = 0;
+        var have = @min(rest.len, wire.len);
+        @memcpy(wire[0..have], rest.*[0..have]);
+        rest.* = rest.*[have..];
+        // Read where it is kept: `head` still lies in `ubuf`, and goes on only once the body was
+        // searched.
         while (have < wire.len) {
-            if (rest.len == 0) {
-                const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
-                if (n == 0) return error.Cut;
-                rest.* = self.ubuf[0..n];
-            }
-            const n = @min(rest.len, wire.len - have);
-            @memcpy(wire[have..][0..n], rest.*[0..n]);
+            const n = try self.readReply(wire[have..]);
+            if (n == 0) return self.cut("host-closed-before-the-end");
             have += n;
-            rest.* = rest.*[n..];
         }
+        // Searched as it is decoded, 64 KiB at a time: a few kilobytes decode to gigabytes. The
+        // bytes as they came are searched too: what the decoder steps over reaches the program.
+        var detectors = guard.SecretDetectors.init(gpa, &hs.set) catch return self.cut("out-of-memory");
+        defer detectors.deinit(gpa);
+        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
+        var search: HeldSearch = .{ .detectors = &detectors, .body = &red_body };
+        var dec = decode.Decoder.init(coding, reply_decode_max) catch return self.cut("out-of-memory");
+        defer dec.deinit();
+        dec.feed(wire, self.dscratch, &search) catch |err| return self.cut(switch (err) {
+            error.TooLarge => "unpacks-past-the-limit",
+            error.BadCoding, error.OutOfMemory => "not-what-its-coding-says",
+        });
+        if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
+        detectors.feedRaw(wire);
+        detectors.finish();
+        red_body.finish();
+        if (!detectors.found()) {
+            try self.sendProgram(head);
+            try self.sendProgram(wire);
+            return;
+        }
+
+        // Decoded again, every value replaced. One too large to keep, twice as it is written
+        // again, is cut as a reply that streams is.
+        const decoded: usize = if (dec.decoded <= held_decode_max) @intCast(dec.decoded) else return self.cutFound(&detectors);
+        if (!share.add(2 * decoded)) return self.cutFound(&detectors);
         var plain_list: std.ArrayList(u8) = .empty;
         defer {
             std.crypto.secureZero(u8, plain_list.items);
             plain_list.deinit(gpa);
         }
-        var sink: Plain = .{ .list = &plain_list, .gpa = gpa };
-        var dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
-        defer dec.deinit();
-        dec.feed(wire, self.dscratch, &sink) catch |err| {
-            switch (err) {
-                error.TooLarge => {},
-                else => return self.cut("not-what-its-coding-says"),
-            }
-            // Too large to hold decoded: searched as a reply that streams, from the bytes held.
-            std.crypto.secureZero(u8, plain_list.items);
-            plain_list.clearAndFree(gpa);
-            return self.relayHeldStreaming(hs, head, wire, coding, reader);
-        };
-        if (sink.failed) return self.cut("out-of-memory");
-        if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
-
-        var removals: redact.Removals = .{};
-        escaped.redactAll(gpa, &hs.set, plain_list.items, &removals, .{}) catch return self.cut("out-of-memory");
-        reader.plain(plain_list.items);
-        // The bytes as they came are searched too: what the decoder stepped over reaches the
-        // program as it is. Written again from the decoded body, they are gone.
-        var wire_found: redact.Removals = .{};
-        {
-            var det = redact.Detector.init(gpa, &hs.set) catch return self.cut("out-of-memory");
-            defer det.deinit(gpa);
-            det.feed(wire);
-            wire_found = det.found;
-        }
-        if (removals.count() == 0 and wire_found.count() == 0) {
-            try self.sendProgram(head);
-            try self.sendProgram(wire);
-            return;
-        }
-        self.noteRemovals(&removals, "body");
-        self.noteRemovals(&wire_found, "body-as-sent");
+        plain_list.ensureTotalCapacityPrecise(gpa, decoded) catch return self.cut("out-of-memory");
+        const red = if (self.redactor) |*x| x else return self.cut("not-searched");
+        red.reset();
+        var rewritten: Rewritten = .{ .r = red, .list = &plain_list };
+        var again_dec = decode.Decoder.init(coding, held_decode_max) catch return self.cut("out-of-memory");
+        defer again_dec.deinit();
+        again_dec.feed(wire, self.dscratch, &rewritten) catch return self.cut("not-what-its-coding-says");
+        red.finish();
+        rewritten.take();
+        if (rewritten.failed or plain_list.items.len != decoded) return self.cut("held-too-much");
+        self.noteRemovals(&red.removals, "body");
+        self.noteRemovals(&detectors.raw.found, "body-as-sent");
         const again = stored.encode(gpa, coding, plain_list.items) catch return self.cut("out-of-memory");
         defer gpa.free(again);
         // The head, with the new length in place of the old.
@@ -3638,12 +4640,8 @@ const Exchange = struct {
     }
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
-        self.noteRemovals(&f.saved_removals, "websocket");
         if (f.r) |r| self.noteRemovals(&r.removals, "websocket");
-        if (f.comp_detectors) |*d| {
-            self.noteRemovals(&d.det.found, "websocket");
-            self.noteRemovals(&d.raw.found, "websocket-as-sent");
-        }
+        if (f.raw) |*d| self.noteRemovals(&d.found, "websocket-as-sent");
         self.noteRemovals(&f.control_removals, "websocket-control");
         return self.cut(switch (err) {
             error.MaskedByHost => "websocket-frame-masked-by-host",
@@ -3657,23 +4655,11 @@ const Exchange = struct {
         });
     }
 
-    /// A reply held whole whose decoded body is too large to hold: the bytes held go through
-    /// the streaming guard, which keeps at most 64 KiB of what they decode to.
-    fn relayHeldStreaming(self: *Exchange, hs: *const HostSet, head: []u8, wire: []const u8, coding: decode.Coding, reader: *model.MaybeReader) OneError!void {
-        var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
-        defer relay.deinit(self.gpa);
-        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
-        relay.take(self.gpa, wire, true, &red_body) catch return self.cut("out-of-memory");
-        red_body.finish();
-        try self.applyGuardDecision(&relay, true, head);
-    }
-
     /// After `101 Switching Protocols`: the connection is a WebSocket. Every read host's frames
     /// are validated frame by frame, `permessage-deflate` is decoded in place, and when secrets
     /// are attached every payload is searched before forwarding (`ending-the-encrypted-connection-v2`).
     fn relayUpgraded(self: *Exchange, route: ?model.Route, head_len: usize, ws_ext: ws.Extensions) OneError!void {
         const shared = self.conn.shared;
-        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         var up_tap: ?Tap = null;
@@ -3692,7 +4678,7 @@ const Exchange = struct {
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }
             up_tap = .{ .body = &self.request_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.client_no_context_takeover, .scratch = self.dscratch };
-            down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .scratch = self.dscratch };
+            down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .reader_counts = true, .scratch = self.dscratch };
         }
         // Every read host inspects host frames (validating framing/RSV bits/unmasked server frames
         // and decoding `permessage-deflate` in place); when a secret is attached, payloads are also
@@ -3712,25 +4698,24 @@ const Exchange = struct {
             .gpa = self.gpa,
             .split = .{ .allow_deflate = ws_ext.permessage_deflate },
             .server_no_context_takeover = ws_ext.server_no_context_takeover,
+            .share = .{ .shared = shared },
         };
         defer frames.deinit();
-        // What already came after the two heads.
+        // What already came after the two heads goes first.
         if (self.ulen > head_len) {
-            const early = self.ubuf[head_len..self.ulen];
-            frames.feed(early) catch |err| return self.cutFrames(&frames, err);
-            try frames.flush(client, idle_ms, if (down_tap) |*t| t else null);
+            frames.feed(self.ubuf[head_len..self.ulen], net.monotonicMs()) catch |err| return self.cutFrames(&frames, err);
         }
         self.ulen = 0;
-        if (self.clen > 0) {
-            if (up_tap) |*t| t.bytes(self.cbuf[0..self.clen]);
-            try upstream.writeAll(self.cbuf[0..self.clen], idle_ms);
-            self.clen = 0;
-        }
-        const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, &frames, idle_ms);
-        if (err) |e| {
-            return self.cutFrames(&frames, e);
-        }
-        self.noteRemovals(&frames.saved_removals, "websocket");
+        if (up_tap) |*t| t.bytes(self.cbuf[0..self.clen]);
+        var t: Tunnel = .{
+            .up = .{ .from = client, .to = upstream, .buf = self.cbuf, .end = self.clen, .tap = if (up_tap) |*x| x else null },
+            .down = .{ .from = upstream, .to = client, .buf = self.ubuf, .tap = if (down_tap) |*x| x else null, .frames = &frames },
+            .half_close = false,
+            .idle_ms = self.idleMs(),
+        };
+        self.clen = 0;
+        if (t.run()) |err| return self.cutFrames(&frames, err);
+        self.cut_short = t.wasCut();
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
         if (up_tap) |up| if (down_tap) |down| {
@@ -3881,12 +4866,47 @@ const FakeDecoders = struct {
     }
 };
 
+/// Two connected sockets: Ravine's end, which never waits, then the other side's. Over TCP when
+/// `tcp`, else of the Unix kind.
+fn connectedPair(tcp: bool) ![2]net.Fd {
+    var pair: [2]net.Fd = undefined;
+    if (tcp) {
+        const listener = try net.listenTcp(net.Address.loopback(0));
+        defer net.close(listener);
+        pair[1] = try net.connectLoopback(net.boundPort(listener), 5000, -1);
+        errdefer net.close(pair[1]);
+        try net.wait(listener, true, 5000);
+        pair[0] = net.accept(listener) orelse return error.NoSocket;
+        // The other side of a test waits for what it reads and writes.
+        const flags = c.fcntl(pair[1], c.F.GETFL);
+        const nonblocking: c_int = @bitCast(c.O{ .NONBLOCK = true });
+        _ = c.fcntl(pair[1], c.F.SETFL, flags & ~nonblocking);
+    } else if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return error.NoSocket;
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        for (pair) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    try net.setNonBlocking(pair[0]);
+    return pair;
+}
+
+/// Closes a TCP connection as a crash or something on its way does: the other side is told of a
+/// reset, not of an end.
+fn reset(p: *Peer) void {
+    const at_once: c.linger = .{ .onoff = 1, .linger = 0 };
+    _ = c.setsockopt(p.fd, c.SOL.SOCKET, c.SO.LINGER, &at_once, @sizeOf(c.linger));
+    net.close(p.fd);
+    p.fd = -1;
+}
+
 /// A boundary with no TLS: its connections are handed over already decided, as `run` does.
 pub const Harness = struct {
     record: rec.Record,
     log: [2]c.fd_t,
     shared: *Shared,
     text: std.ArrayList(u8) = .empty,
+    /// Its test connections are TCP connections, which can be reset.
+    tcp: bool = false,
 
     pub fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
         return createWith(try config.parse(testing.allocator, cfg_text), decoders);
@@ -3961,17 +4981,16 @@ const TestConn = struct {
     thread: std.Thread = undefined,
 
     fn open(h: *Harness, host: []const u8) !*TestConn {
+        const t = try make(h, host);
+        t.thread = try std.Thread.spawn(.{}, run, .{t});
+        return t;
+    }
+
+    /// The connection decided, and not run yet.
+    fn make(h: *Harness, host: []const u8) !*TestConn {
         const gpa = testing.allocator;
-        var a: [2]c.fd_t = undefined;
-        var b: [2]c.fd_t = undefined;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &a)) return error.NoSocket;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &b)) return error.NoSocket;
-        if (@hasDecl(c.SO, "NOSIGPIPE")) {
-            const one: c_int = 1;
-            for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-        }
-        try net.setNonBlocking(a[0]);
-        try net.setNonBlocking(b[0]);
+        const a = try connectedPair(h.tcp);
+        const b = try connectedPair(h.tcp);
         const t = try gpa.create(TestConn);
         t.* = .{
             .conn = .{ .shared = h.shared, .id = h.shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .asked = null, .named = null, .port = 443 },
@@ -3983,7 +5002,6 @@ const TestConn = struct {
         try testing.expect(decision.same(.read));
         try testing.expect(t.conn.registry().attach(&t.conn.entry, client_slot, a[0]));
         try testing.expect(t.conn.registry().attach(&t.conn.entry, upstream_slot, b[0]));
-        t.thread = try std.Thread.spawn(.{}, run, .{t});
         return t;
     }
 
@@ -4417,9 +5435,9 @@ test "a request a rule holds waits alone for your yes, and goes on with the exac
 
     try t.program.write(charge);
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     // A yes for another body lets nothing go (`ApprovalBindsExactBody`).
-    const other = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash("{\"amount\":999}")).key;
+    const other = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash("{\"amount\":999}")).key;
     _ = try h.shared.holds.answer(.{ .key = other, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
@@ -4475,6 +5493,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
 
 /// What the engine was told of held requests, in a test.
 const HeldSeen = struct {
+    port: u16 = 0,
     path_buf: [hold.path_shown_max]u8 = undefined,
     path_len: usize = 0,
     rule_buf: [rules.id_max]u8 = undefined,
@@ -4486,6 +5505,7 @@ const HeldSeen = struct {
     }
     fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.port = fp.port;
         self.path_len = fp.path().len;
         @memcpy(self.path_buf[0..self.path_len], fp.path());
         self.rule_len = fp.heldRule().len;
@@ -4578,7 +5598,7 @@ test "a model call a tool rule holds waits for your yes on an ask naming the rul
     // still hold the tool, leaves it held.
     try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule), 2000);
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 2 });
     const at_host = try t.host.message(&hb);
     try testing.expect(std.mem.endsWith(u8, at_host, fetch_body));
@@ -4623,7 +5643,7 @@ test "a held tool whose kind carries a value of a secret shows it cleared on the
     }
     // A yes given once the hold ended is written down with the tools, and keeps no byte of the
     // value, as it is or in hex.
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     var file_buf: [8192]u8 = undefined;
@@ -4685,7 +5705,7 @@ test "a model call held by both a rule on its path and a tool rule waits on one 
     try t.program.write(call_with_fetch);
     try waitParked(h, 1);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"rule\":\"hold-fetch\",\"tool\":\"web_fetch_20250910\"") != null);
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expect(std.mem.endsWith(u8, try t.host.message(&hb), fetch_body));
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -4733,7 +5753,14 @@ const SeenDecoders = struct {
         // What a map read is written to the record, as a map's facts are.
         r.sink.line(r.sink.ctx, r.side, bytes[0..@min(bytes.len, model.line_max)]);
     }
-    fn endDocument(_: *anyopaque) void {}
+    fn endDocument(ptr: *anyopaque) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        const seen = switch (r.side) {
+            .request => &request_seen,
+            .reply => &reply_seen,
+        };
+        seen.append(testing.allocator, '\n') catch return;
+    }
     fn finishRequest(_: *anyopaque) model.Unreadable!model.RequestRead {
         return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = false };
     }
@@ -4840,7 +5867,7 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
     var hb: [4096]u8 = undefined;
     var pb: [4096]u8 = undefined;
     const body = hold.bodyHash(charge_body);
-    const one = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges?id=1", body).key;
+    const one = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges?id=1", body).key;
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
@@ -4905,7 +5932,7 @@ test "a held request's path keeps no value of a secret in the answers log: a lat
     }
     // Answered once the hold ended: the yes is kept for the next copy, written down with what
     // the rules match of the request.
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", target, hold.bodyHash(charge_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     var file_buf: [8192]u8 = undefined;
@@ -4953,7 +5980,7 @@ test "a rule put in force during a hold matches the held path as sent, though a 
         h.shared.holds.endAll();
         _ = try t.program.message(&pb);
     }
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", target, hold.bodyHash(charge_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     {
@@ -4993,7 +6020,7 @@ test "a request let go after its host closed the idle connection reaches it on a
     h.shared.dial = .{ .test_unchecked = true };
     var hb: [4096]u8 = undefined;
     var pb: [4096]u8 = undefined;
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     const listener = try net.listenTcp(net.Address.loopback(0));
     defer net.close(listener);
     {
@@ -5035,7 +6062,7 @@ test "a request let go is decided again on its path once its host is reached aga
     defer h.destroy();
     h.shared.dial = .{ .test_unchecked = true };
     var pb: [4096]u8 = undefined;
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     const listener = try net.listenTcp(net.Address.loopback(0));
     defer net.close(listener);
     var meanwhile: ApplyMeanwhile = .{
@@ -5235,6 +6262,490 @@ test "a deny put in force while a connection a yes let go waits on a silent reso
     try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") == null);
 }
 
+/// The key of the request held last.
+fn heldKey(h: *Harness) hold.Key {
+    const seen = h.shared.holds.seen.items;
+    return seen[seen.len - 1].key;
+}
+
+/// What a test needs to end real TLS on both sides of the boundary: one authority, which signs
+/// for the boundary and for the test's hosts, and which the boundary and the test's programs
+/// trust.
+const TlsRig = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    shared: *Shared,
+
+    fn start(h: *Harness) !TlsRig {
+        const gpa = testing.allocator;
+        const now = @divTrunc(net.nowMs(), 1000);
+        h.shared.leaf_key = try mint.KeyPair.generateDeterministic(@splat(5));
+        h.shared.authority = try mint.Authority.create(gpa, @splat(6), "Test authority", now, 30);
+        errdefer h.shared.authority.deinit(gpa);
+        const text = try mint.pem(gpa, "CERTIFICATE", h.shared.authority.cert);
+        defer gpa.free(text);
+        var path_buf: [160]u8 = undefined;
+        const sock = try testSocketPath(&path_buf, "roots");
+        var z_buf: [170]u8 = undefined;
+        const path = try std.mem.printSentinel(&z_buf, "{s}.pem", .{sock}, 0);
+        const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = c.unlink(path.ptr);
+        const wrote = c.write(fd, text.ptr, text.len);
+        net.close(fd);
+        if (wrote != text.len) return error.WriteFailed;
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(server_ctx);
+        const client_ctx = tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(client_ctx);
+        var key_buf: [160]u8 = undefined;
+        const key = try mint.privateKeyDer(h.shared.leaf_key, &key_buf);
+        const cert = h.shared.authority.cert;
+        if (tls.stls_ctx_set_server_creds(server_ctx, cert.ptr, cert.len, key.ptr, key.len) == 0) return error.TlsSetupFailed;
+        h.shared.server_ctx = server_ctx;
+        h.shared.client_ctx = client_ctx;
+        return .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .shared = h.shared };
+    }
+
+    fn stop(rig: *TlsRig) void {
+        tls.stls_ctx_free(rig.server_ctx);
+        tls.stls_ctx_free(rig.client_ctx);
+        rig.shared.authority.deinit(testing.allocator);
+    }
+
+    /// Ends the TLS of a connection `s` to the host `name`, as that host.
+    fn asHost(rig: *TlsRig, s: *net.Stream, name: []const u8) !void {
+        var leaf_buf: [leaf_der_max]u8 = undefined;
+        const leaf = try rig.shared.leafFor(name, &leaf_buf);
+        s.conn = tls.stls_server_new(rig.server_ctx, s.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.TlsSetupFailed;
+        try s.handshake(3000);
+    }
+
+    /// A program's connection through the handoff at `path` to `new.example`, its TLS ended by the
+    /// boundary.
+    fn program(rig: *TlsRig, path: []const u8, port: u16) !net.Stream {
+        const fd = try connectUnix(path);
+        errdefer net.close(fd);
+        try (Peer{ .fd = fd }).write(&proxyHeader(net.Address.loopback(port)));
+        try net.setNonBlocking(fd);
+        const alpn = "\x08http/1.1";
+        var s: net.Stream = .{ .fd = fd };
+        s.conn = tls.stls_client_new(rig.client_ctx, fd, "new.example", alpn, alpn.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_free(s.conn);
+        try s.handshake(3000);
+        return s;
+    }
+};
+
+/// One reply a program reads: its head and the body its length declares.
+fn replyOf(s: *net.Stream, buf: []u8) ![]const u8 {
+    var have: usize = 0;
+    while (true) {
+        if (std.mem.find(u8, buf[0..have], "\r\n\r\n")) |e| {
+            if (have >= e + 4 + try contentLength(buf[0 .. e + 4])) return buf[0..have];
+        }
+        const n = try s.read(buf[have..], 5000);
+        if (n == 0) return buf[0..have];
+        have += n;
+    }
+}
+
+/// A boundary that asks on unlisted hosts and reads `new.example`, with real TLS on both sides.
+const ReadRig = struct {
+    h: *Harness,
+    tls: TlsRig,
+    host: MockHost,
+    l: HandoffListener,
+    seen: HeldSeen,
+    path_buf: [128]u8,
+    path: []const u8,
+
+    /// The policy at `epoch`: `new.example` is at `port` unless it is 0, and `more` ends it.
+    fn policyText(buf: []u8, epoch: u64, port: u16, more: []const u8) ![]const u8 {
+        var at_buf: [128]u8 = undefined;
+        const at = if (port == 0) "" else try std.fmt.bufPrint(&at_buf, ",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]", .{port});
+        return std.fmt.bufPrint(buf, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}{s}}}", .{ epoch, at, more });
+    }
+
+    /// `resolved` says whether the policy places the host, which is otherwise looked up at
+    /// `upstream`.
+    fn start(r: *ReadRig, more: []const u8, resolved: bool) !void {
+        r.host = .{};
+        try r.host.start();
+        errdefer r.host.stop();
+        var buf: [1024]u8 = undefined;
+        r.h = try Harness.create(try policyText(&buf, 1, if (resolved) r.host.port else 0, more), null);
+        errdefer r.h.destroy();
+        r.tls = try TlsRig.start(r.h);
+        errdefer r.tls.stop();
+        r.host.tls = &r.tls;
+        r.h.shared.dial = .{ .test_unchecked = true };
+        r.h.shared.test_any_resolved = true;
+        r.seen = .{};
+        r.h.shared.hold_events = r.seen.events();
+        r.path = try testSocketPath(&r.path_buf, "readhost");
+        try r.l.start(r.h.shared, r.path, .{});
+    }
+
+    fn stop(r: *ReadRig) void {
+        r.l.stop();
+        r.host.stop();
+        r.tls.stop();
+        r.h.destroy();
+    }
+
+    fn give(r: *ReadRig, gen: u32, a: hold.Answer) !hold.Key {
+        const key = heldKey(r.h);
+        _ = try r.h.shared.holds.answer(.{ .key = key, .gen = gen, .answer = a, .version = r.h.shared.holds.version });
+        return key;
+    }
+
+    fn reached(r: *ReadRig) u32 {
+        return r.host.connects.load(.acquire);
+    }
+};
+
+const read_new = ",\"read\":[\"new.example\"]";
+const post_x = "POST /v1/x?a=1 HTTP/1.1\r\nHost: new.example\r\nContent-Length: 4\r\n\r\nbody";
+
+test "a read host off the list is asked about once, by its request, and is reached only after your yes, which lets one request go" {
+    // Held by asking on unlisted hosts, then by a rule on the whole host.
+    for ([_][]const u8{ read_new, read_new ++ ",\"rules\":[{\"id\":\"ask-new\",\"action\":\"hold\",\"host\":\"new.example\"}]" }) |more| {
+        var r: ReadRig = undefined;
+        try r.start(more, true);
+        defer r.stop();
+        // It keeps the connection for the second request.
+        r.host.keeps = true;
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        var buf: [4096]u8 = undefined;
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        try testing.expectEqualStrings("/v1/x?a=1", r.seen.path_buf[0..r.seen.path_len]);
+        try testing.expectEqual(@as(u32, 0), r.reached());
+        const key = try r.give(1, .once);
+        try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+        try testing.expect(std.mem.startsWith(u8, r.host.got[0..r.host.got_len], "POST /v1/x?a=1 "));
+        try testing.expectEqual(@as(u32, 1), r.reached());
+        try testing.expect(r.h.shared.holds.spentYes(key, 1));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+        // The next request on the connection is another ask.
+        try p.writeAll("GET /two HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+        try waitParked(r.h, 1);
+        _ = try r.give(1, .deny);
+        try testing.expect(std.mem.startsWith(u8, try replyOf(&p, &buf), "HTTP/1.1 403 "));
+        try testing.expectEqual(@as(u32, 1), r.reached());
+    }
+}
+
+test "a yes for a request on one port lets no request go on another, and its ask names a port that is not the usual one" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    // The program asks on 443 and leaves; you say yes to the ask that stays.
+    {
+        var p = try r.tls.program(r.path, 443);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        try testing.expectEqual(@as(u16, 0), r.seen.port);
+    }
+    try waitParked(r.h, 0);
+    const key = try r.give(1, .once);
+    // The same request to another port of the host is another request.
+    var other = try r.tls.program(r.path, 8443);
+    defer other.end(false);
+    var buf: [4096]u8 = undefined;
+    try other.writeAll("POST /v1/x?a=1 HTTP/1.1\r\nHost: new.example:8443\r\nContent-Length: 4\r\n\r\nbody", 3000);
+    try waitParked(r.h, 1);
+    try testing.expectEqual(@as(u16, 8443), r.seen.port);
+    try testing.expect(!std.mem.eql(u8, &key, &heldKey(r.h)));
+    try testing.expect(std.mem.find(u8, try r.h.lines(), "\"host\":\"new.example\",\"port\":8443,\"method\":\"POST\"") != null);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+    // The first one goes with the yes given for it.
+    var same = try r.tls.program(r.path, 443);
+    defer same.end(false);
+    try same.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&same, &buf), "\r\n\r\nok"));
+}
+
+test "a held request to a read host that gets no yes, or a deny, leaves its host not looked up and not reached" {
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    var r: ReadRig = undefined;
+    try r.start(read_new ++ ",\"hold_limit_ms\":150,\"rules\":[{\"id\":\"no-delete\",\"action\":\"deny\",\"host\":\"new.example\",\"method\":\"DELETE\"}]", false);
+    defer r.stop();
+    r.h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 1 };
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    var buf: [4096]u8 = undefined;
+    // No answer within the limit.
+    try p.writeAll(post_x, 3000);
+    try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), refusal.held_sentence) != null);
+    // A request a rule denies asks nothing.
+    var denied = try r.tls.program(r.path, r.host.port);
+    defer denied.end(false);
+    try denied.writeAll("DELETE /v1/x HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+    try testing.expect(std.mem.find(u8, try replyOf(&denied, &buf), "no-delete") != null);
+    // What is not HTTP asks nothing either.
+    var other = try r.tls.program(r.path, r.host.port);
+    defer other.end(false);
+    try other.writeAll("\x00\x01 not HTTP\r\n\r\n", 3000);
+    try testing.expect(std.mem.startsWith(u8, try replyOf(&other, &buf), "HTTP/1.1 400 "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+    // Nothing asked the resolver, and nothing reached the host.
+    var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 0));
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
+test "a deny rule put in force while a request to a read host waits refuses it, its host never reached" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    var next: [1024]u8 = undefined;
+    // On POST alone: one on the whole host cuts the connection.
+    try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, read_new ++ ",\"rules\":[{\"id\":\"no-post\",\"action\":\"deny\",\"host\":\"new.example\",\"method\":\"POST\"}]"), 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), "no-post") != null);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
+test "a yes for a request to a read host that cannot be reached goes back, and lets the next copy go once" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    // A port nothing listens on.
+    var next: [1024]u8 = undefined;
+    try r.h.apply(try ReadRig.policyText(&next, 2, 1, read_new), 2000);
+    var buf: [4096]u8 = undefined;
+    const key = key: {
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        const key = try r.give(1, .once);
+        try testing.expect(std.mem.startsWith(u8, try replyOf(&p, &buf), "HTTP/1.1 502 "));
+        break :key key;
+    };
+    try testing.expect(!r.h.shared.holds.spentYes(key, 1));
+    try testing.expectEqual(@as(usize, 1), r.h.shared.holds.counts().late);
+    try testing.expect(std.mem.find(u8, try r.h.lines(), "\"host-not-reached\",\"why\":\"host-out-of-reach\"") != null);
+    // The host is there now: the same request goes on with the yes, once.
+    try r.h.apply(try ReadRig.policyText(&next, 3, r.host.port, read_new), 2000);
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+    try testing.expect(r.h.shared.holds.spentYes(key, 1));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+}
+
+test "an Allow & add on a request to a read host lets it go by the rule that lists its host, and the next one with it" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    _ = try r.h.shared.holds.answer(.{ .key = heldKey(r.h), .gen = 1, .answer = .add, .version = 2 });
+    var next: [1024]u8 = undefined;
+    try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, read_new ++ ",\"allow\":[\"new.example\"]"), 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "\r\n\r\nok"));
+    var again = try r.tls.program(r.path, r.host.port);
+    defer again.end(false);
+    try again.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&again, &buf), "\r\n\r\nok"));
+}
+
+const endless = "HTTP/1.1 200 OK\r\n\r\n";
+
+/// Whether `s` still gives bytes, more than what may have been on their way: false once it ended.
+fn stillGoes(s: *net.Stream) bool {
+    var buf: [64 * 1024]u8 = undefined;
+    const until = net.monotonicMs() + 300;
+    while (net.monotonicMs() < until) {
+        const n = s.read(&buf, 1000) catch return false;
+        if (n == 0) return false;
+    }
+    return true;
+}
+
+test "a host taken off the list is cut whatever it carries, however its connection was let go, and one never listed goes on by your yes" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = enum { opened_once_listed, allowed_and_added, allowed_once_then_listed, allowed_once };
+    for (std.enums.values(Case)) |case| {
+        var r: ReadRig = undefined;
+        try r.start(switch (case) {
+            .opened_once_listed => listed,
+            .allowed_and_added, .allowed_once_then_listed, .allowed_once => read_new,
+        }, true);
+        defer r.stop();
+        r.host.says = endless;
+        r.host.stream = true;
+        var next: [1024]u8 = undefined;
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        switch (case) {
+            .opened_once_listed => {},
+            .allowed_and_added => {
+                try waitParked(r.h, 1);
+                _ = try r.h.shared.holds.answer(.{ .key = heldKey(r.h), .gen = 1, .answer = .add, .version = 2 });
+                try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000);
+            },
+            .allowed_once_then_listed, .allowed_once => {
+                try waitParked(r.h, 1);
+                _ = try r.give(1, .once);
+            },
+        }
+        // The reply has begun.
+        var buf: [64]u8 = undefined;
+        try testing.expect(try p.read(&buf, 3000) > 0);
+        switch (case) {
+            .allowed_once_then_listed => try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000),
+            .opened_once_listed, .allowed_and_added, .allowed_once => {},
+        }
+        try testing.expect(stillGoes(&p));
+        // Off the list, or never on it: a newer policy without the host.
+        try r.h.apply(try ReadRig.policyText(&next, 3, r.host.port, read_new), 2000);
+        const goes = switch (case) {
+            .allowed_once => true,
+            .opened_once_listed, .allowed_and_added, .allowed_once_then_listed => false,
+        };
+        try testing.expectEqual(goes, stillGoes(&p));
+    }
+}
+
+test "a rule put in force stops the request it refuses or holds while its reply streams or its body goes, and no other" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = struct { action: []const u8, path: []const u8, goes: bool, upload: bool = false };
+    for ([_]Case{
+        .{ .action = "deny", .path = "/v1", .goes = false },
+        .{ .action = "hold", .path = "/v1", .goes = false },
+        .{ .action = "deny", .path = "/v1", .goes = false, .upload = true },
+        .{ .action = "deny", .path = "/other", .goes = true },
+        .{ .action = "allow", .path = "/v1", .goes = true },
+    }) |case| {
+        var r: ReadRig = undefined;
+        try r.start(listed, true);
+        defer r.stop();
+        r.host.says = endless;
+        r.host.stream = true;
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        // An upload whose end has not come, or a whole request.
+        try p.writeAll(if (case.upload) "POST /v1/x HTTP/1.1\r\nHost: new.example\r\nContent-Length: 1000\r\n\r\nbody" else post_x, 3000);
+        var buf: [64]u8 = undefined;
+        try testing.expect(try p.read(&buf, 3000) > 0);
+        var next: [1024]u8 = undefined;
+        var more: [512]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, try std.fmt.bufPrint(&more, "{s},\"rules\":[{{\"id\":\"later\",\"action\":\"{s}\",\"host\":\"new.example\",\"method\":\"POST\",\"path_prefix\":\"{s}\"}}]", .{ listed, case.action, case.path })), 2000);
+        try testing.expectEqual(case.goes, stillGoes(&p));
+    }
+}
+
+test "a request no rule holds is decided again once its host was reached for the first time" {
+    const listed = read_new ++ ",\"allow\":[\"new.example\"]";
+    const Case = struct { rule: []const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .rule = listed ++ ",\"rules\":[{\"id\":\"no-secrets\",\"action\":\"deny\",\"host\":\"new.example\",\"path_prefix\":\"/secret\"}]", .says = "no-secrets" },
+        // Held then: refused at the limit, for nobody answers.
+        .{ .rule = listed ++ ",\"hold_limit_ms\":100,\"rules\":[{\"id\":\"ask-secrets\",\"action\":\"hold\",\"host\":\"new.example\",\"path_prefix\":\"/secret\"}]", .says = refusal.held_sentence },
+    }) |case| {
+        var r: ReadRig = undefined;
+        try r.start(read_new, true);
+        defer r.stop();
+        // Opened while its host is off the list, it says nothing until the host is on it.
+        var p = try r.tls.program(r.path, r.host.port);
+        defer p.end(false);
+        var next: [1024]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, r.host.port, listed), 2000);
+        // The rule comes while the host is being reached.
+        const Meanwhile = struct {
+            r: *ReadRig,
+            rule: []const u8,
+            fn run(ctx: *anyopaque) void {
+                const m: *@This() = @ptrCast(@alignCast(ctx));
+                var buf: [1024]u8 = undefined;
+                m.r.h.apply(ReadRig.policyText(&buf, 3, m.r.host.port, m.rule) catch return, 2000) catch return;
+            }
+        };
+        var meanwhile: Meanwhile = .{ .r = &r, .rule = case.rule };
+        r.h.shared.test_resolved = .{ .ctx = &meanwhile, .f = Meanwhile.run };
+        try p.writeAll("GET /secret/x HTTP/1.1\r\nHost: new.example\r\n\r\n", 3000);
+        var buf: [4096]u8 = undefined;
+        try testing.expect(std.mem.find(u8, try replyOf(&p, &buf), case.says) != null);
+        try testing.expectEqual(@as(usize, 0), r.host.got_len);
+    }
+}
+
+test "a program that leaves while its request to a read host waits ends the hold, its host never reached" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    p.end(false);
+    try waitParked(r.h, 0);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+}
+
+test "a yes given while a host was read lets no unread connection to it go, nor the other way round" {
+    for ([_][2][]const u8{ .{ read_new, "" }, .{ "", read_new } }, 0..) |change, i| {
+        // A resolver that never answers: what a yes let go waits on it.
+        const silent = try net.listenUdp(net.Address.loopback(0));
+        defer net.close(silent);
+        var r: ReadRig = undefined;
+        try r.start(change[0], false);
+        defer r.stop();
+        r.h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+        // What the program opens to a host that is read, or is not.
+        const Opened = union(enum) {
+            read: net.Stream,
+            unread: net.Fd,
+            fn open(rig: *ReadRig, reads: bool) !@This() {
+                if (!reads) return .{ .unread = try handOffAndHold(rig.path, net.Address.loopback(rig.host.port), "new.example") };
+                var s = try rig.tls.program(rig.path, rig.host.port);
+                errdefer s.end(false);
+                try s.writeAll(post_x, 3000);
+                return .{ .read = s };
+            }
+            fn close(o: *@This()) void {
+                switch (o.*) {
+                    .read => |*s| s.end(false),
+                    .unread => |fd| net.close(fd),
+                }
+            }
+        };
+        var first = try Opened.open(&r, i == 0);
+        defer first.close();
+        try waitParked(r.h, 1);
+        const key = try r.give(1, .once);
+        var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+        try testing.expect(c.poll(&pfd, 1, 3000) == 1);
+        // Reading is turned on, or off, before the host was reached: the connection is cut, and
+        // its yes comes back.
+        var next: [1024]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&next, 2, 0, change[1]), 2000);
+        try testing.expect(!r.h.shared.holds.spentYes(key, 1));
+        // The program connects again: you are asked again.
+        var again = try Opened.open(&r, i == 1);
+        defer again.close();
+        try waitParked(r.h, 1);
+        try testing.expect(!std.mem.eql(u8, &key, &heldKey(r.h)));
+        r.h.shared.holds.endAll();
+    }
+}
+
 test "a connection a yes let go whose lookup passes Ravine's limit gives the yes back, and the next copy goes on with it once the host is reached" {
     const silent = try net.listenUdp(net.Address.loopback(0));
     defer net.close(silent);
@@ -5304,8 +6815,8 @@ test "two requests with the same amz-sdk-invocation-id and other bodies are two 
     try waitParked(h, 1);
     try b.program.write(chargeWithId(other_body));
     try waitParked(h, 2);
-    const key_a = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
-    const key_b = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(other_body)).key;
+    const key_a = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key_b = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(other_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key_a, .gen = 1, .answer = .once, .version = 1 });
     try testing.expect(std.mem.endsWith(u8, try a.host.message(&hb), charge_body));
     try a.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -5510,9 +7021,16 @@ const MockHost = struct {
     fd: net.Fd = -1,
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
+    connects: std.atomic.Value(u32) = .init(0),
     served: std.atomic.Value(u32) = .init(0),
+    /// Whether it speaks TLS, as `new.example`.
+    tls: ?*TlsRig = null,
     /// After its answer, it sends more for as long as the connection lasts.
     stream: bool = false,
+    /// Its answer.
+    says: []const u8 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    /// Whether it answers the next request on the same connection, or closes after one.
+    keeps: bool = false,
     /// What the last connection sent, up to the end of its request.
     got: [8192]u8 = undefined,
     got_len: usize = 0,
@@ -5565,6 +7083,31 @@ const MockHost = struct {
         }
     }
 
+    /// Reads one request up to the end of its head, or of its body when it keeps the connection, and
+    /// answers it. False once the connection ends.
+    fn answerOne(m: *MockHost, s: *net.Stream) bool {
+        var n: usize = 0;
+        while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
+            const k = s.read(m.got[n..], 2000) catch break;
+            if (k == 0) break;
+            n += k;
+        }
+        if (m.keeps) {
+            const e = std.mem.find(u8, m.got[0..n], "\r\n\r\n") orelse return false;
+            const whole = e + 4 + (contentLength(m.got[0 .. e + 4]) catch return false);
+            while (n < whole) {
+                const k = s.read(m.got[n..], 2000) catch return false;
+                if (k == 0) return false;
+                n += k;
+            }
+        }
+        m.got_len = n;
+        s.writeAll(m.says, 2000) catch |err| switch (err) {
+            error.Closed, error.TimedOut => return false,
+        };
+        return true;
+    }
+
     fn loop(m: *MockHost) void {
         while (!m.stopping.load(.acquire)) {
             net.waitOr(m.fd, true, 50, m.cancel_pipe[0]) catch |err| switch (err) {
@@ -5572,17 +7115,13 @@ const MockHost = struct {
                 error.Closed => return,
             };
             const fd = net.accept(m.fd) orelse continue;
+            _ = m.connects.fetchAdd(1, .acq_rel);
             var s: net.Stream = .{ .fd = fd, .cancel = m.cancel_pipe[0] };
-            var n: usize = 0;
-            while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
-                const k = s.read(m.got[n..], 2000) catch break;
-                if (k == 0) break;
-                n += k;
-            }
-            m.got_len = n;
-            s.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 2000) catch |err| switch (err) {
-                error.Closed, error.TimedOut => {},
+            if (m.tls) |rig| rig.asHost(&s, "new.example") catch {
+                s.end(false);
+                continue;
             };
+            while (m.answerOne(&s) and m.keeps) {}
             // A reply that never ends, until the other side is gone.
             while (m.stream and !m.stopping.load(.acquire)) {
                 s.writeAll("more", 2000) catch break;
@@ -5646,6 +7185,16 @@ fn requestAfterHello(p: Peer, buf: []u8) ![]const u8 {
     return buf[0..n];
 }
 
+/// Waits until the record holds `want`: a connection is recorded by its own thread as it ends.
+fn waitRecorded(h: *Harness, want: []const u8) !void {
+    const deadline = net.deadlineIn(5000);
+    while (std.mem.find(u8, try h.lines(), want) == null) {
+        _ = net.leftMs(deadline) catch return error.NotRecorded;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
 test "a handoff refused and closed before its request is sent still reads the refusal" {
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"limited","allow":["example.com"],"roots":"r"}
@@ -5703,7 +7252,7 @@ test "a connection handed over on the Unix socket reaches the host the computer 
     try testing.expectEqual(@as(u8, 0x16), host.got[0]); // The hello came first, as sent.
     var want_buf: [128]u8 = undefined;
     const want = try std.fmt.bufPrint(&want_buf, "\"host\":\"example.com\",\"address\":\"127.0.0.1:{d}\",\"way\":\"passed\"", .{host.port});
-    try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
+    try waitRecorded(h, want);
 
     // Without the test's way to reach loopback, the same handoff is refused before any dial.
     h.shared.dial = .{};
@@ -6080,7 +7629,9 @@ test "B4: open mode passes non-TLS TCP connections unread while limited mode ref
     }
     try testing.expect(std.mem.endsWith(u8, buf[0..n], "\r\n\r\nok"));
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
-    try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"passed\"") != null);
+    // The program is done too: the connection ends, and is recorded with what went each way.
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(fd, c.SHUT.WR));
+    try waitRecorded(h, "\"way\":\"passed\"");
 
     // Narrow to limited: plain non-TLS TCP is refused.
     try h.apply(
@@ -6685,7 +8236,7 @@ test "a reply's content the search cannot hold is not read, and is said not read
     const value = "0123456789abcdefghijklmnopqrstuvwxyz";
     const mask_: [value.len]u8 = @splat('-');
     const secrets = [_]match.SecretIn{.{ .value = value, .mask = &mask_ }};
-    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs });
+    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs, .window = 8 });
     defer set.deinit(testing.allocator);
     // A search that holds less than one piece the body hands it.
     var r = try redact.Redactor.init(testing.allocator, &set, 64);
@@ -6785,19 +8336,24 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
         client: *net.Stream,
         err: ?anyerror = null,
         fn run(w: *@This()) void {
-            w.frames.feed(w.wire) catch |e| {
+            w.frames.feed(w.wire, 0) catch |e| {
                 w.err = e;
                 return;
             };
-            w.frames.flush(w.client, 2000, null) catch |e| {
-                w.err = e;
-                return;
-            };
-            if (w.frames.r) |r| r.finish();
-            w.frames.flush(w.client, 2000, null) catch |e| {
-                w.err = e;
-                return;
-            };
+            for (0..2) |_| {
+                while (w.frames.outgoing().len > 0) {
+                    const ready = w.frames.outgoing();
+                    w.client.writeAll(ready, 2000) catch |e| {
+                        w.err = e;
+                        return;
+                    };
+                    w.frames.wrote(ready.len, null);
+                }
+                w.frames.finish() catch |e| {
+                    w.err = e;
+                    return;
+                };
+            }
             _ = c.shutdown(w.client.fd, c.SHUT.WR);
         }
     };
@@ -6918,4 +8474,2373 @@ test "the host a connection names is still what its hello says once other code r
     };
     Below.overwrite();
     try testing.expectEqualStrings("api.example.com", hello.server_name.?);
+}
+
+/// A policy that reads `api.example.com` and gives it the secret `k`.
+const reads_with_secret =
+    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
+++ secret_k ++ "]}";
+
+test "a compressed reply whose body comes after its head reaches the program with its head whole" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    // More than one read of the boundary takes, so the body is read more than once.
+    const plain = try gpa.alloc(u8, 3 * read_max);
+    defer gpa.free(plain);
+    var prng = std.Random.DefaultPrng.init(0x4ead);
+    for (plain) |*b| b.* = 'a' + prng.random().uintLessThan(u8, 26);
+    const with_value = try std.mem.concat(gpa, u8, &.{ plain, " VAL-k-0123456789abcdef" });
+    defer gpa.free(with_value);
+    const head_fmt = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nX-Kept: as-it-was\r\nContent-Length: {d}\r\n\r\n";
+    for ([_][]const u8{ plain, with_value }, [_]bool{ false, true }) |content, holds| {
+        const coded = try stored.encode(gpa, .gzip, content);
+        defer gpa.free(coded);
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        try t.program.write(request_k);
+        _ = try t.host.message(&hb);
+        var head_buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, head_fmt, .{coded.len});
+        try t.host.write(head);
+        try t.host.write(coded);
+        const back = try gpa.alloc(u8, coded.len + 1024);
+        defer gpa.free(back);
+        const got = try t.program.message(back);
+        try testing.expect(std.mem.startsWith(u8, got, head[0 .. head.len - 4]));
+        if (holds) {
+            try testing.expect(std.mem.find(u8, got, "VAL-k-0123456789abcdef") == null);
+        } else try testing.expectEqualSlices(u8, coded, got[head.len..]);
+    }
+}
+
+/// A connection passed unread between two socket pairs, on its own thread.
+const Passed = struct {
+    client: net.Stream,
+    upstream: net.Stream,
+    program: Peer,
+    host: Peer,
+    idle_ms: i32,
+    thread: std.Thread = undefined,
+
+    fn open(idle_ms: i32) !*Passed {
+        return openOver(false, idle_ms);
+    }
+
+    fn openOver(tcp: bool, idle_ms: i32) !*Passed {
+        const a = try connectedPair(tcp);
+        const b = try connectedPair(tcp);
+        const p = try testing.allocator.create(Passed);
+        p.* = .{ .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .program = .{ .fd = a[1] }, .host = .{ .fd = b[1] }, .idle_ms = idle_ms };
+        p.thread = try std.Thread.spawn(.{}, run, .{p});
+        return p;
+    }
+
+    fn run(p: *Passed) void {
+        tunnel(&p.client, &p.upstream, "", p.idle_ms);
+        p.client.end(false);
+        p.upstream.end(false);
+    }
+
+    fn close(p: *Passed) void {
+        _ = c.close(p.program.fd);
+        _ = c.close(p.host.fd);
+        p.thread.join();
+        testing.allocator.destroy(p);
+    }
+};
+
+test "a program that closes its writing side after its request still reads the whole reply on a connection passed unread" {
+    const p = try Passed.open(5000);
+    defer p.close();
+    var buf: [256]u8 = undefined;
+    try p.program.write("what is the time?");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(p.program.fd, c.SHUT.WR));
+    // The host reads the request to its end, as a server of a one-shot protocol does, then
+    // answers.
+    var n: usize = 0;
+    while (true) {
+        const k = try p.host.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("what is the time?", buf[0..n]);
+    try p.host.write("noon");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(p.host.fd, c.SHUT.WR));
+    n = 0;
+    while (true) {
+        const k = try p.program.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("noon", buf[0..n]);
+}
+
+test "a reset by either side of a connection passed unread is told to the other at once" {
+    const Case = struct { by_host: bool, program_done: bool = false, answers: []const u8 = "" };
+    for ([_]Case{
+        .{ .by_host = true },
+        .{ .by_host = false },
+        // A program that said it sends no more, and waits.
+        .{ .by_host = true, .program_done = true },
+        .{ .by_host = true, .answers = "sorry" },
+    }) |case| {
+        // Longer than the 5 s the other side waits here.
+        const p = try Passed.openOver(true, 60_000);
+        defer p.close();
+        try p.program.write("hello");
+        try expectNext(p.host, "hello");
+        if (case.program_done) {
+            try testing.expectEqual(@as(c_int, 0), c.shutdown(p.program.fd, c.SHUT.WR));
+            try testing.expect(try p.host.ended());
+        }
+        if (case.answers.len > 0) {
+            try p.host.write(case.answers);
+            try expectNext(p.program, case.answers);
+        }
+        reset(if (case.by_host) &p.host else &p.program);
+        try testing.expect(try (if (case.by_host) p.program else p.host).ended());
+    }
+}
+
+test "a program that is gone is known gone once its host sends, and both sides then end" {
+    const p = try Passed.open(60_000);
+    defer p.close();
+    try p.program.write("hello");
+    try expectNext(p.host, "hello");
+    _ = c.close(p.program.fd);
+    p.program.fd = -1;
+    try testing.expect(try p.host.ended());
+    try p.host.write("still there?");
+    // Its sending side, which only the end of both ways closes.
+    var pfd = [1]c.pollfd{.{ .fd = p.host.fd, .events = c.POLL.OUT, .revents = 0 }};
+    const until = net.deadlineIn(5000);
+    while (pfd[0].revents & c.POLL.HUP == 0) {
+        _ = try net.leftMs(until);
+        _ = c.poll(&pfd, 1, 10);
+    }
+}
+
+test "a host's last words reach a program that still sends when the host is gone" {
+    for ([_]bool{ false, true }) |tcp| {
+        const p = try Passed.openOver(tcp, 60_000);
+        defer p.close();
+        try p.program.write("a first piece");
+        try expectNext(p.host, "a first piece");
+        try p.host.write("no more, thank you");
+        _ = c.close(p.host.fd);
+        p.host.fd = -1;
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = p.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(p.program.fd, c.SHUT.RDWR);
+        try expectNext(p.program, "no more, thank you");
+        try testing.expect(try p.program.ended());
+    }
+}
+
+/// Sends `total` bytes of `x` from its own thread, whatever comes back meanwhile.
+const Sender = struct {
+    peer: Peer,
+    total: usize,
+    fn run(s: Sender) void {
+        const piece: [32 * 1024]u8 = @splat('x');
+        var left = s.total;
+        while (left > 0) {
+            const n = @min(left, piece.len);
+            s.peer.write(piece[0..n]) catch return;
+            left -= n;
+        }
+    }
+};
+
+/// A host that answers each piece before it reads the next, in WebSocket frames when `framed`.
+const Echo = struct {
+    peer: Peer,
+    framed: bool,
+    fn run(e: Echo) void {
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            const n = e.peer.readSome(&buf) catch return;
+            if (n == 0) return;
+            if (e.framed) {
+                var head: [4]u8 = .{ 0x82, 126, 0, 0 };
+                std.mem.writeInt(u16, head[2..4], @intCast(n), .big);
+                e.peer.write(&head) catch return;
+            }
+            e.peer.write(buf[0..n]) catch return;
+        }
+    }
+};
+
+/// Has a program send `total` bytes while it reads, to a host that answers as it reads, and
+/// returns how many bytes of the answers came back.
+fn echoed(program: Peer, host: Peer, framed: bool, total: usize) !usize {
+    const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = program, .total = total }});
+    defer sender.join();
+    const echo = try std.Thread.spawn(.{}, Echo.run, .{Echo{ .peer = host, .framed = framed }});
+    defer echo.join();
+    // Whatever stands still is cut, so that both threads end.
+    defer _ = c.shutdown(program.fd, c.SHUT.RDWR);
+    defer _ = c.shutdown(host.fd, c.SHUT.RDWR);
+    var got: usize = 0;
+    var buf: [64 * 1024]u8 = undefined;
+    while (got < total) {
+        const n = program.readSome(&buf) catch break;
+        if (n == 0) break;
+        for (buf[0..n]) |b| got += @intFromBool(b == 'x');
+    }
+    return got;
+}
+
+const both_ways_total = 8 * 1024 * 1024;
+
+test "both sides sending a lot at once never stand still on a connection passed unread" {
+    const p = try Passed.open(1000);
+    defer p.close();
+    try testing.expectEqual(@as(usize, both_ways_total), try echoed(p.program, p.host, false, both_ways_total));
+}
+
+/// A policy that reads `api.example.com`, which gets no secret.
+const reads_without_secret =
+    \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+;
+const ws_key_line = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+const ws_accept_line = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+
+/// Opens a WebSocket on `t`, with `extensions` (whole header lines, or empty) on both heads.
+fn openWebSocket(t: *TestConn, comptime extensions: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ extensions ++ "\r\n");
+    _ = try t.host.message(&buf);
+    try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ extensions ++ "\r\n");
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&buf), "HTTP/1.1 101 "));
+}
+
+test "both sides sending a lot at once never stand still on a WebSocket" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 1000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, true, both_ways_total));
+    }
+}
+
+test "a WebSocket message and an event of a stream reach the program whole, though nothing comes next" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    var buf: [4096]u8 = undefined;
+    // Each ends with letters of the value, which could be its start.
+    const texts = [_][]const u8{ "{\"type\":\"done\"}", "all good so far VAL-", "0123" };
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        for (texts) |text| {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(testing.allocator);
+            try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, text);
+            try t.host.write(frame.items);
+            try expectNext(t.program, frame.items);
+        }
+        // The value cut over two messages, more than the wait apart: what is left of it in the
+        // second is replaced.
+        try t.host.write("\x81\x05VAL-k");
+        try expectNext(t.program, "\x81\x05VAL-k");
+        try t.host.write("\x81\x12-0123456789abcdef.");
+        try expectNext(t.program, "\x81\x12" ++ "*****************.");
+    }
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(request_k);
+        _ = try t.host.message(&buf);
+        const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        try t.host.write(head);
+        try expectNext(t.program, head);
+        for (texts) |text| {
+            var chunk_buf: [128]u8 = undefined;
+            const chunk = try std.fmt.bufPrint(&chunk_buf, "{x}\r\ndata: {s}\n\n\r\n", .{ text.len + 8, text });
+            try t.host.write(chunk);
+            try expectNext(t.program, chunk);
+        }
+    }
+}
+
+/// How what a host sends in pieces goes on: how many bytes after each piece, just before what
+/// waits of it is due, and when it is.
+fn heldCuts(red: *redact.Redactor, set: *const match.Set, kind: CutKind, texts: []const []const u8, out: *std.ArrayList(usize)) !void {
+    const gpa = testing.allocator;
+    red.reset();
+    var now: i64 = 1000;
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    if (kind.isSocket()) {
+        var frames: HostFrames = .{ .r = red, .set = set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+        defer frames.deinit();
+        for (texts, 0..) |text, i| {
+            wire.clearRetainingCapacity();
+            switch (kind) {
+                .compressed_messages => try compressedMessage(&wire, text, .text, true, null),
+                .fragments => try ws.writeFrame(&wire, gpa, if (i == 0) .text else .continuation, i + 1 == texts.len, false, null, text),
+                else => try ws.writeFrame(&wire, gpa, .text, true, false, null, text),
+            }
+            try frames.feed(wire.items, now);
+            for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+                _ = frames.letGo(now + after);
+                const n = frames.outgoing().len;
+                try out.append(gpa, n);
+                frames.wrote(n, null);
+            }
+            now += redact.end_wait_ms;
+        }
+        return;
+    }
+    if (kind.isCoded()) {
+        var g = try guard.Guard.init(gpa, set, .deflate, 1 << 20);
+        defer g.deinit(gpa);
+        var sink: struct {
+            pub fn plain(_: *@This(), _: []const u8) void {}
+        } = .{};
+        g.content("\x78\x01", now, &sink);
+        for (texts) |text| {
+            wire.clearRetainingCapacity();
+            var block: [5]u8 = @splat(0);
+            std.mem.writeInt(u16, block[1..3], @intCast(text.len), .little);
+            std.mem.writeInt(u16, block[3..5], ~@as(u16, @intCast(text.len)), .little);
+            try wire.appendSlice(gpa, &block);
+            try wire.appendSlice(gpa, text);
+            g.content(wire.items, now, &sink);
+            for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+                g.letGo(now + after);
+                try out.append(gpa, @intCast(g.cleared));
+            }
+            now += redact.end_wait_ms;
+        }
+        return;
+    }
+    for (texts) |text| {
+        if (!kind.isEvents()) try red.framing("10\r\n");
+        if (kind.isEvents()) try red.events(text, now) else try red.content(text);
+        for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+            red.letGo(now + after);
+            const n = red.ready().len;
+            try out.append(gpa, n);
+            red.consume(n);
+        }
+        now += redact.end_wait_ms;
+    }
+}
+
+test "what waits is the same for every start of a value, and for a host that gets another" {
+    const gpa = testing.allocator;
+    const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/-_";
+    const value_len = 20;
+    const mask: [value_len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x10053);
+    const rnd = prng.random();
+    var values: [2][value_len]u8 = undefined;
+    for (&values) |*v| for (v) |*b| {
+        b.* = letters[rnd.uintLessThan(usize, letters.len)];
+    };
+    var sets: [2]match.Set = undefined;
+    var reds: [2]redact.Redactor = undefined;
+    for (&sets, &reds, &values) |*set, *red, *v| {
+        set.* = try match.Set.init(gpa, &.{.{ .value = v, .mask = &mask }}, .{ .mode = .runs });
+        red.* = try redact.Redactor.init(gpa, set, 4096);
+    }
+    defer for (&sets, &reds) |*set, *red| {
+        red.deinit(gpa);
+        set.deinit(gpa);
+    };
+    var cuts: [2]std.ArrayList(usize) = @splat(.empty);
+    defer for (&cuts) |*list| list.deinit(gpa);
+    for (std.enums.values(CutKind)) |kind| for (0..11) |known| for (letters) |next| for ([_]enum { as_is, percent, hex, wide, wide_percent }{ .as_is, .percent, .hex, .wide, .wide_percent }) |form| {
+        // What the program knows of the value, and a guess of its next character.
+        var guess: [value_len]u8 = values[0];
+        guess[known] = next;
+        var buf: [256]u8 = undefined;
+        var text: std.ArrayList(u8) = .initBuffer(&buf);
+        // In UTF-16 with what comes before it, as a whole reply is.
+        switch (form) {
+            .as_is, .percent, .hex => text.appendSliceAssumeCapacity("given back: "),
+            .wide, .wide_percent => for ("given back: ") |b| text.appendSliceAssumeCapacity(&.{ b, 0 }),
+        }
+        for (guess[0 .. known + 1]) |b| switch (form) {
+            .as_is => text.appendAssumeCapacity(b),
+            .percent => text.printAssumeCapacity("%{X:0>2}", .{b}),
+            .hex => text.printAssumeCapacity("{x:0>2}", .{b}),
+            .wide => text.appendSliceAssumeCapacity(&.{ b, 0 }),
+            .wide_percent => for ("%" ++ std.fmt.bytesToHex([_]u8{b}, .upper)) |x| text.appendSliceAssumeCapacity(&.{ x, 0 }),
+        };
+        if (kind.isEvents()) text.appendSliceAssumeCapacity("\n\n");
+        for (&cuts, &reds, &sets) |*list, *red, *set| {
+            list.clearRetainingCapacity();
+            try heldCuts(red, set, kind, &.{ text.items, "ok\n\n", " and no more of it at all, as it is.\n\n" }, list);
+        }
+        testing.expectEqualSlices(usize, cuts[1].items, cuts[0].items) catch |err| {
+            std.debug.print("{t}, {t}, {d} characters known\n", .{ kind, form, known });
+            return err;
+        };
+    };
+}
+
+test "the start of a value waits at the end of a message or an event for what comes next" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    var red = try redact.Redactor.init(gpa, &set, 4096);
+    defer red.deinit(gpa);
+    for (1..value.len) |n| for ([_]i64{ redact.end_wait_ms - 1, redact.end_wait_ms }) |apart| {
+        red.reset();
+        var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa };
+        defer frames.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        for ([_][]const u8{ value[0..n], value[n..] }, 0..) |part, i| {
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            try ws.writeFrame(&wire, gpa, .text, true, false, null, part);
+            try frames.feed(wire.items, 1000);
+            _ = frames.letGo(1000 + if (i == 0) apart else redact.end_wait_ms);
+            try got.appendSlice(gpa, frames.outgoing()[0..]);
+            frames.wrote(frames.outgoing().len, null);
+        }
+        const let_go: usize = if (apart < redact.end_wait_ms or n > 11) 0 else n;
+        // Two heads of two bytes each, and the value in the two messages.
+        try testing.expectEqual(value.len + 4, got.items.len);
+        try testing.expectEqualStrings(value[0..let_go], got.items[2..][0..let_go]);
+        for (got.items[2..], 0..) |b, k| {
+            if (k < let_go or k == n or k == n + 1) continue;
+            try testing.expectEqual('*', b);
+        }
+    };
+}
+
+/// Takes all that may go on now.
+fn takeOutgoing(frames: *HostFrames, got: *std.ArrayList(u8)) !void {
+    while (frames.outgoing().len > 0) {
+        const out = frames.outgoing();
+        try got.appendSlice(testing.allocator, out);
+        frames.wrote(out.len, null);
+    }
+}
+
+test "a value cut over messages, compressed and not, never reaches the program" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x8e55a6e);
+    const rnd = prng.random();
+    var cut_short: usize = 0;
+    var replaced: usize = 0;
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        var red = try redact.Redactor.init(gpa, &set, read_max);
+        defer red.deinit(gpa);
+        // A value whose start went on is replaced from its 12th character on, or from where it
+        // went on when only whole values count.
+        const most: usize = switch (mode) {
+            .runs => 11,
+            .whole => value.len - 1,
+        };
+        for (0..3000) |_| {
+            red.reset();
+            var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+            defer frames.deinit();
+            // The text of all messages, and where each byte of it is in what the host sends.
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            for (0..rnd.uintLessThan(usize, 30)) |_| try text.append(gpa, "VAL-k0123 xyz"[rnd.uintLessThan(usize, 13)]);
+            const at = text.items.len;
+            try text.appendSlice(gpa, value);
+            const planted = rnd.uintLessThan(u8, 4) != 0;
+            // Without its last characters it is no value, and all of it goes on.
+            if (!planted) text.shrinkRetainingCapacity(at + 11);
+            const after = rnd.uintLessThan(usize, 40);
+            for (0..after) |_| try text.append(gpa, "xyz .,\n"[rnd.uintLessThan(usize, 7)]);
+            const places = try gpa.alloc(usize, text.items.len);
+            defer gpa.free(places);
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(gpa);
+            var from: usize = 0;
+            var failed = false;
+            var now: i64 = 1000;
+            // Whether something of the value went on before the rest of it came.
+            var let_go = false;
+            while (from < text.items.len) {
+                const n = @min(text.items.len - from, if (rnd.uintLessThan(u8, 9) == 0) 1 + rnd.uintLessThan(usize, 60) else 1 + rnd.uintLessThan(usize, 14));
+                const start = wire.items.len;
+                const compressed = rnd.boolean();
+                if (compressed) try compressedMessage(&wire, text.items[from..][0..n], .text, true, null) else try ws.writeFrame(&wire, gpa, .text, true, false, null, text.items[from..][0..n]);
+                const first = wire.items.len - n - @as(usize, @intFromBool(compressed));
+                for (0..n) |i| places[from + i] = first + i;
+                from += n;
+                if (rnd.uintLessThan(u8, 6) == 0) try ws.writeFrame(&wire, gpa, .ping, true, false, null, "p");
+                now += if (rnd.uintLessThan(u8, 6) == 0) 30 else rnd.uintLessThan(u8, 5);
+                if (frames.letGo(now) and from > at) let_go = true;
+                try takeOutgoing(&frames, &got);
+                frames.feed(wire.items[start..], now) catch |err| {
+                    try testing.expectEqual(error.ValueInCompressedFrame, err);
+                    failed = true;
+                    break;
+                };
+                try takeOutgoing(&frames, &got);
+                // What the program has of the value at any moment: nothing, or what a pause of its
+                // host longer than the wait gave.
+                if (!planted) continue;
+                var known: usize = 0;
+                for (places[at..@max(at, @min(from, at + value.len))], 0..) |p, i| {
+                    if (p < got.items.len and got.items[p] == value[i]) known += 1;
+                }
+                try testing.expect(known <= if (let_go) most else 0);
+            }
+            if (!failed) {
+                frames.finish() catch |err| {
+                    try testing.expectEqual(error.ValueInCompressedFrame, err);
+                    failed = true;
+                };
+            }
+            if (failed) {
+                try testing.expect(planted);
+                cut_short += 1;
+                continue;
+            }
+            try takeOutgoing(&frames, &got);
+            try testing.expectEqual(wire.items.len, got.items.len);
+            if (planted) {
+                replaced += 1;
+                for (places[at..][0..value.len], value, 0..) |p, ch, i| try testing.expect((let_go and i < most) or got.items[p] != ch);
+            } else {
+                try testing.expectEqualStrings(wire.items, got.items);
+            }
+        }
+    }
+    try testing.expect(cut_short > 500 and replaced > 100);
+}
+
+test "a long value cut between a compressed message and a plain one never goes on, wherever it is cut" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x10a6);
+    const rnd = prng.random();
+    var value: [3000]u8 = undefined;
+    for (&value) |*b| b.* = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[rnd.uintLessThan(usize, 62)];
+    const mask: [value.len]u8 = @splat('*');
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try match.Set.init(gpa, &.{.{ .value = &value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        var red = try redact.Redactor.init(gpa, &set, read_max);
+        defer red.deinit(gpa);
+        // With runs, more of it in the first message would refuse that one by itself.
+        const cuts: []const usize = switch (mode) {
+            .runs => &.{ 1, 5, 11 },
+            .whole => &.{ 5, 100, 400, 1500, 2990 },
+        };
+        for (cuts) |cut| {
+            red.reset();
+            var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+            defer frames.deinit();
+            var first: std.ArrayList(u8) = .empty;
+            defer first.deinit(gpa);
+            var second: std.ArrayList(u8) = .empty;
+            defer second.deinit(gpa);
+            try compressedMessage(&first, value[0..cut], .text, true, null);
+            try ws.writeFrame(&second, gpa, .text, true, false, null, value[cut..]);
+            try frames.feed(first.items, 1000);
+            try testing.expectEqual(@as(usize, 0), frames.outgoing().len);
+            try testing.expectError(error.ValueInCompressedFrame, frames.feed(second.items, 1000));
+        }
+    }
+}
+
+/// A frame of a text message that says nothing and does not end it.
+const empty_frame = "\x00\x00";
+
+test "a host cannot have a WebSocket keep more than the bound behind a few held bytes" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try openWebSocket(t, "");
+    // The end of these characters waits for the next ones, which never come.
+    try t.host.write("\x01\x0c" ++ "twelve chars");
+    const frames: [32 * 1024]u8 = @bitCast(@as([16 * 1024][2]u8, @splat(empty_frame.*)));
+    var sent: usize = 0;
+    while (sent < ws_hold_max + 4 * read_max) : (sent += frames.len) t.host.write(&frames) catch break;
+    try waitRecorded(h, "\"why\":\"held-too-much\"");
+}
+
+test "what waits behind held bytes of a WebSocket is bounded, and an honest message of any length is not" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    var red = try redact.Redactor.init(gpa, &set, read_max);
+    defer red.deinit(gpa);
+    const piece = 32 * 1024;
+    // Behind the first bytes of a message: frames of it that say nothing, pings, and whole messages
+    // that say nothing.
+    for ([_][]const u8{ empty_frame, "\x89\x00", "\x80\x00\x01\x00" }) |unit| {
+        red.reset();
+        var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa };
+        defer frames.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        try frames.feed("\x01\x0c" ++ "twelve chars", 1000);
+        var many: [piece]u8 = undefined;
+        for (&many, 0..) |*b, i| b.* = unit[i % unit.len];
+        var sent: usize = 0;
+        const err = while (sent < 2 * ws_hold_max) : (sent += piece) {
+            frames.feed(&many, 1000) catch |err| break err;
+            try takeOutgoing(&frames, &got);
+        } else return error.NotBounded;
+        try testing.expectEqual(error.HeldTooMuch, err);
+        // As much as a compressed message may take, and no less.
+        try testing.expect(sent > ws_hold_max - 2 * piece and sent <= ws_hold_max);
+        try testing.expect(got.items.len < 14);
+    }
+    // One message three times as long as the bound, in frames of a few characters and stretches of
+    // frames that say nothing, after a compressed one near the bound that still waits.
+    red.reset();
+    var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+    defer frames.deinit();
+    var prng = std.Random.DefaultPrng.init(0x4e57);
+    const rnd = prng.random();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    {
+        // Blocks as they are, the last marked so and followed by the empty byte the RFC asks for.
+        var blocks: std.ArrayList(u8) = .empty;
+        defer blocks.deinit(gpa);
+        const text: [60_000]u8 = @splat(' ');
+        while (blocks.items.len + 2 * text.len < ws_hold_max) {
+            const last = blocks.items.len + 3 * text.len >= ws_hold_max;
+            try blocks.appendSlice(gpa, if (last) "\x01\x60\xea\x9f\x15" else "\x00\x60\xea\x9f\x15");
+            try blocks.appendSlice(gpa, &text);
+        }
+        try blocks.append(gpa, 0);
+        try ws.writeFrame(&wire, gpa, .text, true, true, null, blocks.items);
+    }
+    const compressed = wire.items.len;
+    try ws.writeFrame(&wire, gpa, .ping, true, false, null, "p");
+    try ws.writeFrame(&wire, gpa, .text, false, false, null, "so");
+    while (wire.items.len < compressed + 3 * ws_hold_max) {
+        const words = "nothing to see here, and no part of a value";
+        for (0..rnd.uintLessThan(usize, 8)) |_| try ws.writeFrame(&wire, gpa, .continuation, false, false, null, words[0..rnd.uintLessThan(usize, words.len)]);
+        if (rnd.uintLessThan(u8, 8) == 0) for (0..rnd.uintLessThan(usize, 2000)) |_| try wire.appendSlice(gpa, empty_frame);
+    }
+    try ws.writeFrame(&wire, gpa, .continuation, true, false, null, "that is all");
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    try got.ensureTotalCapacity(gpa, wire.items.len);
+    var at: usize = 0;
+    while (at < wire.items.len) {
+        const n = @min(wire.items.len - at, 1 + rnd.uintLessThan(usize, read_max));
+        try frames.feed(wire.items[at..][0..n], 1000);
+        try takeOutgoing(&frames, &got);
+        at += n;
+    }
+    try frames.finish();
+    try takeOutgoing(&frames, &got);
+    try testing.expect(std.mem.eql(u8, wire.items, got.items));
+}
+
+/// Reads exactly `want` from `p`, which has to come within 5 s, without more being sent.
+fn expectNext(p: Peer, want: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    while (n < want.len) {
+        const k = p.readSome(buf[n..want.len]) catch break;
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings(want, buf[0..n]);
+}
+
+/// `python3 -m http.server`, as a person starts it to serve a folder. It answers in `HTTP/1.0`.
+pub const PythonServer = struct {
+    pid: c.pid_t,
+    port: u16,
+    dir: std.testing.TmpDir,
+
+    pub const page = "<p>a page of a folder on this computer</p>\n";
+
+    pub fn start() !PythonServer {
+        var dir = std.testing.tmpDir(.{});
+        errdefer dir.cleanup();
+        try dir.dir.writeFile(testing.io, .{ .sub_path = "page.html", .data = page });
+        var path_buf: [128]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}", .{&dir.sub_path}, 0);
+        const free = try net.listenTcp(net.Address.loopback(0));
+        const port = net.boundPort(free);
+        net.close(free);
+        var port_buf: [8]u8 = undefined;
+        const port_text = try std.fmt.bufPrintSentinel(&port_buf, "{d}", .{port}, 0);
+        const argv = [_:null]?[*:0]const u8{ "/usr/bin/env", "python3", "-m", "http.server", port_text, "--bind", "127.0.0.1", "--directory", path };
+        const pid = c.fork();
+        if (pid < 0) return error.NoFork;
+        if (pid == 0) {
+            const nowhere = c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+            for (0..3) |fd| _ = c.dup2(nowhere, @intCast(fd));
+            _ = c.execve("/usr/bin/env", &argv, c.environ);
+            c._exit(127);
+        }
+        const server: PythonServer = .{ .pid = pid, .port = port, .dir = dir };
+        for (0..200) |_| {
+            const fd = net.connectLoopback(port, 1000, -1) catch {
+                pauseMs(50);
+                continue;
+            };
+            net.close(fd);
+            return server;
+        }
+        _ = c.kill(pid, .KILL);
+        return error.NoServer;
+    }
+
+    pub fn stop(p: *PythonServer) void {
+        _ = c.kill(p.pid, .KILL);
+        var status: c_int = 0;
+        _ = c.waitpid(p.pid, &status, 0);
+        p.dir.cleanup();
+    }
+};
+
+test "a small server that answers in HTTP/1.0 is read as any other host, for one request a connection" {
+    var server = try PythonServer.start();
+    defer server.stop();
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_][2][]const u8{
+        .{ "/page.html", PythonServer.page },
+        .{ "/", "Directory listing for /" },
+        .{ "/none", "Error code: 404" },
+    }) |ask| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.make(h, "api.example.com");
+        defer t.close();
+        const to_server = try net.connectLoopback(server.port, 5000, -1);
+        const same = c.dup2(to_server, t.conn.upstream.fd);
+        net.close(to_server);
+        try testing.expectEqual(t.conn.upstream.fd, same);
+        t.thread = try std.Thread.spawn(.{}, TestConn.run, .{t});
+        var buf: [4096]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET {s} HTTP/1.1\r\nHost: api.example.com\r\n\r\n", .{ask[0]});
+        try t.program.write(request);
+        const reply = try t.program.message(&buf);
+        try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.0 "));
+        try testing.expect(std.mem.find(u8, reply, ask[1]) != null);
+        try testing.expect(try t.program.ended());
+    };
+}
+
+test "a reply in HTTP/1.0 ends by its length or with its connection, which is not used again" {
+    const Case = struct { reply: []const u8, closes: bool = false, taken: bool = true };
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_]Case{
+        .{ .reply = "HTTP/1.0 200 OK\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\nthe whole body" },
+        .{ .reply = "HTTP/1.0 200 OK\r\n\r\nall of it until the end", .closes = true },
+        // Read by its chunks, or as they stand: two readers would take it for two replies.
+        .{ .reply = "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .taken = false },
+    }) |case| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        try t.program.write(request ++ request);
+        try expectNext(t.host, request);
+        try t.host.write(case.reply);
+        if (case.closes) _ = c.shutdown(t.host.fd, c.SHUT.WR);
+        if (case.taken) {
+            try expectNext(t.program, case.reply);
+        } else {
+            var buf: [1024]u8 = undefined;
+            try testing.expect(std.mem.startsWith(u8, try t.program.message(&buf), "HTTP/1.1 502 "));
+        }
+        try testing.expect(try t.program.ended());
+        // The second request is not sent on it.
+        try testing.expect(try t.host.ended());
+        try testing.expectEqual(!case.taken, std.mem.find(u8, try h.lines(), "bad-transfer-encoding") != null);
+    };
+}
+
+/// The head of a request that uploads `n` bytes.
+fn uploadHead(comptime n: usize) []const u8 {
+    return std.fmt.comptimePrint("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: {d}\r\n\r\n", .{n});
+}
+
+test "a host's refusal of an upload reaches the program though the host stops reading and closes" {
+    for ([_]bool{ false, true }) |closes| {
+        const h = try Harness.create(reads_without_secret, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 2000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        // Room for much more than the host takes: the program's bytes are always there to read.
+        const room: c_int = 1024 * 1024;
+        try testing.expectEqual(@as(c_int, 0), c.setsockopt(t.conn.client.fd, c.SOL.SOCKET, c.SO.RCVBUF, &room, @sizeOf(c_int)));
+        try t.program.write(uploadHead(both_ways_total));
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        // The host reads some of it, says no, and reads no more.
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < 2 * read_max) got += try t.host.readSome(&buf);
+        const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+        try t.host.write(no);
+        if (closes) _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+        try expectNext(t.program, no);
+    }
+}
+
+test "a host that answers an upload as it reads it gets the whole of it" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(uploadHead(both_ways_total));
+    var buf: [4096]u8 = undefined;
+    const at_host = try t.host.readSome(&buf);
+    try testing.expect(std.mem.endsWith(u8, buf[0..at_host], "\r\n\r\n"));
+    const head = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{both_ways_total});
+    try t.host.write(head);
+    try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, false, both_ways_total));
+}
+
+test "a final reply that comes with an interim one while the program still waits to send reaches it" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    // The program waits to be told to send its body.
+    try t.program.write("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+    _ = try t.host.readSome(&buf);
+    const both = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(both);
+    try expectNext(t.program, both);
+}
+
+test "a model provider's refusal of a call too large for it reaches the program though the provider stops reading" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    // The call is read whole before any of it is sent.
+    const words = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(words);
+    @memset(words, 'x');
+    const call = try std.fmt.allocPrint(gpa, "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: {d}\r\n\r\n{{\"messages\":\"{s}\"}}", .{ words.len + 15, words });
+    defer gpa.free(call);
+    try t.program.write(call);
+    var buf: [4096]u8 = undefined;
+    _ = try t.host.readSome(&buf);
+    const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
+}
+
+test "a program is told at once when its host closes a connection kept for another request" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const got = try t.once("GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(t.host.fd, c.SHUT.RDWR));
+    try testing.expect(try t.program.ended());
+}
+
+extern fn SSL_CTX_set_num_tickets(ctx: *anyopaque, count: usize) c_int;
+
+/// What both sides of a test in TLS need: one authority, trusted by the clients, which signed the
+/// certificate the servers show for a name.
+const TlsSides = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    leaf: []u8,
+
+    fn create(name: [:0]const u8) !TlsSides {
+        const gpa = testing.allocator;
+        const now = @divTrunc(net.nowMs(), 1000);
+        var seed: [32]u8 = undefined;
+        net.entropy(&seed);
+        var authority = try mint.Authority.create(gpa, seed, "test authority", now, 1);
+        defer authority.deinit(gpa);
+        net.entropy(&seed);
+        const key = try mint.KeyPair.generateDeterministic(seed);
+        var key_der: [160]u8 = undefined;
+        const key_slice = try mint.privateKeyDer(key, &key_der);
+        const leaf = try mint.leafCertificate(gpa, &authority, key.public_key, name, seed[0..16].*, now, 1);
+        errdefer gpa.free(leaf);
+        const roots = try mint.pem(gpa, "CERTIFICATE", authority.cert);
+        defer gpa.free(roots);
+        // The library reads the authority from a file.
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(path_buf[0..127], "roots");
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+        const file = c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        try testing.expect(file >= 0);
+        defer _ = c.unlink(path_z);
+        try testing.expectEqual(@as(isize, @intCast(roots.len)), c.write(file, roots.ptr, roots.len));
+        net.close(file);
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.NoTls;
+        errdefer tls.stls_ctx_free(server_ctx);
+        // As most hosts do. The boundary's own side sends none.
+        const inner: *const *anyopaque = @ptrCast(@alignCast(server_ctx));
+        try testing.expectEqual(@as(c_int, 1), SSL_CTX_set_num_tickets(inner.*, 1));
+        const client_ctx = tls.stls_ctx_new(0, path_z, 0, &err, err.len) orelse return error.NoTls;
+        errdefer tls.stls_ctx_free(client_ctx);
+        try testing.expect(tls.stls_ctx_set_server_creds(server_ctx, authority.cert.ptr, authority.cert.len, key_slice.ptr, key_slice.len) != 0);
+        return .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .leaf = leaf };
+    }
+};
+
+test "a hello taken from the socket that offers no protocol Ravine reads is refused for that" {
+    const name = "api.example.com";
+    const sides = try TlsSides.create(name);
+    defer testing.allocator.free(sides.leaf);
+    defer tls.stls_ctx_free(sides.server_ctx);
+    defer tls.stls_ctx_free(sides.client_ctx);
+    for ([_]bool{ false, true }) |taken| {
+        const pair = try connectedPair(false);
+        defer net.close(pair[1]);
+        var server: net.Stream = .{ .fd = pair[0] };
+        defer server.end(false);
+        try net.setNonBlocking(pair[1]);
+        const offers = "\x02h2";
+        const client = tls.stls_client_new(sides.client_ctx, pair[1], name, offers, offers.len) orelse return error.NoTls;
+        defer tls.stls_free(client);
+        // Its hello is sent, and it waits for the answer.
+        try testing.expectEqual(tls.want_read, tls.stls_handshake(client));
+        var hello: [8192]u8 = undefined;
+        const n = if (taken) try server.read(&hello, 5000) else 0;
+        const conn = tls.stls_server_new(sides.server_ctx, server.fd, sides.leaf.ptr, sides.leaf.len, "http/1.1") orelse return error.NoTls;
+        server.conn = conn;
+        if (taken) try testing.expect(tls.stls_read_first(conn, &hello, n) != 0);
+        try testing.expectError(error.Closed, server.handshake(5000));
+        var f: tls.Fail = undefined;
+        tls.stls_failure(conn, &f);
+        try testing.expectEqualStrings("no-common-protocol", tls.whyComputerSide(&f));
+        try testing.expect(!std.mem.eql(u8, f.text(), "no library error"));
+    }
+}
+
+/// A connection of the boundary with TLS on both sides, as `endTls` leaves it: one authority
+/// signs what the boundary shows the program and what the host shows the boundary.
+const TlsConn = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    t: *TestConn,
+    program: net.Stream,
+    host: net.Stream,
+
+    fn open(h: *Harness, name: [:0]const u8) !*TlsConn {
+        return openWith(h, name, "\x08http/1.1");
+    }
+
+    /// `open`, the program offering the protocols `alpn`, as a hello lists them.
+    fn openWith(h: *Harness, name: [:0]const u8, alpn: []const u8) !*TlsConn {
+        const gpa = testing.allocator;
+        const sides = try TlsSides.create(name);
+        defer gpa.free(sides.leaf);
+        const server_ctx = sides.server_ctx;
+        const client_ctx = sides.client_ctx;
+        const leaf = sides.leaf;
+        errdefer tls.stls_ctx_free(server_ctx);
+        errdefer tls.stls_ctx_free(client_ctx);
+
+        const t = try TestConn.make(h, name);
+        const self = try gpa.create(TlsConn);
+        self.* = .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .t = t, .program = .{ .fd = t.program.fd }, .host = .{ .fd = t.host.fd } };
+        try net.setNonBlocking(t.program.fd);
+        try net.setNonBlocking(t.host.fd);
+        for ([_]*net.Stream{ &t.conn.upstream, &self.program }, [_]*net.Stream{ &self.host, &t.conn.client }, [_][]const u8{ "\x08http/1.1", alpn }) |client, server, offers| {
+            client.conn = tls.stls_client_new(client_ctx, client.fd, name.ptr, offers.ptr, offers.len) orelse return error.NoTls;
+            var shaken: net.Error!void = {};
+            const other = try std.Thread.spawn(.{}, struct {
+                fn run(s: *net.Stream, result: *net.Error!void) void {
+                    result.* = s.handshake(5000);
+                }
+            }.run, .{ client, &shaken });
+            defer other.join();
+            errdefer _ = c.shutdown(client.fd, c.SHUT.RDWR);
+            // The boundary looks at the hello first, as `run` does.
+            if (server == &t.conn.client) _ = t.conn.peekClientHello(false) orelse return error.NoHello;
+            const server_conn = tls.stls_server_new(server_ctx, server.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.NoTls;
+            server.conn = server_conn;
+            if (server == &t.conn.client and t.conn.hello_taken > 0) {
+                try testing.expect(tls.stls_read_first(server_conn, &t.conn.hello_buf, t.conn.hello_taken) != 0);
+            }
+            try server.handshake(5000);
+        }
+        t.thread = try std.Thread.spawn(.{}, TestConn.run, .{t});
+        return self;
+    }
+
+    /// What `s` receives until `want` bytes came, or its end.
+    fn read(s: *net.Stream, buf: []u8, want: usize) ![]u8 {
+        var n: usize = 0;
+        while (n < want) {
+            const k = try s.read(buf[n..], 5000);
+            if (k == 0) break;
+            n += k;
+        }
+        return buf[0..n];
+    }
+
+    fn close(self: *TlsConn) void {
+        for ([_]*net.Stream{ &self.program, &self.host }) |s| if (s.conn) |conn| {
+            tls.stls_free(conn);
+            s.conn = null;
+        };
+        self.t.close();
+        tls.stls_ctx_free(self.server_ctx);
+        tls.stls_ctx_free(self.client_ctx);
+        testing.allocator.destroy(self);
+    }
+};
+
+/// `reads_with_secret`, with another value of the same length.
+const reads_with_other_secret =
+    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"QZW.y.GHIJKLMNOPQRSTUV","hosts":["api.example.com"],"places":["header:x-api-key"]}
+    \\]}
+;
+
+/// The sizes of the program's reads, in order: each is a record of TLS as Ravine wrote it, so a
+/// program sees exactly these cuts, however late it reads.
+const Cuts = struct {
+    sizes: [64]usize = undefined,
+    n: usize = 0,
+
+    fn take(cuts: *Cuts, from: *net.Stream, want: usize) !void {
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < want) : (cuts.n += 1) {
+            const k = try from.read(&buf, 5000);
+            if (k == 0) return error.Ended;
+            cuts.sizes[cuts.n] = k;
+            got += k;
+        }
+        try testing.expectEqual(want, got);
+    }
+
+    fn slice(cuts: *const Cuts) []const usize {
+        return cuts.sizes[0..cuts.n];
+    }
+};
+
+const CutKind = enum {
+    length,
+    chunks,
+    events,
+    gzip,
+    gzip_events,
+    messages,
+    fragments,
+    compressed_messages,
+
+    fn isSocket(kind: CutKind) bool {
+        return switch (kind) {
+            .messages, .fragments, .compressed_messages => true,
+            .length, .chunks, .events, .gzip, .gzip_events => false,
+        };
+    }
+
+    /// Whether it is a reply in a coding, and one that is a stream of events.
+    fn isCoded(kind: CutKind) bool {
+        return switch (kind) {
+            .gzip, .gzip_events => true,
+            else => false,
+        };
+    }
+
+    fn isEvents(kind: CutKind) bool {
+        return switch (kind) {
+            .events, .gzip_events => true,
+            else => false,
+        };
+    }
+
+    /// Whether the program is given the whole of `text` before its host sends more.
+    fn endsText(kind: CutKind) bool {
+        return switch (kind) {
+            .events, .gzip, .gzip_events, .messages, .compressed_messages => true,
+            .length, .chunks, .fragments => false,
+        };
+    }
+};
+
+/// How a reply of `kind` that says `text`, and then more, is cut on its way to the program.
+fn cutsOf(h: *Harness, kind: CutKind, text: []const u8) !Cuts {
+    const gpa = testing.allocator;
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    const more = "and the rest of what it says, which is no part of a value.";
+    var parts: [3]std.ArrayList(u8) = @splat(.empty);
+    defer for (&parts) |*p| p.deinit(gpa);
+    const head = &parts[0];
+    switch (kind) {
+        .length => try head.print(gpa, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{text.len + more.len}),
+        .chunks => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        .events => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        .gzip => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\na\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n"),
+        .gzip_events => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\na\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n"),
+        .messages, .fragments, .compressed_messages => try head.appendSlice(gpa, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ deflate_line ++ "\r\n"),
+    }
+    var crc: std.hash.crc.@"CRC-32/ISO-HDLC" = .init();
+    var said: u32 = 0;
+    for (parts[1..], [_][]const u8{ text, more }, 0..) |*out, words, i| switch (kind) {
+        .length => try out.appendSlice(gpa, words),
+        .chunks => try out.print(gpa, "{x}\r\n{s}\r\n{s}", .{ words.len, words, if (i == 1) "0\r\n\r\n" else "" }),
+        .events => try out.print(gpa, "{x}\r\n{s}\n\n\r\n{s}", .{ words.len + 2, words, if (i == 1) "0\r\n\r\n" else "" }),
+        .gzip, .gzip_events => {
+            // A block as it is, the last one marked so and followed by what ends the stream.
+            const end = if (kind.isEvents()) "\n\n" else "";
+            const n: u16 = @intCast(words.len + end.len);
+            crc.update(words);
+            crc.update(end);
+            said += n;
+            var block: [5]u8 = undefined;
+            block[0] = @intCast(i);
+            std.mem.writeInt(u16, block[1..3], n, .little);
+            std.mem.writeInt(u16, block[3..5], ~n, .little);
+            var sums: [8]u8 = undefined;
+            std.mem.writeInt(u32, sums[0..4], crc.final(), .little);
+            std.mem.writeInt(u32, sums[4..8], said, .little);
+            const last: []const u8 = if (i == 1) &sums else "";
+            try out.print(gpa, "{x}\r\n{s}{s}{s}{s}\r\n{s}", .{ block.len + n + last.len, &block, words, end, last, if (i == 1) "0\r\n\r\n" else "" });
+        },
+        .messages => try ws.writeFrame(out, gpa, .text, true, false, null, words),
+        .fragments => try ws.writeFrame(out, gpa, if (i == 0) .text else .continuation, i == 1, false, null, words),
+        .compressed_messages => try compressedMessage(out, words, .text, true, null),
+    };
+    const request = if (kind.isSocket()) "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ deflate_line ++ "\r\n" else request_k;
+    try b.program.writeAll(request, 5000);
+    var asked: [1024]u8 = undefined;
+    _ = try TlsConn.read(&b.host, &asked, request.len);
+    var cuts: Cuts = .{};
+    var owed: usize = 0;
+    for (&parts, 0..) |*p, i| {
+        try b.host.writeAll(p.items, 5000);
+        owed += p.items.len;
+        if (i == 0 or (i == 1 and !kind.endsText())) continue;
+        try cuts.take(&b.program, owed);
+        owed = 0;
+    }
+    return cuts;
+}
+
+test "a program sees the same cuts whether what it guesses starts a value or not" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const other = try Harness.create(reads_with_other_secret, null);
+    defer other.destroy();
+    const before = "what the program sent, given back: ";
+    // The start of the value, and the same with its last character another of the same sort.
+    const right = "VAL-k-01234";
+    const wrong = "WBM_m.12345";
+    for (std.enums.values(CutKind)) |kind| for ([_]usize{ 1, 3, 8, 11 }) |known| {
+        var text: [before.len + right.len]u8 = undefined;
+        const n = before.len + known;
+        @memcpy(text[0..before.len], before);
+        @memcpy(text[before.len..n], right[0..known]);
+        const seen = try cutsOf(h, kind, text[0..n]);
+        const elsewhere = try cutsOf(other, kind, text[0..n]);
+        text[n - 1] = wrong[known - 1];
+        const guessed = try cutsOf(h, kind, text[0..n]);
+        for ([_]*const Cuts{ &elsewhere, &guessed }) |same| {
+            testing.expectEqualSlices(usize, same.slice(), seen.slice()) catch |err| {
+                std.debug.print("{t}, {d} characters right\n", .{ kind, known });
+                return err;
+            };
+        }
+    };
+}
+
+test "a reset by either side of a WebSocket in TLS is told to the other at once, and is no goodbye" {
+    for ([_]bool{ true, false }) |by_host| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        h.tcp = true;
+        h.shared.timeouts.idle_ms = 60_000;
+        const b = try TlsConn.open(h, "api.example.com");
+        defer b.close();
+        var buf: [4096]u8 = undefined;
+        const ask = "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ "\r\n";
+        try b.program.writeAll(ask, 5000);
+        _ = try TlsConn.read(&b.host, &buf, ask.len);
+        const yes = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ "\r\n";
+        try b.host.writeAll(yes, 5000);
+        try testing.expectEqual(yes.len, (try TlsConn.read(&b.program, &buf, yes.len)).len);
+        const told = if (by_host) &b.program else &b.host;
+        reset(if (by_host) &b.t.host else &b.t.program);
+        const n = told.read(&buf, 5000) catch |err| switch (err) {
+            // Ravine may close on what it was sent and did not read.
+            error.Closed => 0,
+            error.TimedOut => return err,
+        };
+        try testing.expectEqual(@as(usize, 0), n);
+        if (by_host) try testing.expect(told.cut_short);
+    }
+}
+
+test "a host that sends a session ticket before the request's body came still gets the body" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const head = uploadHead(5);
+    try b.program.writeAll(head, 5000);
+    try testing.expectEqualStrings(head, try TlsConn.read(&b.host, &buf, head.len));
+    // The ticket, which holds no byte of a reply, was all there was to read from the host.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try b.program.writeAll("body!", 5000);
+    try testing.expectEqualStrings("body!", try TlsConn.read(&b.host, &buf, 5));
+}
+
+test "what a host sends that answers no request is never given to the next one" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    const request = "HEAD /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    try t.program.write(request);
+    _ = try t.host.message(&buf);
+    // A body after a reply to HEAD, which has none.
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 46\r\n\r\n";
+    try t.host.write(head ++ "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged");
+    try expectNext(t.program, head);
+    // The connection may be closed already: the request then goes nowhere.
+    t.program.write("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n") catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    try testing.expect(try t.program.ended());
+}
+
+test "a reply that lasts until its host closes ends for the program as the host ended it" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nthe first half";
+    const Way_ = enum { says_so, cuts, falls_silent };
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        for ([_]Way_{ .says_so, .cuts, .falls_silent }) |way| {
+            const h = try Harness.create(policy_text, null);
+            defer h.destroy();
+            h.shared.timeouts.idle_ms = 300;
+            const b = try TlsConn.open(h, "api.example.com");
+            defer b.close();
+            var buf: [4096]u8 = undefined;
+            const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+            try b.program.writeAll(request, 5000);
+            _ = try TlsConn.read(&b.host, &buf, request.len);
+            try b.host.writeAll(reply, 5000);
+            switch (way) {
+                .says_so => {
+                    _ = tls.stls_shutdown(b.host.conn.?);
+                    _ = c.shutdown(b.host.fd, c.SHUT.RDWR);
+                },
+                .cuts => _ = c.shutdown(b.host.fd, c.SHUT.RDWR),
+                .falls_silent => {},
+            }
+            const got = try TlsConn.read(&b.program, &buf, buf.len);
+            // The last bytes of a text wait for more, whatever they say, and are not sent when it
+            // never comes.
+            const whole = if (way == .falls_silent) reply.len - "the first half".len else reply.len;
+            try testing.expect(got.len >= whole and std.mem.startsWith(u8, reply, got));
+            // Only an end the host said is one for the program: a cut reply reads as cut.
+            try testing.expectEqual(way != .says_so, b.program.cut_short);
+        }
+    }
+}
+
+test "a host is told when the program leaves before its reply came" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const request = "GET /slow HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    try b.program.writeAll(request, 5000);
+    _ = try TlsConn.read(&b.host, &buf, request.len);
+    _ = tls.stls_shutdown(b.program.conn.?);
+    _ = c.shutdown(b.program.fd, c.SHUT.WR);
+    try testing.expectEqual(@as(usize, 0), try b.host.read(&buf, 5000));
+    // It may still answer, as it could without Ravine: the program may only be done sending.
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    try b.host.writeAll(reply, 5000);
+    try testing.expectEqualStrings(reply, try TlsConn.read(&b.program, &buf, reply.len));
+}
+
+test "a listener that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "stuck");
+    const Stuck = struct {
+        var peer: net.Fd = -1;
+        /// Puts a socket that is always readable and never gives a connection in the listener's
+        /// place: what a listener is on Linux once no descriptor is left.
+        fn put(l: *HandoffListener) void {
+            var pair: [2]net.Fd = undefined;
+            if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return;
+            if (c.write(pair[1], "x", 1) != 1) return;
+            net.close(l.listener.fd);
+            l.listener.fd = pair[0];
+            peer = pair[1];
+        }
+    };
+    defer if (Stuck.peer >= 0) net.close(Stuck.peer);
+    var l: HandoffListener = undefined;
+    const t0 = net.monotonicMs();
+    try l.start(h.shared, path, .{ .test_before_thread = Stuck.put });
+    var stopped = false;
+    defer if (!stopped) l.stop();
+    while (l.test_failed_accepts.load(.acquire) < 4) {
+        if (net.monotonicMs() - t0 > 10_000) return error.TestUnexpectedResult;
+        var nap: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&nap, null);
+    }
+    // Three whole pauses lie between four tries.
+    try testing.expect(net.monotonicMs() - t0 >= 3 * HandoffListener.accept_pause_ms);
+    l.stop();
+    stopped = true;
+}
+
+test "a host named with a final dot is held to the rules of its name, whichever way it is named" {
+    const policies = [_]struct { cfg: []const u8, want: []const u8 }{
+        .{ .want = "\"host\":\"evil.example\",\"address\":\"\",\"way\":\"refused\",\"why\":\"denied-by-rule\"", .cfg =
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r","rules":[{"id":"no-evil","action":"deny","host":"evil.example"}]}
+        },
+        // On the list: refused only for the address, which Ravine did not give for it.
+        .{ .want = "\"host\":\"evil.example\",\"address\":\"127.0.0.1:8443\",\"way\":\"refused\",\"why\":\"address-not-resolved-for-host\"", .cfg =
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["evil.example"],"roots":"r"}
+        },
+    };
+    const Given = struct { sni: []const u8, proxy: ?[]const u8 = null };
+    for (policies, 0..) |p, i| for ([_]Given{
+        .{ .sni = "evil.example." },
+        .{ .sni = "EVIL.example." },
+        // A program told of a proxy names the host there too.
+        .{ .sni = "evil.example", .proxy = "evil.example." },
+    }) |given| {
+        // Named by a proxy request, a limited computer's connection is looked up, not dialed.
+        if (i == 1 and given.proxy != null) continue;
+        const h = try Harness.create(p.cfg, null);
+        defer h.destroy();
+        var pair: [2]c.fd_t = undefined;
+        try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        defer _ = c.close(pair[1]);
+        var hello: std.ArrayList(u8) = .empty;
+        defer hello.deinit(testing.allocator);
+        try clienthello.build(testing.allocator, &hello, .{ .server_name = given.sni });
+        try (Peer{ .fd = pair[1] }).write(hello.items);
+        var conn: Connection = .{ .shared = h.shared, .id = 1, .client = .{ .fd = pair[0] }, .asked = if (given.proxy == null) net.Address.loopback(8443) else null, .named = given.proxy, .port = 8443 };
+        conn.run();
+        conn.leave();
+        const lines = try h.lines();
+        if (std.mem.find(u8, lines, p.want) == null) {
+            std.debug.print("{s}\n", .{lines});
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+test "a reply with no body passes whatever coding its head names, on a host that gets a secret" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const Case = struct { method: []const u8, reply: []const u8 };
+    const cases = [_]Case{
+        .{ .method = "HEAD", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 500\r\n\r\n" },
+        .{ .method = "HEAD", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: compress\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: br\r\nETag: \"1\"\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 304 Not Modified\r\nContent-Encoding: zstd\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" },
+        .{ .method = "GET", .reply = "HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\n\r\n" },
+    };
+    var buf: [4096]u8 = undefined;
+    for (cases) |case| {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var request_buf: [128]u8 = undefined;
+        try t.program.write(try std.fmt.bufPrint(&request_buf, "{s} /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n", .{case.method}));
+        _ = try t.host.message(&buf);
+        try t.host.write(case.reply);
+        try expectNext(t.program, case.reply);
+        // The connection carries another request.
+        const again = try t.once("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &buf, buf[2048..]);
+        try testing.expect(std.mem.endsWith(u8, again.program, "ok"));
+    }
+}
+
+const deflate_line = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+
+/// A text or binary message of `plain`, compressed. With `last_block`, its deflate stream ends
+/// with a block marked last, as RFC 7692 (7.2.3.4) lets a sender end it.
+fn compressedMessage(out: *std.ArrayList(u8), plain: []const u8, opcode: ws.Opcode, last_block: bool, mask: ?[4]u8) !void {
+    const gpa = testing.allocator;
+    if (last_block) {
+        // One stored block, marked last, then the empty byte the RFC asks for.
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(gpa);
+        var head: [5]u8 = undefined;
+        head[0] = 1;
+        std.mem.writeInt(u16, head[1..3], @intCast(plain.len), .little);
+        std.mem.writeInt(u16, head[3..5], ~@as(u16, @intCast(plain.len)), .little);
+        try bytes.appendSlice(gpa, &head);
+        try bytes.appendSlice(gpa, plain);
+        try bytes.append(gpa, 0);
+        try ws.writeFrame(out, gpa, opcode, true, true, mask, bytes.items);
+        return;
+    }
+    var comp: [1024]u8 = undefined;
+    const n = ravine_bench_compress(3, plain.ptr, plain.len, &comp, comp.len, 0);
+    try testing.expect(n > 0);
+    try ws.writeFrame(out, gpa, opcode, true, true, mask, comp[0..n]);
+}
+
+test "a compressed WebSocket message that ends its stream with a last block passes, and so do those after it" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, deflate_line);
+        for ([_]bool{ true, false, true, true }) |last_block| {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(testing.allocator);
+            try compressedMessage(&frame, "hello from the host", .text, last_block, null);
+            try t.host.write(frame.items);
+            try expectNext(t.program, frame.items);
+        }
+        // One that is nothing but a reference to the message before it, twice: the bytes before
+        // the stream ended are still there to refer to.
+        try t.host.write("\xc1\x05" ++ "\xca\xc0\x14\x02\x00");
+        try expectNext(t.program, "\xc1\x05" ++ "\xca\xc0\x14\x02\x00");
+        // A value in one is still found.
+        if (policy_text.ptr == reads_without_secret.ptr) continue;
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(testing.allocator);
+        try compressedMessage(&frame, "echo VAL-k-0123456789abcdef", .text, true, null);
+        try t.host.write(frame.items);
+        try testing.expect(try t.program.ended());
+    }
+}
+
+test "a WebSocket's messages are each read apart, whatever came between them could not be" {
+    const gpa = testing.allocator;
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    var scratch: [4096]u8 = undefined;
+    const Ignore = struct {
+        fn line(_: *anyopaque, _: model.Side, _: []const u8) void {}
+    };
+    var nothing: u8 = 0;
+    var body: model.MaybeReader = .{ .reader = SeenDecoders.open(undefined, .{ .format = 1, .name = "messages" }, .request, .messages, .{ .ctx = &nothing, .line = Ignore.line }) };
+    defer body.release();
+    var tap: Tap = .{ .body = &body, .deflate = true, .scratch = &scratch };
+    defer tap.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    // A binary message, which is not read, and a text one that is only a reference to its bytes.
+    try compressedMessage(&wire, "hello from the host", .binary, false, null);
+    try ws.writeFrame(&wire, gpa, .text, true, true, null, "\xca\xc0\x14\x02\x00");
+    tap.bytes(wire.items);
+    try testing.expectEqualStrings("hello from the host\n", SeenDecoders.request_seen.items);
+    // One damaged after its first bytes: what was read of it is no part of the next.
+    wire.clearRetainingCapacity();
+    try ws.writeFrame(&wire, gpa, .text, true, true, null, "\x00\x04\x00\xfb\xffhalf\xff\xff");
+    try ws.writeFrame(&wire, gpa, .text, true, false, null, "next");
+    const first = 2 + 5 + "half".len;
+    tap.bytes(wire.items[0..first]);
+    tap.bytes(wire.items[first..]);
+    try testing.expectEqualStrings("hello from the host\nhalf\nnext\n", SeenDecoders.request_seen.items);
+    try testing.expectEqual(@as(u64, 1), tap.unread);
+    // Frames that break the format stop the reading, which is said once.
+    for (0..5) |_| tap.bytes("\xf3\x00");
+    try testing.expectEqual(@as(u64, 2), tap.unread);
+}
+
+test "a host whose whole reply came before the upload ended still gets the rest of the upload" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 2000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [64 * 1024]u8 = undefined;
+        const head = uploadHead(both_ways_total);
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        const reply = "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok";
+        try t.host.write(reply);
+        try expectNext(t.program, reply);
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        var got: usize = 0;
+        while (true) {
+            const n = try t.host.readSome(&buf);
+            if (n == 0) break;
+            got += n;
+        }
+        try testing.expectEqual(@as(usize, both_ways_total), got);
+    }
+}
+
+test "a host that answers whole, says it closes and reads on gets the whole upload, as Node answers" {
+    const Case = struct { body: usize, reply: []const u8 };
+    const with_body = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const without = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const until_close = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_]Case{
+        .{ .body = 1_000, .reply = with_body },
+        .{ .body = 3_000_000, .reply = with_body },
+        .{ .body = 1_000, .reply = without },
+        .{ .body = 3_000_000, .reply = without },
+        // The end of the reply is the end of what the host says: it only finished sending.
+        .{ .body = 1_000, .reply = until_close },
+        .{ .body = 3_000_000, .reply = until_close },
+    }) |case| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [64 * 1024]u8 = undefined;
+        var head_buf: [128]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, "PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: {d}\r\n\r\n", .{case.body});
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        try t.host.write(case.reply);
+        if (case.reply.ptr == until_close.ptr) _ = c.shutdown(t.host.fd, c.SHUT.WR);
+        // The body comes in two parts, the first once the whole reply came.
+        try expectNext(t.program, case.reply);
+        var got: usize = 0;
+        for ([_]usize{ case.body / 2, case.body - case.body / 2 }) |part| {
+            const until = got + part;
+            const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = part }});
+            defer sender.join();
+            while (got < until) {
+                const n = try t.host.readSome(&buf);
+                if (n == 0) break;
+                got += n;
+            }
+            if (got < until) _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        }
+        try testing.expectEqual(case.body, got);
+        // No further request is taken on it.
+        try testing.expect(try t.program.ended());
+    };
+}
+
+/// Waits `ms`, as a side of a test that is slow.
+fn pauseMs(ms: i64) void {
+    var ts: c.timespec = .{ .sec = @divTrunc(ms, 1000), .nsec = @rem(ms, 1000) * std.time.ns_per_ms };
+    _ = c.nanosleep(&ts, null);
+}
+
+/// Reads what comes at the host until `want` bytes did, or its end.
+fn takenBy(host: Peer, want: usize) !usize {
+    var buf: [64 * 1024]u8 = undefined;
+    var got: usize = 0;
+    while (got < want) {
+        const n = try host.readSome(&buf);
+        if (n == 0) break;
+        got += n;
+    }
+    return got;
+}
+
+test "a host that answers whole, says it closes and is slow to read on gets the whole upload, though its program left once it was sent" {
+    const size = 3_000_000;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    var ts: [3]*TestConn = undefined;
+    var senders: [3]std.Thread = undefined;
+    const Program = struct {
+        fn run(t: *TestConn, leaves: bool) void {
+            Sender.run(.{ .peer = t.program, .total = size });
+            if (leaves) _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        }
+    };
+    for (&ts, &senders, 0..) |*t, *s, i| {
+        t.* = try TestConn.open(h, "api.example.com");
+        try t.*.program.write(uploadHead(size));
+        try expectNext(t.*.host, uploadHead(size));
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        // The last one leaves without reading it.
+        if (i < 2) {
+            try t.*.host.write(reply);
+            try expectNext(t.*.program, reply);
+        }
+        s.* = try std.Thread.spawn(.{}, Program.run, .{ t.*, i > 0 });
+        if (i == 2) {
+            pauseMs(100);
+            try t.*.host.write(reply);
+        }
+    }
+    pauseMs(2500);
+    var got: [3]usize = undefined;
+    for (ts, &got) |t, *n| n.* = try takenBy(t.host, size);
+    for (senders) |s| s.join();
+    for (ts) |t| t.close();
+    try testing.expectEqual([_]usize{ size, size, size }, got);
+}
+
+test "a program that sent its whole upload and left before the reply came has it delivered" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    // More than the host's socket holds, and no more than all the sockets on the way do.
+    const size = 14_000;
+    try t.program.write(uploadHead(size));
+    try expectNext(t.host, uploadHead(size));
+    Sender.run(.{ .peer = t.program, .total = size });
+    net.close(t.program.fd);
+    t.program.fd = -1;
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    pauseMs(200);
+    try testing.expectEqual(@as(usize, size), try takenBy(t.host, size));
+}
+
+test "an upload to a host that says it closes, and neither reads nor closes, ends when its program leaves" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 60_000;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const head = uploadHead(100_000_000);
+    try t.program.write(head);
+    try expectNext(t.host, head);
+    const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
+    // As much of the body as every buffer on the way takes.
+    try net.setNonBlocking(t.program.fd);
+    const piece: [16 * 1024]u8 = @splat('x');
+    var last = net.monotonicMs();
+    while (net.monotonicMs() - last < 150) {
+        if (c.send(t.program.fd, &piece, piece.len, 0) > 0) last = net.monotonicMs();
+    }
+    _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+    try waitRecorded(h, "\"kind\":\"closed\"");
+}
+
+test "an upload ends when its host closes or its program leaves in the middle, and the other side is told" {
+    for ([_]bool{ true, false }) |host_leaves| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(uploadHead(both_ways_total));
+        var buf: [4096]u8 = undefined;
+        if (host_leaves) {
+            const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+            defer sender.join();
+            defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+            var got: usize = 0;
+            while (got < read_max) got += try t.host.readSome(&buf);
+            _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+            try testing.expect(try t.program.ended());
+            try waitRecorded(h, "\"why\":\"host-closed-before-reply\"");
+        } else {
+            // The host has begun to answer, and reads on.
+            try t.program.write("some of it");
+            try t.host.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nmore\r\n");
+            const begun = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n";
+            try expectNext(t.program, begun);
+            _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+            while (true) {
+                if (try t.host.readSome(&buf) == 0) break;
+            }
+        }
+    }
+}
+
+test "a program told to send its body sends the whole of it, though the reply came with the word to go on" {
+    // As a plain Node server answers: both in one write, before it reads.
+    const go_on = "HTTP/1.1 100 Continue\r\n\r\n";
+    const size = 3_000_000;
+    const head = std.fmt.comptimePrint("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: {d}\r\n\r\n", .{size});
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| for ([_][]const u8{ "", "Connection: close\r\n" }) |line| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        var buf: [64 * 1024]u8 = undefined;
+        const answer = try std.fmt.bufPrint(&buf, "{s}HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{s}\r\nok", .{ go_on, line });
+        try t.host.write(answer);
+        try expectNext(t.program, answer);
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = size }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        var got: usize = 0;
+        while (got < size) {
+            const n = try t.host.readSome(&buf);
+            if (n == 0) break;
+            got += n;
+        }
+        try testing.expectEqual(size, got);
+    };
+}
+
+test "a request sent ahead reaches its host though the program then ends its side, and the host is told after it" {
+    const first = "GET /1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const second = "GET /2 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    // What comes after them can never be a whole request.
+    for ([_][]const u8{ "", "GET /3 HTTP/1.1\r\nHost: api" }) |half| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const b = try TlsConn.open(h, "api.example.com");
+        defer b.close();
+        var buf: [4096]u8 = undefined;
+        try b.program.writeAll(try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ first, second, half }), 5000);
+        b.program.endWriting(true);
+        try testing.expectEqualStrings(first, try TlsConn.read(&b.host, &buf, first.len));
+        // Long enough for Ravine to see that the program ended its side.
+        pauseMs(100);
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        try b.host.writeAll(reply, 5000);
+        try testing.expectEqualStrings(second, try TlsConn.read(&b.host, &buf, second.len));
+        // Nothing more comes: the host is told so while it works on the last one.
+        try testing.expectEqual(@as(usize, 0), try b.host.read(&buf, 5000));
+        try testing.expect(!b.host.cut_short);
+        try b.host.writeAll(reply, 5000);
+        try testing.expectEqualStrings(reply ++ reply, try TlsConn.read(&b.program, &buf, 2 * reply.len));
+    }
+}
+
+test "a host that ends its sending side without a goodbye in TLS, and reads on, gets the whole upload" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    const size = 1_000_000;
+    var buf: [16 * 1024]u8 = undefined;
+    try b.program.writeAll(comptime uploadHead(size), 5000);
+    _ = try TlsConn.read(&b.host, &buf, comptime uploadHead(size).len);
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    try b.host.writeAll(reply, 5000);
+    _ = c.shutdown(b.host.fd, c.SHUT.WR);
+    try testing.expectEqualStrings(reply, try TlsConn.read(&b.program, &buf, reply.len));
+    const Upload = struct {
+        fn run(s: *net.Stream) void {
+            const piece: [10_000]u8 = @splat('x');
+            for (0..size / piece.len) |_| s.writeAll(&piece, 5000) catch return;
+        }
+    };
+    const sender = try std.Thread.spawn(.{}, Upload.run, .{&b.program});
+    defer sender.join();
+    defer _ = c.shutdown(b.t.program.fd, c.SHUT.RDWR);
+    var got: usize = 0;
+    while (got < size) {
+        const n = b.host.read(&buf, 5000) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    try testing.expectEqual(size, got);
+}
+
+test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    const head = "PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 40\r\n\r\n";
+    try t.program.write(head);
+    try expectNext(t.host, head);
+    const no = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
+    try testing.expect(try t.program.ended());
+    try testing.expectEqual(@as(usize, 0), try t.host.readSome(&buf));
+}
+
+test "nothing reaches a host before the program's hello was decided on" {
+    const host_fd = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(host_fd);
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.timeouts.handshake_ms = 700;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "silent");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    try (Peer{ .fd = fd }).write(&proxyHeader(net.Address.loopback(net.boundPort(host_fd))));
+    try waitRecorded(h, "\"way\":\"refused\",\"why\":\"no-hello-in-time\"");
+    // A connection made in all that time would be there to take.
+    var pfd = [1]c.pollfd{.{ .fd = host_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 0), c.poll(&pfd, 1, 0));
+}
+
+test "a hello larger than what the socket holds by default is read whole" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.handshake_ms = 1500;
+    h.shared.dial = .{ .test_unchecked = true };
+    const host_fd = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(host_fd);
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "large-hello");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    // A name on every list there is, and a session ticket as large as one is.
+    const alpn: [900][]const u8 = @splat("a-protocol-of-16");
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "example.com", .alpn = &alpn });
+    try testing.expect(hello.items.len > 14_000);
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const Write = struct {
+        fn run(p: Peer, bytes: []const u8) void {
+            p.write(bytes) catch return;
+        }
+    };
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(net.boundPort(host_fd))));
+    const writer = try std.Thread.spawn(.{}, Write.run, .{ p, hello.items });
+    defer writer.join();
+    defer _ = c.shutdown(fd, c.SHUT.RDWR);
+    // It reaches the host whole, before what comes after it.
+    var pfd = [1]c.pollfd{.{ .fd = host_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 5000));
+    const at_host = net.accept(host_fd) orelse return error.TestUnexpectedResult;
+    defer net.close(at_host);
+    const got = try testing.allocator.alloc(u8, hello.items.len);
+    defer testing.allocator.free(got);
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try (Peer{ .fd = at_host }).readSome(got[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualSlices(u8, hello.items, got[0..n]);
+}
+
+test "a hello larger than what the socket holds by default is answered in TLS on a host that is read" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const offers = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        const other = "\x10a-protocol-of-16";
+        var all: [600 * other.len + 9]u8 = undefined;
+        for (0..600) |i| @memcpy(all[i * other.len ..][0..other.len], other);
+        @memcpy(all[600 * other.len ..], "\x08http/1.1");
+        break :blk all;
+    };
+    const b = try TlsConn.openWith(h, "api.example.com", &offers);
+    defer b.close();
+    try testing.expect(b.t.conn.hello_taken > 10_000);
+    var buf: [4096]u8 = undefined;
+    try b.program.writeAll(request_k, 5000);
+    const at_host = try TlsConn.read(&b.host, &buf, request_k.len + 1);
+    try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-k-0123456789abcdef") != null);
+}
+
+test "a program that reads slowly is still told in TLS that its reply ended" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    try b.program.writeAll(request, 5000);
+    _ = try TlsConn.read(&b.host, &buf, request.len);
+    // What came with the handshake is out of the way.
+    try testing.expectEqual(net.Stream.Step.want_read, try b.program.tryRead(&buf));
+    // The reply fills what the program's socket holds, but for less than a goodbye takes: a
+    // record is 22 bytes longer than what it carries.
+    var room: c_int = 0;
+    var room_len: c.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), c.getsockopt(b.t.conn.client.fd, c.SOL.SOCKET, c.SO.SNDBUF, &room, &room_len));
+    const head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    // Elsewhere than on macOS a socket counts more than the bytes it holds: it is not filled.
+    const fills = @as(usize, @intCast(room)) - head.len - 2 * 22 - 10;
+    const body = try testing.allocator.alloc(u8, if (builtin.os.tag.isDarwin()) fills else 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    try b.host.writeAll(head, 5000);
+    try expectWithin(&b.t.conn.client.written_total, head.len);
+    try b.host.writeAll(body, 5000);
+    try expectWithin(&b.t.conn.client.written_total, head.len + body.len);
+    b.host.endWriting(true);
+    // Long enough for the boundary to be done with the reply.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+    _ = c.nanosleep(&ts, null);
+    var n: usize = 0;
+    while (true) {
+        const k = try b.program.read(&buf, 5000);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqual(head.len + body.len, n);
+    try testing.expect(!b.program.cut_short);
+}
+
+/// Waits until the other thread's count at `count` is `want`.
+fn expectWithin(count: *const u64, want: u64) !void {
+    const deadline = net.deadlineIn(5000);
+    while (@atomicLoad(u64, count, .acquire) != want) {
+        _ = try net.leftMs(deadline);
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
+test "a model reply in a coding that is not read is said not read" {
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.anthropic.com"],"model_hosts":["api.anthropic.com"],"roots":"r"}
+    , SeenDecoders.decoders());
+    defer h.destroy();
+    for ([_][]const u8{ "compress", "gzip" }) |coding| {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        var buf: [4096]u8 = undefined;
+        try t.program.write("GET /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n");
+        _ = try t.host.message(&buf);
+        var reply_buf: [256]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&reply_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: {s}\r\nContent-Length: 9\r\n\r\nnot gzip!", .{coding});
+        try t.host.write(reply);
+        try expectNext(t.program, reply);
+    }
+    var at: usize = 0;
+    for (0..2) |_| {
+        const deadline = net.deadlineIn(5000);
+        while (std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1") == null) _ = net.leftMs(deadline) catch return error.NotRecorded;
+        at = std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1").? + 1;
+    }
+}
+
+/// Counts what is allocated through it, now and at most.
+const Counting = struct {
+    child: std.mem.Allocator,
+    now: std.atomic.Value(usize) = .init(0),
+    peak: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn add(self: *Counting, n: usize) void {
+        const v = self.now.fetchAdd(n, .monotonic) + n;
+        var p = self.peak.load(.monotonic);
+        while (v > p) p = self.peak.cmpxchgWeak(p, v, .monotonic, .monotonic) orelse break;
+    }
+    fn sub(self: *Counting, n: usize) void {
+        _ = self.now.fetchSub(n, .monotonic);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.add(len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ra)) return false;
+        if (new_len > memory.len) self.add(new_len - memory.len) else self.sub(memory.len - new_len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        if (new_len > memory.len) self.add(new_len - memory.len) else self.sub(memory.len - new_len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+        self.sub(memory.len);
+    }
+};
+
+/// Writes a deflate stream bit by bit.
+const Bits = struct {
+    out: *std.ArrayList(u8),
+    acc: u32 = 0,
+    n: u6 = 0,
+
+    /// `count` bits of `value`, the low one first.
+    fn put(b: *Bits, value: u32, count: u6) !void {
+        b.acc |= value << @intCast(b.n);
+        b.n += count;
+        while (b.n >= 8) {
+            try b.out.append(testing.allocator, @truncate(b.acc));
+            b.acc >>= 8;
+            b.n -= 8;
+        }
+    }
+    /// A Huffman code of `len` bits, its high bit first.
+    fn code(b: *Bits, value: u32, len: u6) !void {
+        var i: u6 = len;
+        while (i > 0) {
+            i -= 1;
+            try b.put((value >> @intCast(i)) & 1, 1);
+        }
+    }
+};
+
+/// `a\n` and `copies` copies of 258 bytes from two bytes back, in one deflate block of fixed
+/// codes: a long list, about 650 times smaller than what it decodes to.
+fn longList(out: *std.ArrayList(u8), copies: usize) !usize {
+    var bits: Bits = .{ .out = out };
+    try bits.put(1, 1);
+    try bits.put(1, 2);
+    try bits.code(0x30 + 'a', 8);
+    try bits.code(0x30 + '\n', 8);
+    for (0..copies) |_| {
+        try bits.code(0b11000101, 8);
+        try bits.code(1, 5);
+    }
+    try bits.code(0, 7);
+    try bits.put(0, 7);
+    return 2 + 258 * copies;
+}
+
+test "requests read whole before they are sent share one bound, past which one is refused" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    const piece: [1024 * 1024]u8 = @splat(' ');
+    const head = std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: {d}\r\n\r\n", .{piece.len + 2});
+    h.shared.kept_max = 2 * piece.len + 64 * 1024;
+    var ts: [3]*TestConn = undefined;
+    var opened: usize = 0;
+    var closed: usize = 0;
+    defer for (ts[closed..opened]) |t| t.close();
+    // Two that send all but the end, and are waited for.
+    for (ts[0..2]) |*t| {
+        t.* = try TestConn.open(h, "api.anthropic.com");
+        opened += 1;
+        try t.*.program.write(head);
+        try t.*.program.write(&piece);
+    }
+    try expectKept(h, 2 * piece.len);
+    // A third does not fit: it is told so, and what it held is free again.
+    ts[2] = try TestConn.open(h, "api.anthropic.com");
+    opened += 1;
+    try ts[2].program.write(head);
+    const more = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = ts[2].program, .total = piece.len + 2 }});
+    var buf: [4096]u8 = undefined;
+    const refused = try ts[2].program.message(&buf);
+    _ = c.shutdown(ts[2].program.fd, c.SHUT.RDWR);
+    more.join();
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.find(u8, refused, "\r\nRetry-After: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, refused, "other requests of this computer") != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"too-many-read-before-sending\"") != null);
+    try expectKept(h, 2 * piece.len);
+    // One of the first ends: it goes to its host, and what it held is free before the reply came.
+    try ts[0].program.write("{}");
+    var got: usize = 0;
+    while (got < head.len + piece.len + 2) {
+        const n = try ts[0].host.readSome(&buf);
+        if (n == 0) break;
+        got += n;
+    }
+    try expectKept(h, piece.len);
+    // One whose program leaves gives back what it held.
+    ts[0].close();
+    closed += 1;
+    ts[1].close();
+    closed += 1;
+    try expectKept(h, 0);
+}
+
+/// Waits until the computer's connections keep `want` bytes.
+fn expectKept(h: *Harness, want: usize) !void {
+    const deadline = net.deadlineIn(5000);
+    while (h.shared.kept.load(.acquire) != want) {
+        _ = net.leftMs(deadline) catch return testing.expectEqual(want, h.shared.kept.load(.acquire));
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
+test "what fits the shared bound is counted, whatever does not fit is tried at the same moment" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.kept_max = 2;
+    const TooLarge = struct {
+        shared: *Shared,
+        stop: std.atomic.Value(bool) = .init(false),
+        fitted: bool = false,
+        fn run(t: *@This()) void {
+            var share: Share = .{ .shared = t.shared };
+            defer share.drop();
+            while (!t.stop.load(.acquire)) if (share.add(3)) {
+                t.fitted = true;
+            };
+        }
+    };
+    var other: TooLarge = .{ .shared = h.shared };
+    const thread = try std.Thread.spawn(.{}, TooLarge.run, .{&other});
+    var refused: usize = 0;
+    var share: Share = .{ .shared = h.shared };
+    for (0..200_000) |_| {
+        if (!share.add(2)) refused += 1;
+        share.drop();
+    }
+    other.stop.store(true, .release);
+    thread.join();
+    try testing.expectEqual(@as(usize, 0), refused);
+    try testing.expect(!other.fitted);
+}
+
+test "a request that comes slowly gives its room back once others need it, and not before" {
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    h.shared.kept_max = 200 * 1024;
+    h.shared.timeouts.slow_body_ms = 100;
+    const slow = try TestConn.open(h, "api.anthropic.com");
+    defer slow.close();
+    const head = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: 90000\r\n\r\n";
+    const part: [80_000]u8 = @splat(' ');
+    try slow.program.write(head);
+    try slow.program.write(&part);
+    try expectKept(h, part.len);
+    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try testing.expectEqual(part.len, h.shared.kept.load(.acquire));
+    // Another takes the rest of what may be kept past half.
+    const other = try TestConn.open(h, "api.anthropic.com");
+    defer other.close();
+    try other.program.write(head);
+    try other.program.write(part[0..40_000]);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, try slow.program.message(&buf), "HTTP/1.1 408 "));
+    try expectKept(h, 40_000);
+}
+
+test "a compressed reply held whole takes no more memory than a few reads, however much it decodes to" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    var counting: Counting = .{ .child = std.heap.page_allocator };
+    h.shared.gpa = counting.allocator();
+    defer h.shared.gpa = testing.allocator;
+    var coded: std.ArrayList(u8) = .empty;
+    defer coded.deinit(testing.allocator);
+    const decoded = try longList(&coded, 65_000);
+    try testing.expect(decoded > 15 * 1024 * 1024 and coded.items.len <= 1024 * 1024);
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+    const before = counting.now.load(.monotonic);
+    counting.peak.store(before, .monotonic);
+    var head_buf: [128]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {d}\r\n\r\n", .{coded.items.len});
+    try t.host.write(head);
+    try t.host.write(coded.items);
+    const back = try testing.allocator.alloc(u8, head.len + coded.items.len);
+    defer testing.allocator.free(back);
+    var n: usize = 0;
+    while (n < back.len) {
+        const k = try t.program.readSome(back[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    // No value in it: it goes on as it came.
+    try testing.expect(std.mem.endsWith(u8, back[0..n], coded.items));
+    const peak = counting.peak.load(.monotonic) - before;
+    if (peak > 1024 * 1024) std.debug.print("took {d} KiB\n", .{peak >> 10});
+    try testing.expect(peak <= 1024 * 1024);
+    try expectKept(h, 0);
+}
+
+test "an event of a compressed stream reaches the program, though nothing comes next" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+    const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try t.host.write(head);
+    try expectNext(t.program, head);
+    const gzip_head = "a\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n";
+    try t.host.write(gzip_head);
+    var owed: []const u8 = gzip_head;
+    // Each ends with letters of the value, which could be its start.
+    for ([_][]const u8{ "data: all good so far VAL-\n\n", "data: 0123\r\n\r\n" }) |event| {
+        var chunk_buf: [128]u8 = undefined;
+        var len: [2]u8 = undefined;
+        var not: [2]u8 = undefined;
+        std.mem.writeInt(u16, &len, @intCast(event.len), .little);
+        std.mem.writeInt(u16, &not, ~@as(u16, @intCast(event.len)), .little);
+        const chunk = try std.fmt.bufPrint(&chunk_buf, "{x}\r\n\x00{s}{s}{s}\r\n", .{ event.len + 5, &len, &not, event });
+        try t.host.write(chunk);
+        // What the gzip stream starts with waits for its first text.
+        try expectNext(t.program, owed);
+        owed = "";
+        try expectNext(t.program, chunk);
+    }
+    // A value still ends the reply.
+    var chunk_buf: [128]u8 = undefined;
+    try t.host.write(try std.fmt.bufPrint(&chunk_buf, "{x}\r\n\x00\x16\x00\xe9\xffVAL-k-0123456789abcdef\r\n", .{22 + 5}));
+    try testing.expect(try t.program.ended());
+}
+
+test "each part of a compressed reply that streams reaches the program, though nothing comes next" {
+    const gpa = testing.allocator;
+    const part_len = 23;
+    // Lines of JSON, and an array sent bit by bit. Two parts end with letters of the value, which
+    // could be its start.
+    const lines = "{\"n\":1,\"s\":\"all good\"}\n" ++ "{\"n\":2,\"s\":\"so VAL-k\"}\n" ++ "{\"n\":3,\"s\":\"the last\"}\n";
+    const array = "[{\"n\":1,\"s\":\"all good\"}" ++ ",{\"n\":2,\"s\":\"so far VAL" ++ "-k-0\"},{\"n\":3,\"s\":\"to\"}";
+    comptime std.debug.assert(lines.len == 3 * part_len and array.len == 3 * part_len);
+    const Reply = struct { content_type: []const u8, text: []const u8 };
+    const Coded = struct { name: []const u8, coding: decode.Coding, kind: c_int };
+    for ([_]Reply{
+        .{ .content_type = "application/x-ndjson", .text = lines },
+        .{ .content_type = "application/json", .text = array },
+    }) |reply| for ([_]Coded{
+        .{ .name = "gzip", .coding = .gzip, .kind = 1 },
+        .{ .name = "deflate", .coding = .deflate, .kind = 2 },
+        .{ .name = "zstd", .coding = .zstd, .kind = 4 },
+        .{ .name = "br", .coding = .br, .kind = 5 },
+    }) |coded| {
+        errdefer std.debug.print("{s} in {s}\n", .{ reply.content_type, coded.name });
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [4096]u8 = undefined;
+        try t.program.write(request_k);
+        _ = try t.host.message(&buf);
+        var head_buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Encoding: {s}\r\nTransfer-Encoding: chunked\r\n\r\n", .{ reply.content_type, coded.name });
+        try t.host.write(head);
+        try expectNext(t.program, head);
+        var comp: [1024]u8 = undefined;
+        const comp_len = ravine_bench_compress(coded.kind, reply.text.ptr, reply.text.len, &comp, comp.len, part_len);
+        try testing.expect(comp_len > 0);
+        // Each part goes with all it takes to decode it.
+        var dec = try decode.Decoder.init(coded.coding, 1024);
+        defer dec.deinit();
+        var decoded: struct {
+            n: usize = 0,
+            pub fn plain(d: *@This(), bytes: []const u8) void {
+                d.n += bytes.len;
+            }
+        } = .{};
+        var scratch: [1024]u8 = undefined;
+        var at: usize = 0;
+        for (1..4) |part| {
+            const from = at;
+            while (decoded.n < part * part_len) : (at += 1) try dec.feed(comp[at..][0..1], &scratch, &decoded);
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(gpa);
+            try chunk.print(gpa, "{x}\r\n{s}\r\n", .{ at - from, comp[from..at] });
+            try t.host.write(chunk.items);
+            try expectNext(t.program, chunk.items);
+        }
+    };
+}
+
+test "requests sent before the reply to the first came are each answered, a large one included" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const size = 1024 * 1024;
+    const first = "GET /1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const third = "GET /3 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const All = struct {
+        fn run(p: Peer) void {
+            p.write(first ++ comptime uploadHead(size)) catch return;
+            Sender.run(.{ .peer = p, .total = size });
+            p.write(third) catch return;
+        }
+    };
+    const sender = try std.Thread.spawn(.{}, All.run, .{t.program});
+    defer sender.join();
+    defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+    try expectNext(t.host, first);
+    // Long enough for what comes after it to be there.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+    try expectNext(t.host, uploadHead(size));
+    var buf: [16 * 1024]u8 = undefined;
+    var got: usize = 0;
+    while (got < size) {
+        const n = try t.host.readSome(buf[0..@min(buf.len, size - got)]);
+        try testing.expect(n > 0 and std.mem.allEqual(u8, buf[0..n], 'x'));
+        got += n;
+    }
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2");
+    try expectNext(t.host, third);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+    try expectNext(t.program, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+}
+
+test "a program that reads a large reply slowly gets the whole of it, as long as it reads" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 400;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [64 * 1024]u8 = undefined;
+    try t.program.write(request_k);
+    _ = try t.host.message(&buf);
+    const plain = try gpa.alloc(u8, 900 * 1024);
+    defer gpa.free(plain);
+    var prng = std.Random.DefaultPrng.init(7);
+    for (plain) |*b| b.* = 'a' + prng.random().uintLessThan(u8, 26);
+    // Kept whole while it is searched, then sent.
+    const coded = try stored.encode(gpa, .gzip, plain);
+    defer gpa.free(coded);
+    var head_buf: [128]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{coded.len});
+    try t.host.write(head);
+    try t.host.write(coded);
+    var got: usize = 0;
+    while (got < head.len + coded.len) {
+        // A tenth of the reply each time: all of it takes more than twice the idle limit.
+        var ts: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+        _ = c.nanosleep(&ts, null);
+        const until = got + coded.len / 10;
+        while (got < @min(until, head.len + coded.len)) {
+            const n = try t.program.readSome(&buf);
+            if (n == 0) return testing.expectEqual(head.len + coded.len, got);
+            got += n;
+        }
+    }
 }

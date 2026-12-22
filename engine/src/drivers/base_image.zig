@@ -23,6 +23,7 @@ const storage = @import("storage");
 const ssh = @import("ssh");
 const seed_iso = @import("seed_iso.zig");
 const download = @import("download.zig");
+const peer = @import("peer.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -110,7 +111,7 @@ pub const ImageSpec = struct {
     mirror_url: ?[]const u8 = host_image.mirror_url,
     /// Pinned 64-hex SHA-256 from Canonical's official release-20261129/SHA256SUMS.
     sha256_hex: []const u8 = host_image.sha256_hex,
-    /// Expected download size in bytes.
+    /// Expected download size in bytes; 0 when it is not known.
     expected_bytes: u64 = host_image.expected_bytes,
     /// Sparse prepared base disk size (8 GiB, grown by cloud-init resize_rootfs).
     prepared_disk_bytes: u64 = 8 * 1024 * 1024 * 1024,
@@ -238,9 +239,23 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     // TLA+ `BeginAcquire`: always wipe stale prep.tmp from an earlier crashed prep boot.
     var prep_tmp_buf: sys.PathBuf = undefined;
     const prep_tmp = try pathIn(&prep_tmp_buf, base_dir, "prep.tmp");
-    sys.removeTreeQuiet(gpa, prep_tmp, 4);
+    endLeftBoot(gpa, prep_tmp);
+    removeTmp(gpa, prep_tmp);
 
-    const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp };
+    var said: StatusState = .downloading;
+    const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp, .said = &said };
+    prepare(&prep, disk_path) catch |err| {
+        prep.sayFailed(err);
+        return err;
+    };
+}
+
+/// Makes the prepared disk at `disk_path`, under `prep.lock`.
+fn prepare(prep: *const Prep, disk_path: [:0]const u8) Error!void {
+    const gpa = prep.gpa;
+    const cfg = prep.cfg;
+    const base_dir = prep.base_dir;
+    const prep_tmp = prep.tmp;
     var rootfs_buf: sys.PathBuf = undefined;
     const rootfs_path = try pathIn(&rootfs_buf, base_dir, "rootfs.raw");
     if (!nonEmptyRegularFile(rootfs_path)) {
@@ -257,7 +272,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     // The isolated offline prep boot in `{base_dir}/prep.tmp/`.
     if (cfg.helper_bin.len == 0 or cfg.kernel_path.len == 0) return error.RuntimeMissing;
     prep.status(.preparing, 0, 3, "Starting offline Linux setup.");
-    sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
+    sys.mkdirExclusive(prep_tmp) catch return error.IoFailed;
     errdefer sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
     const instance = try prep.stageBoot(rootfs_path);
@@ -278,12 +293,15 @@ const Prep = struct {
     base_dir: [:0]const u8,
     /// `{base_dir}/prep.tmp`: what the prep boot reads and writes, and what is then published.
     tmp: [:0]const u8,
+    /// The last state written to `status.json`.
+    said: *StatusState,
 
     const disk_name = "disk.raw";
     const seed_name = "seed.iso";
     const host_key_name = "ssh_host_ed25519_key.pub";
 
     fn status(p: *const Prep, state: StatusState, done: u64, total: u64, message: []const u8) void {
+        p.said.* = state;
         writeStatus(p.base_dir, state, done, total, p.spec.display_name, message);
     }
 
@@ -291,6 +309,25 @@ const Prep = struct {
     fn failed(p: *const Prep, err: Error, message: []const u8) Error {
         p.status(.failed, 0, p.spec.expected_bytes, message);
         return err;
+    }
+
+    /// Says that the preparation ended with `err`, unless what failed said why already: one that
+    /// ended is never shown as under way. A cancelled one goes on when the engine starts again.
+    fn sayFailed(p: *const Prep, err: Error) void {
+        switch (p.said.*) {
+            .failed, .offline, .ready => return,
+            .downloading, .converting, .preparing => {},
+        }
+        p.status(.failed, 0, p.spec.expected_bytes, switch (err) {
+            error.Cancelled => return,
+            error.NoSpace => "Not enough free disk space to prepare the Linux image.",
+            error.RuntimeMissing => "Ravine's helper or its Linux kernel was not found, so the Linux image cannot be prepared.",
+            error.ImageRefused => "The prepared Linux image did not pass its checks and was removed.",
+            error.PrepFailed => "The offline Linux setup could not be run.",
+            error.IoFailed => "The Linux image could not be written to Ravine's data folder.",
+            error.OutOfMemory => "Not enough memory to prepare the Linux image.",
+            error.Offline, error.ChecksumMismatch => "The Linux image could not be downloaded.",
+        });
     }
 
     /// Stage 1: the resumable pinned-SHA256 download into `{base_dir}/ubuntu.img`.
@@ -308,7 +345,7 @@ const Prep = struct {
         download.fetchVerified(p.gpa, .{
             .urls = urls[0..if (mirror.len > 0) 2 else 1],
             .expected_sha256_hex = spec.sha256_hex,
-            .expected_size = spec.expected_bytes,
+            .expected_size = if (spec.expected_bytes > 0) spec.expected_bytes else null,
             .dir_path = p.base_dir,
             .dest_name = "ubuntu.img",
             .part_name = "ubuntu.img.part",
@@ -411,21 +448,36 @@ const Prep = struct {
         return instance;
     }
 
+    /// Makes the folder of prep boot `instance`'s sockets, whose name nobody knew before, where no
+    /// other user can make one of the same name first: in `prep.tmp/` when a socket's path fits
+    /// there, else in a folder of this user's alone, and in `/tmp` only without one. One outside
+    /// `prep.tmp/` is noted there before anything runs from it, so that the next preparation finds
+    /// it should this process be killed (`endLeftBoot`).
+    fn makeSocketsFolder(p: *const Prep, buf: *sys.PathBuf, instance: *const Instance) Error![:0]const u8 {
+        const inside = try pathIn(buf, p.tmp, instance);
+        if (inside.len + socket_room <= socket.helper_path_max) {
+            sys.mkdirExclusive(inside) catch return error.IoFailed;
+            return inside;
+        }
+        const dir = socketsOutside(buf, instance, sys.getenv("TMPDIR"), sys.getenv("XDG_RUNTIME_DIR")) orelse return error.IoFailed;
+        sys.mkdirExclusive(dir) catch return error.IoFailed;
+        errdefer sys.removeTreeQuiet(p.gpa, dir, 2);
+        sys.writeFileAtomic(p.tmp, sockets_name, dir) catch return error.IoFailed;
+        return dir;
+    }
+
     /// Stage 3: boots what `stageBoot` staged, waits until its setup is done, and shuts it down
     /// cleanly. Returns the host key the computer made for itself.
     fn boot(p: *const Prep, instance: *const Instance) Error!ssh.hostkey.Key {
         const cfg = p.cfg;
-        // Place transient Unix sockets in a short `/tmp/ravine-prep-<hex>/` dir so paths always fit
-        // macOS's 104-byte sockaddr_un.sun_path limit even when `$HOME` is long.
         var sock_dir_buf: sys.PathBuf = undefined;
-        const sock_dir = sys.pathZ(&sock_dir_buf, "/tmp/ravine-prep-{s}", .{instance}) catch return error.IoFailed;
-        sys.mkdirExclusive(sock_dir) catch return error.IoFailed;
+        const sock_dir = try p.makeSocketsFolder(&sock_dir_buf, instance);
         defer sys.removeTreeQuiet(p.gpa, sock_dir, 2);
 
         var ssh_sock_buf: sys.PathBuf = undefined;
         const ssh_sock = try pathIn(&ssh_sock_buf, sock_dir, "ssh.sock");
         var ctl_sock_buf: sys.PathBuf = undefined;
-        const ctl_sock = try pathIn(&ctl_sock_buf, sock_dir, "ctl.sock");
+        const ctl_sock = try pathIn(&ctl_sock_buf, sock_dir, control_name);
         var disk_buf: sys.PathBuf = undefined;
         var seed_buf: sys.PathBuf = undefined;
         var log_buf: sys.PathBuf = undefined;
@@ -522,6 +574,108 @@ const Prep = struct {
     }
 };
 
+/// The file of `prep.tmp/` that names the folder of the prep boot's sockets, when it is elsewhere.
+const sockets_name = "sockets";
+const sockets_prefix = "ravine-prep-";
+const control_name = "ctl.sock";
+/// The directory every user may make folders in, each of which stays its maker's.
+const shared_tmp = "/tmp";
+/// What a socket adds to its folder's path at most: the helper makes its own as `.t<16 hex>` first.
+const socket_room = "/.t".len + 16;
+
+/// Whether `path`, looked at without following a link, is a real folder of this user that nobody
+/// else can enter.
+fn ownFolder(path: [:0]const u8) bool {
+    const info = sys.stat(path) catch return false;
+    return switch (info.kind) {
+        .directory => info.uid == sys.geteuid() and !info.sharedWithOthers(),
+        .file, .socket, .symlink, .other => false,
+    };
+}
+
+/// Where the sockets of prep boot `instance` go outside `prep.tmp/`: the first of `tmpdir` and
+/// `runtime_dir` that is this user's alone and leaves room for a socket's path, else the shared one.
+fn socketsOutside(buf: *sys.PathBuf, instance: *const Prep.Instance, tmpdir: ?[]const u8, runtime_dir: ?[]const u8) ?[:0]const u8 {
+    for ([_]?[]const u8{ tmpdir, runtime_dir, shared_tmp }, 0..) |given, i| {
+        const parent = std.mem.trimEnd(u8, given orelse continue, "/");
+        const is_last = i == 2;
+        if (!is_last and !isPrivate(parent)) continue;
+        const dir = sys.pathZ(buf, "{s}/" ++ sockets_prefix ++ "{s}", .{ parent, instance }) catch continue;
+        if (dir.len + socket_room <= socket.helper_path_max) return dir;
+    }
+    return null;
+}
+
+/// Whether the folder of a prep boot's sockets may be in `parent`: one only this user can write, or
+/// the shared one.
+fn mayHoldSockets(parent: []const u8) bool {
+    return std.mem.eql(u8, parent, shared_tmp) or isPrivate(parent);
+}
+
+/// Whether `parent` is the path of a folder of this user's alone.
+fn isPrivate(parent: []const u8) bool {
+    var buf: sys.PathBuf = undefined;
+    return std.mem.startsWith(u8, parent, "/") and ownFolder(sys.pathZ(&buf, "{s}", .{parent}) catch return false);
+}
+
+fn isInstance(name: []const u8) bool {
+    if (name.len != @sizeOf(Prep.Instance)) return false;
+    for (name) |b| switch (b) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Ends the prep boot of a process that was killed under it: its computer would wait for a
+/// shutdown nobody sends, and keep its memory. The caller has `prep.lock`, so none that is under
+/// way is one of this folder. Its sockets' folder is in `prep.tmp/`, or named there; since then the
+/// machine may have restarted and another user made something of that name, so what is not a folder
+/// this engine makes is left alone.
+fn endLeftBoot(gpa: std.mem.Allocator, prep_tmp: [:0]const u8) void {
+    if (!ownFolder(prep_tmp)) return;
+    const names = sys.listDir(gpa, prep_tmp) catch return;
+    defer sys.freeNames(gpa, names);
+    var buf: sys.PathBuf = undefined;
+    for (names) |name| if (isInstance(name)) endSockets(gpa, pathIn(&buf, prep_tmp, name) catch continue);
+
+    const noted = sys.readFileAlloc(gpa, pathIn(&buf, prep_tmp, sockets_name) catch return, sys.path_max) catch return;
+    defer gpa.free(noted);
+    const slash = std.mem.lastIndexOfScalar(u8, noted, '/') orelse return;
+    const name = noted[slash + 1 ..];
+    if (!std.mem.startsWith(u8, name, sockets_prefix) or !isInstance(name[sockets_prefix.len..])) return;
+    if (!mayHoldSockets(noted[0..slash])) return;
+    endSockets(gpa, sys.pathZ(&buf, "{s}", .{noted}) catch return);
+}
+
+/// Kills the helper that listens in the sockets' folder `dir` (`peer`), and removes the folder; one
+/// that is not this user's alone is left as it is.
+fn endSockets(gpa: std.mem.Allocator, dir: [:0]const u8) void {
+    if (!ownFolder(dir)) return;
+    var buf: sys.PathBuf = undefined;
+    const path = pathIn(&buf, dir, control_name) catch return;
+    const is_socket = if (sys.stat(path)) |info| switch (info.kind) {
+        .socket => info.uid == sys.geteuid(),
+        .file, .directory, .symlink, .other => false,
+    } else |_| false;
+    if (is_socket) if (peer.Peer.at(path, sys.geteuid())) |found| {
+        var helper = found;
+        defer helper.close();
+        // One that ended since is not there to end.
+        _ = helper.kill();
+    };
+    sys.removeTreeQuiet(gpa, dir, 2);
+}
+
+/// Removes `prep.tmp/`; what stands there in its place, a link say, goes and what it names stays.
+fn removeTmp(gpa: std.mem.Allocator, prep_tmp: [:0]const u8) void {
+    const info = sys.stat(prep_tmp) catch return;
+    switch (info.kind) {
+        .directory => sys.removeTreeQuiet(gpa, prep_tmp, 4),
+        .file, .socket, .symlink, .other => unlinkQuiet(prep_tmp),
+    }
+}
+
 /// The `cidata` volume of prep boot `instance`, which lets in the machine's key and
 /// `client_keys` and trusts the user CA `ca_line`.
 fn seedIso(gpa: std.mem.Allocator, instance: []const u8, public_line: []const u8, client_keys: []const u8, ca_line: []const u8) seed_iso.Error![]u8 {
@@ -538,6 +692,10 @@ fn pathIn(buf: *sys.PathBuf, dir: []const u8, name: []const u8) error{IoFailed}!
 
 /// Formats a plain-English offline diagnostic naming what needs downloading and how large it is.
 pub fn formatOfflineMessage(buf: []u8, spec: ImageSpec) []const u8 {
+    if (spec.expected_bytes == 0) {
+        return std.fmt.bufPrint(buf, "No internet connection. Ravine needs to download {s} before creating the first Linux computer.", .{spec.display_name}) catch
+            "No internet connection. Ravine needs to download the Ubuntu base image.";
+    }
     const mb = (spec.expected_bytes + (1000 * 1000) / 2) / (1000 * 1000);
     return std.fmt.bufPrint(
         buf,
@@ -547,18 +705,39 @@ pub fn formatOfflineMessage(buf: []u8, spec: ImageSpec) []const u8 {
 }
 
 fn resolveSpec(cfg: Config) ImageSpec {
-    var spec = cfg.spec;
-    if (!cfg.read_env_overrides) return spec;
-    if (sys.getenv("RAVINE_BASE_IMAGE_URL")) |u| {
+    if (!cfg.read_env_overrides) return cfg.spec;
+    return overridden(cfg.spec, .{
+        .url = sys.getenv("RAVINE_BASE_IMAGE_URL"),
+        .mirror_url = sys.getenv("RAVINE_BASE_IMAGE_MIRROR_URL"),
+        .sha256 = sys.getenv("RAVINE_BASE_IMAGE_SHA256"),
+        .size = sys.getenv("RAVINE_BASE_IMAGE_SIZE"),
+    });
+}
+
+/// What the `RAVINE_BASE_IMAGE_*` variables hold; null for one not set.
+const Overrides = struct {
+    url: ?[]const u8 = null,
+    mirror_url: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
+    size: ?[]const u8 = null,
+};
+
+/// `spec` with what `o` gives in its place. Another checksum is another image: the size and the
+/// mirror of `spec` are not its own.
+fn overridden(given: ImageSpec, o: Overrides) ImageSpec {
+    var spec = given;
+    if (o.url) |u| {
         if (u.len > 0) spec.primary_url = u;
     }
-    if (sys.getenv("RAVINE_BASE_IMAGE_MIRROR_URL")) |m| {
-        spec.mirror_url = if (m.len > 0) m else null;
-    }
-    if (sys.getenv("RAVINE_BASE_IMAGE_SHA256")) |h| {
-        if (h.len == download.sha256_hex_len) spec.sha256_hex = h;
-    }
-    if (sys.getenv("RAVINE_BASE_IMAGE_SIZE")) |s| {
+    if (o.sha256) |h| if (h.len == download.sha256_hex_len) {
+        spec.sha256_hex = h;
+        if (!std.ascii.eqlIgnoreCase(h, given.sha256_hex)) {
+            spec.expected_bytes = 0;
+            spec.mirror_url = null;
+        }
+    };
+    if (o.mirror_url) |m| spec.mirror_url = if (m.len > 0) m else null;
+    if (o.size) |s| {
         if (std.fmt.parseInt(u64, s, 10)) |sz| {
             if (sz > 0) spec.expected_bytes = sz;
         } else |err| switch (err) {
@@ -701,7 +880,7 @@ fn sendShutdownLine(ctl_sock: [:0]const u8) Error!void {
 fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
     var buf: sys.PathBuf = undefined;
     // A path too long to name is one nothing was made at.
-    if (pathIn(&buf, base_dir, "prep.tmp")) |p| sys.removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
+    if (pathIn(&buf, base_dir, "prep.tmp")) |p| removeTmp(gpa, p) else |err| switch (err) {
         error.IoFailed => {},
     }
     for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
@@ -1622,4 +1801,268 @@ test "the pinned image is the host architecture's: amd64 on x86_64, arm64 on aar
         try testing.expectEqualStrings(host.sha256_hex, spec.sha256_hex);
         try testing.expectEqual(host.expected_bytes, spec.expected_bytes);
     }
+}
+
+/// A base folder whose image is downloaded and converted already: only its preparation is left.
+const Converted = struct {
+    dir_buf: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    disk_buf: sys.PathBuf = undefined,
+    disk_len: usize = 0,
+
+    fn make(self: *Converted, rootfs: []const u8) !void {
+        return self.makeNamed(rootfs, "");
+    }
+
+    /// As `make`, in a folder whose name ends with `tail`.
+    fn makeNamed(self: *Converted, rootfs: []const u8, tail: []const u8) !void {
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const made = try sys.pathZ(&self.dir_buf, "/tmp/ravine-bi-conv-{x}{s}", .{ std.mem.readInt(u64, &rnd, .little), tail });
+        self.dir_len = made.len;
+        try sys.mkdirExclusive(made);
+        self.disk_len = (try sys.pathZ(&self.disk_buf, "{s}/disk.raw", .{made})).len;
+        try sys.writeFileAtomic(made, "rootfs.raw", rootfs);
+        writeStatus(made, .converting, 1, 2, "an image", converting_message);
+    }
+
+    fn dir(self: *const Converted) [:0]const u8 {
+        return self.dir_buf[0..self.dir_len :0];
+    }
+
+    fn config(self: *const Converted, runner: ?PrepRunner) Config {
+        return .{
+            .base_disk_path = self.disk_buf[0..self.disk_len],
+            .helper_bin = "/fake/ravine-helper",
+            .kernel_path = "/fake/Image",
+            .spec = .{ .prepared_disk_bytes = 0 },
+            .read_env_overrides = false,
+            .prep_timeout_ms = 5_000,
+            .shutdown_timeout_ms = 2_000,
+            .poll_ms = 2,
+            .prep_runner = runner,
+        };
+    }
+
+    fn remove(self: *const Converted) void {
+        sys.removeTreeQuiet(testing.allocator, self.dir(), 5);
+    }
+};
+
+test "a preparation that fails says so, whatever it failed at, and is not shown under way" {
+    const gpa = testing.allocator;
+    const NoStart = struct {
+        fn spawn(_: *anyopaque, _: PrepLaunch) Error!PrepChild {
+            return error.PrepFailed;
+        }
+    };
+    // The image as it is, with no mark of a setup that reached its end.
+    const plain = try gpa.alloc(u8, 48 * ext4_image.block_size);
+    defer gpa.free(plain);
+    try ext4_image.format(plain, true);
+    var fake: FakePrepHelper = .{ .gpa = gpa };
+    var unused: u8 = 0;
+    const Case = struct { err: Error, runner: ?PrepRunner, kernel: []const u8 };
+    for ([_]Case{
+        .{ .err = error.RuntimeMissing, .runner = null, .kernel = "" },
+        .{ .err = error.PrepFailed, .runner = .{ .ctx = &unused, .spawn_fn = NoStart.spawn }, .kernel = "/fake/Image" },
+        .{ .err = error.ImageRefused, .runner = fake.runner(), .kernel = "/fake/Image" },
+    }) |case| {
+        var base: Converted = .{};
+        try base.make(plain);
+        defer base.remove();
+        var cfg = base.config(case.runner);
+        cfg.kernel_path = case.kernel;
+        try testing.expectError(case.err, ensureReady(gpa, cfg));
+        var buf: sys.PathBuf = undefined;
+        const st = try sys.readFileAlloc(gpa, try pathIn(&buf, base.dir(), "status.json"), 4096);
+        defer gpa.free(st);
+        errdefer std.debug.print("detail: {s}\n", .{st});
+        try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"failed\"") != null);
+        try testing.expect(std.mem.indexOf(u8, st, "\"message\":\"\"") == null);
+    }
+}
+
+test "the computer of a preparation whose engine was killed is ended by the next one" {
+    const gpa = testing.allocator;
+    const ext4_bytes = try makeSyntheticExt4(gpa);
+    defer gpa.free(ext4_bytes);
+    // The sockets fit in the base's own folder, or do not.
+    for ([_][]const u8{ "", "-" ++ @as([60]u8, @splat('x')) }) |tail| {
+        var base: Converted = .{};
+        try base.makeNamed(ext4_bytes, tail);
+        defer base.remove();
+
+        // The engine is killed once its helper listens: nothing it would do after is done. What
+        // the folder held then is put back.
+        const Killed = struct {
+            pid: proc.Pid = -1,
+            dir: [:0]const u8,
+            socks_buf: sys.PathBuf = undefined,
+            socks: []const u8 = "",
+            noted: ?[]u8 = null,
+
+            fn spawn(ctx: *anyopaque, launch: PrepLaunch) Error!PrepChild {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const script = "import socket, sys, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen(8)\ntime.sleep(60)\n";
+                const argv = [_:null]?[*:0]const u8{ "python3", "-I", "-c", script, launch.ctl_sock.ptr };
+                self.pid = proc.spawn(.{ .path = "/usr/bin/python3", .argv = &argv, .env = &proc.clean_env, .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null }) catch return error.PrepFailed;
+                for (0..10_000) |_| {
+                    if (socket.connect(launch.ctl_sock)) |fd| {
+                        sys.close(fd);
+                        break;
+                    } else |_| sys.sleepMs(1);
+                }
+                const socks = std.fs.path.dirname(launch.ctl_sock).?;
+                self.socks = std.fmt.bufPrint(&self.socks_buf, "{s}", .{socks}) catch return error.PrepFailed;
+                var buf: sys.PathBuf = undefined;
+                var kept: sys.PathBuf = undefined;
+                if (c.link(launch.ctl_sock.ptr, (pathIn(&kept, self.dir, "kept.sock") catch return error.PrepFailed).ptr) != 0) return error.PrepFailed;
+                self.noted = sys.readFileAlloc(testing.allocator, pathIn(&buf, self.dir, "prep.tmp/sockets") catch return error.PrepFailed, 4096) catch null;
+                return .{ .ctx = self, .poll_fn = gone, .kill_and_wait_fn = nothing };
+            }
+            fn gone(_: *anyopaque) ChildStatus {
+                return .exited_failed;
+            }
+            fn nothing(_: *anyopaque) void {}
+        };
+        var killed: Killed = .{ .dir = base.dir() };
+        defer if (killed.noted) |n| gpa.free(n);
+        try testing.expectError(error.PrepFailed, ensureReady(gpa, base.config(.{ .ctx = &killed, .spawn_fn = Killed.spawn })));
+        var reaped = false;
+        defer if (!reaped) {
+            _ = c.kill(killed.pid, c.SIG.KILL);
+            _ = proc.wait(killed.pid);
+        };
+        try testing.expect(proc.tryWait(killed.pid) == null);
+        // Never where another user could have made it first, on a Mac.
+        try testing.expect(tail.len != 0 or std.mem.startsWith(u8, killed.socks, base.dir()));
+        if (sys.is_darwin) try testing.expect(!std.mem.startsWith(u8, killed.socks, "/tmp/" ++ sockets_prefix));
+        try testing.expectEqual(tail.len != 0, killed.noted != null);
+        var buf: sys.PathBuf = undefined;
+        const tmp = try pathIn(&buf, base.dir(), "prep.tmp");
+        try sys.mkdirPrivate(tmp);
+        if (killed.noted) |noted| try sys.writeFileAtomic(tmp, "sockets", noted);
+        var socks_buf: sys.PathBuf = undefined;
+        const socks = try sys.pathZ(&socks_buf, "{s}", .{killed.socks});
+        try sys.mkdirExclusive(socks);
+        defer sys.removeTreeQuiet(gpa, socks, 2);
+        var kept_buf: sys.PathBuf = undefined;
+        var back_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.link((try pathIn(&kept_buf, base.dir(), "kept.sock")).ptr, (try pathIn(&back_buf, socks, "ctl.sock")).ptr));
+
+        var fake: FakePrepHelper = .{ .gpa = gpa };
+        try ensureReady(gpa, base.config(fake.runner()));
+        for (0..5_000) |_| {
+            if (proc.tryWait(killed.pid)) |how| {
+                reaped = true;
+                try testing.expectEqual(proc.Ended.signalled, how);
+                break;
+            }
+            sys.sleepMs(1);
+        }
+        try testing.expect(reaped);
+        try testing.expectError(error.NotFound, sys.stat(socks));
+    }
+}
+
+test "a preparation's sockets go to a folder of this user's alone before the one all share" {
+    var tmp: [32]u8 = undefined;
+    var raw: [8]u8 = undefined;
+    try sys.randomBytes(&raw);
+    const own = try std.fmt.bufPrintSentinel(&tmp, "/tmp/rv-{s}", .{&std.fmt.bytesToHex(raw, .lower)}, 0);
+    try sys.mkdirExclusive(own);
+    defer sys.removeTreeQuiet(testing.allocator, own, 1);
+    const instance: Prep.Instance = @splat('a');
+    const Row = struct { tmpdir: ?[]const u8, runtime_dir: ?[]const u8, in: []const u8 };
+    const rows = [_]Row{
+        .{ .tmpdir = "/tmp", .runtime_dir = own, .in = own },
+        .{ .tmpdir = "/tmp/", .runtime_dir = own, .in = own },
+        .{ .tmpdir = own, .runtime_dir = "/tmp", .in = own },
+        .{ .tmpdir = null, .runtime_dir = own, .in = own },
+        .{ .tmpdir = "/tmp", .runtime_dir = null, .in = "/tmp" },
+        .{ .tmpdir = null, .runtime_dir = "/nowhere/of/ours", .in = "/tmp" },
+    };
+    for (rows, 0..) |row, i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        var buf: sys.PathBuf = undefined;
+        const dir = socketsOutside(&buf, &instance, row.tmpdir, row.runtime_dir) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(row.in, dir[0 .. dir.len - sockets_prefix.len - 1 - instance.len]);
+    }
+}
+
+test "what stands under a name an earlier preparation noted is left alone unless it is the folder it made" {
+    const gpa = testing.allocator;
+    const ext4_bytes = try makeSyntheticExt4(gpa);
+    defer gpa.free(ext4_bytes);
+    // As another user leaves it once the machine restarted: a link to a folder of this user's, a
+    // folder others can enter, a link inside one, and names that are not one of these folders'.
+    const Case = enum { link, shared, loose_name, other_place, tmp_is_a_link };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var base: Converted = .{};
+        try base.make(ext4_bytes);
+        defer base.remove();
+        var bufs: [5]sys.PathBuf = undefined;
+        // What must stay: a file, and a socket nobody may connect to.
+        const victim = try pathIn(&bufs[0], base.dir(), "victim");
+        try sys.mkdirPrivate(victim);
+        try sys.writeFileAtomic(victim, "precious.txt", "precious");
+        var raw: [8]u8 = undefined;
+        try sys.randomBytes(&raw);
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        const named = switch (case) {
+            .link, .shared => try sys.pathZ(&bufs[1], "/tmp/ravine-prep-{s}", .{&hex}),
+            .loose_name => try sys.pathZ(&bufs[1], "/tmp/ravine-prep-{s}", .{hex[0..6]}),
+            .other_place => try sys.pathZ(&bufs[1], "{s}/open/ravine-prep-{s}", .{ base.dir(), &hex }),
+            .tmp_is_a_link => try sys.pathZ(&bufs[1], "{s}/{s}", .{ victim, &hex }),
+        };
+        if (case == .other_place) {
+            const open = try pathIn(&bufs[2], base.dir(), "open");
+            try sys.mkdirPrivate(open);
+            try sys.chmod(open, 0o777);
+        }
+        const kept = if (case == .link) victim else named;
+        if (case == .link) {
+            try testing.expectEqual(@as(c_int, 0), c.symlink(victim.ptr, named.ptr));
+        } else {
+            try sys.mkdirExclusive(named);
+            try sys.writeFileAtomic(named, "precious.txt", "precious");
+            if (case == .shared) try sys.chmod(named, 0o755);
+        }
+        defer if (case == .link) unlinkQuiet(named) else sys.removeTreeQuiet(gpa, named, 2);
+        const listener = try socket.listen(try pathIn(&bufs[3], kept, "ctl.sock"));
+        defer sys.close(listener);
+        try sys.setNonBlocking(listener);
+
+        const tmp = try pathIn(&bufs[4], base.dir(), "prep.tmp");
+        if (case == .tmp_is_a_link) {
+            try testing.expectEqual(@as(c_int, 0), c.symlink(victim.ptr, tmp.ptr));
+        } else {
+            try sys.mkdirPrivate(tmp);
+            try sys.writeFileAtomic(tmp, "sockets", named);
+        }
+
+        var fake: FakePrepHelper = .{ .gpa = gpa };
+        try ensureReady(gpa, base.config(fake.runner()));
+        var buf: sys.PathBuf = undefined;
+        try testing.expect(nonEmptyRegularFile(try pathIn(&buf, victim, "precious.txt")));
+        try testing.expect(nonEmptyRegularFile(try pathIn(&buf, kept, "precious.txt")));
+        try testing.expect(c.accept(listener, null, null) < 0);
+    }
+}
+
+test "an image given in place of the pinned one is not held to the pinned one's size" {
+    const own = overridden(.{}, .{ .url = "https://example.com/mine.img", .sha256 = &@as([64]u8, @splat('a')) });
+    try testing.expectEqualStrings("https://example.com/mine.img", own.primary_url);
+    try testing.expectEqual(@as(u64, 0), own.expected_bytes);
+    // Its mirror holds the pinned image.
+    try testing.expectEqual(@as(?[]const u8, null), own.mirror_url);
+    // A size given is its size, and the pinned image from another address keeps its own.
+    try testing.expectEqual(@as(u64, 5), overridden(.{}, .{ .url = "https://example.com/mine.img", .sha256 = &@as([64]u8, @splat('a')), .size = "5" }).expected_bytes);
+    const elsewhere = overridden(.{}, .{ .url = "https://example.com/ubuntu.img" });
+    try testing.expectEqual(host_image.expected_bytes, elsewhere.expected_bytes);
+    try testing.expectEqualStrings(host_image.mirror_url, elsewhere.mirror_url.?);
+    var buf: [320]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, formatOfflineMessage(&buf, own), "MB") == null);
 }

@@ -36,6 +36,13 @@ pub const Kind = enum(u8) {
         };
     }
 
+    pub fn isEscaped(k: Kind) bool {
+        return switch (k) {
+            .escaped => true,
+            else => false,
+        };
+    }
+
     pub fn isUrl(k: Kind) bool {
         return switch (k) {
             .b64url_0, .b64url_1, .b64url_2 => true,

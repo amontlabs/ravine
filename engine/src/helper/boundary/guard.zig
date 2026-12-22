@@ -3,8 +3,10 @@
 //! The reply's bytes go on as the host sent them. The guard decodes a copy and searches it. A
 //! compressed stream cannot be changed in the middle, so a value found in it is not replaced:
 //! the reply is cut before the bytes that would give the value, and the record says so. To be
-//! able to cut in time, the bytes of a piece are held while what they decode to ends with what
-//! could be the start of a value. When the next piece shows it is not one, they go on.
+//! able to cut in time, the bytes of a piece are held until what they decode to is so far back
+//! that no match can cover it: until enough came after it, whatever it says (`redact.zig`). A piece
+//! that nothing follows goes on after `redact.end_wait_ms`: a line or an event is of use to a
+//! program before its host sends the next one.
 //!
 //! A reply that cannot be searched is cut too: a coding that does not decode, or one that
 //! unpacks past the limit.
@@ -14,21 +16,21 @@ const decode = @import("decode.zig");
 const redact = @import("redact.zig");
 const zstd_blocks = @import("zstd_blocks.zig");
 const escaped = @import("escaped.zig");
+const unescape = @import("unescape.zig");
+const wide = @import("wide.zig");
 
 pub const Verdict = enum {
-    /// Everything given so far may be forwarded.
+    /// The reply goes on: its first `Guard.cleared` bytes of content may be forwarded.
     forward,
-    /// What was given since the last `forward` must wait for more.
-    hold,
-    /// The reply must end here. Nothing given since the last `forward` is sent.
+    /// The reply must end here. Nothing past `Guard.cleared` is sent.
     cut,
 };
 
 pub const Cut = enum { none, value_found, not_decodable, too_large };
 
-/// The six detectors run over any compressed payload (HTTP replies and WebSocket messages):
-/// plain decoded bytes, raw compressed bytes (for stored/metadata fields), and the four decoded
-/// escape/hex views. Reusable across messages via `reset`.
+/// The searches of a compressed reply, none of which changes it: of what it decodes to, of its bytes
+/// as they came (for what the decoder steps over), and of the readers' views of what it decodes to
+/// (`escaped.zig`), those of text in UTF-16 among them. Used again for another by `reset`.
 pub const SecretDetectors = struct {
     det: redact.Detector,
     raw: redact.Detector,
@@ -36,6 +38,22 @@ pub const SecretDetectors = struct {
     esc2: escaped.Detector,
     hex: escaped.Detector,
     hex_odd: escaped.Detector,
+    /// Those of text in UTF-16 or UTF-32, given only where the text holds some.
+    wide: [escaped.wide_options.len]escaped.Detector,
+    finder: wide.Finder,
+    /// Where the last such stretch starts, how many there were, and how long the first of their views
+    /// was when it began.
+    wide_from: u64 = 0,
+    stretches: u64 = 0,
+    begun: u64 = 0,
+    /// The second reader's that reads an escape whose first byte is written as it is too.
+    left: escaped.Detector,
+    /// How many of `esc2` and `left` are given the text now (`unescape.Turns`), and whether those of
+    /// `wide` past the first are. How often each was given it again: it then goes on from where the
+    /// first is.
+    level: u8 = 0,
+    wide_level: u8 = 0,
+    turns: [3]u64 = @splat(0),
 
     pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
         var det = try redact.Detector.init(gpa, set);
@@ -48,8 +66,17 @@ pub const SecretDetectors = struct {
         errdefer esc2.deinit(gpa);
         var hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
         errdefer hex.deinit(gpa);
-        const hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
-        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd };
+        var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
+        errdefer hex_odd.deinit(gpa);
+        var wides: [escaped.wide_options.len]escaped.Detector = undefined;
+        var n: usize = 0;
+        errdefer for (wides[0..n]) |*w| w.deinit(gpa);
+        for (&wides, escaped.wide_options) |*w, opts| {
+            w.* = try escaped.Detector.init(gpa, set, opts);
+            n += 1;
+        }
+        const left = try escaped.Detector.init(gpa, set, .{ .nest = true, .left = true });
+        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .wide = wides, .finder = .{ .min = set.w }, .left = left };
     }
 
     pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
@@ -58,6 +85,9 @@ pub const SecretDetectors = struct {
         d.esc2.deinit(gpa);
         d.hex.deinit(gpa);
         d.hex_odd.deinit(gpa);
+        for (&d.wide) |*w| w.deinit(gpa);
+        d.finder.wipe();
+        d.left.deinit(gpa);
         d.det.deinit(gpa);
         d.* = undefined;
     }
@@ -69,14 +99,82 @@ pub const SecretDetectors = struct {
         d.esc2.reset();
         d.hex.reset();
         d.hex_odd.reset();
+        for (&d.wide) |*w| w.reset();
+        d.finder.wipe();
+        d.finder = .{ .min = d.finder.min };
+        d.wide_from = 0;
+        d.stretches = 0;
+        d.begun = 0;
+        d.left.reset();
+        d.level = 0;
+        d.wide_level = 0;
+        d.turns = @splat(0);
     }
 
     pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
         d.det.feed(bytes);
-        d.esc.feed(bytes);
-        d.esc2.feed(bytes);
+        unescape.Turns.side_by_side.feed(Readers{ .d = d, .set = &.{ &d.esc, &d.esc2, &d.left }, .at = &d.level, .turns = d.turns[0..2] }, bytes);
+        d.finder.feed(bytes, d);
         d.hex.feed(bytes);
         d.hex_odd.feed(bytes);
+    }
+
+    /// The detectors that share a text, for `unescape.Turns`.
+    const Readers = struct {
+        d: *SecretDetectors,
+        /// With four, the last three are given it together.
+        set: []const *escaped.Detector,
+        at: *u8,
+        turns: []u64,
+
+        pub fn level(f: Readers) u8 {
+            return f.at.*;
+        }
+        fn count(f: Readers, up_to: u8) usize {
+            return if (f.areFour() and up_to > 0) 4 else 1 + @as(usize, up_to);
+        }
+        fn areFour(f: Readers) bool {
+            return f.set.len == 4;
+        }
+        pub fn held(f: Readers) []const u8 {
+            const un = &f.set[f.count(f.at.*) - 1].un;
+            return un.buf[0..un.len];
+        }
+        pub fn raise(f: Readers, to: u8) void {
+            const from = f.count(f.at.*);
+            for (from..f.count(to)) |i| f.set[i].follow(f.set[from - 1]);
+            for (f.turns[f.at.*..to]) |*n| n.* += 1;
+            f.at.* = to;
+        }
+        pub fn give(f: Readers, bytes: []const u8) void {
+            for (f.set[0..f.count(f.at.*)]) |v| v.feed(bytes);
+        }
+        pub fn settle(f: Readers) void {
+            if (f.areFour()) {
+                for (f.set[1..]) |v| if (!v.goesOnAs(f.set[0])) return;
+                f.at.* = 0;
+                return;
+            }
+            while (f.at.* > 0 and f.set[f.at.*].goesOnAs(f.set[f.at.* - 1])) f.at.* -= 1;
+        }
+    };
+
+    // What the finder calls.
+
+    pub fn wideFrom(d: *SecretDetectors, at: u64) void {
+        d.wide_from = at;
+        d.stretches += 1;
+        d.wide_level = 0;
+        d.wide[0].startAt(at);
+        d.begun = d.wide[0].det.m.total;
+    }
+
+    pub fn wideText(d: *SecretDetectors, bytes: []const u8) void {
+        unescape.Turns.wide.feed(Readers{ .d = d, .set = &.{ &d.wide[0], &d.wide[1], &d.wide[2], &d.wide[3] }, .at = &d.wide_level, .turns = d.turns[2..3] }, bytes);
+    }
+
+    pub fn wideEnd(d: *SecretDetectors) void {
+        for (&d.wide, 0..) |*w, i| if (i == 0 or d.wide_level > 0) w.finish();
     }
 
     pub fn feedRaw(d: *SecretDetectors, bytes: []const u8) void {
@@ -85,19 +183,77 @@ pub const SecretDetectors = struct {
 
     pub fn finish(d: *SecretDetectors) void {
         d.esc.finish();
-        d.esc2.finish();
+        if (d.level > 0) d.esc2.finish();
+        if (d.level > 1) d.left.finish();
         d.hex.finish();
         d.hex_odd.finish();
+        if (d.finder.isIn()) d.wideEnd();
     }
 
     pub fn found(d: *const SecretDetectors) bool {
+        for (&d.wide) |*w| if (w.foundAny()) return true;
+        if (d.left.foundAny()) return true;
         return d.det.found.count() > 0 or d.raw.found.count() > 0 or
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
-    pub fn pending(d: *const SecretDetectors) bool {
-        return d.det.pending() or d.raw.pending() or
-            d.esc.pending() or d.esc2.pending() or d.hex.pending() or d.hex_odd.pending();
+    /// A place in what was given: how much came before it, how long each view was then, and how often
+    /// each had started again.
+    pub const Place = struct {
+        plain: u64,
+        raw: u64,
+        side: [3]u64,
+        hex: [2]u64,
+        wide: [escaped.wide_options.len]u64,
+        turns: [3]u64,
+        stretches: u64,
+    };
+
+    /// Where what was given so far ends.
+    pub fn place(d: *const SecretDetectors) Place {
+        var p: Place = .{
+            .plain = d.det.m.total,
+            .raw = d.raw.m.total,
+            .side = .{ d.esc.det.m.total, d.esc2.det.m.total, d.left.det.m.total },
+            .hex = .{ d.hex.det.m.total, d.hex_odd.det.m.total },
+            .wide = undefined,
+            .turns = d.turns,
+            .stretches = d.stretches,
+        };
+        for (&p.wide, &d.wide) |*at, *w| at.* = w.det.m.total;
+        // One that is given nothing now is as the first when it is again.
+        for (p.turns[0..2], 0..) |*n, i| if (d.level <= i) {
+            n.* = never;
+        };
+        if (d.wide_level == 0) p.turns[2] = never;
+        return p;
+    }
+
+    const never = std.math.maxInt(u64);
+
+    /// Whether no match that is not found yet covers a byte before `p`. It depends on how much
+    /// came since and never on what: whatever a value starts with looks as anything else.
+    pub fn isPast(d: *const SecretDetectors, p: *const Place) bool {
+        if (d.det.m.holdFrom() < p.plain or d.raw.m.holdFrom() < p.raw) return false;
+        if (!d.hex.isPast(p.plain, p.hex[0]) or !d.hex_odd.isPast(p.plain, p.hex[1])) return false;
+        // A view that started again since goes on from the one before it, and counts as it did.
+        var at = p.side[0];
+        if (!d.esc.isPast(p.plain, at)) return false;
+        for ([_]*const escaped.Detector{ &d.esc2, &d.left }, p.side[1..], 0..) |v, own, i| {
+            if (d.level <= i) break;
+            if (p.turns[i] == d.turns[i]) at = own;
+            if (!v.isPast(p.plain, at)) return false;
+        }
+        if (!d.finder.isIn() or p.plain <= d.wide_from) return true;
+        // A stretch is told of late: how long its view was at a place already past is not known then,
+        // but it was no longer than its text.
+        const known = p.stretches == d.stretches;
+        const first = if (known) p.wide[0] else d.begun + (p.plain - d.wide_from);
+        for (&d.wide, p.wide, 0..) |*w, own, i| {
+            if (i > 0 and d.wide_level == 0) break;
+            if (!w.isPast(p.plain, if (i > 0 and known and p.turns[2] == d.turns[2]) own else first)) return false;
+        }
+        return true;
     }
 };
 
@@ -106,6 +262,23 @@ pub const Guard = struct {
     detectors: SecretDetectors,
     scratch: []u8,
     cut: Cut = .none,
+    /// How many bytes of content came, and how many of them may be forwarded.
+    total: u64 = 0,
+    cleared: u64 = 0,
+    /// The pieces that wait, in order.
+    pieces: [pieces_max]Piece = undefined,
+    n_pieces: usize = 0,
+
+    /// A piece of the content that waits: where it ends, there and in what it decodes to, and when
+    /// it goes on whatever comes, `redact.end_wait_ms` after it came.
+    const Piece = struct { end: u64, place: SecretDetectors.Place, due: i64 };
+
+    /// Past so many, two that go on at the same time wait as one. There always are two: those not
+    /// due yet are due at one of the next `redact.end_wait_ms` milliseconds.
+    const pieces_max = 32;
+    comptime {
+        std.debug.assert(pieces_max > redact.end_wait_ms + 1);
+    }
 
     pub const scratch_len = 64 * 1024;
 
@@ -135,11 +308,11 @@ pub const Guard = struct {
         };
     }
 
-    /// Takes the next bytes of the reply's content, as the host sent them. What they decode to
-    /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
-    pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
+    /// Takes the next bytes of the reply's content, as the host sent them at `now`. What they
+    /// decode to goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+    pub fn content(g: *Guard, bytes: []const u8, now: i64, sink: anytype) void {
         if (g.isCut()) return;
-        var tee: Tee(@TypeOf(sink)) = .{ .detectors = &g.detectors, .sink = sink };
+        var tee: Tee(@TypeOf(sink)) = .{ .g = g, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
                 error.TooLarge => .too_large,
@@ -148,23 +321,62 @@ pub const Guard = struct {
             return;
         };
         g.detectors.feedRaw(bytes);
-        if (g.detectors.found()) g.cut = .value_found;
+        if (g.detectors.found()) {
+            g.cut = .value_found;
+            return;
+        }
+        g.total += bytes.len;
+        if (g.n_pieces == pieces_max) g.joinTwo(now);
+        g.pieces[g.n_pieces] = .{ .end = g.total, .place = g.detectors.place(), .due = now + redact.end_wait_ms };
+        g.n_pieces += 1;
+        var n: usize = 0;
+        while (n < g.n_pieces and g.detectors.isPast(&g.pieces[n].place)) n += 1;
+        g.clear(n);
+    }
+
+    /// Makes one piece of the last two that go on at the same time, those due at `now` or before
+    /// counted as such.
+    fn joinTwo(g: *Guard, now: i64) void {
+        var i: usize = g.n_pieces - 1;
+        while (i > 1 and @max(g.pieces[i - 1].due, now) != @max(g.pieces[i].due, now)) i -= 1;
+        std.mem.copyForwards(Piece, g.pieces[i - 1 .. g.n_pieces - 1], g.pieces[i..g.n_pieces]);
+        g.n_pieces -= 1;
+    }
+
+    /// The first `n` pieces that wait go on.
+    fn clear(g: *Guard, n: usize) void {
+        if (n == 0) return;
+        g.cleared = g.pieces[n - 1].end;
+        std.mem.copyForwards(Piece, g.pieces[0 .. g.n_pieces - n], g.pieces[n..g.n_pieces]);
+        g.n_pieces -= n;
+    }
+
+    /// When `letGo` has something to let go of.
+    pub fn due(g: *const Guard) ?i64 {
+        return if (g.n_pieces > 0) g.pieces[0].due else null;
+    }
+
+    /// Lets go of the pieces that are due at `now`. The search goes on over them: a value that ends
+    /// in what comes next still cuts the reply.
+    pub fn letGo(g: *Guard, now: i64) void {
+        var n: usize = 0;
+        while (n < g.n_pieces and g.pieces[n].due <= now) n += 1;
+        g.clear(n);
     }
 
     fn Tee(comptime Sink: type) type {
         return struct {
-            detectors: *SecretDetectors,
+            g: *Guard,
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
-                t.detectors.feedPlain(bytes);
+                t.g.detectors.feedPlain(bytes);
                 t.sink.plain(bytes);
             }
         };
     }
 
     pub fn verdict(g: *const Guard) Verdict {
-        if (g.isCut()) return .cut;
-        return if (g.detectors.pending()) .hold else .forward;
+        return if (g.isCut()) .cut else .forward;
     }
 
     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
@@ -177,7 +389,8 @@ pub const Guard = struct {
             if (g.detectors.found()) g.cut = .value_found;
         }
         if (!g.isCut() and !g.dec.atEnd()) g.cut = .not_decodable;
-        return if (g.isCut()) .cut else .forward;
+        if (!g.isCut()) g.clear(g.n_pieces);
+        return g.verdict();
     }
 };
 
@@ -221,12 +434,12 @@ pub const Relay = struct {
         r.g.deinit(gpa);
     }
 
-    /// Takes the next bytes of the body as the host sent them. Content goes to the guard, and
+    /// Takes the next bytes of the body as the host sent them at `now`. Content goes to the guard, and
     /// what it decodes to to `sink.plain`.
-    pub fn take(r: *Relay, gpa: std.mem.Allocator, bytes: []const u8, is_content: bool, sink: anytype) error{OutOfMemory}!void {
+    pub fn take(r: *Relay, gpa: std.mem.Allocator, bytes: []const u8, is_content: bool, now: i64, sink: anytype) error{OutOfMemory}!void {
         if (bytes.len == 0) return;
         if (is_content) {
-            r.g.content(bytes, sink);
+            r.g.content(bytes, now, sink);
             if (r.walker) |*w| w.feed(bytes);
             const wire_at = r.wire_base + r.held.items.len;
             const last: ?*Mark = if (r.marks.items.len > 0) &r.marks.items[r.marks.items.len - 1] else null;
@@ -245,10 +458,9 @@ pub const Relay = struct {
         const v = if (body_done) r.g.finish() else r.g.verdict();
         switch (v) {
             .cut => return .{ .cut = r.g.cut },
-            .hold => return if (r.held.items.len > r.held_max) .held_too_much else .{ .send = 0 },
             .forward => {},
         }
-        var upto = r.content_total;
+        var upto = r.g.cleared;
         if (r.walker) |w| {
             if (body_done) {
                 // The decoder said the stream ended; the frame's own framing must say the same.
@@ -319,17 +531,16 @@ fn through(set: *const redact.Set, coding: decode.Coding, coded: []const u8, rnd
     var at: usize = 0;
     while (at < coded.len) {
         const n = @min(coded.len - at, 1 + rnd.uintLessThan(usize, max_piece));
-        g.content(coded[at..][0..n], &sink);
+        g.content(coded[at..][0..n], 0, &sink);
         at += n;
         switch (g.verdict()) {
-            .forward => forwarded = at,
-            .hold => {},
+            .forward => forwarded = @intCast(g.cleared),
             .cut => return .{ .forwarded = forwarded, .cut = g.cut },
         }
     }
     switch (g.finish()) {
-        .forward => forwarded = coded.len,
-        .hold, .cut => {},
+        .forward => forwarded = @intCast(g.cleared),
+        .cut => {},
     }
     return .{ .forwarded = forwarded, .cut = g.cut };
 }
@@ -378,7 +589,7 @@ test "a reply that is not what its coding says, or unpacks past the limit, is cu
     var sink: Null = .{};
 
     var g = try Guard.init(gpa, &set, .gzip, 1 << 20);
-    g.content("this is not gzip", &sink);
+    g.content("this is not gzip", 0, &sink);
     try testing.expectEqual(Verdict.cut, g.verdict());
     try testing.expectEqual(Cut.not_decodable, g.cut);
     g.deinit(gpa);
@@ -389,7 +600,46 @@ test "a reply that is not what its coding says, or unpacks past the limit, is cu
     const coded = try stored.encode(gpa, .zstd, big);
     defer gpa.free(coded);
     g = try Guard.init(gpa, &set, .zstd, 100_000);
-    g.content(coded, &sink);
+    g.content(coded, 0, &sink);
     try testing.expectEqual(Cut.too_large, g.cut);
     g.deinit(gpa);
+}
+
+test "a piece of a compressed reply goes on when its time is over, and no sooner unless enough came after it" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask_: [value.len]u8 = @splat('*');
+    var set = try redact.Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{});
+    defer set.deinit(gpa);
+    var prng = std.Random.DefaultPrng.init(0x20);
+    const rnd = prng.random();
+    var sink: Null = .{};
+    // How many pieces come in a millisecond at most: with the largest, more wait than are told apart.
+    for ([_]usize{ 1, 3, 40 }) |most| {
+        var g = try Guard.init(gpa, &set, .deflate, 1 << 20);
+        defer g.deinit(gpa);
+        g.content("\x78\x01", 0, &sink);
+        // Where each piece ends, there and in what it decodes to, and when it came.
+        const Sent = struct { end: u64, plain: u64, at: i64 };
+        var sent: std.ArrayList(Sent) = .empty;
+        defer sent.deinit(gpa);
+        var plain: u64 = 0;
+        for (1..400) |ms| {
+            const now: i64 = @intCast(ms);
+            for (0..rnd.uintAtMost(usize, most)) |_| {
+                // A block as it is, of one character or of none.
+                const piece: []const u8 = if (rnd.uintLessThan(u8, 8) == 0) "\x00\x01\x00\xfe\xff0" else "\x00\x00\x00\xff\xff";
+                plain += piece.len - 5;
+                g.content(piece, now, &sink);
+                try sent.append(gpa, .{ .end = g.total, .plain = plain, .at = now });
+            }
+            g.letGo(now);
+            try testing.expectEqual(Verdict.forward, g.verdict());
+            for (sent.items) |p| {
+                if (p.at + redact.end_wait_ms <= now) try testing.expect(g.cleared >= p.end);
+                // Before the first character there is nothing a value could be part of.
+                if (p.plain > 0 and p.at + redact.end_wait_ms > now and plain - p.plain < 11) try testing.expect(g.cleared < p.end);
+            }
+        }
+    }
 }

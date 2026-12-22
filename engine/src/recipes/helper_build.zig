@@ -15,7 +15,9 @@
 //!
 //! The script powers the computer off when it ends, and the helper ends with it. `poll` then
 //! moves the disk back to where the builder checks it, and removes the folder. A helper that
-//! is ended early leaves its folder removed, disk included.
+//! is ended early leaves its folder removed, disk included. When the `ravine` that builds is
+//! killed, the folder and its disk stay: `owner`, a file in it that only that process held locked,
+//! says so to the next build, which removes them once no helper runs there.
 //!
 //! **How the script reaches the computer.** `SshDeliver` is the `Deliver` of a real build: it
 //! runs `ssh` as the base system's user, with the key kept beside the base system's disk, over
@@ -66,6 +68,9 @@ pub const Config = struct {
     deliver: Deliver,
 };
 
+/// The file of a build computer's folder that the process it belongs to holds locked.
+const owner_file = "owner";
+
 /// The helper generation a build computer runs under: it is started once.
 const generation: u64 = 1;
 
@@ -79,6 +84,8 @@ pub const HelperBuildRunner = struct {
     /// Where the builder looks for the built disk.
     home_buf: sys.PathBuf = undefined,
     home_len: usize = 0,
+    /// The lock of the folder's `owner`, held while the build computer is this runner's.
+    owner: ?store.FileLock = null,
 
     pub fn runner(self: *HelperBuildRunner) builder.BuildRunner {
         return .{ .ctx = self, .spawn_fn = doSpawn };
@@ -118,8 +125,8 @@ pub const HelperBuildRunner = struct {
 
         sys.mkdirPrivate(data) catch return error.RunnerFailed;
         sys.mkdirPrivate(computers) catch return error.RunnerFailed;
-        sys.mkdirExclusive(dir) catch return error.RunnerFailed;
-        errdefer removeFolder(dir);
+        self.claimFolder(data, computers, dir) catch return error.RunnerFailed;
+        errdefer self.letGo();
         lease.write(dir, &held) catch return error.RunnerFailed;
         sys.rename(launch.disk_path, disk) catch return error.RunnerFailed;
         // A start that fails leaves the disk where the builder removes it.
@@ -138,6 +145,27 @@ pub const HelperBuildRunner = struct {
             },
         };
         return .{ .ctx = self, .poll_fn = doPoll, .kill_and_wait_fn = doKillAndWait };
+    }
+
+    /// Makes the folder `dir`, marked as this process's, and removes those of processes that
+    /// ended. One build at a time does so: no folder is taken for left between its making and its
+    /// mark.
+    fn claimFolder(self: *HelperBuildRunner, data: [:0]const u8, computers: [:0]const u8, dir: [:0]const u8) error{Failed}!void {
+        const s = &sys.real;
+        var buf: sys.PathBuf = undefined;
+        var turn = store.FileLock.acquire(s, sys.pathZ(&buf, "{s}/build.lock", .{data}) catch return error.Failed, 10_000, 10, null) catch return error.Failed;
+        defer turn.release();
+        sweepLeft(computers);
+        sys.mkdirExclusive(dir) catch return error.Failed;
+        errdefer removeFolder(dir);
+        self.owner = store.FileLock.acquire(s, sys.pathZ(&buf, "{s}/{s}", .{ dir, owner_file }) catch return error.Failed, 0, 1, null) catch return error.Failed;
+    }
+
+    /// Removes the build computer's folder, and then its mark is no one's.
+    fn letGo(self: *HelperBuildRunner) void {
+        removeFolder(self.folder());
+        if (self.owner) |*o| o.release();
+        self.owner = null;
     }
 
     /// Starts `ravine-helper run` for computer `id` of the build's data directory.
@@ -189,7 +217,7 @@ pub const HelperBuildRunner = struct {
             .signalled, .gone => false,
         };
         self.status = if (clean and self.returnDisk()) .exited_ok else .exited_failed;
-        removeFolder(self.folder());
+        self.letGo();
         return self.status;
     }
 
@@ -215,7 +243,7 @@ pub const HelperBuildRunner = struct {
         }
         self.reaped = true;
         self.status = .exited_failed;
-        removeFolder(self.folder());
+        self.letGo();
     }
 };
 
@@ -496,4 +524,40 @@ pub const Args = proc.Argv(39, 8 * sys.path_max);
 /// cannot be removed stays in the build's own data directory, where nothing reads it.
 fn removeFolder(dir: [:0]const u8) void {
     sys.removeTreeQuiet(std.heap.page_allocator, dir, 1);
+}
+
+/// Removes the folders of build computers whose process ended without removing them, disk
+/// included, but for one whose helper runs on: it ends with its script, and a later build removes
+/// its folder. One that names no owner is left while anything in it changed lately
+/// (`store.changedLately`).
+fn sweepLeft(computers: [:0]const u8) void {
+    const gpa = std.heap.page_allocator;
+    const names = sys.listDir(gpa, computers) catch return;
+    defer sys.freeNames(gpa, names);
+    for (names) |name| {
+        if (!store.isMadeName(name, "c-")) continue;
+        var buf: sys.PathBuf = undefined;
+        const dir = sys.pathZ(&buf, "{s}/{s}", .{ computers, name }) catch continue;
+        // Looked at without following a link: what one names is not a build's.
+        const info = sys.stat(dir) catch continue;
+        if (info.kind != .directory or info.uid != sys.geteuid()) continue;
+        var mark_buf: sys.PathBuf = undefined;
+        const owner = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, owner_file }) catch continue);
+        const helper = store.ownerOf(&sys.real, sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper_daemon.lock.file_name }) catch continue);
+        if (owner == .held or helper == .held) continue;
+        if (owner == .unmarked and folderChangedLately(gpa, dir)) continue;
+        removeFolder(dir);
+    }
+}
+
+/// Whether `dir`, or anything it holds, changed lately.
+fn folderChangedLately(gpa: std.mem.Allocator, dir: [:0]const u8) bool {
+    if (store.changedLately(&sys.real, dir)) return true;
+    const names = sys.listDir(gpa, dir) catch return true;
+    defer sys.freeNames(gpa, names);
+    for (names) |name| {
+        var buf: sys.PathBuf = undefined;
+        if (store.changedLately(&sys.real, sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch return true)) return true;
+    }
+    return false;
 }

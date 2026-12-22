@@ -9,8 +9,14 @@ pub const Options = struct {
     /// a head, whose lines are its framing.
     lines: bool = true,
     /// Whether an escape whose byte starts another escape is read again with what follows it
-    /// (`Unescaper.escapeAt`): the view of a second reader, searched besides the first's.
+    /// (`Unescaper.readAgain`): the view of a second reader, searched besides the first's.
     nest: bool = false,
+    /// With `nest`: an escape whose first byte is written as it is, before another escape, is read
+    /// too: `\&quot;`, JSON inside HTML. A view of its own, as it takes a byte that only stands
+    /// before an escape for a part of it.
+    left: bool = false,
+    /// What zero bytes are to a reader of escapes. Every view but hex's leaves them out.
+    zeros: Zeros = .apart,
     /// The view of a reader of hex: each run of hex digits, in either case, read two digits to a
     /// byte from its first digit, and nothing else decoded (`secret-values-v2`: a value echoed
     /// in hex, whatever the case of its digits). A digit left alone before a byte that is no
@@ -22,6 +28,24 @@ pub const Options = struct {
     /// With `hex`, for a sink that takes `skipped()`: only the text near a pair a match may hold
     /// is read (`Near`).
     near: ?Near = null,
+};
+
+pub const Zeros = enum {
+    /// Only an escape whose characters stand side by side is read.
+    apart,
+    /// An escape is read across the zero bytes between its characters: a reader of UTF-16 or
+    /// UTF-32 (`wide.zig`).
+    inside,
+    /// No escape is read, and no line break left out: the text as it stands, for such a reader. A
+    /// value with an escape's letters in it (`%2F`) reads back whole only so.
+    as_is,
+
+    fn areInside(z: Zeros) bool {
+        return switch (z) {
+            .inside => true,
+            .apart, .as_is => false,
+        };
+    }
 };
 
 /// What of the view of hex a search needs. A match that counts holds a byte read from a pair of
@@ -68,12 +92,102 @@ pub const Near = struct {
     }
 };
 
+/// How the readers of one text that differ in what they take for an escape share it. Each reads most
+/// of a text as the first does, so the others are given it only around the places where they may
+/// not (`turnAt`): each goes on from the first's view there (`Readers.raise`), until it reads as the
+/// first again (`Readers.settle`).
+pub const Turns = enum {
+    /// The first reader, a second one, and a second one that takes a byte written as it is for the
+    /// start of an escape.
+    side_by_side,
+    /// The four of text in UTF-16 or UTF-32.
+    wide,
+
+    /// How many readers more than the first may read what starts at `text[at]` in their own way: 0
+    /// when none, 2 at most for `side_by_side`.
+    fn turnAt(t: Turns, text: []const u8, at: usize) u8 {
+        return switch (t) {
+            .wide => 1,
+            .side_by_side => if (Unescaper.isLeftAt(text, at)) 2 else @intFromBool(Unescaper.nestsAt(text, at)),
+        };
+    }
+
+    const Turn = struct { at: usize, level: u8 };
+
+    fn next(t: Turns, text: []const u8, from: usize) Turn {
+        var i = from;
+        while (switch (t) {
+            .wide => Unescaper.nextStart(text, i, true),
+            .side_by_side => Unescaper.nextStart(text, i, false),
+        }) |at| : (i = at + 1) {
+            const level = t.turnAt(text, at);
+            if (level > 0) return .{ .at = at, .level = level };
+        }
+        return .{ .at = text.len, .level = 0 };
+    }
+
+    /// How far past such a place the others are given the text before they are looked at.
+    fn reach(t: Turns) usize {
+        return switch (t) {
+            .side_by_side => 64,
+            .wide => 256,
+        };
+    }
+
+    /// Gives `text` to `readers`:
+    ///
+    /// - `readers.level()`: how many levels of readers are given the text besides the first;
+    /// - `readers.held()`: what the first of them, or with a level the last, holds of an escape;
+    /// - `readers.raise(level)`: more of them are given it from here on;
+    /// - `readers.give(text)`: to each that is;
+    /// - `readers.settle()`: those that read as the first again are given no more.
+    pub fn feed(t: Turns, readers: anytype, text: []const u8) void {
+        const held = readers.held();
+        if (held.len > 0) switch (t) {
+            .wide => if (readers.level() == 0) readers.raise(1),
+            .side_by_side => {
+                if (readers.level() == 0 and Unescaper.startsEscape(held[0])) readers.raise(1);
+                if (readers.level() < 2 and Unescaper.pendingLeft(held, text)) readers.raise(2);
+            },
+        };
+        var at: usize = 0;
+        var turn = t.next(text, 0);
+        while (at < text.len) {
+            if (readers.level() == 0) {
+                if (turn.at > at) readers.give(text[at..turn.at]);
+                at = turn.at;
+                if (at == text.len) return;
+                readers.raise(turn.level);
+            }
+            // As far as the places follow one another closely.
+            var end = @min(text.len, at + t.reach());
+            const more = while (turn.at < end) {
+                if (turn.level > readers.level()) break true;
+                end = @min(text.len, turn.at + t.reach());
+                turn = t.next(text, turn.at + 1);
+            } else false;
+            if (more) end = turn.at;
+            if (end > at) readers.give(text[at..end]);
+            at = end;
+            if (more) readers.raise(turn.level) else readers.settle();
+        }
+    }
+};
+
 /// Turns text into its view as it arrives. `out.view(byte, from, to, escaped)` gets each byte of
 /// the view, with the text's bytes `[from, to)` it came from.
 pub const Unescaper = struct {
     opts: Options,
     buf: [buf_len]u8 = undefined,
     len: u8 = 0,
+    /// Where each byte of `buf` is in the text, from `start`, and whether zero bytes that stood
+    /// before it were left out: text in UTF-16 holds them between the characters of an escape.
+    off: [buf_len]u8 = undefined,
+    gap: [buf_len]bool = undefined,
+    /// Zero bytes left out since the last byte of `buf`.
+    zeros: u8 = 0,
+    /// Whether zero bytes were left out inside what is held. While none were, `off[i]` is `i`.
+    spread: bool = false,
     /// Where `buf[0]` is in the text.
     start: u64 = 0,
     /// A line break was dropped since the last byte of the view.
@@ -93,8 +207,10 @@ pub const Unescaper = struct {
     /// view of another (a URL in JSON, JSON in JSON), or a numeric reference written with zeros
     /// before its digits, is read from at most this many.
     pub const buf_len = 48;
+    /// The most bytes of text an escape may span with the zero bytes between its characters.
+    const span_max = 2 * buf_len;
     /// The most bytes of text one byte of the view stands for, with what was dropped before it.
-    pub const text_per_byte = buf_len + dropped_max;
+    pub const text_per_byte = span_max + dropped_max;
 
     pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
         if (u.opts.hex) {
@@ -108,18 +224,45 @@ pub const Unescaper = struct {
             if (u.len == 0 and !u.line_start) {
                 // Bytes that start no escape and are no line break are the view as they are:
                 // handed on in one run, which is most of any text.
-                const n = plainRun(bytes[i..], u.opts.lines);
+                const n = switch (u.opts.zeros) {
+                    .inside, .apart => plainRun(bytes[i..], u.opts.lines),
+                    .as_is => std.mem.findScalar(u8, bytes[i..], 0) orelse bytes.len - i,
+                };
                 if (n > 0) {
                     u.emitRun(bytes[i..][0..n], out);
                     i += n;
                     continue;
                 }
             }
-            u.buf[u.len] = bytes[i];
-            u.len += 1;
+            if (bytes[i] == 0 and u.len > 0 and u.opts.zeros.areInside() and u.span() < span_max) {
+                u.zeros += 1;
+                u.spread = true;
+                i += 1;
+                continue;
+            }
+            u.hold(bytes[i]);
             i += 1;
             u.resolve(out, false);
         }
+    }
+
+    /// Takes one more byte of the escape under way.
+    fn hold(u: *Unescaper, b: u8) void {
+        u.off[u.len] = if (u.len == 0) 0 else u.off[u.len - 1] + 1 + u.zeros;
+        u.gap[u.len] = u.len > 0 and u.zeros > 0;
+        u.zeros = 0;
+        u.buf[u.len] = b;
+        u.len += 1;
+    }
+
+    /// How many bytes of text the escape under way spans.
+    fn span(u: *const Unescaper) usize {
+        return @as(usize, u.off[u.len - 1]) + 1 + u.zeros;
+    }
+
+    /// Where the first `n` bytes of `buf` end in the text.
+    fn endOf(u: *const Unescaper, n: u8) u64 {
+        return u.start + u.off[n - 1] + 1;
     }
 
     /// How many bytes at the start of `b` start no escape and are no dropped byte.
@@ -233,8 +376,7 @@ pub const Unescaper = struct {
                     continue;
                 }
                 u.in_run = true;
-                u.buf[0] = bytes[i];
-                u.len = 1;
+                u.hold(bytes[i]);
                 i += 1;
                 continue;
             }
@@ -264,7 +406,8 @@ pub const Unescaper = struct {
             const step = u.classify();
             switch (step) {
                 .more => {
-                    if (!final) return;
+                    // An escape that spans more than is held for one is none.
+                    if (!final and u.len < buf_len and u.span() < span_max) return;
                     if (u.line_start) {
                         u.line_start = false;
                         continue;
@@ -275,7 +418,7 @@ pub const Unescaper = struct {
                 .drop => |d| {
                     if (u.dropped_run + d.n > dropped_max) {
                         // Too many in a row: this one is a line break in the view.
-                        out.view('\n', u.start, u.start + d.n, false);
+                        out.view('\n', u.start, u.endOf(d.n), false);
                         u.dropped = false;
                         u.dropped_run = 0;
                     } else {
@@ -286,7 +429,7 @@ pub const Unescaper = struct {
                     u.line_start = d.newline;
                 },
                 .decoded => |d| {
-                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.start + d.used, true);
+                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.endOf(d.used), true);
                     u.dropped = false;
                     u.dropped_run = 0;
                     u.shift(d.used);
@@ -303,9 +446,26 @@ pub const Unescaper = struct {
     }
 
     fn shift(u: *Unescaper, n: u8) void {
-        std.mem.copyForwards(u8, u.buf[0 .. u.len - n], u.buf[n..u.len]);
-        u.len -= n;
-        u.start += n;
+        const left = u.len - n;
+        if (!u.spread) {
+            std.mem.copyForwards(u8, u.buf[0..left], u.buf[n..u.len]);
+            u.len = left;
+            u.start += n;
+            return;
+        }
+        const by: u8 = if (left > 0) u.off[n] else @intCast(u.span());
+        if (left > 0 and u.gap[n]) u.dropped = true;
+        for (0..left) |i| {
+            u.buf[i] = u.buf[n + i];
+            u.off[i] = u.off[n + i] - by;
+            u.gap[i] = i > 0 and u.gap[n + i];
+        }
+        if (left == 0) {
+            u.zeros = 0;
+            u.spread = false;
+        }
+        u.len = left;
+        u.start += by;
     }
 
     fn classify(u: *Unescaper) Step {
@@ -319,28 +479,29 @@ pub const Unescaper = struct {
             }
             u.line_start = false;
         }
-        return escapeAt(b, u.opts.lines, u.final, u.opts.nest);
+        const first = escape1(b, u.opts.lines, u.final);
+        return if (u.opts.nest) readAgain(b, first, u.opts.left, u.final) else first;
     }
 
-    /// The escape at the start of `b`. `final`: no byte comes after `b`. With
-    /// `nest`, an escape whose byte starts another escape (`%`, `\`, `&`: a URL inside JSON, JSON
-    /// inside JSON or a URL, a reference inside either) is read once more with the bytes of the
-    /// view after it, as the program's second reader reads them. Never a third time.
-    fn escapeAt(b: []const u8, lines: bool, final: bool, nest: bool) Step {
-        const first = escape1(b, lines, final);
-        if (!nest) return first;
-        const d = switch (first) {
-            .decoded => |d| d,
-            else => return first,
+    /// A second reader's reading of the escape at the start of `b`, which one reader reads as
+    /// `first`. `final`: no byte comes after `b`. An escape whose byte starts another escape (`%`,
+    /// `\`, `&`: a URL inside JSON, JSON inside JSON or a URL, a reference inside either) is read
+    /// once more with the bytes of the view after it. With `left`, so is such a byte written as it
+    /// is, before an escape. Never a third time.
+    fn readAgain(b: []const u8, first: Step, left: bool, final: bool) Step {
+        const head: u8, const head_used: u8 = switch (first) {
+            .decoded => |d| if (d.n_bytes == 1) .{ d.bytes[0], d.used } else return first,
+            .raw => if (left) .{ b[0], 1 } else return first,
+            .more, .drop => return first,
         };
-        if (d.n_bytes != 1 or !(d.bytes[0] == '%' or d.bytes[0] == '\\' or d.bytes[0] == '&')) return first;
+        if (!startsEscape(head)) return first;
         // The view after the escape, byte by byte, with where each byte ends in `b`.
         var tmp: [buf_len]u8 = undefined;
         var ends: [buf_len]u8 = undefined;
-        tmp[0] = d.bytes[0];
-        ends[0] = d.used;
+        tmp[0] = head;
+        ends[0] = head_used;
         var n: usize = 1;
-        var pos: usize = d.used;
+        var pos: usize = head_used;
         var short = false;
         fill: while (n < tmp.len) {
             if (pos == b.len) {
@@ -376,6 +537,8 @@ pub const Unescaper = struct {
                 .raw, .drop, .decoded => break,
             }
         }
+        // As many bytes as one escape is read from, and not the end of it.
+        if (n == tmp.len) short = true;
         const inner = escape1(tmp[0..n], false, !short);
         switch (inner) {
             .decoded => |e| {
@@ -388,6 +551,99 @@ pub const Unescaper = struct {
             .more => return if (short and b.len < buf_len) .more else first,
             else => return first,
         }
+    }
+
+    /// Whether this reader, of another view of the same text, goes on as `other` does.
+    pub fn goesOnAs(u: *const Unescaper, other: *const Unescaper) bool {
+        return u.start == other.start and u.zeros == other.zeros and u.spread == other.spread and
+            u.dropped == other.dropped and u.dropped_run == other.dropped_run and u.line_start == other.line_start and
+            std.mem.eql(u8, u.buf[0..u.len], other.buf[0..other.len]) and
+            (!u.spread or std.mem.eql(u8, u.off[0..u.len], other.off[0..other.len]));
+    }
+
+    /// Whether an escape may start with `b`.
+    pub fn startsEscape(b: u8) bool {
+        return b == '%' or b == '\\' or b == '&';
+    }
+
+    /// Whether a second reader may read the escape at `text[at]` as the first one does not
+    /// (`readAgain`): one the first leaves, or that it decodes to the start of another. What is
+    /// past the end of `text` could be anything.
+    fn nestsAt(text: []const u8, at: usize) bool {
+        const next = if (at + 1 < text.len) text[at + 1] else return true;
+        if (startsEscape(next)) return true;
+        return switch (text[at]) {
+            // `%25`, `%26` and `%5C`, or a digit as it is before one in an escape.
+            '%' => next == '2' or next == '5' or at + 2 >= text.len or startsEscape(text[at + 2]),
+            '\\' => next == 'x' or next == 'u',
+            '&' => next == '#' or next == 'a' or next == 'A' or next == 'p' or next == 'b',
+            else => false,
+        };
+    }
+
+    /// Whether an escape of `text` may have its first byte written as it is, and another escape in
+    /// the bytes after it (`Options.left`). An escape cut by the end of `text` is not told of: it is
+    /// pending in the view (`pendingLeft`).
+    pub fn mayBeLeft(text: []const u8) bool {
+        return anyStart(text, isLeftAt);
+    }
+
+    /// `mayBeLeft`, of an escape that `held` is the start of, which the view holds, and `text` goes on
+    /// with.
+    fn pendingLeft(held: []const u8, text: []const u8) bool {
+        var joined: [2 * buf_len]u8 = undefined;
+        const n = @min(text.len, joined.len - held.len);
+        @memcpy(joined[0..held.len], held);
+        @memcpy(joined[held.len..][0..n], text[0..n]);
+        return mayBeLeft(joined[0 .. held.len + n]);
+    }
+
+    /// Whether `is` holds for a place of `text` where an escape may start.
+    fn anyStart(text: []const u8, comptime is: fn ([]const u8, usize) bool) bool {
+        var i: usize = 0;
+        while (nextStart(text, i, false)) |at| : (i = at + 1) {
+            if (is(text, at)) return true;
+        }
+        return false;
+    }
+
+    /// The next place of `text` from `from` on where an escape may start, or, with `lines`, a line
+    /// ends.
+    fn nextStart(text: []const u8, from: usize, comptime lines: bool) ?usize {
+        const V = @Vector(16, u8);
+        var i = from;
+        while (i + 16 <= text.len) : (i += 16) {
+            const v: V = text[i..][0..16].*;
+            var hits: u16 = @bitCast((v == @as(V, @splat('%'))) | (v == @as(V, @splat('\\'))) | (v == @as(V, @splat('&'))));
+            if (lines) hits |= @bitCast((v == @as(V, @splat('\r'))) | (v == @as(V, @splat('\n'))));
+            if (hits != 0) return i + @ctz(hits);
+        }
+        while (i < text.len) : (i += 1) {
+            if (startsEscape(text[i]) or (lines and (text[i] == '\r' or text[i] == '\n'))) return i;
+        }
+        return null;
+    }
+
+    fn isLeftAt(text: []const u8, at: usize) bool {
+        const next = if (at + 1 < text.len) text[at + 1] else return false;
+        // How many characters of the escape may stand before the one that is written as another.
+        const own: usize = switch (text[at]) {
+            '\\' => switch (next) {
+                '%', '&' => return true,
+                'u', 'x' => 5,
+                // An escape already, two backslashes too, or none.
+                else => return false,
+            },
+            '%' => 1,
+            else => 12,
+        };
+        var seen: usize = 0;
+        for (text[at + 1 ..]) |b| {
+            if (startsEscape(b)) return seen > 0 or b != '\\' or text[at] != '\\';
+            if (seen == own or !(std.ascii.isAlphanumeric(b) or b == '#' or b == '{')) return false;
+            seen += 1;
+        }
+        return false;
     }
 
     /// One escape at the start of `b`, as a single reader reads it.
@@ -583,7 +839,11 @@ const Collect = struct {
 };
 
 fn viewOf(text: []const u8, piece: usize, c: *Collect) void {
-    var u: Unescaper = .{ .opts = .{ .nest = true } };
+    viewOfWith(.{ .nest = true }, text, piece, c);
+}
+
+fn viewOfWith(opts: Options, text: []const u8, piece: usize, c: *Collect) void {
+    var u: Unescaper = .{ .opts = opts };
     var at: usize = 0;
     while (at < text.len) : (at += piece) u.feed(text[at..@min(text.len, at + piece)], c);
     u.finish(c);
@@ -664,15 +924,18 @@ test "without nest the view is one reader's: a value with an escape's letters in
 test "text in UTF-16 or UTF-32 reads as its ASCII in the view" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "\xff\xfek\x00e\x00y\x00=\x00a\x00/\x00b\x00", "\xff\xfekey=a/b" },
-        // An escape written in UTF-16 is not read: its bytes are not next to each other.
-        .{ "\x00k\x00e\x00y\x00%\x002\x00F", "key%2F" },
+        // An escape written in UTF-16 is read across the zero bytes between its characters.
+        .{ "\x00k\x00e\x00y\x00%\x002\x00F", "key/" },
+        .{ "\\\x00u\x000\x000\x002\x00f\x00;\x00", "/;" },
+        // As it is when it is none, the zero bytes left out all the same.
+        .{ "a\x00%\x00z\x00z\x00", "a%zz" },
         .{ "k\x00\x00\x00e\x00\x00\x00y\x00\x00\x00", "key" },
     };
     for (cases) |case| {
         for ([_]usize{ 1, 3, 64 }) |piece| {
             var c: Collect = .{};
             defer c.deinit();
-            viewOf(case[0], piece, &c);
+            viewOfWith(.{ .nest = true, .zeros = .inside }, case[0], piece, &c);
             try testing.expectEqualStrings(case[1], c.out.items);
         }
     }

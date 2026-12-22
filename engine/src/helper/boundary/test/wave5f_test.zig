@@ -393,7 +393,7 @@ fn throughGuard(set: *const match.Set, text: []const u8, piece: usize) !guard.Cu
     var at: usize = 0;
     while (at < coded.len) {
         const n = @min(piece, coded.len - at);
-        try r.take(gpa, coded[at..][0..n], true, &sink);
+        try r.take(gpa, coded[at..][0..n], true, 0, &sink);
         at += n;
         switch (r.decide(at == coded.len)) {
             .send => |k| r.sent(k),
@@ -512,7 +512,7 @@ fn relayCoded(set: *const match.Set, coding: decode.Coding, coded: []const u8, p
     var at: usize = 0;
     while (at < coded.len) {
         const n = @min(piece, coded.len - at);
-        try r.take(gpa, coded[at..][0..n], true, &sink);
+        try r.take(gpa, coded[at..][0..n], true, 0, &sink);
         at += n;
         switch (r.decide(at == coded.len)) {
             .send => |k| {

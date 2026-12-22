@@ -46,7 +46,8 @@ pub const nix_version_max = 16;
 pub const nixpkgs_max = 8;
 /// Matches `helper/daemon/lease.zig` `hosts_max`.
 pub const build_hosts_max = 64;
-pub const build_hosts_entries_max = 128;
+/// Every package beside each host it downloads from: only the hosts themselves are few.
+pub const build_hosts_entries_max = 8 + toml.limits.packages_max * pkg_downloads_max + toml.limits.direct_packages_max * pkg_hosts_max;
 pub const pkg_downloads_max = 4;
 pub const pkg_hosts_max = 8;
 pub const pkg_unfree_names_max = 16;
@@ -141,6 +142,19 @@ pub const ResolvedPackage = struct {
     /// Exact resolved version (or `"direct"` for an unversioned direct URL).
     version: []const u8,
     kind: Kind,
+    /// What the recipe's line asked when these facts were locked, as `verifyLock` reads it from
+    /// the recipe it holds the lock to; null for facts just resolved. The lock itself holds it in
+    /// the recipe beside it.
+    asked: ?Asked = null,
+
+    pub const Asked = struct {
+        /// The line named one exact version.
+        exact: bool,
+        /// The line named the nixpkgs commit itself.
+        rev: bool,
+        /// The line named the release file it takes.
+        asset: bool,
+    };
 
     pub const Kind = union(enum) {
         nixpkgs: struct {
@@ -238,6 +252,7 @@ pub const OwnedResolved = struct {
         for (src.packages, pkgs) |sp, *dp| {
             dp.name = try a.dupe(u8, sp.name);
             dp.version = try a.dupe(u8, sp.version);
+            dp.asked = sp.asked;
             dp.kind = switch (sp.kind) {
                 .nixpkgs => |n| .{ .nixpkgs = .{
                     .nixpkgs_index = n.nixpkgs_index,
@@ -998,6 +1013,17 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
         if (!std.mem.eql(u8, pj.asks, rp.asks)) return error.LockMismatch;
         dst.name = try a.dupe(u8, pj.name);
         dst.version = try a.dupe(u8, pj.version);
+        dst.asked = .{
+            .exact = rp.asks.len != 0 and !rp.isLatest(),
+            .rev = switch (rp.origin) {
+                .nixpkgs => |n| n.rev != null,
+                .github, .url => false,
+            },
+            .asset = switch (rp.origin) {
+                .github => |g| g.asset != null,
+                .nixpkgs, .url => false,
+            },
+        };
 
         switch (rp.origin) {
             .nixpkgs => {

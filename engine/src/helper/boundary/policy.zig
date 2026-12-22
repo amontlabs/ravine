@@ -75,6 +75,14 @@ pub const Decision = union(enum) {
         };
     }
 
+    /// Whether Ravine reads the connection, now or once you allow it.
+    fn reads(d: Decision) bool {
+        return switch (d.effect()) {
+            .read, .held_to_read => true,
+            .refused, .passed, .held_to_pass => false,
+        };
+    }
+
     /// Whether the connection is refused: any other goes on, now or once you allow it.
     pub fn refused(d: Decision) bool {
         return switch (d) {
@@ -186,10 +194,8 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             const read = p.isRead(ask.host);
             const v = verdictOf(p, .{ .host = ask.host }, read);
             const action = v.action orelse return .{ .refuse = refusalOf(v) };
-            const unlisted = switch (v.by) {
-                .ask_unlisted => true,
-                .rule, .list, .open, .closed, .none => false,
-            };
+            // A rule that holds the host is named over the ask, and puts it on no list.
+            const unlisted = !rules.listed(p.allow, p.rules, ask.host);
             switch (action) {
                 .deny => return .{ .refuse = refusalOf(v) },
                 .allow, .hold => {},
@@ -257,7 +263,8 @@ pub const LookupAndRule = struct { how: Lookup, version: u64, rule: []const u8 }
 pub fn lookupAndRule(p: *const Config, name: []const u8, text: *RuleText) LookupAndRule {
     const how = lookupBy(p, name);
     const by: ?usize = switch (how) {
-        .denied => verdictOf(p, .{ .host = name }, false).rule(),
+        // Only a rule that denies the host whole refuses its name.
+        .denied => verdictOf(p, .{ .host = name }, true).rule(),
         .refuse, .not_found, .forward, .listed, .placeholder => null,
     };
     return .{ .how = how, .version = p.rule_version, .rule = text.setFrom(if (by) |i| &p.rules[i] else null) };
@@ -334,12 +341,17 @@ pub fn rulesOf(p: *const Config, host: []const u8) [32]u8 {
 pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]u8, held: []const Held, released: bool) bool {
     const now = decide(p, ask);
     // A held connection your yes let go is allowed until a rule refuses it: it was allowed by
-    // the yes, not by the rules. One still held is cut only by a refusal: a policy that now lets
-    // it through ends its hold, and it goes on as that policy decides it (`Registry.redecide`).
+    // the yes, not by the rules. Whether it is read is not in the yes. One still held is cut only
+    // by a refusal: a policy that now lets it through ends its hold, and it goes on as that policy
+    // decides it (`Registry.redecide`). One held request by request is read already: it is cut
+    // once its host is not read any more.
     if (released) {
-        if (now.refused()) return false;
+        if (now.refused() or now.reads() != was.reads()) return false;
     } else switch (was) {
-        .hold => if (now.refused()) return false,
+        .hold => |after| if (now.refused() or switch (after) {
+            .read => !now.reads(),
+            .pass => false,
+        }) return false,
         .refuse, .pass, .read => if (!now.same(was)) return false,
     }
     if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules_digest)) return false;
@@ -369,7 +381,30 @@ fn holdsGrant(p: *const Config, port: u16, grant: u64, by_port: bool) bool {
 /// again on what was read of it: a call your yes let go while no rule denies it, any other
 /// while a rule allows it, as when it was decided (`DenyAlwaysWins`).
 pub fn callStillAllowed(p: *const Config, port: u16, call: *const rules.ServiceFacts, by_you: bool) bool {
-    return switch (rules.decideService(p.rules, port, call.*).action) {
+    return stillGoes(rules.decideService(p.rules, port, call.*).action, by_you);
+}
+
+/// A request on its way to its host, as the rules decide it. It stays where it is and unchanged
+/// from `Registry.requestOn` to `Registry.requestOff`.
+pub const Request = struct {
+    facts: rules.Facts,
+    /// The tools of a model call the tool rules decide; null when they do not decide it.
+    tools: ?struct { list: []const rules.Tool, overflow: bool } = null,
+    /// Your yes let it go, not a rule.
+    by_you: bool = false,
+};
+
+/// Whether the rules of `p` still let `q` go on: one your yes let go while they hold it or allow
+/// it, any other while they allow it (`DenyAlwaysWins`).
+fn requestStillAllowed(p: *const Config, q: *const Request) bool {
+    const v = verdictOf(p, q.facts, false);
+    if (!stillGoes(v.action orelse return false, q.by_you)) return false;
+    const t = q.tools orelse return true;
+    return stillGoes(rules.decideTools(p.rules, q.facts.host, t.list, t.overflow).action, q.by_you);
+}
+
+fn stillGoes(a: rules.Action, by_you: bool) bool {
+    return switch (a) {
         .allow => true,
         .hold => by_you,
         .deny => false,
@@ -413,6 +448,10 @@ pub const Entry = struct {
     call: ?*const rules.ServiceFacts = null,
     /// The call was let go by your yes, not by a rule.
     call_by_you: bool = false,
+    /// The request on it that is on its way, or whose reply is: a newer policy whose rules no
+    /// longer let it go on cuts the connection. Null between requests, which the next one's
+    /// decision covers.
+    request: ?*const Request = null,
     /// The label of the service's grant, as the record names it.
     label_buf: [64]u8 = undefined,
     label_len: u8 = 0,
@@ -511,6 +550,7 @@ pub const Registry = struct {
         e.fds = .{ -1, -1 };
         e.service = 0;
         e.grant = 0;
+        e.request = null;
         r.fill(e, hold);
         e.cut.store(false, .release);
         e.released = false;
@@ -564,7 +604,8 @@ pub const Registry = struct {
         e.refused_version = r.policy.rule_version;
         switch (e.decision) {
             .refuse => |why| if (std.mem.eql(u8, why, "denied-by-rule") and e.ask.host.len > 0) {
-                if (verdictOf(r.policy, .{ .host = e.ask.host }, false).rule()) |i| {
+                // As `decide` read the rules, so that it is the rule that refused it.
+                if (verdictOf(r.policy, .{ .host = e.ask.host }, r.policy.isRead(e.ask.host)).rule()) |i| {
                     const id = r.policy.rules[i].id;
                     e.refused_rule_len = @intCast(@min(id.len, e.refused_rule_buf.len));
                     @memcpy(e.refused_rule_buf[0..e.refused_rule_len], id[0..e.refused_rule_len]);
@@ -572,15 +613,7 @@ pub const Registry = struct {
             },
             .pass, .read, .hold => {},
         }
-        const reads = switch (e.decision) {
-            .read => true,
-            .hold => |then| switch (then) {
-                .read => true,
-                .pass => false,
-            },
-            .refuse, .pass => false,
-        };
-        if (reads) for (r.policy.secrets) |s| {
+        if (e.decision.reads()) for (r.policy.secrets) |s| {
             if (!r.policy.holds(s) or !Config.inList(s.hosts, e.ask.host)) continue;
             if (e.held_len == held_max or s.name.len > e.held_names[0].len) {
                 // More than a connection can follow: refused rather than held unseen.
@@ -626,6 +659,7 @@ pub const Registry = struct {
         if (e.isCut()) return null;
         if (e.epoch == r.policy.epoch) return e.mode;
         if (r.allows(r.policy, e)) {
+            follow(r.policy, e);
             e.epoch = r.policy.epoch;
             e.mode = r.policy.mode;
             return e.mode;
@@ -643,13 +677,22 @@ pub const Registry = struct {
         e.fds[slot] = -1;
     }
 
-    /// Marks a held connection let go by your yes: from now on it is allowed until a rule
-    /// refuses it. Returns false when a newer policy cut it meanwhile.
-    pub fn release(r: *Registry, e: *Entry) bool {
+    /// Lets a held connection go, `by_you` or by a rule, which `redecide` follows. One your yes
+    /// let go is allowed from now on until a rule refuses it. Returns false when a newer policy
+    /// cut it meanwhile, or turned reading on or off for its host: a yes lets it go only the way
+    /// it was held.
+    pub fn release(r: *Registry, e: *Entry, by_you: bool) bool {
         r.lock();
         defer r.unlock();
+        if (e.isCut()) return false;
+        if (!by_you) return true;
+        if (decide(r.policy, e.ask).reads() != e.decision.reads()) {
+            r.markCut(e);
+            return false;
+        }
         e.released = true;
-        return !e.isCut();
+        follow(r.policy, e);
+        return true;
     }
 
     /// Whether policy `p` still allows registered connection `e`: a service connection while
@@ -662,7 +705,48 @@ pub const Registry = struct {
             const call = e.call orelse return true;
             return callStillAllowed(p, e.service, call, e.call_by_you);
         }
-        return stillAllows(p, e.ask, e.decision, e.rules, e.heldSlice(), e.released);
+        if (!stillAllows(p, e.ask, e.decision, e.rules, e.heldSlice(), e.released)) return false;
+        return requestStillAllowed(p, e.request orelse return true);
+    }
+
+    /// Registers the request connection `e` is about to send: from now until `requestOff`, a newer
+    /// policy whose rules no longer let it go on cuts the connection. Returns false, registering
+    /// nothing, when the connection is cut or the policy in force no longer lets the request go:
+    /// one that came into force since it was decided.
+    pub fn requestOn(r: *Registry, e: *Entry, q: *const Request) bool {
+        r.lock();
+        defer r.unlock();
+        if (e.isCut() or !requestStillAllowed(r.policy, q)) return false;
+        e.request = q;
+        return true;
+    }
+
+    /// Takes back the request `requestOn` registered: its reply ended.
+    pub fn requestOff(r: *Registry, e: *Entry) void {
+        r.lock();
+        defer r.unlock();
+        e.request = null;
+    }
+
+    /// A held connection takes the decision of a policy that lists its host: from then on it is
+    /// there by the list, as one opened since is, and a policy that takes the host off again cuts
+    /// it. One still held as a whole takes it when it goes on (`redecide`).
+    fn follow(p: *const Config, e: *Entry) void {
+        const after = switch (e.decision) {
+            .hold => |after| after,
+            .refuse, .pass, .read => return,
+        };
+        const now = decide(p, e.ask);
+        switch (now) {
+            .read => if (!e.decision.reads()) return,
+            .pass => switch (after) {
+                .read => return,
+                .pass => if (!e.released) return,
+            },
+            .refuse, .hold => return,
+        }
+        e.decision = now;
+        e.released = false;
     }
 
     /// Registers the call service connection `e` is about to dial or send, decided as `call`
@@ -763,11 +847,14 @@ pub const Registry = struct {
     }
 
     /// The verdict of the rules in force on `f`, the rule version it is given under, and the id
-    /// of the rule that decided it, copied with its reason into `text`.
+    /// of the rule that decided it, copied with its reason into `text`. A connection to a read
+    /// host, asked about by its host alone, is decided as `decide` does: a rule that names a
+    /// method or a path decides its requests.
     pub fn verdict(r: *Registry, f: rules.Facts, later: bool, text: *RuleText) struct { v: rules.Verdict, version: u64, rule: []const u8 } {
         r.lock();
         defer r.unlock();
-        const v = verdictOf(r.policy, f, later);
+        const whole = f.method == null and f.path == null and r.policy.isRead(f.host);
+        const v = verdictOf(r.policy, f, later or whole);
         return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule(), text) };
     }
 
@@ -843,6 +930,7 @@ pub const Registry = struct {
         while (it) |e| : (it = e.next) {
             if (e.isCut()) continue;
             if (r.allows(next, e)) {
+                follow(next, e);
                 e.epoch = next.epoch;
                 e.mode = next.mode;
             } else r.markCut(e);
@@ -996,6 +1084,95 @@ test "turning reading on or off cuts the live connections it changes before the 
     reg.leave(&read_conn);
     try reg.wait(20);
     try testing.expectEqual(@as(u64, 3), reg.epoch());
+}
+
+test "a held connection your yes let go is cut when reading is turned on or off for its host" {
+    const texts = [2][]const u8{
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+        ,
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"read":["new.example.com"],"roots":"r"}
+    };
+    // Reading turned on, then off; while the connection is held, then once your yes let it go.
+    for ([_]usize{ 0, 1 }) |was| for ([_]bool{ true, false }) |while_held| {
+        var before = try parsePolicy(texts[was]);
+        defer before.deinit();
+        var after = try parsePolicy(texts[1 - was]);
+        defer after.deinit();
+        after.epoch = 2;
+        var reg = Registry.init(&before);
+        var e: Entry = .{};
+        const decision = reg.enter(&e, .{ .host = "new.example.com" }, NoHold{});
+        defer reg.leave(&e);
+        try testing.expect(decision.same(.{ .hold = if (was == 1) .read else .pass }));
+        if (while_held) {
+            // One held as a whole stays held: it is not yet decided whether it goes on. One held
+            // request by request is read already, and is no connection to pass unread.
+            _ = try reg.begin(&after);
+            try testing.expectEqual(was == 1, e.isCut());
+            try testing.expect(!reg.release(&e, true));
+        } else {
+            try testing.expect(reg.release(&e, true));
+            _ = try reg.begin(&after);
+        }
+        try testing.expect(e.isCut());
+        try testing.expect(!reg.check(&e));
+    };
+}
+
+test "a read host not on the list is held as a whole when the computer asks, whatever rule holds its requests" {
+    // Taken for a host to read at once, it would be looked up and reached before your yes.
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"allow":["listed.example"],"read":["new.example","listed.example"],"roots":"r","rules":[
+        \\ {"id":"h","action":"hold","host":"new.example"},
+        \\ {"id":"l","action":"hold","host":"listed.example"}]}
+    );
+    defer p.deinit();
+    var text: RuleText = undefined;
+    try testing.expectEqual(Lookup.placeholder, lookupAndRule(&p, "new.example", &text).how);
+    try testing.expect(decide(&p, .{ .host = "new.example" }).same(.{ .hold = .read }));
+    // On the list, its requests are held one by one.
+    try testing.expect(decide(&p, .{ .host = "listed.example" }).same(.read));
+}
+
+test "a held connection takes the decision of a policy that lists its host, so that taking the host off cuts it" {
+    const form = "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"{s}{s}}}";
+    const list = ",\"allow\":[\"new.example\"]";
+    for ([_][]const u8{ "", ",\"read\":[\"new.example\"]" }) |read| for ([_]bool{ true, false }) |listed| {
+        var bufs: [3][256]u8 = undefined;
+        var before = try parsePolicy(try std.fmt.bufPrint(&bufs[0], form, .{ 1, read, "" }));
+        defer before.deinit();
+        var during = try parsePolicy(try std.fmt.bufPrint(&bufs[1], form, .{ 2, read, if (listed) list else "" }));
+        defer during.deinit();
+        var after = try parsePolicy(try std.fmt.bufPrint(&bufs[2], form, .{ 3, read, "" }));
+        defer after.deinit();
+        var reg = Registry.init(&before);
+        var e: Entry = .{};
+        _ = reg.enter(&e, .{ .host = "new.example" }, NoHold{});
+        defer reg.leave(&e);
+        // One not read is let go as a whole by your yes; one read is, request by request.
+        if (read.len == 0) try testing.expect(reg.release(&e, true));
+        _ = try reg.begin(&during);
+        try testing.expect(!e.isCut());
+        _ = try reg.begin(&after);
+        try testing.expectEqual(listed, e.isCut());
+    };
+}
+
+test "a held connection to a read host is decided again as it was held, not by a rule on some of its requests" {
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"read":["new.example"],"roots":"r","rules":[
+        \\ {"id":"d","action":"deny","host":"new.example","method":"POST"}]}
+    );
+    defer p.deinit();
+    var reg = Registry.init(&p);
+    var e: Entry = .{};
+    try testing.expect(reg.enter(&e, .{ .host = "new.example" }, NoHold{}).same(.{ .hold = .read }));
+    defer reg.leave(&e);
+    var text: RuleText = undefined;
+    // Asked of the connection by its host alone, as when your yes lets it go.
+    try testing.expectEqual(rules.Action.hold, reg.verdict(.{ .host = "new.example" }, false, &text).v.action.?);
+    // Its requests are still decided by the rule.
+    try testing.expectEqual(rules.Action.deny, reg.verdict(.{ .host = "new.example", .method = "POST", .path = "/" }, false, &text).v.action.?);
 }
 
 test "an open computer passes addresses and reads its read hosts; a closed one refuses all" {
@@ -1300,6 +1477,27 @@ test "planted: a registry that keeps a call to a service its narrowed rules no l
         error.TestUnexpectedResult => {},
         else => return err,
     }
+}
+
+test "a host denied whole is refused under the rule that denies it whole, not one that denies some of its requests" {
+    // The narrow rule has the smaller id. A lookup is refused by the other alone, and so is a
+    // connection to a host whose requests are read.
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["x.example"],"roots":"r","rules":[
+        \\ {"id":"a","action":"deny","host":"x.example","method":"POST","reason":"no posts"},
+        \\ {"id":"b","action":"deny","host":"x.example","reason":"no such host here"}]}
+    );
+    defer p.deinit();
+    var text: RuleText = undefined;
+    const looked = lookupAndRule(&p, "x.example", &text);
+    try testing.expectEqual(Lookup.denied, looked.how);
+    try testing.expectEqualStrings("b", looked.rule);
+    try testing.expectEqualStrings("no such host here", text.reasonText());
+    var reg = Registry.init(&p);
+    var e: Entry = .{};
+    try testing.expectEqualStrings("denied-by-rule", reg.enter(&e, .{ .host = "x.example" }, NoHold{}).refuse);
+    defer reg.leave(&e);
+    try testing.expectEqualStrings("b", e.refusedRule());
 }
 
 test "a connection refused by a rule whose id is longer than an id may be keeps as much of the id as it holds" {

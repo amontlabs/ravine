@@ -95,6 +95,14 @@ pub fn envAllowed(entry: []const u8) bool {
     return false;
 }
 
+/// What the system said the last time it would not start a program; 0 before the first.
+var refusal: std.atomic.Value(c_int) = .init(0);
+
+/// The error number of the last program the system would not start, for the helper's log.
+pub fn lastRefusal() c_int {
+    return refusal.load(.monotonic);
+}
+
 /// The environment a child gets when its spec gives no other: a fixed `PATH` and a locale.
 pub const clean_env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C" };
 
@@ -190,6 +198,7 @@ fn spawnDarwin(spec: Spec) SpawnError!c.pid_t {
     }
     var pid: c.pid_t = 0;
     const rc = c.posix_spawn(&pid, spec.path, &actions, &attr, spec.argv, spec.env);
+    if (rc != 0) refusal.store(rc, .monotonic);
     return switch (rc) {
         0 => pid,
         @backingInt(c.E.NOENT) => error.NotFound,
@@ -511,6 +520,7 @@ test "a descriptor number too large for a temporary is refused, not overflowed" 
 test "a program that is not there is said not found" {
     const argv = [_:null]?[*:0]const u8{"nothing"};
     try testing.expectError(error.NotFound, spawn(.{ .path = "/nowhere-at-all/nothing", .argv = &argv, .env = &clean_env }));
+    if (comptime is_darwin) try testing.expectEqual(@as(c_int, @backingInt(c.E.NOENT)), lastRefusal());
 }
 
 test "a child ignores no signal the helper ignores, and holds none blocked" {

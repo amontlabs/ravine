@@ -742,7 +742,8 @@ pub const AskLineRow = struct {
     /// The engine's number of the line for this fingerprint: a line done opens the next.
     line: u32,
     host: Host,
-    /// The port of a connection held whole; 0 for a request Ravine read.
+    /// The port it goes to. For a request Ravine read, 0 is port 443, and all an older helper
+    /// says: an empty method, not the port, tells a connection held whole.
     port: u16,
     method: RuleMethod,
     path: RulePath,

@@ -400,6 +400,21 @@ pub fn formatOfUrl(url: []const u8) ArchiveFormat {
     return .binary;
 }
 
+/// Whether `url` names, by its end, an archive or a compressed file the build does not unpack:
+/// `formatOfUrl` takes it for the program itself, and it would be installed as one.
+pub fn unknownArchive(url: []const u8) bool {
+    if (formatOfUrl(url) != .binary) return false;
+    const ends = [_][]const u8{
+        ".tar.gz", ".tgz", ".tar.xz", ".txz",  ".tar.zst", ".tzst", ".zip", ".tar", ".gz",  ".xz",  ".zst",
+        ".bz2",    ".tbz", ".tbz2",   ".lzma", ".lz",      ".lz4",  ".br",  ".7z",  ".rar", ".deb", ".rpm",
+        ".apk",
+    };
+    for (ends) |end| {
+        if (std.ascii.endsWithIgnoreCase(url, end)) return true;
+    }
+    return false;
+}
+
 /// Iterative `*` glob match (case-sensitive, zero recursion).
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     var pi: usize = 0;

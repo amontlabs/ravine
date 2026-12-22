@@ -843,7 +843,8 @@ const Forward = struct {
     /// and a second `CONNECT` with no key, ends it. Both heads have `head_timeout_ms` in all.
     fn admittedHead(f: *Forward, b: *Bridge, buf: []u8) ?PreviewHead {
         const deadline = nowMs() + f.ports.head_timeout_ms;
-        const first = readPreviewHead(b.mac, buf, deadline) orelse return null;
+        const no_end = if (f.key == null) "400 Bad Request" else asks_key;
+        const first = readPreviewHead(b.mac, buf, deadline, no_end) orelse return null;
         const key = if (f.key) |*k| k else return first;
         if (carriesKey(first.head, key)) return first;
         // Only a `CONNECT` is left on the socket: taken off it, the next head is the one after.
@@ -853,7 +854,7 @@ const Forward = struct {
         }
         discard(b.mac, first.unread) catch return null;
         sendAll(b.mac, "HTTP/1.1 " ++ asks_key ++ "\r\nContent-Length: 0\r\n\r\n") catch return null;
-        const second = readPreviewHead(b.mac, buf, deadline) orelse return null;
+        const second = readPreviewHead(b.mac, buf, deadline, no_end) orelse return null;
         if (carriesKey(second.head, key)) return second;
         respond(b.mac, second.unread, asks_key);
         return null;
@@ -878,14 +879,15 @@ const Forward = struct {
                 return;
             };
             const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
+            // The tunnel is the forward's own address: that guest port at another port of the Mac is
+            // not it.
+            if (req.connect and req.port != fwd_host_port) {
+                respond(b.mac, read.unread, "404 Not Found");
+                return;
+            }
+            // Off the socket in either case: what is read next is the tunnel's or the body's.
+            discard(b.mac, read.unread) catch return;
             if (req.connect) {
-                // The tunnel is the forward's own address: that guest port at another port of the
-                // Mac is not it.
-                if (req.port != fwd_host_port) {
-                    respond(b.mac, read.unread, "404 Not Found");
-                    return;
-                }
-                discard(b.mac, read.unread) catch return;
                 sendAll(b.mac, "HTTP/1.1 200 Connection established\r\n\r\n") catch return;
                 f.serveForward(b, guard);
                 return;
@@ -1258,7 +1260,7 @@ const PreviewHead = struct {
 
 /// Reads the head of a preview's request into `buf`, until `deadline`. A `CONNECT`'s is left
 /// unread on the socket: the boundary it may be handed to reads it itself.
-fn readPreviewHead(fd: Fd, buf: []u8, deadline: u64) ?PreviewHead {
+fn readPreviewHead(fd: Fd, buf: []u8, deadline: u64, no_end: []const u8) ?PreviewHead {
     while (true) {
         const now = nowMs();
         if (now >= deadline) return null;
@@ -1294,7 +1296,7 @@ fn readPreviewHead(fd: Fd, buf: []u8, deadline: u64) ?PreviewHead {
             return .{ .head = buf[0..head_len], .early = buf[head_len..have], .unread = 0 };
         }
     }
-    respond(fd, 0, "400 Bad Request");
+    respond(fd, 0, no_end);
     return null;
 }
 
@@ -2659,7 +2661,7 @@ test "a preview client that ends its writing inside a CONNECT head is let go at 
         }
     }.send, .{ends[0]});
     var buf: [head_max]u8 = undefined;
-    const whole = readPreviewHead(ends[1], &buf, nowMs() + 5000);
+    const whole = readPreviewHead(ends[1], &buf, nowMs() + 5000, "");
     late.join();
     try testing.expectEqualStrings("CONNECT example.com:443 HTTP/1.1\r\n\r\n", (whole orelse return error.TestUnexpectedResult).head);
     try discard(ends[1], whole.?.unread);
@@ -2667,7 +2669,7 @@ test "a preview client that ends its writing inside a CONNECT head is let go at 
     try sendAll(ends[0], "CONNECT example.com:443 HT");
     try testing.expectEqual(@as(c_int, 0), c.shutdown(ends[0], c.SHUT.WR));
     const start = nowMs();
-    try testing.expect(readPreviewHead(ends[1], &buf, start + 2000) == null);
+    try testing.expect(readPreviewHead(ends[1], &buf, start + 2000, "") == null);
     try testing.expect(nowMs() - start < 1000);
 }
 
@@ -3150,12 +3152,15 @@ test "a preview serves only who gives its key" {
         }
         try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, buf[0..1]));
     };
+    // Nor is one told that its head has no end.
+    var out: [1024]u8 = undefined;
+    const endless = "GET http://example.com/ HTTP/1.1\r\nX: " ++ @as([head_max]u8, @splat('a'));
+    try testing.expect(std.mem.startsWith(u8, try exchange(preview.port, endless, &out), "HTTP/1.1 407 "));
     try testing.expectEqual(@as(u32, 0), fake.connects.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), fake.refused.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), rig.agent.dials.load(.monotonic));
 
     // Who gives it is served each of them, however the scheme is written.
-    var out: [1024]u8 = undefined;
     for (asked, [_][]const u8{ "boundary", "HTTP/1.1 200 ", "HTTP/1.1 200 ", "HTTP/1.1 403 ", "HTTP/1.1 400 " }) |text, want| {
         const given = try authorization(a, "bAsIc", "ravine", &preview.key);
         const got = try exchange(preview.port, try std.fmt.allocPrint(a, "{s}{s}\r\n", .{ try filled(a, text, &rig), given }), &out);
@@ -3248,7 +3253,24 @@ test "a request by its whole URL reaches the guest without the preview's key" {
     try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
     try testing.expect(rig.guest.saw("\r\nAccept: text/html\r\n"));
     try testing.expect(!rig.guest.saw("Authorization"));
-    try testing.expect(!rig.guest.saw(given["Proxy-Authorization: Basic ".len .. given.len - 2]));
+    const key_text = given["Proxy-Authorization: Basic ".len .. given.len - 2];
+    try testing.expect(!rig.guest.saw(key_text));
+    // One whose first byte comes alone reads as a `CONNECT` may begin: its head goes to nobody either.
+    const fd = connectLoopback(preview.port) orelse return error.Refused;
+    defer sys.close(fd);
+    io.socket.setTimeouts(fd, 5000);
+    const copy = try std.fmt.allocPrint(a, "{s}{s}Content-Length: 1024\r\n\r\n" ++ @as([1024]u8, @splat('B')), .{ try filled(a, "COPY http://{guest}.c7.localhost:{host}/copy HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n", &rig), given });
+    try sendAll(fd, copy[0..1]);
+    sys.sleepMs(100);
+    try sendAll(fd, copy[1..]);
+    try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(fd, &out)));
+    // Its body reached the guest whole, and nothing before it.
+    for (0..500) |_| {
+        if (rig.guest.saw("\r\n\r\n" ++ @as([1024]u8, @splat('B')))) break;
+        sys.sleepMs(10);
+    }
+    try testing.expect(rig.guest.saw("COPY /copy HTTP/1.1\r\n") and rig.guest.saw("\r\n\r\n" ++ @as([1024]u8, @splat('B'))));
+    try testing.expect(!rig.guest.saw("COPY http://") and !rig.guest.saw(key_text));
 }
 
 test "forward guard: a page of the same computer reaches another of its ports, and nothing else does" {
