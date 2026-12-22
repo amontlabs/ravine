@@ -120,7 +120,11 @@ fn regularFile(fd: Fd, append: bool) OpenError!Fd {
 }
 
 pub fn openDir(path: [:0]const u8) OpenError!Fd {
-    const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = true };
+    return openDirAs(path, false);
+}
+
+fn openDirAs(path: [:0]const u8, follow: bool) OpenError!Fd {
+    const flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true, .NOFOLLOW = !follow };
     while (true) {
         const rc = c.open(path.ptr, flags, @as(c.mode_t, 0));
         if (rc >= 0) return rc;
@@ -278,7 +282,8 @@ pub fn flush(fd: Fd) WriteError!void {
 
 /// Makes the entries of a directory durable, after a file in it was made, renamed or removed.
 pub fn flushDir(path: [:0]const u8) WriteError!void {
-    const fd = openDir(path) catch |err| switch (err) {
+    // The names it flushes were written through the same path, a link at its end followed.
+    const fd = openDirAs(path, true) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
     };
     defer close(fd);
@@ -1840,4 +1845,20 @@ test "removing a tree that is a link removes the link, and nothing of what it le
     try std.testing.expectError(error.NotFound, stat(link));
     var file_buf: PathBuf = undefined;
     _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
+}
+
+test "a file is written through a link to its directory, and the write is a success" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    var link_buf: PathBuf = undefined;
+    const link = try pathZ(&link_buf, "{s}/link", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    try writeFileAtomic(link, "file", "new");
+    var file_buf: PathBuf = undefined;
+    const got = try readFileAlloc(std.testing.allocator, try pathZ(&file_buf, "{s}/file", .{kept}), 16);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("new", got);
 }
