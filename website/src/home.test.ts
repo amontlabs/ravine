@@ -528,6 +528,21 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('does not start a film chosen while the timeline is being dragged', () => {
+    const { controller, playSpy } = setup();
+    controller.play();
+    playSpy.mockClear();
+    const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
+    scrub.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    // A second finger taps the other walkthrough before the first lets go.
+    document.querySelector<HTMLButtonElement>('#tab-architecture')!.click();
+    scrub.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    expect(playSpy).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-video-stage]')!.classList.contains('is-idle')).toBe(true);
+    expect(scrub.classList.contains('is-scrubbing')).toBe(false);
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.

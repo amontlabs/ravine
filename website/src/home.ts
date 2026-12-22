@@ -1025,6 +1025,16 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   };
 
+  /** Forgets a drag of the timeline still under way: its release then does nothing. */
+  const dropScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    scrubDragged = false;
+    lastScrubPerf = Number.NaN;
+    scrubEl?.classList.remove('is-scrubbing');
+    syncScrubActive();
+  };
+
   const select = (id: FilmId, { autoplay = false, syncUrl = true }: { autoplay?: boolean; syncUrl?: boolean } = {}) => {
     if (initialized && id === current && !autoplay) return;
 
@@ -1058,6 +1068,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
 
     const seq = ++selection;
+    dropScrub();
     if (startHeld) releaseHold();
     // A film without a stage of its own yet is one whose drawing code is still to be fetched.
     filmPending = !mod.createStage;
@@ -1719,13 +1730,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       }
       pendingAudioSeek = null;
       clearFsQuiet();
-      if (scrubbing) {
-        scrubbing = false;
-        scrubDragged = false;
-        lastScrubPerf = Number.NaN;
-        scrubEl?.classList.remove('is-scrubbing');
-        syncScrubActive();
-      }
+      dropScrub();
       closeChapterMenu();
       stopLoop();
       engine.setIdlePointer(null);
