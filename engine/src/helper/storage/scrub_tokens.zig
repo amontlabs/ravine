@@ -114,9 +114,11 @@ pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
     return false;
 }
 
-/// Whether what follows prefix `t` at `i` makes a whole key. Of a prefix that is none of the known
-/// programs', any token is one.
+/// Whether what follows prefix `t` at `i` makes a whole key. No letter or digit stands before one:
+/// that is a word which ends like a prefix. Of a prefix that is none of the known programs', any
+/// long token is one.
 fn isKey(text: []const u8, i: usize, t: []const u8) bool {
+    if (i > 0 and std.ascii.isAlphanumeric(text[i - 1])) return false;
     const rest = text[i + t.len ..];
     // The characters of base64 as an address writes it: no dot.
     const dense = rest[0 .. std.mem.indexOfNone(u8, rest, letters ++ capitals ++ digits ++ "-_") orelse rest.len];
@@ -126,14 +128,18 @@ fn isKey(text: []const u8, i: usize, t: []const u8) bool {
             return false;
         }
     }.any;
+    // Words and hashes lack one of the three. So does one GitHub key in 500, and one GitLab key in
+    // 30, which are shorter.
+    const mixed = std.mem.indexOfAny(u8, dense, letters) != null and std.mem.indexOfAny(u8, dense, capitals) != null and std.mem.indexOfAny(u8, dense, digits) != null;
     if (is(t, &.{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" })) {
+        if (!mixed) return false;
         if (plain(dense) >= 36) return true;
         // An app's token of its number and a signed text, since 2026.
         const number = std.mem.indexOfNone(u8, dense, digits) orelse return false;
         return number > 0 and std.mem.startsWith(u8, dense[number..], "_eyJ");
     }
-    if (is(t, &.{"github_pat_"})) return plain(dense) == 22 and dense.len > 23 and dense[22] == '_' and plain(dense[23..]) >= 59;
-    if (is(t, &.{"glpat-"})) return dense.len >= 20 and std.mem.indexOfAny(u8, dense, capitals ++ digits) != null;
+    if (is(t, &.{"github_pat_"})) return mixed and plain(dense) == 22 and dense.len > 23 and dense[22] == '_' and plain(dense[23..]) >= 59;
+    if (is(t, &.{"glpat-"})) return mixed and dense.len >= 20;
     if (is(t, &.{"sk-ant-"})) {
         // The kind of key and its version: `api03-`, `oat01-`.
         const kind = std.mem.indexOfScalar(u8, dense, '-') orelse return false;
@@ -200,6 +206,15 @@ test "a name of words that starts like a key holds none, and a key in a name is 
         "disk-project-x",
         "maya29.scene-of-the-castle-at-night-with-more-light-in-it.mb",
         "xoxb-tokens-and-how-they-are-made-in-2026.md",
+        // A prefix inside a word, then a hash; and words with a year.
+        "highs_e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.json",
+        "walkthroughs_da39a3ee5e6b4b0d3255bfef95601890afd80709.html",
+        "raghu_da39a3ee5e6b4b0d3255bfef95601890afd80709.png",
+        "ghs_da39a3ee5e6b4b0d3255bfef95601890afd80709.png",
+        "rotate-glpat-tokens-in-gitlab-17-0.md",
+        "glpat-rotation-2026-helper.sh",
+        "glpat-expiry-report-2026-10.csv",
+        "priya29.Final-Cut_of_the_wedding_video_2026-10-02.mp4",
     };
     for (words) |w| {
         errdefer std.debug.print("taken for a key: {s}\n", .{w});
