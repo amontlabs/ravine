@@ -400,6 +400,42 @@ describe('persistent shell router (nav.ts)', () => {
     expect(window.location.pathname).toBe('/');
   });
 
+  it('does not send the browser to a page given up when its load then fails', async () => {
+    const { workshopLink, homeLink } = mountShell('home');
+    const assign = vi.fn();
+    // The window as it is, with a location whose full navigations are only recorded.
+    const location = new Proxy({} as Location, {
+      get: (_, key) => (key === 'assign' ? assign : Reflect.get(window.location, key)),
+    });
+    const win = new Proxy(window, {
+      get: (target, key) => {
+        if (key === 'location') return location;
+        const value = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    const home = makeController('home', document.querySelector('main')!).controller;
+    let fail!: (error: Error) => void;
+    activeNav = installNavigation({
+      initial: home,
+      loaders: { home: async () => home, workshop: () => new Promise((_, reject) => { fail = reject; }) },
+      prewarmOnIdle: false,
+      win,
+    });
+    workshopLink.click();
+    homeLink.click();
+    await new Promise((done) => setTimeout(done, 0));
+    fail(new Error('the chunk is gone'));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(assign).not.toHaveBeenCalled();
+    // The page asked for last still gets the full navigation when its load fails.
+    workshopLink.click();
+    fail(new Error('the chunk is gone'));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);

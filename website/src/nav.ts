@@ -244,6 +244,7 @@ export function installNavigation({
     try {
       next = await loadRoute(targetPage);
     } catch {
+      if (seq !== navSeq) return;
       // Stale deployment chunk or transient load failure: fall back to a real browser navigation.
       win.location.assign(targetUrl.href);
       return;
