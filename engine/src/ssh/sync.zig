@@ -292,8 +292,14 @@ pub fn syncHost(
     return .{ .done = .{ .kept = kept, .authorize_text = authorize_text, .cert_signed = signing == .signed } };
 }
 
-/// Writes `{real_data}/ssh/remote.conf` for every registered host of `registry` (optionally
-/// excluding `skip_host`) and ensures `{real_data}/ssh/ravine.conf` is in place.
+/// Held while the entries are made and written, so that of two runs the last to write has read
+/// what both kept.
+const entries_lock_name = ".remote.conf.lock";
+
+/// Writes `{real_data}/ssh/remote.conf` for every registered host (optionally excluding
+/// `skip_host`) and ensures `{real_data}/ssh/ravine.conf` is in place. The hosts are those of
+/// `hosts.json` as it is now: `registry` was read before a session that took a while, and a host
+/// may have come or gone since. It is used as it is when there is no file, or none that reads.
 pub fn writeRemoteConf(
     gpa: std.mem.Allocator,
     real_data: []const u8,
@@ -302,9 +308,27 @@ pub fn writeRemoteConf(
     ravine_path: []const u8,
     user_config: ?[:0]const u8,
 ) fleet.ConfError!fleet.Written {
+    var path_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&path_buf, "{s}/ssh", .{real_data}));
+    var lock = sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/ssh/{s}", .{ real_data, entries_lock_name }), true) catch |err| switch (err) {
+        error.NameTooLong => return error.NameTooLong,
+        error.AlreadyLocked, error.LockFailed => return error.WriteFailed,
+    };
+    defer lock.release();
+
+    var current: ?hosts.Registry = if (sys.stat(try sys.pathZ(&path_buf, "{s}/{s}", .{ real_data, hosts.file_name }))) |_|
+        hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong => null,
+        }
+    else |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => null,
+    };
+    defer if (current) |*read| read.deinit();
+    const listed = if (current) |*read| read.hosts.items else registry.hosts.items;
     var names: [hosts.hosts_max][]const u8 = undefined;
     var n: usize = 0;
-    for (registry.hosts.items) |*h| {
+    for (listed) |*h| {
         if (skip_host) |skip| if (std.mem.eql(u8, h.name, skip)) continue;
         names[n] = h.name;
         n += 1;
@@ -748,4 +772,35 @@ test "runOn enforces total_timeout_ms deadline and handles interleaved write/rea
     defer gpa.free(said.text);
     try testing.expectEqual(Went.failed, wentOf(&said));
     try testing.expect(!said.sent);
+}
+
+test "the entries written after a session hold a host added while it ran, and none removed meanwhile" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    const data = td.path();
+    var pair = try keygen.generateFromSeed(gpa, @splat(0x64), 1, "");
+    defer pair.deinit(gpa);
+    var listing_buf: [512]u8 = undefined;
+    const listing = try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n2 web ravine {s}\n", .{clients.keyOf(pair.public_line).?});
+
+    // The list as it was when the session to `first` began, with `gone` on it.
+    var before: hosts.Registry = .init(gpa);
+    defer before.deinit();
+    for ([_][]const u8{ "first", "gone" }) |name| try before.add(.{ .name = name, .ssh_target = "me@x", .added_at_ns = 1 });
+    // As it is when it ends.
+    var now: hosts.Registry = .init(gpa);
+    defer now.deinit();
+    for ([_][]const u8{ "first", "second" }) |name| try now.add(.{ .name = name, .ssh_target = "me@x", .added_at_ns = 1 });
+    try now.save(gpa, data);
+    for ([_][]const u8{ "first", "second", "gone" }) |name| _ = try fleet.keep(gpa, data, name, listing);
+
+    const written = try writeRemoteConf(gpa, data, &before, null, "/usr/local/bin/ravine", null);
+    try testing.expectEqual(@as(usize, 2), written.entries);
+    var path_buf: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(gpa, try sys.pathZ(&path_buf, "{s}/ssh/{s}", .{ data, fleet.conf_name }), 1 << 16);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\nHost web.first\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\nHost web.second\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\nHost web.gone\n") == null);
 }
