@@ -83,8 +83,6 @@ public struct LocalSshIncludeState: Equatable, Sendable, Decodable {
         return .absent
     }
 
-    public var localInstalled: Bool { error == nil && local == .first }
-    public var remoteInstalled: Bool { error == nil && remote == .first }
     public var isEnabled: Bool { state == .first || (local == .first && remote == .first) }
     public var needsManualEdit: Bool { isSymlink && !isEnabled }
 

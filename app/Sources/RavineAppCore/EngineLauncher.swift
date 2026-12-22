@@ -297,16 +297,6 @@ public final class SpawnedEngine: Sendable {
     public var hasExited: Bool {
         exitState.withLock { $0.status != nil }
     }
-
-    public func markExited(status: Int32 = 0) {
-        let src = exitState.withLock { s -> (any DispatchSourceProcess)? in
-            s.status = status
-            let old = s.source
-            s.source = nil
-            return old
-        }
-        src?.cancel()
-    }
 }
 
 /// Connects to `ravine-engine`, starting the bundled engine alongside the app when none is
@@ -400,28 +390,6 @@ public final class EngineLauncher: Sendable {
         }
     }
 
-    /// Synchronous probe used by `waitForEngineExit`: succeeds once any spawned child tracked by
-    /// this launcher has exited and a non-blocking exclusive `flock` on `dataDirectory` succeeds.
-    public static func waitForEngineExitSync(
-        dataDirectory: String,
-        spawnedChild: SpawnedEngine? = nil,
-        timeout: Duration = .milliseconds(1500),
-        pollInterval: Duration = .milliseconds(15)
-    ) -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        let sleepSeconds = max(0.005, Self.durationSecondsStatic(pollInterval))
-        while true {
-            let childStillAlive = spawnedChild.map { !$0.hasExited } ?? false
-            if !childStillAlive && isDataDirectoryLockFree(dataDirectory) {
-                return true
-            }
-            if ContinuousClock.now >= deadline {
-                return false
-            }
-            Thread.sleep(forTimeInterval: sleepSeconds)
-        }
-    }
-
     /// Returns `true` when no engine holds the exclusive `flock` on `dataDirectory` (or when
     /// `dataDirectory` does not exist).
     public static func isDataDirectoryLockFree(_ dataDirectory: String) -> Bool {
@@ -435,11 +403,6 @@ public final class EngineLauncher: Sendable {
             return true
         }
         return false
-    }
-
-    private static func durationSecondsStatic(_ duration: Duration) -> TimeInterval {
-        let c = duration.components
-        return TimeInterval(c.seconds) + TimeInterval(c.attoseconds) / 1e18
     }
 
     /// Opens a client to `ravine-engine`. If no engine listens yet and auto-start is enabled,
@@ -505,7 +468,7 @@ public final class EngineLauncher: Sendable {
         child: SpawnedEngine, initialError: RavineError
     ) throws(RavineError) -> any RavineClientProtocol {
         let deadline = ContinuousClock.now + config.startupTimeout
-        let sleepSeconds = max(0.005, durationSeconds(config.pollInterval))
+        let sleepSeconds = max(0.005, config.pollInterval / .seconds(1))
         var lastError = initialError
 
         while true {
@@ -534,11 +497,6 @@ public final class EngineLauncher: Sendable {
             }
             Thread.sleep(forTimeInterval: sleepSeconds)
         }
-    }
-
-    private func durationSeconds(_ duration: Duration) -> TimeInterval {
-        let c = duration.components
-        return TimeInterval(c.seconds) + TimeInterval(c.attoseconds) / 1e18
     }
 
     // -----------------------------------------------------------------------------------------

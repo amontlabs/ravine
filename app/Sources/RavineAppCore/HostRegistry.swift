@@ -2,9 +2,6 @@ import Darwin
 import Foundation
 import RavineClient
 
-@_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 /// Which host's engine something belongs to: this Mac's, or a registered remote host's by name
 /// (`multi-host-fleet`).
 public enum HostID: Hashable, Sendable, Comparable {
@@ -257,7 +254,7 @@ public struct HostRegistry: Sendable {
         guard fd >= 0 else { throw .writeFailed("lock open") }
         defer { _ = Darwin.close(fd) }
         while true {
-            if posixFlock(fd, LOCK_EX) == 0 { break }
+            if flock(fd, LOCK_EX) == 0 { break }
             if errno == EINTR { continue }
             throw .writeFailed("lock")
         }
