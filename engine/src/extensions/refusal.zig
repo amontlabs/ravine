@@ -503,16 +503,17 @@ fn lineAt(text: []const u8, at: usize) u32 {
     return @intCast(1 + std.mem.countScalar(u8, text[0..@min(at, text.len)], '\n'));
 }
 
-/// The line of the part of `text`, which is JSON, that `field` is the path of, as a
-/// `manifest.Diagnostic` writes paths: of its name, or of the item of a list. A part that is not
-/// there has the line of the object it is missing from, and one named twice that of the second.
+/// The line of the part of `text` that `field` is the path of, as a `manifest.Diagnostic` writes
+/// paths: of its name, or of the item of a list. A part that is not there has the line of the
+/// object it is missing from, and one named twice that of the second.
 fn lineOf(gpa: Allocator, text: []const u8, field: []const u8) Oom!?u32 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var f: Finder = .{ .a = arena.allocator(), .scanner = .initCompleteInput(arena.allocator(), text) };
     f.value(field, 0, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        // The text was read once as a manifest: what was found before is the place.
+        // Past a name written twice the text was never read, and may be no JSON: what was found
+        // before is the place.
         error.SyntaxError, error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => {},
     };
     return if (f.found) |at| lineAt(text, at) else null;
@@ -535,9 +536,15 @@ const Finder = struct {
 
     /// Reads one value. `rest` is what of the path is left under it, null off the path.
     fn value(f: *Finder, rest: ?[]const u8, depth: usize, nested: usize) Finder.Error!void {
+        const kind = try f.scanner.peekNextTokenType();
+        switch (kind) {
+            // No value begins so: a list closed by `}`, or a text that is not JSON to its end.
+            // `skipValue` takes for granted that one does.
+            .object_end, .array_end, .end_of_document => return error.SyntaxError,
+            .object_begin, .array_begin, .string, .number, .true, .false, .null => {},
+        }
         // What a manifest nests is bounded before its path is ever known (`limits.depth`).
         if (nested > manifest.limits.depth + 1) return f.scanner.skipValue();
-        const kind = try f.scanner.peekNextTokenType();
         if (depth == 0 and rest != null) f.at(0, f.scanner.cursor);
         switch (kind) {
             .object_begin => {

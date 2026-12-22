@@ -9,6 +9,8 @@
 pub const manifest = @import("manifest.zig");
 pub const registry = @import("registry.zig");
 pub const refusal = @import("refusal.zig");
+/// For the tests of this module and of those built on it.
+pub const mutate = @import("mutate_test.zig").mutate;
 
 test {
     _ = manifest;

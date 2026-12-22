@@ -7,6 +7,7 @@ const panels = @import("panels");
 const manifest = @import("manifest.zig");
 const refusal = @import("refusal.zig");
 const registry = @import("registry.zig");
+const mutate = @import("mutate_test.zig").mutate;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -35,6 +36,8 @@ test "a refused manifest says its line and what is wrong there, for every reason
     const cases = [_]struct { []const u8, manifest.Error, []const u8 }{
         .{ "{\n  \"v\": 1,\n  \"kind\" \"declarative\"\n}\n", error.NotJson, "acme.json, line 3 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many." },
         .{ (comptime with("")) ++ "x", error.NotJson, "acme.json, line 7 (notJson): this is not JSON: look here for a comma, a quote or a bracket that is missing or is one too many." },
+        // The engine stops at the second name: what follows it is no JSON, and nobody read it.
+        .{ "{\"v\":1,\"v\":1,\"rules\":[1}}", error.DuplicateKey, "acme.json, line 1 (duplicateKey at v): this name is written twice in one object." },
         .{ with(",\n  \"tools\": [],\n  \"tools\": []"), error.DuplicateKey, "acme.json, line 7 (duplicateKey at tools): this name is written twice in one object." },
         .{ with(",\n  \"icon\": \"a\""), error.UnknownField, "acme.json, line 6 (unknownField at icon): a manifest has nothing of this name here." },
         .{ with(hosts ++ ",\n  \"rules\": [\n    {\n      \"id\": \"a\"\n    }\n  ]"), error.MissingField, "acme.json, line 10 (missingField at rules[0].action): the manifest has to give this, and a list here has to hold something." },
@@ -220,4 +223,55 @@ test "a check that runs out of memory says so and leaks nothing" {
             try testing.expectEqualStrings("panels[0]", written.?.field());
         }
     }.run, .{ e.path, bytes });
+}
+
+/// What every refusal keeps, whatever the file holds: words, whole, of visible ASCII, and a line
+/// that is in the file.
+fn expectSane(r: *const refusal.Refused, bytes: []const u8) !void {
+    try testing.expect(r.words().len > 0);
+    if (r.line) |n| try testing.expect(n >= 1 and n <= 1 + std.mem.countScalar(u8, bytes, '\n'));
+    var buf: [refusal.text_max]u8 = undefined;
+    const text = r.text(&buf, "acme.json");
+    for (text) |b| try testing.expect(b >= ' ' and b < 0x7f);
+    try testing.expect(text.len < buf.len and text[text.len - 1] == '.');
+}
+
+test "no manifest, panel or map a stranger wrote stops the program that says why it is refused" {
+    var prng = std.Random.DefaultPrng.init(0x4ef5);
+    const random = prng.random();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const own = with(hosts ++ ",\n  \"rules\": [\n    { \"id\": \"a\", \"action\": \"deny\", \"when\": { \"host\": \"api.acme.dev\" } }\n  ],\n  \"panels\": [\n    " ++ good_panel ++ "\n  ]");
+    // How many of each were refused: a run that refuses none proves nothing.
+    var refused: [3]usize = @splat(0);
+    for (0..3000) |i| {
+        errdefer std.log.err("case {d}: {s}", .{ i, out.items });
+        const s = registry.shipped[random.uintLessThan(usize, registry.shipped.len)];
+        try mutate(random, gpa, if (i % 20 != 0) own else s.bytes, &out);
+        var diag: manifest.Diagnostic = .{};
+        if (manifest.parseAndValidate(gpa, out.items, &diag)) |read| {
+            var m = read;
+            m.deinit();
+        } else |err| {
+            refused[0] += 1;
+            const r = (try refusal.manifestRefused(gpa, out.items, manifest.reasonName(err), diag.field())).?;
+            try expectSane(&r, out.items);
+        }
+        if (try refusal.checkFiles(gpa, "", out.items)) |r| try expectSane(&r, out.items);
+
+        try mutate(random, gpa, good_panel, &out);
+        if (try refusal.checkPanel(gpa, out.items)) |r| {
+            refused[1] += 1;
+            try expectSane(&r, out.items);
+        }
+        const map = for (s.files) |f| {
+            if (std.mem.endsWith(u8, f.name, ".rvn")) break f.bytes;
+        } else good_map;
+        try mutate(random, gpa, if (i % 40 == 0) map else good_map, &out);
+        if (try refusal.checkMap(gpa, "a.rvn", out.items)) |r| {
+            refused[2] += 1;
+            try expectSane(&r, out.items);
+        }
+    }
+    for (refused) |n| try testing.expect(n > 1000);
 }

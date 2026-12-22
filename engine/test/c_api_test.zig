@@ -3987,6 +3987,73 @@ test "a map beside a manifest is refused with its file, its line and why, with n
     try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
 }
 
+/// Holds an `about` the library gave to what a person can be shown: a whole sentence of visible
+/// ASCII, and no word of the file's that would act on a terminal.
+fn expectShown(about: []const u8) !void {
+    for (about) |b| try testing.expect(b >= ' ' and b < 0x7f);
+    try testing.expect(about.len > 0 and about.len < ravine.extensions.refusal.text_max and about[about.len - 1] == '.');
+}
+
+test "no manifest, map or panel a stranger wrote stops the program that asks the library why it is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &path_buf);
+    const path = try std.fmt.allocPrint(gpa, "{s}/ext.json", .{path_buf[0..n]});
+    defer gpa.free(path);
+    const beside = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"ext\",\"name\":\"Ext\",\"decoders\":[\"a.rvn\"],\"panels\":[\"p.json\"]}";
+    const map = "reading t\nroute ends \"/t\"\nframing json\nrequest { on string a { } }\n";
+    const panel = "{\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"Calls\",\"value\":{\"op\":\"count\"}}]}]}";
+    // The one that ends in a list closed by `}`, past a name written twice.
+    const planted_text = "{\"v\":1,\"v\":1,\"rules\":[1}}";
+    var prng = std.Random.DefaultPrng.init(0xc4ef5);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const Told = struct { @"error": []const u8, field: []const u8, file: []const u8 = "", about: []const u8 = "" };
+    var refused: [2]usize = @splat(0);
+    for (0..2000) |i| {
+        errdefer std.log.err("case {d}: {s}", .{ i, text.items });
+        try ravine.extensions.mutate(random, gpa, if (i % 2 == 0) acme else beside, &text);
+        if (i == 0) {
+            text.clearRetainingCapacity();
+            try text.appendSlice(gpa, planted_text);
+        }
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var read = ravine.ravine_extension_manifest_read(str(text.items), &out);
+        defer _ = ravine.ravine_buf_free(&read.message);
+        try expectOk(ravine.ravine_buf_free(&out));
+        if (read.code != 0) {
+            refused[0] += 1;
+            const told = try std.json.parseFromSlice(Told, gpa, bufText(&read.message), .{});
+            defer told.deinit();
+            try expectOk(ravine.ravine_extension_refusal_about(str(path), str(text.items), str(told.value.@"error"), str(told.value.field), &out));
+            try expectShown(bufText(&out));
+            try expectOk(ravine.ravine_buf_free(&out));
+        }
+
+        // The manifest's own text, changed too, beside a map or a panel that is.
+        const file: []const u8 = if (i % 4 < 2) "a.rvn" else "p.json";
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.rvn", .data = map });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "p.json", .data = panel });
+        var st = ravine.ravine_extension_files_check(str(path), str(text.items));
+        try expectOk(ravine.ravine_buf_free(&st.message));
+        try ravine.extensions.mutate(random, gpa, if (i % 4 < 2) map else panel, &text);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = text.items });
+        st = ravine.ravine_extension_files_check(str(path), str(beside));
+        defer _ = ravine.ravine_buf_free(&st.message);
+        if (st.code != 0) {
+            refused[1] += 1;
+            const told = try std.json.parseFromSlice(Told, gpa, bufText(&st.message), .{});
+            defer told.deinit();
+            try testing.expectEqualStrings(file, told.value.file);
+            try expectShown(told.value.about);
+        }
+    }
+    for (refused) |count| try testing.expect(count > 500);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
 test "planted: an answer that differs from its manifest in any part is caught" {
     const reply = try readManifest(acme);
     defer reply.deinit();
