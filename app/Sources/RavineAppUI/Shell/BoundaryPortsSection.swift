@@ -6,6 +6,10 @@ import SwiftUI
 /// The ports of one computer in the Boundary dock, as drawn in the workbench: the ports open to
 /// your Mac with their address, what programs in the computer report they listen on (a report,
 /// opened only by you or by a pre-grant you made), and the pre-grants.
+///
+/// A port of a server's computer is open on that server and nothing carries it to this Mac, where
+/// its number is another program's: its row names the server, and offers no address to copy, no
+/// browser and no preview.
 struct BoundaryPortsSection: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -22,6 +26,7 @@ struct BoundaryPortsSection: View {
     /// The previews asked for here that wait for their forward or proxy to open.
     @State private var previews: [SequenceID: UInt16] = [:]
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         let history = store.projection?.history
@@ -184,13 +189,14 @@ struct BoundaryPortsSection: View {
                     }
                 }
                 if port.kind == .forward {
-                    Text(verbatim: Self.shortAddress(port))
+                    Text(verbatim: Self.place(port, on: fleetHost.host))
                         .font(RavineFonts.monoFont(size: 11))
                         .foregroundStyle(palette.ink3)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
-                        .help(port.address)
+                        .help(fleetHost.host.isRemote
+                            ? CopyTemplate.fill(DesignCopy.Ports.onServerWhy, ["host": fleetHost.host.displayName]) : port.address)
                 }
             }
         } trailing: {
@@ -203,18 +209,23 @@ struct BoundaryPortsSection: View {
                 }
             } else {
                 HStack(spacing: 0) {
-                    if port.kind == .forward {
+                    let offers = Self.offers(port, on: fleetHost.host)
+                    if offers.contains(.copy) {
                         IconButton(symbol: copied == port.id ? "checkmark" : "doc.on.doc",
                                    title: "\(DesignCopy.Ports.copy) \(port.guestPort)", compact: true) {
                             Clipboard.copy(port.address)
                             copied = port.id
                         }
+                    }
+                    if offers.contains(.browser) {
                         IconButton(symbol: "arrow.up.right.square",
                                    title: paused ? DesignCopy.Ports.paused : "\(DesignCopy.Ports.browser) \(port.guestPort)",
                                    compact: true) {
                             if let url = URL(string: port.address) { NSWorkspace.shared.open(url) }
                         }
                         .disabled(paused)
+                    }
+                    if offers.contains(.preview) {
                         previewButton(port.guestPort, paused: paused, live: live, history: history)
                     }
                     BoundaryRemoveButton(title: port.kind == .preview
@@ -248,10 +259,13 @@ struct BoundaryPortsSection: View {
                 ActionButton(title: DesignCopy.Ports.open, role: .secondary, size: .compact, isBusy: store.actions[key] != nil) {
                     store.submit(.openPort(computer: computer.id, guestPort: listener.port, kind: .forward), history: history)
                 }
-                .help(DesignCopy.Ports.openWhy)
+                .help(fleetHost.host.isRemote
+                    ? CopyTemplate.fill(DesignCopy.Ports.openOnServerWhy, ["host": fleetHost.host.displayName]) : DesignCopy.Ports.openWhy)
                 .disabled(!live)
-                previewButton(listener.port, paused: computer.state == .paused, live: live, history: history,
-                              why: DesignCopy.Ports.previewWhy)
+                if !fleetHost.host.isRemote {
+                    previewButton(listener.port, paused: computer.state == .paused, live: live, history: history,
+                                  why: DesignCopy.Ports.previewWhy)
+                }
             }
         }
         // A report's rail: dotted, as every report is drawn.
@@ -338,6 +352,19 @@ struct BoundaryPortsSection: View {
     }
 
     // MARK: Text
+
+    /// What the row of a port offers besides closing it.
+    enum Offer: CaseIterable { case copy, browser, preview }
+
+    nonisolated static func offers(_ port: PortRow, on host: HostID) -> [Offer] {
+        port.kind == .forward && !host.isRemote ? Offer.allCases : []
+    }
+
+    /// Where a forward is open: its address on this Mac, or the server it is open on.
+    nonisolated static func place(_ port: PortRow, on host: HostID) -> String {
+        guard host.isRemote else { return shortAddress(port) }
+        return CopyTemplate.fill(DesignCopy.Ports.onServer, ["host": host.displayName, "port": String(port.hostPort)])
+    }
 
     /// The forwards first by port, the preview proxy next, the sign-in callbacks last.
     nonisolated static func order(_ ports: [PortRow]) -> [PortRow] {
