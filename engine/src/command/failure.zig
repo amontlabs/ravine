@@ -134,6 +134,14 @@ pub const RecipeFailure = enum {
     recipe_unstated_downloads,
     recipe_resolve_failed,
     recipe_not_approved,
+    /// GitHub said that a nixpkgs commit of a lock is not on the branch recipes are built from.
+    recipe_branch_unverified,
+    /// GitHub could not be asked whether they are.
+    recipe_branch_unasked,
+    /// Neither this machine nor the server can ask where the commits of a lock are from.
+    recipe_server_outdated,
+    /// A lock builds with a version of Nix that Ravine does not know to hold a commit to its hash.
+    recipe_nix_untrusted,
 
     fn exit(r: RecipeFailure) Exit {
         return switch (r) {
@@ -159,6 +167,9 @@ pub const RecipeFailure = enum {
             .recipe_ambiguous_asset,
             .recipe_unstated_downloads,
             .recipe_not_approved,
+            .recipe_branch_unverified,
+            .recipe_nix_untrusted,
+            .recipe_server_outdated,
             => .refused,
             .recipe_source_unreadable,
             .recipe_io_failed,
@@ -169,6 +180,7 @@ pub const RecipeFailure = enum {
             .recipe_not_stamped_kept,
             .recipe_host_setup_failed,
             .recipe_resolve_failed,
+            .recipe_branch_unasked,
             => .failed,
         };
     }
@@ -185,7 +197,7 @@ pub const RecipeFailure = enum {
             .recipe_io_failed => "Ravine could not read or write the recipe files or the computer's disk.",
             .recipe_transfer_invalid => "The recipe transfer on standard input is incomplete or invalid.",
             .recipe_transfer_failed => "The recipe and lock could not be sent over SSH.",
-            .recipe_base_missing => "The prepared base disk is missing. Prepare the host's base disk or give --base-disk.",
+            .recipe_base_missing => "Ravine's Linux image is not on this machine yet, and a recipe is checked and built in a computer made from it. It comes with the first computer: run ravine computers setup <name> limited, then this command again. One that is elsewhere on this machine is named with --base-disk.",
             .recipe_build_failed => "The recipe build computer could not start or its build failed.",
             .recipe_build_timed_out => "The recipe build computer did not power off before the build deadline.",
             .recipe_disk_refused => "The recipe build did not leave a usable disk.",
@@ -206,6 +218,10 @@ pub const RecipeFailure = enum {
             .recipe_unstated_downloads => "A nixpkgs package is not prebuilt and needs downloads or compilation Nix does not state up front.",
             .recipe_resolve_failed => "Ravine could not resolve the recipe's packages in the isolated computer.",
             .recipe_not_approved => "The recipe plan was not approved: nothing was saved. Pass --yes to approve without a prompt.",
+            .recipe_branch_unverified => "The recipe's lock names a nixpkgs commit that is not on nixpkgs-unstable, where recipes take their packages from: it may be anyone's. Nothing was saved or built. Let Ravine make the lock: ravine recipe remove <name> if the recipe is registered, then ravine recipe add <name> <file.toml> without --lock.",
+            .recipe_branch_unasked => "This needs the internet, and GitHub did not answer: Ravine asks it whether the nixpkgs commits in the recipe's lock are nixpkgs's own. Nothing was saved or built. Check your connection, then run the same command again.",
+            .recipe_server_outdated => "Nothing was sent. The recipe's lock was saved before Ravine checked where the packages of one come from. Checking it takes Ravine's Linux image, which is not on this machine, or a server whose Ravine checks it by itself, and that server's is too old to: update it, then run the command again.",
+            .recipe_nix_untrusted => "The recipe's lock builds with a version of Nix that Ravine does not trust to check what it downloads: what it builds may be anyone's. Nothing was saved or built. Let Ravine make the lock: ravine recipe update <name> for a registered recipe, ravine recipe add without --lock for a new one.",
         };
     }
 };
@@ -215,7 +231,7 @@ pub fn saidOnServer(f: Failure) bool {
     return switch (f) {
         .recipe => |r| switch (r) {
             .recipe_host_setup_refused, .recipe_host_setup_failed => true,
-            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved => false,
+            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved, .recipe_branch_unverified, .recipe_branch_unasked, .recipe_nix_untrusted, .recipe_server_outdated => false,
         },
         .refused, .in_the_way, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .usage, .secret_value_empty, .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on, .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed, .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => false,
     };

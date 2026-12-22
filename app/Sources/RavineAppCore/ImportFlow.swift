@@ -159,10 +159,13 @@ public struct ImportReport: Hashable, Sendable {
     public let outcome: Outcome
     public let spec: ImportSpec
     public let summary: ImportSummary?
+    /// Git ignores the folder that was copied.
+    public let ignoredFolder: Bool
 
     public init(_ e: FilesImported) {
         spec = e.spec
         summary = e.summary
+        ignoredFolder = e.ignoredFolder
         switch e.outcome {
         case .done: outcome = .inPlace
         case .failed(.outcomeUnknown): outcome = .unknown

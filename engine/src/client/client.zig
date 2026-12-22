@@ -1634,6 +1634,12 @@ pub const Update = union(enum) {
     resynced,
 };
 
+/// Extracts the payload pointer of `event` when its active tag is `name`, or null otherwise.
+pub fn eventCase(comptime name: []const u8, event: *const api.Event) ?*const @FieldType(api.Event, name) {
+    if (!std.mem.eql(u8, @tagName(api.tagOf(api.Event, event)), name)) return null;
+    return api.constCaseOf(api.Event, name, event);
+}
+
 /// A client that follows the engine. What it shows is the core's follower: the state the
 /// engine had at one event number, never part of an input.
 pub const Follower = struct {

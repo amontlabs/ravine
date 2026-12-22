@@ -31,6 +31,8 @@ const script_end = "RAVINE_RESOLVE_END";
 /// alone, which the base system always has.
 const resolver = @embedFile("resolve.py");
 const resolver_end = "RAVINE_PY_END";
+/// Where GitHub is asked whether a commit is on a branch.
+const github_api = "api.github.com";
 
 pub const Mode = enum {
     /// `recipe add`: keep unchanged lines from `previous` if present; resolve new/changed lines.
@@ -658,43 +660,9 @@ pub fn writeResolveScript(
     scope: Scope,
     nix_version: []const u8,
 ) Writer.Error!void {
-    try w.print(
-        \\#!/bin/sh
-        \\# Made by Ravine to resolve a recipe inside an isolated, secret-free blank computer.
-        \\set -eu
-        \\umask 022
-        \\export HOME=/root USER=root LC_ALL=C
-        \\
-        \\dir={[dir]s}
-        \\stage='start'
-        \\log="$dir/resolve.log"
-        \\say() {{ printf 'ravine-resolve: %s\n' "$*"; }}
-        \\finish() {{
-        \\  status=$?
-        \\  trap - EXIT
-        \\  if [ "$status" -ne 0 ]; then
-        \\    say "failed at stage $stage (exit $status)"
-        \\  fi
-        \\  sync
-        \\  systemctl poweroff || poweroff || true
-        \\  exit "$status"
-        \\}}
-        \\trap finish EXIT
-        \\
-        \\[ "$(id -u)" -eq 0 ] || {{ say "this runs as root"; exit 1; }}
-        \\mkdir -p "$dir"
-        \\cd "$dir"
-        \\rm -f "$dir/resolved.json" "$log"
-        \\exec >>"$log" 2>&1
-        \\
-    , .{ .dir = nix.guest_dir });
+    try writeScriptStart(w);
     try nix.writeNixInstall(w, nix_version);
-    try w.print(
-        \\stage='request'
-        \\cat > "$dir/request.json" <<'{[end]s}'
-        \\
-    , .{ .end = script_end });
-
+    try writeRequestStart(w);
     // Emit the resolve request as canonical JSON so Python never interpolates shell strings.
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -745,6 +713,54 @@ pub fn writeResolveScript(
     }
     try jw.endArray();
     try jw.endObject();
+    try writeRun(w);
+}
+
+/// Writes what each script of a resolve computer begins with: where it writes, and how it ends.
+fn writeScriptStart(w: *Writer) Writer.Error!void {
+    try w.print(
+        \\#!/bin/sh
+        \\# Made by Ravine to resolve a recipe inside an isolated, secret-free blank computer.
+        \\set -eu
+        \\umask 022
+        \\export HOME=/root USER=root LC_ALL=C
+        \\
+        \\dir={[dir]s}
+        \\stage='start'
+        \\log="$dir/resolve.log"
+        \\say() {{ printf 'ravine-resolve: %s\n' "$*"; }}
+        \\finish() {{
+        \\  status=$?
+        \\  trap - EXIT
+        \\  if [ "$status" -ne 0 ]; then
+        \\    say "failed at stage $stage (exit $status)"
+        \\  fi
+        \\  sync
+        \\  systemctl poweroff || poweroff || true
+        \\  exit "$status"
+        \\}}
+        \\trap finish EXIT
+        \\
+        \\[ "$(id -u)" -eq 0 ] || {{ say "this runs as root"; exit 1; }}
+        \\mkdir -p "$dir"
+        \\cd "$dir"
+        \\rm -f "$dir/resolved.json" "$log"
+        \\exec >>"$log" 2>&1
+        \\
+    , .{ .dir = nix.guest_dir });
+}
+
+/// Writes the start of the request the resolver reads; its JSON follows, then `writeRun`.
+fn writeRequestStart(w: *Writer) Writer.Error!void {
+    try w.print(
+        \\stage='request'
+        \\cat > "$dir/request.json" <<'{[end]s}'
+        \\
+    , .{ .end = script_end });
+}
+
+/// Ends the request, and runs the resolver on it.
+fn writeRun(w: *Writer) Writer.Error!void {
     try w.print("\n{s}\n", .{script_end});
 
     try w.print(
@@ -755,6 +771,45 @@ pub fn writeResolveScript(
         \\{[resolver]s}{[end]s}
         \\
     , .{ .end = resolver_end, .resolver = resolver });
+}
+
+/// Writes the script that asks only whether `commits` are on `nix.nixpkgs_branch`. It needs no Nix,
+/// so none is installed.
+fn writeCheckScript(w: *Writer, commits: []const nix.NixpkgsCommit) Writer.Error!void {
+    try writeScriptStart(w);
+    try w.print(
+        \\
+        \\stage='network'
+        \\i=0
+        \\while [ "$i" -lt 60 ] && ! getent ahosts {[host]s} >/dev/null 2>&1; do
+        \\  i=$((i + 1))
+        \\  sleep 0.5
+        \\done
+        \\# A server that goes silent is given up, and the resolver says so.
+        \\printf 'connect-timeout = 20\nmax-time = 60\n' > "$HOME/.curlrc"
+        \\nix=''
+        \\
+    , .{ .host = github_api });
+    try writeRequestStart(w);
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("branch");
+    try jw.write(nix.nixpkgs_branch);
+    try jw.objectField("check");
+    try jw.beginArray();
+    for (commits) |*commit| try jw.write(@as([]const u8, &commit.rev));
+    try jw.endArray();
+    try jw.endObject();
+    try writeRun(w);
+}
+
+pub fn checkScriptAlloc(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit) error{OutOfMemory}![]u8 {
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    writeCheckScript(&aw.writer, commits) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return aw.toOwnedSlice();
 }
 
 pub fn resolveScriptAlloc(
@@ -810,6 +865,8 @@ fn tryInstantResolve(
 ) Error!?nix.OwnedResolved {
     const prev = previous orelse return null;
     if (prev.nixpkgs.len == 0) return null;
+    // A lock no build may use is made anew.
+    if (!nix.holdsCommits(prev.nix_version)) return null;
     // An update of the whole recipe moves the lock to the newest nixpkgs commit, whatever its
     // packages: only the resolve computer finds which one that is.
     switch (scope) {
@@ -837,8 +894,8 @@ fn tryInstantResolve(
     return .{ .arena = arena_state, .value = resolved };
 }
 
-/// Runs the isolated resolve VM using `cfg`, reads `/var/lib/ravine/recipe/resolved.json` from
-/// its ext4 disk, validates & merges with `previous`, and removes the temporary resolve disk.
+/// Resolves `recipe` in a computer of its own, and validates and merges what it says with
+/// `previous`.
 pub fn resolveInVm(
     gpa: std.mem.Allocator,
     cfg: *const builder.Config,
@@ -850,11 +907,73 @@ pub fn resolveInVm(
 ) Error!nix.OwnedResolved {
     report.* = .{};
     if (try tryInstantResolve(gpa, recipe, previous, mode, scope)) |instant| return instant;
-    const s = cfg.s;
     const hosts = nix.resolveHosts(recipe) catch {
         report.setDetail(too_many_hosts);
         return error.TooManyBuildHosts;
     };
+    const script = try resolveScriptAlloc(gpa, recipe, previous, mode, scope, nix.default_nix_version);
+    defer gpa.free(script);
+    const raw_json = try runInVm(gpa, cfg, script, hosts.slice(), report);
+    defer gpa.free(raw_json);
+    return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
+}
+
+/// Asks, in a computer of its own that reaches GitHub alone, whether each of `commits` is on
+/// `nix.nixpkgs_branch`, as a resolve asks of a commit a recipe names. Returns when all are.
+/// `BranchUnverified` is GitHub's word that one is not; any other error leaves it unanswered, and
+/// none of the commits may be used then either.
+pub fn checkCommits(gpa: std.mem.Allocator, cfg: *const builder.Config, commits: []const nix.NixpkgsCommit, report: *Report) Error!void {
+    report.* = .{};
+    const script = try checkScriptAlloc(gpa, commits);
+    defer gpa.free(script);
+    const raw_json = try runInVm(gpa, cfg, script, &.{github_api}, report);
+    defer gpa.free(raw_json);
+    return readChecked(gpa, commits, raw_json, report);
+}
+
+/// What the resolve computer writes when it was asked about commits alone.
+const CheckOutput = struct {
+    checked_commits: []const struct {
+        rev: []const u8,
+        on_branch: bool = false,
+        /// Why whether it is on the branch could not be told; empty when it was.
+        detail: []const u8 = "",
+    },
+};
+
+/// Holds the untrusted `raw_json` to `commits`: each is there, and said to be on the branch.
+pub fn readChecked(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit, raw_json: []const u8, report: *Report) Error!void {
+    const parsed = std.json.parseFromSlice(CheckOutput, gpa, raw_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            report.setDetail("resolve computer wrote malformed JSON");
+            return error.ResolveFailed;
+        },
+    };
+    defer parsed.deinit();
+    for (commits) |*commit| {
+        const rev = &commit.rev;
+        const answer = for (parsed.value.checked_commits) |c| {
+            if (std.mem.eql(u8, c.rev, rev)) break c;
+        } else {
+            report.setDetailFmt("nixpkgs commit {s} was not checked", .{rev});
+            return error.DownloadFailed;
+        };
+        if (answer.on_branch) continue;
+        if (answer.detail.len == 0) {
+            report.setDetailFmt("nixpkgs commit {s} is not on branch {s}", .{ rev, nix.nixpkgs_branch });
+            return error.BranchUnverified;
+        }
+        report.setDetailFmt("nixpkgs commit {s} could not be checked: {s}", .{ rev, answer.detail });
+        return error.DownloadFailed;
+    }
+}
+
+/// Runs `script` in a computer of its own that reaches `hosts` alone, using `cfg`, and reads the
+/// `/var/lib/ravine/recipe/resolved.json` it leaves on its ext4 disk, in memory the caller frees.
+/// The disk is removed.
+fn runInVm(gpa: std.mem.Allocator, cfg: *const builder.Config, script: []const u8, hosts: []const []const u8, report: *Report) Error![]u8 {
+    const s = cfg.s;
 
     var base_buf: sys.PathBuf = undefined;
     const base = sys.pathZ(&base_buf, "{s}", .{cfg.base_disk_path}) catch return error.IoFailed;
@@ -895,9 +1014,6 @@ pub fn resolveInVm(
         error.WriteFailed => {},
     };
 
-    const script = try resolveScriptAlloc(gpa, recipe, previous, mode, scope, nix.default_nix_version);
-    defer gpa.free(script);
-
     var script_name_buf: [72]u8 = undefined;
     const script_leaf = std.fmt.bufPrint(&script_name_buf, "{s}.sh", .{run_name}) catch return error.IoFailed;
     s.writeFileAtomic(resolve_dir, script_leaf, script) catch return error.IoFailed;
@@ -918,7 +1034,7 @@ pub fn resolveInVm(
         .disk_path = disk_path,
         .script = script,
         .script_path = script_path,
-        .allow_hosts = hosts.slice(),
+        .allow_hosts = hosts,
         .arch = Arch.native,
         .content_hash = &zero_hash,
         .cpus = cfg.build_cpus,
@@ -943,7 +1059,7 @@ pub fn resolveInVm(
         else => return error.IoFailed,
     };
 
-    const raw_json = readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
+    return readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {
             readGuestLogTail(gpa, s, disk_path, log_path, report);
@@ -951,9 +1067,6 @@ pub fn resolveInVm(
             return error.ResolveFailed;
         },
     };
-    defer gpa.free(raw_json);
-
-    return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
 }
 
 const run_lock_suffix = ".lock";

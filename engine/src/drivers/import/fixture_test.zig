@@ -105,6 +105,15 @@ pub const Tmp = struct {
     }
 };
 
+/// A folder laid out as Git lays out a Git directory: `HEAD`, `objects` and `refs`.
+pub fn makeGitDir(tmp: *Tmp, rel: []const u8) !void {
+    const a = tmp.arena.allocator();
+    _ = try tmp.mkdir(rel);
+    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/HEAD", .{rel}), "ref: refs/heads/main\n");
+    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/objects", .{rel}));
+    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/refs", .{rel}));
+}
+
 /// Says that a test's folder could not be removed: it is left behind, and the test goes on.
 fn leftBehind(path: []const u8, err: anyerror) void {
     std.debug.print("{s} was not removed: {s}\n", .{ path, @errorName(err) });
