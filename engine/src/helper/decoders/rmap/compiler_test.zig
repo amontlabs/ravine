@@ -1130,3 +1130,34 @@ test "the words of a refused map quote no more than a word of it, and nothing a 
         }
     }
 }
+
+/// What a map writes of `doc`, fed in pieces of `size` bytes.
+fn readInPieces(p: *const program.Program, side: @import("../facts.zig").Side, framing: program.Framing, doc: []const u8, size: usize, out: *std.ArrayList(u8)) !void {
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var log: lockstep.Log = .{ .gpa = gpa };
+    defer log.deinit();
+    try b.init(p, side, framing, &log);
+    var at: usize = 0;
+    while (at < doc.len) : (at += size) b.plain(doc[at..@min(at + size, doc.len)]);
+    b.finish();
+    out.clearRetainingCapacity();
+    try out.appendSlice(gpa, log.out.items);
+}
+
+test "a path in parentheses with its condition is read as README.md says" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc counter n
+        \\  on string tools.type if (under tools.type) and not (under (a|b).c) { if last { add n 1 } }
+        \\  on document end { account messages n }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readInPieces(p, .request, .json, "{\"tools\":[{\"type\":\"x\"}]}", 100, &out);
+    try testing.expectEqualStrings("program.messages=1\n", out.items);
+}

@@ -504,12 +504,14 @@ const Parser = struct {
 
     // Patterns.
 
-    /// The text of a pattern: the tokens that follow each other with no space between.
     const pattern_want = "a path of keys, such as model, tools.*.type or (input|messages).*";
 
+    /// The text of a pattern: the tokens that follow each other with no space between, up to a
+    /// `)` that closes no `(` of its own, which ends the condition the pattern is in.
     fn patternText(ps: *Parser, buf: []u8) Error![]const u8 {
         var n: usize = 0;
         var first = true;
+        var open: usize = 0;
         while (true) {
             const ok = switch (ps.tok.kind) {
                 .word => true,
@@ -517,6 +519,11 @@ const Parser = struct {
                 .str, .eof => false,
             };
             if (!ok or (!first and ps.tok.space_before)) break;
+            if (ps.isPunct('(')) open += 1;
+            if (ps.isPunct(')')) {
+                if (open == 0) break;
+                open -= 1;
+            }
             if (n + ps.tok.text.len > buf.len) return ps.failHere(error.Syntax, std.fmt.comptimePrint("a path of keys, {d} bytes at most", .{pattern_max}));
             @memcpy(buf[n..][0..ps.tok.text.len], ps.tok.text);
             n += ps.tok.text.len;
