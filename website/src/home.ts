@@ -15,6 +15,8 @@ export const VIDEO_ORDER = FILM_ORDER;
 const SPEEDS = [1, 1.25, 1.5, 2] as const;
 const STORAGE_SPEED = 'ravine-trilogy-speed';
 const STORAGE_CC = 'ravine-trilogy-cc';
+/** How long Play waits for a film's drawing code before the film plays as scenes in words. */
+const FILM_WAIT_MS = 15_000;
 
 type FullscreenDocument = Document & {
   webkitFullscreenEnabled?: boolean;
@@ -166,6 +168,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let startingFromIdle = false;
   let fallbackClock = false;
   let audioUnavailable = false;
+  // The chosen film's drawing code is on its way: the stage keeps that film's still picture, and Play waits.
+  let filmPending = false;
+  let startHeld = false;
+  let holdTimer = 0;
+  let selection = 0;
 
   // Monotonic jitter-free 60/120fps visual clock softly slewed to fresh audio ticks
   const clock = new PlaybackClock();
@@ -218,6 +225,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   if (fsBtn && !fsSupported) fsBtn.hidden = true;
 
   const duration = () => activeModule.timeline.totalDuration;
+
+  /** Draws the film at `t`, unless its still picture is standing in until its code arrives. */
+  const drawAt = (t: number) => {
+    if (!filmPending) engine.renderAt(t, liveMotionT(t));
+  };
 
   const syncScrubActive = () => {
     const active = scrubHovered || scrubFocused || scrubbing;
@@ -392,7 +404,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const updateSubtitle = (t: number) => {
     if (!subtitleEl) return;
-    if (!captionsOn || state === 'idle' || state === 'ended' || startingFromIdle) {
+    if (!captionsOn || state === 'idle' || state === 'ended' || startingFromIdle || startHeld) {
       hideSubtitle();
       return;
     }
@@ -614,7 +626,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     stopLoop();
     const total = duration();
     syncAnchor(total);
-    engine.renderAt(total, liveMotionT(total));
+    drawAt(total);
     setState('ended');
     updateChrome(total);
   };
@@ -622,6 +634,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const tick = (now: number) => {
     rafId = 0;
     if (destroyed || suspended) return;
+    // Only the idle poster moves while the film's code is pending.
+    if (filmPending && (scrubbing || state !== 'idle')) return;
 
     if (scrubbing && scrubDragged) {
       const dtSec = Number.isNaN(lastScrubPerf) ? 1 / 60 : Math.min(0.05, Math.max(0, (now - lastScrubPerf) / 1000));
@@ -734,7 +748,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const ensureLoop = () => {
-    if (destroyed || suspended || rafId) return;
+    if (destroyed || suspended || rafId || startHeld) return;
     if (
       state === 'playing' ||
       (scrubbing && scrubDragged) ||
@@ -780,7 +794,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const shouldMorph =
       animate && !reducedMotion && engine.hasCanvasStage() && (fromIdleOrEnded || Math.abs(target - visualTime) >= 0.08);
     startingFromIdle = false;
-    setBuffering(false);
+    if (!startHeld) setBuffering(false);
     engine.clearLaunchContinuity();
     if (fromIdleOrEnded) {
       lastAmbientPerf = performance.now();
@@ -799,16 +813,57 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (shouldMorph) {
       engine.seekSmooth(target, liveMotionT(target), 0.36);
     } else {
-      engine.renderAt(target, liveMotionT(target));
+      drawAt(target);
     }
     updateChrome(target);
     updateSubtitle(target);
     ensureLoop();
   };
 
+  const releaseHold = () => {
+    startHeld = false;
+    window.clearTimeout(holdTimer);
+    setBuffering(false);
+  };
+
+  /** Keeps the Play just asked for until the film's code arrives, or is given up on. */
+  const holdStart = () => {
+    if (startHeld) return;
+    if (state === 'idle' || state === 'ended') {
+      ambientOffset = 0;
+      deferredAudioSeek = null;
+      try {
+        audio.currentTime = 0;
+      } catch {
+        /* Seeking before metadata is optional. */
+      }
+      syncAnchor(0);
+    }
+    stopLoop();
+    startHeld = true;
+    setState('playing');
+    setBuffering(true);
+    hideSubtitle();
+    updateChrome(visualTime);
+    // A browser lets sound start only from a click. Playing the element inside this one, and pausing it before
+    // anything is heard, lets the play() that follows the code's arrival make sound.
+    if (!audioUnavailable) {
+      const unlock = audio.play?.();
+      audio.pause?.();
+      unlock?.catch?.(() => {});
+    }
+    holdTimer = window.setTimeout(filmGivenUp, FILM_WAIT_MS);
+  };
+
   const play = () => {
-    const fromIdle = state === 'idle';
-    const fromEnded = state === 'ended';
+    if (filmPending) holdStart();
+    else start(state);
+  };
+
+  /** Starts or resumes playback, `from` being how the stage stands. */
+  const start = (from: typeof state) => {
+    const fromIdle = from === 'idle';
+    const fromEnded = from === 'ended';
     const fromIdleOrEnded = fromIdle || fromEnded;
     if (fromIdleOrEnded) {
       ambientOffset = 0;
@@ -835,7 +890,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       setState('playing');
       if (fromIdle) engine.launchFromPoster(0, liveMotionT(0), launchDur);
       else if (fromEnded) engine.seekSmooth(0, liveMotionT(0), 0.4);
-      else engine.renderAt(visualTime, liveMotionT(visualTime));
+      else drawAt(visualTime);
       updateChrome(visualTime);
       updateSubtitle(visualTime);
       ensureLoop();
@@ -865,7 +920,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       setBuffering(true);
       lastAmbientPerf = performance.now();
     } else {
-      engine.renderAt(visualTime, liveMotionT(visualTime));
+      drawAt(visualTime);
       updateChrome(visualTime);
       updateSubtitle(visualTime);
     }
@@ -873,9 +928,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const attempt = audio.play?.();
     if (attempt && typeof attempt.catch === 'function') {
       attempt.catch(() => {
-        if (!destroyed && state === 'playing') {
+        if (!destroyed && state === 'playing' && !filmPending) {
           enterFallbackClock(false);
-          engine.renderAt(visualTime, liveMotionT(visualTime));
+          drawAt(visualTime);
           updateChrome(visualTime);
           updateSubtitle(visualTime);
           ensureLoop();
@@ -886,13 +941,15 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const pause = () => {
+    const wasHeld = startHeld;
+    if (wasHeld) releaseHold();
     audio.pause?.();
     if (state === 'playing') {
-      const t = canTrustAudioTime() ? audio.currentTime : visualTime;
+      const t = !wasHeld && canTrustAudioTime() ? audio.currentTime : visualTime;
       syncAnchor(t);
       lastAmbientPerf = performance.now();
       setState('paused');
-      engine.renderAt(t, liveMotionT(t));
+      drawAt(t);
       updateChrome(t);
       updateSubtitle(t);
     }
@@ -906,6 +963,47 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const togglePlay = () => {
     if (state === 'playing') pause();
     else play();
+  };
+
+  /** Starts a Play that waited for the film's code, or ends the film if its end was chosen meanwhile. */
+  const startWaited = (from: 'idle' | 'paused') => {
+    if (visualTime >= duration()) finishPlayback();
+    else start(from);
+  };
+
+  /** The film's code is here: its stage takes the still picture's place, and a held Play starts. */
+  const filmArrived = (fullMod: FilmModule) => {
+    if (activeModule === fullMod) return;
+    const held = startHeld;
+    if (held) releaseHold();
+    filmPending = false;
+    activeModule = fullMod;
+    // resume() loads it when the page comes back.
+    if (suspended) return;
+    const fromStart = held && !scrubbing && visualTime === 0;
+    const showPoster = state === 'idle' || fromStart;
+    engine.load(fullMod, state === 'idle' ? fullMod.previewTime : visualTime, {
+      showPoster,
+      motionT: showPoster ? idleClock(performance.now()) : liveMotionT(visualTime),
+    });
+    updateScale();
+    // A drag that is still going keeps the sound waiting; letting go of it plays.
+    if (held && !scrubbing) startWaited(fromStart ? 'idle' : 'paused');
+    else ensureLoop();
+  };
+
+  /** The film's code did not come: its scenes in words take the still picture's place. */
+  const filmGivenUp = () => {
+    if (!filmPending) return;
+    const held = startHeld;
+    if (held) releaseHold();
+    filmPending = false;
+    if (suspended) return;
+    if (held && !scrubbing) startWaited(visualTime === 0 ? 'idle' : 'paused');
+    else {
+      if (state !== 'idle') drawAt(visualTime);
+      ensureLoop();
+    }
   };
 
   const triggerCrossfade = () => {
@@ -948,6 +1046,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       }
     }
 
+    const seq = ++selection;
+    if (startHeld) releaseHold();
+    // A film without a stage of its own yet is one whose drawing code is still to be fetched.
+    filmPending = !mod.createStage;
     fallbackClock = false;
     audioUnavailable = false;
     syncMuteUi();
@@ -986,46 +1088,24 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     renderChapterControls(mod);
     renderTranscript(mod);
     if (!engine.hasCanvasStage()) triggerCrossfade();
-    const showPoster = !autoplay && Boolean(mod.poster || mod.createStage);
+    const showPoster = (!autoplay || filmPending) && Boolean(mod.poster || mod.createStage);
     const loadMotionT = showPoster ? idleClock(performance.now()) : 0;
     const transitionDur = initialized ? (autoplay ? 0.42 : 0.62) : 0;
-    if (mod.createStage || !engine.hasCanvasStage()) {
-      engine.load(mod, autoplay ? 0 : mod.previewTime, {
-        showPoster,
-        motionT: loadMotionT,
-        transitionDur,
-      });
-      updateScale();
-    }
-    if (!mod.createStage) {
-      void loadFilmModule(id)
-        .then((fullMod) => {
-          if (destroyed || current !== id || activeModule === fullMod) return;
-          activeModule = fullMod;
-          if (suspended) return;
-          const isIdle = state === 'idle';
-          const t = isIdle ? fullMod.previewTime : visualTime;
-          engine.load(fullMod, t, {
-            showPoster: isIdle,
-            motionT: isIdle ? idleClock(performance.now()) : liveMotionT(visualTime),
-            transitionDur: engine.hasCanvasStage() ? (isIdle ? 0.62 : 0.42) : 0,
-          });
-          updateScale();
-          ensureLoop();
-        })
-        .catch(() => {
-          // The chunk did not arrive. A canvas stage still holds the previous film, so this one's
-          // typographic scenes replace it.
-          if (destroyed || current !== id || !engine.hasCanvasStage()) return;
-          const isIdle = state === 'idle';
-          engine.load(mod, isIdle ? mod.previewTime : visualTime, {
-            showPoster: isIdle,
-            motionT: isIdle ? idleClock(performance.now()) : liveMotionT(visualTime),
-            transitionDur: 0,
-          });
-          updateScale();
-          ensureLoop();
-        });
+    engine.load(mod, autoplay && !filmPending ? 0 : mod.previewTime, {
+      showPoster,
+      motionT: loadMotionT,
+      transitionDur,
+    });
+    updateScale();
+    if (filmPending) {
+      void loadFilmModule(id).then(
+        (fullMod) => {
+          if (!destroyed && seq === selection) filmArrived(fullMod);
+        },
+        () => {
+          if (!destroyed && seq === selection) filmGivenUp();
+        },
+      );
     }
     initialized = true;
 
@@ -1097,7 +1177,14 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   audio.addEventListener('loadeddata', flushDeferredAudioSeek);
 
   audio.addEventListener('play', () => {
-    if (fallbackClock) return;
+    // The event arrives after the fact: an element paused again since then has nothing to report.
+    if (fallbackClock || audio.paused) return;
+    if (filmPending) {
+      // A media key or the system's controls started the sound during the wait: it waits like Play.
+      audio.pause?.();
+      play();
+      return;
+    }
     if (state !== 'playing') {
       syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
       setState('playing');
@@ -1106,7 +1193,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   audio.addEventListener('playing', () => {
-    if (fallbackClock) return;
+    if (fallbackClock || filmPending) return;
     const wasStarting = startingFromIdle;
     startingFromIdle = false;
     if (deferredAudioSeek !== null && audio.readyState >= 2) {
@@ -1119,7 +1206,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncAnchor(t);
     }
     if (state === 'playing') {
-      engine.renderAt(visualTime, liveMotionT(visualTime));
+      drawAt(visualTime);
       updateChrome(visualTime);
       updateSubtitle(visualTime);
     }
@@ -1128,7 +1215,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   audio.addEventListener('canplay', () => {
     if (fallbackClock) return;
     flushDeferredAudioSeek();
-    if (deferredAudioSeek === null && !audio.seeking) setBuffering(false);
+    if (deferredAudioSeek === null && !audio.seeking && !startHeld) setBuffering(false);
   });
 
   audio.addEventListener('waiting', () => {
@@ -1141,9 +1228,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('error', () => {
     if (destroyed) return;
-    if (state === 'playing') {
+    if (state === 'playing' && !filmPending) {
       enterFallbackClock(true);
-      engine.renderAt(visualTime, liveMotionT(visualTime));
+      drawAt(visualTime);
       updateChrome(visualTime);
       updateSubtitle(visualTime);
       ensureLoop();
@@ -1154,7 +1241,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   audio.addEventListener('pause', () => {
-    if (state === 'playing' && audio.paused && !scrubbing && !audio.ended && !fallbackClock) {
+    if (state === 'playing' && audio.paused && !scrubbing && !audio.ended && !fallbackClock && !filmPending) {
       syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
       lastAmbientPerf = performance.now();
       setState('paused');
@@ -1167,7 +1254,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   audio.addEventListener('ended', () => {
-    if (fallbackClock) return;
+    if (fallbackClock || filmPending) return;
     finishPlayback();
   });
 
@@ -1181,7 +1268,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
     syncAnchor(t);
     if (state !== 'idle') {
-      engine.renderAt(t, liveMotionT(t));
+      drawAt(t);
       updateChrome(t);
       updateSubtitle(t);
     }
@@ -1216,7 +1303,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const rate = SPEEDS[speedIndex];
     writeStoredString(STORAGE_SPEED, String(rate));
     syncSpeedUi();
-    if (state === 'playing') {
+    if (state === 'playing' && !startHeld) {
       syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
     }
   });
@@ -1417,7 +1504,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         if (Math.abs(visualTime - scrubDisplayT) > 0.12 && !reducedMotion && engine.hasCanvasStage()) {
           engine.seekSmooth(visualTime, liveMotionT(visualTime), 0.16);
         } else {
-          engine.renderAt(visualTime, liveMotionT(visualTime));
+          drawAt(visualTime);
         }
       }
       if (wasPlayingBeforeScrub) play();
@@ -1496,11 +1583,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   document.addEventListener('keydown', onDocKeyDown);
 
   for (const tab of tabs) {
-    const tabId = tab.dataset.videoTab as FilmId;
-    if (tabId === 'architecture') {
-      tab.addEventListener('pointerenter', () => prefetchFilm(tabId));
-      tab.addEventListener('focus', () => prefetchFilm(tabId));
-    }
+    tab.addEventListener('pointerenter', () => prefetchFilm(tab.dataset.videoTab as FilmId));
+    // From any tab the keyboard is one arrow from the Technical one.
+    tab.addEventListener('focus', () => prefetchFilm('architecture'));
     tab.addEventListener('click', () => {
       const id = tab.dataset.videoTab as FilmId;
       if (id in FILMS && id !== current) select(id, { autoplay: false });
@@ -1644,7 +1729,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       } else if (state === 'idle') {
         engine.renderIdle(idleClock(performance.now()));
       } else {
-        engine.renderAt(visualTime, liveMotionT(visualTime));
+        drawAt(visualTime);
       }
       if (state === 'paused') lastAmbientPerf = performance.now();
       ensureLoop();
@@ -1655,6 +1740,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       cancelPrefetch();
       stopLoop();
       clearFsQuiet();
+      if (startHeld) releaseHold();
       audio.pause?.();
       pendingAudioSeek = null;
       engine.destroy();

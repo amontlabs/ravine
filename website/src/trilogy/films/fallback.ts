@@ -1,6 +1,7 @@
 import type { SceneBuilder, SceneMeta, StageEngineApi } from '../types';
 
-// Typographic stand-in used only where no 2D canvas exists (a test runner); browsers draw the sculpture.
+// Typographic pictures of a film, for when its sculpture cannot be drawn: while its code is on the way or never
+// comes, and where there is no 2D canvas.
 export function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
   host.innerHTML = `
     <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">

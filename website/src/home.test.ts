@@ -487,3 +487,320 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 });
+
+// A film's drawing code arrives over the network. These hold it back, so the wait can be looked at.
+describe('a walkthrough whose drawing code has not arrived', () => {
+  type Code = { arrive(): void; fail(): void; requests: number };
+
+  /** A fresh home page whose canvas stages only record which film they draw, and whose Technical code waits. */
+  const open = async (search = '') => {
+    vi.resetModules();
+    let arrive!: () => void;
+    let fail!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      arrive = resolve;
+      fail = () => reject(new Error('chunk gone'));
+    });
+    gate.catch(() => {});
+    const code: Code = { arrive: () => arrive(), fail: () => fail(), requests: 0 };
+    const stageOf = (film: string) => (container: HTMLElement) => {
+      const canvas = document.createElement('canvas');
+      canvas.dataset.film = film;
+      container.replaceChildren(canvas);
+      return {
+        ready: Promise.resolve(),
+        renderAt: () => {},
+        renderPoster: () => {},
+        launchFromPoster: () => {},
+        seekTo: () => {},
+        swapSculpture: (next: { film: string }) => {
+          canvas.dataset.film = next.film;
+        },
+        setTheme: () => {},
+        setReducedMotion: () => {},
+        setViewScale: () => {},
+        dispose: () => canvas.remove(),
+      };
+    };
+    vi.doMock('./trilogy/sculpture/overview', () => ({
+      createOverviewStage: stageOf('overview'),
+      createOverviewSculpture: () => ({ film: 'overview' }),
+    }));
+    vi.doMock('./trilogy/sculpture/architecture', async () => {
+      code.requests++;
+      await gate;
+      return { createArchitectureStage: stageOf('architecture'), createArchitectureSculpture: () => ({ film: 'architecture' }) };
+    });
+    const fresh = await import('./home');
+    window.history.replaceState(null, '', `/${search}`);
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const audio = document.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    // Sound as a browser gives it: play() and pause() flip `paused` at once and report it in a later task.
+    const sound = { paused: true, plays: 0, events: [] as string[] };
+    const play = vi.spyOn(audio, 'play').mockImplementation(() => {
+      sound.paused = false;
+      sound.plays++;
+      sound.events.push('play');
+      return Promise.resolve();
+    });
+    vi.spyOn(audio, 'pause').mockImplementation(() => {
+      if (sound.paused) return;
+      sound.paused = true;
+      sound.events.push('pause');
+    });
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => sound.paused });
+    const controller = fresh.mountStage(document.body)!;
+    const q = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+    const stage = q('[data-video-stage]');
+    return {
+      controller,
+      audio,
+      play,
+      sound,
+      code,
+      q,
+      stage,
+      deliver: () => sound.events.splice(0).forEach((name) => audio.dispatchEvent(new Event(name))),
+      drawn: () => document.querySelector<HTMLCanvasElement>('.st-canvas-layer canvas')?.dataset.film ?? null,
+      shown: () => [...document.querySelectorAll<HTMLElement>('.st-scene-layer.is-active')].map((el) => el.dataset.scene),
+      settle: () => vi.dynamicImportSettled(),
+    };
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.doUnmock('./trilogy/sculpture/overview');
+    vi.doUnmock('./trilogy/sculpture/architecture');
+  });
+
+  it('shows the chosen film\'s own still picture, not the film before it', async () => {
+    const t = await open();
+    expect(t.drawn()).toBe('overview');
+    t.q('#tab-architecture').click();
+    expect(t.drawn()).toBeNull();
+    expect(t.shown()).toEqual(['poster']);
+    expect(t.q('.st-scene-layer[data-scene="poster"]').textContent).toContain('Technical overview');
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('architecture');
+    expect(t.stage.classList.contains('is-idle')).toBe(true);
+    expect(t.play).not.toHaveBeenCalled();
+    t.controller.destroy();
+  });
+
+  it('keeps the sound waiting after Play, then starts picture and sound together', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    // The element is played inside the click, which lets a browser start it later, and is silent at once.
+    expect(t.play).toHaveBeenCalledTimes(1);
+    expect(t.sound.paused).toBe(true);
+    t.deliver();
+    expect(t.stage.classList.contains('is-playing')).toBe(true);
+    expect(t.stage.classList.contains('is-buffering')).toBe(true);
+    expect(t.shown()).toEqual(['poster']);
+    expect(t.q('[data-stage-subtitle]').classList.contains('is-visible')).toBe(false);
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('architecture');
+    expect(t.sound.paused).toBe(false);
+    expect(t.stage.classList.contains('is-playing')).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('waits the same way when the end card moves on to the Technical overview', async () => {
+    const t = await open();
+    t.q('[data-video-play]').click();
+    t.sound.paused = true;
+    t.audio.dispatchEvent(new Event('ended'));
+    t.sound.events.length = 0;
+    t.q('[data-video-next]').click();
+    t.deliver();
+    expect(t.controller.active()).toBe('architecture');
+    expect(t.drawn()).toBeNull();
+    expect(t.sound.paused).toBe(true);
+    expect(t.stage.classList.contains('is-playing')).toBe(true);
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('architecture');
+    expect(t.sound.paused).toBe(false);
+    t.controller.destroy();
+  });
+
+  it('keeps the still picture through a seek, and starts from the chosen place', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    t.controller.seek(100);
+    t.deliver();
+    expect(t.shown()).toEqual(['poster']);
+    expect(t.sound.paused).toBe(true);
+    expect(t.stage.classList.contains('is-buffering')).toBe(true);
+    t.code.arrive();
+    await t.settle();
+    expect(t.sound.paused).toBe(false);
+    expect(t.q('[data-stage-scrub]').getAttribute('aria-valuenow')).toBe('100');
+    t.controller.destroy();
+  });
+
+  it('ends the film when the end was chosen during the wait', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    t.controller.seek(10_000);
+    t.deliver();
+    t.code.arrive();
+    await t.settle();
+    expect(t.stage.classList.contains('is-ended')).toBe(true);
+    expect(t.sound.paused).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('starts nothing when Pause was pressed during the wait', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    t.q('[data-stage-toggle]').click();
+    t.deliver();
+    expect(t.stage.classList.contains('is-paused')).toBe(true);
+    expect(t.stage.classList.contains('is-buffering')).toBe(false);
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('architecture');
+    expect(t.stage.classList.contains('is-paused')).toBe(true);
+    expect(t.sound.paused).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('starts nothing for a film the visitor has left', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    t.q('#tab-overview').click();
+    t.deliver();
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('overview');
+    expect(t.sound.paused).toBe(true);
+    expect(t.stage.classList.contains('is-idle')).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('plays the scenes in words with the sound when the code cannot be had', async () => {
+    const t = await open('?watch=architecture');
+    t.q('[data-video-play]').click();
+    t.deliver();
+    t.code.fail();
+    await t.settle();
+    await vi.waitFor(() => expect(t.shown()).toEqual(['proofs']));
+    expect(t.sound.paused).toBe(false);
+    expect(t.stage.classList.contains('is-playing')).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('stops waiting for code that never answers, and takes it if it comes after all', async () => {
+    const t = await open('?watch=architecture');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    t.q('[data-video-play]').click();
+    t.deliver();
+    vi.advanceTimersByTime(14_000);
+    expect(t.sound.paused).toBe(true);
+    vi.advanceTimersByTime(2_000);
+    expect(t.shown()).toEqual(['proofs']);
+    expect(t.sound.paused).toBe(false);
+    vi.useRealTimers();
+    t.code.arrive();
+    await t.settle();
+    expect(t.drawn()).toBe('architecture');
+    expect(t.stage.classList.contains('is-playing')).toBe(true);
+    t.controller.destroy();
+  });
+
+  it('fetches the code as soon as the keyboard reaches the walkthrough tabs', async () => {
+    const t = await open();
+    expect(t.code.requests).toBe(0);
+    t.q('#tab-overview').focus();
+    await vi.waitFor(() => expect(t.code.requests).toBe(1));
+    t.controller.destroy();
+  });
+
+  it('over random visits, never draws another film and never sounds before the chosen film is drawn', async () => {
+    for (let seed = 1; seed <= 120; seed++) {
+      let state = seed * 2654435761;
+      const random = (n: number) => {
+        state = (Math.imul(state ^ (state >>> 15), 2246822507) + 0x6d2b79f5) >>> 0;
+        return state % n;
+      };
+      const t = await open(random(2) ? '?watch=architecture' : '');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let answer: 'none' | 'arrived' | 'failed' = 'none';
+      // Whether the chosen film may show its scenes in words: its code failed, or Play waited out its deadline.
+      let inWords = false;
+      let chosen = t.controller.active();
+      const is = (name: string) => t.stage.classList.contains(`is-${name}`);
+      const waiting = () => chosen === 'architecture' && answer !== 'arrived' && !inWords;
+      const trace: string[] = [];
+      let away = false;
+      for (let step = 0; step < 40; step++) {
+        // A page parked behind the Workshop takes no click and no key.
+        const moves: Array<[string, () => void]> = away ? [['come back', () => { away = false; t.controller.resume(); }]] : [
+          ['tab overview', () => t.q('#tab-overview').click()],
+          ['tab architecture', () => t.q('#tab-architecture').click()],
+          ['toggle', () => t.q('[data-stage-toggle]').click()],
+          ['play', () => t.controller.play()],
+          ['pause', () => t.controller.pause()],
+          ['seek', () => t.controller.seek(random(300))],
+          ['chapter', () => {
+            const items = document.querySelectorAll<HTMLButtonElement>('.stage-chapter-item');
+            items[random(items.length)].click();
+          }],
+          ['media key', () => {
+            if (!t.sound.paused) return;
+            void t.audio.play();
+          }],
+          ['leave', () => { away = true; t.controller.suspend(); }],
+        ];
+        if (!away && is('playing') && !t.sound.paused) {
+          moves.push(['the end', () => {
+            t.sound.paused = true;
+            t.audio.dispatchEvent(new Event('ended'));
+          }]);
+        }
+        if (!away && is('ended')) {
+          moves.push(['next', () => t.q(chosen === 'overview' ? '[data-video-next]' : '[data-video-replay]').click()]);
+        }
+        if (answer === 'none') {
+          moves.push(['code arrives', () => { answer = 'arrived'; t.code.arrive(); }]);
+          moves.push(['code fails', () => { answer = 'failed'; t.code.fail(); }]);
+          moves.push(['deadline', () => {
+            if (waiting() && is('playing')) inWords = true;
+            vi.advanceTimersByTime(16_000);
+          }]);
+        }
+        const [name, move] = moves[random(moves.length)];
+        trace.push(name);
+        move();
+        if (t.controller.active() !== chosen) {
+          chosen = t.controller.active();
+          inWords = false;
+          // Loading another source pauses the element and drops what it had still to report.
+          t.sound.events.length = 0;
+        }
+        if (answer !== 'none') {
+          await t.settle();
+          await new Promise((done) => setImmediate(done));
+          if (answer === 'failed') inWords = chosen === 'architecture';
+        }
+        // A browser reports sound a moment later; sometimes the visitor is quicker.
+        if (name !== 'play' || random(2)) t.deliver();
+        if (t.sound.events.length) continue;
+        const where = `seed ${seed}: ${trace.join(', ')}`;
+        expect([chosen, null], where).toContain(t.drawn());
+        if (waiting()) {
+          expect(t.drawn(), where).toBeNull();
+          expect(t.shown(), where).toEqual(['poster']);
+          expect(t.sound.paused, where).toBe(true);
+        } else {
+          expect(t.sound.paused, where).toBe(!is('playing'));
+        }
+      }
+      t.controller.destroy();
+      vi.useRealTimers();
+    }
+  }, 60_000);
+});
