@@ -6876,6 +6876,168 @@ fn silences(e: *Engine) !usize {
     return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
 }
 
+/// A helper's end of one link to the record's socket, sending for one source of one computer, the
+/// engine on a simulated machine.
+const TestLink = struct {
+    fd: sys.Fd,
+    computer: u64,
+    origin: recorder.counts.Origin,
+
+    fn open(e: *Engine, path: [:0]const u8, computer: u64, origin: recorder.counts.Origin) !TestLink {
+        const l: TestLink = .{ .fd = try socket.connect(path), .computer = computer, .origin = origin };
+        errdefer socket.close(l.fd);
+        try socket.setNonBlocking(l.fd);
+        try turn(e);
+        return l;
+    }
+
+    /// One turn of the engine's loop, for the record's links.
+    fn turn(e: *Engine) !void {
+        var fds: [record_server.conns_max + 1]socket.PollFd = undefined;
+        const n = e.records.fillPoll(&fds);
+        _ = try socket.pollMany(fds[0..n], 0);
+        e.records.onPoll(fds[0..n], e.now_ns);
+    }
+
+    /// Sends `f`, has the engine take it, and returns what it answers: null for nothing.
+    fn send(l: *const TestLink, e: *Engine, f: recorder.counts.Frame) !?recorder.counts.Reply {
+        var buf: [512]u8 = undefined;
+        const body = try recorder.counts.encode(buf[record_server.envelope_size..], f);
+        std.mem.writeInt(u32, buf[0..4], @intCast(8 + 2 + body.len), .little);
+        std.mem.writeInt(u64, buf[4..12], l.computer, .little);
+        buf[12] = switch (l.origin) {
+            .outside_fact => 0,
+            .inside_report => 1,
+        };
+        buf[13] = switch (l.origin) {
+            .outside_fact => |who| @backingInt(who),
+            .inside_report => |who| @backingInt(who),
+        };
+        const all = buf[0 .. record_server.envelope_size + body.len];
+        try std.testing.expectEqual(all.len, try socket.sendSome(l.fd, all));
+        try turn(e);
+        return l.take();
+    }
+
+    /// The next answer; null when none waits. `LinkClosed` when the engine closed the link.
+    fn take(l: *const TestLink) !?recorder.counts.Reply {
+        var got: [record_server.reply_size]u8 = undefined;
+        const n = try socket.recvSome(l.fd, &got) orelse return null;
+        if (n == 0) return error.LinkClosed;
+        try std.testing.expectEqual(got.len, n);
+        const a = std.mem.readInt(u64, got[15..23], .little);
+        const b = std.mem.readInt(u64, got[23..31], .little);
+        const d = std.mem.readInt(u64, got[31..39], .little);
+        return .{ .origin = l.origin, .what = switch (got[14]) {
+            1 => .{ .welcome = .{ .count = a, .last_held = b, .process = d } },
+            2 => .{ .ack = .{ .count = a, .last = b } },
+            3 => .{ .ended = .{ .count = a, .last = b } },
+            4 => .{ .stale = .{ .count = a } },
+            else => return error.TestUnexpectedResult,
+        } };
+    }
+
+    fn line(l: *const TestLink, e: *Engine, count: u64, n: u64) !?recorder.counts.Reply {
+        var buf: [64]u8 = undefined;
+        return l.send(e, .{ .line = .{ .count = count, .n = n, .kind = "host_reached", .fields = try std.fmt.bufPrint(&buf, "{{\"host\":\"h{d}.org\"}}", .{n}) } });
+    }
+
+    fn hello(l: *const TestLink, e: *Engine, resume_count: ?u64) !?recorder.counts.Reply {
+        return l.send(e, .{ .hello = .{ .process = 9, .version = 1, .resume_count = resume_count } });
+    }
+};
+
+/// How often each of the numbers 1 to `n` of `count` is in the record of `computer`, no gap
+/// among them.
+fn expectEachOnce(e: *Engine, computer: u64, count: u64, n: u64) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const scope = e.rt.recording.existingScope(computer).?;
+    try std.testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+    _ = try scope.query(std.testing.allocator, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "\"kind\":\"gap\""));
+    for (1..n + 1) |k| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, try std.fmt.bufPrint(&buf, "\"count\":{{\"id\":{d},\"n\":{d}}}", .{ count, k })));
+    }
+}
+
+test "a flush of a record that fails closes the links of that computer's sources and no other's, and what they send again is there once" {
+    const gpa = std.testing.allocator;
+    // Whether the record then goes on by itself, or refuses its sources until a start.
+    for ([_]bool{ false, true }) |refuses| for ([_]io.sim_sys.Effect{ .fail, .fail_dropping }) |effect| {
+        var dir = try io.testdir.make();
+        defer dir.remove();
+        var path_buf: [sys.path_max]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/record.sock", .{dir.path()}, 0);
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.records = try record_server.Server.open(gpa, path, e.recordTarget(), 60_000, 60_000);
+        defer e.records.close();
+        for ([_][]const u8{ "main", "second" }) |name| {
+            try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(name), .network_mode = .limited } } });
+        }
+        const boundary = try TestLink.open(e, path, 1, .{ .outside_fact = .boundary });
+        defer socket.close(boundary.fd);
+        const tap = try TestLink.open(e, path, 1, .{ .outside_fact = .disk_tap });
+        defer socket.close(tap.fd);
+        const other = try TestLink.open(e, path, 2, .{ .outside_fact = .boundary });
+        defer socket.close(other.fd);
+        for ([_]*const TestLink{ &boundary, &tap, &other }, [_]u64{ 1, 2, 1 }) |l, count| {
+            try std.testing.expectEqual(count, (try l.hello(e, null)).?.what.welcome.count);
+            try std.testing.expectEqual(@as(u64, 1), (try l.line(e, count, 1)).?.what.ack.last);
+        }
+        (try e.rt.recording.countsFor(1)).log.refuses = refuses;
+        // The next flush is of the line, and not of the header of another segment.
+        e.rt.recording.existingScope(1).?.segment_size_max = recorder.segment_size_max_default;
+
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = effect };
+        try std.testing.expectError(error.LinkClosed, boundary.line(e, 1, 2));
+        try std.testing.expect(sim.struck);
+        try std.testing.expectError(error.LinkClosed, tap.take());
+        try std.testing.expectEqual(@as(?recorder.counts.Reply, null), try other.take());
+        try std.testing.expectEqual(@as(u64, 2), (try other.line(e, 1, 2)).?.what.ack.last);
+
+        const again = try TestLink.open(e, path, 1, .{ .outside_fact = .boundary });
+        defer socket.close(again.fd);
+        try std.testing.expectEqual(@as(u64, 1), (try again.hello(e, 1)).?.what.welcome.last_held);
+        if (refuses) {
+            try std.testing.expectError(error.LinkClosed, again.line(e, 1, 2));
+            // What the engine itself writes of the computer is written, and the engine goes on.
+            const before = e.rt.recording.existingScope(1).?.head().?.seq;
+            try h.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+            try std.testing.expect(e.rt.recording.existingScope(1).?.head().?.seq > before);
+        } else {
+            try std.testing.expectEqual(@as(u64, 2), (try again.line(e, 1, 2)).?.what.ack.last);
+        }
+
+        // The machine stops, and the engine starts again: its sources take their counts up.
+        sim.crash();
+        sim.restart();
+        e.dropIndexes();
+        e.rt.close(.crash);
+        try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+        const held: u64 = if (refuses) 1 else 2;
+        for ([_]u64{ 1, 2 }, [_]u64{ held, 2 }) |computer, last| {
+            const l = try TestLink.open(e, path, computer, .{ .outside_fact = .boundary });
+            defer socket.close(l.fd);
+            try std.testing.expectEqual(last, (try l.hello(e, 1)).?.what.welcome.last_held);
+            for (last + 1..4) |n| try std.testing.expectEqual(n, (try l.line(e, 1, n)).?.what.ack.last);
+            try expectEachOnce(e, computer, 1, 3);
+            if (computer == 1) try expectEachOnce(e, 1, 2, 1);
+        }
+    };
+}
+
 test "the rows of a diff go with the client that reads it, whichever page it leaves at, and not with another" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});

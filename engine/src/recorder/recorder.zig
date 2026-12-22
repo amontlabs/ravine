@@ -400,9 +400,24 @@ pub const Scope = struct {
     head_file: ?Head = null,
     /// A write of the `head` file failed since: the file names that line, or one written later.
     head_file_unsure: bool = false,
-    /// A write past `size` failed, and the segment may hold a part of it: it is cut off before
-    /// another line, or another segment, follows.
+    /// The segment may hold bytes past `size`, a part of a line whose write failed or lines taken
+    /// back (`goBack`): they are cut off before another line, or another segment, follows.
     cut_due: bool = false,
+    /// The last line a flush made durable, and the scope as it stood then: what a failed flush
+    /// goes back to.
+    mark: Mark = .{},
+    /// Whether the disk surely holds the last segment as this writer sees it: a flush of it passed
+    /// since the writer opened it, wrote in it or cut it. Only then does another segment follow.
+    /// Its header names the last line of the one before, and a cut a stop undoes would put another
+    /// line there.
+    settled: bool = false,
+    /// The flushes of lines that passed, and the times the scope went back: what holds a place in
+    /// the record compares them with those it last saw.
+    flushes: u64 = 0,
+    backs: u64 = 0,
+    /// A fault planted for the loop's simulator, to show it catches it: a failed flush is
+    /// forgotten, its lines kept as if the next one covered them. Never set in the engine.
+    forgets_failed_flush: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
     /// The buffers a line is made in. With them a line's write allocates nothing: the engine
@@ -518,6 +533,55 @@ pub const Scope = struct {
         }
     };
 
+    /// The scope at its last durable line.
+    pub const Mark = struct {
+        next_seq: u64 = 1,
+        prev: [32]u8 = zero_hash,
+        last_time_ns: ?i64 = null,
+        last_engine_event: u64 = 0,
+        head_segment: u32 = 0,
+        size: u64 = 0,
+        blocks_len: usize = 0,
+        last_block: ?Block = null,
+    };
+
+    /// Notes that every line written is durable.
+    fn setMark(self: *Scope) void {
+        self.mark = .{
+            .next_seq = self.next_seq,
+            .prev = self.prev,
+            .last_time_ns = self.last_time_ns,
+            .last_engine_event = self.last_engine_event,
+            .head_segment = self.head_segment,
+            .size = self.size,
+            .blocks_len = self.blocks.items.len,
+            .last_block = self.blocks.getLastOrNull(),
+        };
+    }
+
+    /// Takes back the lines written since the last flush that passed, after one that failed: the
+    /// system may have dropped them, while reads still show them and no later flush would write
+    /// them. None was acknowledged, and each source still holds its own.
+    fn goBack(self: *Scope) void {
+        self.backs += 1;
+        const m = &self.mark;
+        self.next_seq = m.next_seq;
+        self.prev = m.prev;
+        self.last_time_ns = m.last_time_ns;
+        self.last_engine_event = m.last_engine_event;
+        self.head_segment = m.head_segment;
+        // No segment was begun since: that waits for a flush of the one before (`settled`).
+        self.size = m.size;
+        self.blocks.shrinkRetainingCapacity(m.blocks_len);
+        if (m.last_block) |b| self.blocks.items[m.blocks_len - 1] = b;
+        self.dirty = m.next_seq - 1 > if (self.head_file) |h| h.seq else 0;
+        self.cut_due = true;
+        self.cutTail() catch |err| switch (err) {
+            // Cut before the next line instead.
+            error.WriteFailed => {},
+        };
+    }
+
     /// How a segment read at the start ends.
     const SegmentEnd = union(enum) {
         /// Begun and not finished: its header never made it to disk whole, so no line of it was
@@ -616,7 +680,11 @@ pub const Scope = struct {
             try ops.truncate(fd, t.end);
             try ops.flush(fd);
         }
-        if (again) try self.rewriteSegment(self.segment);
+        if (again) {
+            try self.rewriteSegment(self.segment);
+            self.settled = true;
+        }
+        self.setMark();
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
         if (chain.lines > r.committed) {
@@ -710,12 +778,10 @@ pub const Scope = struct {
         };
     }
 
+    /// Begins the segment after the last one, which is durable (`settled`).
     fn beginSegment(self: *Scope) AppendError!void {
         const ops = self.ops;
-        if (self.fd >= 0) {
-            try ops.flush(self.fd);
-            self.closeFd();
-        }
+        std.debug.assert(self.segment == 0 or self.settled);
         const n = std.math.add(u32, self.segment, 1) catch |err| switch (err) {
             error.Overflow => return error.WriteFailed,
         };
@@ -723,8 +789,15 @@ pub const Scope = struct {
         const p = self.segmentPath(&pbuf, n) catch |err| switch (err) {
             error.NameTooLong => return error.WriteFailed,
         };
-        const fd = ops.open(p, .create_exclusive) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
+        const fd = self.createSegment(p) catch |err| switch (err) {
+            // A segment that was not begun and could not be taken away: it holds no line.
+            error.AlreadyExists => blk: {
+                try ops.unlink(p);
+                break :blk self.createSegment(p) catch |again| switch (again) {
+                    error.AlreadyExists, error.WriteFailed => return error.WriteFailed,
+                };
+            },
+            error.WriteFailed => return error.WriteFailed,
         };
         // A segment not begun whole is taken away: it is created again, never written over.
         errdefer {
@@ -738,9 +811,18 @@ pub const Scope = struct {
         try ops.pwriteAll(fd, &header, 0);
         try ops.flush(fd);
         try ops.flushDir(self.dirZ());
+        self.closeFd();
         self.fd = fd;
         self.segment = n;
         self.size = segment.header_size;
+        self.setMark();
+    }
+
+    fn createSegment(self: *const Scope, p: [:0]const u8) error{ AlreadyExists, WriteFailed }!sys.Fd {
+        return self.ops.open(p, .create_exclusive) catch |err| switch (err) {
+            error.AlreadyExists => error.AlreadyExists,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong => error.WriteFailed,
+        };
     }
 
     /// Appends one line. It is durable once `commit` returns. Whether it is a fact or a report
@@ -797,7 +879,7 @@ pub const Scope = struct {
         if (self.cut_due) try self.cutTail();
         const room = self.blocks.capacity > self.blocks.items.len;
         const full = self.size > segment.header_size and self.size + frame.len > self.segment_size_max;
-        if (self.segment == 0 or (full and room)) {
+        if (self.segment == 0 or (full and room and self.settled)) {
             // The first segment's first line always has room: it is made when the scope opens.
             std.debug.assert(room);
             try self.beginSegment();
@@ -806,6 +888,7 @@ pub const Scope = struct {
                 error.WriteFailed, error.NameTooLong => return error.WriteFailed,
             };
         }
+        self.settled = false;
         self.ops.pwriteAll(self.fd, frame, self.size) catch |err| switch (err) {
             error.WriteFailed => {
                 self.cut_due = true;
@@ -838,8 +921,9 @@ pub const Scope = struct {
         self.reserveBlocks();
     }
 
-    /// Cuts the last segment to its lines, after a write that left a part of one more.
+    /// Cuts the last segment to its lines (`cut_due`).
     fn cutTail(self: *Scope) error{WriteFailed}!void {
+        self.settled = false;
         self.openSegment() catch |err| switch (err) {
             error.WriteFailed, error.NameTooLong => return error.WriteFailed,
         };
@@ -857,13 +941,17 @@ pub const Scope = struct {
         };
     }
 
-    /// Flushes the lines appended since the last commit, then writes the scope's `head`.
+    /// Flushes the lines appended since the last commit, then writes the scope's `head`. When the
+    /// flush fails the scope goes back to its last durable line (`backs`): the lines written since
+    /// are to be written again. When the head alone fails they stay, and the next commit writes it.
     pub fn commit(self: *Scope) AppendError!void {
         if (!self.dirty) return;
-        self.openSegment() catch |err| switch (err) {
-            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        self.flushLines() catch |err| switch (err) {
+            error.WriteFailed => {
+                if (!self.forgets_failed_flush) self.goBack();
+                return error.WriteFailed;
+            },
         };
-        try self.ops.flush(self.fd);
         const h = self.head().?;
         var buf: [160]u8 = undefined;
         const hex = segment.hexOf(&h.hash);
@@ -877,6 +965,16 @@ pub const Scope = struct {
         self.head_file = h;
         self.head_file_unsure = false;
         self.dirty = false;
+    }
+
+    fn flushLines(self: *Scope) error{WriteFailed}!void {
+        self.openSegment() catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        };
+        try self.ops.flush(self.fd);
+        self.flushes += 1;
+        self.settled = true;
+        self.setMark();
     }
 
     /// Whether the `head` file, which names `found`, is as this writer left it.
@@ -2235,9 +2333,8 @@ test "a segment that could not be begun is begun once there is room" {
             scope.segment_size_max = 1000;
             try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
             try scope.commit();
-            // The flush of the segment before is the first of the two a new one makes.
-            const skip: u64 = if (fault.op == .flush) 2 else 1;
-            sim.fault = .{ .at = sim.op_calls.get(fault.op) + skip, .op = fault.op, .effect = fault.effect, .cut = 5 };
+            // The segment before was flushed by the commit: the next flush is of the new header.
+            sim.fault = .{ .at = sim.op_calls.get(fault.op) + 1, .op = fault.op, .effect = fault.effect, .cut = 5 };
             try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text }));
             try testing.expect(sim.struck);
             try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
@@ -2276,8 +2373,6 @@ test "a segment that could not be begun and is back after a stop is taken away: 
             try scope.commit();
             sim.fault = fault;
             sim.fault.?.at = sim.op_calls.get(fault.op.?) + 1;
-            // The segment before is flushed first, then the header.
-            if (fault.op == .flush) sim.fault.?.at += 1;
             try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text }));
             try testing.expect(sim.struck);
             try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = "short" });
@@ -2518,6 +2613,123 @@ test "a flush that fails stops the writer, and a crash after it loses no committ
         try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
         try sim.expectNoLeaks();
     };
+}
+
+/// A writer the process keeps running after a call failed, as the engine does: it writes again the
+/// lines its scope does not hold, and goes on.
+const GoesOn = struct {
+    w: Writer = .{},
+    /// The commits that returned after the first fault struck.
+    after: u64 = 0,
+
+    /// Writes until every line is committed, or `stop_after` commits returned since the fault.
+    /// `second` strikes that many calls after the first fault did.
+    fn run(g: *GoesOn, alloc: std.mem.Allocator, sim: *SimSys, ops: *const sys.Sys, second: ?io.sim_sys.Fault, stop_after: u64) !void {
+        var scope = blk: {
+            for (0..3) |_| break :blk Scope.openWithSys(alloc, ops, "/rec/c1", 1) catch |err| switch (err) {
+                // The start failed: the engine is started again.
+                error.WriteFailed, error.ReadFailed => continue,
+                else => return err,
+            };
+            return error.TestUnexpectedResult;
+        };
+        defer scope.close();
+        scope.segment_size_max = Writer.segment_size;
+        var next = second;
+        var tries: usize = 0;
+        while (scope.next_seq <= Writer.lines_total or g.w.committed < Writer.lines_total) {
+            tries += 1;
+            try testing.expect(tries < 200);
+            if (sim.struck) if (next) |f| {
+                sim.fault = f;
+                sim.fault.?.at += sim.calls;
+                next = null;
+            };
+            if (scope.next_seq <= Writer.lines_total) {
+                const n = scope.next_seq;
+                scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| switch (err) {
+                    error.WriteFailed => {
+                        try testing.expectEqual(n, scope.next_seq);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (n % 2 != 0 and n != Writer.lines_total) continue;
+            }
+            const before = scope.next_seq;
+            scope.commit() catch |err| switch (err) {
+                error.WriteFailed => {
+                    // Never behind a line acknowledged.
+                    try testing.expect(scope.next_seq <= before and scope.next_seq > g.w.committed);
+                    continue;
+                },
+                else => return err,
+            };
+            g.w.committed = scope.head().?.seq;
+            // What a reader of the files finds is what the writer holds.
+            if (!scope.cut_due) if (scope.verify()) |report| {
+                try testing.expectEqual(Outcome.intact, report.outcome);
+            } else |err| try testing.expectEqual(error.ReadFailed, err);
+            g.after += @intFromBool(sim.struck);
+            if (sim.struck and g.after == stop_after) return;
+        }
+    }
+};
+
+test "a writer goes on after a failed call, in the same process: every line committed after it is there after a stop" {
+    const total = (try cleanRun()).calls;
+    const effects = [_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping };
+    const crashes = std.enums.values(io.sim_sys.Crash);
+    // The machine stops just after each of the commits that can follow the fault.
+    const stops = 6;
+    // Alone, and with a second fault from the call after it to the eighth after it.
+    const seconds = 9;
+    const per_k = effects.len * crashes.len * stops * seconds;
+    const total_tasks: usize = @intCast(total * per_k);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        local_runs: u64 = 0,
+        fail_idx: usize = std.math.maxInt(usize),
+        fail_committed: u64 = 0,
+        err: ?anyerror = null,
+
+        fn step(self: *@This(), alloc: std.mem.Allocator, _: *parallel_test.PoolAllocator, _: void, idx: usize) !void {
+            const c = caseOf(idx);
+            var sim: SimSys = .init(alloc, .{ .seed = idx });
+            defer sim.deinit();
+            sim.mkdirDurable("/rec");
+            sim.fault = .{ .at = c.k, .effect = c.effect };
+            const ops = sim.ops();
+            var g: GoesOn = .{};
+            errdefer self.fail_committed = g.w.committed;
+            try g.run(alloc, &sim, &ops, if (c.second == 0) null else .{ .at = c.second, .effect = c.effect }, c.stop);
+            sim.fault = null;
+            sim.crashAs(c.how);
+            sim.restart();
+            _ = try g.w.checkWith(alloc, &ops);
+            try g.w.runWith(alloc, &ops);
+            try testing.expectEqual(@as(u64, Writer.lines_total), try g.w.checkWith(alloc, &ops));
+            try sim.expectNoLeaks();
+        }
+
+        fn caseOf(idx: usize) struct { k: u64, effect: io.sim_sys.Effect, how: io.sim_sys.Crash, stop: u64, second: u64 } {
+            var rem = idx % per_k;
+            const second = rem % seconds;
+            rem /= seconds;
+            const stop = rem % stops + 1;
+            rem /= stops;
+            const how = crashes[rem % crashes.len];
+            return .{ .k = idx / per_k + 1, .effect = effects[rem / crashes.len], .how = how, .stop = stop, .second = second };
+        }
+    };
+    const res = try runFaultWorkers(std.Thread, Worker, total_tasks, {});
+    if (res.fail) |s| {
+        const c = Worker.caseOf(s.fail_idx);
+        std.debug.print("call {d} {t}, again {d} calls after, then {t} after {d} commits: committed {d}: {t}\n", .{ c.k, c.effect, c.second, c.how, c.stop, s.fail_committed, s.err.? });
+        return s.err.?;
+    }
+    try testing.expectEqual(total_tasks, res.runs);
 }
 
 test "zeros past the head are a tail cut short, and zeros at or before it are damage" {
@@ -2859,6 +3071,66 @@ test "lines longer than a block, up to the longest a line may be, read from the 
     try expectBlocksWhole(&scope);
     try @import("recorder_test.zig").expectSameReadsParallel(std.Thread, &ops, &scope, r, t0);
     try sim.expectNoLeaks();
+}
+
+test "a scope that went back is the scope its last flush left, to its writer and to its readers" {
+    const gpa = testing.allocator;
+    const Left = struct {
+        next_seq: u64,
+        prev: [32]u8,
+        last_time_ns: ?i64,
+        last_engine_event: u64,
+        segment: u32,
+        head_segment: u32,
+        size: u64,
+        blocks: []Block,
+
+        fn of(alloc: std.mem.Allocator, s: *const Scope) !@This() {
+            return .{ .next_seq = s.next_seq, .prev = s.prev, .last_time_ns = s.last_time_ns, .last_engine_event = s.last_engine_event, .segment = s.segment, .head_segment = s.head_segment, .size = s.size, .blocks = try alloc.dupe(Block, s.blocks.items) };
+        }
+    };
+    var backs: u64 = 0;
+    for (0..8) |seed| {
+        var sim: SimSys = .init(gpa, .{ .seed = seed });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        scope.segment_size_max = 150 << 10;
+        const text = try arena.alloc(u8, 24 << 10);
+        @memset(text, 'x');
+        var left = try Left.of(arena, &scope);
+        var event: u64 = 0;
+        for (0..24) |_| {
+            for (0..r.uintLessThan(usize, 5)) |_| {
+                const engine = r.boolean();
+                // An event taken back has the same number when it is written again.
+                event = scope.last_engine_event + 1;
+                try scope.append(t0 + @as(i64, r.uintLessThan(u32, 1000)), "gap", if (engine) .{ .engine_event = .{ .seq = event, .history = 1 } } else .{ .outside_fact = .recorder }, Texted{ .text = text[0..r.uintLessThan(usize, text.len)] });
+            }
+            if (scope.dirty and r.uintLessThan(u8, 3) == 0) {
+                sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = if (r.boolean()) .fail else .fail_dropping };
+                try testing.expectError(error.WriteFailed, scope.commit());
+                backs += 1;
+                // A segment begun since holds no line, and stays.
+                if (scope.segment == left.segment) try testing.expectEqualDeep(left, try Left.of(arena, &scope));
+                try testing.expectEqual(left.next_seq, scope.next_seq);
+                try testing.expectEqual(left.last_engine_event, scope.last_engine_event);
+                try testing.expectEqual(left.last_time_ns, scope.last_time_ns);
+                try expectBlocksWhole(&scope);
+                try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            } else try scope.commit();
+            left = try Left.of(arena, &scope);
+        }
+        if (seed == 0) try expectSameReads(&ops, &scope, r);
+    }
+    try testing.expect(backs > 20);
 }
 
 test "a byte changed in one block refuses the reads of that block alone: the blocks before and after it read" {

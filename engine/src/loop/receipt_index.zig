@@ -9,6 +9,7 @@
 //! reader (`recorder.Scope.walk`), and read as a receipt reads it (`receipts.parseLines`).
 
 const std = @import("std");
+const io = @import("io");
 const recorder = @import("recorder");
 const receipts = @import("receipts");
 
@@ -65,6 +66,9 @@ pub const Hosts = struct {
 pub const Index = struct {
     /// The index holds what lines 1 to `upto` say.
     upto: u64 = 0,
+    /// The times the scope had gone back when it was read (`recorder.Scope.backs`): lines the index
+    /// read may since be others.
+    backs: u64 = 0,
     /// The checkpoints taken, oldest first.
     taken: std.ArrayList(Taken) = .empty,
     /// The first fact `computer_added` the engine wrote, if the record holds one.
@@ -73,7 +77,7 @@ pub const Index = struct {
     first_time_ns: ?i64 = null,
     /// A line that does not read as a receipt reads a line: every read of the checkpoints and
     /// receipts of the record is refused, as when it was read whole. A line once read and checked
-    /// never changes, so neither does this.
+    /// never changes while the scope does not go back (`backs`), so neither does this.
     unreadable: bool = false,
     restored_at: u64 = 0,
     restored_to: ?u64 = null,
@@ -89,8 +93,12 @@ pub const Index = struct {
     }
 
     /// Reads the lines of `scope` the index does not hold yet. A read that fails part way keeps
-    /// the lines read before it, each whole.
+    /// the lines read before it, each whole. A scope that went back since is read from its start.
     pub fn refresh(self: *Index, gpa: std.mem.Allocator, scope: *const recorder.Scope) recorder.QueryError!void {
+        if (scope.backs != self.backs) {
+            self.deinit(gpa);
+            self.backs = scope.backs;
+        }
         if (self.unreadable) return;
         const head = scope.head() orelse return;
         if (head.seq <= self.upto) return;
@@ -205,4 +213,46 @@ pub fn takenMark(l: *const receipts.Line) bool {
         .bool => |b| b,
         .null, .integer, .float, .number_string, .string, .array, .object => false,
     };
+}
+test "a checkpoint whose line was taken back is listed once, where its line then is" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    var index: Index = .{};
+    defer index.deinit(gpa);
+    const Fields = struct {
+        checkpoint: ?u64,
+
+        pub fn writeFields(f: @This(), jw: *io.json.Stringify) io.json.Error!void {
+            if (f.checkpoint) |c| {
+                try jw.objectField("checkpoint");
+                try jw.write(c);
+                try jw.objectField("taken");
+                try jw.write(true);
+            }
+        }
+    };
+    const at = 1_764_288_000_000_000_000;
+    try scope.append(at, "computer_added", .{ .engine_event = .{ .seq = 1, .history = 1 } }, Fields{ .checkpoint = null });
+    try scope.commit();
+    // Read while its line waits for a flush, which then fails.
+    try scope.append(at, "computer_checkpoint", .{ .engine_event = .{ .seq = 2, .history = 1 } }, Fields{ .checkpoint = 7 });
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(u64, 2), index.taken.items[index.takenOf(7).?].at.seq);
+    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail_dropping };
+    try std.testing.expectError(error.WriteFailed, scope.commit());
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(usize, 0), index.taken.items.len);
+    // Another source's line comes first, then the checkpoint's again.
+    try scope.append(at, "gap", .{ .outside_fact = .recorder }, Fields{ .checkpoint = null });
+    try scope.append(at, "computer_checkpoint", .{ .engine_event = .{ .seq = 2, .history = 1 } }, Fields{ .checkpoint = 7 });
+    try scope.commit();
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(usize, 1), index.taken.items.len);
+    try std.testing.expectEqual(@as(u64, 3), index.taken.items[0].at.seq);
+    try std.testing.expectEqual(@as(u64, 1), index.added.?.seq);
 }

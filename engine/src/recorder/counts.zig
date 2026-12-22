@@ -308,8 +308,16 @@ const Slot = struct {
     ended_owed: ?struct { count: u64, last: u64 } = null,
 };
 
+/// Where a log stands: how often it was made durable, and how often it went back to what was.
+pub const Place = struct { flushes: u64 = 0, backs: u64 = 0 };
+
 /// The recorder's side of the counts of one scope, writing through a `Log`: a type with
-/// `write(*Log, Entry) Log.Error!void` and `flush(*Log) Log.Error!void`.
+/// `write(*Log, Entry) Log.Error!void`, `flush(*Log) Log.Error!void` and
+/// `place(*const Log) Place`.
+///
+/// A log that cannot be made durable takes back what it was given since it last was
+/// (`recorder.Scope`): the counts go back with it (`follow`), and answer nothing they owed. The
+/// caller then closes the links of the sources, which say hello and send again from there.
 pub fn Counts(comptime Log: type) type {
     return struct {
         const Self = @This();
@@ -318,6 +326,12 @@ pub fn Counts(comptime Log: type) type {
         log: *Log,
         next_count: u64 = 1,
         slots: [origins_max]Slot = @splat(.{}),
+        /// The counts as they were when all they wrote was durable, and where the log stood when
+        /// they last looked.
+        kept: struct { slots: [origins_max]Slot = @splat(.{}), next_count: u64 = 1 } = .{},
+        seen: Place = .{},
+        /// The latest awake time given.
+        now_ns: u64 = 0,
         /// A source that sends nothing for this much awake time gets a silence.
         silence_after_ns: u64,
         /// Frames for a count other than the one open, dropped: what an earlier connection left.
@@ -332,7 +346,36 @@ pub fn Counts(comptime Log: type) type {
 
         /// `fields_buf` holds a line's fields as read: a frame's size, many times over.
         pub fn init(log: *Log, fields_buf: []u8, silence_after_ns: u64) Self {
-            return .{ .log = log, .silence_after_ns = silence_after_ns, .fields_fba = .init(fields_buf) };
+            return .{ .log = log, .seen = log.place(), .silence_after_ns = silence_after_ns, .fields_fba = .init(fields_buf) };
+        }
+
+        /// Notes that all the counts wrote is durable: what they go back to. `recover` ends with
+        /// it.
+        pub fn keep(self: *Self) void {
+            self.kept = .{ .slots = self.slots, .next_count = self.next_count };
+            self.seen = self.log.place();
+        }
+
+        /// Follows the log to where it stands, before anything else is done: another writer of the
+        /// scope can have made the counts' lines durable, or had them taken back.
+        fn follow(self: *Self, now_ns: ?u64) void {
+            if (now_ns) |now| self.now_ns = @max(self.now_ns, now);
+            const at = self.log.place();
+            if (at.backs != self.seen.backs) {
+                self.seen = at;
+                if (self.planted) |p| switch (p) {
+                    .counts_stay => return,
+                    .answer_before_flush, .no_same_count, .silence_ends => {},
+                };
+                self.slots = self.kept.slots;
+                self.next_count = self.kept.next_count;
+                for (&self.slots) |*s| {
+                    s.welcome_owed = false;
+                    s.stale_owed = null;
+                    s.ended_owed = null;
+                    if (s.open) |*o| o.quiet_since_ns = self.now_ns;
+                }
+            } else if (at.flushes != self.seen.flushes) self.keep();
         }
 
         pub fn openOf(self: *const Self, origin: Origin) ?Open {
@@ -352,6 +395,7 @@ pub fn Counts(comptime Log: type) type {
 
         /// One frame from `origin` at awake time `now_ns`.
         pub fn frame(self: *Self, origin: Origin, bytes: []const u8, now_ns: u64) Error!void {
+            self.follow(now_ns);
             const f = decode(bytes) catch |err| switch (err) {
                 error.Malformed => return self.violate(origin, .bad_frame),
             };
@@ -364,6 +408,7 @@ pub fn Counts(comptime Log: type) type {
         }
 
         pub fn hello(self: *Self, origin: Origin, process: u64, version: u32, resume_count: ?u64, now_ns: u64) Error!void {
+            self.follow(now_ns);
             const slot = &self.slots[origin.index()];
             slot.deaf = false;
             if (resume_count) |c| {
@@ -381,7 +426,7 @@ pub fn Counts(comptime Log: type) type {
                 // nothing: the same count, and no gap, for nothing was lost.
                 const same = if (self.planted) |p| switch (p) {
                     .no_same_count => false,
-                    .answer_before_flush, .silence_ends => true,
+                    .answer_before_flush, .silence_ends, .counts_stay => true,
                 } else true;
                 if (same and o.process == process and o.held == 0) {
                     o.quiet_since_ns = now_ns;
@@ -398,6 +443,7 @@ pub fn Counts(comptime Log: type) type {
         }
 
         pub fn line(self: *Self, origin: Origin, count: u64, n: u64, kind: []const u8, fields_text: []const u8, now_ns: u64) Error!void {
+            self.follow(now_ns);
             const slot = &self.slots[origin.index()];
             const o = self.current(slot, count) orelse return;
             // A log that refuses lines now (`VaultGate`) refuses this one before anything is
@@ -430,6 +476,7 @@ pub fn Counts(comptime Log: type) type {
         }
 
         pub fn heartbeat(self: *Self, origin: Origin, count: u64, last: u64, now_ns: u64) Error!void {
+            self.follow(now_ns);
             const slot = &self.slots[origin.index()];
             const o = self.current(slot, count) orelse return;
             // As a line: while lines are refused, no number is accounted for by a gap, so a line
@@ -445,7 +492,7 @@ pub fn Counts(comptime Log: type) type {
         }
 
         pub fn end(self: *Self, origin: Origin, count: u64, last: u64, now_ns: u64) Error!void {
-            _ = now_ns;
+            self.follow(now_ns);
             const slot = &self.slots[origin.index()];
             const o = self.current(slot, count) orelse return;
             // As a line: the end is refused with it, and sent again.
@@ -460,6 +507,7 @@ pub fn Counts(comptime Log: type) type {
 
         /// The source's process ended: its count ends with a gap of unknown size.
         pub fn died(self: *Self, origin: Origin) Error!void {
+            self.follow(null);
             const slot = &self.slots[origin.index()];
             if (slot.open == null) return;
             try self.close(slot, .source_died);
@@ -468,25 +516,31 @@ pub fn Counts(comptime Log: type) type {
         /// The awake time is `now_ns`: a count whose source sent nothing past the interval gets
         /// a silence, once until its next frame.
         pub fn tick(self: *Self, now_ns: u64) Error!void {
+            self.follow(now_ns);
             for (&self.slots) |*s| if (s.open) |*o| {
                 if (o.silent or now_ns -| o.quiet_since_ns < self.silence_after_ns) continue;
                 try self.log.write(.{ .silence = .{ .count = o.count, .after = o.held } });
                 o.silent = true;
                 if (self.planted) |p| switch (p) {
                     .silence_ends => try self.close(s, .source_died),
-                    .answer_before_flush, .no_same_count => {},
+                    .answer_before_flush, .no_same_count, .counts_stay => {},
                 };
             };
         }
 
         /// Makes everything written durable, then answers what it made durable: welcomes owed,
-        /// the counts ended, and each count's new last number, once.
+        /// the counts ended, and each count's new last number, once. When it fails, nothing is
+        /// answered, and the counts are where the log then stands.
         pub fn flush(self: *Self, out: *Replies) Error!void {
+            self.follow(null);
             const skip = if (self.planted) |p| switch (p) {
                 .answer_before_flush => true,
-                .no_same_count, .silence_ends => false,
+                .no_same_count, .silence_ends, .counts_stay => false,
             } else false;
-            if (!skip) try self.log.flush();
+            if (!skip) self.log.flush() catch |err| {
+                self.follow(null);
+                return err;
+            };
             for (&self.slots, 0..) |*s, i| {
                 const origin = Origin.ofIndex(i);
                 if (s.stale_owed) |c| out.appendAssumeCapacity(.{ .origin = origin, .what = .{ .stale = .{ .count = c } } });
@@ -503,6 +557,7 @@ pub fn Counts(comptime Log: type) type {
                     o.acked = o.held;
                 }
             }
+            if (!skip) self.keep();
         }
 
         /// Takes up what the log held at a start: an entry at a time, in order. Every count
@@ -529,6 +584,7 @@ pub fn Counts(comptime Log: type) type {
         /// Every count open is quiet since `now_ns` and no earlier: after `recover`, for the log
         /// does not say when a source was last heard, and while no source can send.
         pub fn quietSince(self: *Self, now_ns: u64) void {
+            self.now_ns = @max(self.now_ns, now_ns);
             for (&self.slots) |*s| if (s.open) |*o| {
                 o.quiet_since_ns = now_ns;
             };
@@ -594,6 +650,9 @@ pub const Planted = enum {
     no_same_count,
     /// A silence ends the count (`SilenceSettles`).
     silence_ends,
+    /// The counts stay where they are when a failed flush takes their lines back
+    /// (`NoSilentLoss`).
+    counts_stay,
 };
 
 /// For each count open when a checkpoint is taken, the number of its last line before the
@@ -708,6 +767,11 @@ fn bigUint(s: []const u8) ?u64 {
 // The log of the engine: a scope of the record
 // ---------------------------------------------------------------------------------------------
 
+/// Whether a record whose flush failed refuses its sources' lines until the engine starts again.
+/// Its own lines are written all the same: refused too, the next input for that computer would
+/// stop the engine for every other one.
+pub const refuse_after_back = false;
+
 /// Writes the counts' entries as lines of a scope, a source's fields with what `guard` finds taken
 /// out of them (`fields`).
 pub const ScopeLog = struct {
@@ -717,12 +781,15 @@ pub const ScopeLog = struct {
     /// the filter does not know all it must take out. The line is refused, never acknowledged,
     /// and the source sends it again.
     gate: ?*const bool = null,
+    /// `refuse_after_back`, which a test sets to hold either answer.
+    refuses: bool = refuse_after_back,
 
-    /// `VaultIncomplete`: the line was refused by `gate`.
+    /// `VaultIncomplete`: the line was refused (`shut`).
     pub const Error = recorder.AppendError || error{ ClockFailed, VaultIncomplete };
 
-    /// Whether lines are refused now (`gate`).
+    /// Whether lines are refused now: by `gate`, or for a scope that went back (`refuses`).
     pub fn shut(self: *const ScopeLog) bool {
+        if (self.refuses and self.scope.backs > 0) return true;
         return if (self.gate) |g| g.* else false;
     }
 
@@ -748,6 +815,10 @@ pub const ScopeLog = struct {
         try self.scope.commit();
     }
 
+    pub fn place(self: *const ScopeLog) Place {
+        return .{ .flushes = self.scope.flushes, .backs = self.scope.backs };
+    }
+
     /// Whether the guard leaves every name of `fields`, at any depth, as it is.
     pub fn namesPass(self: *const ScopeLog, fields: *const std.json.ObjectMap) bool {
         const g = &(self.guard orelse return true);
@@ -769,6 +840,7 @@ pub const ScopeLog = struct {
         var visit: Visit = .{ .counts = counts, .arena = .init(gpa) };
         defer visit.arena.deinit();
         try self.scope.walk(gpa, 1, .{}, &visit, Visit.visit);
+        counts.keep();
     }
 };
 
@@ -940,10 +1012,14 @@ const ModelLog = struct {
     entries: [entries_max]MEntry = undefined,
     len: usize = 0,
     durable: usize = 0,
+    flushes: u64 = 0,
+    backs: u64 = 0,
+    /// The next flush fails, and takes back what was not durable.
+    fails: bool = false,
 
     const entries_max = 48;
-    /// More entries than the bounds of the test allow: counts opened without end.
-    pub const Error = error{LogFull};
+    /// `LogFull`: more entries than the bounds of the test allow, counts opened without end.
+    pub const Error = error{ LogFull, FlushFailed };
 
     const MEntry = struct {
         tag: enum(u8) { open, line, gap, lost, silence, end },
@@ -970,7 +1046,18 @@ const ModelLog = struct {
     }
 
     pub fn flush(self: *ModelLog) Error!void {
+        if (self.fails) {
+            self.fails = false;
+            self.len = self.durable;
+            self.backs += 1;
+            return error.FlushFailed;
+        }
         self.durable = self.len;
+        self.flushes += 1;
+    }
+
+    pub fn place(self: *const ModelLog) Place {
+        return .{ .flushes = self.flushes, .backs = self.backs };
     }
 
     /// The last number the durable log accounts for in `count`, and whether the count closed.
@@ -1076,6 +1163,8 @@ const World = struct {
     crashes: u8 = 0,
     breaks: u8 = 0,
     ticks: u8 = 0,
+    /// Flushes that failed.
+    fails: u8 = 0,
     /// Every process that ever opened a count, by count id: what `RestartNeverConfuses` checks.
     opener: [8]u64 = @splat(0),
 
@@ -1087,6 +1176,9 @@ const World = struct {
     fn copyActive(dst: *World, src: *const World, fields: []u8) void {
         dst.log.len = src.log.len;
         dst.log.durable = src.log.durable;
+        dst.log.flushes = src.log.flushes;
+        dst.log.backs = src.log.backs;
+        dst.log.fails = src.log.fails;
         @memcpy(dst.log.entries[0..src.log.len], src.log.entries[0..src.log.len]);
         dst.counts = src.counts;
         dst.counts.log = &dst.log;
@@ -1101,6 +1193,7 @@ const World = struct {
         dst.crashes = src.crashes;
         dst.breaks = src.breaks;
         dst.ticks = src.ticks;
+        dst.fails = src.fails;
         dst.opener = src.opener;
     }
 
@@ -1111,11 +1204,13 @@ const World = struct {
         for (w.log.entries[0..w.log.len]) |e| std.hash.autoHash(&h, e);
         std.hash.autoHash(&h, w.counts.next_count);
         std.hash.autoHash(&h, w.counts.slots[test_origin.index()]);
+        std.hash.autoHash(&h, w.counts.kept.next_count);
+        std.hash.autoHash(&h, w.counts.kept.slots[test_origin.index()]);
         w.to_rec.hash(&h);
         w.to_src.hash(&h);
         std.hash.autoHash(&h, w.src);
         std.hash.autoHash(&h, w.now);
-        std.hash.autoHash(&h, [_]u8{ w.faults, w.crashes, w.breaks, w.ticks });
+        std.hash.autoHash(&h, [_]u8{ w.faults, w.crashes, w.breaks, w.ticks, w.fails });
         return h.final();
     }
 
@@ -1257,6 +1352,7 @@ const Explorer = struct {
                 const waits = ws.waiting or (ws.ended and !ws.done);
                 if (!ws.alive or !ws.connected or !waits or w.to_src.len > 0 or w.to_rec.len > 0) return false;
             },
+            27 => if (w.fails >= 1 or w.log.len == w.log.durable) return false,
             else => return null,
         }
         next.copyActive(w, &x.fields);
@@ -1379,6 +1475,7 @@ const Explorer = struct {
                 n.counts = MC.init(&n.log, &x.fields, 10);
                 n.counts.planted = planted;
                 for (n.log.entries[0..n.log.len]) |e| n.counts.recover(recoveredOfModel(e));
+                n.counts.keep();
                 breakLink(n);
             },
             // The connection breaks.
@@ -1393,6 +1490,17 @@ const Explorer = struct {
             22 => {
                 s.waiting = true;
                 n.to_rec.push(.{ .tag = .hello, .process = s.process, .resume_count = s.count });
+            },
+            // A flush fails, and takes back what was not durable: nothing is answered, and the
+            // source's link is closed, as `record_server` does.
+            27 => {
+                n.fails += 1;
+                n.log.fails = true;
+                var buf: [replies_max]Reply = undefined;
+                var replies: Replies = .initBuffer(&buf);
+                try testing.expectError(error.FlushFailed, n.counts.flush(&replies));
+                try testing.expectEqual(0, replies.items.len);
+                breakLink(n);
             },
             else => unreachable,
         }
@@ -1433,6 +1541,7 @@ const Explorer = struct {
         worlds[0].breaks = 1;
         worlds[0].crashes = 1;
         worlds[0].ticks = 1;
+        worlds[0].fails = 1;
         var rounds: usize = 0;
         while (rounds < 64) : (rounds += 1) {
             var moved = false;
