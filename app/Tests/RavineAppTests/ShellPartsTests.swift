@@ -8,6 +8,8 @@ import Testing
 // picked is gone, and what they say of a read that failed.
 
 @Suite(.serialized) @MainActor struct ShellPartsTests {
+    let devbox = HostID.remote("devbox")
+
     @Test func aValueWithAPlaceInItIsWrittenAsItIs() {
         for _ in 0..<50 {
             #expect(CopyTemplate.fill("{a} on {b}", ["a": "{b}", "b": "{a}"]) == "{b} on {a}")
@@ -44,5 +46,15 @@ import Testing
         hosted.close()
         #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "no checkpoint #9")
         await h.stop()
+    }
+
+    @Test func aNewComputerGoesToTheServerShownOnceTheOnePickedIsGone() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac])
+        h.fleet.select(host: devbox)
+        #expect(NewComputerPanel.shownHost(picked: devbox, in: h.fleet) == devbox)
+        try await h.fleet.removeHost("devbox")
+        #expect(NewComputerPanel.shownHost(picked: devbox, in: h.fleet) == h.fleet.selectedHost)
+        #expect(NewComputerPanel.shownHost(picked: .local, in: nil) == .local)
+        await h.cleanUp()
     }
 }
