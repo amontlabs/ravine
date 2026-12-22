@@ -2385,13 +2385,6 @@ fn hostIn(hosts: []const api.Host, host: *const api.Host) bool {
     return false;
 }
 
-fn holdsSecret(st: *const core.State, id: api.SecretId) bool {
-    for (st.secrets.constSlice()) |*s| {
-        if (s.id == id) return true;
-    }
-    return false;
-}
-
 fn secretNamed(st: *const core.State, name: []const u8) ?api.SecretId {
     for (st.secrets.constSlice()) |*s| {
         if (std.mem.eql(u8, s.name.slice(), name)) return s.id;
@@ -4178,23 +4171,6 @@ fn runSuffixFromSnapshot(
     return finishWorldSuffix(&machine, &w, opts.history[snap.action_idx..], end, stats);
 }
 
-/// The calls the process makes in the scripted history with no fault: its own, none of those
-/// the harness makes to check what it left.
-pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
-    var machine: SimSys = .init(gpa, .{ .seed = opts.seed });
-    defer machine.deinit();
-    var w: World = try .init(gpa, &machine, opts);
-    defer w.deinit();
-    w.watch();
-    // A violation stops the history; it is said below, by its property.
-    for (opts.history) |action| w.run(action) catch break;
-    if (w.violation) |v| {
-        std.debug.print("the history with no fault breaks {t}: {s}\n", .{ v.property, v.text() });
-        return error.TestUnexpectedResult;
-    }
-    return machine.calls - w.harness_calls;
-}
-
 const workers_max: usize = 16;
 
 fn workerCount(tasks: usize) usize {
@@ -5451,15 +5427,7 @@ fn checkNoSecret(gpa: Allocator, machine: *const SimSys, values: []const Values,
 /// what the machine keeps at the end is searched for every value after the scripted history,
 /// where no secret is deleted before its value is seen. A random history may delete a secret
 /// and then see its value, which is no secret then.
-pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
-    return differentialWithBuffers(gpa, seed, steps, planted, null, stats);
-}
-
-fn differentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
-    return differentialWithOpts(gpa, seed, steps, planted, buffers, null, stats);
-}
-
-fn differentialWithOpts(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
+fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     const runs = [2]Values{ values_a, values_b };
@@ -5537,15 +5505,7 @@ fn differentialWithOpts(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted
 /// a secret; in those the driver answers some effects and leaves others under way. With the tiny
 /// limits the ring turns over in either, so some operations end after the events that started
 /// them left it; with the default ones it does not, and `runtime.zig` tests that case alone.
-pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
-    return stopsDifferentialWithBuffers(gpa, seed, steps, planted, null, stats);
-}
-
-fn stopsDifferentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
-    return stopsDifferentialWithOpts(gpa, seed, steps, planted, buffers, null, stats);
-}
-
-fn stopsDifferentialWithOpts(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
+fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     for (&machines, [2]bool{ false, true }) |*machine, stops| {
@@ -5688,14 +5648,8 @@ fn add(total: *Stats, more: *const Stats) void {
 }
 
 /// Runs the history that shows the fault planted for `property` caught.
-pub fn runPlanted(gpa: Allocator, property: Property, stats: *Stats) !?Violation {
-    return runPlantedWithBuffers(gpa, property, null, stats);
-}
-
-fn runPlantedWithBuffers(gpa: Allocator, property: Property, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
+fn runPlanted(gpa: Allocator, property: Property, buffers: loop.runtime.Buffers, scope_cache: *ScopeCheckCache, stats: *Stats) !?Violation {
     const planted = plants.get(property);
-    const scope_cache = try ScopeCheckCache.create(gpa);
-    defer scope_cache.destroy(gpa);
     const finish_dedup = try gpa.create(FinishDedup);
     finish_dedup.* = .init(gpa);
     defer {
@@ -5703,8 +5657,8 @@ fn runPlantedWithBuffers(gpa: Allocator, property: Property, buffers: ?loop.runt
         gpa.destroy(finish_dedup);
     }
     return switch (planted) {
-        .label_from_value => differentialWithOpts(gpa, 1, null, planted, buffers, scope_cache, stats),
-        .unlabelled_catch_up => stopsDifferentialWithOpts(gpa, 1, null, planted, buffers, scope_cache, stats),
+        .label_from_value => differential(gpa, 1, null, planted, buffers, scope_cache, stats),
+        .unlabelled_catch_up => stopsDifferential(gpa, 1, null, planted, buffers, scope_cache, stats),
         // A descriptor left open shows when the process stops without a crash.
         .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, null, stats),
         // The machine stops right after the source's lines, before any input flushes them.
@@ -5830,10 +5784,10 @@ pub fn main(init: std.process.Init) !void {
             const t = ctx.tasks[idx];
             const res: anyerror!?Violation = switch (t.kind) {
                 .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers, .scope_cache = ctx.t_scope_cache }, ctx.steps, &self.local),
-                .diff_random => differentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
-                .stops_random => stopsDifferentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
-                .diff_script => differentialWithOpts(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
-                .stops_script => stopsDifferentialWithOpts(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
+                .diff_random => differential(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
+                .stops_random => stopsDifferential(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
+                .diff_script => differential(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
+                .stops_script => stopsDifferential(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
                 .rebuild => runActions(alloc, .{ .seed = t.seed, .buffers = buffers, .scope_cache = ctx.t_scope_cache }, &rebuild_scenario, null, .lose_all, &self.local),
             };
             const maybe_v = res catch |err| {
@@ -6328,7 +6282,7 @@ test "no secret's value is ever written, and the record is the same whatever it 
     var stats: Stats = .{};
     try expectNone(try runParallelTestTasks(Task, &tasks, struct {
         fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, t: Task, st: *Stats) !?Violation {
-            return differentialWithOpts(alloc, t.seed, t.steps, .none, buffers, sc, st);
+            return differential(alloc, t.seed, t.steps, .none, buffers, sc, st);
         }
     }.one, &stats));
     try testing.expect(stats.files_compared > 0 and stats.bytes_scanned > 0);
@@ -6357,7 +6311,7 @@ test "a stop between an input's slot and its lines changes no line of the record
     try expectNone(try runParallelTestTasks(Wrap, &wrapped, struct {
         fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, w: Wrap, st: *Stats) !?Violation {
             var local: Stats = .{};
-            const v = try stopsDifferentialWithOpts(alloc, w.task.seed, w.task.steps, .none, buffers, sc, &local);
+            const v = try stopsDifferential(alloc, w.task.seed, w.task.steps, .none, buffers, sc, &local);
             if (w.scripted_out) |out| out.store(local.stops_before_lines, .release);
             st.add(&local);
             return v;
@@ -6377,7 +6331,7 @@ test "the run with stops stops before the lines of every kind of input, a tick t
     const scope_cache = try ScopeCheckCache.create(alloc);
     defer scope_cache.destroy(alloc);
     var stats: Stats = .{};
-    try expectNone(try stopsDifferentialWithOpts(alloc, 1, null, .none, buffers, scope_cache, &stats));
+    try expectNone(try stopsDifferential(alloc, 1, null, .none, buffers, scope_cache, &stats));
     if (stats.stops_before_register == 0 or stats.stops_before_observation < 2 or stats.stops_before_expiry == 0) {
         std.debug.print("stops before the lines of {d} registers, {d} programs' words and {d} ticks that expired a link\n", .{ stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry });
         return error.TestUnexpectedResult;
@@ -6389,21 +6343,7 @@ test "every check catches the fault planted for it, and no other check does firs
     var stats: Stats = .{};
     _ = try runParallelTestTasks(Property, props, struct {
         fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, property: Property, st: *Stats) !?Violation {
-            const planted = plants.get(property);
-            const finish_dedup = try alloc.create(FinishDedup);
-            finish_dedup.* = .init(alloc);
-            defer {
-                finish_dedup.deinit();
-                alloc.destroy(finish_dedup);
-            }
-            const maybe_v = switch (planted) {
-                .label_from_value => try differentialWithOpts(alloc, 1, null, planted, buffers, sc, st),
-                .unlabelled_catch_up => try stopsDifferentialWithOpts(alloc, 1, null, planted, buffers, sc, st),
-                .descriptor_leaked => try runScenario(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, null, null, st),
-                .ack_before_flush => try runActions(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, &source_scenario, null, .lose_all, st),
-                .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => try runScenario(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, null, .lose_all, st),
-            };
-            const v = maybe_v orelse {
+            const v = try runPlanted(alloc, property, buffers, sc, st) orelse {
                 std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
                 return error.TestUnexpectedResult;
             };

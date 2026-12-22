@@ -245,10 +245,6 @@ const Pressure = struct {
         }
     }
 
-    fn linkRequest() Action {
-        return linkRequestOf(0, url);
-    }
-
     /// A link the current helper of the computer at place `index` asks to open.
     fn linkRequestOf(index: u32, the_url: []const u8) Action {
         return .{ .observe = .{

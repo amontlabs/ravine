@@ -848,14 +848,6 @@ pub const transition_laws = [_]TransitionLaw{
     .{ .law = .busy_host_port_passed, .holds = busyHostPortPassed },
 };
 
-/// Whether `law` is read from one transition.
-pub fn readFromOneTransition(law: Law) bool {
-    for (transition_laws) |entry| {
-        if (entry.law == law) return true;
-    }
-    return false;
-}
-
 /// What is wrong with the transition under `law`, or null when the law holds of it.
 pub fn holds(law: Law, t: *const Transition) ?[]const u8 {
     var its_case = false;
@@ -3248,6 +3240,8 @@ fn answerResent(before: *const Before, w: *const @FieldType(core.Work, "answer_a
     };
 }
 
+/// How many answers are sent again to `computer`'s helper once the engine reaches it again: one for
+/// each answered line with no answer on its way, while the table and the input have room.
 fn resentOnListeningCount(before: *const Before, computer: ids.ComputerId) usize {
     var n: usize = 0;
     for (before.ask_lines.constSlice()) |*line| {
@@ -3262,36 +3256,6 @@ fn resentOnListeningCount(before: *const Before, computer: ids.ComputerId) usize
         n += 1;
     }
     return n;
-}
-
-/// The answers sent again to `computer`'s helper once the engine reaches it again, as the core
-/// sends them: each answered line with no answer on its way, in the order of the lines, while
-/// the table and the input have room. Each carries the version its answer was given under.
-fn resentOnListening(before: *const Before, computer: ids.ComputerId, out: *[limits.effects_per_input_max]Operation) []const Operation {
-    var n: usize = 0;
-    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
-        if (line.computer != computer) continue;
-        switch (line.status) {
-            .answered => {},
-            .held, .not_answered => continue,
-        }
-        const action = line.answer orelse continue;
-        if (n == out.len or before.operations.len + n >= limits.operations) break;
-        if (answerUnderWayBefore(before, computer, line.line)) continue;
-        out[n] = .{
-            .id = ids.make(ids.OperationId, before.next.operation + n),
-            .effect = ids.make(ids.EffectId, before.next.effect + n),
-            .work = .{ .answer_ask = .{
-                .computer = computer,
-                .fingerprint = line.fingerprint,
-                .line = line.line,
-                .action = action,
-                .version = time.answer_version,
-            } },
-        };
-        n += 1;
-    }
-    return out[0..n];
 }
 
 /// The answer of the line an ending answer named, sent again when the line was answered
@@ -4243,7 +4207,7 @@ const Change = struct {
     also_started: ?core.Work = null,
     /// A computer whose helper the engine reaches again: its answers on their way are asked again
     /// with their tries counted from zero, and its answered lines with none on its way are sent
-    /// again (`resentOnListening`).
+    /// again (`resentOnListeningCount`).
     relistens: ?ids.ComputerId = null,
     /// A narrowing of `computer`: the rules Allow & add answers are adding to it are taken in
     /// first (`carriedRule`).
@@ -4366,27 +4330,6 @@ fn portEnds(c: *const Change, port: *const api.PortRow) bool {
     return switch (port.state) {
         .open => true,
         .opening, .closing => false,
-    };
-}
-
-/// The operation an input starts, when it starts one: it takes the next number, and so does its
-/// effect.
-fn startedBy(before: *const Before, c: *const Change) ?Operation {
-    const work = c.started orelse return null;
-    return .{
-        .id = ids.make(ids.OperationId, before.next.operation),
-        .effect = ids.make(ids.EffectId, before.next.effect),
-        .work = work,
-    };
-}
-
-/// The second operation an input starts, after `startedBy`'s: it takes the number after.
-fn alsoStartedBy(before: *const Before, c: *const Change) ?Operation {
-    const work = c.also_started orelse return null;
-    return .{
-        .id = ids.make(ids.OperationId, before.next.operation + 1),
-        .effect = ids.make(ids.EffectId, before.next.effect + 1),
-        .work = work,
     };
 }
 

@@ -2453,28 +2453,6 @@ fn runSeeds(first: u64, count: u64, steps: usize, planted: Planted, tally: ?*Tal
 
 pub const Caught = struct { seed: u64, law: Law, step: usize };
 
-/// Searches seeds from 1 for a history in which `planted` breaks a law; null when none did in
-/// `seeds` seeds.
-pub fn findPlanted(planted: Planted, seeds: u64, steps: usize) ?Caught {
-    if (seeds == 0) return null;
-    const prefix: u64 = @min(seeds, 8);
-    {
-        const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
-        defer std.heap.page_allocator.destroy(w);
-        var s: u64 = 1;
-        while (s <= prefix) : (s += 1) {
-            if (runSeedWith(w, s, steps, planted, null)) |v| {
-                return .{ .seed = s, .law = v.law, .step = v.step };
-            }
-        }
-    }
-    if (prefix >= seeds) return null;
-    if (runSeeds(1 + prefix, seeds - prefix, steps, planted, null)) |fail| {
-        return .{ .seed = fail.seed, .law = fail.violation.law, .step = fail.violation.step };
-    }
-    return null;
-}
-
 const all_planted = blk: {
     const vals = std.enums.values(Planted);
     var out: [vals.len - 1]Planted = undefined;
