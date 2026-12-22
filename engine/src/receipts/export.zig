@@ -467,7 +467,7 @@ pub const HostAcc = struct {
         const vals = self.map.values();
         const out = try arena.alloc(HostTotal, keys.len);
         for (keys, vals, out) |k, v, *dst| {
-            const name = try named.shown(arena, k);
+            const name = try named.shown(arena, k, null);
             dst.* = .{ .host = name.text, .escaped = name.escaped, .bytes_out = v.out, .bytes_in = v.in };
         }
         return out;
@@ -1157,18 +1157,31 @@ pub fn fromEngine(l: *const Line) bool {
 ///
 /// A line with a field twice is never here: `parseLines` refuses it, so no text hides behind
 /// another of the same name.
+///
+/// A text is searched as it is and as the bytes it stands for when it is an escaped name, and so
+/// is a list of the bytes of one (`recorder.named`).
 pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    return anyHeld(lines, true, ctx, holds);
+}
+
+/// `anyString`, for a reader that takes what must not be shown out of the lists of bytes itself:
+/// they are not searched.
+pub fn anyStringButLists(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
+    return anyHeld(lines, false, ctx, holds);
+}
+
+fn anyHeld(lines: []const Line, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
     for (lines) |*l| {
         const every_field = !fromEngine(l);
         if (every_field and holds(ctx, l.kind)) return true;
-        if (objectHolds(l.object, false, every_field, ctx, holds, 1)) return true;
+        if (objectHolds(l.object, false, every_field, lists, ctx, holds, 1)) return true;
     }
     return false;
 }
 
 /// Whether `o` holds text `holds` finds. `outside` says it is held by a field of outside text,
 /// so all of it is. At the top of a line, `depth` 1, the envelope is skipped.
-fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
     if (depth > 32) return true;
     var it = o.iterator();
@@ -1177,40 +1190,27 @@ fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, ctx: any
         if (depth == 1 and isEnvelope(key)) continue;
         const read = outside or every_field;
         if (read and holds(ctx, key)) return true;
-        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, ctx, holds, depth + 1)) return true;
+        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, lists, ctx, holds, depth + 1)) return true;
     }
     return false;
 }
 
-fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+fn valueHolds(v: Value, outside: bool, every_field: bool, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     if (depth > 32) return true;
     return switch (v) {
-        .string, .number_string => |s| outside and holds(ctx, s),
+        .string => |s| outside and named.textHolds(s, ctx, holds),
+        .number_string => |s| outside and holds(ctx, s),
         .array => |a| blk: {
             // The bytes of a name that is not UTF-8 are a text too (`recorder.named`).
-            if (outside and named.isByteList(a.items) and byteListHolds(a.items, ctx, holds)) break :blk true;
+            if (lists and outside and named.isByteList(a.items) and named.listHolds(a.items, ctx, holds)) break :blk true;
             for (a.items) |item| {
-                if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break :blk true;
+                if (valueHolds(item, outside, every_field, lists, ctx, holds, depth + 1)) break :blk true;
             }
             break :blk false;
         },
-        .object => |o| objectHolds(o, outside, every_field, ctx, holds, depth + 1),
+        .object => |o| objectHolds(o, outside, every_field, lists, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
-}
-
-/// Whether the text whose bytes `items` are holds text `holds` finds, looked for in parts that
-/// overlap by half, which is longer than any form of a secret's value.
-fn byteListHolds(items: []const Value, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
-    var buf: [64 << 10]u8 = undefined;
-    defer std.crypto.secureZero(u8, buf[0..@min(items.len, buf.len)]);
-    var at: usize = 0;
-    while (true) : (at += buf.len / 2) {
-        const part = items[at..@min(items.len, at + buf.len)];
-        for (part, buf[0..part.len]) |*item, *b| b.* = @intCast(item.integer);
-        if (holds(ctx, buf[0..part.len])) return true;
-        if (at + part.len == items.len) return false;
-    }
 }
 
 /// Renders a receipt as `format` into memory from `arena`. A bundle is rendered by `bundle`.

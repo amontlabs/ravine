@@ -1147,6 +1147,46 @@ test "a secret value present only in a stored record is refused" {
     try testing.expectEqual(@as(usize, 0), c.rt.vault.count());
 }
 
+test "a secret whose value a record holds as the bytes of a name, or escaped in one, is refused, whether the record reads or not" {
+    // `/s3cret-v\xff`, and a value with a byte that is no character, as a newer helper writes it.
+    const cases = [_]struct { field: []const u8, value: []const u8 }{
+        .{ .field = "[47,115,51,99,114,101,116,45,118,255]", .value = "s3cret-v" },
+        .{ .field = "\"/s3cr\\\\xfet-v\"", .value = "s3cr\xfet-v" },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |reads| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        defer c.close();
+        const Fields = struct {
+            path: []const u8,
+
+            pub fn writeFields(f: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.beginWriteRaw();
+                try jw.writer.writeAll(f.path);
+                jw.endWriteRaw();
+            }
+        };
+        const scope = &c.rt.recording.engine_scope;
+        try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Fields{ .path = case.field });
+        try scope.commit();
+        if (!reads) {
+            // Text in the record's first line is another: its files are searched as they are.
+            var buf: [sys.path_max]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "{s}/000001.ravinerec", .{scope.dirZ()});
+            const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+            defer testing.allocator.free(bytes);
+            bytes[std.mem.indexOf(u8, bytes, "\"time\"").? + 1] = 'T';
+            c.sim.writeDurable(path, bytes);
+        }
+        try c.expectRefused(try addSecret("late", &.{"api.example.com"}, case.value));
+        // Another value is taken.
+        try testing.expect(try c.send(try addSecret("other", &.{"api.example.com"}, "s3cret-w")) == .reply);
+        try testing.expectEqual(@as(usize, 1), c.rt.vault.count());
+    };
+}
+
 /// A program inside `computer` asks to open `url`.
 /// The computer is started first when it does not run: only a computer that runs asks.
 fn askToOpen(c: *Caller, computer: api.ComputerId, url: []const u8) !void {

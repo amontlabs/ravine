@@ -26,6 +26,7 @@ const recorder = @import("recorder.zig");
 const segment = @import("segment.zig");
 
 const json = io.json;
+const named = @import("named.zig");
 const Source = recorder.Source;
 
 /// A source that numbers its lines: anything but the engine's own events, which the ring numbers.
@@ -886,12 +887,9 @@ const EntryFields = struct {
             },
             .line => |l| {
                 try writeCount(jw, l.count, l.n);
-                const key_filter = if (l.keys_checked) null else self.filter;
+                const filters: named.Filters = .{ .texts = self.filter, .lists = self.filter, .keys = if (l.keys_checked) null else self.filter };
                 var it = l.fields.iterator();
-                while (it.next()) |kv| {
-                    try writeKey(jw, kv.key_ptr.*, key_filter);
-                    try writeValue(jw, kv.value_ptr.*, self.filter, key_filter);
-                }
+                while (it.next()) |kv| try named.writeField(jw, l.fields, kv.key_ptr.*, kv.value_ptr.*, filters);
             },
         }
     }
@@ -920,21 +918,6 @@ fn namesPassIn(f: json.Filter, v: std.json.Value) bool {
     return true;
 }
 
-/// Writes the name of a source's field, through `filter` as its strings are.
-fn writeKey(jw: *json.Stringify, key: []const u8, filter: ?json.Filter) json.Error!void {
-    var owned: ?[]u8 = null;
-    if (filter) |f| owned = f.filter_fn(f.ctx, f.gpa, key) catch |err| switch (err) {
-        error.OutOfMemory => return error.WriteFailed,
-    };
-    defer if (owned) |o| {
-        std.crypto.secureZero(u8, o);
-        filter.?.gpa.free(o);
-    };
-    try jw.beginObjectFieldRaw();
-    try json.writeStringLiteral(jw.writer, owned orelse key);
-    jw.endObjectFieldRaw();
-}
-
 fn writeCount(jw: *json.Stringify, count: u64, n: ?u64) json.Error!void {
     try jw.objectField("count");
     try jw.beginObject();
@@ -945,34 +928,6 @@ fn writeCount(jw: *json.Stringify, count: u64, n: ?u64) json.Error!void {
         try jw.write(num);
     }
     try jw.endObject();
-}
-
-/// Writes a value of a source's fields, every string, names of fields among them, through
-/// `filter` (keys use `key_filter`, which is null when `namesPass` already verified every key).
-fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter, key_filter: ?json.Filter) json.Error!void {
-    switch (v) {
-        .null => try jw.write(null),
-        .bool => |b| try jw.write(b),
-        .integer => |i| try jw.write(i),
-        .float => |f| try jw.write(f),
-        // `readFields` took it only as a whole number of 64 bits.
-        .number_string => |s| try jw.write(bigUint(s) orelse return error.WriteFailed),
-        .string => |s| try json.writeString(jw, s, filter),
-        .array => |a| {
-            try jw.beginArray();
-            for (a.items) |item| try writeValue(jw, item, filter, key_filter);
-            try jw.endArray();
-        },
-        .object => |o| {
-            try jw.beginObject();
-            var it = o.iterator();
-            while (it.next()) |kv| {
-                try writeKey(jw, kv.key_ptr.*, key_filter);
-                try writeValue(jw, kv.value_ptr.*, filter, key_filter);
-            }
-            try jw.endObject();
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2104,6 +2059,62 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     try testing.expect(std.mem.indexOf(u8, out.items, "\"host\":\"ravine-secret-1.example\"") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"bytes\":3") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\"") != null);
+}
+
+test "counts on a scope: a secret's value is taken out of a name held as its bytes, or escaped, and the line says the name is escaped" {
+    const Hide = struct {
+        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+            var changed: ?[]u8 = null;
+            // A value of letters, and one with a byte that is no character and a backslash.
+            for ([_][]const u8{ "hunter2", "k\xfe\\y" }) |value| {
+                const from = changed orelse text;
+                if (std.mem.indexOf(u8, from, value) == null) continue;
+                const to = try std.mem.replaceOwned(u8, gpa, from, value, "PLACE");
+                if (changed) |c| gpa.free(c);
+                changed = to;
+            }
+            return changed;
+        }
+    };
+    var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
+    defer b.close();
+    const origin: Origin = .{ .outside_fact = .disk_tap };
+    try b.c.hello(origin, 1, 1, null, 0);
+    // What a source sends, and what the record holds of it.
+    const lines = [_]struct { []const u8, []const u8 }{
+        // `/hunter2\xff`, then with a backslash of its own.
+        .{ "{\"path\":[47,104,117,110,116,101,114,50,255],\"size\":3}", "\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true,\"size\":3}" },
+        .{ "{\"path\":[92,104,117,110,116,101,114,50,255]}", "\"path\":\"\\\\\\\\PLACE\\\\xff\",\"path_escaped\":true}" },
+        // One argument of several.
+        .{ "{\"argv\":[\"rm\",[104,117,110,116,101,114,50,255],[97,255]]}", "\"argv\":[\"rm\",\"PLACE\\\\xff\",[97,255]],\"argv_escaped\":true}" },
+        .{ "{\"o\":{\"path\":[104,117,110,116,101,114,50]}}", "\"o\":{\"path\":\"PLACE\",\"path_escaped\":true}}" },
+        // Escaped by the helper: the value is there as it is, or only as the bytes it stands for.
+        .{ "{\"path\":\"/hunter2\\\\xff\",\"path_escaped\":true}", "\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true}" },
+        .{ "{\"path\":\"/k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACE\",\"path_escaped\":true}" },
+        .{ "{\"path\":\"/hunter2k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACEPLACE\",\"path_escaped\":true}" },
+        // No value in it, and numbers that are no text.
+        .{ "{\"path\":[47,97,255],\"ports\":[22,8080],\"none\":[]}", "\"path\":[47,97,255],\"ports\":[22,8080],\"none\":[]}" },
+        .{ "{\"n\":[104,117,110,116,101,114,50,256]}", "\"n\":[104,117,110,116,101,114,50,256]}" },
+    };
+    for (lines, 1..) |line, n| try b.c.line(origin, 1, n, "file_change", line[0], 1);
+    try testing.expectEqual(@as(u64, 0), b.c.violations);
+    try b.scope.commit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+    var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+    // The line the count begins with.
+    _ = it.next();
+    for (lines) |line| {
+        const got = it.next().?;
+        testing.expect(std.mem.endsWith(u8, got, line[1])) catch |err| {
+            std.debug.print("sent {s}\ngot {s}\n", .{ line[0], got });
+            return err;
+        };
+    }
 }
 
 /// A scope of the simulated machine at `/rec/c1`, with its counts, the filter `filter` on every
