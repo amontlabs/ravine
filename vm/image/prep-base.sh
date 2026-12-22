@@ -80,8 +80,12 @@ hdiutil makehybrid -quiet -o "$W/seed.iso" -iso -joliet -default-volume-name cid
 pid=$!
 
 guest() {
+  # ssh runs ProxyCommand through a shell and reads % as its own: the socket's path is quoted for
+  # both.
+  local socket
+  socket="$(printf '%q' "$W/ssh.sock")"
   ssh -F /dev/null -q -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ProxyCommand="nc -U $W/ssh.sock" \
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ProxyCommand="nc -U ${socket//%/%%}" \
     ravine@ravine "$@"
 }
 
