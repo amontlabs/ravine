@@ -127,7 +127,9 @@ extension OpticalSpineModel {
         if let startMark = marks.first(where: { $0.id == start }), !startMark.isBefore(endMark), !way.way(to: end).contains(start) {
             return nil
         }
-        return way.opened(ReceiptSpan(from: start, to: end))
+        let opened = way.opened(ReceiptSpan(from: start, to: end))
+        // With no start to move back to, the engine begins the receipt where it begins one of `end` alone.
+        return opened.from == nil ? receipt(endingAt: end) : opened
     }
 
     /// The receipt that ends at `end`, from the nearest checkpoint on the way to it.
@@ -1126,7 +1128,7 @@ final class OpticalSpineCanvasNSView: NSView {
         case .sweep:
             guard let end = nearestMarkUnbounded(at: max(drag.x0, drag.x), in: own, on: axis) else { return nil }
             return start(near: min(drag.x0, drag.x), of: end.id).map { ReceiptSpan(from: $0, to: end.id) }
-                ?? ReceiptSpan(endingAt: end.id)
+                ?? m.receipt(endingAt: end.id)
         case nil:
             return cur
         }

@@ -528,6 +528,10 @@ import Testing
         #expect(rail().click(18) == ReceiptSpan(from: 2, to: 3))
         #expect(rail(ReceiptSpan(from: 3, to: 4)).drag(18, 49) == ReceiptSpan(from: 2, to: 4))
         #expect(rail(ReceiptSpan(from: 1, to: 4)).click(18, shift: true) == ReceiptSpan(from: 3, to: 4))
+        // #2 and #4 stand before their parents, and #3 was taken after a restore to #1: no checkpoint
+        // on the way to #3 is older than #2, so the receipt begins where the engine begins one of #3.
+        let parted = Rail(own: [(1, nil, 50), (2, 1, 18), (4, 2, 22), (3, 1, 30)], receipt: ReceiptSpan(from: 2, to: 4))
+        #expect(parted.drag(22, 30) == ReceiptSpan(from: 1, to: 3))
     }
 
     private static func line(_ kind: String, at timeNs: Int64) -> RecordLine {
