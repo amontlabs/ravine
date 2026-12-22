@@ -1156,9 +1156,11 @@ const Walker = struct {
         if (w.opts.stopping) |s| if (s.load(.acquire)) return error.Stopping;
     }
 
-    fn ignored(w: *Walker, rel: []const u8, is_dir: bool) bool {
+    fn ignored(w: *Walker, rel: []const u8, is_dir: bool) Error!bool {
         const fold = w.root.fold;
-        return w.set.decide(w.scope_first, rel, is_dir, fold) orelse ignore.decideIn(w.root.global.items, rel, is_dir, fold) orelse false;
+        const stopping = w.opts.stopping;
+        return try w.set.decide(w.scope_first, rel, is_dir, fold, stopping) orelse
+            try ignore.decideIn(w.root.global.items, rel, is_dir, fold, stopping) orelse false;
     }
 
     /// Counts one more entry sent, and checks the bounds.
@@ -1301,7 +1303,7 @@ const Walker = struct {
         if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
         try w.full.appendSlice(w.gpa, name);
         if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
-            if (w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
+            if (try w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
                 return;
             }
@@ -1844,6 +1846,28 @@ test "files imported: a link to a file outside the folder is left behind, and th
     try testing.expectEqual(@as(u32, 2), walked.summary.skipped_links_outside);
     try testing.expectEqual(@as(u32, 1), walked.summary.links);
     try testing.expectEqual(@as(u32, 1), walked.summary.files);
+}
+
+/// Raises the walk's stop as an entry of the stream begins.
+fn stopNow(ctx: ?*anyopaque) void {
+    const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+    flag.store(true, .release);
+}
+
+test "a stop asked while an entry is held against the patterns ends the walk before the next pattern" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    // Every pattern ignores the one file there is: a walk that went on would leave it behind and
+    // end as if it had seen all of the folder.
+    _ = try tmp.writeFile("root/.gitignore", "*\n");
+    var stopping: std.atomic.Value(bool) = .init(false);
+    const opts: Options = .{ .stopping = &stopping, .hooks = .{ .ctx = &stopping, .between = stopNow } };
+    var root = try Root.open(testing.allocator, try tmp.path("root"), &opts);
+    defer root.close();
+    _ = try plan(testing.allocator, &root, &opts);
+    var out: Writer.Discarding = .init(&.{});
+    try testing.expectError(error.Stopping, stream(testing.allocator, &root, &opts, &out.writer));
 }
 
 const Swap = struct {

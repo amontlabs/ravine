@@ -102,18 +102,23 @@ pub const Set = struct {
 
     /// What the patterns from index `from` on say of `rel` (relative to the top of their
     /// repository): `true` ignored, `false` re-included, null when none matches.
-    pub fn decide(s: *const Set, from: usize, rel: []const u8, is_dir: bool, fold: bool) ?bool {
-        return decideIn(s.patterns.items[from..], rel, is_dir, fold);
+    pub fn decide(s: *const Set, from: usize, rel: []const u8, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
+        return decideIn(s.patterns.items[from..], rel, is_dir, fold, stopping);
     }
 };
 
-/// What `patterns` say of `rel`: the last that matches decides.
-pub fn decideIn(patterns: []const Pattern, rel: []const u8, is_dir: bool, fold: bool) ?bool {
+/// Raised by the teardown: what waits on it is not kept.
+pub const Stop = ?*const std.atomic.Value(bool);
+
+/// What `patterns` say of `rel`: the last that matches decides. `stopping` is looked at before
+/// each pattern: one is decided in milliseconds at most, but a project may bring any number.
+pub fn decideIn(patterns: []const Pattern, rel: []const u8, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
     const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
     const name = if (slash) |at| rel[at + 1 ..] else rel;
     var i = patterns.len;
     while (i > 0) {
         i -= 1;
+        if (stopping) |s| if (s.load(.acquire)) return error.Stopping;
         const p = patterns[i];
         if (matchesWith(p, rel, name, is_dir, fold)) return !p.negate;
     }
@@ -690,8 +695,8 @@ test "the matcher agrees with git check-ignore on random patterns of many stars"
                 const git_ignored = pattern.len > 0 and pattern[0] != '!';
                 var end: usize = 0;
                 const ours = while (std.mem.indexOfScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
-                    if (decideIn(patterns.items, path[0..slash], true, fold) orelse false) break true;
-                } else decideIn(patterns.items, path, false, fold) orelse false;
+                    if (try decideIn(patterns.items, path[0..slash], true, fold, null) orelse false) break true;
+                } else try decideIn(patterns.items, path, false, fold, null) orelse false;
                 if (git_ignored != ours) {
                     std.debug.print("disagree on {s}: git {} (pattern {s}), ours {}, of\n{s}", .{ path, git_ignored, pattern, ours, lines.items });
                     return error.TestUnexpectedResult;
@@ -723,7 +728,7 @@ fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern,
             .directory => true,
             .file, .socket, .symlink, .other => false,
         };
-        const verdict = set.decide(0, rel, is_dir, fold) orelse decideIn(exclude, rel, is_dir, fold) orelse false;
+        const verdict = try set.decide(0, rel, is_dir, fold, null) orelse try decideIn(exclude, rel, is_dir, fold, null) orelse false;
         if (next == null) return verdict;
         if (verdict) return true;
         end = upto;
