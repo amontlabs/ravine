@@ -550,8 +550,7 @@ pub const Root = struct {
             i -= 1;
             const dir_fd = levels.items[i].fd;
             if (try readPatterns(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
-                errdefer gpa.free(bytes);
-                try files.append(gpa, .{ .base = try gpa.dupe(u8, prefix.items[0..base_len]), .bytes = bytes });
+                try addPatterns(gpa, &files, prefix.items[0..base_len], bytes);
             }
             // The next folder down is named by this level's child.
             const child_len = levels.items[i].shown_len;

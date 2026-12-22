@@ -564,3 +564,52 @@ test "files imported: the excludes file a repository's own config names is read"
     try fixture.expectRun(&.{ "git", "-C", try tmp.path("r0"), "config", "core.excludesFile", try tmp.path("pipe") });
     try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("r0"), &.{ .home = home }));
 }
+
+/// Opens, plans and streams `source` with `gpa`, whose allocations may fail.
+fn walkOnce(gpa: std.mem.Allocator, source: []const u8, home: []const u8) !void {
+    const opts: walk.Options = .{ .home = home, .https_remotes = true };
+    var root = try walk.Root.open(gpa, source, &opts);
+    defer root.close();
+    _ = try walk.plan(gpa, &root, &opts);
+    var out: Writer.Discarding = .init(&.{});
+    _ = try walk.stream(gpa, &root, &opts, &out.writer);
+}
+
+test "files imported: a walk that runs out of memory says so, and keeps none of it" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/all\n");
+    _ = try tmp.writeFile("home/all", "*.all\n");
+    _ = try tmp.mkdir("repo");
+    try makeGitDir(&tmp, "repo/.git");
+    _ = try tmp.writeFile("repo/.git/config", "[core]\n\texcludesFile = mine\n");
+    _ = try tmp.writeFile("repo/mine", "*.mine\n");
+    _ = try tmp.mkdir("repo/.git/info");
+    _ = try tmp.writeFile("repo/.git/info/exclude", "*.info\n");
+    _ = try tmp.writeFile("repo/.gitignore", "*.top\n");
+    _ = try tmp.mkdir("repo/a");
+    _ = try tmp.writeFile("repo/a/.gitignore", "donn\u{e9}es\n");
+    _ = try tmp.mkdir("repo/a/b");
+    _ = try tmp.writeFile("repo/a/b/donne\u{301}es", "x");
+    try fixture.symlink("../b/f", try tmp.path("repo/a/b/l"));
+    _ = try tmp.mkdir("repo/a/b/c");
+    try makeGitDir(&tmp, "repo/a/b/c/.git");
+    _ = try tmp.mkdir("repo/a/b/c/.git/info");
+    _ = try tmp.writeFile("repo/a/b/c/.git/info/exclude", "*.info\n");
+    _ = try tmp.writeFile("repo/a/b/c/.git/config", "[core]\n\texcludesFile = mine\n[remote \"o\"]\n\turl = git@h:o/r\n");
+    _ = try tmp.writeFile("repo/a/b/c/mine", "*.mine\n");
+    // One with a file of patterns in each of more folders above the root than their list first
+    // has room for.
+    _ = try tmp.mkdir("deep");
+    try makeGitDir(&tmp, "deep/.git");
+    const deepest = "deep" ++ fixture.rep("/d", 24);
+    for (1..25) |i| {
+        const at = deepest[0 .. "deep".len + 2 * i];
+        _ = try tmp.mkdir(at);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "{s}/.gitignore", .{at}), "*.top\n");
+    }
+    for ([_][]const u8{ "repo/a/b", deepest }) |rel| {
+        try testing.checkAllAllocationFailures(testing.allocator, walkOnce, .{ @as([]const u8, try tmp.path(rel)), @as([]const u8, home) });
+    }
+}
