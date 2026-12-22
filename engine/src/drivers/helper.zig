@@ -1090,25 +1090,27 @@ pub const HelperDriver = struct {
         const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
             error.Stopping => null,
         };
-        if (outcome) |o| {
-            if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
+        {
+            // The result and the end of the effect are one step: whoever takes the result may
+            // issue the same effect again at once, and `issue` lets go of one still under way.
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (outcome) |o| if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
                 error.Full => {
                     _ = self.dropped.fetchAdd(1, .monotonic);
                 },
             };
-            // A set read before the result carried a generation the engine did not hold yet: it
-            // is handed over again after it.
-            switch (job.row.effect) {
-                .start_computer => |e| self.listenersAgain(@backingInt(e.computer)),
-                .restore_checkpoint => |e| self.listenersAgain(@backingInt(e.computer)),
-                .setup_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .import_files => {},
-                .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
-                .answer_ask, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
-            }
+            self.unmarkBusy(job.row.id);
         }
-        self.mutex.lock();
-        self.unmarkBusy(job.row.id);
-        self.mutex.unlock();
+        // A set read before the result carried a generation the engine did not hold yet: it is
+        // handed over again after it.
+        if (outcome != null) switch (job.row.effect) {
+            .start_computer => |e| self.listenersAgain(@backingInt(e.computer)),
+            .restore_checkpoint => |e| self.listenersAgain(@backingInt(e.computer)),
+            .setup_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .import_files => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
+            .answer_ask, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
+        };
         job.deinit(self.gpa);
     }
 
