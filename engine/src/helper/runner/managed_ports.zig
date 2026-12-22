@@ -976,11 +976,12 @@ pub fn originForm(out: []u8, head: []const u8, req: Head) ?[]const u8 {
     const path = head[req.path_start..req.target_end];
     w.writeAll(head[0..req.target_start]) catch return null;
     w.writeAll(if (path.len == 0) "/" else path) catch return null;
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return null;
-    w.writeAll(head[req.target_end..line_end]) catch return null;
-    const body_at = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return null;
-    if (line_end < body_at) writeHeaders(&w, head[line_end + 2 .. body_at]) catch return null;
-    w.writeAll("\r\nConnection: close\r\n\r\n") catch return null;
+    // The rest of the request line, then the headers.
+    var kept = KeptHead.of(head) orelse return null;
+    const first = kept.next() orelse return null;
+    w.writeAll(first[req.target_end..]) catch return null;
+    while (kept.next()) |part| w.writeAll(part) catch return null;
+    w.writeAll(closing_end) catch return null;
     return w.buffered();
 }
 
@@ -1025,38 +1026,66 @@ pub fn closingReply(out: []u8, head: []const u8) ?[]const u8 {
 /// headers replaced by `Connection: close`.
 pub fn closingHead(out: []u8, head: []const u8) ?[]const u8 {
     var w: std.Io.Writer = .fixed(out);
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return null;
-    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return null;
-    w.writeAll(head[0..line_end]) catch return null;
-    if (line_end < end) writeHeaders(&w, head[line_end + 2 .. end]) catch return null;
-    w.writeAll("\r\nConnection: close\r\n\r\n") catch return null;
+    var kept = KeptHead.of(head) orelse return null;
+    while (kept.next()) |part| w.writeAll(part) catch return null;
+    w.writeAll(closing_end) catch return null;
     return w.buffered();
 }
 
-fn filterConnectionHeaders(lines_text: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
-    var lines = std.mem.splitSequence(u8, lines_text, "\r\n");
-    var dropping = false;
-    while (lines.next()) |h| {
-        if (h.len > 0 and (h[0] == ' ' or h[0] == '\t')) {
-            if (!dropping) try emit(ctx, h);
-            continue;
-        }
-        const name = std.mem.trim(u8, h[0 .. std.mem.indexOfScalar(u8, h, ':') orelse h.len], " \t");
-        dropping = std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "proxy-connection") or std.ascii.eqlIgnoreCase(name, "keep-alive");
-        if (!dropping) try emit(ctx, h);
-    }
-}
+/// What ends a head made to say that its connection closes.
+const closing_end = "\r\nConnection: close\r\n\r\n";
 
-/// Writes each header line of `lines`, each after `\r\n`, but the ones that say how the
-/// connection goes on, with the lines folded under them.
-fn writeHeaders(w: *std.Io.Writer, lines_text: []const u8) error{WriteFailed}!void {
-    filterConnectionHeaders(lines_text, w, struct {
-        fn put(wr: *std.Io.Writer, line: []const u8) error{WriteFailed}!void {
-            try wr.writeAll("\r\n");
-            try wr.writeAll(line);
+/// A head up to the end of its last header, without the headers that say how the connection goes
+/// on nor the lines folded under them: each part is as long a run of the head as it can be.
+const KeptHead = struct {
+    head: []const u8,
+    /// Where the next part starts: the head's first line, or a line's `\r\n`.
+    at: usize = 0,
+
+    /// Null when `head` has no empty line to end it.
+    fn of(head: []const u8) ?KeptHead {
+        const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return null;
+        return .{ .head = head[0..end] };
+    }
+
+    fn next(k: *KeptHead) ?[]const u8 {
+        while (k.at < k.head.len) {
+            const from = k.at;
+            // The first line is no header, and is kept whatever it says.
+            var to = if (from == 0) k.lineEnd(0) else from;
+            while (to < k.head.len and !k.dropped(to)) to = k.lineEnd(to + 2);
+            // The dropped headers after this part, with their folded lines.
+            k.at = to;
+            while (k.at < k.head.len and k.dropped(k.at)) {
+                k.at = k.lineEnd(k.at + 2);
+                while (k.at < k.head.len and k.folded(k.at)) k.at = k.lineEnd(k.at + 2);
+            }
+            if (to > from) return k.head[from..to];
         }
-    }.put) catch return error.WriteFailed;
-}
+        return null;
+    }
+
+    fn lineEnd(k: *const KeptHead, from: usize) usize {
+        return std.mem.indexOfPos(u8, k.head, from, "\r\n") orelse k.head.len;
+    }
+
+    /// Whether the line after the `\r\n` at `at` goes on the one before it.
+    fn folded(k: *const KeptHead, at: usize) bool {
+        const line = k.head[at + 2 ..];
+        return line.len > 0 and (line[0] == ' ' or line[0] == '\t');
+    }
+
+    /// Whether the line after the `\r\n` at `at` is a header that says how the connection goes on.
+    fn dropped(k: *const KeptHead, at: usize) bool {
+        if (k.folded(at)) return false;
+        const line = k.head[at + 2 .. k.lineEnd(at + 2)];
+        const name = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, ':') orelse line.len], " \t");
+        for ([_][]const u8{ "connection", "proxy-connection", "keep-alive" }) |n| {
+            if (std.ascii.eqlIgnoreCase(name, n)) return true;
+        }
+        return false;
+    }
+};
 
 fn bodyLengthOrRespond(mac: Fd, head: []const u8) ?usize {
     return switch (lengthOf(head)) {
@@ -1073,21 +1102,12 @@ fn bodyLengthOrRespond(mac: Fd, head: []const u8) ?usize {
     };
 }
 
-/// Streams `head` to `guest` with connection-persistence headers replaced by `Connection: close`,
-/// without allocating a second 128 KiB stack buffer.
+/// Sends `head` to `guest` as `closingHead` makes it, from where it lies, with no second buffer of
+/// `forward_head_max` on the stack.
 fn sendClosingHead(guest: Fd, head: []const u8) error{SendFailed}!void {
-    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return error.SendFailed;
-    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return error.SendFailed;
-    try sendAll(guest, head[0..line_end]);
-    if (line_end < end) {
-        filterConnectionHeaders(head[line_end + 2 .. end], guest, struct {
-            fn put(fd: Fd, line: []const u8) error{SendFailed}!void {
-                try sendAll(fd, "\r\n");
-                try sendAll(fd, line);
-            }
-        }.put) catch return error.SendFailed;
-    }
-    try sendAll(guest, "\r\nConnection: close\r\n\r\n");
+    var kept = KeptHead.of(head) orelse return error.SendFailed;
+    while (kept.next()) |part| try sendAll(guest, part);
+    try sendAll(guest, closing_end);
 }
 
 const PreviewHead = struct {
@@ -2141,6 +2161,37 @@ const FakeBoundary = struct {
         _ = b.refused.fetchAdd(1, .monotonic);
     }
 };
+
+test "a head is sent to the guest as closingHead makes it, in as few writes as its kept runs" {
+    const Case = struct { head: []const u8, writes: usize };
+    const cases = [_]Case{
+        .{ .head = "GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nAccept: */*\r\nCookie: a=b\r\n\r\n", .writes = 3 },
+        .{ .head = "GET / HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n", .writes = 2 },
+        .{ .head = "GET / HTTP/1.1\r\nConnection: x\r\n y\r\n\tz\r\nKEEP-ALIVE : 5\r\nproxy-connection: k\r\nHost: a\r\n b\r\n\r\n", .writes = 3 },
+        .{ .head = "Connection: x\r\n folded\r\nConnection\r\n\r\n", .writes = 2 },
+        .{ .head = "GET / HTTP/1.1\r\n\r\n", .writes = 2 },
+    };
+    const want = [_][]const u8{
+        "GET / HTTP/1.1\r\nHost: a\r\nAccept: */*\r\nCookie: a=b\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\n b\r\nConnection: close\r\n\r\n",
+        "Connection: x\r\n folded\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+    };
+    // Each write is one datagram here.
+    var ends: [2]Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.DGRAM, 0, &ends));
+    defer for (ends) |fd| sys.close(fd);
+    for (cases, want) |case, text| {
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(text, closingHead(&out, case.head).?);
+        try sendClosingHead(ends[0], case.head);
+        var got: usize = 0;
+        for (0..case.writes) |_| got += @intCast(c.recv(ends[1], out[got..].ptr, out.len - got, 0));
+        try testing.expectEqualStrings(text, out[0..got]);
+        try testing.expect(!try io.socket.pollReadable(ends[1], 0));
+    }
+}
 
 test "a preview client that ends its writing inside a CONNECT head is let go at once" {
     var ends: [2]Fd = undefined;
