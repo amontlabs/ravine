@@ -2499,6 +2499,8 @@ const InstallProgressBridge = struct {
 /// Wire string for server setup outcomes (`unreachable_host` -> `"unreachable"`, others `@tagName`).
 fn serverOutcomeStr(o: anytype) []const u8 {
     const tag = @tagName(o);
+    // The answer has no word for an install not known to have ended: its detail says so.
+    if (std.mem.eql(u8, tag, "unfinished")) return "failed";
     return if (std.mem.eql(u8, tag, "unreachable_host")) "unreachable" else tag;
 }
 

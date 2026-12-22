@@ -312,7 +312,7 @@ pub const InstallOptions = struct {
     limits: InstallLimits = .{},
 };
 
-/// How long an install waits on its server. What the server says renews none of these: only the
+/// How long an install waits on its server. Nothing else the server says renews these: only the
 /// step it is waited for ends a wait, or for the files, the server taking more of them.
 pub const InstallLimits = struct {
     /// Until the script is ready; null for the connection's own time and 20 s, as for the check.
@@ -320,19 +320,24 @@ pub const InstallLimits = struct {
     /// For the server to take more of what it is sent, and to ask for the files once it has their
     /// hashes.
     stall_ms: u32 = 60 * 1000,
-    /// From the last byte sent to the end of the session: the files are unpacked and hashed, and
-    /// the service restarted, which may take its `TimeoutStopSec` to stop and as long to start.
+    /// Once it has them all, for each step it says it took. The longest is the service's restart,
+    /// which may take its `TimeoutStopSec` to stop and as long to start.
     finish_ms: u32 = 300 * 1000,
 };
 
 /// The detail of an install whose server was waited for longer than its limits.
 pub const timed_out_detail = "the server stopped answering";
+/// The detail of one whose server had all the files, and did not say how it ended.
+pub const unfinished_detail = "the server stopped answering before it said how the install ended: it may still be finishing there, and running this again is safe";
 
 pub const InstallOutcome = enum {
     ok,
     hash_mismatch,
     service_start_failed,
     unreachable_host,
+    /// The server had all the files and did not say how it ended: it may still be finishing, or be
+    /// done.
+    unfinished,
     failed,
 };
 
@@ -652,10 +657,14 @@ pub const install_script: []const u8 =
     \\  if [ "$GOT_END" -ne 1 ]; then
     \\    cleanup_stage; printf 'RAVINE_ERR truncated_manifest\n'; exit 1
     \\  fi
+    \\  # Once it has the files, the install goes on to its end though nobody listens any more.
+    \\  trap '' HUP PIPE
+    \\  step() { printf 'RAVINE_STEP\n' 2>/dev/null || true; }
     \\  printf 'RAVINE_STREAM\n'
     \\  if ! tar -xf - -C "$STAGE"; then
     \\    cleanup_stage; printf 'RAVINE_ERR tar_failed\n'; exit 1
     \\  fi
+    \\  step
     \\  hash_of() {
     \\    if command -v sha256sum >/dev/null 2>&1; then
     \\      sha256sum "$1" | { IFS=' ' read -r h _ && printf '%s\n' "$h"; }
@@ -677,6 +686,7 @@ pub const install_script: []const u8 =
     \\      printf 'RAVINE_HASH_MISMATCH %s\n' "$fname"
     \\      exit 1
     \\    fi
+    \\    step
     \\  done < "$MANIFEST"
     \\  rm -f "$MANIFEST"
     \\  chmod 0755 "$STAGE/ravine" "$STAGE/ravine-engine" "$STAGE/ravine-helper" "$STAGE/gvproxy" || { cleanup_stage; exit 1; }
@@ -721,7 +731,7 @@ pub const install_script: []const u8 =
     \\  chmod 0644 "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  mv -f "$UNIT_TMP" "$UNIT_DIR/ravine-engine.service" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  printf 'RAVINE_PHASE service\n'
-    \\  if ! (systemctl --user daemon-reload >/dev/null && systemctl --user enable ravine-engine.service >/dev/null && systemctl --user restart ravine-engine.service >/dev/null && systemctl --user is-active --quiet ravine-engine.service); then
+    \\  if ! (systemctl --user daemon-reload >/dev/null && step && systemctl --user enable ravine-engine.service >/dev/null && step && systemctl --user restart ravine-engine.service >/dev/null && step && systemctl --user is-active --quiet ravine-engine.service); then
     \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\    exit 1
     \\  fi
@@ -1102,8 +1112,12 @@ const Push = struct {
     /// When the step under way is waited for no longer.
     deadline: socket.Deadline = .{ .end_ns = 0 },
     reader: LineReader = .{},
+    /// The files are being sent: each part the server takes renews the time it has.
+    sending: bool = false,
     /// The session took no more: nothing else is sent, and what it says is still read.
     send_failed: bool = false,
+    /// The server has all the files.
+    sent_all: bool = false,
     said_ok: bool = false,
     said_service_failed: bool = false,
     mismatch: ?[]u8 = null,
@@ -1130,13 +1144,28 @@ const Push = struct {
         if (try self.reaches("RAVINE_READY")) {
             self.within(limits.stall_ms);
             try self.sendManifest();
-            if (try self.reaches("RAVINE_STREAM")) try self.sendArchive();
+            if (try self.reaches("RAVINE_STREAM")) {
+                self.sending = true;
+                try self.sendArchive();
+                self.sent_all = !self.send_failed;
+            }
         }
         _ = c.shutdown(self.fd, c.SHUT.WR);
         if (self.reader.timed_out) return;
         self.within(limits.finish_ms);
-        while (self.reader.nextLine(self.fd, self.deadline)) |line| try self.take(line);
+        var steps_left: usize = steps_max;
+        while (self.reader.nextLine(self.fd, self.deadline)) |line| {
+            const step = std.mem.eql(u8, line, "RAVINE_STEP") or std.mem.startsWith(u8, line, "RAVINE_PHASE ");
+            if (step and steps_left > 0) {
+                steps_left -= 1;
+                self.within(limits.finish_ms);
+            }
+            try self.take(line);
+        }
     }
+
+    /// The most steps that renew the wait for the end: `install_script` says fewer.
+    const steps_max = 24;
 
     /// The step that starts now is waited for `ms`. A clock that cannot be read ends every wait.
     fn within(self: *Push, ms: u32) void {
@@ -1154,6 +1183,7 @@ const Push = struct {
                 },
             };
             left = left[sent..];
+            if (sent > 0 and self.sending) self.within(self.opts.limits.stall_ms);
             if (sent == 0 and !waitFor(self.fd, socket.poll_out, self.deadline)) {
                 self.reader.timed_out = true;
                 self.send_failed = true;
@@ -1219,7 +1249,6 @@ const Push = struct {
             const total = self.bundle.totals.get(payload.phase);
             if (phase != payload.phase) self.report(payload.phase, 0, total);
             phase = payload.phase;
-            self.within(self.opts.limits.stall_ms);
             self.send(&tar.buildFileHeader(payload.name, 0o600, file.size, 0));
             if (self.send_failed) return;
             var buf: [64 * 1024]u8 = undefined;
@@ -1228,7 +1257,6 @@ const Push = struct {
                 const want: usize = @intCast(@min(file.size - offset, buf.len));
                 const n = sys.preadFull(file.fd, buf[0..want], offset) catch return error.BundleReadFailed;
                 if (n == 0) return error.BundleReadFailed;
-                self.within(self.opts.limits.stall_ms);
                 self.send(buf[0..n]);
                 if (self.send_failed) return;
                 offset += n;
@@ -1254,6 +1282,8 @@ const Push = struct {
             .service_start_failed
         else if (self.said_ok and code == 0 and !self.send_failed)
             .ok
+        else if (self.sent_all and self.detail == null and !self.said_ok and (code == null or code == 255))
+            .unfinished
         else if (code == 255)
             .unreachable_host
         else
@@ -1269,6 +1299,10 @@ const Push = struct {
             .unreachable_host, .failed => {
                 res.detail = handOver(&self.detail);
                 if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
+                return res;
+            },
+            .unfinished => {
+                res.detail = try self.gpa.dupe(u8, unfinished_detail);
                 return res;
             },
         }
@@ -2392,7 +2426,7 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
 }
 
 test "installServer: a server that stays connected and silent, or only noisy, is left once its time passed" {
-    const Case = struct { body: []const u8, limits: InstallLimits };
+    const Case = struct { body: []const u8, limits: InstallLimits, outcome: InstallOutcome = .failed };
     const long = 60_000;
     // What a server that got as far as the files does first.
     const ready = "printf 'RAVINE_READY\\n'\nwhile IFS= read -r line; do if [ \"$line\" = END ]; then break; fi; done\n";
@@ -2403,7 +2437,12 @@ test "installServer: a server that stays connected and silent, or only noisy, is
         .{ .body = "while :; do echo noise; sleep 0.05; done", .limits = .{ .ready_ms = 300, .stall_ms = long, .finish_ms = long } },
         .{ .body = ready ++ stay, .limits = .{ .ready_ms = long, .stall_ms = 300, .finish_ms = long } },
         .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = 300, .finish_ms = 300 } },
-        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 } },
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 }, .outcome = .unfinished },
+        // Once they are sent, what is no step of the install renews nothing, nor do steps without end.
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\nwhile :; do echo noise; sleep 0.05; done", .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 }, .outcome = .unfinished },
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\nwhile :; do echo RAVINE_STEP; sleep 0.02; done", .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 }, .outcome = .unfinished },
+        // The connection is lost there: ssh ends by itself.
+        .{ .body = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\nexit 255", .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = long }, .outcome = .unfinished },
         // The session's streams end, and its ssh does not.
         .{ .body = "exec </dev/null >/dev/null\n" ++ stay, .limits = .{ .ready_ms = long, .stall_ms = long, .finish_ms = 300 } },
     };
@@ -2419,8 +2458,8 @@ test "installServer: a server that stays connected and silent, or only noisy, is
             var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = cases[idx].limits });
             defer res.deinit(gpa);
             try testing.expect(!deadline.expired());
-            try testing.expectEqual(InstallOutcome.failed, res.outcome);
-            try testing.expectEqualStrings(timed_out_detail, res.detail.?);
+            try testing.expectEqual(cases[idx].outcome, res.outcome);
+            try testing.expectEqualStrings(if (cases[idx].outcome == .unfinished) unfinished_detail else timed_out_detail, res.detail.?);
         }
     }.run);
 }
@@ -2496,6 +2535,77 @@ test "a push whose session takes no more stops at once, after a file as before t
         try testing.expect(push.send_failed);
         try testing.expectEqual(leaves[0] == .runtime, rig.runtime_reported);
     }
+}
+
+test "a push to a session that takes a little at a time goes on for as long as it takes some" {
+    var td = try testdir.make();
+    defer td.remove();
+    var rig: PushRig = undefined;
+    try rig.make(&td, .service, 0);
+    defer rig.remove();
+    // One buffer takes the session twice the limit, and each part of it a tenth.
+    rig.opts.limits.stall_ms = 1000;
+    const slow = try std.Thread.spawn(.{}, struct {
+        fn read(fd: sys.Fd) void {
+            var buf: [8 * 1024]u8 = undefined;
+            while ((sys.readSome(fd, &buf) catch 0) > 0) _ = c.poll(&.{}, 0, 100);
+        }
+    }.read, .{rig.theirs});
+    var push = rig.push();
+    defer push.deinit();
+    try sys.setNonBlocking(rig.ours);
+    push.sending = true;
+    push.within(rig.opts.limits.stall_ms);
+    push.send(&@as([200 * 1024]u8, @splat('b')));
+    _ = c.shutdown(rig.ours, c.SHUT.RDWR);
+    slow.join();
+    try testing.expect(!push.send_failed and !push.reader.timed_out);
+}
+
+test "every step an install takes on the server after the files is said, and one that is long is waited for" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    // Each part of the service's start takes most of the limit, and all of them more than it.
+    try rig.program("systemctl", "sleep 0.6\n", .{});
+    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 2000 } });
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+}
+
+/// An ssh whose command goes on when the ssh itself is ended, as on a server.
+const detached_ssh = "HOME='{0s}'\nPATH='{1s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec 3<&0\n/bin/sh \"$@\" <&3 3<&- &\nexec 3<&-\nwait $!";
+
+/// Waits for the log `name` of `rig` to hold `text` `times` times.
+fn waitForLog(rig: *const Rig, name: []const u8, text: []const u8, times: usize) !void {
+    const deadline = try socket.Deadline.afterMs(30_000);
+    while (!deadline.expired()) : (_ = c.poll(&.{}, 0, 20)) {
+        const log = rig.log(name) catch continue;
+        defer testing.allocator.free(log);
+        if (std.mem.count(u8, log, text) >= times) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "an install its server went silent in still finishes there, and one run again meanwhile is safe" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    var body_buf: [1024]u8 = undefined;
+    rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-detached", try std.fmt.bufPrint(&body_buf, detached_ssh, .{ rig.home, rig.bin }), &rig.ssh_buf);
+    // The service's restart is held until the test lets it go.
+    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *restart*) while [ ! -e '{0s}/go' ]; do sleep 0.05; done ;; esac\n", .{rig.td.path()});
+    var first = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1500 } });
+    defer first.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.unfinished, first.outcome);
+    try testing.expectEqualStrings(unfinished_detail, first.detail.?);
+    try waitForLog(&rig, "systemctl.log", "restart", 1);
+    try testdir.writeFile(rig.td.path(), "go", "");
+    try waitForLog(&rig, "systemctl.log", "is-active", 1);
+    var second = try rig.install(testing.allocator);
+    defer second.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, second.outcome);
+    try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "FAKE_PAYLOAD_OF_vmlinux_0123456789");
 }
 
 test "a push keeps its session's input open while an error line of any length still arrives" {

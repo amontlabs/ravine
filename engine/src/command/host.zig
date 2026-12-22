@@ -515,6 +515,14 @@ fn runInstall(
             res.deinit(world.gpa);
             return .{ .failed = @backingInt(Exit.failed) };
         },
+        .unfinished => {
+            say: {
+                world.err.print("ravine host: {s}.\n", .{server_setup.unfinished_detail}) catch break :say;
+                world.err.flush() catch break :say;
+            }
+            res.deinit(world.gpa);
+            return .{ .failed = @backingInt(Exit.failed) };
+        },
         .failed => {
             say: {
                 if (res.detail) |d| {
