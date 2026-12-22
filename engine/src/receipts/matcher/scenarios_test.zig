@@ -663,6 +663,24 @@ test "a socket's report let go before its connection's line is a gap up to the n
     try w.expect(hidden, .{ .unattributed = .no_report });
 }
 
+test "a freeing seen before the making of its file, given back after a crash, says what the making does" {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2801, .gen = 1 };
+    // A makes a file with no name, and B says it wrote it too: the making is of neither alone.
+    try w.rep(100, .{ .name = .{ .op = .tmpfile, .file = key, .tid = 21, .entry = try entry(500, "") } });
+    try w.rep(200, write(key, 21));
+    const freed = w.m.nextFact();
+    try w.m.commit(c, 24, w.n, 50, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+    _ = try w.m.decide();
+    try w.m.commit(c, 21, w.n, 51, &.{.{ .op = .create, .file = key, .mode = 0o600, .metadata = true }});
+    try w.m.delivered(c, 24);
+    _ = try w.m.decide();
+    try w.expect(freed + 1, .{ .unattributed = .several_runs });
+    try w.expect(freed, .{ .unattributed = .several_runs });
+}
+
 /// The inode's slot of a file made and removed within one transaction: free before it and after it.
 fn slotOf(file: FileKey) FileFact {
     return inodeBeside(file, .{ .mode = true, .mtime = true }, 0, .{ .freed = true, .unused = true, .time = true });

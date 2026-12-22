@@ -1712,7 +1712,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (f.ends) f.ends_below = self.endsBelow(l, f);
                     }
                     try self.accountsFile(i, &sum);
-                    if (self.counts.diskGapUpTo(f.count, f.commit) or self.leftOutOf(f) or self.couldBeForgotten(f)) sum.gap = true;
+                    if (self.couldMiss(f)) sum.gap = true;
                 },
                 .connection => |*c| {
                     if (!c.hasKey()) return .{ .unattributed = .no_key };
@@ -1738,6 +1738,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return .{ .unattributed = .gap };
             }
             return sum.opinion();
+        }
+
+        /// Whether a fact of the disk's or a report of a file that is not there could change what is said of
+        /// the fact.
+        fn couldMiss(self: *const Self, f: *const KeptFact) bool {
+            return self.counts.diskGapUpTo(f.count, f.commit) or self.leftOutOf(f) or self.couldBeForgotten(f);
         }
 
         /// Whether a fact was left out of the fact's commit.
@@ -2291,10 +2297,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const names = if (self.lists.upTo(l, f.commit)) |x| x.known else if (known) |x| x.names else files_mod.Names{};
             var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
             var said = if (known) |x| x.removed else null;
+            var open: ?u32 = null;
             const shown = self.lists.upTo(l, f.commit);
             if (shown) |x| if (x.removal) |g| if (at == null or self.facts[g].commit >= at.?) {
                 at = self.facts[g].commit;
                 said = self.facts[g].opinion;
+                open = g;
             };
             const removed = at orelse {
                 // No removal was seen: it was let go, or was before the count began.
@@ -2307,7 +2315,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 sum.gap = true;
                 return;
             }
-            if (removed < f.commit) if (said) |o| return sum.as(o);
+            if (removed < f.commit) {
+                if (said) |o| return sum.as(o);
+                // Given back after a crash, it comes after this one: what will be said of it.
+                if (open) |g| {
+                    var own: Summary = .{ .needs = self.facts[g].body.file.parts };
+                    try self.accountsFile(g, &own);
+                    sum.gap = own.gap or self.couldMiss(&self.facts[g]);
+                    return sum.as(own.opinion());
+                }
+            }
             for (self.within(l.names, removed, removed)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
             }
