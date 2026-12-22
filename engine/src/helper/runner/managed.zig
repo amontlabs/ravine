@@ -44,6 +44,7 @@ const signin_mod = @import("managed_signin.zig");
 const ports_mod = @import("managed_ports.zig");
 const ssh_mod = @import("managed_ssh.zig");
 const ring_map = @import("ring_map.zig");
+pub const mac_roots = @import("mac_roots.zig");
 const record_mod = @import("managed_record.zig");
 
 const c = std.c;
@@ -61,6 +62,8 @@ pub const Fd = sys.Fd;
 pub const Gvproxy = net_mod.Gvproxy;
 pub const Net = net_mod.Net;
 
+/// The file of the roots macOS ships, in the computer's folder.
+pub const roots_name = "roots.pem";
 /// The report ring's size.
 pub const ring_bytes: usize = 2 * 1024 * 1024;
 /// The guest's root disk as its kernel names it (`new_encode_dev`): virtio-blk's major is given
@@ -114,8 +117,14 @@ pub const Options = struct {
     lifeline: ?Fd = null,
     vcpus: u8 = 4,
     ram_mib: u32 = 4096,
-    /// The roots the boundary checks hosts against.
+    /// The roots the boundary checks hosts against: a file of PEM text.
     roots: []const u8 = default_roots_fallback,
+    /// On a Mac, reads the roots macOS ships, which then stand in place of `roots`; null: `roots`.
+    shipped_roots: ?mac_roots.ReadFn = null,
+    /// How long the start waits for them, from the moment it needs them.
+    shipped_roots_wait_ms: u32 = 2000,
+    /// Writes one line to the helper's log.
+    say: ?*const fn (line: []const u8) void = null,
     /// hvc0 on a pty read into `console.log`; false: libkrun's log.
     pty: bool = true,
     /// How often the lease is read while the lock is held by another helper.
@@ -266,6 +275,9 @@ pub const Runner = struct {
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
     reached: ports_mod.Ports = undefined,
     reached_ready: bool = false,
+    /// The shipped roots, being read from the start on.
+    roots_load: ?*mac_roots.Load = null,
+    roots_buf: sys.PathBuf = undefined,
     threads: [4]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
@@ -323,8 +335,11 @@ pub const Runner = struct {
     /// Opens the storage, the network and the machine, and publishes the control socket.
     pub fn start(r: *Runner) !void {
         r.wake = try sys.Wake.init();
+        // Asked for first and taken last: they are read while the storage starts.
+        if (r.opts.shipped_roots) |read| r.roots_load = mac_roots.Load.begin(r.gpa, read) catch null;
         try r.startRecord();
         try r.startStorage();
+        r.useShippedRoots();
         r.net_started = true;
         r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
         try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
@@ -339,6 +354,24 @@ pub const Runner = struct {
         r.threads[0] = try std.Thread.spawn(.{}, tickLoop, .{r});
         if (r.region != null) r.threads[1] = try std.Thread.spawn(.{}, ringLoop, .{r});
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
+    }
+
+    /// Points the boundary at the roots macOS ships, written whole to `roots.pem` in the computer's
+    /// folder: the boundary reads its roots from a file, once. When they cannot be had, it keeps
+    /// the file of `opts.roots`, which may lack a root the Mac trusts, and the log says so.
+    fn useShippedRoots(r: *Runner) void {
+        if (r.opts.shipped_roots == null) return;
+        const why: []const u8 = if (r.roots_load) |l| why: {
+            r.roots_load = null;
+            const pem = l.take(r.opts.shipped_roots_wait_ms) catch |err| break :why @errorName(err);
+            defer r.gpa.free(pem);
+            sys.writeFileAtomic(r.dir(), roots_name, pem) catch |err| break :why @errorName(err);
+            r.net.roots = r.pathIn(&r.roots_buf, roots_name) catch |err| break :why @errorName(err);
+            return;
+        } else "OutOfMemory";
+        var buf: [512]u8 = undefined;
+        const say = r.opts.say orelse return;
+        say(std.fmt.bufPrint(&buf, "the roots macOS ships could not be read ({s}): hosts are checked against {s}, which may lack some", .{ why, r.opts.roots }) catch return);
     }
 
     /// The link to the engine's recorder, which waits for the engine when it is not there, and
@@ -655,6 +688,12 @@ pub const Runner = struct {
     /// lock is let go last.
     pub fn deinit(r: *Runner) void {
         r.stopping.store(true, .release);
+        // A start that failed before it took them: whatever they are is freed, now or as they come.
+        if (r.roots_load) |l| {
+            const pem: []u8 = l.take(0) catch &.{};
+            r.gpa.free(pem);
+        }
+        r.roots_load = null;
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
         // The links and the ports send events through the server: they end first.
@@ -1459,6 +1498,7 @@ test "defaultRoots resolves to a readable system CA bundle on this host and resp
 
 test {
     _ = ring_map;
+    _ = mac_roots;
     _ = ssh_mod;
     _ = net_mod;
     _ = signin_mod;

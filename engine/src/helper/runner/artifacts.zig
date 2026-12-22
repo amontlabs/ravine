@@ -195,6 +195,13 @@ pub const registry = [_]Artifact{
         .purpose = "Seed of the boundary's authority, so the computer trusts one authority on every start",
     },
     .{
+        .pattern = "computers/<id>/roots.pem",
+        .kind = .internal_state,
+        .writer = "src/helper/runner/managed.zig (mac_roots), at each start on a Mac",
+        .consumer = "src/helper/boundary/relay.zig (the roots hosts' certificates are checked against)",
+        .purpose = "The roots macOS ships and trusts for TLS servers, as the helper read them at its start",
+    },
+    .{
         .pattern = "computers/<id>/opinions.jsonl",
         .kind = .api_consumed,
         .writer = "src/helper/runner/managed_record.zig",

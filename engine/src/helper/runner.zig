@@ -7,6 +7,7 @@
 //!   its storage and the matcher, its boundary and gvproxy, its machine and its control socket;
 //! - `managed_net`: the managed helper's boundary and gvproxy, and the boundary's configuration
 //!   made from the computer's lease;
+//! - `mac_roots`: the roots macOS ships, which the boundary checks hosts against on a Mac;
 //! - `managed_record`: the computer's lines sent to the engine's recorder, and the matcher's
 //!   opinions kept apart from them;
 //! - `serve`: the control socket served to every connection at once;

@@ -46,6 +46,10 @@ fn say(comptime fmt: []const u8, args: anytype) void {
     };
 }
 
+fn sayLine(line: []const u8) void {
+    say("{s}", .{line});
+}
+
 pub const PrepArgs = struct {
     cfg: runner.prep.Config,
     libkrun: ?[]const u8 = null,
@@ -387,6 +391,8 @@ fn runManaged(r: RunArgs) u8 {
         .vcpus = r.cpus,
         .ram_mib = r.mem,
         .roots = runner.managed.defaultRoots(),
+        .shipped_roots = if (sys.is_darwin) runner.managed.mac_roots.read else null,
+        .say = sayLine,
     }) catch |err| {
         say("computer {x:0>16}, generation {d}: {t}", .{ r.computer, r.generation, err });
         return 1;

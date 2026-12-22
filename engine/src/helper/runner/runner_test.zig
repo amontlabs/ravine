@@ -2717,3 +2717,103 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     }
     try run.stop();
 }
+
+/// An authority of a test, standing for a root in the shipped list or for one nobody trusts.
+const TestRoot = struct {
+    const mint = @import("boundary").mint;
+
+    fn make(allocator: std.mem.Allocator, seed: u8) error{OutOfMemory}!mint.Authority {
+        const now = @divTrunc(sys.tryWallNs() catch 0, std.time.ns_per_s);
+        return mint.Authority.create(allocator, @splat(seed), "Ravine test root", now, 30) catch error.OutOfMemory;
+    }
+
+    fn shipped(allocator: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        var root = try make(allocator, 0x31);
+        defer root.deinit(allocator);
+        return mint.pem(allocator, "CERTIFICATE", root.cert);
+    }
+
+    fn refused(_: std.mem.Allocator) managed.mac_roots.Error![]u8 {
+        return error.Unavailable;
+    }
+
+    var said_buf: [512]u8 = undefined;
+    var said_len: usize = 0;
+    fn say(line: []const u8) void {
+        said_len = @min(line.len, said_buf.len);
+        @memcpy(said_buf[0..said_len], line[0..said_len]);
+    }
+
+    /// How the boundary of `r` finds host `host`, whose certificate `root` signed for `named`: null
+    /// when its handshake ends well.
+    fn whyRefused(r: *managed.Runner, root: *const mint.Authority, named: []const u8, host: [:0]const u8) !?[]const u8 {
+        const tls = @import("boundary").tls;
+        const shared = r.net.shared orelse return error.TestUnexpectedResult;
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.TestUnexpectedResult;
+        defer tls.stls_ctx_free(server_ctx);
+        const key = try mint.KeyPair.generateDeterministic(@splat(0x55));
+        var key_buf: [160]u8 = undefined;
+        const key_der = try mint.privateKeyDer(key, &key_buf);
+        if (tls.stls_ctx_set_server_creds(server_ctx, root.cert.ptr, root.cert.len, key_der.ptr, key_der.len) == 0) return error.TestUnexpectedResult;
+        const now = @divTrunc(try sys.tryWallNs(), std.time.ns_per_s);
+        const leaf = try mint.leafCertificate(gpa, root, key.public_key, named, @splat(7), now, 5);
+        defer gpa.free(leaf);
+        var fds: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.TestUnexpectedResult;
+        defer for (fds) |fd| sys.close(fd);
+        for (fds) |fd| try io.socket.setNonBlocking(fd);
+        const server = tls.stls_server_new(server_ctx, fds[0], leaf.ptr, leaf.len, null) orelse return error.TestUnexpectedResult;
+        defer tls.stls_free(server);
+        const client_side = tls.stls_client_new(shared.client_ctx, fds[1], host.ptr, "", 0) orelse return error.TestUnexpectedResult;
+        defer tls.stls_free(client_side);
+        for (0..64) |_| {
+            const a = tls.stls_handshake(client_side);
+            if (a == tls.failed) {
+                var f: tls.Fail = undefined;
+                tls.stls_failure(client_side, &f);
+                return tls.whyHostSide(&f);
+            }
+            const b = tls.stls_handshake(server);
+            if (a == tls.done and b == tls.done) return null;
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, and by no other" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var root = try TestRoot.make(gpa, 0x31);
+    defer root.deinit(gpa);
+    var stranger = try TestRoot.make(gpa, 0x32);
+    defer stranger.deinit(gpa);
+    TestRoot.said_len = 0;
+    {
+        var run: Running = undefined;
+        var opts = options(&w, 1);
+        opts.shipped_roots = TestRoot.shipped;
+        opts.say = TestRoot.say;
+        try run.startWith(&w, opts);
+        defer run.end();
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &stranger, "example.com", "example.com")).?);
+        // The name is checked as before.
+        try testing.expectEqualStrings("certificate-for-another-name", (try TestRoot.whyRefused(run.r, &root, "other.example", "example.com")).?);
+        try testing.expectEqual(@as(usize, 0), TestRoot.said_len);
+        try run.stop();
+    }
+    // Roots that cannot be read: the file, and a line in the log.
+    try w.setLease(2, try limited(1, &.{"example.com"}));
+    var run: Running = undefined;
+    var opts = options(&w, 2);
+    opts.shipped_roots = TestRoot.refused;
+    opts.say = TestRoot.say;
+    try run.startWith(&w, opts);
+    defer run.end();
+    try testing.expectEqualStrings(opts.roots, run.r.net.roots);
+    try testing.expectEqualStrings("certificate-from-an-unknown-authority", (try TestRoot.whyRefused(run.r, &root, "example.com", "example.com")).?);
+    const said = TestRoot.said_buf[0..TestRoot.said_len];
+    try testing.expect(std.mem.indexOf(u8, said, "Unavailable") != null and std.mem.indexOf(u8, said, opts.roots) != null);
+    try run.stop();
+}
