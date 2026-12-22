@@ -3345,6 +3345,7 @@ const control_file = "src/helper/daemon/control.zig";
 /// fails once one is sent, or is gone, so the list only shrinks.
 const unsent_quarantine = [_]struct { name: []const u8, reason: []const u8 }{
     .{ .name = "register_launch", .reason = "the engine does not register a run's launch token with the helper's matcher yet (`B15`)" },
+    .{ .name = "open_keyed_preview", .reason = "the engine still opens a preview with `open_preview`, which has no key; it asks for this one once the app's preview window gives the key" },
 };
 
 /// What the check of what ships found: the problems, and the rows of a quarantine that no longer
@@ -3369,6 +3370,49 @@ fn testRanges(gpa: std.mem.Allocator, tree: *const Ast) !std.ArrayList([2]Ast.To
     var out: std.ArrayList([2]Ast.TokenIndex) = .empty;
     for (tree.rootDecls()) |decl| {
         if (tree.nodeTag(decl) == .test_decl) try out.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+    }
+    return out;
+}
+
+/// The first and last tokens of each test at the top of the file, and of each constant, variable
+/// and function there that only tests name: a corpus, a helper of a test. Only what is `pub`,
+/// `export` or a `comptime` block, or is named from one of these, is part of what the file gives.
+fn testOnlyRanges(gpa: std.mem.Allocator, tree: *const Ast) !std.ArrayList([2]Ast.TokenIndex) {
+    const decls = tree.rootDecls();
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
+    defer by_name.deinit(gpa);
+    const given = try gpa.alloc(bool, decls.len);
+    defer gpa.free(given);
+    var ways: std.ArrayList(usize) = .empty;
+    defer ways.deinit(gpa);
+    for (decls, given, 0..) |decl, *g, i| {
+        var fn_buf: [1]Ast.Node.Index = undefined;
+        g.* = tree.nodeTag(decl) != .test_decl;
+        if (tree.fullVarDecl(decl)) |v| {
+            try by_name.put(gpa, tree.tokenSlice(v.ast.mut_token + 1), i);
+            g.* = v.visib_token != null or v.extern_export_token != null;
+        } else if (tree.fullFnProto(&fn_buf, decl)) |f| {
+            if (f.name_token) |t| try by_name.put(gpa, tree.tokenSlice(t), i);
+            g.* = f.visib_token != null or f.extern_export_inline_token != null;
+        }
+        if (g.*) try ways.append(gpa, i);
+    }
+    // A name of a field, an enum value or a local spelled as a declaration's counts as a use of it:
+    // what is taken for a test's alone is never what ships.
+    while (ways.pop()) |i| {
+        for (tree.firstToken(decls[i])..tree.lastToken(decls[i]) + 1) |token| {
+            const t: Ast.TokenIndex = @intCast(token);
+            if (tree.tokenTag(t) != .identifier) continue;
+            const named = by_name.get(tree.tokenSlice(t)) orelse continue;
+            if (given[named]) continue;
+            given[named] = true;
+            try ways.append(gpa, named);
+        }
+    }
+    var out: std.ArrayList([2]Ast.TokenIndex) = .empty;
+    errdefer out.deinit(gpa);
+    for (decls, given) |decl, g| {
+        if (!g) try out.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
     }
     return out;
 }
@@ -3729,15 +3773,16 @@ fn commandValue(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     }
 }
 
-/// Adds to `sent` the commands the file at `path` sends outside its tests: as a frame written
-/// out, `"{\"name\":...}"`; and, in a file that imports `control.zig` or is it, as a value made
-/// as a `Command`, `control.Command{ .name = ... }` or `control.Command.name`, given where a
-/// function of the file or of `control.zig` takes a `Command`, or bound to a constant or a
-/// variable of that type. Any other enum value or union of the same name is something else's.
+/// Adds to `sent` the commands the file at `path` sends outside its tests and what only they name
+/// (`testOnlyRanges`): as a frame written out, `"{\"name\":...}"`; and, in a file that imports
+/// `control.zig` or is it, as a value made as a `Command`, `control.Command{ .name = ... }` or
+/// `control.Command.name`, given where a function of the file or of `control.zig` takes a
+/// `Command`, or bound to a constant or a variable of that type. Any other enum value or union of
+/// the same name is something else's.
 fn sentIn(gpa: std.mem.Allocator, walks: *Walks, path: []const u8, source: [:0]const u8, commands: *const Names, control_params: []const CommandParam, sent: *Names) !void {
     var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
     defer tree.deinit(gpa);
-    var tests = try testRanges(gpa, &tree);
+    var tests = try testOnlyRanges(gpa, &tree);
     defer tests.deinit(gpa);
     var it = commands.keyIterator();
     while (it.next()) |command| {
@@ -5571,6 +5616,8 @@ test "the unreached quarantine expires once a listed file is built in, or gone" 
 
 test "a command of the helper that nothing shipped sends is refused; one sent in any form is not" {
     const only: std.EnumSet(TreeRule) = .initOne(.uncalled_control_command);
+    // Every row of the list but `register_launch` names a command these trees do not have.
+    const others = unsent_quarantine.len - 1;
     const control =
         \\pub const Command = union(enum) {
         \\    ping: void,
@@ -5598,7 +5645,7 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
     const all = [_][2][]const u8{ .{ control_file, control }, .{ "src/main_engine.zig", sender } };
     const at_rest = try shippedTree(&all, only);
     try testing.expectEqual(@as(usize, 0), at_rest.unsent);
-    try testing.expectEqual(@as(usize, 0), at_rest.stale);
+    try testing.expectEqual(others, at_rest.stale);
     // Read in a prong or a comparison, sent by a test, or sent by a file nothing ships: not sent.
     const reads =
         \\const control = @import("helper/daemon/control.zig");
@@ -5625,6 +5672,29 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
         .{ "src/other.zig", "const control = @import(\"helper/daemon/control.zig\");\npub fn f() void {\n    _ = control.Command{ .fork = .{ .id = 1 } };\n}\n" },
     };
     try testing.expectEqual(@as(usize, 1), (try shippedTree(&unsent, only)).unsent);
+    // A frame or a value only a test's corpus or helper holds is not sent; the same one named by
+    // what the file gives is.
+    const corpus =
+        \\pub const Command = union(enum) {
+        \\    ping: void,
+        \\    fork: struct { id: u64 },
+        \\    register_launch: void,
+        \\};
+        \\const seeds = [_][]const u8{"{\"fork\":{\"id\":1}}"};
+        \\fn read() usize {
+        \\    return seeds.len;
+        \\}
+        \\const ping = "{\"ping\":{}}";
+        \\pub fn hello() []const u8 {
+        \\    return ping;
+        \\}
+        \\
+    ;
+    const engine = "pub const control = @import(\"helper/daemon/control.zig\");\n";
+    const by_test = [_][2][]const u8{ .{ control_file, corpus ++ "test \"t\" {\n    _ = read();\n}\n" }, .{ "src/main_engine.zig", engine } };
+    try testing.expectEqual(@as(usize, 1), (try shippedTree(&by_test, only)).unsent);
+    const by_code = [_][2][]const u8{ .{ control_file, corpus ++ "pub fn go() void {\n    _ = read();\n}\n" }, .{ "src/main_engine.zig", engine } };
+    try testing.expectEqual(@as(usize, 0), (try shippedTree(&by_code, only)).unsent);
     // The quarantined command, once sent, must leave the list.
     const sent_launch = [_][2][]const u8{
         .{ control_file, control },
@@ -5632,7 +5702,7 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
         .{ "src/launch.zig", "pub const frame = \"{\\\"register_launch\\\":{\\\"run\\\":1}}\\n\";\n" },
         .{ "src/main_helper.zig", "pub const launch = @import(\"launch.zig\");\n" },
     };
-    try testing.expectEqual(@as(usize, 1), (try shippedTree(&sent_launch, only)).stale);
+    try testing.expectEqual(others + 1, (try shippedTree(&sent_launch, only)).stale);
     // An enum value or a union of another type named like a command sends nothing, even in a
     // file that imports the control protocol, nor does a function named `control`.
     const unrelated =
@@ -5703,7 +5773,7 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
     const typed_report = try shippedTree(&sent_typed, only);
     try testing.expectEqual(@as(usize, 0), typed_report.unsent);
     // `register_launch` is sent by the frame, so its row is stale.
-    try testing.expectEqual(@as(usize, 1), typed_report.stale);
+    try testing.expectEqual(others + 1, typed_report.stale);
     // Without the file that declares the commands, the check cannot pass.
     try testing.expectEqual(@as(usize, 1), (try shippedTree(&.{.{ "src/main_engine.zig", sender }}, only)).unsent);
 }
