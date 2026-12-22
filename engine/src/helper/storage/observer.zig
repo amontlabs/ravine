@@ -111,7 +111,8 @@ pub const GapReason = enum {
     /// in had as many blocks of extent trees read as one may: its blocks are said without it until
     /// its inode changes again.
     evicted,
-    /// A write that is not a whole number of blocks: the part past the last whole block.
+    /// A write that is not a whole number of blocks: the part past the last whole block. Or a change that
+    /// failed, of which a part may have landed.
     partial_block,
     /// A write of zeroes or a discard larger than the write hook reads block by block: the
     /// blocks it changed are not read.

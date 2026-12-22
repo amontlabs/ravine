@@ -343,6 +343,16 @@ const Watch = struct {
         w.obs = try observer.Observer.init(gpa, w.mr.reader(), w.heard.sink(), 7, .{});
     }
 
+    /// The guest writes `blocks` of `disk`, each on its own.
+    fn land(w: *Watch, r: *Rig, disk: []const u8, blocks: []const u64) !void {
+        for (blocks) |b| {
+            const data = disk[@intCast(b * bs)..][0..bs];
+            try testing.expectEqual(krun.HookVerdict.capture, r.before(.write, b * bs, bs));
+            @memcpy(w.img[@intCast(b * bs)..][0..bs], data);
+            try r.land(b * bs, data, true);
+        }
+    }
+
     fn deinit(w: *Watch) void {
         w.obs.deinit();
         w.heard.deinit();
@@ -425,6 +435,48 @@ test "the filesystem starts where it starts on the disk: bytes before it are not
     try testing.expectEqualSlices(u64, &.{30}, got.items);
 }
 
+test "a change that failed is a gap, and what was kept of where it went is not believed" {
+    // The kernel's own write of a copy to the journal, of which half landed: with its bytes asked for, or
+    // as zeroes.
+    for ([_]krun.WriteKind{ .write, .write_zeroes, .discard }) |kind| {
+        var r: Rig = undefined;
+        try r.init(80, false);
+        defer r.deinit();
+        var w: Watch = undefined;
+        try w.init(64);
+        defer w.deinit();
+        r.hook.observer = &w.obs;
+        const logical = try gpa.dupe(u8, w.img);
+        defer gpa.free(logical);
+        const disk = try gpa.dupe(u8, w.img);
+        defer gpa.free(disk);
+        var touched: std.ArrayList(u64) = .empty;
+        defer touched.deinit(gpa);
+        var j: image.Journal = .{};
+        // Its superblock and one transaction before.
+        logical[46 * bs] = 1;
+        try j.commit(logical, disk, &.{46}, &touched, gpa);
+        try w.land(&r, disk, touched.items);
+        touched.clearRetainingCapacity();
+        try image.makeFile(logical, 11, 40, image.root_block, "a", "one");
+        try j.commit(logical, disk, &.{ image.inodeBlock(11), image.root_block }, &touched, gpa);
+        const copies = touched.items[0 .. touched.items.len - 1];
+        try w.land(&r, disk, copies);
+        w.heard.events.clearRetainingCapacity();
+        const at = copies[copies.len - 1];
+        _ = r.before(kind, at * bs, bs);
+        @memset(w.img[@intCast(at * bs)..][0 .. bs / 2], 0);
+        try r.done(kind, at * bs, bs, false);
+        try testing.expectEqual(@as(usize, 1), w.heard.events.items.len);
+        try testing.expectEqual(at, w.heard.events.items[0].gap.block);
+        try testing.expectEqual(@as(u64, 1), r.hook.stats.failed_after);
+        // Its commit block gives a transaction that the disk does not hold.
+        try w.land(&r, disk, touched.items[touched.items.len - 1 ..]);
+        for (w.heard.events.items) |e| try testing.expect(e != .fact);
+        try testing.expect(w.heard.events.items.len > 1);
+    }
+}
+
 test "zeros reach the observer only once they landed, and never from a change that failed" {
     var r: Rig = undefined;
     try r.init(5000, false);
@@ -436,13 +488,15 @@ test "zeros reach the observer only once they landed, and never from a change th
     // `before` tells the observer nothing: the zeros have not landed.
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write_zeroes, 30 * bs, 2 * bs));
     try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
-    // It failed: the observer still hears nothing.
+    // It failed: the observer hears of no zeros, and that nobody knows what is there.
     try r.done(.write_zeroes, 30 * bs, 2 * bs, false);
-    try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 1), w.heard.events.items.len);
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, 30 * bs, 2 * bs));
     try r.done(.discard, 30 * bs, 2 * bs, false);
-    try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 2), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 2), w.heard.gaps(.partial_block));
     try testing.expectEqual(@as(u64, 2), r.hook.stats.failed_after);
+    w.heard.events.clearRetainingCapacity();
     // It landed: two blocks of zeros.
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write_zeroes, 30 * bs, 2 * bs));
     try r.done(.write_zeroes, 30 * bs, 2 * bs, true);

@@ -10,7 +10,7 @@
 //! The observer is told only what landed, never what is about to: the bytes of a write as
 //! `written` hands them on, once they are on the disk (asked for only while an observer reads the
 //! disk), and the zeros of a write of zeroes or a discard once `done` says it succeeded (patch
-//! 0024). A change that failed tells it nothing more.
+//! 0024). A change that failed may have landed in part: it is told that nobody knows what is there.
 //!
 //! A moment is a swap between two changes (`checkpoint-per-system-v2`). From `before` letting a
 //! change through until `done` says it is over, landed or failed, a change is in flight; libkrun
@@ -284,18 +284,20 @@ pub const Hook = struct {
     }
 
     /// The change in flight is over. The zeros of a write of zeroes or a discard that succeeded
-    /// are what the disk now holds; one that failed changed what it changed, unknown, and the
-    /// observer reads on from the next change it sees. A write's bytes came through `written`.
+    /// are what the disk now holds. One that failed changed what it changed, unknown: the observer says
+    /// so, and believes nothing it kept of what was there. A write's bytes came through `written`.
     fn done(ctx: *anyopaque, kind: krun.WriteKind, offset: u64, len: u64, ok: bool) void {
         const self = of(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!ok) self.stats.failed_after += 1;
-        switch (kind) {
-            .write => {},
-            .write_zeroes, .discard => if (ok) {
-                if (self.observer) |obs| self.zeroesLanded(obs, offset, len);
-            },
+        if (self.observer) |obs| {
+            obs.beginCall();
+            defer obs.endCall();
+            if (!ok) self.notRead(obs, .partial_block, offset, len) else switch (kind) {
+                .write => {},
+                .write_zeroes, .discard => self.zeroesLanded(obs, offset, len),
+            }
         }
         if (self.after) |a| a.call(a.ctx);
         self.in_flight = false;
@@ -337,15 +339,9 @@ pub const Hook = struct {
     /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in
     /// pieces that end on blocks.
     fn zeroesLanded(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
-        obs.beginCall();
-        defer obs.endCall();
         if (len > zeroes_read_max) {
             self.stats.zeroes_unread += 1;
-            const from = offset -| self.fs_offset;
-            const to = offset +| len -| self.fs_offset;
-            const block = from / block_size;
-            obs.unread(.zeroes_unread, block, (to + block_size - 1) / block_size - block);
-            return;
+            return self.notRead(obs, .zeroes_unread, offset, len);
         }
         var at = offset;
         var left = len;
@@ -359,6 +355,16 @@ pub const Hook = struct {
             at += n;
             left -= n;
         }
+    }
+
+    /// Tells the observer that what the disk holds at `offset..offset+len` is not read, for `reason`.
+    fn notRead(self: *Hook, obs: *observer.Observer, reason: observer.GapReason, offset: u64, len: u64) void {
+        const from = offset -| self.fs_offset;
+        const to = offset +| len -| self.fs_offset;
+        if (from == to) return;
+        const block = from / block_size;
+        obs.unread(reason, block, (to + block_size - 1) / block_size - block);
+        if (obs.namesWait()) self.names_wait.broadcast();
     }
 
     // --- The thread that reads the disk's names.
