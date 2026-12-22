@@ -11,26 +11,36 @@ const SHORT = 5_000;
 const LONG = 16 * SHORT;
 const LIMIT = 64;
 
-/** The processor time of this thread that `work` uses: waiting for a core is not counted. */
-function spent(work: () => void): number {
-  const before = process.threadCpuUsage();
-  work();
-  const used = process.threadCpuUsage(before);
+/** The processor time this thread has used, in ms: waiting for a core is not counted. */
+function threadTime(): number {
+  const used = process.threadCpuUsage();
   return (used.user + used.system) / 1000;
 }
 
-/** How many times more `work` costs on the long line than on the short one, the best of up to five runs of each. */
-function growth(make: (size: number) => string, work: (line: string) => void): number {
+/** What one run of `work` costs, repeated until the total is far above the grain of the clock. */
+function cost(work: () => void, clock: () => number): number {
+  const before = clock();
+  let runs = 0;
+  let used = 0;
+  do {
+    work();
+    runs += 1;
+    used = clock() - before;
+  } while (used < 5);
+  return used / runs;
+}
+
+/** How many times more `work` costs on the long line than on the short one, the best of up to five tries of each. */
+function growth(make: (size: number) => string, work: (line: string) => void, clock = threadTime): number {
   let short = Infinity;
   let long = Infinity;
   for (let run = 0; run < 5; run++) {
     const [a, b] = [make(SHORT), make(LONG)];
-    short = Math.min(short, spent(() => work(a)));
-    long = Math.min(long, spent(() => work(b)));
-    // Under a millisecond is noise, and a line this long read in 64 ms is no hang.
-    if (long / Math.max(short, 1) < LIMIT) break;
+    short = Math.min(short, cost(() => work(a), clock));
+    long = Math.min(long, cost(() => work(b), clock));
+    if (long / short < LIMIT) break;
   }
-  return long / Math.max(short, 1);
+  return long / short;
 }
 
 const fill = (unit: string) => (size: number) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
@@ -54,12 +64,14 @@ describe('hostile text', () => {
   }
 
   it('would catch work that walks the rest of the line from place after place', () => {
-    // From every sixteenth character to the end: quadratic, at a sixteenth of the cost of from every one.
+    // From every sixty-fourth character to the end: quadratic, at a sixty-fourth of the cost of from every one.
     let odd = 0;
     const walk = (line: string) => {
-      for (let i = 0; i < line.length; i += 16) for (let j = i; j < line.length; j++) odd += line.charCodeAt(j) & 1;
+      for (let i = 0; i < line.length; i += 64) for (let j = i; j < line.length; j++) odd += line.charCodeAt(j) & 1;
     };
     expect(growth(fill('['), walk)).toBeGreaterThan(LIMIT);
+    // The same on a machine twenty times faster, whose clock reads a twentieth of every cost.
+    expect(growth(fill('['), walk, () => threadTime() / 20)).toBeGreaterThan(LIMIT);
     expect(odd).toBeGreaterThan(0);
   }, 60_000);
 
