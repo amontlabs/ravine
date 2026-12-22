@@ -289,6 +289,12 @@ pub const Open = struct {
     quiet_since_ns: u64,
     /// A silence was written since the last frame.
     silent: bool = false,
+
+    /// The source sent a frame: it is not silent.
+    fn heard(o: *Open, now_ns: u64) void {
+        o.quiet_since_ns = now_ns;
+        o.silent = false;
+    }
 };
 
 const Slot = struct {
@@ -411,8 +417,7 @@ pub fn Counts(comptime Log: type) type {
                     error.LineTooLong => {
                         try self.log.write(.{ .gap = .{ .count = count, .first = n, .missing = 1 } });
                         o.held = n;
-                        o.quiet_since_ns = now_ns;
-                        o.silent = false;
+                        o.heard(now_ns);
                         return;
                     },
                     else => return err,
@@ -420,8 +425,7 @@ pub fn Counts(comptime Log: type) type {
                 return err;
             };
             o.held = n;
-            o.quiet_since_ns = now_ns;
-            o.silent = false;
+            o.heard(now_ns);
         }
 
         pub fn heartbeat(self: *Self, origin: Origin, count: u64, last: u64, now_ns: u64) Error!void {
@@ -431,14 +435,12 @@ pub fn Counts(comptime Log: type) type {
             // refused is taken when it is sent again. The source is alive and the gate is what
             // refuses: it is not silent for it.
             if (comptime @hasDecl(Log, "shut")) if (self.log.shut()) {
-                o.quiet_since_ns = now_ns;
-                o.silent = false;
+                o.heard(now_ns);
                 return error.VaultIncomplete;
             };
             if (last < o.held) return self.violate(origin, .bad_frame);
             try self.fillTo(o, last);
-            o.quiet_since_ns = now_ns;
-            o.silent = false;
+            o.heard(now_ns);
         }
 
         pub fn end(self: *Self, origin: Origin, count: u64, last: u64, now_ns: u64) Error!void {
@@ -646,15 +648,11 @@ fn parseObject(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize,
 fn parseValue(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize, count: *usize) ?std.json.Value {
     if (depth > fields_depth_max) return null;
     const tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return null;
+    count.* += 1;
+    if (count.* > fields_values_max) return null;
     switch (tok) {
-        .object_begin => {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
-            return .{ .object = parseObject(gpa, scanner, depth, count) orelse return null };
-        },
+        .object_begin => return .{ .object = parseObject(gpa, scanner, depth, count) orelse return null },
         .array_begin => {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
             var arr = std.json.Array.init(gpa);
             while (true) {
                 const peek = scanner.peekNextTokenType() catch return null;
@@ -670,29 +668,11 @@ fn parseValue(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize, 
                 }
             }
         },
-        .true => {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
-            return .{ .bool = true };
-        },
-        .false => {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
-            return .{ .bool = false };
-        },
-        .null => {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
-            return .null;
-        },
-        .string, .allocated_string => |s| {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
-            return .{ .string = s };
-        },
+        .true => return .{ .bool = true },
+        .false => return .{ .bool = false },
+        .null => return .null,
+        .string, .allocated_string => |s| return .{ .string = s },
         .number, .allocated_number => |s| {
-            count.* += 1;
-            if (count.* > fields_values_max) return null;
             if (std.json.isNumberFormattedLikeAnInteger(s)) {
                 return if (std.fmt.parseInt(i64, s, 10)) |i|
                     .{ .integer = i }
