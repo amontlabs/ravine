@@ -288,7 +288,8 @@ pub const CheckResult = struct {
     tells_running_engine: bool = true,
     /// Whether an install refuses this server as `Reason.engine_unknown`.
     engine_unknown: bool = false,
-    /// What an install says as it refuses it so; null when it does not, or first ends one that was cut.
+    /// What an install says as it refuses it so, or for a drop-in that names the engine; null when it does
+    /// not, or first ends an install that was cut.
     refusal: ?[]u8 = null,
     /// Whether the engine the service starts has the data directory asked for. One that tells no
     /// release is not known to have another.
@@ -385,6 +386,9 @@ pub const unfinished_detail = "the server stopped answering before it said how t
 const engine_unknown_stopped_detail = "Which release ravine-engine.service starts on this server could not be read, so nothing was installed. If it is older than {s}, remove ~/.config/systemd/user/ravine-engine.service there, then run this again. The computers and their data are kept.";
 const engine_unknown_detail = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed. If it is older than {s}, stop it there with systemctl --user stop ravine-engine.service, then run this again.";
 
+/// What follows the path of a drop-in that has the service start an engine of its own.
+const drop_in_detail = " on this server names the engine that ravine-engine.service starts, so a new release would not run there. Nothing was installed. Take its ExecStart out, run systemctl --user daemon-reload there, then run this again.";
+
 pub const InstallOutcome = enum {
     ok,
     hash_mismatch,
@@ -401,7 +405,8 @@ pub const InstallOutcome = enum {
 pub const Reason = enum {
     /// The server has a newer release than this one: nothing was installed.
     newer_installed,
-    /// Which release the service starts there cannot be read: nothing was installed.
+    /// Which release the service starts there cannot be read, or a drop-in names its engine: nothing was
+    /// installed.
     engine_unknown,
     /// The server has another release than the one seen before the files were sent: nothing was
     /// installed.
@@ -578,6 +583,14 @@ const release_lib: []const u8 =
     \\    systemctl --user show "$@" ravine-engine.service 2>/dev/null && return 0
     \\    sleep 1
     \\    systemctl --user show "$@" ravine-engine.service 2>/dev/null
+    \\  }
+    \\  # Leaves in DROP_IN the first drop-in of the service that names an engine: the one of the unit is then
+    \\  # not what runs. One that systemd has not read yet counts too.
+    \\  see_drop_in() {
+    \\    DROP_IN=""
+    \\    for drop_in in "$HOME/.config/systemd/user/ravine-engine.service.d"/*.conf $(show_service -p DropInPaths --value); do
+    \\      if [ -f "$drop_in" ] && grep -q '^[[:blank:]]*ExecStart=' "$drop_in" 2>/dev/null; then DROP_IN="$drop_in"; return; fi
+    \\    done
     \\  }
     \\  # The first line of what it reads: $1 bytes of it at most, each one `|` or not printable made `?`.
     \\  one_line() { head -n 1 | tr -d '\n' | LC_ALL=C tr -c ' -{}~' '?' | head -c "$1"; }
@@ -822,6 +835,7 @@ pub const check_script: []const u8 =
     \\  see_found
     \\  see_served
     \\  see_data "$data_dir"
+    \\  see_drop_in
     \\  service_active="no"
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    if systemctl --user is-active --quiet ravine-engine.service 2>/dev/null; then
@@ -858,6 +872,7 @@ pub const check_script: []const u8 =
     \\  printf 'served_path=%s\n' "$(printf '%s\n' "$SERVED_AT" | one_line 4000)"
     \\  printf 'served_version=%s\n' "$SERVED"
     \\  printf 'same_data=%s\n' "$SAME_DATA"
+    \\  printf 'drop_in=%s\n' "$(printf '%s\n' "$DROP_IN" | one_line 1000)"
     \\  printf 'service_active=%s\n' "$service_active"
     \\  printf 'lib_exists=%s\n' "$lib_exists"
     \\  printf 'cut=%s\n' "$cut"
@@ -1321,7 +1336,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    refuse systemd_failed "$DID_NOT the install of Ravine $2 is not finished, and no engine is known to run there. The computers and their data are kept. $THEN"
     \\  }
     \\  still_starting() {
-++ "    WAY_OUT=\"" ++ Reason.way_out ++ "\"\n" ++
+++ "\n    WAY_OUT=\"" ++ Reason.way_out ++ "\"\n" ++
     \\    refuse still_starting "Ravine $1 is on this server and its engine started, but it does not answer yet. $WAY_OUT"
     \\  }
     \\  # Ends what an install that was cut began, with the lock: its engine answers, or what ran before
@@ -1369,6 +1384,12 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  if [ -z "$(show_service -p ActiveState)" ]; then
     \\    refuse no_systemd
     \\  fi
+    \\  no_drop_in() {
+    \\    see_drop_in 9>&-
+++ "\n    NAMES=\"" ++ drop_in_detail ++ "\"\n" ++
+    \\    if [ -n "$DROP_IN" ]; then refuse engine_unknown "The file $(printf '%s\n' "$DROP_IN" | one_line 1000)$NAMES"; fi
+    \\  }
+    \\  no_drop_in
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
     \\  mkdir -p "$LIB" || exit 1
@@ -1537,6 +1558,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  step
     \\  check_bin_target
     \\  check_data
+    \\  no_drop_in
     \\  # Nothing in place is moved or written into: it may be what the service starts. The new files go
     \\  # beside it, under a name nothing has, and are used where they are when they are there already.
     \\  # What names a thing is written only once that thing is on the disk, whatever its power does.
@@ -1911,6 +1933,7 @@ const CheckSaid = struct {
     served_path: []const u8 = "",
     served_version: []const u8 = "",
     same_data: []const u8 = "",
+    drop_in: []const u8 = "",
     service_active: []const u8 = "",
     lib_exists: []const u8 = "",
     cut: []const u8 = "",
@@ -1990,7 +2013,11 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
 
     res.outcome = checkOutcome(res, if (judged != .hidden) judged.relation() else if (seen.found) |v| v.relationTo(mine) else null);
     res.cut_install = is(u8, said.cut, "yes");
-    if (res.engine_unknown and !res.cut_install) res.refusal = try unknownDetail(gpa, res.service_active, opts.local_version);
+    if (said.drop_in.len > 0) {
+        res.refusal = try std.fmt.allocPrint(gpa, "The file {s}{s}", .{ said.drop_in, drop_in_detail });
+    } else if (res.engine_unknown and !res.cut_install) {
+        res.refusal = try unknownDetail(gpa, res.service_active, opts.local_version);
+    }
     if (res.cut_install and (res.outcome == .installed or res.outcome == .newer_installed)) res.outcome = .older_installed;
     // Turning virtualization on is done where the server is set up, by no command run on it.
     if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {
@@ -2388,9 +2415,9 @@ const Push = struct {
                 .changed_meanwhile => if (self.looks > 1) {
                     self.reason = reason;
                 },
-                .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
+                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
-                .newer_installed, .engine_unknown, .unfinished, .putting_back => {},
+                .newer_installed, .unfinished, .putting_back => {},
             };
         }
         const mismatch_prefix = "RAVINE_HASH_MISMATCH ";
@@ -2509,7 +2536,8 @@ const Push = struct {
                         res.detail = try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version });
                         return res;
                     },
-                    .engine_unknown => {
+                    // Without a sentence of the script's it is what this machine found.
+                    .engine_unknown => if (self.detail == null and self.lastSeen() != null) {
                         res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
@@ -3237,14 +3265,14 @@ const fake_systemd =
     \\UNIT="$HOME/.config/systemd/user/ravine-engine.service"
     \\if [ ! -f "$UNIT" ] && [ -f "$HOME/.local/share/systemd/user/ravine-engine.service" ]; then UNIT="$HOME/.local/share/systemd/user/ravine-engine.service"; fi
     \\if [ ! -f "$T/loaded" ] && [ -f "$UNIT" ]; then cat "$UNIT" > "$T/loaded"; fi
-    \\RUNS=$(sed -n 's/^ExecStart=//p' "$T/loaded" 2>/dev/null | sed "s|%h|$HOME|g")
+    \\RUNS=$(sed -n 's/^ExecStart=//p' "$T/loaded" 2>/dev/null | tail -n 1 | sed "s|%h|$HOME|g")
     \\stops() {{
     \\  if [ -f "$T/main" ]; then kill -9 "$(cat "$T/main")" 2>/dev/null; fi
     \\  rm -f "$T"/up.* "$T/main"
     \\  echo "$1" > "$T/sub"
     \\}}
     \\case "$2" in
-    \\  daemon-reload) if [ -f "$UNIT" ]; then cat "$UNIT" > "$T/loaded"; else rm -f "$T/loaded"; fi ;;
+    \\  daemon-reload) if [ -f "$UNIT" ]; then cat "$UNIT" "$UNIT.d"/*.conf > "$T/loaded" 2>/dev/null || true; else rm -f "$T/loaded"; fi ;;
     \\  restart)
     \\    stops failed
     \\    ENGINE=${{RUNS%% *}}
@@ -3267,6 +3295,7 @@ const fake_systemd =
     \\        ActiveState) echo "ActiveState=$IS" ;;
     \\        SubState) echo "SubState=$SUB" ;;
     \\        FragmentPath) if [ -f "$UNIT" ]; then echo "$UNIT"; fi ;;
+    \\        DropInPaths) echo "$UNIT.d"/*.conf | grep -v '[*]' ;;
     \\        MainPID) echo "MainPID=$(cat "$T/main" 2>/dev/null || echo 0)" ;;
     \\        ExecStart) if [ -n "$RUNS" ]; then echo "{{ path=${{RUNS%% *}} ; argv[]=$RUNS ; ignore_errors=no ; start_time=[n/a] ; pid=0 }}"; fi ;;
     \\      esac
@@ -4949,6 +4978,58 @@ test "an engine that is not the one its service names is not told as the release
     defer res.deinit(gpa);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
     try testing.expect(std.mem.startsWith(u8, try runsThere(&rig, &runs_buf), "0.2.0"));
+}
+
+test "an install is refused where a drop-in names the engine, before anything is changed" {
+    const gpa = testing.allocator;
+    const dir = ".config/systemd/user/ravine-engine.service.d";
+    // A drop-in of another kind is no obstacle.
+    for ([_]struct { text: []const u8, meanwhile: bool = false, refused: bool }{
+        .{ .text = "[Service]\nExecStart=\nExecStart=%h/own/ravine-engine --data /d\n", .refused = true },
+        .{ .text = "[Service]\nExecStart=\nExecStart=%h/own/ravine-engine --data /d\n", .meanwhile = true, .refused = true },
+        .{ .text = "[Service]\nMemoryMax=8G\n# ExecStart=/bin/true\n", .refused = false },
+    }) |row| {
+        errdefer std.debug.print("meanwhile: {}, {s}\n", .{ row.meanwhile, row.text });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        try writeRelease(&rig, "own", "ravine 0.1.4, protocol 9");
+        if (row.meanwhile) {
+            // It comes while the files are sent, and is not loaded yet.
+            try rig.write("theirs", "own.conf", row.text);
+            try rig.program("sha256sum", "mkdir -p \"$HOME/" ++ dir ++ "\"; cp \"$HOME/theirs/own.conf\" \"$HOME/" ++ dir ++ "/own.conf\"\nif [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum \"$@\"; fi\nexec /usr/bin/shasum -a 256 \"$@\"\n", .{});
+        } else {
+            try rig.write(dir, "own.conf", row.text);
+            try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service", .{});
+        }
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        var runs_buf: [64]u8 = undefined;
+        const ran = try gpa.dupe(u8, try runsThere(&rig, &runs_buf));
+        defer gpa.free(ran);
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        var checked = try rig.check(gpa);
+        defer checked.deinit(gpa);
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        errdefer std.debug.print("{?t}: {?s}\n{?s}\n", .{ res.reason, res.detail, checked.refusal });
+        if (!row.refused) {
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            try testing.expectEqual(null, checked.refusal);
+            continue;
+        }
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(Reason.engine_unknown, res.reason.?);
+        try testing.expect(std.mem.startsWith(u8, res.detail.?, "The file /"));
+        try testing.expect(std.mem.indexOf(u8, res.detail.?, dir ++ "/own.conf on this server names the engine that ravine-engine.service starts") != null);
+        // The check says the same words, once the drop-in is there.
+        if (!row.meanwhile) try testing.expectEqualStrings(res.detail.?, checked.refusal.?);
+        try rig.expectFile(unit_path, unit);
+        try testing.expectEqualStrings(ran, try runsThere(&rig, &runs_buf));
+        try rig.expectNone(lib_path ++ "/0.2.0");
+        try rig.expectNone(kept_path);
+    }
 }
 
 test "an engine at a path with other letters is asked by that path" {

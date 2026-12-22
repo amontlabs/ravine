@@ -636,7 +636,7 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * once more before they are put in place. "outcome" is "ok" also when the server runs this release
  * already, with remote_data_dir. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
  * it: "newer_installed" ("found_version" is that release), "engine_unknown" (which release
- * the service starts cannot be read), "changed_meanwhile" (the server has another release than before the files were sent),
+ * the service starts cannot be read, or a drop-in names its engine), "changed_meanwhile" (the server has another release than before the files were sent),
  * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
  * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
  * "file_in_way" (something no install made is at ~/.local/bin/ravine), "tar_failed" (the files did not
