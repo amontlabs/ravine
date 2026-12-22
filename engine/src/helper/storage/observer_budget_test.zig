@@ -1,4 +1,4 @@
-//! What one transaction of the guest's journal costs at most: root inside writes its journal as it
+//! What one call of the write hook costs at most: root inside writes its disk's journal as it
 //! likes, and the observer reads, compares and says what is in it while the guest's disk, and a
 //! checkpoint that waits for it, stand still.
 
@@ -100,6 +100,10 @@ const Guest = struct {
     /// What the gaps of events left out stand for, and how many there were.
     left_out: u64 = 0,
     left_out_gaps: u64 = 0,
+    /// The transaction the last of those gaps named.
+    last_cut: u32 = 0,
+    /// The gaps that say a transaction was given up, or the log followed again.
+    log_gaps: u64 = 0,
     reads: u64 = 0,
 
     fn init(g: *Guest, dir_names: usize, limits: observer.Limits) !void {
@@ -168,6 +172,11 @@ const Guest = struct {
                 .left_out => {
                     g.left_out += gap.events;
                     g.left_out_gaps += 1;
+                    g.last_cut = gap.commit;
+                },
+                .transaction, .resync => {
+                    g.log_gaps += 1;
+                    g.gaps += 1;
                 },
                 else => g.gaps += 1,
             },
@@ -212,6 +221,11 @@ const Guest = struct {
 
     /// The guest writes `bytes` at the start of its journal, and what is said and read is counted.
     fn write(g: *Guest, bytes: []const u8) void {
+        g.writeAt(1, bytes);
+    }
+
+    /// As `write`, from position `pos` of the journal.
+    fn writeAt(g: *Guest, pos: usize, bytes: []const u8) void {
         g.facts = 0;
         g.gaps = 0;
         g.left_out = 0;
@@ -220,7 +234,7 @@ const Guest = struct {
         var at_byte: usize = 0;
         while (at_byte < bytes.len) {
             const n = @min(piece, bytes.len - at_byte);
-            g.obs.written(journal + 1 + at_byte / bs, bytes[at_byte..][0..n]);
+            g.obs.written(journal + pos + at_byte / bs, bytes[at_byte..][0..n]);
             at_byte += n;
         }
     }
@@ -248,6 +262,25 @@ const Files = struct {
 
     fn fill(f: Files, b: *ext4.Block, i: u32) void {
         for (0..32) |j| inode(b, 128, j, 0x8180, 512 * bs, &f.tree, (1 + i) * 32 + @as(u32, @intCast(j)) + 1);
+    }
+};
+
+/// As `Files`, each inode changed again by each transaction.
+const Generation = struct {
+    files: Files,
+    n: u32,
+
+    fn at(g: Generation, i: u32) u32 {
+        return g.files.at(i);
+    }
+
+    fn fill(g: Generation, b: *ext4.Block, i: u32) void {
+        // Taken from use and into it again, so that its blocks are said again.
+        g.files.fill(b, i);
+        for (0..32) |j| {
+            le32(b, j * 128 + 100, g.n);
+            le32(b, j * 128 + 40 + 56, g.n);
+        }
     }
 };
 
@@ -424,4 +457,63 @@ test "the largest transaction an install makes, fifteen thousand files and their
     // Each file made, named and holding its block: what the first sixty-four are made and named by
     // is one fact.
     try testing.expectEqual(@as(u64, 3 * Install.files - 64), g.facts);
+}
+
+test "one write of many transactions says and reads no more than one, and each it cuts has a gap of its own" {
+    // Twenty-five transactions of eight blocks of inodes, under the 1 MiB libkrun hands on at once.
+    const txns = 25;
+    const tags = 8;
+    const limits: observer.Limits = .{ .said = 5000, .tree_reads = 300 };
+    for ([_]bool{ false, true }) |hollow| {
+        var whole: u64 = 0;
+        for ([_]observer.Limits{ .{ .said = std.math.maxInt(u32), .tree_reads = limits.tree_reads }, limits }) |l| {
+            var g: Guest = undefined;
+            try g.init(1, l);
+            defer g.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            const tree = if (hollow) hollowTree(&g) else wideTree(&g);
+            for (1..txns + 1) |seq| try Guest.log(&out, @intCast(seq), tags, Generation{ .files = .{ .tree = tree }, .n = @intCast(seq) });
+            try testing.expect(out.items.len <= Guest.piece);
+            g.write(out.items);
+            // Every one was applied, said or not.
+            try testing.expectEqual(@as(u32, txns + 1), g.obs.next_seq);
+            if (whole == 0) whole = g.said();
+            try testing.expect(g.said() <= l.said);
+            try testing.expectEqual(whole, g.said() + g.left_out);
+            // The trees, and for each transaction the blocks as they were and the inodes said late.
+            try testing.expect(g.reads <= limits.tree_reads + txns * (tags + 64));
+            // A gap names the transaction it is of: the matcher doubts that one.
+            try testing.expect(g.left_out_gaps <= txns);
+            if (l.said == limits.said) try testing.expectEqual(@as(u32, txns), g.last_cut);
+            // The next write has a budget of its own.
+            out.clearRetainingCapacity();
+            try Guest.log(&out, txns + 1, 1, OneFile{ .tree = root(0, &.{.{ 0, 3600 }}) });
+            g.writeAt(1 + txns * (tags + 2), out.items);
+            try testing.expectEqual(@as(u64, 0), g.left_out);
+            try testing.expect(g.facts > 0);
+        }
+    }
+}
+
+test "past its budget a write still says each transaction given up and the log followed again" {
+    var g: Guest = undefined;
+    try g.init(1, .{ .said = 10 });
+    defer g.deinit();
+    const files: Files = .{ .tree = root(0, &.{.{ 0, 3600 }}) };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try Guest.log(&out, 1, 2, files);
+    // The second one's last block is no commit: it never comes whole, and a third one does.
+    const second = out.items.len;
+    try Guest.log(&out, 2, 2, files);
+    @memset(out.items[out.items.len - bs ..], 0);
+    try testing.expect(second < out.items.len);
+    try Guest.log(&out, 3, 1, files);
+    g.write(out.items);
+    try testing.expect(g.left_out > 0);
+    // That the second was given up, and that the log goes on at the third: the matcher waits for
+    // no commit that will not come.
+    try testing.expectEqual(@as(u64, 2), g.log_gaps);
+    try testing.expectEqual(@as(u32, 4), g.obs.next_seq);
 }

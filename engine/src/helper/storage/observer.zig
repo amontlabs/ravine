@@ -28,9 +28,10 @@
 //! a file forgotten for room. Every table is fixed at the start and never grows, every loop
 //! bounded by one, and every lookup of a write is a hash or a binary search.
 //!
-//! The guest's write is held while its transaction is read and said, so a transaction has a
-//! budget of events and one of extent tree blocks (`Limits`). Past the first, one gap says how many
-//! events were left out; past the second, a file whose tree is not in its inode is forgotten.
+//! The guest's write is held while what it changed is read and said, so each call of the write hook
+//! has a budget of events and one of extent tree blocks (`Limits`), however many transactions the
+//! call holds. Past the first, one gap for each transaction says how many events of it were left
+//! out; past the second, a file whose tree is not in its inode is forgotten.
 
 const std = @import("std");
 const matcher = @import("matcher");
@@ -55,11 +56,12 @@ pub const Limits = struct {
     owners: u32 = 4096,
     /// Names known, for paths.
     names: u32 = 4096,
-    /// Facts and gaps said of one transaction: about twice what the largest that `journal_blocks`
-    /// holds says when it is an install, some 15,000 files made and named, each holding its blocks
-    /// and one forgotten for it. The rest is for files in many runs of blocks.
+    /// Facts and gaps said of the transactions of one call of the write hook: about twice what the
+    /// largest that `journal_blocks` holds says when it is an install, some 15,000 files made and
+    /// named, each holding its blocks and one forgotten for it. The rest is for files in many runs
+    /// of blocks.
     said: u32 = 1 << 17,
-    /// Blocks of extent trees read for one transaction.
+    /// Blocks of extent trees read in one call of the write hook.
     tree_reads: u32 = 4096,
 };
 
@@ -81,16 +83,16 @@ pub const GapReason = enum {
     table_full,
     /// The log was followed again from a later transaction.
     resync,
-    /// A file or directory forgotten to make room for a newer one, or because its transaction read
-    /// as many blocks of extent trees as one may: its blocks are said without it until its inode
-    /// changes again.
+    /// A file or directory forgotten to make room for a newer one, or because the write it changed
+    /// in had as many blocks of extent trees read as one may: its blocks are said without it until
+    /// its inode changes again.
     evicted,
     /// A write that is not a whole number of blocks: the part past the last whole block.
     partial_block,
     /// A write of zeroes or a discard larger than the write hook reads block by block: the
     /// blocks it changed are not read.
     zeroes_unread,
-    /// The facts and gaps of a transaction past those one says: `Gap.events` of them.
+    /// The facts and gaps of a transaction past those one write says: `Gap.events` of them.
     left_out,
 };
 
@@ -486,9 +488,12 @@ pub const Observer = struct {
     /// Inodes taken into use by the transaction being applied, not yet named.
     created: [64]u32 = undefined,
     created_count: usize = 0,
-    /// The budgets of each transaction, and what the one being applied has used of them.
+    /// The budgets of each call of the write hook, and what the one under way has used of them.
     said_max: u32,
     tree_reads_max: u32,
+    in_call: bool = false,
+    /// A transaction is being applied: its events alone count, and may be left out. What else a
+    /// write says is a few for each of its blocks.
     applying: bool = false,
     said: u32 = 0,
     left_out: u64 = 0,
@@ -666,7 +671,18 @@ pub const Observer = struct {
         self.next_seq = sup.sequence;
     }
 
-    /// Whether the transaction being applied has said all it may.
+    /// A call of the write hook begins: all that is written until `endCall` has one budget.
+    pub fn beginCall(self: *Observer) void {
+        self.in_call = true;
+        self.said = 0;
+        self.tree_reads = 0;
+    }
+
+    pub fn endCall(self: *Observer) void {
+        self.in_call = false;
+    }
+
+    /// Whether the call under way has said all it may of its transactions.
     fn saidAll(self: *const Observer) bool {
         return self.applying and self.said >= self.said_max;
     }
@@ -737,7 +753,11 @@ pub const Observer = struct {
 
     /// A write the guest landed: `bytes` from filesystem block `first`. A tail that is not a whole
     /// block is a gap. Contiguous `data=ordered` blocks for the same target coalesce into one fact.
+    /// Outside `beginCall` and `endCall`, it is a call of its own.
     pub fn written(self: *Observer, first: u64, bytes: []const u8) void {
+        const alone = !self.in_call;
+        if (alone) self.beginCall();
+        defer if (alone) self.endCall();
         const n = bytes.len / block_size;
         if (bytes.len % block_size != 0) self.gap(.{ .reason = .partial_block, .block = first + n });
         var commit_seen = false;
@@ -1138,7 +1158,7 @@ pub const Observer = struct {
         return .{ .ctx = self, .read = readLayered };
     }
 
-    /// As `readLayered`, for the blocks of extent trees, as many as a transaction may read.
+    /// As `readLayered`, for the blocks of extent trees, as many as one call may read.
     fn readTree(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
         const self: *Observer = @ptrCast(@alignCast(ctx));
         if (self.applying) {
@@ -1153,9 +1173,7 @@ pub const Observer = struct {
     fn apply(self: *Observer, sup: *const jbd2.Super, t: *const jbd2.Txn) void {
         self.created_count = 0;
         self.applying = true;
-        self.said = 0;
         self.left_out = 0;
-        self.tree_reads = 0;
         defer {
             self.applying = false;
             if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = t.seq, .events = self.left_out });

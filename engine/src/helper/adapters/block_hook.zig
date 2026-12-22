@@ -269,7 +269,11 @@ pub const Hook = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.stats.written_calls += 1;
-        if (self.observer) |obs| self.observe(obs, offset, data);
+        if (self.observer) |obs| {
+            obs.beginCall();
+            defer obs.endCall();
+            self.observe(obs, offset, data);
+        }
         if (self.after) |a| a.call(a.ctx);
     }
 
@@ -326,6 +330,8 @@ pub const Hook = struct {
     /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in
     /// pieces that end on blocks.
     fn zeroesLanded(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
+        obs.beginCall();
+        defer obs.endCall();
         if (len > zeroes_read_max) {
             self.stats.zeroes_unread += 1;
             const block = if (offset >= self.fs_offset) (offset - self.fs_offset) / block_size else 0;
