@@ -475,13 +475,15 @@ const Channel = struct {
         try self.upstream.writeAll(rewritten.head, timeouts.idle_ms);
         try self.upstream.writeAll(self.wire.items, timeouts.idle_ms);
         // A body past what is read whole goes on as it comes, its framing still read.
-        if (!whole) self.streamRest() catch |err| switch (err) {
+        const all_sent = whole or self.streamRest() catch |err| switch (err) {
             error.Framing => return self.cut("bad-body-framing"),
             error.Closed, error.TimedOut, error.Cut, error.OutOfMemory => return error.Closed,
         };
         const keep = try self.relayReply(std.mem.eql(u8, method, "HEAD"));
         // Answered whole: what was read of it is let go before the buffer it lies in is reused.
         self.registry().callOff(&self.entry);
+        // Nothing tells where the next call starts when the rest of the body was not read.
+        if (!all_sent) return false;
         // What the program sent past this call is the start of its next.
         @memcpy(self.cbuf[0..self.left.items.len], self.left.items);
         self.clen = self.left.items.len;
@@ -751,16 +753,45 @@ const Channel = struct {
         }
     }
 
-    /// Forwards the rest of a body past what was read whole, as it comes.
-    fn streamRest(self: *Channel) BodyError!void {
+    /// Forwards the rest of a body past what was read whole, as it comes. Returns whether all of
+    /// it went: false when the service replied first, its reply left for `relayReply`.
+    fn streamRest(self: *Channel) BodyError!bool {
         const unfed = self.unfed;
         self.unfed = &.{};
         try self.feed(unfed, true);
         while (!self.body.done()) {
-            const n = try self.client.read(self.bbuf, self.shared.timeouts.idle_ms);
-            if (n == 0) return error.Closed;
-            try self.feed(self.bbuf[0..n], true);
+            switch (try net.waitEither(&self.upstream, &self.client, self.shared.timeouts.idle_ms)) {
+                .first => if (try self.repliedEarly()) return false,
+                .second => {
+                    const n = try self.client.read(self.bbuf, self.shared.timeouts.idle_ms);
+                    if (n == 0) return error.Closed;
+                    try self.feed(self.bbuf[0..n], true);
+                },
+            }
         }
+        return true;
+    }
+
+    /// Reads what the service sent while the call's body was still coming. An interim reply goes
+    /// to the program. Returns whether anything else came, or the service closed.
+    fn repliedEarly(self: *Channel) OneError!bool {
+        const n = try self.upstream.read(self.ubuf[self.ulen..], self.shared.timeouts.idle_ms);
+        if (n == 0) return true;
+        self.ulen += n;
+        while (http1.headEnd(self.ubuf[0..self.ulen]) catch return true) |head_len| {
+            var response: http1.Response = undefined;
+            response.parse(self.ubuf[0..head_len]) catch return true;
+            if (response.status >= 200 or response.status == 101) return true;
+            try self.passHead(head_len);
+        }
+        return false;
+    }
+
+    /// Passes on the first `head_len` bytes read of the service, a head.
+    fn passHead(self: *Channel, head_len: usize) OneError!void {
+        try self.client.writeAll(self.ubuf[0..head_len], self.shared.timeouts.idle_ms);
+        std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - head_len], self.ubuf[head_len..self.ulen]);
+        self.ulen -= head_len;
     }
 
     /// Takes the next bytes of the program: each of the body's goes to `wire` (and its content to
@@ -803,9 +834,7 @@ const Channel = struct {
             response.parse(self.ubuf[0..head_len]) catch |err| return self.cut(http1.refusalName(err));
             // A switch of protocol is never carried here.
             if (response.status == 101) return self.cut("upgrade-not-on-service-channel");
-            try self.client.writeAll(self.ubuf[0..head_len], timeouts.idle_ms);
-            std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - head_len], self.ubuf[head_len..self.ulen]);
-            self.ulen -= head_len;
+            try self.passHead(head_len);
             // An interim reply, such as 100 Continue: the reply is still to come.
             if (response.status < 200) continue;
             const kind = response.body(is_head);
@@ -956,6 +985,8 @@ const FakeService = struct {
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
     stall: std.atomic.Value(bool) = .init(false),
+    /// Each call is answered from its head alone, `103` then `413`, and none of its body read.
+    refuses_early: bool = false,
     connects: std.atomic.Value(u32) = .init(0),
     calls: std.atomic.Value(u32) = .init(0),
     mutex: c.pthread_mutex_t = .{},
@@ -1048,6 +1079,12 @@ const FakeService = struct {
                 if (std.mem.find(u8, buf[0..have], "\r\n\r\n")) |e| break e + 4;
                 have += f.read(s, buf[have..]) orelse return;
             };
+            if (f.refuses_early) {
+                s.writeAll("HTTP/1.1 103 Early Hints\r\n\r\n", 3000) catch return;
+                s.writeAll("HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig", 3000) catch return;
+                while (f.read(s, &buf)) |_| {}
+                return;
+            }
             const len = lengthOf(buf[0..head_end]) orelse return;
             while (have < head_end + len) {
                 have += f.read(s, buf[have..]) orelse return;
@@ -1988,6 +2025,28 @@ test "a call whose rules read no field of its body goes on to the service before
     var buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try p.message(&buf)));
     try testing.expect(std.mem.endsWith(u8, service.received(), "\r\n\r\n{\"a\":\"bcd\"}"));
+}
+
+test "a service that answers before a call's body has all come is heard at once, and the connection then ends" {
+    var service: FakeService = .{ .refuses_early = true };
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    // The rest of the body never comes: the program waits for the service's word.
+    try p.write("POST /api/blobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\nstart");
+    var buf: [4096]u8 = undefined;
+    var have: usize = 0;
+    while (true) {
+        const n = try p.readSome(buf[have..]);
+        if (n == 0) break;
+        have += n;
+    }
+    try testing.expectEqualStrings("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\nbig", buf[0..have]);
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"status\":413") != null);
 }
 
 test "bodies read whole for their fields count against what a computer's calls may hold at once, and past it a body's fields are unclear" {
