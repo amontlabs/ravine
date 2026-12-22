@@ -963,49 +963,28 @@ const FakeService = struct {
 
     /// Listens on `port`, or on a free one when it is 0.
     fn start(f: *FakeService) !void {
-        var pipe: [2]net.Fd = undefined;
-        if (!net.pipeCloexec(&pipe)) return error.NoPipe;
-        f.cancel_pipe = pipe;
-        errdefer {
-            for (&f.cancel_pipe) |*fd| {
-                if (fd.* >= 0) {
-                    net.close(fd.*);
-                    fd.* = -1;
-                }
-            }
-        }
-        const listen_fd = try net.listenTcp(net.Address.loopback(f.port));
-        f.fd = listen_fd;
-        errdefer {
-            if (f.fd >= 0) {
-                net.close(f.fd);
-                f.fd = -1;
-            }
-        }
+        if (!net.pipeCloexec(&f.cancel_pipe)) return error.NoPipe;
+        errdefer f.stop();
+        f.fd = try net.listenTcp(net.Address.loopback(f.port));
         f.port = net.boundPort(f.fd);
         f.thread = try std.Thread.spawn(.{}, loop, .{f});
     }
 
+    /// Ends its threads and closes what it opened, however far `start` went.
     fn stop(f: *FakeService) void {
         f.stopping.store(true, .release);
-        if (f.cancel_pipe[1] >= 0) {
-            net.close(f.cancel_pipe[1]);
-            f.cancel_pipe[1] = -1;
-        }
-        if (f.thread) |t| {
-            t.join();
-            f.thread = null;
-        }
+        closeOpen(&f.cancel_pipe[1]);
+        if (f.thread) |t| t.join();
+        f.thread = null;
         for (f.conns[0..f.conns_n]) |t| t.join();
         f.conns_n = 0;
-        if (f.cancel_pipe[0] >= 0) {
-            net.close(f.cancel_pipe[0]);
-            f.cancel_pipe[0] = -1;
-        }
-        if (f.fd >= 0) {
-            net.close(f.fd);
-            f.fd = -1;
-        }
+        closeOpen(&f.cancel_pipe[0]);
+        closeOpen(&f.fd);
+    }
+
+    fn closeOpen(fd: *net.Fd) void {
+        if (fd.* >= 0) net.close(fd.*);
+        fd.* = -1;
     }
 
     /// Everything received so far.
@@ -1106,18 +1085,16 @@ fn policyText(buf: []u8, epoch: u64, mode: []const u8, port: u16, grant: u64, ru
     return std.fmt.bufPrint(buf, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"{s}\",\"roots\":\"r\",\"hold_limit_ms\":5000,\"services\":[{s}],\"rules\":[{s}]}}", .{ epoch, mode, services, rules_json });
 }
 
-/// The rules the Local Model preset ships, on `port`: tags read, chats with a local model, no
+/// The rules the Local Model preset ships, on `PORT`: tags read, chats with a local model, no
 /// pull or delete, and no model that runs in the cloud.
-fn localRules(buf: []u8, port: u16) ![]const u8 {
-    return std.fmt.bufPrint(buf,
-        \\{{"id":"tags","action":"allow","host":"","service":{d},"method":"GET","path_prefix":"/api/tags"}},
-        \\{{"id":"chat","action":"allow","host":"","service":{d},"method":"POST","path_prefix":"/api/chat","field":{{"key":"model","op":"prefix","values":["llama3:"]}}}},
-        \\{{"id":"show","action":"hold","host":"","service":{d},"method":"POST","path_prefix":"/api/show"}},
-        \\{{"id":"pull","action":"deny","host":"","service":{d},"path_prefix":"/api/pull","reason":"no model is pulled from inside"}},
-        \\{{"id":"delete","action":"deny","host":"","service":{d},"path_prefix":"/api/delete"}},
-        \\{{"id":"cloud","action":"deny","host":"","service":{d},"method":"POST","field":{{"key":"model","op":"suffix","values":["-cloud",":cloud"]}}}}
-    , .{ port, port, port, port, port, port });
-}
+const local_rules =
+    \\{"id":"tags","action":"allow","host":"","service":PORT,"method":"GET","path_prefix":"/api/tags"},
+    \\{"id":"chat","action":"allow","host":"","service":PORT,"method":"POST","path_prefix":"/api/chat","field":{"key":"model","op":"prefix","values":["llama3:"]}},
+    \\{"id":"show","action":"hold","host":"","service":PORT,"method":"POST","path_prefix":"/api/show"},
+    \\{"id":"pull","action":"deny","host":"","service":PORT,"path_prefix":"/api/pull","reason":"no model is pulled from inside"},
+    \\{"id":"delete","action":"deny","host":"","service":PORT,"path_prefix":"/api/delete"},
+    \\{"id":"cloud","action":"deny","host":"","service":PORT,"method":"POST","field":{"key":"model","op":"suffix","values":["-cloud",":cloud"]}}
+;
 
 /// The channel of one test computer: its boundary, `services.sock`, and a fake service.
 const Bench = struct {
@@ -1131,6 +1108,14 @@ const Bench = struct {
         errdefer b.h.destroy();
         b.path = try relay.testSocketPath(&b.path_buf, "services");
         try listen(&b.l, b.h.shared, b.path);
+    }
+
+    /// `open` for a computer in `mode` granted `service` under grant 1, with `rules_json`, whose
+    /// every `PORT` is the service's.
+    fn openFor(b: *Bench, service: *const FakeService, mode: []const u8, rules_json: []const u8) !void {
+        var rules_buf: [2048]u8 = undefined;
+        var cfg_buf: [4096]u8 = undefined;
+        try b.open(try policyText(&cfg_buf, 1, mode, service.port, 1, try withPort(&rules_buf, rules_json, service.port)));
     }
 
     fn close(b: *Bench) void {
@@ -1204,10 +1189,8 @@ test "a granted service's allowed call reaches it with its Host pinned and no Or
     service.events = &events;
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     b.h.record.on_line = .{ .ctx = &events, .line_fn = Events.line };
 
@@ -1246,10 +1229,8 @@ test "calls the rules refuse, or that a service could read another way, are refu
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     const Case = struct { request: []const u8, why: []const u8 };
     const twice = "{\"model\":\"llama3:8b\",\"model\":\"llama3:cloud\"}";
@@ -1299,10 +1280,8 @@ test "a call that asks the service to take another method or path is refused by 
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     const Case = struct { request: []const u8, why: []const u8 };
     const cases = [_]Case{
@@ -1337,11 +1316,8 @@ test "under All calls any method and path reaches the service, its Host still pi
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [256]u8 = undefined;
-    var cfg_buf: [1024]u8 = undefined;
-    const all = try std.fmt.bufPrint(&rules_buf, "{{\"id\":\"all\",\"action\":\"allow\",\"host\":\"\",\"service\":{d}}}", .{service.port});
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, all));
+    try b.openFor(&service, "limited", all_rule);
     defer b.close();
     var buf: [4096]u8 = undefined;
     for ([_][]const u8{
@@ -1434,7 +1410,7 @@ test "a revoke cuts a call in flight and a held call before it is acknowledged, 
     try service.start();
     defer service.stop();
     var rules_buf: [2048]u8 = undefined;
-    const rules_json = try localRules(&rules_buf, service.port);
+    const rules_json = try withPort(&rules_buf, local_rules, service.port);
     var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
     try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, rules_json));
@@ -1496,10 +1472,8 @@ test "a call a rule holds goes on once you allow it once, and is refused when yo
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     var buf: [4096]u8 = undefined;
     const body = "{\"model\":\"llama\"}";
@@ -1531,10 +1505,8 @@ test "in a closed computer the channel still serves a granted call, while the ne
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "closed", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "closed", local_rules);
     defer b.close();
     try testing.expectEqual(config.NetworkMode.closed, b.h.shared.policies.registry.mode());
     var buf: [4096]u8 = undefined;
@@ -1565,7 +1537,7 @@ test "a call to a granted service nothing listens on is refused and recorded" {
     net.close(free);
     var rules_buf: [256]u8 = undefined;
     var cfg_buf: [1024]u8 = undefined;
-    const all = try std.fmt.bufPrint(&rules_buf, "{{\"id\":\"all\",\"action\":\"allow\",\"host\":\"\",\"service\":{d}}}", .{port});
+    const all = try withPort(&rules_buf, all_rule, port);
     var b: Bench = .{ .h = undefined };
     try b.open(try policyText(&cfg_buf, 1, "limited", port, 1, all));
     defer b.close();
@@ -1579,11 +1551,8 @@ test "a call whose fact cannot be written is refused and never reaches the servi
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [256]u8 = undefined;
-    var cfg_buf: [1024]u8 = undefined;
-    const all = try std.fmt.bufPrint(&rules_buf, "{{\"id\":\"all\",\"action\":\"allow\",\"host\":\"\",\"service\":{d}}}", .{service.port});
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, all));
+    try b.openFor(&service, "limited", all_rule);
     defer b.close();
     // A record that takes no line.
     const unwritable = c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
@@ -1774,13 +1743,16 @@ fn withPort(buf: []u8, template: []const u8, port: u16) ![]const u8 {
     return buf[0..n];
 }
 
-/// Fails when the service takes a connection within 50 ms: the boundary dialed it.
+/// Fails when the boundary dialed the service, or called it. The service takes its connections in
+/// the order they were made: once it answered a call of the test's own, it has counted every
+/// connection made before.
 fn expectNotDialed(service: *FakeService) !void {
-    for (0..10) |_| {
-        if (service.connects.load(.acquire) != 0) return error.TestUnexpectedResult;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        _ = c.nanosleep(&ts, null);
-    }
+    const own: relay.Peer = .{ .fd = try net.connectLoopback(service.port, 2000, -1) };
+    defer net.close(own.fd);
+    try own.write(tags_call);
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try own.message(&buf)));
+    if (service.connects.load(.acquire) != 1 or service.calls.load(.acquire) != 1) return error.TestUnexpectedResult;
 }
 
 const all_rule = "{\"id\":\"all\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT}";
@@ -1793,10 +1765,8 @@ fn rulesChangeInFlight(dialing: bool, after_rules: []const u8, cut: bool) !void 
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [1024]u8 = undefined;
-    var cfg_buf: [2048]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf, all_rule, service.port)));
+    try b.openFor(&service, "limited", all_rule);
     defer b.close();
     const registry = &b.h.shared.policies.registry;
     var after_rules_buf: [1024]u8 = undefined;
@@ -1903,7 +1873,6 @@ fn revokeBeforeDial(skip_gate: bool) !void {
     try meanwhile.join();
     try testing.expect(!std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
     try expectNotDialed(&service);
-    try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
     try testing.expect(std.mem.find(u8, try b.lines(), "\"verdict\":\"cut\",\"why\":\"grant-revoked\"") != null);
 }
 
@@ -1922,10 +1891,8 @@ test "a call no body could let through is refused before any of its body is read
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     // A boundary that waited for these bodies would answer nothing before its idle limit.
     b.h.shared.timeouts.idle_ms = 2000;
@@ -1961,10 +1928,8 @@ test "a call whose rules read no field of its body goes on to the service before
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [256]u8 = undefined;
-    var cfg_buf: [1024]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf, all_rule, service.port)));
+    try b.openFor(&service, "limited", all_rule);
     defer b.close();
     const p = try b.connect(service.port);
     defer net.close(p.fd);
@@ -1982,10 +1947,8 @@ test "bodies read whole for their fields count against what a computer's calls m
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     // A body longer than one read: what came with its head is not enough to read it whole.
     const pad_len = 300 * 1024;
@@ -2036,10 +1999,8 @@ test "a held call's yes is kept for its next exact copy when its fact cannot be 
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     var buf: [4096]u8 = undefined;
     // The record takes no line once the call is held.
@@ -2070,7 +2031,7 @@ test "a yes kept for the next copy of a held call is a yes under its grant: once
         break :blk net.boundPort(free);
     };
     var rules_buf: [2048]u8 = undefined;
-    const rules_json = try localRules(&rules_buf, port);
+    const rules_json = try withPort(&rules_buf, local_rules, port);
     var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
     // Granted, and nothing listens yet: a call your yes let go goes nowhere, and its yes is kept.
@@ -2101,10 +2062,8 @@ test "a program that ends its side once its call is sent still gets the whole re
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     var buf: [4096]u8 = undefined;
     {
@@ -2139,10 +2098,8 @@ test "service readBody refunds unused reservation across many small reads and bo
     var service: FakeService = .{};
     try service.start();
     defer service.stop();
-    var rules_buf: [2048]u8 = undefined;
-    var cfg_buf: [4096]u8 = undefined;
     var b: Bench = .{ .h = undefined };
-    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    try b.openFor(&service, "limited", local_rules);
     defer b.close();
     // Tight service_bodies_max smaller than one 64 KiB read buffer: small reads must refund unused reservation.
     b.h.shared.service_bodies_max = 128;
