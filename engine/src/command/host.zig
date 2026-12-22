@@ -725,7 +725,7 @@ fn uninstallRemoteServer(
         error.InvalidDataDir => return fail(world, "the server's remote data directory is invalid.", .refused),
         error.InvalidHomeDir => return fail(world, "the server's home directory is invalid.", .failed),
         error.NameTooLong => return fail(world, "the ssh path is too long.", .failed),
-        error.WriteFailed, error.DataUnknown, error.EngineRunning, error.EngineUnknown => return fail(world, "uninstall could not remove files on the server.", .failed),
+        error.WriteFailed, error.DataUnknown, error.InstallRunning, error.EngineRunning, error.EngineUnknown => return fail(world, "uninstall could not remove files on the server.", .failed),
     };
     defer res.deinit(world.gpa);
 
@@ -734,7 +734,7 @@ fn uninstallRemoteServer(
         .failed => {
             const why = res.detail orelse return fail(world, "uninstall failed on the server.", .failed);
             say: {
-                world.err.print("ravine host: uninstall failed on the server: {f}.\n", .{safeText(why)}) catch break :say;
+                world.err.print("ravine host: uninstall failed on the server: {f}{s}\n", .{ safeText(why), if (std.mem.endsWith(u8, why, ".")) "" else "." }) catch break :say;
                 world.err.flush() catch break :say;
             }
             return @backingInt(Exit.failed);
@@ -765,6 +765,7 @@ fn uninstallLocalCmd(world: *const World, remote_data: ?[]const u8) (Writer.Erro
         error.InvalidTarget => return fail(world, "invalid target.", .failed),
         error.NameTooLong => return fail(world, "a path is too long.", .failed),
         error.WriteFailed => return fail(world, "could not remove one of the installed paths.", .failed),
+        error.InstallRunning => return fail(world, "an install is still finishing on this machine, so nothing was removed. Try again in a few minutes.", .failed),
         error.EngineRunning => return fail(world, "the engine still runs here: systemctl --user stop ravine-engine.service did not stop it, or another engine runs with the same data directory. Nothing was removed.", .failed),
         error.EngineUnknown => return fail(world, "whether the engine still runs here could not be told: systemctl --user did not answer for ravine-engine.service, or the data directory could not be opened. Nothing was removed.", .failed),
         error.DataUnknown => return fail(world, "the way to the data directory could not be followed to its end: a place on it cannot be looked at by this user, or its path is too long. Nothing was removed.", .failed),

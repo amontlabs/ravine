@@ -388,6 +388,8 @@ pub const UninstallOutcome = enum {
 pub const UninstallError = error{
     /// What is at a place on the way to the data directory could not be told: nothing was removed.
     DataUnknown,
+    /// An install is still finishing: nothing was removed.
+    InstallRunning,
     /// The engine still runs, or holds its data directory: nothing was removed.
     EngineRunning,
     /// Whether the engine still runs could not be told: nothing was removed.
@@ -710,19 +712,28 @@ const script_head: []const u8 =
     \\      if [ ! -f "$file" ] || [ -L "$file" ]; then return 1; fi
     \\    done
     \\  }
-    \\  # Whether the directory $1 of the programs' directory is one an install left: named
-    \\  # $2<version>-<process> of a process that is no more, no link, and not on the way to the data.
-    \\  # Leaves the version in LEFT.
-    \\  is_left() {
+    \\  # Whether $1 is a directory of the programs' directory that an install names
+    \\  # $2<version>-<process>, and no link. Leaves the version in LEFT, and the process in OF.
+    \\  is_named() {
     \\    LEFT=${1#"$2"}
     \\    case "$LEFT" in *-*) ;; *) return 1 ;; esac
     \\    OF=${LEFT##*-}
     \\    LEFT=${LEFT%-*}
     \\    case "$OF" in ''|0*|*[!0-9]*) return 1 ;; esac
     \\    case "$LEFT" in ''|[.-]*|*..*|*[!0-9A-Za-z._-]*) return 1 ;; esac
-    \\    if [ ! -d "$LIB/$1" ] || [ -L "$LIB/$1" ]; then return 1; fi
-    \\    if on_route "/$1"; then return 1; fi
-    \\    ! kill -0 "$OF" 2>/dev/null
+    \\    [ -d "$LIB/$1" ] && [ ! -L "$LIB/$1" ]
+    \\  }
+    \\  # Whether it is one an install left, its process being no more, and not on the way to the data.
+    \\  is_left() {
+    \\    is_named "$1" "$2" && ! on_route "/$1" && ! kill -0 "$OF" 2>/dev/null
+    \\  }
+    \\  # Whether it is the staging directory of an install that still runs. A process that has the number
+    \\  # of one that is no more is told from it by the words an install is run with.
+    \\  is_under_way() {
+    \\    if ! is_named "$1" .staging- || ! kill -0 "$OF" 2>/dev/null; then return 1; fi
+    \\    if [ ! -r "/proc/$OF/cmdline" ]; then return 0; fi
+    \\    case "$(tr '\0' ' ' <"/proc/$OF/cmdline")" in *"-s -- $LEFT "*) return 0 ;; esac
+    \\    return 1
     \\  }
     \\  # Removes what installs left under the name $1, when nothing else is in it.
     \\  clear_left() {
@@ -758,7 +769,8 @@ pub const install_script: []const u8 = script_head ++
     \\  done
     \\  clear_left .staging-
     \\  STAGE="$LIB/.staging-$VER-$$"
-    \\  mkdir -m 0700 "$STAGE" || exit 1
+    \\  # An uninstall that ends now takes the programs' directory with it.
+    \\  mkdir -m 0700 "$STAGE" 2>/dev/null || { mkdir -p "$LIB" && mkdir -m 0700 "$STAGE"; } || exit 1
     \\  cleanup_stage() {
     \\    rm -rf "$STAGE"
     \\    if [ "$LIB_EXISTED" -eq 0 ]; then
@@ -805,7 +817,10 @@ pub const install_script: []const u8 = script_head ++
     \\  fi
     \\  # Once it has the files, the install goes on to its end though nobody listens any more.
     \\  trap '' HUP PIPE
-    \\  step() { printf 'RAVINE_STEP\n' 2>/dev/null || true; }
+    \\  # Says $1. Once nobody reads it, nothing is said any more: bash keeps what it could not write,
+    \\  # and would write it into the output of a later command that this script reads.
+    \\  say() { printf '%s\n' "$1" 2>/dev/null || { exec >/dev/null; printf '\n'; }; }
+    \\  step() { say RAVINE_STEP; }
     \\  printf 'RAVINE_STREAM\n'
     \\  if ! tar -xf - -C "$STAGE"; then
     \\    cleanup_stage; printf 'RAVINE_ERR tar_failed\n'; exit 1
@@ -842,7 +857,7 @@ pub const install_script: []const u8 = script_head ++
     \\  # One install at a time from here: one that nobody waits for any more may still be at it. The
     \\  # lock goes with this process.
     \\  if command -v flock >/dev/null 2>&1; then
-    \\    if ! take_lock -w 240; then stop "another install is still finishing on this server"; fi
+    \\    if ! take_lock -w 240; then stop "another install or uninstall is still finishing on this server"; fi
     \\    step
     \\  fi
     \\  check_bin_target
@@ -899,7 +914,7 @@ pub const install_script: []const u8 = script_head ++
     \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  chmod 0644 "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  mv -f "$UNIT_TMP" "$UNIT" || { rm -f "$UNIT_TMP"; exit 1; }
-    \\  printf 'RAVINE_PHASE service\n'
+    \\  say 'RAVINE_PHASE service'
     \\  if ! (service daemon-reload >/dev/null && step && service enable ravine-engine.service >/dev/null && step && service restart ravine-engine.service >/dev/null && step && service is-active --quiet ravine-engine.service); then
     \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\    exit 1
@@ -924,6 +939,15 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  REMOVED_SERVICE=0
     \\  REMOVED_BIN=0
     \\  REMOVED_LIB=0
+    \\  # An install that still finishes would put everything back: it has the lock from the moment its
+    \\  # files go in place, and a staging directory until then. None passes this one while it runs.
+    \\  UNDER_WAY="An install is still finishing on this server, so nothing was removed. Try again in a few minutes."
+    \\  if [ -d "$HOME_CLEAN/.local/lib" ]; then
+    \\    if ! take_lock -n; then stop "$UNDER_WAY"; fi
+    \\    for left in "$LIB"/.staging-*; do
+    \\      if is_under_way "${left##*/}"; then stop "$UNDER_WAY"; fi
+    \\    done
+    \\  fi
     \\  # The files go only once the engine is known to be stopped.
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    # A service whose unit has no file any more cannot be disabled, and can be stopped.
@@ -1631,6 +1655,10 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
     const keeps_bin = try route.passesFile(arena.allocator(), bin_z);
 
+    // As the script does: held until this ends, so that no install puts everything back meanwhile.
+    var lock = try lockInstalls(gpa, home_clean, lib_z);
+    defer lock.release();
+
     if (systemctl) |run| {
         try stopService(run);
     }
@@ -1658,6 +1686,48 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     if (try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
     res.kept_data_dir = kept_data;
     return res;
+}
+
+/// Takes the lock of installs and uninstalls, unless an install is still finishing: one has the lock
+/// from the moment its files go in place, and a staging directory in `lib` until then.
+fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) UninstallError!sys.FileLock {
+    var path_buf: sys.PathBuf = undefined;
+    const parent = try sys.pathZ(&path_buf, "{s}/.local/lib", .{home});
+    // Nothing was ever installed: there is nowhere to put a lock, and nothing to keep from.
+    if (try kindAt(parent) == null) return .{};
+    var lock = sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/.local/lib/.ravine-install.lock", .{home}), false) catch |err| return switch (err) {
+        error.AlreadyLocked => error.InstallRunning,
+        error.NameTooLong => error.NameTooLong,
+        error.LockFailed => error.WriteFailed,
+    };
+    errdefer lock.release();
+    const names = sys.listDir(gpa, lib) catch |err| return switch (err) {
+        error.NotFound => lock,
+        error.OutOfMemory => error.OutOfMemory,
+        error.NameTooLong => error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.WriteFailed,
+    };
+    defer sys.freeNames(gpa, names);
+    for (names) |name| {
+        if (!std.mem.startsWith(u8, name, ".staging-")) continue;
+        const pid = leftBy(name) orelse continue;
+        if (!isGone(pid) and runsInstall(pid, name[".staging-".len..std.mem.lastIndexOfScalar(u8, name, '-').?])) return error.InstallRunning;
+    }
+    return lock;
+}
+
+/// Whether the live process `pid` may be an install of `version`, by the words one is run with: it
+/// may only have the number of one that is no more.
+fn runsInstall(pid: c.pid_t, version: []const u8) bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "/proc/{d}/cmdline", .{pid}) catch return true;
+    const fd = sys.open(path, .read) catch return true;
+    defer sys.close(fd);
+    var words_buf: [4096]u8 = undefined;
+    const words = words_buf[0 .. sys.readFull(fd, &words_buf) catch return true];
+    var want_buf: [version_max + 8]u8 = undefined;
+    const want = std.fmt.bufPrint(&want_buf, "-s\x00--\x00{s}\x00", .{version}) catch return true;
+    return std.mem.indexOf(u8, words, want) != null;
 }
 
 /// Stops the user's service of the engine, and has systemd say that it is stopped: an answer that is
@@ -2648,7 +2718,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
 
 /// Uninstalls over ssh, or on this machine, the data directory being `data`: what was removed, or
 /// null when it was refused.
-fn uninstallOf(rig: *const Rig, over_ssh: bool, data: []const u8) !?UninstallResult {
+fn uninstallOf(rig: *const Rig, over_ssh: bool, data: ?[]const u8) !?UninstallResult {
     if (!over_ssh) return uninstallHere(testing.allocator, rig.home, data) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
@@ -2994,6 +3064,9 @@ test "what an install cut short left is removed by the next one and by an uninst
         var names: [dirs.len][64]u8 = undefined;
         var paths: [dirs.len][]const u8 = undefined;
         for (dirs, &names, &paths) |dir, *buf, *path| {
+            path.* = "";
+            // An uninstall does not go on beside a process that may be an install.
+            if (how > 0 and dir.pid == c.getpid()) continue;
             path.* = if (dir.pid) |pid| try std.fmt.bufPrint(buf, lib_path ++ "/{s}{d}", .{ dir.name, pid }) else try std.fmt.bufPrint(buf, lib_path ++ "/{s}", .{dir.name});
             try rig.mkdirs(path.*);
             if (dir.file) |file| try rig.write(path.*, file, "part");
@@ -3014,6 +3087,7 @@ test "what an install cut short left is removed by the next one and by an uninst
             try testing.expectEqual(UninstallOutcome.ok, res.outcome);
         }
         for (dirs, paths) |dir, path| {
+            if (path.len == 0) continue;
             var buf: sys.PathBuf = undefined;
             const there = if (sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }))) |_| true else |err| switch (err) {
                 error.NotFound => false,
@@ -3121,6 +3195,98 @@ test "the version an install moved away and never replaced is put back, and kept
     defer ran.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, ran.outcome);
     try rig.expectNone(kept_file[0 .. kept_file.len - "/vmlinux".len]);
+}
+
+const lock_path = ".local/lib/.ravine-install.lock";
+
+/// Has the hashing of an install of `rig` wait for the file `go` beside the home.
+fn holdHashing(rig: *const Rig) !void {
+    try rig.program("sha256sum", "while [ ! -e '{s}/go' ]; do sleep 0.05; done\nif [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum \"$@\"; fi\nexec /usr/bin/shasum -a 256 \"$@\"\n", .{rig.td.path()});
+}
+
+test "an uninstall is refused while an install that was cut off still finishes, and takes it all once it has" {
+    for ([_]bool{ true, false }) |at_lock| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        var body_buf: [1024]u8 = undefined;
+        const plain_ssh = rig.ssh;
+        var detached_buf: sys.PathBuf = undefined;
+        rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-detached", try std.fmt.bufPrint(&body_buf, detached_ssh, .{ rig.home, rig.bin }), &detached_buf);
+        try rig.mkdirs(".local/lib");
+        var held: ?sys.FileLock = null;
+        defer if (held) |*lock| lock.release();
+        var lock_buf: sys.PathBuf = undefined;
+        if (at_lock) held = try sys.FileLock.acquire(try sys.pathZ(&lock_buf, "{s}/" ++ lock_path, .{rig.home}), false) else try holdHashing(&rig);
+
+        var cut = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1000 } });
+        defer cut.deinit(testing.allocator);
+        try testing.expectEqual(InstallOutcome.unfinished, cut.outcome);
+        if (at_lock) try waitForLog(&rig, "flock.log", "-w", 1);
+
+        // The lock is another install's in one case; in the other only the staging directory tells.
+        rig.ssh = plain_ssh;
+        if (over_ssh) {
+            var res = try rig.uninstall(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+            try testing.expectEqualStrings("An install is still finishing on this server, so nothing was removed. Try again in a few minutes.", res.detail.?);
+        } else try testing.expect(try uninstallOf(&rig, false, null) == null);
+        if (held) |*lock| lock.release();
+        held = null;
+        try testdir.writeFile(rig.td.path(), "go", "");
+        try waitForLog(&rig, "systemctl.log", "is-active", 1);
+        // It ends once it lets go of the lock.
+        var turn = try sys.FileLock.acquire(try sys.pathZ(&lock_buf, "{s}/" ++ lock_path, .{rig.home}), true);
+        turn.release();
+        for (payload_files[1..]) |payload| {
+            var name_buf: [64]u8 = undefined;
+            var want_buf: [64]u8 = undefined;
+            try rig.expectFile(try std.fmt.bufPrint(&name_buf, lib_path ++ "/0.2.0/{s}", .{payload.name}), try std.fmt.bufPrint(&want_buf, "FAKE_PAYLOAD_OF_{s}_0123456789", .{payload.name}));
+        }
+        var unit_buf: sys.PathBuf = undefined;
+        _ = try sys.stat(try sys.pathZ(&unit_buf, "{s}/{s}", .{ rig.home, unit_path }));
+
+        var res = (try uninstallOf(&rig, over_ssh, null)).?;
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.removed_service and res.removed_bin and res.removed_lib);
+        for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
+    };
+}
+
+test "an install that comes during an uninstall waits for its end, and is whole" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    var first = try rig.install(testing.allocator);
+    first.deinit(testing.allocator);
+    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *disable*) while [ ! -e '{0s}/go' ]; do sleep 0.05; done; echo stopped >> '{0s}/systemctl.log' ;; *\" show \"*) echo ActiveState=inactive ;; esac\n", .{rig.td.path()});
+    const Side = struct {
+        fn uninstall(r: *const Rig, outcome: *?UninstallOutcome) void {
+            var res = r.uninstall(testing.allocator) catch return;
+            outcome.* = res.outcome;
+            res.deinit(testing.allocator);
+        }
+        fn install(r: *const Rig, outcome: *?InstallOutcome) void {
+            var res = r.install(testing.allocator) catch return;
+            outcome.* = res.outcome;
+            res.deinit(testing.allocator);
+        }
+    };
+    var uninstalled: ?UninstallOutcome = null;
+    var installed: ?InstallOutcome = null;
+    const leaving = try std.Thread.spawn(.{}, Side.uninstall, .{ &rig, &uninstalled });
+    try waitForLog(&rig, "systemctl.log", "disable", 1);
+    const coming = try std.Thread.spawn(.{}, Side.install, .{ &rig, &installed });
+    try waitForLog(&rig, "flock.log", "-w", 2);
+    try testdir.writeFile(rig.td.path(), "go", "");
+    leaving.join();
+    coming.join();
+    try testing.expectEqual(UninstallOutcome.ok, uninstalled.?);
+    try testing.expectEqual(InstallOutcome.ok, installed.?);
+    try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "FAKE_PAYLOAD_OF_vmlinux_0123456789");
+    var buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ bin_path, unit_path }) |path| _ = try sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }));
 }
 
 /// What `vmlinux` holds in each copy of 0.2.0 an install kept, one line each.
