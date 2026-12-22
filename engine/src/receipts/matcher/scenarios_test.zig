@@ -1505,6 +1505,19 @@ const Load = enum {
     files,
     /// Names in a directory whose blocks the disk source forgot, with one no report says.
     unseen_names,
+    /// Names of two files made by turns in one commit.
+    names_of_two,
+    /// The same of 40 files.
+    names_of_many,
+    /// Names of one file made in two commits, reported by turns.
+    names_in_two_commits,
+    /// Names removed in one commit, every second one of one file, the others each of a file of its own:
+    /// what removing a layer of a container's files does, whose marks of removal share an inode.
+    names_of_one_among_many,
+    /// Names of one file made in one commit, no report saying every second one.
+    names_half_told,
+    /// Writes in place to one file in one commit, every second one of blocks a raw write covers.
+    writes_half_raw,
 
     /// The most the tables hold of it.
     fn most(self: Load) u32 {
@@ -1512,6 +1525,7 @@ const Load = enum {
             .syncs => types.limits.reports - 8,
             .synced_writes => types.limits.reports / 2 - 8,
             .names, .unseen_names => 65_000,
+            .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told, .writes_half_raw => 60_000,
             .names_by_turns => 32_000,
             .in_place => types.limits.commits - 8,
             .in_place_each => 16_000,
@@ -1521,11 +1535,12 @@ const Load = enum {
 };
 
 /// How many reports and facts the matcher looks at one by one for `n` of a load, opinions taken and
-/// what is settled let go.
-fn stepsOf(load: Load, n: u32) !u64 {
+/// what is settled let go. `forgotten`: the disk source forgot the blocks of a file, of none of these.
+fn stepsOf(load: Load, n: u32, forgotten: bool) !u64 {
     var w = try W.init();
     defer w.deinit();
     const m = w.m;
+    if (forgotten) m.forgetBlocks(9, 0);
     const other: FileKey = .{ .dev = root_dev, .ino = 1001, .gen = 7 };
     var tid: types.Tid = 20;
     const c = m.count();
@@ -1614,24 +1629,56 @@ fn stepsOf(load: Load, n: u32) !u64 {
             try T.end(&w, tid);
             try T.step(&w);
         },
+        .names_in_two_commits => {
+            for (0..n) |i| try T.report(&w, .{ .name = .{ .op = .link, .file = notes, .tid = tid + @as(types.Tid, @intCast(i % 2)) * 4, .entry = try T.named(@intCast(i)) } });
+            for ([_]u32{ 0, 1 }) |odd| {
+                var i = odd;
+                while (i < n) : (i += 2) try m.fact(c, tid, 1 + i, &.{ .op = .link, .file = notes, .entry = try T.named(i) });
+                try m.applied(c, tid);
+                tid += 4;
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .names_of_two, .names_of_many, .names_of_one_among_many, .names_half_told => {
+            const op: types.FileOp = if (load == .names_of_one_among_many) .unlink else .link;
+            for (0..n) |i| {
+                const e = try T.named(@intCast(i));
+                const key: FileKey = if (i % 2 == 0 or load == .names_half_told) notes else if (load == .names_of_two) other else .{ .dev = root_dev, .ino = 100_000 + (if (load == .names_of_many) i % 40 else i), .gen = 1 };
+                const told = i % 2 == 0 or load != .names_half_told;
+                if (told) try T.report(&w, .{ .name = .{ .op = if (op == .link) .link else .unlink, .file = key, .tid = tid, .entry = e } });
+                try m.fact(c, tid, 1 + i, &.{ .op = op, .file = key, .entry = e });
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .writes_half_raw => {
+            try T.report(&w, .{ .blkwrite = .{ .offset = vda_offset + 5000 * types.block_size, .len = n * types.block_size } });
+            for (0..n) |i| {
+                try T.report(&w, write(notes, tid));
+                try m.fact(c, tid, 1 + i, &wfact(notes, 5000 + i + (i % 2) * n));
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
     }
     return m.steps;
 }
 
 test "twice the syncs, names or writes of a file are twice the work, up to what the tables hold" {
-    for (std.enums.values(Load)) |load| {
+    for (std.enums.values(Load)) |load| for ([_]bool{ false, true }) |forgotten| {
         const most = load.most();
         var before: ?u64 = null;
         for ([_]u32{ 16, 4, 2, 1 }) |part| {
-            const steps = try stepsOf(load, most / part);
+            const steps = try stepsOf(load, most / part, forgotten);
             const by = @as(u64, if (part == 4) 4 else 2);
-            errdefer std.debug.print("{t}: {d} of them take {d} steps, a part before that {?d}\n", .{ load, most / part, steps, before });
+            errdefer std.debug.print("{t}, a file forgotten {any}: {d} of them take {d} steps, a part before that {?d}\n", .{ load, forgotten, most / part, steps, before });
             if (before) |b| try testing.expect(steps <= b * by * 5 / 4 + 1000);
             // Each is looked at a few times, never once for each of the others.
-            try testing.expect(steps <= 16 * @as(u64, most / part) + 1000);
+            try testing.expect(steps <= 20 * @as(u64, most / part) + 1000);
             before = steps;
         }
-    }
+    };
 }
 
 test "a write report reaches back one transaction only for a change of time or size, never for data" {

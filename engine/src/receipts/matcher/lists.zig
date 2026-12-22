@@ -6,7 +6,11 @@
 //! - Its writes, in the order they were given and by transaction; its names and attributes by
 //!   transaction.
 //! - Its syncs, with the least transaction made to commit by those past a number.
-//! - Its facts, a record for each commit: what the commit showed, and what all up to it come to.
+//! - Its facts, a record for each commit: what the commit showed, what all up to it come to, and what
+//!   accounts for those of them asked for so far.
+//!
+//! What is found out about a file stands with that file's orders: two files asked for by turns never
+//! take each other's place.
 //!
 //! An order stands for a round: the matcher begins another whenever a report or a fact is added,
 //! let go or moved.
@@ -51,6 +55,8 @@ pub const Shown = struct {
     removal: ?u32 = null,
     last_end: ?u32 = null,
     last_content: ?u32 = null,
+    /// What accounts for those of its facts asked for, the last asked for first.
+    answers: u32 = nil,
 
     pub const Did = struct {
         /// It ended the account of the file's writes: those of its own transaction only when
@@ -127,14 +133,19 @@ pub const List = struct {
     synced: Number = 0,
     /// Its facts let go were noted on its reports.
     noted: bool = false,
-    /// The last folds asked for.
-    folds: [4]Folded = @splat(.{}),
-
-    pub const Folded = struct { tid: Tid = 0, below: Number = 0, result: ?Fold = null };
+    /// What its reports of each transaction come to, at the place of the first name of the transaction,
+    /// else of the first attribute, those after the names.
+    folds: u32 = nil,
+    /// The names its reports say, by transaction and in order: three for each name report.
+    told: u32 = nil,
 };
 
-/// The orders of the files asked for in a round. `reports` and `facts` are the tables' sizes.
-pub fn Lists(comptime reports: u32, comptime facts: u32) type {
+/// What the reports of one file and transaction numbered below `below` come to, once asked.
+pub const Folded = struct { below: Number = 0, result: ?Fold = null };
+
+/// The orders of the files asked for in a round. `reports` and `facts` are the tables' sizes, `Answer`
+/// what is kept of a fact's question.
+pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) type {
     return struct {
         const Self = @This();
 
@@ -155,15 +166,20 @@ pub fn Lists(comptime reports: u32, comptime facts: u32) type {
         accounted_len: u32,
         /// Where a file's reports, then its facts, are gathered while its lists are made.
         gathered: [@max(reports, facts)]u32,
-        /// The names the reports of one file and transaction say, in order.
+        /// The names the reports of a file say, by transaction and in order.
         told: [3 * reports]u64,
         told_len: u32,
-        told_of: ?struct { count: Count, key: FileKey, tid: Tid },
+        folds: [reports]Folded,
+        fold_len: u32,
+        answers: [list_count]Kept,
+        answer_len: u32,
 
         const slot_count = 16384;
-        /// As many files as one transaction of 1,024 journal blocks can change, 16 inodes a block.
-        const list_count = 16384;
+        /// Twice the files one transaction of 1,024 journal blocks can change, 16 inodes a block: a
+        /// round can decide more than one.
+        const list_count = 32768;
         const Slot = struct { round: u64, first: u32 };
+        const Kept = struct { answer: Answer, next: u32 };
 
         pub fn init(self: *Self) void {
             for (&self.slots) |*s| s.* = .{ .round = 0, .first = nil };
@@ -179,7 +195,9 @@ pub fn Lists(comptime reports: u32, comptime facts: u32) type {
             self.shown_len = 0;
             self.head_len = 0;
             self.accounted_len = 0;
-            self.told_of = null;
+            self.told_len = 0;
+            self.fold_len = 0;
+            self.answer_len = 0;
         }
 
         fn slotOf(self: *Self, c: Count, key: FileKey) *Slot {
@@ -215,12 +233,61 @@ pub fn Lists(comptime reports: u32, comptime facts: u32) type {
             return self.ids[s.lo..][0..s.len];
         }
 
+        /// The answers of the facts of one commit of a file, one after the other.
+        pub const Answers = struct {
+            lists: *const Self,
+            at: u32,
+
+            pub fn next(it: *Answers) ?*const Answer {
+                if (it.at == nil) return null;
+                const k = &it.lists.answers[it.at];
+                it.at = k.next;
+                return &k.answer;
+            }
+        };
+
+        pub fn answersOf(self: *const Self, x: *const Shown) Answers {
+            return .{ .lists = self, .at = x.answers };
+        }
+
+        /// Whether there is room for one more answer: with none, every order is forgotten first.
+        pub fn hasRoom(self: *const Self) bool {
+            return self.answer_len < self.answers.len;
+        }
+
+        pub fn keepAnswer(self: *Self, x: *Shown, answer: Answer) void {
+            self.answers[self.answer_len] = .{ .answer = answer, .next = x.answers };
+            x.answers = self.answer_len;
+            self.answer_len += 1;
+        }
+
+        /// Room for what the reports of each transaction of the file come to.
+        pub fn foldsOf(self: *Self, l: *List) []Folded {
+            const len = l.names.len + l.attributes.len;
+            if (l.folds == nil) {
+                l.folds = self.fold_len;
+                self.fold_len += len;
+                @memset(self.folds[l.folds..][0..len], .{});
+            }
+            return self.folds[l.folds..][0..len];
+        }
+
+        /// Room for three names for each name report of the file.
+        pub fn toldOf(self: *Self, l: *List) []u64 {
+            const len = 3 * l.names.len;
+            if (l.told == nil) {
+                l.told = self.told_len;
+                self.told_len += len;
+            }
+            return self.told[l.told..][0..len];
+        }
+
         pub fn shownOf(self: *Self, l: *const List) []Shown {
             return self.shown[l.shown.lo..][0..l.shown.len];
         }
 
         /// The last commit of the file's facts up to `upto`.
-        pub fn upTo(self: *Self, l: *const List, upto: Tid) ?*const Shown {
+        pub fn upTo(self: *Self, l: *const List, upto: Tid) ?*Shown {
             const all = self.shownOf(l);
             const at = std.sort.partitionPoint(Shown, all, upto, struct {
                 fn before(t: Tid, x: Shown) bool {
@@ -231,7 +298,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32) type {
         }
 
         /// What commit `tid` showed of the file.
-        pub fn inCommit(self: *Self, l: *const List, tid: Tid) ?*const Shown {
+        pub fn inCommit(self: *Self, l: *const List, tid: Tid) ?*Shown {
             const x = self.upTo(l, tid) orelse return null;
             return if (x.commit == tid) x else null;
         }
@@ -320,7 +387,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32) type {
 const testing = std.testing;
 
 test "the least transaction of the syncs past a number is the one a walk of them finds" {
-    const L = Lists(64, 8);
+    const L = Lists(64, 8, void);
     const l = try testing.allocator.create(L);
     defer testing.allocator.destroy(l);
     l.init();

@@ -537,18 +537,14 @@ pub const Said = union(enum) {
 /// Where a taker of opinions stands: `took` marks everything before it.
 pub const Cursor = struct { fact: u32, line: u32, report: u32 };
 
-/// What accounted for a fact decided this round: another of the same file and commit that says the
-/// same has the same answer.
+/// What accounts for a fact decided this round: another of the same file and commit that says the
+/// same has the same answer. It stands with the file's lists.
 const Answered = struct {
-    round: u64 = 0,
-    count: Count = 0,
-    key: FileKey = undefined,
-    commit: Tid = 0,
-    mark: Number = 0,
-    says: Says = undefined,
-    sum: Summary = undefined,
+    says: Says,
+    sum: Summary,
 
-    const Says = struct { op: types.FileOp, parts: u8, is: u8, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
+    /// All that an answer hangs on beside the file and the commit.
+    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u8, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
 };
 
 /// What the facts not decided yet hold a sync back by.
@@ -567,7 +563,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
 pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
     return struct {
         const Self = @This();
-        const Lists = lists_mod.Lists(size.reports, size.facts);
+        const Lists = lists_mod.Lists(size.reports, size.facts, Answered);
 
         /// The device of the filesystem the disk source reads.
         root_dev: u32,
@@ -641,7 +637,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         open_facts: OpenFacts,
         /// The reports and facts looked at one by one, for the tests that hold the work to it.
         steps: if (is_test) u64 else void,
-        answered: [16]Answered,
         round: u64,
         /// Something a report's opinion can hang on changed since reports were last settled.
         unsettled: bool,
@@ -655,7 +650,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// a table takes memory only as far as it was ever filled.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 53);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 52);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -694,7 +689,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.lists.init();
             self.open_facts = .{};
             self.steps = if (is_test) 0 else {};
-            self.answered = @splat(.{});
             self.looked_at = 0;
             self.round = 1;
             self.unsettled = false;
@@ -1710,6 +1704,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return;
             };
             const says: Answered.Says = .{
+                .mark = f.mark,
                 .op = h.op,
                 .parts = h.parts.bits(),
                 .is = @bitCast(h.is),
@@ -1721,14 +1716,17 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .told = !h.is.name or !self.forgotten[f.count].blocks or self.isNameTold(f, key),
                 .nameless = h.change.isNone(),
             };
-            const slot = &self.answered[(Files.hash(f.count, key) ^ says.parts ^ @as(u64, @backingInt(says.op)) *% 5) % self.answered.len];
-            const same = slot.round == self.round and slot.count == f.count and slot.key.eql(key) and slot.commit == c and slot.mark == f.mark and std.meta.eql(slot.says, says);
-            if (!same) {
-                var own: Summary = .{ .needs = sum.needs, .gap = sum.gap, .told = says.told };
-                try self.accountsKeyed(i, key, sum.any, &own);
-                slot.* = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .says = says, .sum = own };
+            var answers = self.lists.answersOf(self.lists.inCommit(self.listOf(f.count, key), c).?);
+            while (answers.next()) |x| {
+                self.walked(1);
+                if (std.meta.eql(x.says, says)) return sum.merge(&x.sum);
             }
-            sum.merge(&slot.sum);
+            var own: Summary = .{ .needs = sum.needs, .gap = sum.gap, .told = says.told };
+            try self.accountsKeyed(i, key, sum.any, &own);
+            if (!self.lists.hasRoom()) self.lists.begin();
+            // The orders may have been begun again since.
+            self.lists.keepAnswer(self.lists.inCommit(self.listOf(f.count, key), c).?, .{ .says = says, .sum = own });
+            sum.merge(&own);
         }
 
         /// The reports of the file that account for fact `i`. `raw`: a raw write does too.
@@ -2237,10 +2235,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// the names it made and removed, and the state it left.
         fn fold(self: *Self, c: Count, key: FileKey, tid: Tid, below: Number) Error!Fold {
             const l = self.listOf(c, key);
-            const memo = &l.folds[tid % l.folds.len];
-            if (memo.result) |x| if (memo.tid == tid and memo.below == below) return x;
+            // The first of its reports of the transaction: a file has one place for each.
+            const names = self.lists.idsOf(l.names);
+            var at = self.tidPlace(names, tid);
+            if (at == names.len or self.tids[names[at]] != tid) at = names.len + self.tidPlace(self.lists.idsOf(l.attributes), tid);
+            const memo = &self.lists.foldsOf(l)[at];
+            if (memo.result) |x| if (memo.below == below) return x;
             const result = self.foldAnew(l, tid, below);
-            memo.* = .{ .tid = tid, .below = below, .result = result };
+            memo.* = .{ .below = below, .result = result };
             return result;
         }
 
@@ -2412,21 +2414,24 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn isNameTold(self: *Self, f: *const KeptFact, key: FileKey) bool {
             const change = f.body.file.change;
             if (change.isNone()) return true;
-            const all = &self.lists;
-            const made = if (all.told_of) |o| o.count == f.count and o.key.eql(key) and o.tid == f.commit else false;
-            if (!made) {
-                all.told_len = 0;
-                for (self.within(self.listOf(f.count, key).names, f.commit, f.commit)) |j| {
+            const l = self.listOf(f.count, key);
+            const names = self.lists.idsOf(l.names);
+            const known = l.told != nil;
+            const told = self.lists.toldOf(l);
+            if (!known) {
+                var from: usize = 0;
+                for (names, 1..) |j, to| {
+                    self.walked(1);
                     const nm = &self.kept[j].body.name;
-                    for ([_]u128{ nm.change.sum, nm.old.sum, nm.change.sum +% nm.old.sum }) |sum| {
-                        all.told[all.told_len] = @truncate(sum);
-                        all.told_len += 1;
-                    }
+                    for (told[3 * (to - 1) ..][0..3], [_]u128{ nm.change.sum, nm.old.sum, nm.change.sum +% nm.old.sum }) |*x, sum| x.* = @truncate(sum);
+                    if (to < names.len and self.tids[names[to]] == self.tids[j]) continue;
+                    std.sort.pdq(u64, told[3 * from .. 3 * to], {}, std.sort.asc(u64));
+                    from = to;
                 }
-                std.sort.pdq(u64, all.told[0..all.told_len], {}, std.sort.asc(u64));
-                all.told_of = .{ .count = f.count, .key = key, .tid = f.commit };
             }
-            return std.sort.binarySearch(u64, all.told[0..all.told_len], @as(u64, @truncate(change.sum)), struct {
+            const from = self.tidPlace(names, f.commit);
+            const to = if (f.commit == never) names.len else self.tidPlace(names, f.commit + 1);
+            return std.sort.binarySearch(u64, told[3 * from .. 3 * to], @as(u64, @truncate(change.sum)), struct {
                 fn order(want: u64, x: u64) std.math.Order {
                     return std.math.order(want, x);
                 }
