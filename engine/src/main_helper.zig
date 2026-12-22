@@ -273,7 +273,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .guard => |rest| daemon.gvproxy.runGuardArgs(rest),
         .prep, .run, .bad => {},
     }
-    hardenProcess() catch |err| switch (err) {
+    prepareProcess() catch |err| switch (err) {
         error.OpenFailed => {
             say("standard input, output and error could not be opened", .{});
             return 1;
@@ -292,6 +292,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .prep => |p| runPrep(p),
         .run => |r| runManaged(r),
     };
+}
+
+/// What the process is made before it opens anything of a computer's.
+fn prepareProcess() !void {
+    try hardenProcess();
+    // Refused, the helper serves what the limit it was given holds, as it says.
+    process.raiseOpenFiles() catch say("the limit on open files could not be raised: many connections at once may be refused", .{});
 }
 
 /// Opens libkrun where it is found: `given`, the environment's, or beside the program.
@@ -512,6 +519,26 @@ test "the guard takes gvproxy's path and passes every argument after it on" {
         .guard => |rest| try testing.expectEqual(@as(usize, daemon.gvproxy.guard_argv_max + 1), rest.len),
         .prep, .run, .bad => return error.TestUnexpectedResult,
     }
+}
+
+test "a helper started with launchd's few open files may hold every connection it serves" {
+    const pid = std.c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        // The soft limit launchd gives a job.
+        var limit: std.c.rlimit = undefined;
+        if (std.c.getrlimit(.NOFILE, &limit) != 0) std.c._exit(110);
+        limit.cur = 256;
+        if (std.c.setrlimit(.NOFILE, &limit) != 0) std.c._exit(111);
+        prepareProcess() catch std.c._exit(112);
+        // The boundary serves 1,024 connections at once, each with the computer's end and the
+        // host's.
+        for (0..2 * 1024) |_| if (std.c.dup(0) < 0) std.c._exit(1);
+        std.c._exit(0);
+    }
+    var code: c_int = 0;
+    try testing.expectEqual(pid, std.c.waitpid(pid, &code, 0));
+    try testing.expectEqual(@as(c_int, 0), code);
 }
 
 test "the helper's process can write no core file" {
