@@ -224,14 +224,13 @@ import Testing
     /// Wherever the end cuts the lines, each is counted in one column: any end, bins of any width.
     @Test func everyLineCountsOnceWhereverTheEndFalls() {
         var random = SplitMix64(state: 7)
+        let day = 86_400 * Self.second
+        // A computer a day old: its bins last long enough to hold several lines.
+        var dayOld = GrainSeries()
+        dayOld.append(lines: (0..<4_200).map { Self.line("host_reached", at: Int64($0) * day / 4_200) }[...], unreadableTimes: [])
         for round in 0..<200 {
-            var series = GrainSeries()
+            var series = round.isMultiple(of: 2) ? dayOld : GrainSeries()
             let count = Int.random(in: 1...40, using: &random)
-            // A computer a day old: its bins last long enough to hold several lines.
-            let day = 86_400 * Self.second
-            if round.isMultiple(of: 2) {
-                for i in 0..<4_200 { series.append(lines: [Self.line("host_reached", at: Int64(i) * day / 4_200)][...], unreadableTimes: []) }
-            }
             let base = Int64.random(in: 0..<day, using: &random)
             var times: [Int64] = []
             for _ in 0..<count { times.append(base + Int64.random(in: 0..<(60 * Self.second), using: &random)) }
