@@ -69,9 +69,16 @@ import Testing
         #expect(shell.dock(for: .overview)?.isSecrets == true)
     }
 
-    @Test func installingTwiceKeepsOneMonitor() {
-        KeyboardFocusTracker.shared.install()
-        KeyboardFocusTracker.shared.install()
+    @Test func installingTwiceKeepsOneMonitor() throws {
+        let tracker = KeyboardFocusTracker.shared
+        // The tracker shows no one its monitor: it is read by its name.
+        func monitor() throws -> AnyObject {
+            try #require(Mirror(reflecting: tracker).descendant("monitor", "some")) as AnyObject
+        }
+        tracker.install()
+        let first = try monitor()
+        tracker.install()
+        #expect(try monitor() === first)
     }
 
     /// A change is posted for the AppKit views that draw their own ring.
