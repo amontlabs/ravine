@@ -44,7 +44,7 @@
  *   its session or taken a later number of it, or what then answered at its socket was another
  *   version, another user or broke the protocol. The next call then goes in a new session.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
- *   is {"v":9,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   is {"v":10,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   ravine_record_query answers with the stored record lines, one per line, each with its "v":
  *   the version of the record, 1, which records keep so that old ones stay readable.
  */
@@ -60,7 +60,7 @@
 extern "C" {
 #endif
 
-#define RAVINE_PROTOCOL_VERSION 9
+#define RAVINE_PROTOCOL_VERSION 10
 
 /* Named failures. 1 to 57 are the engine's own: 1 to 34 with the numbers of protocol v2. 13 and 18
    name nothing, so no number ever names two failures. */
@@ -243,7 +243,7 @@ typedef struct RavineAccepted {
     uint64_t port;
     uint16_t host_port;
     /* For ravine_secrets_add and ravine_secrets_attach: what the engine holds of the secret (its
-     * name, its hosts, the placeholder a computer sees), as {"v":9,...}. Owned by the caller,
+     * name, its hosts, the placeholder a computer sees), as {"v":10,...}. Owned by the caller,
      * who frees it with ravine_buf_free. {NULL, 0} for every other call. */
     RavineBuf details_json;
 } RavineAccepted;
@@ -325,16 +325,16 @@ uint16_t ravine_client_protocol_version(RavineClient client);
 RavineStatus ravine_client_close(RavineClient client);
 
 /* version info. Needs no engine, no handle and no ravine_client_init. On RAVINE_OK, out_json holds
- * {"v":9,"version":"<version>","protocol":9,"min_protocol":8,"versions":[8,9]}. */
+ * {"v":10,"version":"<version>","protocol":10,"min_protocol":8,"versions":[8,9,10]}. */
 RavineStatus ravine_version_info(RavineBuf *out_json);
 
 /* engine */
 RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
-/* The whole state the client holds, as {"v":9,"history":...,"seq":...,...}. ravine_engine_follow
+/* The whole state the client holds, as {"v":10,"history":...,"seq":...,...}. ravine_engine_follow
  * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
 RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
- * events, and applies them. events_json is {"v":9,"events":[...]}, with
+ * events, and applies them. events_json is {"v":10,"events":[...]}, with
  * "ignored_folders_copied":[op,...] when imports among them, named by their operation, copied a
  * folder that Git ignores, since it was what the person chose; an engine on another machine never
  * says it. RAVINE_FOLLOW_RESYNC means the
@@ -408,10 +408,10 @@ RavineStatus ravine_network_revoke_service(RavineClient client, uint64_t compute
 RavineStatus ravine_network_remove_rule(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 /* Whether a limited computer holds requests to hosts it does not list for your answer. */
 RavineStatus ravine_network_ask_unlisted(RavineClient client, uint64_t computer, bool on, RavineAccepted *out);
-/* {"v":9,"ask_unlisted":bool,"rows":[rule...]} */
+/* {"v":10,"ask_unlisted":bool,"rows":[rule...]} */
 RavineStatus ravine_network_list_rules(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* The open lines of a computer's ask, or of every computer's when computer is 0:
- * {"v":9,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
+ * {"v":10,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
 RavineStatus ravine_network_list_asks(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Answers a line of an ask: fingerprint is its 64 hex digits, line its number and revision the
  * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*.
@@ -449,7 +449,7 @@ RavineStatus ravine_links_approve(RavineClient client, uint64_t link, RavineAcce
 RavineStatus ravine_links_deny(RavineClient client, uint64_t link, RavineAccepted *out);
 
 /* ports. computer 0 lists the ports, listeners and pre-grants of every computer, as
- * {"v":9,"rows":[port...],"listeners":[listener...],"grants":[range...]}. ravine_ports_open opens
+ * {"v":10,"rows":[port...],"listeners":[listener...],"grants":[range...]}. ravine_ports_open opens
  * a forward of guest_port, or the computer's preview with guest_port 0, at the port of your Mac
  * out->host_port names. ravine_ports_grant pre-grants the ports first to last of a computer,
  * 1024 <= first <= last: each it listens on opens without a click. ravine_ports_revoke takes
@@ -506,7 +506,7 @@ RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, Ravi
  *
  * ravine_receipts_export and ravine_receipts_export_between: with an empty dest_path, out holds the
  * exported Markdown or JSON lines. With dest_path, the engine writes the export there and out is
- * {"v":9,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
+ * {"v":10,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
  * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
  * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
  * put in place in one step. A directory already at dest_path is replaced only when it is empty
@@ -595,7 +595,7 @@ RavineStatus ravine_extensions_remove(RavineClient client, RavineStr id, RavineA
 /* ssh include state & management. Reads or updates the user's SSH config file on this machine
  * (or $HOME/.ssh/config when user_ssh_config is empty) with no engine, no handle and no
  * ravine_client_init. On RAVINE_OK, out_json holds
- * {"v":9,"state":"first"|"misplaced"|"absent","is_symlink":bool,"include_line":"...",
+ * {"v":10,"state":"first"|"misplaced"|"absent","is_symlink":bool,"include_line":"...",
  * "ravine_conf_path":"...","local":"first"|"misplaced"|"absent","remote":"first"|"misplaced"|"absent",
  * "error":null|"<reason>","local_config_path":"...","remote_config_path":"..."}.
  * install/uninstall also include "changed":bool. When user_ssh_config is a symlink, install and
@@ -608,7 +608,7 @@ RavineStatus ravine_ssh_include_uninstall(RavineStr data_dir, RavineStr user_ssh
  * PATH (preferring /opt/homebrew/bin, /usr/local/bin, or ~/.local/bin) pointing to app_ravine_path.
  * Needs no engine, no handle and no ravine_client_init. When path_env or home_dir is { NULL, 0 },
  * reads PATH / HOME from the process environment. On RAVINE_OK, out_json holds
- * {"v":9,"status":"absent"|"linked"|"file_in_way","link_path":"...","target_path":null|"...","dir_on_path":bool}. */
+ * {"v":10,"status":"absent"|"linked"|"file_in_way","link_path":"...","target_path":null|"...","dir_on_path":bool}. */
 RavineStatus ravine_cli_link_state(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
 RavineStatus ravine_cli_link_install(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
 RavineStatus ravine_cli_link_remove(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
@@ -618,17 +618,17 @@ RavineStatus ravine_cli_link_remove(RavineStr app_ravine_path, RavineStr path_en
  * this machine's SSH identity, sends its public key to the host, reads `ssh-entries`, stores pinned
  * host keys and rewrites `{data_dir}/ssh/remote.conf` using `ravine_path` for ProxyCommand.
  * user_ssh_config may be empty to check $HOME/.ssh/config. On RAVINE_OK, out_json holds
- * {"v":9,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"...","cert_signed":bool}.
+ * {"v":10,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"...","cert_signed":bool}.
  * AliasCollision and UserConfigUnsafe are reported with ok=false and never swallowed. */
 RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
 /* Removes kept SSH entries for host_name and rewrites `{data_dir}/ssh/remote.conf` for the hosts in
  * hosts.json. Does nothing, and answers ok, when a host is registered under host_name: what is kept
  * is that one's. Waits for the lock of hosts.json, as long as another process holds it, and keeps it
- * to the end. On RAVINE_OK, out_json holds {"v":9,"ok":bool,"entries":N,"error":null|"<tag>",
+ * to the end. On RAVINE_OK, out_json holds {"v":10,"ok":bool,"entries":N,"error":null|"<tag>",
  * "message":null|"..."}; "error" is "write_failed" also when that lock could not be taken. */
 RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
- * returns {"v":9,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
+ * returns {"v":10,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);
 
 /* server setup. Probes, installs/updates, or uninstalls Ravine on a remote Linux server over SSH.

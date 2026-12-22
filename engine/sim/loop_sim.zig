@@ -1334,6 +1334,23 @@ pub const World = struct {
         }
     };
 
+    /// With no computer paused for its disk, the build before opens the directory: it refuses one
+    /// where a saved file or any slot of the log is of a format it does not read (`OldOpens`).
+    fn checkBuildBefore(w: *World) void {
+        for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
+            const bytes = w.machine.contents(path) orelse continue;
+            const format = core.codec.savedFormat(bytes);
+            if (format > core.codec.state_format_uncaused) return w.fail(.opens_after_every_stop, "{s} is of format {d}, with no computer paused for its disk", .{ path, format });
+        }
+        const log = w.machine.contents("/data/engine/log") orelse return;
+        const size = core.limits.log_slot_size;
+        var at: usize = 0;
+        while (at < log.len) : (at += size) {
+            const slot = core.codec.decodeSlotHeader(log[at..@min(log.len, at + size)]) catch continue;
+            if (slot.format_version > core.codec.slot_format_plain) return w.fail(.opens_after_every_stop, "slot {d} of the log is of format {d}, with no computer paused for its disk", .{ at / size, slot.format_version });
+        }
+    }
+
     /// What every start must find.
     fn checkStart(w: *World, p: *Runtime) void {
         const held = w.holdFault();
@@ -1349,7 +1366,7 @@ pub const World = struct {
             } else if (n < w.acked or n > w.acked + 1) {
                 w.fail(.acknowledged_inputs_survive, "{d} inputs found, {d} acknowledged", .{ n, w.acked });
             } else if (n < w.digests.items.len) {
-                if (!std.mem.eql(u8, &w.digests.items[n], &api.digest(core.State, st))) {
+                if (!std.mem.eql(u8, &w.digests.items[n], &core.codec.keptDigest(st))) {
                     w.fail(.acknowledged_inputs_survive, "the state after input {d} differs from the one its inputs make", .{n});
                 }
                 w.digests.shrinkRetainingCapacity(n + 1);
@@ -1359,6 +1376,7 @@ pub const World = struct {
         } else w.resetModel(st);
         w.acked = n;
         w.applied = n;
+        if (core.codec.formatOf(st) == core.codec.state_format_uncaused) w.checkBuildBefore();
         // The record holds every event of the ring, and reads whole.
         if (p.recording.engine_scope.last_engine_event != st.ring.last) {
             w.fail(.record_catches_up, "the record holds event {d}, the ring {d}", .{ p.recording.engine_scope.last_engine_event, st.ring.last });
@@ -1684,7 +1702,7 @@ pub const World = struct {
         // Inputs before this start are not known to the model: their digests are left empty,
         // and the state found is taken as the one they make.
         w.digests.appendNTimes(w.gpa, @splat(0), st.last_input) catch @panic("out of memory");
-        w.digests.append(w.gpa, api.digest(core.State, st)) catch @panic("out of memory");
+        w.digests.append(w.gpa, core.codec.keptDigest(st)) catch @panic("out of memory");
         w.session = null;
         w.next_number = 1;
     }
@@ -1694,7 +1712,7 @@ pub const World = struct {
         w.applied = st.last_input;
         w.digests.shrinkRetainingCapacity(@min(w.digests.items.len, st.last_input));
         while (w.digests.items.len < st.last_input) w.digests.append(w.gpa, @splat(0)) catch @panic("out of memory");
-        w.digests.append(w.gpa, api.digest(core.State, st)) catch @panic("out of memory");
+        w.digests.append(w.gpa, core.codec.keptDigest(st)) catch @panic("out of memory");
     }
 
     fn verifyRecord(w: *World, p: *Runtime) void {
@@ -2006,7 +2024,12 @@ pub const World = struct {
             },
             .link_requested_plain_second => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=2&redirect_uri=http://localhost:3001/cb") } } }, Sink{ .w = w });
+                // As a helper says it until it is told that the engine has it: what is told is among
+                // the inputs acknowledged from here on.
+                const gen = helperGenOf(p.state(), main_id);
+                const before = p.state().last_input;
+                const told = try p.fromHelper(.{ .link_requested = .{ .computer = main_id, .helper_gen = gen, .url = try api.Url.init("https://login.example.com/cb?x=2&redirect_uri=http://localhost:3001/cb") } }, .{ .computer = main_id, .helper_gen = gen, .n = w.step + 1 }, Sink{ .w = w });
+                if (!told and p.state().last_input != before) w.fail(.acknowledged_inputs_survive, "a link was taken and its helper is told to say it again", .{});
             },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
@@ -2624,6 +2647,18 @@ const script = struct {
         const main_id = computerNamed(st, "main") orelse return null;
         return .{ .computer_exited = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id) } };
     }
+    /// The helper of `main` paused it, for a full disk or for none it names.
+    fn pausedFull(st: *const core.State) ?input.RawObservation {
+        const main_id = computerNamed(st, "main") orelse return null;
+        return .{ .computer_paused = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id), .cause = .disk_full } };
+    }
+    fn pausedUncaused(st: *const core.State) ?input.RawObservation {
+        const main_id = computerNamed(st, "main") orelse return null;
+        return .{ .computer_paused = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id), .cause = null } };
+    }
+    fn resumeMain(w: *World) ?api.MutationCall {
+        return .{ .computers = .{ .@"resume" = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null } } };
+    }
     /// Ports 3000 and 3001 of `main` pre-granted, and revoked.
     fn grantPorts(w: *World) ?api.MutationCall {
         return .{ .ports = .{ .grant = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .first = 3000, .last = 3001 } } };
@@ -2903,6 +2938,29 @@ const ports_helper_crashes = [_]Action{
 };
 const ports_scenario = ports_open ++ ports_stop_fails ++ ports_stop_gives_up ++ ports_start_while_closing ++ ports_old_row_closes ++ ports_helper_crashes;
 
+/// `main` is paused for a full disk and saved so twice, resumed, which has both saves and the log
+/// written anew in the older format, and paused again with no cause named (`OldOpens`).
+const paused_scenario = [_]Action{
+    .register,
+    .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.startMain },
+    .{ .drive = .{} },
+    .{ .observe = script.pausedFull },
+    .save,
+    .save,
+    .link_requested_plain,
+    .{ .call = script.resumeMain },
+    .{ .drive = .{} },
+    .link_requested_plain_second,
+    .{ .observe = script.pausedUncaused },
+    .{ .call = script.resumeMain },
+    .{ .drive = .{} },
+    .{ .observe = script.pausedFull },
+    .{ .call = script.stopMain },
+    .{ .drive = .{} },
+};
+
 /// The history the run with stops is held to: a checkpoint made while another is asked for and a
 /// port opened; two ports open, one closed by what a program said and one by a call; a link
 /// approved, which opens its callback port, one denied and one expired; a restore, a fork and a
@@ -3057,6 +3115,7 @@ const CompactState = struct {
     realise_due: bool,
     host_port_from: u16,
     ring_last: u64,
+    ring_clients_from: u64,
     list_lens: [list_fields.len]u16,
     payload: []u8,
 
@@ -3142,6 +3201,7 @@ const CompactState = struct {
             .realise_due = src.realise_due,
             .host_port_from = src.host_port_from,
             .ring_last = src.ring.last,
+            .ring_clients_from = src.ring.clients_from,
             .list_lens = list_lens,
             .payload = payload,
         };
@@ -3161,6 +3221,7 @@ const CompactState = struct {
         dst.realise_due = self.realise_due;
         dst.host_port_from = self.host_port_from;
         dst.ring.last = self.ring_last;
+        dst.ring.clients_from = self.ring_clients_from;
         var off: usize = 0;
         inline for (list_fields, 0..) |fname, i| {
             const list = &@field(dst.*, fname);
@@ -3316,6 +3377,7 @@ const RuntimeSnap = struct {
     store_last_wall_ns: i64,
     store_dropped_torn_tail: bool,
     store_migrated: bool,
+    store_newest_format: bool,
     vault_entries: []VaultEntrySnap,
     vault_total_entries: usize,
     uses_own_keychain: bool,
@@ -3339,6 +3401,7 @@ const RuntimeSnap = struct {
     clock_due: ?u64,
     crash_after_flushes: ?u64,
     record_behind: bool,
+    had: @FieldType(Runtime, "had"),
     inputs_flushed: u64,
 
     fn capture(gpa: Allocator, rt: *Runtime) error{OutOfMemory}!RuntimeSnap {
@@ -3410,6 +3473,7 @@ const RuntimeSnap = struct {
             .store_last_wall_ns = rt.store.last_wall_ns,
             .store_dropped_torn_tail = rt.store.dropped_torn_tail,
             .store_migrated = rt.store.migrated,
+            .store_newest_format = rt.store.newest_format,
             .vault_entries = vault_entries,
             .vault_total_entries = rt.vault.entries.items.len,
             .uses_own_keychain = rt.keychain == &rt.own_keychain_iface,
@@ -3433,6 +3497,7 @@ const RuntimeSnap = struct {
             .clock_due = rt.clock_due,
             .crash_after_flushes = rt.crash_after_flushes,
             .record_behind = rt.record_behind,
+            .had = rt.had,
             .inputs_flushed = rt.stats.inputs_flushed,
         };
         @memcpy(out.dir_root[0 .. rt.dir.root_len + 1], rt.dir.root[0 .. rt.dir.root_len + 1]);
@@ -3547,6 +3612,7 @@ const RuntimeSnap = struct {
                 .last_wall_ns = self.store_last_wall_ns,
                 .dropped_torn_tail = self.store_dropped_torn_tail,
                 .migrated = self.store_migrated,
+                .newest_format = self.store_newest_format,
             },
             .vault = vault,
             .keychain = undefined,
@@ -3582,6 +3648,7 @@ const RuntimeSnap = struct {
             .clock_due = self.clock_due,
             .crash_after_flushes = self.crash_after_flushes,
             .record_behind = self.record_behind,
+            .had = self.had,
             .stats = .{ .inputs_flushed = self.inputs_flushed },
         };
         @memcpy(rt.dir.root[0 .. self.dir_root_len + 1], self.dir_root[0 .. self.dir_root_len + 1]);
@@ -4039,6 +4106,7 @@ fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) e
         hashVal(&h, rt.store.last_wall_ns);
         hashVal(&h, rt.store.dropped_torn_tail);
         hashVal(&h, rt.store.migrated);
+        hashVal(&h, rt.store.newest_format);
         const st_digest = api.digest(core.State, rt.store.state);
         h.update(&st_digest);
 
@@ -4049,6 +4117,7 @@ fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) e
         hashVal(&h, rt.clock_due);
         hashVal(&h, rt.crash_after_flushes);
         hashVal(&h, rt.record_behind);
+        hashVal(&h, rt.had.next);
 
         hashVal(&h, rt.vault.entries.items.len);
         var active_vault: usize = 0;
@@ -6040,6 +6109,13 @@ test "a record whose head is written before its lines are on the disk is caught 
         const scripted = try sweep(testing.allocator, .{ .seed = 3, .planted = planted }, 7, &stats);
         try testing.expectEqual(Property.record_verifies, (scripted orelse return error.TestUnexpectedResult).property);
     }
+}
+
+test "a failure or a crash at every call while a computer is paused for its disk and resumed loses nothing, and leaves the build before a directory it opens" {
+    var stats: Stats = .{};
+    try expectNone(try sweep(testing.allocator, .{ .seed = 6, .history = &paused_scenario }, 1, &stats));
+    try testing.expect(stats.crashes > 0);
+    try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
 test "the secrets' values differ in length, need JSON's escapes, and differ in base64's two alphabets" {

@@ -38,21 +38,24 @@ private struct CopyFlashKey: Equatable {
     let token: UInt64
 }
 
-/// The store's notices, newest at the bottom, at the bottom-trailing corner of the window.
+/// The window's notices (`FleetStore.notices`), newest at the bottom, at the bottom-trailing corner of
+/// the window. Each acts on the store that holds it.
 struct ToastOverlay: View {
     let store: RavineStore
 
+    @Environment(\.fleet) private var fleet
+
     var body: some View {
-        let items = store.toasts.items
+        let notices = fleet?.notices ?? store.toasts.items.map { FleetNotice(host: store.host, item: $0) }
 
         VStack(alignment: .trailing, spacing: 8) {
-            ForEach(items) { item in
-                ToastCard(store: store, item: item)
+            ForEach(notices) { notice in
+                ToastCard(store: fleet?.store(for: notice.host) ?? store, item: notice.item)
                     .transition(.opacity.combined(with: .offset(y: 6)))
             }
         }
         .padding(16)
-        .ravineAnimation(Motion.select, value: items.map(\.id))
+        .ravineAnimation(Motion.select, value: notices.map(\.id))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.toastOverlay)
         .accessibilityLabel("Notices")
@@ -93,6 +96,9 @@ private struct ToastCard: View {
                 if let detail = item.detail {
                     detailRow(detail)
                 }
+                if case .paused(let computer) = item.about {
+                    resumeButton(computer)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             IconButton(symbol: "xmark", title: "Close", compact: true) {
@@ -114,6 +120,17 @@ private struct ToastCard: View {
             store.dismissToast(item.id)
         }
         .resetCopyFlash($copied)
+    }
+
+    /// Resumes the computer the notice tells was paused. The notice goes once it runs.
+    private func resumeButton(_ id: UInt64) -> some View {
+        let history = store.projection?.history
+        let computer = store.projection?.computer(id)
+        let ready = computer?.state == .paused && computer?.op == nil && store.actions[.computer(id)] == nil
+        return ActionButton(title: UserAction.Kind.resume.title, symbol: "play", size: .compact) {
+            _ = store.submit(.resume(computer: id), history: history)
+        }
+        .disabled(!ready || !store.connectionState.isLive)
     }
 
     private func detailRow(_ detail: ToastItem.CopyableDetail) -> some View {

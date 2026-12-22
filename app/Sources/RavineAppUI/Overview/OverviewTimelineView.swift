@@ -411,7 +411,7 @@ private struct OverviewLaneRowView: View {
     }
 
     private func accessibilityText(alerts: [OverviewLaneAlerts.Alert]) -> String {
-        var parts = [lane.name, rowSubtitle ?? lane.state.workbenchWord]
+        var parts = [lane.name, rowSubtitle ?? lane.state.workbenchWord(lane.pauseCause)]
         parts += alerts.map(\.text)
         return parts.joined(separator: ", ")
     }
@@ -666,6 +666,8 @@ struct OverviewWorkbenchModel: Equatable {
         let computerId: UInt64?
         let name: String
         let state: ComputerState
+        /// Why it is paused, when nobody asked for it.
+        var pauseCause: PauseCause? = nil
         let isGhost: Bool
         let ghostSubtitle: String?
         let startNs: Int64
@@ -804,6 +806,7 @@ struct OverviewWorkbenchModel: Equatable {
                 computerId: id,
                 name: row.name,
                 state: row.state,
+                pauseCause: row.pauseCause,
                 isGhost: false,
                 ghostSubtitle: nil,
                 startNs: startNs,

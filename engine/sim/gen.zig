@@ -543,23 +543,24 @@ fn readOfTheCore(r: std.Random) api.ReadCall {
 }
 
 /// What a driver sees: a link asked for, a port done or an exit, each three times in ten, and
-/// otherwise what a helper says of the requests it holds, or that it listens again, one of four
-/// kinds.
+/// otherwise what a helper says of the requests it holds, of what its computer listens on, that it
+/// listens again, or that it holds the computer paused.
 fn observation(r: std.Random) input.RawObservation {
-    comptime if (@typeInfo(input.RawObservation).@"union".field_names.len != 8) {
+    comptime if (@typeInfo(input.RawObservation).@"union".field_names.len != 9) {
         @compileError("an observation added to the core has no share here");
     };
     return switch (r.uintLessThan(u8, 10)) {
         0...2 => .{ .link_requested = arbitrary(input.AskedLink, r) },
         3...5 => .{ .port_finished = arbitrary(api.PortRef, r) },
         6...8 => .{ .computer_exited = arbitrary(input.ComputerExited, r) },
-        else => switch (r.uintLessThan(u8, 6)) {
+        else => switch (r.uintLessThan(u8, 7)) {
             0 => .{ .held = held(r) },
             1 => .{ .yes_spent = arbitrary(input.YesSpent, r) },
             2 => .{ .helper_listening = arbitrary(input.HelperListening, r) },
             // What a computer listens on: the world keeps it to a few ports, which change and
             // repeat.
             3, 4 => .{ .listeners_seen = listening(r) },
+            5 => .{ .computer_paused = arbitrary(input.ComputerPaused, r) },
             else => .{ .hold_ended = arbitrary(input.HoldEnded, r) },
         },
     };

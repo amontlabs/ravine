@@ -77,21 +77,21 @@ extension ApertureModel {
     /// requests it holds and its links.
     init(computer: ComputerRow, profile: StratumProfile, waiting: Int) {
         self.init(
-            live: computer.id, name: computer.name, state: computer.state, mode: computer.networkMode,
+            live: computer.id, name: computer.name, state: computer.state, stateWord: computer.stateWord, mode: computer.networkMode,
             isWaiting: waiting > 0, profile: profile)
     }
 
     /// The same from the fleet's summary, for the lists of computers.
     init(summary: FleetComputerSummary, profile: StratumProfile, waiting: Int) {
         self.init(
-            live: summary.id, name: summary.name, state: summary.state, mode: summary.networkMode,
+            live: summary.id, name: summary.name, state: summary.state, stateWord: summary.stateWord, mode: summary.networkMode,
             isWaiting: waiting > 0, profile: profile)
     }
 
     /// `StratumProfile.liveParticles` is stored newest-first; `ApertureRenderer` fades particles
     /// oldest-first so the newest sits at full contrast, hence the reversal here.
     private init(
-        live id: UInt64, name: String, state: ComputerState, mode: NetworkMode, isWaiting: Bool,
+        live id: UInt64, name: String, state: ComputerState, stateWord: String, mode: NetworkMode, isWaiting: Bool,
         profile: StratumProfile
     ) {
         self.init(
@@ -99,7 +99,7 @@ extension ApertureModel {
             computerName: name,
             lifecycle: ApertureLifecycle(state),
             boundaryMode: ApertureBoundaryMode(mode),
-            stateWord: state.workbenchWord,
+            stateWord: stateWord,
             modelCount: profile.modelCount,
             toolCount: profile.toolCount,
             fileCount: profile.fileCount,

@@ -3506,7 +3506,7 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_version_info")(&ver_out));
     defer _ = lib("ravine_buf_free")(&ver_out);
-    try expectHolds(bufText(&ver_out), "\"protocol\":9");
+    try expectHolds(bufText(&ver_out), "\"protocol\":10");
 
     var cfg_buf: sys.PathBuf = undefined;
     const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
@@ -4494,9 +4494,10 @@ test "ravine_version_info and ravine_client_protocol_version work and free clean
         try testing.expectEqual(@as(i64, api.version), obj.get("protocol").?.integer);
         try testing.expectEqual(@as(i64, 8), obj.get("min_protocol").?.integer);
         const versions = obj.get("versions").?.array.items;
-        try testing.expectEqual(@as(usize, 2), versions.len);
+        try testing.expectEqual(@as(usize, 3), versions.len);
         try testing.expectEqual(@as(i64, 8), versions[0].integer);
         try testing.expectEqual(@as(i64, 9), versions[1].integer);
+        try testing.expectEqual(@as(i64, 10), versions[2].integer);
     }
 
     // NULL out_json is refused with invalid_argument.

@@ -33,6 +33,11 @@
 //! out, starts it again or unloads it. The process of one that ended is all that is left of it, so
 //! what stands for its job goes once its lock is free.
 //!
+//! A machine is paused by the user, or by its helper when the disk under it is full. The engine
+//! learns of the second from the monitor's connection alone: the helper says there that it paused,
+//! and the engine asks there how the machine stands. What goes over that connection comes in its
+//! order and once, unlike the rest of the transport, and is lost with it.
+//!
 //! Each seed runs one history: random inputs, protocol steps and faults (at most the history's
 //! fault budget), every safety law checked after every step; then a settle, with no input and
 //! no fault, which must reach agreement within a number of steps (`liveness-has-a-number`); then,
@@ -63,6 +68,10 @@ pub const gens_max = 5;
 /// Helper processes a computer may have had in one history: launchd may start a job twice.
 pub const procs_max = 8;
 pub const queue_cap = 6;
+const said_max = 4;
+/// How many steps late the engine's monitor is at most in reading an answer: a resume takes from
+/// about 10 to 60.
+const monitor_late_max = 100;
 pub const hosts = [_][]const u8{ "h1", "h2" };
 pub const refs = [_]u64{ 1, 2 };
 pub const epochs_max = 12;
@@ -138,6 +147,10 @@ pub const Planted = enum {
     asks_pile_up,
     /// A lifeline is asked for with every computer's work held until it comes, and again at once.
     claim_holds_every_computer,
+    /// The answer to how a machine stands is believed though a resume was sent since it was asked.
+    status_older_than_a_resume_lands,
+    /// The engine asks nothing of a helper it has just reached.
+    new_connection_asks_nothing,
 };
 
 pub const Law = enum {
@@ -160,6 +173,7 @@ pub const Law = enum {
     no_unauthorized_secret_swap,
     no_link_dropped,
     a_hung_helper_keeps_room,
+    a_status_older_than_a_resume_lands_nothing,
     // Liveness, each within its number of steps.
     wanted_and_seen_agree,
     a_start_with_no_fault_runs,
@@ -168,6 +182,7 @@ pub const Law = enum {
     a_fault_free_sign_in_completes,
     secrets_delete_converges,
     a_link_is_written,
+    a_paused_computer_is_shown_paused,
     /// The model has neither the engine's workers nor its locks, so only `claim_holds_every_computer`
     /// can break this one. That the driver's own code holds nothing of another computer over a wait
     /// is held by the tests of a helper that hangs in `src/drivers/helper_test.zig`.
@@ -203,6 +218,8 @@ pub fn caughtBy(p: Planted) []const Law {
         .kill_asks_anew => &.{.wanted_and_seen_agree},
         .asks_pile_up => &.{.a_hung_helper_keeps_room},
         .claim_holds_every_computer => &.{.no_computer_waits_for_anothers_helper},
+        .status_older_than_a_resume_lands => &.{.a_status_older_than_a_resume_lands_nothing},
+        .new_connection_asks_nothing => &.{.a_paused_computer_is_shown_paused},
     };
 }
 
@@ -218,8 +235,20 @@ const Phase = enum { stopped, starting, giving_up, running, stopping, restoring_
 
 const MsgKind = enum { stop, policy, control, secrets, open_port, close_port, link_ack, status, port_bound, port_failed, link };
 
+/// What a control does to the machine.
+const Control = enum { checkpoint, pause, @"resume" };
+
+/// What a helper says on the monitor's connection.
+const Said = union(enum) {
+    /// It paused the machine for a full disk.
+    paused_by_fault,
+    /// How the machine of `gen` stood when the engine's question was read, `resumes` resumes in.
+    status: struct { gen: u64, paused: bool, resumes: u32 },
+};
+
 const Msg = struct {
     kind: MsgKind,
+    control: Control = .checkpoint,
     computer: u64,
     gen: u64,
     effect: u64 = 0,
@@ -247,6 +276,15 @@ const Queue = struct {
         std.mem.copyForwards(Msg, q.items[i .. q.len - 1], q.items[i + 1 .. q.len]);
         q.len -= 1;
         return m;
+    }
+
+    fn dropEffect(q: *Queue, effect: u64) void {
+        var i: usize = 0;
+        while (i < q.len) {
+            if (q.items[i].kind == .control and q.items[i].effect == effect) {
+                _ = q.take(i);
+            } else i += 1;
+        }
     }
 
     fn dropGen(q: *Queue, gen: u64) void {
@@ -305,6 +343,9 @@ const Proc = struct {
     /// Links the guest asked for and the engine has not taken yet.
     links: [links_max]u64 = undefined,
     links_len: usize = 0,
+    /// Whether the machine is paused, and how many times it went on after a pause.
+    paused: bool = false,
+    resumes: u32 = 0,
 
     fn responsive(p: *const Proc) bool {
         return p.alive and !p.hung;
@@ -317,6 +358,11 @@ const Proc = struct {
 
     fn booted(p: *const Proc) bool {
         return p.alive and p.step == .booted;
+    }
+
+    /// Whether its guest runs: a paused machine does nothing.
+    fn guestRuns(p: *const Proc) bool {
+        return p.booted() and !p.paused;
     }
 
     fn holdsLock(p: *const Proc) bool {
@@ -407,9 +453,24 @@ const Comp = struct {
     kill_floor: u64 = 0,
     // A control (pause, resume, checkpoint) under way, and the heartbeat of a running computer.
     control: ?u64 = null,
+    control_does: Control = .checkpoint,
     control_deadline: Deadline = .{},
     heartbeat: Deadline = .{},
     not_observed: bool = false,
+    /// The engine's record shows the running computer paused.
+    shown_paused: bool = false,
+    // How the machine stands, asked on the monitor's connection: whether it is to be asked, whether
+    // a question is out, whether the helper read it, and whether a resume was sent since.
+    look: bool = false,
+    asking: bool = false,
+    asked_read: bool = false,
+    resume_since: bool = false,
+    /// What the helper said on the monitor's connection and the engine has not read.
+    said: [said_max]Said = undefined,
+    said_len: usize = 0,
+    /// The step from which the engine reads it: its monitor is late now and then, by as much as a
+    /// whole resume takes.
+    said_from: usize = 0,
     // Secrets.
     delete_effect: ?u64 = null,
     deleted_told: [refs.len]bool = @splat(false),
@@ -456,6 +517,18 @@ const Comp = struct {
         c.line = false;
         c.cut_due = false;
         c.claim.clear();
+        c.look = false;
+        c.asking = false;
+        c.asked_read = false;
+        c.resume_since = false;
+        c.said_len = 0;
+    }
+
+    /// The control under way has its end: how the machine stands is asked once it does.
+    fn controlEnds(c: *Comp) void {
+        c.control = null;
+        c.control_deadline.clear();
+        c.look = true;
     }
 
     /// Whether policy `epoch` stops reading a host that a policy the helper may apply now reads:
@@ -511,6 +584,8 @@ pub const Action = enum {
     u_restore,
     u_drop,
     u_control,
+    u_pause,
+    u_resume,
     u_attach,
     u_detach,
     u_approve,
@@ -564,11 +639,16 @@ pub const Action = enum {
     e_claim_late,
     h_line,
     h_pong,
+    e_ask_status,
+    h_told_status,
+    e_reads_monitor,
     timer,
     // Faults.
     f_h_crash,
     /// The machine ends from inside (`sudo reboot`): its helper exits.
     f_guest_exit,
+    /// The disk under the machine is full: its helper pauses it, and says so once.
+    f_disk_full,
     f_hang,
     /// A helper hangs, and others fill its queue: each `ssh` to its computer is one connection.
     f_queue_fills,
@@ -595,6 +675,26 @@ fn plantedInTakingBack(p: Planted) bool {
     };
 }
 
+/// Whether a fault is planted in how the engine learns that a machine is paused.
+fn plantedInPause(p: Planted) bool {
+    return switch (p) {
+        .status_older_than_a_resume_lands, .new_connection_asks_nothing => true,
+        else => false,
+    };
+}
+
+/// Whether `a` hides a fault of `plantedInPause`: it ends the machine, or is a fault that is neither
+/// a full disk nor an engine restarted. A pause or a checkpoint has the engine ask once it ended,
+/// which mends a connection that asked nothing.
+fn hidesPauseFault(p: Planted, a: Action) bool {
+    return switch (a) {
+        .u_stop, .u_restore, .u_drop => true,
+        .u_pause, .u_control => p == .new_connection_asks_nothing,
+        .f_disk_full, .f_engine_crash => false,
+        else => classOf(a) == .fault,
+    };
+}
+
 /// Whether `a` is a step of the engine's own.
 fn engineStep(a: Action) bool {
     return switch (a) {
@@ -612,8 +712,8 @@ fn plantedOnly(a: Action) bool {
 
 fn classOf(a: Action) Class {
     return switch (a) {
-        .u_start, .u_stop, .u_mode, .u_unread, .u_restore, .u_drop, .u_control, .u_attach, .u_detach, .u_approve, .e_expire_link, .g_open, .g_send, .g_link, .b_callback, .b_extra => .input,
-        .f_h_crash, .f_guest_exit, .f_hang, .f_queue_fills, .f_gv_crash, .f_lose, .f_dup, .f_reorder, .f_misroute, .f_launch_again, .f_unload, .f_bootstrap_fails, .f_stale_print, .f_pid_reuse, .f_engine_crash => .fault,
+        .u_start, .u_stop, .u_mode, .u_unread, .u_restore, .u_drop, .u_control, .u_pause, .u_resume, .u_attach, .u_detach, .u_approve, .e_expire_link, .g_open, .g_send, .g_link, .b_callback, .b_extra => .input,
+        .f_h_crash, .f_guest_exit, .f_disk_full, .f_hang, .f_queue_fills, .f_gv_crash, .f_lose, .f_dup, .f_reorder, .f_misroute, .f_launch_again, .f_unload, .f_bootstrap_fails, .f_stale_print, .f_pid_reuse, .f_engine_crash => .fault,
         else => .protocol,
     };
 }
@@ -629,6 +729,12 @@ fn spanOf(a: Action) u64 {
         .f_launch_again => 16,
         // Weighed as much: a machine that ends by itself is what a second start finds.
         .f_guest_exit => 16,
+        // Weighed more: a computer runs for a small part of a history, and only one seen paused is
+        // resumed.
+        .u_pause => 4,
+        .u_resume => 16,
+        // Weighed more: what it is here for is an engine gone, or a resume, at the wrong moment.
+        .f_disk_full => 8,
         // Weighed as much: what is planted for it needs an engine restarted first.
         .f_queue_fills => 16,
         // Weighed more: only an engine started after another takes helpers back.
@@ -1142,7 +1248,20 @@ pub const World = struct {
                 c.control = e;
                 c.control_deadline.clear();
                 c.control_deadline.set(w.now, deadline_span);
+                c.control_does = .checkpoint;
                 w.send(ci, .{ .kind = .control, .computer = c.id, .gen = c.lease.generation, .effect = e });
+                break :blk true;
+            },
+            .u_pause, .u_resume => blk: {
+                const does: Control = if (a == .u_pause) .pause else .@"resume";
+                if (c.phase != .running or c.control != null or c.shown_paused != (does == .@"resume")) break :blk false;
+                const e = newEffect(c);
+                c.control = e;
+                c.control_does = does;
+                c.control_deadline.clear();
+                c.control_deadline.set(w.now, deadline_span);
+                if (does == .@"resume" and c.asking) c.resume_since = true;
+                w.send(ci, .{ .kind = .control, .control = does, .computer = c.id, .gen = c.lease.generation, .effect = e });
                 break :blk true;
             },
             .u_attach => blk: {
@@ -1187,7 +1306,7 @@ pub const World = struct {
             },
             .g_open => blk: {
                 const p = w.liveProc(ci) orelse break :blk false;
-                if (p.hung) break :blk false;
+                if (p.hung or p.paused) break :blk false;
                 const gv = p.gv orelse break :blk false;
                 const host = hosts[@intCast(g % hosts.len)];
                 // gvproxy lets a closed computer's connection go nowhere; it hands the rest off
@@ -1200,7 +1319,7 @@ pub const World = struct {
             },
             .g_send => blk: {
                 const p = w.liveProc(ci) orelse break :blk false;
-                if (p.conns.len == 0 or p.requests_len >= p.requests.len) break :blk false;
+                if (p.paused or p.conns.len == 0 or p.requests_len >= p.requests.len) break :blk false;
                 const k = p.conns.items[@intCast(g % p.conns.len)];
                 for (p.requests[0..p.requests_len]) |q| {
                     if (q == k.id) break :blk false;
@@ -1213,7 +1332,7 @@ pub const World = struct {
                 // The guest asks for a link to be opened: its helper keeps it until the engine
                 // took it.
                 const p = &c.procs[pi];
-                if (!p.booted() or p.hung or p.links_len >= links_max or c.links_asked >= 64) break :blk false;
+                if (!p.guestRuns() or p.hung or p.links_len >= links_max or c.links_asked >= 64) break :blk false;
                 p.links[p.links_len] = c.links_asked;
                 p.links_len += 1;
                 c.links_asked += 1;
@@ -1437,7 +1556,7 @@ pub const World = struct {
                     .running => if (c.lease.policy.epoch > c.acked_epoch)
                         .{ .kind = .policy, .computer = c.id, .gen = gen, .epoch = c.lease.policy.epoch }
                     else if (c.control) |e|
-                        .{ .kind = .control, .computer = c.id, .gen = gen, .effect = e }
+                        .{ .kind = .control, .control = c.control_does, .computer = c.id, .gen = gen, .effect = e }
                         // Before a port, whose bind may fail for as long as another holds it.
                     else if (c.secrets_pending) |e|
                         .{ .kind = .secrets, .computer = c.id, .gen = gen, .effect = e }
@@ -1701,8 +1820,9 @@ pub const World = struct {
                     .give_up_start, .kill_helper, .kill_gvproxy => unreachable,
                 }
                 c.silent = c.lock_holder != null;
-                c.control = null;
-                c.control_deadline.clear();
+                // Its connection is closed: a helper that has not begun it leaves it undone.
+                c.to_h.dropEffect(c.control.?);
+                c.controlEnds();
                 c.not_observed = true;
                 break :blk true;
             },
@@ -1713,6 +1833,7 @@ pub const World = struct {
                 if (c.reach != null) break :blk false;
                 if (c.holderHangs() and !c.queued()) break :blk false;
                 c.reach = c.procs[i].pid;
+                c.look = w.opts.planted != .new_connection_asks_nothing;
                 break :blk true;
             },
             .e_claim => blk: {
@@ -1749,6 +1870,52 @@ pub const World = struct {
                 if (!c.silent or c.reach == null or c.lockFree() or c.holderHangs()) break :blk false;
                 c.silent = false;
                 c.asks = 0;
+                c.look = true;
+                break :blk true;
+            },
+            .e_ask_status => blk: {
+                // Not while a resume is out: which came first could not be told from the answer.
+                if (!c.look or c.asking or c.reach == null or c.silent) break :blk false;
+                if (c.control != null and c.control_does == .@"resume") break :blk false;
+                c.look = false;
+                c.asking = true;
+                break :blk true;
+            },
+            .h_told_status => blk: {
+                if (!c.asking or c.asked_read or c.said_len == said_max) break :blk false;
+                const p = &c.procs[c.lock_holder orelse break :blk false];
+                if (!p.responsive() or !p.listens()) break :blk false;
+                c.asked_read = true;
+                c.said_from = if (w.r().uintLessThan(u8, 4) == 0) w.step + w.r().uintLessThan(usize, monitor_late_max) else 0;
+                c.said[c.said_len] = .{ .status = .{ .gen = p.gen, .paused = p.paused, .resumes = p.resumes } };
+                c.said_len += 1;
+                break :blk true;
+            },
+            .e_reads_monitor => blk: {
+                if (c.said_len == 0) break :blk false;
+                if (!w.calm and w.step < c.said_from) break :blk false;
+                const said = c.said[0];
+                c.said_len -= 1;
+                std.mem.copyForwards(Said, c.said[0..c.said_len], c.said[1 .. c.said_len + 1]);
+                switch (said) {
+                    .paused_by_fault => c.look = true,
+                    .status => |st| {
+                        c.asking = false;
+                        c.asked_read = false;
+                        const older = c.resume_since;
+                        c.resume_since = false;
+                        if (older and w.opts.planted != .status_older_than_a_resume_lands) {
+                            c.look = true;
+                            break :blk true;
+                        }
+                        // A pause alone lands, and only on a computer nothing is done to.
+                        if (!st.paused or c.shown_paused or c.phase != .running) break :blk true;
+                        if (c.control != null or st.gen != c.lease.generation) break :blk true;
+                        c.shown_paused = true;
+                        const p = w.liveProc(ci) orelse break :blk true;
+                        if (p.resumes != st.resumes) w.fail(.a_status_older_than_a_resume_lands_nothing, ci, "a computer that went on is shown paused by what was read before");
+                    },
+                }
                 break :blk true;
             },
             .e_heartbeat => blk: {
@@ -1890,12 +2057,25 @@ pub const World = struct {
             .f_guest_exit => blk: {
                 if (!w.mayFault()) break :blk false;
                 for (&c.procs, 0..) |*p, k| {
-                    if (!p.booted()) continue;
+                    if (!p.guestRuns()) continue;
                     w.faults += 1;
                     w.die(ci, k);
                     break :blk true;
                 }
                 break :blk false;
+            },
+            .f_disk_full => blk: {
+                if (!w.mayFault()) break :blk false;
+                const p = w.liveProc(ci) orelse break :blk false;
+                if (p.hung or p.paused) break :blk false;
+                if (c.reach == p.pid and c.said_len == said_max) break :blk false;
+                w.faults += 1;
+                p.paused = true;
+                if (c.reach == p.pid) {
+                    c.said[c.said_len] = .paused_by_fault;
+                    c.said_len += 1;
+                }
+                break :blk true;
             },
             .f_hang => blk: {
                 const p = &c.procs[pi];
@@ -1968,7 +2148,7 @@ pub const World = struct {
                 // The engine ends and starts again. Rarer than the faults it would starve, unless
                 // what it does then is what is looked at.
                 if (!w.mayFault()) break :blk false;
-                if (!plantedInTakingBack(w.opts.planted) and w.r().uintLessThan(u8, 8) != 0) break :blk false;
+                if (!plantedInTakingBack(w.opts.planted) and !plantedInPause(w.opts.planted) and w.r().uintLessThan(u8, 8) != 0) break :blk false;
                 // The next engine could not reach a helper whose queue is full, or that hung before
                 // it listened, nor end it: no engine can, only the person.
                 for (&w.comps) |*x| {
@@ -2158,7 +2338,14 @@ pub const World = struct {
         const p = &c.procs[i];
         switch (m.kind) {
             .stop => if (p.h.takes(m.effect)) w.die(ci, i),
-            .control => _ = p.h.takes(m.effect),
+            .control => if (p.h.takes(m.effect)) switch (m.control) {
+                .checkpoint => {},
+                .pause => p.paused = true,
+                .@"resume" => if (p.paused) {
+                    p.paused = false;
+                    p.resumes += 1;
+                },
+            },
             .policy => {
                 // The helper reads the policy from its lease file: the newest the engine wrote.
                 if (w.readLease(ci).policy.epoch >= m.epoch) w.applyPolicy(ci, i);
@@ -2247,6 +2434,8 @@ pub const World = struct {
                 switch (c.phase) {
                     .starting, .restoring_start => if (m.running and !c.fencing()) {
                         c.phase = .running;
+                        c.shown_paused = false;
+                        c.look = true;
                         c.op_deadline.clear();
                     },
                     else => {},
@@ -2262,8 +2451,12 @@ pub const World = struct {
                 }
                 if (c.control) |e| {
                     if (m.last_effect >= e) {
-                        c.control = null;
-                        c.control_deadline.clear();
+                        switch (c.control_does) {
+                            .checkpoint => {},
+                            .pause => c.shown_paused = true,
+                            .@"resume" => c.shown_paused = false,
+                        }
+                        c.controlEnds();
                     }
                 }
                 if (c.secrets_pending) |e| {
@@ -2449,6 +2642,16 @@ pub const World = struct {
         return true;
     }
 
+    /// Whether a machine that is paused is shown so; one whose helper hangs, and so cannot be asked,
+    /// is shown as not observed.
+    fn pauseShown(w: *World, ci: usize) bool {
+        const c = &w.comps[ci];
+        if (w.hungLive(ci) and c.not_observed) return true;
+        if (c.phase != .running or c.shown_paused) return true;
+        const p = w.liveProc(ci) orelse return true;
+        return !p.paused;
+    }
+
     // ------------------------------------------------------------------ running
 
     const all_actions = std.enums.values(Action);
@@ -2474,6 +2677,9 @@ pub const World = struct {
         const ci = (at / all_actions.len) % computers;
         const g: u64 = at / (all_actions.len * computers);
         if (g >= spanOf(a)) return false;
+        // A pause, a resume and a late answer take longer than most machines live, and an engine
+        // restarted between two of them is rare: a fault planted there is looked for where they are.
+        if (plantedInPause(w.opts.planted) and hidesPauseFault(w.opts.planted, a) and w.r().uintLessThan(u8, 8) != 0) return false;
         switch (classOf(a)) {
             // Inputs are paced, so that computers run between them.
             .input => if (!inputs or w.r().uintLessThan(u8, 6) != 0) return false,
@@ -2500,7 +2706,7 @@ pub const World = struct {
 
     fn allAgree(w: *World, _: void) bool {
         for (0..computers) |ci| {
-            if (!w.agrees(ci) or !w.policyConverged(ci) or !w.secretsConverged(ci) or !w.linksConverged(ci)) return false;
+            if (!w.agrees(ci) or !w.policyConverged(ci) or !w.secretsConverged(ci) or !w.linksConverged(ci) or !w.pauseShown(ci)) return false;
         }
         return true;
     }
@@ -2512,6 +2718,7 @@ pub const World = struct {
             if (!w.policyConverged(ci)) return w.fail(.policy_converges, ci, "the policy did not converge within the settle's steps");
             if (!w.secretsConverged(ci)) return w.fail(.secrets_delete_converges, ci, "a deleted secret not wiped within the settle's steps");
             if (!w.linksConverged(ci)) return w.fail(.a_link_is_written, ci, "a link not written within the settle's steps");
+            if (!w.pauseShown(ci)) return w.fail(.a_paused_computer_is_shown_paused, ci, "a paused computer shown running after the settle's steps");
         }
     }
 
@@ -2537,6 +2744,17 @@ pub const World = struct {
                 if (!ok or c.phase != .running) return w.fail(.a_start_with_no_fault_runs, ci, "a start with no fault did not run");
             }
             if (c.phase != .running or c.not_observed) continue;
+            // A computer paused goes on once resumed, and is not shown paused after.
+            if (c.shown_paused) {
+                const Goes = struct {
+                    fn done(x: *World, idx: usize) bool {
+                        const p = x.liveProc(idx) orelse return false;
+                        return x.comps[idx].control == null and !x.comps[idx].shown_paused and !p.paused;
+                    }
+                };
+                if (w.run(.u_resume, ci, 0) and !w.settleUntil(probe_bound, ci, Goes.done) and w.violation == null) return w.fail(.wanted_and_seen_agree, ci, "a resume with no fault did not go on");
+                if (w.violation != null) return;
+            }
             // A policy that allows `h1`, converged.
             if (!c.lease.policy.allows("h1") and c.lease.policy.epoch < epochs_max) {
                 var p: Policy = .{ .epoch = c.lease.policy.epoch + 1, .mode = .limited };
@@ -2644,8 +2862,9 @@ pub fn dump(w: *const World, ci: usize) void {
     std.debug.print("    deadlines: op {?d} policy {?d} control {?d} heartbeat {?d}; pending {?d} told {d} acked {d} control {?d} not_observed {} link {s} delete {?d} secrets {?d} links asked {d} written {d} lost {d}\n", .{ c.op_deadline.at_ns, c.policy_deadline.at_ns, c.control_deadline.at_ns, c.heartbeat.at_ns, c.pending_epoch, c.told_epoch, c.acked_epoch, c.control, c.not_observed, @tagName(c.link), c.delete_effect, c.secrets_pending, c.links_asked, @popCount(c.links_written), c.links_lost });
     for (c.procs, 0..) |p, i| {
         if (!p.used) continue;
-        std.debug.print("    proc {d} gen {d}: alive {} hung {} step {s} applied {d} last_effect {d} gv {?d} belief {?d} conns {d} links {d}\n", .{ i, p.gen, p.alive, p.hung, @tagName(p.step), p.h.applied.epoch, p.h.last_effect, if (p.gv) |gv| gv.policy.epoch else null, p.belief.epoch, p.conns.len, p.links_len });
+        std.debug.print("    proc {d} gen {d}: alive {} hung {} step {s} paused {} applied {d} last_effect {d} gv {?d} belief {?d} conns {d} links {d}\n", .{ i, p.gen, p.alive, p.hung, @tagName(p.step), p.paused, p.h.applied.epoch, p.h.last_effect, if (p.gv) |gv| gv.policy.epoch else null, p.belief.epoch, p.conns.len, p.links_len });
     }
+    std.debug.print("    shown paused {}, look {} asking {} read {} resume since {} said {d}\n", .{ c.shown_paused, c.look, c.asking, c.asked_read, c.resume_since, c.said_len });
     std.debug.print("    to helper:", .{});
     for (c.to_h.items[0..c.to_h.len]) |m| std.debug.print(" {s}(g{d} e{d} p{d})", .{ @tagName(m.kind), m.gen, m.effect, m.epoch });
     std.debug.print("\n    to engine:", .{});

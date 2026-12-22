@@ -76,6 +76,8 @@ pub const Store = struct {
     dropped_torn_tail: bool = false,
     /// True when startup replayed an older saved state or log slot format and upgraded it on disk.
     migrated: bool = false,
+    /// Whether a saved file or a slot of the log may be of a format the build before does not read.
+    newest_format: bool = false,
 
     /// Caller-owned `state` and `state_buf` (`state_buf.len == codec.state_size_max`), for
     /// simulators and tests that reopen the store thousands of times without repeatedly mapping
@@ -267,6 +269,7 @@ pub const Store = struct {
                     saw_damaged = true;
                     continue;
                 }
+                if (codec.savedFormat(bytes) == codec.state_format_version) self.newest_format = true;
                 cands[n_cands] = .{ .which = item.w, .bytes = bytes, .save_hint = peekSaveHint(bytes) };
                 n_cands += 1;
             },
@@ -308,6 +311,7 @@ pub const Store = struct {
         self.replayed = result.applied;
         self.dropped_torn_tail = result.dropped_torn_tail;
         self.migrated = result.migrated;
+        if (result.newest_slots) self.newest_format = true;
         self.last_wall_ns = try self.ops.wallNs();
         if (result.applied > 0) {
             if (codec.decodeSlotHeader(slices[result.applied - 1])) |slot| {
@@ -419,6 +423,7 @@ pub const Store = struct {
             // A slot holds the largest input: the codec checks it when compiling.
             error.NoSpace => return error.WriteFailed,
         };
+        if (codec.slotFormatOf(body) == codec.slot_format_version) self.newest_format = true;
         @memset(self.slot_buf[written.len..], 0);
         try self.ops.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
         try self.ops.flush(self.log_fd);
@@ -427,12 +432,32 @@ pub const Store = struct {
         return wall_ns;
     }
 
+    /// Saves when the log is long, and at once when the directory holds a format that nothing the
+    /// engine holds needs any more: from then on the build before opens it.
     pub fn saveIfDue(self: *Store) error{WriteFailed}!void {
-        if (self.slots >= self.save_every) try self.saveNow();
+        if (self.slots >= self.save_every or self.leavesNewest()) try self.saveNow();
     }
 
-    /// Saves the whole state in place of the older file; the next slot is the log's first.
+    /// Whether the build before is kept from the directory by what it holds of the past alone.
+    fn leavesNewest(self: *const Store) bool {
+        return self.newest_format and codec.formatOf(self.state) != codec.state_format_version;
+    }
+
+    /// Saves the whole state; the next slot is the log's first. The build before refuses a directory
+    /// where either saved file or any slot of the log, one of an older save too, is of a format it
+    /// does not know. So once the state needs none, both files are written and then the log is
+    /// emptied (`OldOpens`): no slot of it follows either of them.
     pub fn saveNow(self: *Store) error{WriteFailed}!void {
+        try self.saveOnce();
+        if (!self.leavesNewest()) return;
+        try self.saveOnce();
+        try self.ops.truncate(self.log_fd, 0);
+        try self.ops.flush(self.log_fd);
+        self.newest_format = false;
+    }
+
+    /// Saves the whole state in place of the older file.
+    fn saveOnce(self: *Store) error{WriteFailed}!void {
         const ops = self.ops;
         const next = std.math.add(u64, self.save, 1) catch |err| switch (err) {
             error.Overflow => return error.WriteFailed,
@@ -468,6 +493,7 @@ pub const Store = struct {
         self.save = next;
         self.newest = target;
         self.slots = 0;
+        if (codec.formatOf(self.state) == codec.state_format_version) self.newest_format = true;
     }
 };
 
@@ -481,6 +507,50 @@ const Effect = io.sim_sys.Effect;
 
 test {
     _ = datadir;
+}
+
+/// A format of the engine's files that this build does not read, being newer.
+pub const Newer = struct {
+    what: enum { state, log },
+    format: u16,
+
+    /// The newest format of it this build reads.
+    pub fn reads(n: Newer) u16 {
+        return switch (n.what) {
+            .state => codec.state_format_version,
+            .log => codec.slot_format_version,
+        };
+    }
+};
+
+/// What a newer Ravine wrote in the data directory `data`, for whoever is told that the directory is
+/// refused (`VersionUnsupported`): the saved states first, then the log. Null when neither says so.
+/// Nothing is checked but the format each names.
+pub fn newerFormat(ops: *const sys.Sys, data: []const u8) ?Newer {
+    var newest: ?u16 = null;
+    for ([_]Which{ .a, .b }) |w| {
+        var header: [codec.state_header_size]u8 = undefined;
+        if (!readAt(ops, data, fileName(w), &header, 0)) continue;
+        const format = codec.savedFormat(&header);
+        if (format > codec.state_format_version) newest = @max(newest orelse 0, format);
+    }
+    if (newest) |format| return .{ .what = .state, .format = format };
+    var at: u64 = 0;
+    var header: [codec.slot_header_size]u8 = undefined;
+    while (readAt(ops, data, "engine/log", &header, at)) : (at += slot_size) {
+        const format = codec.slotFormat(&header);
+        if (format > codec.slot_format_version) newest = @max(newest orelse 0, format);
+    }
+    return .{ .what = .log, .format = newest orelse return null };
+}
+
+/// Fills `buf` from `offset` of `rel` in `data`; false when it cannot be, whole.
+fn readAt(ops: *const sys.Sys, data: []const u8, rel: []const u8, buf: []u8, offset: u64) bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "{s}/{s}", .{ data, rel }) catch return false;
+    const fd = ops.open(path, .read) catch return false;
+    defer ops.close(fd);
+    return (ops.preadFull(fd, buf, offset) catch return false) == buf.len;
 }
 
 /// Applies to `state` an input that always changes it, and returns it for the log.
@@ -918,7 +988,24 @@ noinline fn encodeSealed(req: *const engine.api.SealedRequest, buf: []u8) ![]u8 
     return engine.api.encodeToBuffer(engine.api.SealedRequest, req, buf);
 }
 
-test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13 and layout 2 fail closed" {
+test "a log with a slot of a newer format says so, and one without says nothing" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    try testing.expectEqual(null, newerFormat(&ops, "/data"));
+    sim.mkdirDurable("/data");
+    sim.mkdirDurable("/data/engine");
+    const log = try testing.allocator.alloc(u8, 3 * slot_size);
+    defer testing.allocator.free(log);
+    @memset(log, 0);
+    sim.writeDurable("/data/engine/log", log);
+    try testing.expectEqual(null, newerFormat(&ops, "/data"));
+    std.mem.writeInt(u16, log[slot_size + 32 ..][0..2], codec.slot_format_version + 1, .little);
+    sim.writeDurable("/data/engine/log", log);
+    try testing.expectEqual(Newer{ .what = .log, .format = codec.slot_format_version + 1 }, newerFormat(&ops, "/data"));
+}
+
+test "a v11 saved state and v6 log slot migrate cleanly to today's format on disk while a newer one and layout 2 fail closed" {
     const api = engine.api;
     const ids = core.ids;
 
@@ -1039,7 +1126,7 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
     };
 
     // Reopen Store: must decode v11 + replay v6 slot, report migrated == true, preserve all state,
-    // and atomically persist a v12 checkpoint to state.b!
+    // and atomically persist a checkpoint of the format this build writes to state.b!
     const expected_event_seq: u64 = blk: {
         var dir = try datadir.openWithSys(&ops, "/data");
         defer dir.release();
@@ -1057,14 +1144,14 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
         try testing.expectEqual(@as(u16, 1), store.state.operations.len);
         try store.state.check();
 
-        // Confirm the freshly persisted checkpoint (state.b, save 6) is written in v12!
+        // Confirm the freshly persisted checkpoint (state.b, save 6) is written in that format!
         const persisted = sim.contents("/data/engine/state.b").?;
-        try testing.expectEqual(codec.state_format_version, std.mem.readInt(u16, persisted[8..10], .little));
+        try testing.expectEqual(codec.state_format_uncaused, std.mem.readInt(u16, persisted[8..10], .little));
         try testing.expectEqual(@as(u64, 6), std.mem.readInt(u64, persisted[64..72], .little));
         break :blk store.state.ring.last;
     };
 
-    // Reopen a second time: loads the v12 checkpoint directly (`migrated == false`), preserving everything.
+    // Reopen a second time: loads that checkpoint directly (`migrated == false`), preserving everything.
     {
         var dir = try datadir.openWithSys(&ops, "/data");
         defer dir.release();
@@ -1079,13 +1166,15 @@ test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13
         try testing.expect(store.state.computers.items[0].last_checkpoint != null);
     }
 
-    // Newer state format (v13) with valid checksum fails closed with error.VersionUnsupported.
+    // A newer state format with valid checksum fails closed with error.VersionUnsupported.
     {
         const latest = try testing.allocator.dupe(u8, sim.contents("/data/engine/state.a").?);
         defer testing.allocator.free(latest);
-        std.mem.writeInt(u16, latest[8..10], 13, .little);
+        std.mem.writeInt(u16, latest[8..10], codec.state_format_version + 1, .little);
         codec.resealState(latest);
+        try testing.expectEqual(null, newerFormat(&ops, "/data"));
         try ops.writeFileAtomic("/data/engine", "state.a", latest);
+        try testing.expectEqual(Newer{ .what = .state, .format = codec.state_format_version + 1 }, newerFormat(&ops, "/data"));
         var dir = try datadir.openWithSys(&ops, "/data");
         defer dir.release();
         if (Store.open(testing.allocator, &dir, 100)) |opened| {

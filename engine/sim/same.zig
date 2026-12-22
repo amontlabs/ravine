@@ -66,14 +66,22 @@ pub fn eql(comptime T: type, a: *const T, b: *const T) bool {
 }
 
 /// Whether two rings hold the same last number and the same events after `since`. Events up to
-/// `since` are taken as already compared.
+/// `since` are taken as already compared. An event no client is given from one of them
+/// (`Ring.clients_from`) may have lost why its computer was paused, and nothing else.
 pub fn eqlRingSince(a: *const Ring, b: *const Ring, since: u64) bool {
     if (a.last != b.last) return false;
     var seq = @max(since +| 1, a.oldest());
     while (seq <= a.last) : (seq += 1) {
         const x = a.get(seq) orelse return false;
         const y = b.get(seq) orelse return false;
-        if (!eql(api.EventRecord, x, y)) return false;
+        if (eql(api.EventRecord, x, y)) continue;
+        if (seq > @max(a.clients_from, b.clients_from)) return false;
+        var bare = [_]api.EventRecord{ x.*, y.* };
+        for (&bare) |*r| switch (r.event) {
+            .computer_state => |*e| e.pause_cause = null,
+            else => return false,
+        };
+        if (!eql(api.EventRecord, &bare[0], &bare[1])) return false;
     }
     return true;
 }
@@ -166,6 +174,7 @@ pub fn copyState(to: *State, from: *const State) void {
     inline for (info.field_names, info.field_types) |name, F| {
         if (F == Ring) {
             to.ring.last = from.ring.last;
+            to.ring.clients_from = from.ring.clients_from;
             if (from.ring.last > 0) {
                 var seq = from.ring.oldest();
                 while (seq <= from.ring.last) : (seq += 1) to.ring.slots[slotOf(seq)] = from.ring.slots[slotOf(seq)];
@@ -184,6 +193,7 @@ pub fn rewindSessionOnly(to: *State, from: *const State) void {
     var seq = from.ring.last + 1;
     while (seq <= to.ring.last) : (seq += 1) to.ring.slots[slotOf(seq)] = from.ring.slots[slotOf(seq)];
     to.ring.last = from.ring.last;
+    to.ring.clients_from = from.ring.clients_from;
     copyTable(&to.sessions, &from.sessions);
     to.last_input = from.last_input;
 }
@@ -197,6 +207,7 @@ pub fn rewindState(to: *State, from: *const State) void {
             var seq = from.ring.last + 1;
             while (seq <= to.ring.last) : (seq += 1) to.ring.slots[slotOf(seq)] = from.ring.slots[slotOf(seq)];
             to.ring.last = from.ring.last;
+            to.ring.clients_from = from.ring.clients_from;
         } else if (comptime meta.isList(F)) {
             copyTable(&@field(to, name), &@field(from, name));
         } else {

@@ -27,7 +27,7 @@ import Testing
     @Test func versionInfoReportsBuiltReleaseAndProtocolRange() throws {
         let info = try readRavineVersionInfo()
         #expect(!info.version.isEmpty)
-        #expect(info.protocolVersion == 9)
+        #expect(info.protocolVersion == 10)
         #expect(info.minProtocol <= info.protocolVersion)
         #expect(info.versions.contains(info.protocolVersion))
         #expect(info.versions.contains(info.minProtocol))
@@ -287,12 +287,12 @@ import Testing
                 : "#!/bin/sh\necho '{ path=\(release.path)/ravine-engine ; argv[]=\(release.path)/ravine-engine --driver helper ; ignore_errors=no ; pid=7 }'\n")
             return try checkServer(sshTarget: "me@gpu-box", localVersion: "0.2.0", sshPath: ssh.path)
         }
-        let older = "ravine 0.1.4, protocol 8", same = "ravine 0.2.0, protocol 9"
+        let older = "ravine 0.1.4, protocol 8", same = "ravine 0.2.0, protocol 10"
         for (service, outcome, version) in [
-            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled, "0.3.0"),
-            ("ravine 0.10.0, protocol 9", .newerInstalled, "0.10.0"),
+            ("ravine 0.3.0, protocol 11", ServerCheckOutcome.newerInstalled, "0.3.0"),
+            ("ravine 0.10.0, protocol 10", .newerInstalled, "0.10.0"),
             (same, .installed, "0.2.0"),
-            ("ravine 0.2.0-beta.2, protocol 9", .olderInstalled, "0.2.0-beta.2"),
+            ("ravine 0.2.0-beta.2, protocol 10", .olderInstalled, "0.2.0-beta.2"),
             (older, .olderInstalled, "0.1.4"),
         ] {
             let found = try check(inPath: older, service: service)
@@ -300,7 +300,7 @@ import Testing
         }
         // A service whose `ravine` is not in the path is seen all the same.
         for (service, outcome, version) in [
-            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled, "0.3.0"),
+            ("ravine 0.3.0, protocol 11", ServerCheckOutcome.newerInstalled, "0.3.0"),
             (same, .installed, "0.2.0"), (older, .olderInstalled, "0.1.4"),
         ] {
             let found = try check(inPath: "", service: service)
@@ -313,14 +313,14 @@ import Testing
         // So is one that is stopped, or waits for its restart. One that tells nothing refuses nothing then:
         // an install that failed leaves such a service behind.
         for (service, outcome) in [
-            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled), (same, .installed), (older, .olderInstalled),
+            ("ravine 0.3.0, protocol 11", ServerCheckOutcome.newerInstalled), (same, .installed), (older, .olderInstalled),
             (nil, .ready), ("gibberish", .ready),
         ] {
             let found = try check(inPath: "", service: service, active: false)
             #expect(found.outcome == outcome && !found.hidesRunningEngine, "\(service ?? "none")")
         }
         // The release in the path is replaced as well: none of the two is ever set back.
-        #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
+        #expect(try check(inPath: "ravine 0.3.0, protocol 11", service: older).outcome == .newerInstalled)
         #expect(try check(inPath: same, service: older).outcome == .olderInstalled)
         // An older engine that needs root first is said to, with the command, though this Mac's release
         // is the one in the path.

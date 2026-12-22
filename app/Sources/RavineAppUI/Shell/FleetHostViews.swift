@@ -187,7 +187,7 @@ private struct FleetComputerRowView: View {
     var body: some View {
         Button { fleet.open(row.ref) } label: {
             HStack(spacing: 7) {
-                ComputerStatusMark(state: row.state)
+                ComputerStatusMark(state: row.state, cause: row.pauseCause)
                 Text(verbatim: row.name)
                     .font(.ravineMono(.small))
                     .foregroundStyle(palette.ink)
@@ -209,7 +209,16 @@ private struct FleetComputerRowView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
         .help(row.qualifiedName)
-        .accessibilityLabel(row.actionsEnabled ? row.qualifiedName : "\(row.qualifiedName), server offline")
+        .accessibilityLabel(row.spokenLabel)
+    }
+}
+
+extension FleetComputerRow {
+    /// What VoiceOver reads for its row in the sidebar, whose own label takes the place of the
+    /// mark's words.
+    var spokenLabel: String {
+        let state = state.workbenchWord(pauseCause)
+        return actionsEnabled ? "\(qualifiedName), \(state)" : "\(qualifiedName), \(state), server offline"
     }
 }
 
