@@ -238,14 +238,13 @@ fn probeEngine(gpa: std.mem.Allocator, opts: client_mod.Options, h: *const hosts
         error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return .{ .failed = e },
     };
     defer rc.close();
-    const r = rc.readActionReplyBorrowed(.engine, .status, &{}) catch |err| switch (err) {
+    const answer = calls.readAnswer(rc, .engine_status, &{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return .{ .failed = e },
     };
-    return switch (client_mod.replyAs(.engine_status, r)) {
-        .answer => |v| .{ .ok = .{ .version = v.version, .computers = v.computers_count } },
+    return switch (answer) {
+        .ok => |v| .{ .ok = .{ .version = v.version, .computers = v.computers_count } },
         .refused => |code| .{ .refused = code },
-        .other => .{ .failed = error.ProtocolViolation },
     };
 }
 

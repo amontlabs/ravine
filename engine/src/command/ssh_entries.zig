@@ -78,11 +78,9 @@ const ListError = client_mod.Error || Writer.Error || error{Refused};
 fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
     const rc = try client_mod.ReadClient.openAt(world.gpa, .{ .local = data }, calls.optionsFor(world, false));
     defer rc.close();
-    const reply = try rc.readActionReplyBorrowed(.computers, .list, &{});
-    const rows = switch (client_mod.replyAs(.computers_list, reply)) {
-        .answer => |v| v.rows.constSlice(),
+    const rows = switch (try calls.readAnswer(rc, .computers_list, &{})) {
+        .ok => |v| v.rows.constSlice(),
         .refused => return error.Refused,
-        .other => return error.ProtocolViolation,
     };
     var items: [@FieldType(api.ComputerList, "rows").capacity]ListedItem = undefined;
     for (rows, 0..) |*row, i| {
@@ -98,13 +96,10 @@ fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
     try w.writeAll(fleet.form_line ++ "\n");
     for (items[0..rows.len]) |item| {
         const id = item.id;
-        const ssh_arg: api.ReadActionPayload(.computers, .ssh_info) = .{ .computer = @fromBackingInt(@intCast(id)) };
-        const info_reply = try rc.readActionReplyBorrowed(.computers, .ssh_info, &ssh_arg);
-        const info = switch (client_mod.replyAs(.computers_ssh_info, info_reply)) {
-            .answer => |v| v,
+        const info = switch (try calls.readAnswer(rc, .computers_ssh_info, &.{ .computer = @fromBackingInt(@intCast(id)) })) {
+            .ok => |v| v,
             // A computer ssh does not reach, or one dropped since it was listed, has no line.
             .refused => continue,
-            .other => return error.ProtocolViolation,
         };
         const name = info.ssh_alias.slice();
         const user = info.user.slice();
