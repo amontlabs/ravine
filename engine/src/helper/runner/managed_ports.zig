@@ -1280,7 +1280,9 @@ const drain_max = 1024 * 1024;
 /// A request whose `Origin` is not a page of the same computer, `http://<port>.c<computer>.
 /// localhost:<host port>` for one of its open forwards, is answered `403`: a page of another
 /// computer, of the Mac, or any site, would otherwise reach the guest's dev server by `fetch`
-/// or WebSocket.
+/// or WebSocket. A browser names no `Origin` for an image, a script or a `fetch` with `no-cors`: one
+/// it says comes from another site (`Sec-Fetch-Site: cross-site`) is answered `403` too, unless it
+/// is a link being followed. A program that is no browser sends neither, and passes.
 pub const Guard = struct { computer: u64, guest_port: u16, host_port: u16 };
 
 /// The guest and host port of one open forward.
@@ -1438,6 +1440,8 @@ pub fn refusal(head: []const u8, g: Guard, open: []const PortPair) ?[]const u8 {
     if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return bad;
     var host: ?[]const u8 = null;
     var origin: ?[]const u8 = null;
+    var cross_site = false;
+    var navigates = false;
     while (lines.next()) |raw| {
         const hdr = http.parseHttpHeaderLine(raw) orelse return bad;
         if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
@@ -1446,6 +1450,10 @@ pub fn refusal(head: []const u8, g: Guard, open: []const PortPair) ?[]const u8 {
         } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
             if (origin != null) return "403 Forbidden";
             origin = hdr.value;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-site")) {
+            if (std.ascii.eqlIgnoreCase(hdr.value, "cross-site")) cross_site = true;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-mode")) {
+            navigates = std.ascii.eqlIgnoreCase(hdr.value, "navigate");
         }
     }
     const host_value = host orelse return bad;
@@ -1455,6 +1463,7 @@ pub fn refusal(head: []const u8, g: Guard, open: []const PortPair) ?[]const u8 {
     if (own.computer != g.computer or own.guest_port != g.guest_port) return "421 Misdirected Request";
     if (authority.port) |port| if (port != g.host_port) return "421 Misdirected Request";
     if (origin) |o| if (!sameComputerPage(o, g, open)) return "403 Forbidden";
+    if (cross_site and !navigates) return "403 Forbidden";
     return null;
 }
 
@@ -2600,6 +2609,34 @@ test "forward guard: loopback names, and every name but the forward's own, are a
     try testing.expect(rig.guest.saw("GET /own "));
     try testing.expect(!rig.guest.saw("/loopback-"));
     try testing.expect(!rig.guest.saw("/elsewhere"));
+}
+
+test "forward guard: what another site's page asks for with no Origin is refused, a link followed from it is not" {
+    const g: Guard = .{ .computer = 7, .guest_port = 3000, .host_port = 49200 };
+    const Case = struct { extra: []const u8, method: []const u8 = "GET", want: ?[]const u8 };
+    for ([_]Case{
+        // `<img>`, `<script src>`, `fetch` with no-cors: a browser names no origin for them.
+        .{ .extra = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n", .want = "403 Forbidden" },
+        .{ .extra = "sec-fetch-mode: no-cors\r\nsec-fetch-site: cross-site\r\n", .want = "403 Forbidden" },
+        .{ .extra = "Sec-Fetch-Site: cross-site\r\n", .want = "403 Forbidden" },
+        // A link followed from another site, and one typed in.
+        .{ .extra = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n", .want = null },
+        .{ .extra = "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\n", .want = null },
+        // The page's own, and those of another port of its computer.
+        .{ .extra = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\n", .want = null },
+        .{ .extra = "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: no-cors\r\n", .want = null },
+        // A program that is no browser.
+        .{ .extra = "", .want = null },
+        // A form another site's page posts is a navigation that names its origin.
+        .{ .method = "POST", .extra = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nOrigin: https://attacker.example\r\n", .want = "403 Forbidden" },
+        .{ .method = "POST", .extra = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nOrigin: null\r\n", .want = "403 Forbidden" },
+    }) |case| {
+        errdefer std.debug.print("case {s} {s}\n", .{ case.method, case.extra });
+        var buf: [512]u8 = undefined;
+        const head = try std.fmt.bufPrint(&buf, "{s} /x HTTP/1.1\r\nHost: 3000.c7.localhost:49200\r\n{s}\r\n", .{ case.method, case.extra });
+        const got = refusal(head, g, &.{});
+        if (case.want) |want| try testing.expectEqualStrings(want, got orelse "passed") else try testing.expectEqual(@as(?[]const u8, null), got);
+    }
 }
 
 test "forward guard: any method, a head split across writes, and a guest that speaks first are held to it" {
