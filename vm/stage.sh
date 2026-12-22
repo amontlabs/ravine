@@ -229,6 +229,21 @@ verify_staged_dir() {
   [[ "$listed" == "$(summed_files)"$'\n' ]]
 }
 
+# Staging replaces its directory whole, so one holding anything a staging did not put there is
+# refused: `--out` naming a folder of one's own never empties it.
+refuse_foreign_out() {
+  local dir="$1" foreign
+  [[ -e "$dir" ]] || return 0
+  foreign="$(find "$dir/" -mindepth 1 -maxdepth 1 ! \( -type f \( \
+    -name libkrun.dylib -o -name libkrun.so -o -name gvproxy -o -name Image -o -name vmlinux -o \
+    -name config -o -name THIRD_PARTY_NOTICES.txt -o -name MANIFEST.json -o -name SHA256SUMS -o \
+    -name .DS_Store \) \) | sed -n 1p)"
+  if [[ -n "$foreign" ]]; then
+    echo "vm/stage.sh: $dir holds ${foreign##*/}, which staging did not put there: give a new or empty --out" >&2
+    exit 1
+  fi
+}
+
 atomic_replace_dir() {
   local staged="$1"
   local dest="$2"
@@ -300,6 +315,8 @@ do_download() {
     echo "vm/stage.sh: up to date ($out_dir, hash $hash)"
     return 0
   fi
+
+  refuse_foreign_out "$out_dir"
 
   archive="$archive_stem-$hash.tar.xz"
   sumfile="$archive.sha256"
@@ -413,6 +430,7 @@ do_from_source() {
     echo "vm/stage.sh --from-source: the linux-x86_64 runtime is built on x86_64 Linux, not on $os $arch" >&2
     exit 1
   fi
+  refuse_foreign_out "$out_dir"
   parent="$(dirname "$out_dir")"
   mkdir -p "$parent"
 

@@ -218,4 +218,14 @@ if [[ -n "$left" ]]; then
   exit 1
 fi
 
+# 10. Staging into a folder that holds other files is refused before anything is built.
+mkdir -p "$tmp/mine"
+printf 'keep' >"$tmp/mine/notes.txt"
+if ZIG="$fakes/zig" "$stage" --bins-only --out "$tmp/mine" >"$tmp/mine.log" 2>&1 ||
+  ! grep -q 'holds notes.txt' "$tmp/mine.log"; then
+  echo "test-linux-bundle.sh: staging did not refuse a folder that holds other files" >&2
+  cat "$tmp/mine.log" >&2
+  exit 1
+fi
+
 echo "test-linux-bundle.sh: all checks passed"

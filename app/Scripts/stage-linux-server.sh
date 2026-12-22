@@ -465,6 +465,18 @@ if ! command -v "$zig" >/dev/null 2>&1; then
 fi
 zig_bin="$(command -v "$zig")"
 
+# The directory is replaced whole, so one holding anything a staging did not put there is
+# refused: `--out` naming a folder of one's own never empties it.
+if [[ -e "$out_dir" ]]; then
+  foreign="$(find "$out_dir/" -mindepth 1 -maxdepth 1 ! \( -type f \( \
+    -name ravine -o -name ravine-engine -o -name ravine-helper -o -name libkrun.so -o \
+    -name gvproxy -o -name vmlinux -o -name .DS_Store \) \) | sed -n 1p)"
+  if [[ -n "$foreign" ]]; then
+    echo "stage-linux-server.sh: $out_dir holds ${foreign##*/}, which staging did not put there: give a new or empty --out" >&2
+    exit 1
+  fi
+fi
+
 # 1. Stage or verify the Linux x86_64 VM runtime unless --bins-only was requested.
 if [[ "$bins_only" == "0" ]]; then
   if [[ -n "$runtime_dir" ]]; then

@@ -81,6 +81,17 @@ check_target() {
     exit 1
   fi
   [[ -d "$t/tampered" ]] || { echo "refused download removed the existing directory" >&2; exit 1; }
+  # A directory that holds anything staging did not put there is refused, never replaced.
+  mkdir -p "$t/mine"
+  printf 'keep' > "$t/mine/notes.txt"
+  if RAVINE_VM_RUNTIME_BASE_URL="file://$t/release" \
+     RAVINE_VM_RUNTIME_CACHE="$cache" \
+     "$stage" --target "$target" --out "$t/mine" >/dev/null 2>&1; then
+    echo "expected stage.sh to refuse an --out directory that holds other files" >&2
+    exit 1
+  fi
+  [[ "$(cat "$t/mine/notes.txt" 2>/dev/null)" == keep ]] ||
+    { echo "stage.sh removed a file it did not stage" >&2; exit 1; }
   # Non-HTTPS URL is refused.
   if RAVINE_VM_RUNTIME_BASE_URL="http://127.0.0.1:1" \
      RAVINE_VM_RUNTIME_CACHE="$t/cache2" \
