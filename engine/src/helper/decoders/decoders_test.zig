@@ -726,6 +726,30 @@ test "a Google request in snake case gives what it gives in camel case" {
     }
 }
 
+test "a tool call of an Anthropic stream ends wherever its block is, and no other block ends as one" {
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    // Every third block is a call, on both sides of the 64th. `Lines` keeps the input of the
+    // first eight.
+    for (0..140) |i| {
+        const call = i % 3 == 0;
+        if (call) {
+            try stream.print(gpa, "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t{d}\",\"name\":\"f\",\"input\":{{}}}}}}\n\n", .{ i, i });
+            try stream.print(gpa, "data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{}}\"}}}}\n\n", .{i});
+            try want.print(gpa, "tool_call index={d} runs=program kind=tool_use id=t{d} name=f\ntool_input index={d}{s}\n", .{ i, i, i, if (i < 8) " {}" else "" });
+        } else {
+            try stream.print(gpa, "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", .{i});
+        }
+        try stream.print(gpa, "data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{i});
+    }
+    _ = try replyWhole(.anthropic_messages, .events, stream.items, &out);
+    try testing.expectEqualStrings(want.items, out.items);
+}
+
 test "a shell call of a Responses reply is not told as the program's" {
     const doc = "{\"output\":[{\"type\":\"shell_call\",\"call_id\":\"c1\",\"action\":{}},{\"type\":\"local_shell_call\",\"call_id\":\"c2\"}]}";
     var out: std.ArrayList(u8) = .empty;

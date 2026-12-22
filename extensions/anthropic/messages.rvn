@@ -207,8 +207,10 @@ reply {
   doc text id 128
   doc text name 128
   doc flag told
-  # Of the whole reply.
+  # Of the whole reply. `open` has a bit for each of the first 64 blocks. Blocks come one after
+  # another, so one flag is enough for a call past them: it is the last block that started.
   body bits open
+  body flag open_past
   body counter reasoning
   u32 i
 
@@ -223,6 +225,7 @@ reply {
     if not told {
       set told
       set open[i]
+      if not open[i] { set open_past }
       fact tool_call index=i kind=kind id=id name=name runs=call cut=id.cut or name.cut
     }
   }
@@ -233,12 +236,13 @@ reply {
     do tell
     capture
   }
-  on begin content_block if object { reset kind, id, name, told }
+  on begin content_block if object { reset kind, id, name, told, open_past }
   on end content if object and at(1) {
     if kind ends "tool_use" or kind unclear or kind cut {
       set i = at(1) or 0
       do tell
       unset open[i]
+      unset open_past
       fact tool_call_end i
     }
   }
@@ -277,6 +281,14 @@ reply {
       if open[index or 0] {
         unset open[index or 0]
         fact tool_call_end index or 0
+      } else if open_past {
+        # A bit that can be set is of one of the first 64: that block was no call.
+        set open[index or 0]
+        if open[index or 0] { unset open[index or 0] }
+        else {
+          unset open_past
+          fact tool_call_end index or 0
+        }
       }
     }
   }
