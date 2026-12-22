@@ -2211,6 +2211,10 @@ const Tap = struct {
     dec: ?decode.Decoder = null,
     scratch: []u8,
     msg_failed: bool = false,
+    /// Bytes of the message under way were given to the parser.
+    given: bool = false,
+    /// The parser itself counts a document cut short.
+    reader_counts: bool = false,
     /// Messages that could not be read: bad deflate, unnegotiated compression, or bad framing.
     unread: u64 = 0,
 
@@ -2220,68 +2224,74 @@ const Tap = struct {
     }
 
     fn bytes(t: *Tap, b: []const u8) void {
+        // Said once: nothing after frames that broke the format is read.
+        if (t.frames.failed) |_| return;
         t.frames.feed(b, t) catch {
             t.unread += 1;
         };
     }
 
+    const Unwanted = struct {
+        pub fn plain(_: Unwanted, _: []const u8) void {}
+    };
+
     pub fn message(t: *Tap, b: []const u8, info: ws.Reader.Info) void {
-        if (!info.text) return;
         if (!info.compressed) {
-            t.body.plain(b);
-            return;
-        }
-        if (!t.deflate) {
-            t.msg_failed = true;
+            if (info.text) t.give(b);
             return;
         }
         if (t.msg_failed) return;
-        if (t.dec == null) {
-            t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
-                t.msg_failed = true;
-                return;
-            };
-        }
-        if (t.dec) |*d| {
-            d.feed(b, t.scratch, t.body) catch {
-                t.msg_failed = true;
-            };
-        }
+        const d = t.decoder() orelse {
+            t.msg_failed = true;
+            return;
+        };
+        // A message that is not read is decoded all the same: those after it may refer to it.
+        const fed = if (info.text) d.feed(b, t.scratch, TextSink{ .t = t }) else d.feed(b, t.scratch, Unwanted{});
+        fed catch {
+            t.msg_failed = true;
+        };
     }
 
     pub fn messageEnd(t: *Tap, info: ws.Reader.Info) void {
-        if (!info.text) return;
         if (info.compressed) {
-            if (!t.deflate or t.msg_failed) {
-                t.unread += 1;
-                t.msg_failed = false;
-                if (t.dec) |*d| d.deinit();
-                t.dec = null;
-                return;
+            if (!t.msg_failed) {
+                if (t.decoder()) |d| {
+                    const ended = if (info.text) d.endMessage(t.scratch, TextSink{ .t = t }) else d.endMessage(t.scratch, Unwanted{});
+                    ended catch {
+                        t.msg_failed = true;
+                    };
+                } else t.msg_failed = true;
             }
-            if (t.dec == null) {
-                t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
-                    t.unread += 1;
-                    return;
-                };
-            }
-            if (t.dec) |*d| {
-                d.endMessage(t.scratch, t.body) catch {
-                    t.unread += 1;
-                    t.msg_failed = false;
-                    d.deinit();
-                    t.dec = null;
-                    return;
-                };
-            }
-            t.body.endDocument();
-            if (t.no_context_takeover) {
-                if (t.dec) |*d| d.deinit();
-                t.dec = null;
-            }
-        } else {
-            t.body.endDocument();
+            if (t.msg_failed or t.no_context_takeover) t.deinit();
         }
+        const failed = t.msg_failed;
+        const given = t.given;
+        t.msg_failed = false;
+        t.given = false;
+        if (!info.text) return;
+        // What was read of a message that could not be read whole is a document of its own, cut
+        // short: no part of the next one. A reader that counts those counts it.
+        if (failed and !(given and t.reader_counts)) t.unread += 1;
+        if (!failed or given) t.body.endDocument();
+    }
+
+    const TextSink = struct {
+        t: *Tap,
+        pub fn plain(s: TextSink, b: []const u8) void {
+            s.t.give(b);
+        }
+    };
+
+    fn give(t: *Tap, b: []const u8) void {
+        if (b.len > 0) t.given = true;
+        t.body.plain(b);
+    }
+
+    /// What decodes the messages, or null when the two sides did not agree to compress them.
+    fn decoder(t: *Tap) ?*decode.Decoder {
+        if (!t.deflate) return null;
+        if (t.dec == null) t.dec = decode.Decoder.initRaw(ws_decode_max) catch return null;
+        return if (t.dec) |*d| d else null;
     }
 };
 
@@ -4180,7 +4190,7 @@ const Exchange = struct {
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }
             up_tap = .{ .body = &self.request_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.client_no_context_takeover, .scratch = self.dscratch };
-            down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .scratch = self.dscratch };
+            down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .reader_counts = true, .scratch = self.dscratch };
         }
         // Every read host inspects host frames (validating framing/RSV bits/unmasked server frames
         // and decoding `permessage-deflate` in place); when a secret is attached, payloads are also
@@ -5225,7 +5235,14 @@ const SeenDecoders = struct {
         // What a map read is written to the record, as a map's facts are.
         r.sink.line(r.sink.ctx, r.side, bytes[0..@min(bytes.len, model.line_max)]);
     }
-    fn endDocument(_: *anyopaque) void {}
+    fn endDocument(ptr: *anyopaque) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        const seen = switch (r.side) {
+            .request => &request_seen,
+            .reply => &reply_seen,
+        };
+        seen.append(testing.allocator, '\n') catch return;
+    }
     fn finishRequest(_: *anyopaque) model.Unreadable!model.RequestRead {
         return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = false };
     }
@@ -8098,4 +8115,38 @@ test "a compressed WebSocket message that ends its stream with a last block pass
         try t.host.write(frame.items);
         try testing.expect(try t.program.ended());
     }
+}
+
+test "a WebSocket's messages are each read apart, whatever came between them could not be" {
+    const gpa = testing.allocator;
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    var scratch: [4096]u8 = undefined;
+    const Ignore = struct {
+        fn line(_: *anyopaque, _: model.Side, _: []const u8) void {}
+    };
+    var nothing: u8 = 0;
+    var body: model.MaybeReader = .{ .reader = SeenDecoders.open(undefined, .{ .format = 1, .name = "messages" }, .request, .messages, .{ .ctx = &nothing, .line = Ignore.line }) };
+    defer body.release();
+    var tap: Tap = .{ .body = &body, .deflate = true, .scratch = &scratch };
+    defer tap.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    // A binary message, which is not read, and a text one that is only a reference to its bytes.
+    try compressedMessage(&wire, "hello from the host", .binary, false, null);
+    try ws.writeFrame(&wire, gpa, .text, true, true, null, "\xca\xc0\x14\x02\x00");
+    tap.bytes(wire.items);
+    try testing.expectEqualStrings("hello from the host\n", SeenDecoders.request_seen.items);
+    // One damaged after its first bytes: what was read of it is no part of the next.
+    wire.clearRetainingCapacity();
+    try ws.writeFrame(&wire, gpa, .text, true, true, null, "\x00\x04\x00\xfb\xffhalf\xff\xff");
+    try ws.writeFrame(&wire, gpa, .text, true, false, null, "next");
+    const first = 2 + 5 + "half".len;
+    tap.bytes(wire.items[0..first]);
+    tap.bytes(wire.items[first..]);
+    try testing.expectEqualStrings("hello from the host\nhalf\nnext\n", SeenDecoders.request_seen.items);
+    try testing.expectEqual(@as(u64, 1), tap.unread);
+    // Frames that break the format stop the reading, which is said once.
+    for (0..5) |_| tap.bytes("\xf3\x00");
+    try testing.expectEqual(@as(u64, 2), tap.unread);
 }
