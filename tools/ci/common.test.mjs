@@ -70,3 +70,12 @@ test('a Zig cache within its size keeps its manifests', () => {
   assert.ok(existsSync(join(cache, 'o/old/exe')));
   assert.ok(existsSync(join(cache, 'h/old')));
 });
+
+test('the gate runs with no variable that narrows a test or has it write what it compares', () => {
+  const names = ['RAVINE_OOM_STEPS', 'RAVINE_WRITE_FIXTURES', 'RAVINE_WRITE_RECORD_FIXTURE'];
+  const env = Object.fromEntries(names.map((name) => [name, '1']));
+  assert.deepEqual(
+    shell(`env | grep -oE '^(${names.join('|')})' || true`, env).split('\n').filter(Boolean),
+    [],
+  );
+});

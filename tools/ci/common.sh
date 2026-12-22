@@ -8,6 +8,10 @@ ROOT=$(cd "$CI_DIR/../.." && pwd)
 
 failed=()
 
+# A variable that narrows what a test runs, or has it write what it should compare, turns a check
+# into a pass that checked less (`every-check-runs`): the checks run with none of them.
+unset RAVINE_OOM_STEPS RAVINE_WRITE_FIXTURES RAVINE_WRITE_RECORD_FIXTURE
+
 # step NAME COMMAND...: runs one check; a failure is recorded and the later
 # checks still run.
 step() {
