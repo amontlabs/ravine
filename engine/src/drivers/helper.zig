@@ -308,10 +308,14 @@ const PolicyCopy = struct {
         }
     }
 
-    /// Takes an extension's change into a policy copy, whether the row holds it already or not.
+    /// Takes an extension's change into a policy copy, whether the row holds it already or not: an
+    /// install or an enable adds every host, read host and rule the core staged for it; a disable
+    /// takes out every rule of the extension.
     fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.effects.ExtensionChange) void {
         switch (change.action) {
             .install, .enable => {
+                // The parts stay staged while the change is under way; a change whose parts are
+                // not there has nothing of its own to add.
                 const staged = core.stagedOf(st, change) orelse return;
                 for (staged.items.constSlice()) |*item| switch (item.*) {
                     .host => |*h| p.addHost(h),
@@ -604,12 +608,25 @@ pub const HelperDriver = struct {
         return false;
     }
 
+    /// The place of `watched` that holds computer `id`'s helper; null when none does. The caller
+    /// holds `watch_mutex`.
+    fn watchedOf(self: *HelperDriver, id: u64) ?*Watched {
+        for (&self.watched) |*w| if (w.used and w.computer == id) return w;
+        return null;
+    }
+
+    /// The mark of computer `id`; null when it is not stale. The caller holds `lifeline_mutex`.
+    fn staleOf(self: *HelperDriver, id: u64) ?*Stale {
+        for (&self.stale) |*st| if (st.used and st.computer == id) return st;
+        return null;
+    }
+
     /// Whether the monitor watches a helper of `computer`, and of which generation.
     pub fn watching(self: *HelperDriver, computer: u64) ?u32 {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == computer) return w.generation;
-        return null;
+        const w = self.watchedOf(computer) orelse return null;
+        return w.generation;
     }
 
     /// The lease format version of `computer`'s currently watched helper, or `lease_mod.version`
@@ -617,16 +634,14 @@ pub const HelperDriver = struct {
     pub fn watchedLeaseVersion(self: *HelperDriver, computer: u64) u16 {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == computer) return w.helper_lease_version;
-        return lease_mod.version;
+        const w = self.watchedOf(computer) orelse return lease_mod.version;
+        return w.helper_lease_version;
     }
 
     fn setWatchedLeaseVersion(self: *HelperDriver, computer: u64, ver: u16) void {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == computer) {
-            w.helper_lease_version = ver;
-        };
+        if (self.watchedOf(computer)) |w| w.helper_lease_version = ver;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -825,15 +840,11 @@ pub const HelperDriver = struct {
         const noted = noted: {
             self.lifeline_mutex.lock();
             defer self.lifeline_mutex.unlock();
-            var free: ?*Stale = null;
-            const st = for (&self.stale) |*st| {
-                if (st.used and st.computer == n.computer) break st;
-                if (!st.used and free == null) free = st;
-            } else blk: {
-                const st = free orelse break :noted false;
-                st.* = .{ .used = true, .computer = n.computer };
-                break :blk st;
-            };
+            const st = self.staleOf(n.computer) orelse for (&self.stale) |*free| {
+                if (free.used) continue;
+                free.* = .{ .used = true, .computer = n.computer };
+                break free;
+            } else break :noted false;
             st.epoch = @max(st.epoch, n.epoch);
             const secret = n.secret orelse break :noted true;
             if (std.mem.indexOfScalar(u64, &st.secrets, secret) != null) break :noted true;
@@ -854,13 +865,12 @@ pub const HelperDriver = struct {
     fn leaseWritten(self: *HelperDriver, id: u64, l: *const Lease) void {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
-        for (&self.stale) |*st| if (st.used and st.computer == id) {
-            if (l.policy.epoch >= st.epoch) st.epoch = 0;
-            for (&st.secrets) |*secret| if (secret.* != 0 and !l.attaches(secret.*)) {
-                secret.* = 0;
-            };
-            if (st.met()) st.* = .{};
+        const st = self.staleOf(id) orelse return;
+        if (l.policy.epoch >= st.epoch) st.epoch = 0;
+        for (&st.secrets) |*secret| if (secret.* != 0 and !l.attaches(secret.*)) {
+            secret.* = 0;
         };
+        if (st.met()) st.* = .{};
     }
 
     /// Lifts from computer `id`'s mark every secret of `secrets`: the engine attaches each of
@@ -869,12 +879,11 @@ pub const HelperDriver = struct {
     fn unmarkAttached(self: *HelperDriver, id: u64, secrets: []const SecretCopy) void {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
-        for (&self.stale) |*st| if (st.used and st.computer == id) {
-            for (&st.secrets) |*secret| for (secrets) |*s| {
-                if (secret.* != 0 and secret.* == s.id) secret.* = 0;
-            };
-            if (st.met()) st.* = .{};
+        const st = self.staleOf(id) orelse return;
+        for (&st.secrets) |*secret| for (secrets) |*s| {
+            if (secret.* != 0 and secret.* == s.id) secret.* = 0;
         };
+        if (st.met()) st.* = .{};
     }
 
     /// Writes lease `l` of computer `id` in `dir` in the format version of its running helper (or
@@ -910,22 +919,14 @@ pub const HelperDriver = struct {
     fn forgetStale(self: *HelperDriver, id: u64) void {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
-        for (&self.stale) |*st| if (st.used and st.computer == id) {
-            st.* = .{};
-        };
+        if (self.staleOf(id)) |st| st.* = .{};
     }
 
     /// Whether computer `id` is marked stale.
     pub fn leaseStale(self: *HelperDriver, id: u64) bool {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
-        return self.staleLocked(id);
-    }
-
-    /// Whether computer `id` is marked stale. The caller holds `lifeline_mutex`.
-    fn staleLocked(self: *const HelperDriver, id: u64) bool {
-        for (&self.stale) |*st| if (st.used and st.computer == id) return true;
-        return false;
+        return self.staleOf(id) != null;
     }
 
     /// An effect that could not be handed to a thread ends at once. A narrowing among them
@@ -1588,6 +1589,8 @@ pub const HelperDriver = struct {
         return .ok;
     }
 
+    /// Stops the helper of a start that cannot be finished, and gives the start up: one that would
+    /// not stop is killed by the give-up. A computer never runs without a secret it was given.
     fn stopOrGiveUp(self: *HelperDriver, client: *control.Client, dir: [:0]const u8, l: *const Lease, effect: u64, pid: ?c.pid_t) Stopping!Outcome {
         const still: ?c.pid_t = switch (try self.stopHelper(client, l.computer)) {
             .stopped => null,
@@ -2236,6 +2239,8 @@ pub const HelperDriver = struct {
     // Talking to a helper
     // -----------------------------------------------------------------------------------------
 
+    /// What an answer comes to for a change that a helper that is gone needs no telling of: what it
+    /// held went with it, and the next one reads its lease.
     fn outcomeOrGone(self: *HelperDriver, id: u64, asked: Asked) Outcome {
         return switch (asked) {
             .ok => .ok,
@@ -2320,10 +2325,8 @@ pub const HelperDriver = struct {
     fn keepListeners(self: *HelperDriver, seen: *const core.input.ListenersSeen) void {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        const id: u64 = @backingInt(seen.computer);
-        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == seen.helper_gen) {
-            w.listeners = seen.*;
-        };
+        const w = self.watchedOf(@backingInt(seen.computer)) orelse return;
+        if (w.generation == seen.helper_gen) w.listeners = seen.*;
     }
 
     /// Hands the engine again the latest set of listeners computer `id`'s watched helper
@@ -2333,8 +2336,8 @@ pub const HelperDriver = struct {
         const seen = blk: {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
-            for (&self.watched) |*w| if (w.used and w.computer == id) break :blk w.listeners;
-            break :blk null;
+            const w = self.watchedOf(id) orelse return;
+            break :blk w.listeners;
         } orelse return;
         sink.observe(.{ .listeners_seen = seen }) catch |err| switch (err) {
             // A set always finds its computer's place.
@@ -2521,7 +2524,7 @@ pub const HelperDriver = struct {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
         // A stale computer's gvproxy may run wider than asked: its line is ended at once.
-        if (self.staleLocked(id)) {
+        if (self.staleOf(id) != null) {
             if (self.claimLifeline(id)) |line| sys.close(line);
             return false;
         }
@@ -2530,7 +2533,7 @@ pub const HelperDriver = struct {
         const line = self.claimLifeline(id) orelse return false;
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == gen and w.lifeline == null) {
+        if (self.watchedOf(id)) |w| if (w.generation == gen and w.lifeline == null) {
             w.lifeline = line;
             return true;
         };
@@ -2544,8 +2547,8 @@ pub const HelperDriver = struct {
     fn lifelineOf(self: *HelperDriver, id: u64, gen: u32) ?bool {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == gen) return w.lifeline != null;
-        return null;
+        const w = self.watchedOf(id) orelse return null;
+        return if (w.generation == gen) w.lifeline != null else null;
     }
 
     /// Takes the write end of the lifeline from computer `id`'s helper; null when it gives none.
@@ -2570,7 +2573,7 @@ pub const HelperDriver = struct {
         {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
-            for (&self.watched) |*w| if (w.used and w.computer == id) {
+            if (self.watchedOf(id)) |w| {
                 if (w.lifeline) |fd| {
                     sys.close(fd);
                     w.lifeline = null;
@@ -2578,7 +2581,7 @@ pub const HelperDriver = struct {
                 }
                 // The fresh line of the gvproxy the helper starts again is claimed at once.
                 w.lifeline_next_ns = 0;
-            };
+            }
         }
         switch (self.config.launch_mode) {
             .direct => {},
@@ -2609,36 +2612,34 @@ pub const HelperDriver = struct {
     fn watchLocked(self: *HelperDriver, id: u64, gen: u32, pid: ?c.pid_t, lifeline: ?sys.Fd) bool {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        var free: ?*Watched = null;
-        for (&self.watched) |*w| {
-            if (w.used and w.computer == id) {
-                // A later generation takes the place of an earlier one, never the other way.
-                if (w.generation > gen) {
-                    if (lifeline) |fd| sys.close(fd);
-                    return false;
-                }
-                const changed = w.generation < gen;
-                if (changed) {
-                    // The earlier helper's connection and lifeline are of a helper that is gone.
-                    self.closeWatched(w);
-                    w.listeners = null;
-                    if (w.lifeline) |fd| sys.close(fd);
-                    w.lifeline = null;
-                    w.generation = gen;
-                    w.lifeline_next_ns = 0;
-                    w.helper_lease_version = lease_mod.version;
-                }
-                // The same helper watched again keeps its lifeline unless it is given a new one.
-                if (lifeline) |new| {
-                    if (w.lifeline) |old| if (old != new) sys.close(old);
-                    w.lifeline = new;
-                }
-                if (pid) |p| w.pid = p;
-                return changed;
+        if (self.watchedOf(id)) |w| {
+            // A later generation takes the place of an earlier one, never the other way.
+            if (w.generation > gen) {
+                if (lifeline) |fd| sys.close(fd);
+                return false;
             }
-            if (!w.used and free == null) free = w;
+            const changed = w.generation < gen;
+            if (changed) {
+                // The earlier helper's connection and lifeline are of a helper that is gone.
+                self.closeWatched(w);
+                w.listeners = null;
+                if (w.lifeline) |fd| sys.close(fd);
+                w.lifeline = null;
+                w.generation = gen;
+                w.lifeline_next_ns = 0;
+                w.helper_lease_version = lease_mod.version;
+            }
+            // The same helper watched again keeps its lifeline unless it is given a new one.
+            if (lifeline) |new| {
+                if (w.lifeline) |old| if (old != new) sys.close(old);
+                w.lifeline = new;
+            }
+            if (pid) |p| w.pid = p;
+            return changed;
         }
-        const slot = free orelse {
+        const slot = for (&self.watched) |*w| {
+            if (!w.used) break w;
+        } else {
             // Every place is taken, which the engine's limits never let happen: the helper is
             // not watched, and its lifeline stays with nobody.
             if (lifeline) |fd| sys.close(fd);
@@ -2653,22 +2654,18 @@ pub const HelperDriver = struct {
     fn restartStaleStop(self: *HelperDriver, id: u64) void {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
-        for (&self.stale) |*st| if (st.used and st.computer == id) {
-            st.stop_asked_ns = null;
-        };
+        if (self.staleOf(id)) |st| st.stop_asked_ns = null;
     }
 
     /// Stops watching the computer's helper and hands back what the monitor held of it.
     fn unwatch(self: *HelperDriver, id: u64) ?Watched {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == id) {
-            self.closeWatched(w);
-            const held = w.*;
-            w.* = .{};
-            return held;
-        };
-        return null;
+        const w = self.watchedOf(id) orelse return null;
+        self.closeWatched(w);
+        const held = w.*;
+        w.* = .{};
+        return held;
     }
 
     /// Who a place of `watched` held when the monitor looked, to act on it with the lock let go
@@ -2843,13 +2840,11 @@ pub const HelperDriver = struct {
             const asked = asked: {
                 self.lifeline_mutex.lock();
                 defer self.lifeline_mutex.unlock();
-                for (&self.stale) |*st| if (st.used and st.computer == id) {
-                    const was = st.stop_asked_ns;
-                    if (was == null) st.stop_asked_ns = t;
-                    break :asked was;
-                };
                 // Lifted meanwhile.
-                continue;
+                const st = self.staleOf(id) orelse continue;
+                const was = st.stop_asked_ns;
+                if (was == null) st.stop_asked_ns = t;
+                break :asked was;
             };
             if (asked) |since| {
                 if (t -| since >= @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.kill(id, self.pidOf(id));
@@ -2869,8 +2864,8 @@ pub const HelperDriver = struct {
     fn pidOf(self: *HelperDriver, id: u64) ?c.pid_t {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == id) return w.pid;
-        return null;
+        const w = self.watchedOf(id) orelse return null;
+        return w.pid;
     }
 
     /// The monitor's connection to computer `id`'s helper, opened with `ping`: where what it
