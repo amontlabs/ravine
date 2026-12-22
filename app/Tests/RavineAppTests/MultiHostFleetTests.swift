@@ -1758,6 +1758,20 @@ final class FleetHarness {
             }
         }
 
+        // A server whose `ravine` no connection can start is not added: it could never connect.
+        let spaced = ServerCheckResult(
+            outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9,
+            installedRavinePath: "/opt/my ravine/ravine", serviceActive: true)
+        try await updating([spaced]) { fleet, _, _, installs in
+            let stage = await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil)
+            guard case .leftAsIs(_, let detail) = stage else { Issue.record("\(stage)"); return }
+            #expect(detail.contains("/opt/my ravine/ravine") && detail.contains("~/.local/bin/ravine"))
+            for check in [spaced, ServerCheckResult(outcome: .ready)] {
+                #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check) == stage)
+            }
+            #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
+        }
+
         // The plan of Add server, shown for as long as the person reads it.
         try await updating([newer]) { fleet, _, _, installs in
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)

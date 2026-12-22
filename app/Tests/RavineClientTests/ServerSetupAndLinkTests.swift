@@ -305,6 +305,9 @@ import Testing
             let found = try check(inPath: "", service: service)
             #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesRunningEngine, "\(service)")
         }
+        // Where its `ravine` is comes with it, also at a path no connection can name.
+        #expect(try ServedEngine.read(sshTarget: "me@gpu-box", sshPath: ssh.path)?.ravinePath?
+            .hasSuffix("/home me/lib/ravine/9/ravine") == true)
         #expect(try check(inPath: "", service: nil).hidesRunningEngine)
         // So is one that is stopped, or waits for its restart. One that tells nothing refuses nothing then:
         // an install that failed leaves such a service behind.

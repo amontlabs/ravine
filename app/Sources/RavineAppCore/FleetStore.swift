@@ -947,12 +947,19 @@ public final class FleetStore {
         }
     }
 
-    /// Where Add server stops for a server that runs an engine whose release nothing tells: neither
+    /// Where Add server stops for a server that cannot be reached by the path of its `ravine`, which
+    /// each connection starts, and for one that runs an engine whose release nothing tells: neither
     /// an install nor root would change that. One whose `ravine` is this Mac's release is added.
     private func leftAsItIs(_ check: ServerCheckResult, name: String) -> AddServerStage? {
         switch check.outcome {
         case .ready, .olderInstalled, .rootNeeded: break
-        case .installed, .newerInstalled, .unreachable, .unsupportedPlatform: return nil
+        case .installed:
+            guard let path = check.installedRavinePath, !SSHEndpoint.validRemoteDataDir(path) else { return nil }
+            return .leftAsIs(
+                title: "Ravine on \(name) cannot be started from here",
+                detail: "Its ravine is at \(path), and only a path of letters, digits, ., _, - and / can be used. "
+                    + "Put a link to it at ~/.local/bin/ravine, then check again.")
+        case .newerInstalled, .unreachable, .unsupportedPlatform: return nil
         }
         guard check.hidesRunningEngine else { return nil }
         // The one that runs can be newer than this Mac's: an update is asked for only of an older one.
@@ -1047,6 +1054,10 @@ public final class FleetStore {
         guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
         addServerLastCheck = check
 
+        if let left = leftAsItIs(check, name: resolvedName) {
+            addServerStage = left
+            return left
+        }
         let skipsLinuxInstall = check.outcome == .installed
             || (check.platform == .mac && check.outcome == .olderInstalled && Self.isProtocolCompatible(check.installedProtocol))
         if skipsLinuxInstall {

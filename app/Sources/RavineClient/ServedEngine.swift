@@ -6,7 +6,8 @@ import Foundation
 struct ServedEngine: Equatable, Sendable {
     let version: String
     let protocolVersion: UInt16?
-    /// That `ravine`, when its path is one a connection can name.
+    /// Where that `ravine` is, as the server says it: a connection can name only a path that
+    /// `SSHEndpoint.validRemoteDataDir` takes.
     let ravinePath: String?
 
     /// Prints the version and the path between two markers, or nothing between them when no service is
@@ -99,7 +100,11 @@ struct ServedEngine: Equatable, Sendable {
         version = String(match.1)
         protocolVersion = match.2.flatMap { UInt16($0) }
         ravinePath = lines[begin..<end].first { $0.hasPrefix("ravine=") }
-            .map { String($0.dropFirst("ravine=".count)) }.flatMap { SSHEndpoint.validRemoteDataDir($0) ? $0 : nil }
+            .map { line in
+                String(String.UnicodeScalarView(line.dropFirst("ravine=".count).unicodeScalars.prefix(512).map {
+                    $0.properties.generalCategory == .control || $0.properties.generalCategory == .format ? "?" : $0
+                }))
+            }
     }
 
     /// Asks `sshTarget` over one `ssh`. Nil when no service there names a version; throws when the
