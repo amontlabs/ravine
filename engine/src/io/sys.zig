@@ -59,6 +59,11 @@ pub const OpenMode = enum { read, write_create, write_existing, read_write_creat
 /// regular file ignores, and looked at before it is handed out. `.create_exclusive` can only
 /// succeed by creating a new regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`), so it needs 1 syscall.
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
+    return openUnder(c.AT.FDCWD, path, mode);
+}
+
+/// `open` of a path under the directory `dir`.
+fn openUnder(dir: Fd, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = mode != .create_exclusive };
     switch (mode) {
         .read => flags.ACCMODE = .RDONLY,
@@ -90,7 +95,7 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         },
     }
     while (true) {
-        const rc = c.open(path.ptr, flags, @as(c.mode_t, 0o600));
+        const rc = c.openat(dir, path.ptr, flags, @as(c.mode_t, 0o600));
         if (rc >= 0) {
             if (mode == .create_exclusive) return rc;
             return regularFile(rc, mode == .append_create);
@@ -292,6 +297,10 @@ pub fn flushDir(path: [:0]const u8) WriteError!void {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
     };
     defer close(fd);
+    return flushDirFd(fd);
+}
+
+fn flushDirFd(fd: Fd) WriteError!void {
     if (is_darwin) return flush(fd);
     while (true) {
         if (c.fsync(fd) != -1) return;
@@ -428,7 +437,11 @@ fn statxAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
 }
 
 pub fn stat(path: [:0]const u8) OpenError!Info {
-    const st = statAt(c.AT.FDCWD, path.ptr) catch |err| switch (err) {
+    return statUnder(c.AT.FDCWD, path);
+}
+
+fn statUnder(dir: Fd, path: [:0]const u8) OpenError!Info {
+    const st = statAt(dir, path.ptr) catch |err| switch (err) {
         error.NotFound => return error.NotFound,
         error.AccessDenied => return error.AccessDenied,
         error.NameTooLong => return error.NameTooLong,
@@ -528,7 +541,11 @@ pub const FileLock = struct {
     fd: Fd = -1,
 
     pub fn acquire(path: [:0]const u8, blocking: bool) FileLockError!FileLock {
-        const fd = open(path, .read_write_create) catch |err| switch (err) {
+        return acquireUnder(c.AT.FDCWD, path, blocking);
+    }
+
+    fn acquireUnder(dir: Fd, path: [:0]const u8, blocking: bool) FileLockError!FileLock {
+        const fd = openUnder(dir, path, .read_write_create) catch |err| switch (err) {
             error.NameTooLong => return error.NameTooLong,
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.LockFailed,
         };
@@ -798,12 +815,16 @@ pub const TrustedReadError = error{
 /// mode bits (`info.mode & opts.forbidden_mode == 0`), and `opts.max_bytes`. Returns `null` when
 /// the file does not exist.
 pub fn readTrustedFile(gpa: std.mem.Allocator, path: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
-    const fd = open(path, .read) catch |err| switch (err) {
+    return readTrustedUnder(gpa, c.AT.FDCWD, path, opts);
+}
+
+fn readTrustedUnder(gpa: std.mem.Allocator, dir: Fd, path: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
+    const fd = openUnder(dir, path, .read) catch |err| switch (err) {
         error.NotFound => return null,
         error.NameTooLong => return error.NameTooLong,
         error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.AccessDenied => {
-            const info = stat(path) catch return error.ReadFailed;
+            const info = statUnder(dir, path) catch return error.ReadFailed;
             return switch (info.kind) {
                 .file => error.ReadFailed,
                 .symlink, .directory, .socket, .other => error.NotRegular,
@@ -830,6 +851,60 @@ pub fn readTrustedFile(gpa: std.mem.Allocator, path: [:0]const u8, opts: Trusted
     if (n != size) return error.ReadFailed;
     return .{ .bytes = bytes, .info = info };
 }
+
+/// A directory opened once, for steps that must all happen in the same one: what its path becomes
+/// meanwhile, a link made to lead elsewhere, changes none of them.
+pub const Dir = struct {
+    fd: Fd,
+
+    /// Opens the directory at `path`, a link at its end followed.
+    pub fn open(path: [:0]const u8) OpenError!Dir {
+        return .{ .fd = try openDirAs(c.AT.FDCWD, path, true) };
+    }
+
+    // `sys.close`, which this name hides.
+    pub fn deinit(self: Dir) void {
+        close(self.fd);
+    }
+
+    /// `FileLock.acquire` of the file `name` in it.
+    pub fn lock(self: Dir, name: [:0]const u8, blocking: bool) FileLockError!FileLock {
+        return FileLock.acquireUnder(self.fd, name, blocking);
+    }
+
+    /// `readTrustedFile` of the file `name` in it.
+    pub fn readTrusted(self: Dir, gpa: std.mem.Allocator, name: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
+        return readTrustedUnder(gpa, self.fd, name, opts);
+    }
+
+    /// Writes `bytes` as `name` in it in place of any file there, with `mode`: a new file beside it
+    /// under a name of its own, flushed, then renamed over it, then the directory flushed.
+    pub fn replace(self: Dir, name: [:0]const u8, bytes: []const u8, mode: u32) (WriteError || error{NameTooLong})!void {
+        var name_buf: [96]u8 = undefined;
+        const unique = uniqueName(&name_buf, ".ravine-new-") catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        var new_buf: PathBuf = undefined;
+        const new = try pathZ(&new_buf, "{s}", .{unique});
+        const fd = openUnder(self.fd, new, .create_exclusive) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+        errdefer unlinkUnder(self.fd, new, 0) catch |err| switch (err) {
+            // The write failed and says so; the new file left beside the old one is never read.
+            error.WriteFailed => {},
+        };
+        {
+            defer close(fd);
+            try writeAll(fd, bytes);
+            if (c.fchmod(fd, @intCast(mode)) != 0) return error.WriteFailed;
+            try flush(fd);
+        }
+        if (c.renameat(self.fd, new.ptr, self.fd, name.ptr) != 0) return error.WriteFailed;
+        try flushDirFd(self.fd);
+    }
+};
 
 /// Hardens the process before it opens files or holds secrets: ensures descriptors 0, 1, and 2
 /// are open, disables core dumps, and ignores `SIGPIPE`.

@@ -164,33 +164,24 @@ const Loaded = struct {
     mode: u32,
 };
 
-/// What a read of the settings is for. Looking at them follows a link, which a dotfiles manager
-/// makes of them, to the file it names; that file may be root's, as in a store no one writes.
-/// Rewriting them never does: the rename would replace the link, so a link is refused.
-const Access = enum { look, rewrite };
-
-/// Opens `config` and reads it through the descriptor it opened, so that what was checked is
-/// what was read: a regular file, the user's (and for a look, root's), and no one else's to
-/// write. The file itself is never opened through a link. Null when it is not there.
-fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8, access: Access) Error!?Loaded {
-    var real_buf: sys.PathBuf = undefined;
-    const path: [:0]const u8 = switch (access) {
-        .rewrite => config,
-        .look => blk: {
-            var resolved_buf: [sys.path_max]u8 = undefined;
-            const resolved = sys.realpath(config, &resolved_buf) catch |err| switch (err) {
-                error.NotFound => return null,
-                error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-                error.NameTooLong => return error.NameTooLong,
-            };
-            break :blk sys.pathZ(&real_buf, "{s}", .{resolved}) catch return error.NameTooLong;
-        },
+/// Reads the settings `config` to look at them, through the descriptor it opened, so that what was
+/// checked is what was read: a regular file, the user's or root's, and no one else's to write. A
+/// link, which a dotfiles manager makes of them, is followed to the file it names; that file may be
+/// root's, as in a store no one writes. Null when it is not there.
+fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8) Error!?Loaded {
+    var resolved_buf: [sys.path_max]u8 = undefined;
+    const resolved = sys.realpath(config, &resolved_buf) catch |err| switch (err) {
+        error.NotFound => return null,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        error.NameTooLong => return error.NameTooLong,
     };
-    const loaded = (sys.readTrustedFile(gpa, path, .{
-        .allow_root = access == .look,
-        .forbidden_mode = 0o022,
-        .max_bytes = config_max,
-    }) catch |err| return switch (err) {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "{s}", .{resolved}) catch return error.NameTooLong;
+    return loadedOf(sys.readTrustedFile(gpa, path, .{ .allow_root = true, .max_bytes = config_max }));
+}
+
+fn loadedOf(read: sys.TrustedReadError!?sys.TrustedFile) Error!?Loaded {
+    const loaded = (read catch |err| return switch (err) {
         error.NotRegular => error.NotRegular,
         error.NotYours => error.NotYours,
         error.ModeForbidden => error.WritableByOthers,
@@ -206,7 +197,7 @@ fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8, access: Access) Erro
 pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const u8) Error!State {
     var line_buf: [line_max]u8 = undefined;
     const line = try lineOf(&line_buf, include_path);
-    const loaded = (try readConfig(gpa, config, .look)) orelse return .absent;
+    const loaded = (try readConfig(gpa, config)) orelse return .absent;
     defer gpa.free(loaded.text);
     return stateIn(loaded.text, line);
 }
@@ -323,7 +314,7 @@ pub fn ravineState(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_d
         .local = .absent,
         .remote = .absent,
     };
-    const loaded = (try readConfig(gpa, user_ssh_config, .look)) orelse return res;
+    const loaded = (try readConfig(gpa, user_ssh_config)) orelse return res;
     defer gpa.free(loaded.text);
 
     const leading = managed.lines();
@@ -469,7 +460,7 @@ pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
 /// Refuses when a line of the settings file `config` takes the place of one of `aliases`. A file
 /// that is not there takes no place.
 pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8) Error!void {
-    const loaded = (try readConfig(gpa, config, .look)) orelse return;
+    const loaded = (try readConfig(gpa, config)) orelse return;
     defer gpa.free(loaded.text);
     if (findCollision(loaded.text, aliases) != null) return error.AliasCollision;
 }
@@ -480,48 +471,51 @@ pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []con
 
 const lock_name = ".ravine-config.lock";
 
-/// The lock that keeps two runs from rewriting the settings at once, held for the whole of a read,
-/// a change and a rename. A run that finds it taken stops: it never waits, and never writes over
-/// the other's result. The file stays where it is when a run ends: one that was removed while held
-/// would let a run that opened it before, and one that makes it again, each hold a lock.
-fn takeLock(ssh_dir: [:0]const u8) Error!sys.FileLock {
-    var path_buf: sys.PathBuf = undefined;
-    return sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/{s}", .{ ssh_dir, lock_name }), false) catch |err| switch (err) {
-        error.NameTooLong => error.NameTooLong,
-        error.AlreadyLocked => error.Busy,
-        error.LockFailed => error.WriteFailed,
-    };
-}
+/// Settings about to be rewritten: the directory they are in, opened once and locked, so that they
+/// are read, replaced and flushed in one directory, whatever a link of its path comes to lead to.
+/// The lock keeps two runs from rewriting them at once. A run that finds it taken stops: it never
+/// waits, and never writes over the other's result. The lock's file stays where it is when a run
+/// ends: one that was removed while held would let a run that opened it before, and one that makes
+/// it again, each hold a lock.
+const Rewrite = struct {
+    dir: sys.Dir,
+    lock: sys.FileLock,
+    name_buf: sys.PathBuf = undefined,
+    name: [:0]const u8,
 
-/// Writes `bytes` as `name` in `dir` in place of any file there, with `mode`: a new file beside
-/// it under a name of its own, flushed, then renamed over it, then the directory flushed.
-fn replaceKeeping(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: u32) Error!void {
-    var tmp_name_buf: [96]u8 = undefined;
-    const tmp_name = sys.uniqueName(&tmp_name_buf, ".ravine-new-") catch |err| switch (err) {
-        error.EntropyFailed => return error.WriteFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    var tmp_buf: sys.PathBuf = undefined;
-    var dst_buf: sys.PathBuf = undefined;
-    const tmp = try sys.pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
-    const dst = try sys.pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-    const fd = sys.open(tmp, .create_exclusive) catch |err| switch (err) {
-        error.NameTooLong => return error.NameTooLong,
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-    };
-    errdefer sys.unlink(tmp) catch |err| switch (err) {
-        // The write failed and says so; the new file left beside the old one is never read.
-        error.WriteFailed => {},
-    };
-    {
-        defer sys.close(fd);
-        try sys.writeAll(fd, bytes);
-        try sys.flush(fd);
+    /// Fills `self`, which stays where it is until `end`; false when `ssh_dir` is not there.
+    fn begin(self: *Rewrite, ssh_dir: [:0]const u8, name: []const u8) Error!bool {
+        self.name = try sys.pathZ(&self.name_buf, "{s}", .{name});
+        self.dir = sys.Dir.open(ssh_dir) catch |err| switch (err) {
+            error.NotFound => return false,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        errdefer self.dir.deinit();
+        self.lock = self.dir.lock(lock_name, false) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.AlreadyLocked => return error.Busy,
+            error.LockFailed => return error.WriteFailed,
+        };
+        return true;
     }
-    try sys.chmod(tmp, @intCast(mode));
-    try sys.rename(tmp, dst);
-    try sys.flushDir(dir);
-}
+
+    fn end(self: *Rewrite) void {
+        self.lock.release();
+        self.dir.deinit();
+    }
+
+    /// The settings as they are, null when there are none. They are the user's own, no one else's
+    /// to write, and no link: the rename would replace the link, and not the file it leads to.
+    fn read(self: *const Rewrite, gpa: std.mem.Allocator) Error!?Loaded {
+        return loadedOf(self.dir.readTrusted(gpa, self.name, .{ .max_bytes = config_max }));
+    }
+
+    /// Puts `bytes` in their place, with the permissions those of `before` had.
+    fn write(self: *const Rewrite, bytes: []const u8, before: ?Loaded) Error!void {
+        try self.dir.replace(self.name, bytes, if (before) |b| b.mode & 0o644 else 0o600);
+    }
+};
 
 /// The include lines of `include_paths`, each in its buffer.
 const Lines = struct {
@@ -559,11 +553,10 @@ pub fn installAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []
     var held: Lines = .{};
     const lines = try held.of(include_paths);
     try sys.mkdirPrivate(ssh_dir);
-    var lock = try takeLock(ssh_dir);
-    defer lock.release();
-    var config_buf: sys.PathBuf = undefined;
-    const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
-    const loaded = try readConfig(gpa, config, .rewrite);
+    var rewrite: Rewrite = undefined;
+    if (!try rewrite.begin(ssh_dir, config_name)) return error.WriteFailed;
+    defer rewrite.end();
+    const loaded = try rewrite.read(gpa);
     defer if (loaded) |l| gpa.free(l.text);
     const text: []const u8 = if (loaded) |l| l.text else "";
     if (findCollision(text, aliases) != null) return error.AliasCollision;
@@ -573,7 +566,7 @@ pub fn installAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []
     withFirst(&out.writer, text, lines) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    try replaceKeeping(ssh_dir, config_name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
+    try rewrite.write(out.written(), loaded);
     return true;
 }
 
@@ -589,17 +582,11 @@ pub fn uninstallAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: 
     if (!names.validFileName(config_name)) return error.BadPath;
     var held: Lines = .{};
     const lines = try held.of(include_paths);
-    var config_buf: sys.PathBuf = undefined;
-    const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
+    var rewrite: Rewrite = undefined;
     // Nothing to take the lines out of when there is no directory.
-    _ = sys.stat(ssh_dir) catch |err| switch (err) {
-        error.NotFound => return false,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    var lock = try takeLock(ssh_dir);
-    defer lock.release();
-    const loaded = (try readConfig(gpa, config, .rewrite)) orelse return false;
+    if (!try rewrite.begin(ssh_dir, config_name)) return false;
+    defer rewrite.end();
+    const loaded = (try rewrite.read(gpa)) orelse return false;
     defer gpa.free(loaded.text);
     if (!holdsAny(loaded.text, lines)) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -607,7 +594,7 @@ pub fn uninstallAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: 
     copyWithout(&out.writer, loaded.text, lines) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    try replaceKeeping(ssh_dir, config_name, out.written(), loaded.mode & 0o644);
+    try rewrite.write(out.written(), loaded);
     return true;
 }
 
@@ -654,19 +641,20 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     try ensureRavineConf(gpa, data_dir);
 
     try sys.mkdirPrivate(split.dir);
-    var lock = try takeLock(split.dir);
-    defer lock.release();
+    var rewrite: Rewrite = undefined;
+    if (!try rewrite.begin(split.dir, split.name)) return error.WriteFailed;
+    defer rewrite.end();
 
-    const loaded = try readConfig(gpa, user_ssh_config, .rewrite);
+    const loaded = try rewrite.read(gpa);
     defer if (loaded) |l| gpa.free(l.text);
     const text: []const u8 = if (loaded) |l| l.text else "";
 
     // Check managed computer aliases from `{data}/ssh/config` and `{data}/ssh/remote.conf`
     // against `user_ssh_config` before rewriting, so installing the include never shadows a
     // user's existing `Host` block.
-    const local_loaded = try readConfig(gpa, managed.local.path, .look);
+    const local_loaded = try readConfig(gpa, managed.local.path);
     defer if (local_loaded) |l| gpa.free(l.text);
-    const remote_loaded = try readConfig(gpa, managed.remote.path, .look);
+    const remote_loaded = try readConfig(gpa, managed.remote.path);
     defer if (remote_loaded) |l| gpa.free(l.text);
     var managed_aliases: std.ArrayList([]const u8) = .empty;
     defer managed_aliases.deinit(gpa);
@@ -687,7 +675,7 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     copyWithout(&out.writer, text, &managed.lines()) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    try replaceKeeping(split.dir, split.name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
+    try rewrite.write(out.written(), loaded);
     return true;
 }
 
@@ -717,6 +705,65 @@ fn writeFile(path: [:0]const u8, bytes: []const u8, mode: u32) !void {
 
 fn readAll(path: [:0]const u8) ![]u8 {
     return sys.readFileAlloc(testing.allocator, path, 1 << 16);
+}
+
+/// An allocator that makes the link at `link` lead to `to` at the first memory asked of it.
+const Relink = struct {
+    link: [:0]const u8,
+    to: [:0]const u8,
+    done: bool = false,
+
+    fn allocator(self: *Relink) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Relink = @ptrCast(@alignCast(ctx));
+        if (!self.done) {
+            self.done = true;
+            _ = std.c.unlink(self.link.ptr);
+            _ = std.c.symlink(self.to.ptr, self.link.ptr);
+        }
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, a, n, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, a, n, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
+
+test "settings whose directory is a link are read and written in one directory, whatever the link becomes" {
+    for ([_]bool{ true, false }) |installs| {
+        var td = try testdir.make();
+        defer td.remove();
+        var a_buf: sys.PathBuf = undefined;
+        const a = try sys.pathZ(&a_buf, "{s}/a", .{td.path()});
+        var b_buf: sys.PathBuf = undefined;
+        const b = try sys.pathZ(&b_buf, "{s}/b", .{td.path()});
+        var link_buf: sys.PathBuf = undefined;
+        const link = try sys.pathZ(&link_buf, "{s}/ssh", .{td.path()});
+        for ([_][:0]const u8{ a, b }) |dir| try sys.mkdirPrivate(dir);
+        const held = inc_line ++ "\nHost of-a\n";
+        try testdir.writeFile(a, "config", if (installs) "Host of-a\n" else held);
+        try testdir.writeFile(b, "config", "Host of-b\n");
+        try testing.expectEqual(@as(c_int, 0), std.c.symlink(a.ptr, link.ptr));
+        var relink: Relink = .{ .link = link, .to = b };
+        const changed = if (installs)
+            try install(relink.allocator(), link, "config", inc, &.{})
+        else
+            try uninstall(relink.allocator(), link, "config", inc);
+        try testing.expect(changed and relink.done);
+        var file_buf: sys.PathBuf = undefined;
+        for ([_][:0]const u8{ a, b }, [_][]const u8{ if (installs) held else "Host of-a\n", "Host of-b\n" }) |dir, want| {
+            const got = try readAll(try sys.pathZ(&file_buf, "{s}/config", .{dir}));
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(want, got);
+        }
+    }
 }
 
 test "a Host line that leaves a name out with a negated pattern takes no place of it" {
