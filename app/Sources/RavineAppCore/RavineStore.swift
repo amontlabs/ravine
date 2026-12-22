@@ -293,8 +293,6 @@ public final class RavineStore {
     @ObservationIgnored public internal(set) var host: HostID = .local
     @ObservationIgnored private let baseImagePollInterval: Duration
     @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
-    /// Latest `BaseImageStatus` read off-MainActor (including `.offline`/`.failed` for diagnostics).
-    @ObservationIgnored private var latestBaseImageStatus: BaseImageStatus?
     @ObservationIgnored private var deferringHistoryRebuild = false
     @ObservationIgnored private var deferredHistoryRebuildNeeded = false
     private nonisolated static let baseImageIO = DispatchQueue(label: "dev.ravine.base-image-io", qos: .utility)
@@ -386,15 +384,18 @@ public final class RavineStore {
         let interval = baseImagePollInterval
         baseImagePollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let next: BaseImageStatus? = await withCheckedContinuation { c in
-                    Self.baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dir)) }
-                }
+                let next = await Self.readBaseImageStatus(dir)
                 guard !Task.isCancelled, let self else { return }
-                self.latestBaseImageStatus = next
                 let active = next?.isActive == true ? next : nil
                 if self.baseImageStatus != active { self.baseImageStatus = active }
                 do { try await Task.sleep(for: interval) } catch { return }
             }
+        }
+    }
+
+    private nonisolated static func readBaseImageStatus(_ dataDirectory: String) async -> BaseImageStatus? {
+        await withCheckedContinuation { c in
+            baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dataDirectory)) }
         }
     }
 
@@ -742,7 +743,7 @@ public final class RavineStore {
         historyGeneration += 1; liveEvents = []; liveEventsSkipped = false; historyLacksEvents = false
         recordItemsByComputer = [:]; engineRecordItems = []
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
-        latestBaseImageStatus = nil; activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
+        activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
 
     /// Drops every read under way or asked, of every entry: none of their answers will be
@@ -849,7 +850,6 @@ public final class RavineStore {
         syncBaseImagePolling()
         traceAction("store.action.start", id, kind, key)
         let client = c.client
-        let baseStatusDir = (kind == .setUpComputer) ? dataDirectory : nil
         let call = c.calls.enqueue(.action) { () throws(RavineError) -> ActionAnswer in
             defer { action.discard() }
             // Once the engine has another history than the one the handle opened on, the library
@@ -859,8 +859,7 @@ public final class RavineStore {
             // The engine's event number right after the acceptance, on the same handle: a state
             // at it or later holds what the call did. Nil when it cannot be read.
             let reaching = (try? client.engineStatus())?.eventSeq
-            let baseStatus = baseStatusDir.flatMap { BaseImageStatus.read(dataDirectory: $0) }
-            return ActionAnswer(accepted: accepted, reaching: reaching, baseImageStatus: baseStatus)
+            return ActionAnswer(accepted: accepted, reaching: reaching)
         }
         queued = true
         if let secret, let value = action.secretValue { secretOwners[secret] = (id, value) }
@@ -1006,7 +1005,6 @@ public final class RavineStore {
         let accepted: RavineAcceptedResult
         /// The engine's event number read right after the acceptance; nil when it could not be.
         let reaching: UInt64?
-        let baseImageStatus: BaseImageStatus?
     }
 
     /// The call of action `id`, sent on connection `connection`, returned `answer`.
@@ -1025,7 +1023,6 @@ public final class RavineStore {
         }
         switch answer {
         case .success(let a):
-            if let status = a.baseImageStatus { latestBaseImageStatus = status }
             let accepted = a.accepted
             if let op = accepted.op, !accepted.isUnchanged {
                 actions.move(id, to: .waitingOp(op, accepted: accepted, reaching: a.reaching))
@@ -1160,22 +1157,12 @@ public final class RavineStore {
             toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
         case .failed(let code):
             let fallback = ended.end.text ?? UserText.operationFailed(code)
-            if ended.kind == .setUpComputer, code == .driverFailed {
-                if let diagnostic = latestBaseImageStatus?.failureDiagnostic {
-                    toasts.push(.error, diagnostic)
-                } else if let dir = dataDirectory, !dir.isEmpty, latestBaseImageStatus?.isActive == true {
-                    spawn { [weak self] in
-                        let status: BaseImageStatus? = await withCheckedContinuation { continuation in
-                            Self.baseImageIO.async {
-                                continuation.resume(returning: BaseImageStatus.read(dataDirectory: dir))
-                            }
-                        }
-                        guard let self else { return }
-                        self.latestBaseImageStatus = status
-                        self.toasts.push(.error, status?.failureDiagnostic ?? fallback)
-                    }
-                } else {
-                    toasts.push(.error, fallback)
+            let setsUp = ended.kind == .setUpComputer || ended.kind == .setUpComputerWithCopyIn
+            if setsUp, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
+                // The engine says there why it has no Linux image, before the setup fails for it.
+                spawn { [weak self] in
+                    let status = await Self.readBaseImageStatus(dir)
+                    self?.toasts.push(.error, status?.failureDiagnostic ?? fallback)
                 }
             } else {
                 toasts.push(.error, fallback)
