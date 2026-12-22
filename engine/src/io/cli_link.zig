@@ -36,6 +36,13 @@ pub const State = struct {
         gpa.free(self.link_path);
         if (self.target_path) |t| gpa.free(t);
     }
+
+    /// Takes `target`, the caller's, in place of the target held, with the new status.
+    fn become(self: *State, gpa: std.mem.Allocator, status: Status, target: ?[]u8) void {
+        if (self.target_path) |t| gpa.free(t);
+        self.target_path = target;
+        self.status = status;
+    }
 };
 
 /// Options controlling where `ravine` is looked for and linked.
@@ -79,7 +86,6 @@ const ravine_helpers_suffix = "/Contents/Helpers/ravine";
 const Candidate = struct {
     dir: []const u8,
     on_path: bool,
-    is_fallback: bool,
 };
 
 /// Whether `target` points to `app_ravine_path` or into an absolute
@@ -151,57 +157,41 @@ pub fn install(gpa: std.mem.Allocator, opts: Options) Error!State {
     try validateAppRavinePath(opts.app_ravine_path);
 
     var cur = try state(gpa, opts);
+    errdefer cur.deinit(gpa);
     switch (cur.status) {
         .file_in_way => return cur,
         .linked => {
-            if (cur.target_path) |existing| {
-                if (std.mem.eql(u8, existing, opts.app_ravine_path)) return cur;
-            }
-            defer cur.deinit(gpa);
+            if (std.mem.eql(u8, cur.target_path.?, opts.app_ravine_path)) return cur;
             try atomicRelink(gpa, cur.link_path, opts.app_ravine_path);
-            return .{
-                .status = .linked,
-                .link_path = try gpa.dupe(u8, cur.link_path),
-                .target_path = try gpa.dupe(u8, opts.app_ravine_path),
-                .dir_on_path = cur.dir_on_path,
+        },
+        .absent => {
+            var fallback_buf: sys.PathBuf = undefined;
+            const fallback_dir = try fallbackDir(&fallback_buf, opts.home_dir);
+            if (std.mem.eql(u8, parentDir(cur.link_path), fallback_dir)) try ensureFallbackDir(opts.home_dir);
+
+            var app_buf: sys.PathBuf = undefined;
+            const app_z = try sys.pathZ(&app_buf, "{s}", .{opts.app_ravine_path});
+            var link_buf: sys.PathBuf = undefined;
+            const link_z = try sys.pathZ(&link_buf, "{s}", .{cur.link_path});
+            if (c.symlink(app_z.ptr, link_z.ptr) != 0) switch (c.errno(@as(c_int, -1))) {
+                // Another file appeared meanwhile: it is looked at again, and left as it is.
+                .EXIST => {
+                    const found = try state(gpa, opts);
+                    cur.deinit(gpa);
+                    return found;
+                },
+                .ACCES, .PERM => return error.AccessDenied,
+                .NAMETOOLONG => return error.NameTooLong,
+                else => return error.WriteFailed,
             };
         },
-        .absent => {},
     }
-    defer cur.deinit(gpa);
-
-    const parent = parentDir(cur.link_path);
-    var fallback_buf: sys.PathBuf = undefined;
-    const fallback_dir = try fallbackDir(&fallback_buf, opts.home_dir);
-    if (std.mem.eql(u8, parent, fallback_dir)) {
-        try ensureFallbackDir(opts.home_dir);
-    }
-
-    var app_buf: sys.PathBuf = undefined;
-    const app_z = try sys.pathZ(&app_buf, "{s}", .{opts.app_ravine_path});
-    var link_buf: sys.PathBuf = undefined;
-    const link_z = try sys.pathZ(&link_buf, "{s}", .{cur.link_path});
-
-    if (c.symlink(app_z.ptr, link_z.ptr) != 0) {
-        switch (c.errno(@as(c_int, -1))) {
-            // Another file appeared concurrently: re-inspect without overwriting anything.
-            .EXIST => return state(gpa, opts),
-            .ACCES, .PERM => return error.AccessDenied,
-            .NAMETOOLONG => return error.NameTooLong,
-            else => return error.WriteFailed,
-        }
-    }
-
-    return .{
-        .status = .linked,
-        .link_path = try gpa.dupe(u8, cur.link_path),
-        .target_path = try gpa.dupe(u8, opts.app_ravine_path),
-        .dir_on_path = cur.dir_on_path,
-    };
+    cur.become(gpa, .linked, try gpa.dupe(u8, opts.app_ravine_path));
+    return cur;
 }
 
 /// Removes the `ravine` symlink if and only if it is a symlink pointing to `opts.app_ravine_path`
-/// or ending with `.app/Contents/Helpers/ravine`. Leaves regular files and foreign symlinks intact.
+/// or into a Ravine app bundle (`isRavineTarget`). Leaves regular files and foreign symlinks intact.
 pub fn remove(gpa: std.mem.Allocator, opts: Options) Error!State {
     if (!validHomeDir(opts.home_dir)) return error.InvalidHomeDir;
 
@@ -216,9 +206,7 @@ pub fn remove(gpa: std.mem.Allocator, opts: Options) Error!State {
     const link_z = try sys.pathZ(&link_buf, "{s}", .{cur.link_path});
     const info = sys.stat(link_z) catch |err| switch (err) {
         error.NotFound => {
-            if (cur.target_path) |t| gpa.free(t);
-            cur.target_path = null;
-            cur.status = .absent;
+            cur.become(gpa, .absent, null);
             return cur;
         },
         error.AccessDenied => return error.AccessDenied,
@@ -226,29 +214,18 @@ pub fn remove(gpa: std.mem.Allocator, opts: Options) Error!State {
         error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
     };
     if (info.kind != .symlink) {
-        if (cur.target_path) |t| gpa.free(t);
-        cur.target_path = null;
-        cur.status = .file_in_way;
+        cur.become(gpa, .file_in_way, null);
         return cur;
     }
-    const target = readlinkAlloc(gpa, link_z) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    defer gpa.free(target);
+    const target = try readlinkAlloc(gpa, link_z);
     if (!isRavineTarget(target, opts.app_ravine_path)) {
-        if (cur.target_path) |t| gpa.free(t);
-        cur.target_path = try gpa.dupe(u8, target);
-        cur.status = .file_in_way;
+        cur.become(gpa, .file_in_way, target);
         return cur;
     }
+    gpa.free(target);
 
-    sys.unlink(link_z) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
-    if (cur.target_path) |t| gpa.free(t);
-    cur.target_path = null;
-    cur.status = .absent;
+    try sys.unlink(link_z);
+    cur.become(gpa, .absent, null);
     return cur;
 }
 
@@ -341,7 +318,7 @@ fn collectCandidates(
     // Tier 1: preferred standard dirs present on PATH and writable.
     for (preferred_standard_dirs) |std_dir| {
         if (isInPath(path_env, std_dir) and isWritableDir(std_dir)) {
-            try appendUnique(gpa, list, .{ .dir = std_dir, .on_path = true, .is_fallback = false });
+            try appendUnique(gpa, list, .{ .dir = std_dir, .on_path = true });
         }
     }
 
@@ -354,7 +331,6 @@ fn collectCandidates(
         try appendUnique(gpa, list, .{
             .dir = clean,
             .on_path = true,
-            .is_fallback = std.mem.eql(u8, clean, fallback_dir),
         });
     }
 
@@ -365,7 +341,6 @@ fn collectCandidates(
                 try appendUnique(gpa, list, .{
                     .dir = std_dir,
                     .on_path = isInPath(path_env, std_dir),
-                    .is_fallback = false,
                 });
             }
         }
@@ -375,7 +350,6 @@ fn collectCandidates(
     try appendUnique(gpa, list, .{
         .dir = fallback_dir,
         .on_path = isInPath(path_env, fallback_dir),
-        .is_fallback = true,
     });
 }
 
@@ -721,6 +695,37 @@ test "install refuses to replace a symlink pointing outside Ravine.app and leave
     const on_disk = try readlinkAlloc(gpa, link);
     defer gpa.free(on_disk);
     try testing.expectEqualStrings(foreign, on_disk);
+}
+
+test "a link installed, moved or removed with no memory left frees what it holds once" {
+    const gpa = testing.allocator;
+    var root_buf: sys.PathBuf = undefined;
+    const root = try makeTempDir(&root_buf, "ravine-clilink");
+    defer removeTree(gpa, root);
+    var bin_buf: sys.PathBuf = undefined;
+    const bin = try sys.pathZ(&bin_buf, "{s}/bin", .{root});
+    try mkdirPublic(bin);
+    var app_buf: sys.PathBuf = undefined;
+    const app = try makeFakeAppRavine(root, "Ravine.app", &app_buf);
+    const opts: Options = .{ .app_ravine_path = app, .path_env = bin, .home_dir = root, .include_macos_standard_dirs = false };
+    // The link is absent, then points into another place Ravine was in.
+    for ([_]?[*:0]const u8{ null, "/moved/Ravine.app/Contents/Helpers/ravine" }) |before| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var link_buf: sys.PathBuf = undefined;
+            const link = try sys.pathZ(&link_buf, "{s}/ravine", .{bin});
+            try sys.unlink(link);
+            if (before) |target| try testing.expectEqual(@as(c_int, 0), c.symlink(target, link.ptr));
+            var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+            var made = install(failing.allocator(), opts) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            defer made.deinit(gpa);
+            try testing.expectEqualStrings(app, made.target_path.?);
+            break;
+        }
+    }
 }
 
 test "install atomically relinks when an existing symlink points to a moved Ravine.app" {
