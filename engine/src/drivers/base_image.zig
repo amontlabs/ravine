@@ -165,6 +165,8 @@ pub const PrepRunner = struct {
 };
 
 pub const Config = struct {
+    /// What flushes the prepared disk and puts it and its keys in place.
+    s: *const sys.Sys = &sys.real,
     /// Target path of the prepared base disk (e.g. `{data}/base/disk.raw`).
     base_disk_path: []const u8,
     /// Bundled or configured `ravine-helper` binary.
@@ -518,6 +520,8 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
             const has_marker = storage.diskprep.hasRegularFile(gpa, check_fd, "/etc/cloud/cloud-init.disabled") catch return error.ImageRefused;
             if (!has_marker) return error.ImageRefused;
         }
+        // What the helper wrote of the disk is durable before the disk is given its name.
+        cfg.s.flush(check_fd) catch return error.IoFailed;
     }
 
     // Write pinned `ssh_host_ed25519_key.pub` into `prep.tmp/` and flush.
@@ -535,14 +539,14 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     var base_host_pub_buf: sys.PathBuf = undefined;
     const base_host_pub = sys.pathZ(&base_host_pub_buf, "{s}/ssh_host_ed25519_key.pub", .{base_dir}) catch return error.IoFailed;
 
-    sys.rename(prep_priv, base_priv) catch return error.IoFailed;
-    sys.rename(prep_pub, base_pub) catch return error.IoFailed;
-    sys.rename(prep_host_pub, base_host_pub) catch return error.IoFailed;
-    sys.flushDir(base_dir) catch return error.IoFailed;
+    cfg.s.rename(prep_priv, base_priv) catch return error.IoFailed;
+    cfg.s.rename(prep_pub, base_pub) catch return error.IoFailed;
+    cfg.s.rename(prep_host_pub, base_host_pub) catch return error.IoFailed;
+    cfg.s.flushDir(base_dir) catch return error.IoFailed;
 
     // Atomic commit point (`PublishDisk`): once `disk.raw` lands, matching keys are already durable.
-    sys.rename(prep_disk, disk_path) catch return error.IoFailed;
-    sys.flushDir(base_dir) catch return error.IoFailed;
+    cfg.s.rename(prep_disk, disk_path) catch return error.IoFailed;
+    cfg.s.flushDir(base_dir) catch return error.IoFailed;
 
     // `FinishCleanup`: remove temporary prep artifacts & intermediate rootfs.raw.
     cleanupTransientFiles(gpa, base_dir);
@@ -1272,6 +1276,57 @@ fn sha256Hex(bytes: []const u8) [download.sha256_hex_len]u8 {
     return out;
 }
 
+/// The real machine, with what puts a prepared disk in place written down in order: each file
+/// renamed, by the name it gets, the folder flushed, and the prepared disk flushed.
+const PublishRecorder = struct {
+    dir: [:0]const u8,
+    vtable: sys.Sys.VTable,
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn init(dir: [:0]const u8) PublishRecorder {
+        var vtable = sys.real.vtable.*;
+        vtable.flush = flush;
+        vtable.flushDir = flushDir;
+        vtable.rename = rename;
+        return .{ .dir = dir, .vtable = vtable };
+    }
+
+    fn ops(self: *PublishRecorder) sys.Sys {
+        return .{ .ctx = self, .vtable = &self.vtable };
+    }
+
+    fn steps(self: *const PublishRecorder) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn note(ctx: *anyopaque, step: []const u8) void {
+        const self: *PublishRecorder = @ptrCast(@alignCast(ctx));
+        const line = std.fmt.bufPrint(self.buf[self.len..], "{s}\n", .{step}) catch "";
+        self.len += line.len;
+    }
+
+    fn flush(ctx: *anyopaque, fd: sys.Fd) sys.WriteError!void {
+        const self: *PublishRecorder = @ptrCast(@alignCast(ctx));
+        var buf: sys.PathBuf = undefined;
+        const disk = sys.pathZ(&buf, "{s}/prep.tmp/disk.raw", .{self.dir}) catch return error.WriteFailed;
+        const at = sys.stat(disk) catch return error.WriteFailed;
+        const flushed = sys.fstat(fd) catch return error.WriteFailed;
+        note(ctx, if (flushed.sameFile(at)) "flush the prepared disk" else "flush another file");
+        return sys.flush(fd);
+    }
+
+    fn flushDir(ctx: *anyopaque, path: [:0]const u8) sys.WriteError!void {
+        note(ctx, "flush the folder");
+        return sys.flushDir(path);
+    }
+
+    fn rename(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!void {
+        note(ctx, std.fs.path.basename(to));
+        return sys.rename(from, to);
+    }
+};
+
 test "ensureReady downloads, converts, preps offline, publishes keys before disk, and serializes concurrent callers" {
     const gpa = testing.allocator;
     const ext4_bytes = try makeSyntheticExt4(gpa);
@@ -1308,7 +1363,10 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     }
 
     var fake: FakePrepHelper = .{ .gpa = gpa };
+    var recorder: PublishRecorder = .init(dir);
+    const recorded = recorder.ops();
     const cfg: Config = .{
+        .s = &recorded,
         .base_disk_path = disk_path,
         .helper_bin = "/fake/ravine-helper",
         .kernel_path = "/fake/Image",
@@ -1349,6 +1407,18 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     // Downloaded once, prepped once (`PublishedDiskImmutable`).
     try testing.expectEqual(@as(u32, 1), srv.hits.load(.acquire));
     try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
+
+    // The disk and its keys are durable before the disk has its name, which comes last.
+    try testing.expectEqualStrings(
+        \\flush the prepared disk
+        \\id_ed25519
+        \\id_ed25519.pub
+        \\ssh_host_ed25519_key.pub
+        \\flush the folder
+        \\disk.raw
+        \\flush the folder
+        \\
+    , recorder.steps());
 
     // Verify disk.raw, id_ed25519, user_ca, user_ca.pub, ssh_host_ed25519_key.pub and status.json are all published.
     try testing.expect(nonEmptyRegularFile(disk_path));
