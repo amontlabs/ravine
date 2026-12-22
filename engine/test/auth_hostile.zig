@@ -26,6 +26,7 @@ const socket = io.socket;
 const json = io.json;
 const testing = std.testing;
 const gpa = testing.allocator;
+const accepted = support.accepted;
 
 /// The reply to a call, from a `reply` message.
 fn callReply(msg: *const socket.Message) !api.Reply {
@@ -495,16 +496,6 @@ fn expectNoCanaryInData(data: [:0]const u8) !void {
         std.debug.print("the secret's value is in {s}\n", .{f});
         return error.CanaryFound;
     }
-}
-
-fn accepted(reply: api.Reply) !api.Accepted {
-    return switch (reply) {
-        .accepted => |a| a,
-        .refused => |code| {
-            std.debug.print("refused: {s}\n", .{@tagName(code)});
-            return error.TestUnexpectedResult;
-        },
-    };
 }
 
 test "a secret's value is in no file, snapshot, event, record line or export" {

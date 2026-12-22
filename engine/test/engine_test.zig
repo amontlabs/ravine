@@ -21,6 +21,7 @@ const core = engine.core;
 const sys = io.sys;
 const testing = std.testing;
 const gpa = testing.allocator;
+const accepted = support.accepted;
 
 fn startFails(expected: anyerror, opts: loop.Options) !void {
     if (loop.Engine.start(gpa, opts)) |e| {
@@ -160,16 +161,6 @@ test "W4C-2: an engine whose data directory is moved or removed stops by name, a
         }
     }
     try testing.expectEqual(@as(usize, 0), ran_on);
-}
-
-fn accepted(reply: api.Reply) !api.Accepted {
-    return switch (reply) {
-        .accepted => |a| a,
-        .refused => |code| {
-            std.debug.print("refused: {s}\n", .{@tagName(code)});
-            return error.TestUnexpectedResult;
-        },
-    };
 }
 
 fn stateDigest(e: *const loop.Engine) [32]u8 {

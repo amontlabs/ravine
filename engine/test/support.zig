@@ -414,13 +414,6 @@ pub const FakeEngine = struct {
         while (self.close_requested.load(.acquire)) backoff.wait();
     }
 
-    /// Moves the whole state it answers with to event `seq`.
-    pub fn setSeq(self: *FakeEngine, seq: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.projection.seq = @fromBackingInt(seq);
-    }
-
     fn serve(self: *FakeEngine) void {
         while (!self.stop_requested.load(.acquire)) {
             if (self.close_requested.load(.acquire)) {
@@ -570,10 +563,35 @@ pub const FakeEngine = struct {
     }
 };
 
+/// What the engine accepted; fails, naming the refusal, when it refused.
+pub fn accepted(reply: api.Reply) !api.Accepted {
+    return switch (reply) {
+        .accepted => |a| a,
+        .refused => |code| {
+            std.debug.print("refused: {s}\n", .{@tagName(code)});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+/// Fails, printing both, unless `text` holds `needle`.
+pub fn expectHolds(text: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, text, needle) != null) return;
+    std.debug.print("expected to find\n{s}\nin\n{s}\n", .{ needle, text });
+    return error.TestUnexpectedResult;
+}
+
+/// Fails, printing both, when `text` holds `needle`.
+pub fn expectLacks(text: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, text, needle) == null) return;
+    std.debug.print("expected not to find\n{s}\nin\n{s}\n", .{ needle, text });
+    return error.TestUnexpectedResult;
+}
+
 /// The characters that change how a terminal shows text without being seen: bidi controls,
 /// zero-width and other format characters, line and paragraph separators, and tags. Kept here,
 /// apart from the code that escapes them, so a test holds that code to a list of its own.
-pub fn invisible(cp: u21) bool {
+fn invisible(cp: u21) bool {
     return cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or
         (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or
         (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f);

@@ -41,6 +41,8 @@ const api = engine.api;
 const sys = io.sys;
 const testing = std.testing;
 const gpa = testing.allocator;
+const expectHolds = support.expectHolds;
+const expectLacks = support.expectLacks;
 /// The form's version, `"v"`, as JSON writes it.
 const form_v = std.fmt.comptimePrint("{d}", .{io.json.form_version});
 
@@ -2571,20 +2573,6 @@ fn takeText(st: ravine.RavineStatus, out: *ravine.RavineBuf) ![]u8 {
     try expectOk(st);
     defer _ = lib("ravine_buf_free")(out);
     return gpa.dupe(u8, bufText(out));
-}
-
-fn expectHolds(text: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, text, needle) == null) {
-        std.debug.print("`{s}` is not in: {s}\n", .{ needle, text });
-        return error.TestUnexpectedResult;
-    }
-}
-
-fn expectLacks(text: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, text, needle) != null) {
-        std.debug.print("`{s}` is in: {s}\n", .{ needle, text });
-        return error.TestUnexpectedResult;
-    }
 }
 
 /// Waits until the engine lists `count` pending links.

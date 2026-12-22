@@ -35,6 +35,8 @@ const sys = io.sys;
 const table = command.table;
 const testing = std.testing;
 const gpa = testing.allocator;
+const expectHolds = support.expectHolds;
+const expectLacks = support.expectLacks;
 /// The form's version, `"v"`, as JSON writes it.
 const form_v = std.fmt.comptimePrint("{d}", .{io.json.form_version});
 const Value = std.json.Value;
@@ -202,18 +204,6 @@ fn jsonLinesIn(arena: std.mem.Allocator, text: []const u8, versions: []const i64
         try out.append(arena, v.object);
     }
     return out.toOwnedSlice(arena);
-}
-
-fn expectHolds(text: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, text, needle) != null) return;
-    std.debug.print("expected to find\n{s}\nin\n{s}\n", .{ needle, text });
-    return error.TestUnexpectedResult;
-}
-
-fn expectLacks(text: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, text, needle) == null) return;
-    std.debug.print("expected not to find\n{s}\nin\n{s}\n", .{ needle, text });
-    return error.TestUnexpectedResult;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2827,42 +2817,11 @@ test "reports and gaps, read live, are marked, wrapped and escaped; a damaged re
     e.stop();
 }
 
-/// The characters that change how a terminal shows text without being seen: bidi controls,
-/// zero-width and other format characters, line and paragraph separators, and tags.
-fn invisible(cp: u21) bool {
-    return cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or
-        (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or
-        (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f);
-}
-
-/// Fails unless `out` holds no control character but the newline, no DEL, no C1 control, no
-/// byte that is not UTF-8, and no bidi or invisible format character.
+/// Fails unless a terminal shows every character of `out` as itself (`support.unsafeForTerminal`).
 fn expectTerminalSafe(out: []const u8) !void {
-    var i: usize = 0;
-    while (i < out.len) {
-        const b = out[i];
-        if (b == '\n' or (b >= 0x20 and b < 0x7f)) {
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(b) catch {
-            std.debug.print("a byte that starts no character at {d}: {x}\n", .{ i, b });
-            return error.TestUnexpectedResult;
-        };
-        if (b < 0x80 or i + len > out.len) {
-            std.debug.print("a control at {d}: {x}\n", .{ i, b });
-            return error.TestUnexpectedResult;
-        }
-        const cp = std.unicode.utf8Decode(out[i..][0..len]) catch {
-            std.debug.print("a character that does not decode at {d}\n", .{i});
-            return error.TestUnexpectedResult;
-        };
-        if (cp < 0xa0 or invisible(cp)) {
-            std.debug.print("a control or format character U+{X:0>4} at {d}\n", .{ cp, i });
-            return error.TestUnexpectedResult;
-        }
-        i += len;
-    }
+    const at = support.unsafeForTerminal(out) orelse return;
+    std.debug.print("not safe for a terminal at {d}: {x}\n", .{ at, out[at..@min(out.len, at + 4)] });
+    return error.TestUnexpectedResult;
 }
 
 test "a closed standard input is never the engine's socket, and --value-fd is checked before anything is asked" {
