@@ -456,6 +456,12 @@ pub const Recording = struct {
             try self.recordInput(state, .{ .first = seq, .last = end }, true, wall_ns);
             seq = end + 1;
         }
+        // A line written before the memory ran out is in no input's hands any more. A record the
+        // start could not write again waits for its next line instead: a full disk stops no start.
+        if (self.engine_scope.dirty and !self.engine_scope.doubted) try written(self.engine_scope.commit());
+        for (self.computers.values()) |s| {
+            if (s.dirty and !s.doubted) try written(s.commit());
+        }
     }
 
     /// Writes the events one input put out, at the wall time its slot of the log holds, and
@@ -540,7 +546,9 @@ pub const Recording = struct {
         self.boundOpenFiles();
     }
 
-    /// Closes the files of the scopes written longest ago, past `open_scopes_max`.
+    /// Closes the files of the scopes written longest ago, past `open_scopes_max`. One that still
+    /// has a line to make durable keeps its file: the flush is made on what wrote the line, which
+    /// hears of a write that failed since.
     fn boundOpenFiles(self: *Recording) void {
         var open_files: usize = 0;
         for (self.computers.values()) |s| open_files += @intFromBool(s.fd >= 0);
@@ -548,7 +556,7 @@ pub const Recording = struct {
             var oldest: ?*recorder.Scope = null;
             var oldest_tick: u64 = std.math.maxInt(u64);
             for (self.computers.keys(), self.computers.values()) |c, s| {
-                if (s.fd < 0) continue;
+                if (s.fd < 0 or s.dirty) continue;
                 const t = self.used.get(c) orelse 0;
                 if (t < oldest_tick) {
                     oldest_tick = t;

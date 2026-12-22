@@ -503,7 +503,8 @@ pub const Scope = struct {
     /// A line that says lines are missing (`mend`) stands after the last line of an engine event:
     /// the events before it can be among those missing.
     mended_last: bool = false,
-    /// A start asked to distrust the record (`OpenOptions.distrust`) could not write it again.
+    /// A start asked to distrust the record (`OpenOptions.distrust`) could not write it again, and
+    /// no commit wrote its head since.
     doubted: bool = false,
     /// A fault planted for the loop's simulator, to show it catches it: a failed flush is
     /// forgotten, its lines kept as if the next one covered them. Never set in the engine.
@@ -820,7 +821,7 @@ pub const Scope = struct {
             try ops.flush(fd);
         }
         self.settled = written;
-        self.doubted = distrusts and !written;
+        var doubted = distrusts and !written;
         self.setMark();
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
@@ -840,11 +841,12 @@ pub const Scope = struct {
             self.dirty = true;
             self.commit() catch |err| switch (err) {
                 // The head there is names the same line: the next commit writes it again.
-                error.WriteFailed, error.LineTooLong => self.doubted = true,
+                error.WriteFailed, error.LineTooLong => doubted = true,
                 error.OutOfMemory => return error.OutOfMemory,
             };
             self.closeFd();
         }
+        self.doubted = doubted;
     }
 
     /// Writes the last segment again; false when that failed and left it as it was. When it failed
@@ -1277,6 +1279,7 @@ pub const Scope = struct {
         self.head_file = h;
         self.head_file_unsure = false;
         self.dirty = false;
+        self.doubted = false;
     }
 
     fn flushLines(self: *Scope) error{WriteFailed}!void {
@@ -3209,7 +3212,7 @@ test "the first start after an engine that forgot a failed flush saves the lines
             sim.struck = false;
             sim.fault = fault;
             if (sim.fault) |*f| f.at += sim.calls;
-            const held, const doubted = blk: {
+            const held, const said_doubted = blk: {
                 var scope = for (0..2) |_| {
                     break Scope.openWithSysOptions(gpa, &ops, "/rec/c1", 1, .{ .distrust = distrust }) catch |err| switch (err) {
                         error.WriteFailed, error.ReadFailed => {
@@ -3222,10 +3225,11 @@ test "the first start after an engine that forgot a failed flush saves the lines
                 defer scope.close();
                 struck.* = sim.struck;
                 sim.fault = null;
+                const doubted = scope.doubted;
                 try testing.expectEqual(@as(u64, Writer.lines_total), scope.head().?.seq);
                 try scope.append(t0 + 100, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = Writer.lines_total + 1 });
                 try scope.commit();
-                break :blk .{ scope.head().?.seq, scope.doubted };
+                break :blk .{ scope.head().?.seq, doubted };
             };
             sim.crash();
             sim.restart();
@@ -3233,7 +3237,7 @@ test "the first start after an engine that forgot a failed flush saves the lines
             defer scope.close();
             try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
             const there = scope.head().?.seq == held and !scope.mended_last;
-            return if (doubted and !there) null else there;
+            return if (said_doubted and !there) null else there;
         }
     };
     var saved: u32 = 0;

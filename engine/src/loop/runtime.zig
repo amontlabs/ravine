@@ -1042,6 +1042,52 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
 
+test "once the record is caught up no record of it waits to be made durable" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    const main = try setupMain(&c);
+    failing.fail_index = failing.alloc_index;
+    _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("second"), .network_mode = .limited } } });
+    try testing.expect(c.rt.record_behind);
+    failing.fail_index = std.math.maxInt(usize);
+    // A line of the record of a computer the input was not of, written and not yet flushed.
+    const Nothing = struct {
+        pub fn writeFields(_: @This(), _: *io.json.Stringify) io.json.Error!void {}
+    };
+    const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+    try scope.append(1_800_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, Nothing{});
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    try testing.expect(!c.rt.record_behind and !scope.dirty);
+    const head = (try recorder.readHeadFileWithSys(testing.allocator, &c.ops, scope.dirZ())).?;
+    try testing.expectEqual(scope.head().?.seq, head.seq);
+}
+
+test "a record that has a line to make durable keeps its file open, however many are written after it" {
+    // An engine of fewer computers never has more files open than it may.
+    if (core.limits.computers < recording_mod.open_scopes_max + 2) return;
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    const main = try setupMain(&c);
+    const Nothing = struct {
+        pub fn writeFields(_: @This(), _: *io.json.Stringify) io.json.Error!void {}
+    };
+    const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+    try scope.append(1_800_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, Nothing{});
+    for (0..recording_mod.open_scopes_max + 1) |i| {
+        var name_buf: [16]u8 = undefined;
+        _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "other{d}", .{i})), .network_mode = .limited } } });
+        try c.drive();
+    }
+    try testing.expect(scope.dirty and scope.fd >= 0);
+    try scope.commit();
+    // Nothing waits: it is the one written longest ago.
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = c.rt.state().computers.constSlice()[1].id, .host = try api.Host.init("pypi.org") } } });
+    try testing.expect(scope.fd < 0);
+}
+
 test "lines written once memory came back are at the time of their input, and durable in every record it wrote" {
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
     var c: Caller = undefined;
