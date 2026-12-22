@@ -2480,7 +2480,6 @@ final class FlightRecorderRowView: NSView {
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override var wantsUpdateLayer: Bool { false }
 
     override func setFrameSize(_ newSize: NSSize) {
         let resized = frame.size != newSize
@@ -2586,7 +2585,6 @@ final class FlightRecorderRowView: NSView {
         let bracket: RecorderModel.FoldBracket?
         let foldCount: Int?
         let isFolded: Bool
-        let metricText: String
         let isVerifyBreak: Bool
 
         switch entry {
@@ -2597,14 +2595,12 @@ final class FlightRecorderRowView: NSView {
             bracket = nil
             foldCount = run.count
             isFolded = true
-            metricText = run.aggregatedMetric
             isVerifyBreak = run.containsVerifyBreak(failedFrom: failedFrom, computerId: computerId)
         case .line(let row, let br, _, let fc):
             item = row
             bracket = br
             foldCount = br == .top ? fc : nil
             isFolded = false
-            metricText = WorkbenchFormat.recordMetric(for: row.line)
             isVerifyBreak = row.id.scope == .computer(computerId) && failedFrom == row.id.seq
         }
 
@@ -2625,8 +2621,7 @@ final class FlightRecorderRowView: NSView {
         // 3. 3pt epistemic rail at x = 12pt + 10pt right margin (.rl)
         drawWorkbenchRail(kind: item.kind, isTampered: isTampered, context: context)
 
-        let lines = cached ?? makeCachedLines(
-            item: item, metricText: metricText, foldCount: foldCount, isFolded: isFolded, isVerifyBreak: isVerifyBreak)
+        let lines = cached ?? makeCachedLines(entry: entry, item: item, foldCount: foldCount, isVerifyBreak: isVerifyBreak)
         cached = lines
 
         // 4. 58pt right-aligned seq (x = 25 ..< 83)
@@ -2690,8 +2685,7 @@ final class FlightRecorderRowView: NSView {
 
         // 8. Rich multi-attribute summary CTLine
         let summaryRect = CGRect(x: summaryX, y: 0, width: max(0, summaryRight - summaryX), height: bounds.height)
-        Self.drawAttributed(
-            lines.summary, in: summaryRect, token: lines.summaryEllipsis, truncation: .end, context: context)
+        Self.draw(lines.summary, in: summaryRect, ellipsis: lines.summaryEllipsis, context: context)
 
         if let verifyLine = lines.verifyTag, let rect = verifyTagRect {
             drawInlineTag(verifyLine, in: rect, kind: .fact, verifyFailed: true, context: context)
@@ -2875,12 +2869,16 @@ final class FlightRecorderRowView: NSView {
     }
 
     private func makeCachedLines(
+        entry: RecorderModel.DisplayEntry,
         item: RecorderModel.DisplayRow,
-        metricText: String,
         foldCount: Int?,
-        isFolded: Bool,
         isVerifyBreak: Bool
     ) -> CachedLines {
+        let metricText = if case .folded(let run) = entry {
+            run.aggregatedMetric
+        } else {
+            WorkbenchFormat.recordMetric(for: item.line)
+        }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
             item.row,
             sans: Self.summarySansFont,
@@ -2937,13 +2935,14 @@ final class FlightRecorderRowView: NSView {
 
     private enum HorizontalAlignment { case left, right }
 
+    /// Draws `text` centered on `rect`'s height, in `color` where its attributes name none, cut with `ellipsis` when it is wider.
     private static func draw(
-        _ text: CTLine, in rect: CGRect, color: NSColor, alignment: HorizontalAlignment = .left,
-        token: CTLine? = nil, truncation: CTLineTruncationType = .end, context: CGContext
+        _ text: CTLine, in rect: CGRect, color: NSColor? = nil, alignment: HorizontalAlignment = .left,
+        ellipsis: CTLine? = nil, context: CGContext
     ) {
         guard rect.width > 0 else { return }
-        let drawnLine = if let token, width(text) > rect.width {
-            CTLineCreateTruncatedLine(text, rect.width, truncation, token) ?? text
+        let drawnLine = if let ellipsis, width(text) > rect.width {
+            CTLineCreateTruncatedLine(text, rect.width, .end, ellipsis) ?? text
         } else { text }
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
@@ -2955,27 +2954,7 @@ final class FlightRecorderRowView: NSView {
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
         context.textPosition = .zero
-        context.setFillColor(color.cgColor)
-        CTLineDraw(drawnLine, context)
-        context.restoreGState()
-    }
-
-    private static func drawAttributed(
-        _ text: CTLine, in rect: CGRect, token: CTLine, truncation: CTLineTruncationType = .end, context: CGContext
-    ) {
-        guard rect.width > 0 else { return }
-        let drawnLine = width(text) > rect.width
-            ? (CTLineCreateTruncatedLine(text, rect.width, truncation, token) ?? text)
-            : text
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        CTLineGetTypographicBounds(drawnLine, &ascent, &descent, nil)
-        context.saveGState()
-        context.clip(to: rect)
-        context.translateBy(x: rect.minX, y: (rect.midY + (ascent - descent) / 2).rounded())
-        context.scaleBy(x: 1, y: -1)
-        context.textMatrix = .identity
-        context.textPosition = .zero
+        if let color { context.setFillColor(color.cgColor) }
         CTLineDraw(drawnLine, context)
         context.restoreGState()
     }
