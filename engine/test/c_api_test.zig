@@ -4817,6 +4817,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     const tamper_bin = try sys.pathZ(&tamper_bin_buf, "{s}/tamper-bin", .{root});
     try sys.mkdirPrivate(tamper_bin);
     try io.server_setup.writeFakeSystemd(tamper_bin, root);
+    _ = try writeExecutableFile(tamper_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
     var tamper_tar_buf: sys.PathBuf = undefined;
     _ = try writeExecutableFile(tamper_bin, "tar",
         \\#!/bin/sh

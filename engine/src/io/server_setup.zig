@@ -379,6 +379,15 @@ pub const Reason = enum {
     /// The server has another release than the one seen before the files were sent: nothing was
     /// installed.
     changed_meanwhile,
+    /// Another install or uninstall kept the lock for longer than one is waited for: nothing changed.
+    busy,
+    /// The server has no `flock`, or one that does not work: nothing was installed.
+    no_flock,
+    /// The user's systemd does not answer there: nothing was installed.
+    no_systemd,
+    /// The files are not those of the release they are installed as, or do not run there: nothing was
+    /// installed.
+    wrong_files,
     /// See `InstallOutcome.unfinished`.
     unfinished,
 };
@@ -931,6 +940,14 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  VER="$1"
     \\  DATA_ARG="${2:-}"
     \\  if [ -z "$VER" ]; then stop missing_args; fi
+    \\  # What an install cannot do without is asked for before it makes anything.
+    \\  no_flock() {
+    \\    refuse no_flock "flock, of the package util-linux, is missing on this server or does not work, and only it keeps two installs apart. Nothing was installed. Install it, then run this again."
+    \\  }
+    \\  if ! command -v flock >/dev/null 2>&1; then no_flock; fi
+    \\  if [ -z "$(service show -p ActiveState ravine-engine.service 2>/dev/null)" ]; then
+    \\    refuse no_systemd "systemctl --user does not answer on this server, so Ravine could not start its engine. Nothing was installed. Sign in to the server as this user so that systemctl --user status answers, then run this again."
+    \\  fi
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
     \\  mkdir -p "$LIB" || exit 1
@@ -1040,15 +1057,27 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  chmod 0755 "$STAGE/ravine" "$STAGE/ravine-engine" "$STAGE/ravine-helper" "$STAGE/gvproxy" || { cleanup_stage; exit 1; }
     \\  chmod 0644 "$STAGE/libkrun.so" "$STAGE/vmlinux" || { cleanup_stage; exit 1; }
     \\  chmod 0755 "$STAGE" || { cleanup_stage; exit 1; }
+    \\  # They are the release they are said to be, and run here.
+    \\  SAYS=$(limited "$STAGE/ravine" --version 2>/dev/null | one_line 200)
+    \\  case "$SAYS" in
+    \\    "ravine $VER"|"ravine $VER,"*) ;;
+    \\    "ravine "*)
+    \\      SAYS=${SAYS#ravine }
+    \\      refuse wrong_files "The files sent are those of Ravine ${SAYS%%,*}, not $VER. Nothing was installed."
+    \\      ;;
+    \\    *) refuse wrong_files "The ravine that was sent does not run on this server. Nothing was installed." ;;
+    \\  esac
     \\  step
     \\  # One install at a time from here: one that nobody waits for any more may still be at it. The
     \\  # lock goes with this process.
-    \\  if command -v flock >/dev/null 2>&1; then
-    \\    HELD=0
-    \\    take_lock -w 240 2>/dev/null || HELD=$?
-    \\    if [ "$HELD" -eq 1 ]; then stop "another install or uninstall is still finishing on this server"; fi
-    \\    step
-    \\  fi
+    \\  HELD=0
+    \\  take_lock -w 240 2>/dev/null || HELD=$?
+    \\  case "$HELD" in
+    \\    0) ;;
+    \\    1) refuse busy "Another install or uninstall is still finishing on this server. Nothing was changed. Try again in a few minutes." ;;
+    \\    *) no_flock ;;
+    \\  esac
+    \\  step
     \\  # The files took their time: what the Mac judged is there still, or nothing is installed. A
     \\  # service that tells no release and was stopped then may run now.
     \\  see
@@ -1759,7 +1788,7 @@ const Push = struct {
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
-                .changed_meanwhile => self.reason = reason,
+                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .engine_unknown, .unfinished => {},
             };
@@ -1877,7 +1906,7 @@ const Push = struct {
                         res.detail = try std.fmt.allocPrint(self.gpa, engine_unknown_detail, .{self.opts.version});
                         return res;
                     },
-                    .changed_meanwhile, .unfinished => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .unfinished => {},
                 };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
@@ -3329,6 +3358,7 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
     try testing.expectError(error.NotFound, rig.log("sudo.ran"));
 
     // In-place update to 0.3.0 with custom remote_data_dir: leaves 0.2.0 intact while updating link + unit.
+    try rig.bundleOf("0.3.0");
     var up = try installServer(gpa, .{
         .ssh_target = "me@gpu-box",
         .remote_data_dir = "/srv/ravine",
@@ -3423,6 +3453,42 @@ test "an install another Mac overtook while its files were sent changes nothing"
     }
 }
 
+test "an install refuses before it changes anything" {
+    const gpa = testing.allocator;
+    for ([_]struct { without: enum { flock, lock, systemd, release, program }, reason: Reason, says: []const u8 }{
+        .{ .without = .flock, .reason = .no_flock, .says = "flock, of the package util-linux, is missing on this server or does not work" },
+        .{ .without = .lock, .reason = .busy, .says = "Another install or uninstall is still finishing on this server. Nothing was changed. Try again in a few minutes." },
+        .{ .without = .systemd, .reason = .no_systemd, .says = "systemctl --user does not answer on this server" },
+        .{ .without = .release, .reason = .wrong_files, .says = "The files sent are those of Ravine 0.1.0, not 0.2.0. Nothing was installed." },
+        .{ .without = .program, .reason = .wrong_files, .says = "The ravine that was sent does not run on this server. Nothing was installed." },
+    }) |row| {
+        errdefer std.debug.print("without: {t}\n", .{row.without});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        switch (row.without) {
+            // A Linux has its own, so there it is one that does not work.
+            .flock => if (sys.is_darwin) {
+                var buf: sys.PathBuf = undefined;
+                try sys.unlink(try sys.pathZ(&buf, "{s}/flock", .{rig.bin}));
+            } else try rig.program("flock", "exit 66\n", .{}),
+            .lock => try rig.program("flock", "exit 1\n", .{}),
+            .systemd => try rig.onSystemctl("exit 1\n"),
+            .release => try rig.bundleOf("0.1.0"),
+            .program => try testdir.writeFile(rig.bundle, "ravine", "#!/no/such/program\n"),
+        }
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(row.reason, res.reason.?);
+        try testing.expect(std.mem.startsWith(u8, res.detail.?, row.says));
+        for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
+        const systemctl = rig.log("systemctl.log") catch continue;
+        defer gpa.free(systemctl);
+        for ([_][]const u8{ "daemon-reload", "enable", "restart" }) |word| try testing.expect(std.mem.indexOf(u8, systemctl, word) == null);
+    }
+}
+
 test "installServer: tampered transfer corrupting 1 byte of ravine-helper fails SHA-256 before chmod +x and installs nothing" {
     const gpa = testing.allocator;
     var rig: Rig = undefined;
@@ -3467,7 +3533,7 @@ test "installServer: failed service start returns service_start_failed with jour
     try rig.make();
     defer rig.remove();
     // The service is started, and is not active.
-    try rig.program("systemctl", "for arg in \"$@\"; do\n  if [ \"$arg\" = is-active ]; then exit 3; fi\ndone\n", .{});
+    try rig.onSystemctl("if [ \"$2\" = is-active ]; then exit 3; fi\n");
     var res = try rig.install(gpa);
     defer res.deinit(gpa);
     try testing.expectEqual(InstallOutcome.service_start_failed, res.outcome);

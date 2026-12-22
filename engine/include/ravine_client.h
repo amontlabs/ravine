@@ -631,6 +631,8 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * already. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
  * it: "newer_installed" ("found_version" is that release), "engine_unknown" (an engine runs and tells
  * no release), "changed_meanwhile" (the server has another release than before the files were sent),
+ * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
+ * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
  * "unfinished" (the install may still be going on there; "outcome" is "failed"). */
 typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
 RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);

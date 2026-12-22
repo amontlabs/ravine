@@ -542,7 +542,7 @@ fn runInstall(
 fn exitOf(reason: ?server_setup.Reason) Exit {
     return switch (reason orelse return .failed) {
         .newer_installed, .engine_unknown => .refused,
-        .changed_meanwhile, .unfinished => .failed,
+        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .unfinished => .failed,
     };
 }
 
