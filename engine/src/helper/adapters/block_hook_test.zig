@@ -856,7 +856,8 @@ test "a checkpoint given up while it waits for a change that goes through leaves
 }
 
 /// The folder's calls passed on for the random histories: a moment is asked for at a flush drawn
-/// beforehand, and the disk is kept as each moment found it.
+/// beforehand, and later the hook's turn, as a fork asks for it; the disk is kept as each moment
+/// found it, and what was copied as each was asked for and came in.
 const Drawn = struct {
     r: *Rig,
     under: sio.StorageIo,
@@ -865,6 +866,11 @@ const Drawn = struct {
     thread: ?std.Thread = null,
     /// The flush of the change under way at which the moment is asked for; null for none.
     ask_at: ?u64 = null,
+    /// The flush at which the turn is asked for, in a later batch than the moment's.
+    turn_at: ?u64 = null,
+    turn_thread: ?std.Thread = null,
+    asked_copies: [2]u64 = undefined,
+    let_in_copies: [2]u64 = undefined,
     flushes: u64 = 0,
     snaps: std.ArrayList([]u8) = .empty,
     half: bool = false,
@@ -886,10 +892,23 @@ const Drawn = struct {
         d.snaps.deinit(gpa);
     }
 
+    fn turn(d: *Drawn) void {
+        d.r.hook.enter();
+        defer d.r.hook.leave();
+        d.let_in_copies[1] = d.r.store.copies;
+    }
+
     fn fullsync(ptr: *anyopaque, handle: sio.Handle) sio.Error!void {
         const d = current orelse return error.Failed;
+        if (d.turn_at == d.flushes) {
+            d.turn_at = null;
+            d.asked_copies[1] = d.r.store.copies;
+            d.turn_thread = std.Thread.spawn(.{}, turn, .{d}) catch return error.Failed;
+            d.r.awaitCallers(1) catch return error.Failed;
+        }
         if (d.ask_at == d.flushes) {
             d.ask_at = null;
+            d.asked_copies[0] = d.r.store.copies;
             d.thread = std.Thread.spawn(.{}, Asker.run, .{&d.asker}) catch return error.Failed;
             d.r.awaitCallers(1) catch return error.Failed;
         }
@@ -901,6 +920,7 @@ const Drawn = struct {
         const d = current orelse return error.Failed;
         if (std.mem.endsWith(u8, name, ".data")) {
             d.half = d.half or d.r.hook.in_flight;
+            d.let_in_copies[0] = d.r.store.copies;
             const snap = gpa.dupe(u8, d.r.disk()) catch return error.Failed;
             d.snaps.append(gpa, snap) catch return error.Failed;
         }
@@ -913,6 +933,7 @@ test "random changes of any length, moments asked for in the middle of their cop
     var longest_run: u64 = 0;
     var made: usize = 0;
     var faults: usize = 0;
+    var turns: usize = 0;
     for (0..40) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         const rand = prng.random();
@@ -933,6 +954,8 @@ test "random changes of any length, moments asked for in the middle of their cop
             d.asker = .{ .hook = &r.hook, .id = d.snaps.items.len + 1 };
             const open_before = d.snaps.items.len;
             d.ask_at = if (rand.boolean()) rand.uintLessThan(u64, 14) else null;
+            d.turn_thread = null;
+            d.turn_at = if (rand.boolean()) (if (d.ask_at) |a| a + 2 else 0) + rand.uintLessThan(u64, 14) else null;
             const full = open_before > 0 and rand.uintLessThan(u8, 6) == 0;
             if (full) r.sim.fault = .{ .at = r.fullsyncs() + 1 + rand.uintLessThan(u64, 4), .op = .fullsync, .effect = .no_space };
             if (r.before(kind, offset, len) == .fail) {
@@ -949,7 +972,17 @@ test "random changes of any length, moments asked for in the middle of their cop
                 try r.done(kind, offset, len, true);
             }
             r.sim.fault = null;
-            if (d.thread) |t| t.join();
+            // Each came in after the batch under way when it was asked for, a copy that started
+            // over for the moment being copied in steps as the first was.
+            if (d.thread) |t| {
+                t.join();
+                try testing.expectEqual(d.asked_copies[0], d.let_in_copies[0]);
+            }
+            if (d.turn_thread) |t| {
+                t.join();
+                try testing.expectEqual(d.asked_copies[1], d.let_in_copies[1]);
+                turns += @intFromBool(d.thread != null);
+            }
             // No copy to make, and so no flush at which to ask: a moment between two changes.
             if (d.thread == null and rand.boolean()) try r.hook.takeMoment(d.snaps.items.len + 1);
             if (d.snaps.items.len > open_before + 1) made += 1;
@@ -974,7 +1007,7 @@ test "random changes of any length, moments asked for in the middle of their cop
         }
     }
     // The histories met what they are for.
-    try testing.expect(longest_run > 4 * delta.batch_max and made > 100 and faults > 5);
+    try testing.expect(longest_run > 4 * delta.batch_max and made > 100 and faults > 5 and turns > 10);
 }
 
 test "a computer that goes on is not paused for the fault it was resumed from, and is for the next one" {
