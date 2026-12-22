@@ -1186,7 +1186,7 @@ fn parseAlone(args: []const []const u8) ?Request {
     // Asked for help, the command gives it all the same.
     if (lead.problem) |problem| switch (req.what) {
         .help => {},
-        else => req.what = .{ .usage = .{ .scope = .{}, .problem = problem } },
+        .run, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => req.what = .{ .usage = .{ .scope = .{}, .problem = problem } },
     };
     // A program that asked for JSON reads JSON when it is told that there is none.
     for (words) |word| {

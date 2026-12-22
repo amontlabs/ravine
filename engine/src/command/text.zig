@@ -435,6 +435,20 @@ pub const Machine = struct {
         const name = self.server orelse return w.writeAll("your Mac");
         try w.print("the server {s}", .{name});
     }
+
+    /// What a command given to be run is written with, after its words, to reach this machine's
+    /// engine.
+    pub fn flag(self: Machine) Flag {
+        return .{ .server = self.server };
+    }
+
+    pub const Flag = struct {
+        server: ?[]const u8,
+
+        pub fn format(self: Flag, w: *Writer) Error!void {
+            if (self.server) |name| try w.print(" --server {s}", .{name});
+        }
+    };
 };
 
 /// What the engine accepted of a call, as a sentence.
@@ -446,7 +460,7 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted, on: Machine) Error!void
             try writeEscaped(w, x.id.slice());
             try w.writeAll(": Ravine no longer keeps it.\n");
         },
-        .op => |op| try w.print("Started operation {d}. ravine engine follow shows when it ends.\n", .{@backingInt(op)}),
+        .op => |op| try w.print("Started operation {d}. ravine engine follow{f} shows when it ends.\n", .{ @backingInt(op), on.flag() }),
         .computer => |x| try w.print("Started operation {d}: computer {d} is being made.\n", .{ @backingInt(x.op), @backingInt(x.computer) }),
         .secret => |*x| {
             try w.print("Added secret {d}, ", .{@backingInt(x.secret)});
@@ -748,8 +762,9 @@ fn writeFactSection(w: *Writer, r: *const api.Receipt, gaps: bool, width: usize)
 /// Writes a receipt: what it spans, then its facts, which Ravine saw from outside the computer,
 /// and apart from them its gaps, what the record is missing, every row at most `width` columns.
 /// When the receipt lists only part of its facts, a note after both says how many it does not
-/// list, and the command that exports them all, the receipt named as `target` names it.
-pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.ReceiptGet, width: usize) Error!void {
+/// list, and the command that exports them all, the receipt named as `target` names it and the
+/// machine as `on`.
+pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.ReceiptGet, width: usize, on: Machine) Error!void {
     const s = &r.summary;
     try w.print("Receipt {d} of computer {d}, ", .{ @backingInt(s.id), @backingInt(s.computer) });
     if (s.from) |from| try w.print("from checkpoint {d}", .{@backingInt(from)}) else try w.writeAll("from the start");
@@ -771,8 +786,8 @@ pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.Receip
         omitted, if (omitted == 1) "fact" else "facts", listed, listed + omitted,
     });
     switch (target.*) {
-        .by_id => |id| try w.print("  ravine receipts export {d}\n", .{@backingInt(id)}),
-        .between => |b| try w.print("  ravine receipts export --computer {d} --from {d} --to {d}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to) }),
+        .by_id => |id| try w.print("  ravine receipts export {d}{f}\n", .{ @backingInt(id), on.flag() }),
+        .between => |b| try w.print("  ravine receipts export --computer {d} --from {d} --to {d}{f}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to), on.flag() }),
     }
 }
 
@@ -1212,7 +1227,7 @@ test "a receipt keeps its facts and its gaps apart" {
         .{ .kind = .host_reached, .text = try api.FactText.init("pypi.org") },
         .{ .kind = .gap, .text = try api.FactText.init("the probe was down") },
     }, 0);
-    const out = try render(writeReceipt, .{ &r, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &r, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     const facts = sectionOf(out, "Facts, which Ravine saw from outside the computer:");
     const gaps = sectionOf(out, "Gaps, what the record is missing:");
@@ -1225,7 +1240,7 @@ test "a receipt keeps its facts and its gaps apart" {
     try testing.expect(std.mem.indexOf(u8, out, "unverified") == null);
 
     const empty = try receiptOf(&.{}, 0);
-    const none = try render(writeReceipt, .{ &empty, &by_id, 100 });
+    const none = try render(writeReceipt, .{ &empty, &by_id, 100, Machine{} });
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, none, "  none\n"));
 }
@@ -1233,7 +1248,7 @@ test "a receipt keeps its facts and its gaps apart" {
 test "the facts a receipt does not list are said apart from its gaps, with the export that holds them" {
     const many = try receiptOf(&.{.{ .kind = .host_reached, .text = try api.FactText.init("pypi.org") }}, 147);
     const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(7) };
-    const out = try render(writeReceipt, .{ &many, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &many, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     // A section with nothing listed says so of those listed, never that there are none.
     try testing.expect(std.mem.indexOf(u8, sectionOf(out, "Gaps, what the record is missing:"), "  none among those listed\n") != null);
@@ -1247,7 +1262,7 @@ test "the facts a receipt does not list are said apart from its gaps, with the e
     // One more fact, of a receipt named as a span: the export is named as the span too.
     const one = try receiptOf(&.{}, 1);
     const span: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(4), .to = @fromBackingInt(9) } };
-    const out_one = try render(writeReceipt, .{ &one, &span, 100 });
+    const out_one = try render(writeReceipt, .{ &one, &span, 100, Machine{} });
     defer testing.allocator.free(out_one);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out_one, "  none among those listed\n"));
     try testing.expect(std.mem.endsWith(u8, out_one,
@@ -1262,7 +1277,7 @@ test "a gap whose text reads as a note of facts not shown is a gap, and only the
     // The sentence the engine once ended a receipt with, now written by anyone as a gap.
     const r = try receiptOf(&.{.{ .kind = .gap, .text = try api.FactText.init("3 more facts: export the receipt to read them all") }}, 0);
     const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(2) };
-    const out = try render(writeReceipt, .{ &r, &by_id, 100 });
+    const out = try render(writeReceipt, .{ &r, &by_id, 100, Machine{} });
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, sectionOf(out, "Gaps, what the record is missing:"), "3 more facts: export the receipt to read them all") != null);
     try testing.expect(std.mem.indexOf(u8, out, "Not shown") == null);

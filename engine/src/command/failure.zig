@@ -9,6 +9,7 @@ const extensions = @import("extensions");
 const printable = @import("io").printable;
 const parse = @import("parse.zig");
 const table = @import("table.zig");
+const text = @import("text.zig");
 
 const api = engine.api;
 const Exit = table.Exit;
@@ -209,6 +210,17 @@ pub const RecipeFailure = enum {
     }
 };
 
+/// Whether what a registered server's own `ravine` said of a setup from a recipe came before `f`.
+pub fn saidOnServer(f: Failure) bool {
+    return switch (f) {
+        .recipe => |r| switch (r) {
+            .recipe_host_setup_refused, .recipe_host_setup_failed => true,
+            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved => false,
+        },
+        .refused, .in_the_way, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .usage, .secret_value_empty, .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on, .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed, .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => false,
+    };
+}
+
 /// The failure an import's line tells, when it tells one.
 pub fn importCode(line: *const api.FilesImported) api.ErrorCode {
     return switch (line.outcome) {
@@ -338,25 +350,26 @@ fn words(comptime own: std.enums.EnumFieldStruct(api.ErrorCode, ?[]const u8, @as
     return .initDefault(@as(?[]const u8, null), own);
 }
 
-const no_such_checkpoint = "The computer has no checkpoint of this id. ravine checkpoints list prints those it has.";
+const no_such_checkpoint = "The computer has no checkpoint of this id. ravine checkpoints list{server} prints those it has.";
 const not_taken = "The engine does not take this call as it is. ";
 const might_show_a_secret = "The engine does not print this: it might show a secret's value.";
 
 /// What a code several calls share means for some of them, and what to do next: each is true of
 /// every cause the engine has to refuse that call with that code. A cause its state can show is
-/// `InTheWay`'s to name. The engine also refuses a text that holds a secret's value, which is
+/// `InTheWay`'s to name. `{server}` stands after each command given, for the flag that names the
+/// server the call went to (`writeRefusal`). The engine also refuses a text that holds a secret's value, which is
 /// never said nor hinted at: it would tell whoever asks that a guess is right.
 const own_words: std.EnumArray(table.Action, Words) = blk: {
     @setEvalBranchQuota(100_000);
     break :blk .initDefault(words(.{}), .{
         .network_answer_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks, and answer it with the line and the revision printed there.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks{server}, and answer it with the line and the revision printed there.",
             .invalid_input = "This answer adds a rule, and one of the computer's rules decides the request already: allow it once, or deny it.",
-            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks shows which.",
+            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks{server} shows which.",
         }),
         .network_dismiss_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks.",
-            .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks{server}.",
+            .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask{server}.",
         }),
         .links_approve = words(.{
             .expired = "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
@@ -411,10 +424,17 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
     });
 };
 
-/// What a refusal of the engine means for the call it refused, in a sentence: the call's own
-/// words, or `aboutCode` for a call whose refusal says no more than the code.
-pub fn aboutRefusal(code: api.ErrorCode, action: table.Action) []const u8 {
-    return own_words.getPtrConst(action).get(code) orelse aboutCode(code);
+/// Writes what a refusal of the engine of `on` means for the call it refused, in a sentence: the
+/// call's own words, or `aboutCode` for a call whose refusal says no more than the code. Each
+/// command the words give is one for that engine.
+pub fn writeRefusal(w: *std.Io.Writer, code: api.ErrorCode, action: table.Action, on: text.Machine) std.Io.Writer.Error!void {
+    const own = own_words.getPtrConst(action).get(code) orelse return w.writeAll(aboutCode(code));
+    var parts = std.mem.splitSequence(u8, own, "{server}");
+    try w.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try w.print("{f}", .{on.flag()});
+        try w.writeAll(part);
+    }
 }
 
 /// Whether the engine refused the call's input beside what it holds: `InTheWay` may say what.

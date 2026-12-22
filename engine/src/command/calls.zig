@@ -120,6 +120,11 @@ const Session = struct {
     reader: ?*ReadClient = null,
     caller: ?*Client = null,
 
+    /// The machine whose engine the session is with.
+    fn machine(self: *const Session) text.Machine {
+        return .{ .server = self.host };
+    }
+
     /// How the session's clients connect.
     fn options(self: *const Session) client_mod.Options {
         return optionsFor(self.world, self.host != null);
@@ -969,7 +974,7 @@ fn unsent(cl: *Client, c: *const api.MutationCall) ?Failure {
 }
 
 fn showAccepted(s: *Session, a: *const api.Accepted) RunError!void {
-    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a, .{ .server = s.host });
+    if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a, s.machine());
 }
 
 /// A mutating call whose answer is all there is to print.
@@ -1238,11 +1243,14 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
             };
             // The install shows the grants and their digest before it changes anything
             // (`import-then-install`): the line names no digest, so they are seen first.
-            inline for (.{ "Imported ", ". It changes no computer until you install it. See what it grants, then install it:\n  ravine extensions inspect ", "\n  ravine extensions install <computer> " }) |before| {
-                try s.world.out.writeAll(before);
+            try s.world.out.writeAll("Imported ");
+            try text.writeEscaped(s.world.out, x.id.slice());
+            try s.world.out.writeAll(". It changes no computer until you install it. See what it grants, then install it:\n");
+            for ([_][]const u8{ "inspect", "install <computer>" }) |words| {
+                try s.world.out.print("  ravine extensions {s} ", .{words});
                 try text.writeEscaped(s.world.out, x.id.slice());
+                try s.world.out.print("{f}\n", .{s.machine().flag()});
             }
-            try s.world.out.writeAll("\n");
         },
     }
     return null;
@@ -1467,7 +1475,7 @@ fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
         try out.print("{s}\n", .{table.specOf(action).empty});
         return null;
     }
-    for (list.rows.constSlice()) |*row| try text.writePort(out, row, .{ .server = s.host });
+    for (list.rows.constSlice()) |*row| try text.writePort(out, row, s.machine());
     for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
     for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
     return null;
@@ -1640,7 +1648,7 @@ fn receiptsGet(s: *Session, p: *const Parsed) RunError!?Failure {
         .ok => |v| v,
         .refused => |code| return .{ .refused = code },
     };
-    if (s.json) try jsonl.line(s.world.out, api.Receipt, v) else try text.writeReceipt(s.world.out, v, &target, s.world.width);
+    if (s.json) try jsonl.line(s.world.out, api.Receipt, v) else try text.writeReceipt(s.world.out, v, &target, s.world.width, s.machine());
     return null;
 }
 
@@ -1910,6 +1918,14 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     return importAndWait(s, &c);
 }
 
+/// What is added to what a server's own `ravine` said, given the server's name and its flag.
+pub const said_on_server = "The server {s} said this: a ravine command it gives is run here with{f}.";
+
+/// The flag that names `server`, as `said_on_server` takes it.
+pub fn flagOf(server: []const u8) text.Machine.Flag {
+    return .{ .server = server };
+}
+
 /// `computers setup --recipe` (`made-from-a-recipe`, `recipe-names-its-needs`): a computer made
 /// from a registered recipe, on this machine or on the registered host the command line names.
 ///
@@ -1930,7 +1946,19 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const world = s.world;
     const gpa = world.gpa;
     if (!recipes.store.validName(recipe_name)) return .{ .recipe = .invalid_recipe_name };
-    if (s.host) |host| return try recipe.setupOnHost(world, s.data, host, name.slice(), @tagName(mode), recipe_name, s.json);
+    if (s.host) |host| {
+        const failed = try recipe.setupOnHost(world, s.data, host, name.slice(), @tagName(mode), recipe_name, s.json);
+        // The server's own `ravine` made the computer, or said why not: it knows no name of the
+        // server to put in the commands it gives.
+        if (if (failed) |f| failure.saidOnServer(f) else true) {
+            var buf: [256]u8 = undefined;
+            const note = std.fmt.bufPrint(&buf, said_on_server, .{ host, flagOf(host) }) catch |err| switch (err) {
+                error.NoSpaceLeft => return failed,
+            };
+            if (s.json) try jsonl.noticeLine(world.err, "said_on_server", note) else try world.err.print("{s}\n", .{note});
+        }
+        return failed;
+    }
 
     // A name the engine would refuse is refused before the recipe is built, by the name the
     // engine gives it. It is asked with a read, which opens no session: a build may take long.
@@ -2298,10 +2326,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     for (hosts.constSlice()) |*h| {
         if (now_limited and !listed(&now.hosts, h)) {
-            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}{f}`.", .{ id, h.slice(), id, h.slice(), s.machine().flag() });
         }
         if (!listed(&now.read_hosts, h)) {
-            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}{f}`.", .{ id, h.slice(), id, h.slice(), s.machine().flag() });
         }
     }
     return null;

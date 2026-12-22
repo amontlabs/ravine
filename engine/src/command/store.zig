@@ -234,11 +234,25 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
         }, .engine_unreachable);
     };
     if (!wrote) return @backingInt(Exit.failed);
+    // The server's own `ravine` knows no name of it to put in the commands it gives.
+    switch (ended) {
+        .exited => |code| switch (args.what) {
+            .status => if (code == 0) say(world, calls.said_on_server ++ "\n", .{ name, calls.flagOf(name) }),
+            .grow => if (code == 1) say(world, "The server {s} said this: a command it gives is run there.\n", .{name}),
+        },
+        .signalled, .gone => {},
+    }
     return switch (ended) {
         // ssh's own failure, 255, is a host that did not answer.
         .exited => |code| if (code == 255) fail(world, "the host does not answer over ssh.", .engine_unreachable) else code,
         .signalled, .gone => fail(world, "the store's command was stopped before it ended.", .failed),
     };
+}
+
+/// Says on standard error what is no failure: that it cannot be written changes nothing.
+fn say(world: *const World, comptime fmt: []const u8, args: anytype) void {
+    world.err.print(fmt, args) catch return;
+    world.err.flush() catch return;
 }
 
 /// Says `message` on standard error, and gives the exit code.
@@ -440,7 +454,14 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 3 });
     try reg.save(testing.allocator, data);
     var ssh_buf: sys.PathBuf = undefined;
-    const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\nexit 0", &ssh_buf);
+    const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\ncase \"$*\" in *' grow 81 '*) exit 1;; esac\nexit 0", &ssh_buf);
+    {
+        // The commands of a refused growth are root's, on the server.
+        const ran = try runStore(data, .{ .what = .{ .grow = 81 }, .host = "devbox" }, fake);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 1), ran.code);
+        try testing.expectEqualStrings("The server devbox said this: a command it gives is run there.\n", ran.err);
+    }
     {
         const ran = try runStore(data, .{ .what = .{ .grow = 80 }, .host = "devbox" }, fake);
         defer ran.deinit();
@@ -452,6 +473,7 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
         try testing.expectEqualStrings("me@custom: /opt/ravine/bin/ravine store status --data /srv/ravine\n", ran.out);
+        try testing.expectEqualStrings("The server custom said this: a ravine command it gives is run here with --server custom.\n", ran.err);
     }
     {
         // A host ssh does not reach: said so, with the exit of a host that does not answer.

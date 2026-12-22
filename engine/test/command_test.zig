@@ -5046,6 +5046,118 @@ test "a port opened on a registered server is said to be there, by its name, and
     try fleet.stop();
 }
 
+/// Holds each command `said` gives, `ravine <group> <action>` and its words up to the end of
+/// them, to naming the server `devbox`; returns how many it gives.
+fn commandsForServer(said: []const u8) !usize {
+    var given: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, said, at, "ravine ")) |start| {
+        at = start + "ravine ".len;
+        var words = std.mem.tokenizeAny(u8, said[at..], " \n`.,:;");
+        const group = words.next() orelse continue;
+        const name = words.next() orelse continue;
+        const known = for (std.enums.values(table.Action)) |a| {
+            if (std.mem.eql(u8, group, @tagName(table.groupOf(a))) and command.parse.sameName(name, table.nameOf(a))) break true;
+        } else false;
+        if (!known) continue;
+        given += 1;
+        var end = said.len;
+        for ([_][]const u8{ "\n", "`", ". ", ", ", ": ", "; " }) |stop| end = @min(end, std.mem.indexOfPos(u8, said, at, stop) orelse said.len);
+        if (std.mem.indexOf(u8, said[start..end], " --server devbox") != null) continue;
+        std.debug.print("names no server: {s}\n", .{said[start..end]});
+        return error.TestUnexpectedResult;
+    }
+    return given;
+}
+
+test "every command given for a computer of a registered server names that server" {
+    // What a refused call says, for every action and every code.
+    var refusals: usize = 0;
+    for (std.enums.values(table.Action)) |action| for (std.enums.values(api.ErrorCode)) |code| {
+        for ([_]?[]const u8{ "devbox", null }) |server| {
+            var buf: [2048]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try command.failure.writeRefusal(&w, code, action, .{ .server = server });
+            try expectLacks(w.buffered(), "{");
+            if (server == null) try expectLacks(w.buffered(), "--server") else refusals += try commandsForServer(w.buffered());
+        }
+    };
+    try testing.expect(refusals > 0);
+    // What an accepted call says.
+    var accepted_commands: usize = 0;
+    inline for (@typeInfo(api.Accepted).@"union".field_names, 0..) |_, i| {
+        const accepted = try gpa.create(api.Accepted);
+        defer gpa.destroy(accepted);
+        hostileSample(api.Accepted, accepted, i);
+        var said: std.Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        try command.text.writeAccepted(&said.writer, accepted, .{ .server = "devbox" });
+        accepted_commands += try commandsForServer(said.written());
+    }
+    try testing.expect(accepted_commands > 0);
+    // What a receipt that lists a part of its facts says, however it was asked for.
+    const receipt = try gpa.create(api.Receipt);
+    defer gpa.destroy(receipt);
+    hostileSample(api.Receipt, receipt, 0);
+    receipt.omitted_facts = 7;
+    for ([_]api.ReceiptGet{
+        .{ .by_id = @fromBackingInt(7) },
+        .{ .between = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2) } },
+    }) |target| {
+        var said: std.Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        try command.text.writeReceipt(&said.writer, receipt, &target, 80, .{ .server = "devbox" });
+        try testing.expectEqual(@as(usize, 1), try commandsForServer(said.written()));
+    }
+
+    // On two engines, each with a limited computer 1: the commands an attach on the server gives
+    // change the server's computer, and leave this machine's as it is.
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    for ([_][]const u8{ "here", "api.devbox" }) |name| {
+        (try fleet.ran(&.{ "computers", "setup", name, "limited" }, 0)).deinit();
+        try support.waitIdle(fleet.local.path());
+        try support.waitIdle(fleet.remote.path());
+    }
+    (try fleet.ran(&.{ "computers", "start", "api.devbox" }, 0)).deinit();
+    try support.waitIdle(fleet.remote.path());
+    const added = try runProgram(&.{ "--data", fleet.remote.path(), "secrets", "add", "tok", "--host", "api.example.com", "--value-stdin" }, "cafe-4711-value");
+    defer added.deinit();
+    try added.expectCode(0);
+    try support.waitIdle(fleet.remote.path());
+    const attached = try fleet.ran(&.{ "secrets", "attach", "1", "api.devbox", "TOK" }, 0);
+    defer attached.deinit();
+    try support.waitIdle(fleet.remote.path());
+    try testing.expectEqual(@as(usize, 2), try commandsForServer(attached.err));
+    var parts = std.mem.splitScalar(u8, attached.err, '`');
+    _ = parts.next();
+    while (parts.next()) |said| : (_ = parts.next()) {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(gpa);
+        var it = std.mem.tokenizeScalar(u8, said, ' ');
+        try testing.expectEqualStrings("ravine", it.next().?);
+        while (it.next()) |word| try words.append(gpa, word);
+        (try fleet.ran(words.items, 0)).deinit();
+        try support.waitIdle(fleet.remote.path());
+    }
+    for ([_]struct { []const u8, bool }{ .{ "api.devbox", true }, .{ "here", false } }) |case| {
+        const hosts = try fleet.ran(&.{ "network", "list-hosts", case[0] }, 0);
+        defer hosts.deinit();
+        if (case[1]) try expectHolds(hosts.out, "api.example.com") else try expectLacks(hosts.out, "api.example.com");
+    }
+
+    // What an import says to run next.
+    var file_buf: sys.PathBuf = undefined;
+    try sys.writeFileAtomic(fleet.local.path(), "acme.json", acme_manifest);
+    const imported = try fleet.ran(&.{ "extensions", "import", try fleet.local.sub(&file_buf, "acme.json"), "--server", "devbox" }, 0);
+    defer imported.deinit();
+    try testing.expectEqual(@as(usize, 2), try commandsForServer(imported.out));
+    stopped = true;
+    try fleet.stop();
+}
+
 test "a list of hosts that does not read fails a command that needs it before anything is printed, and one that names this machine is carried out" {
     var tmp = try support.TmpDir.make("hosts-bad");
     defer tmp.remove();
@@ -5786,6 +5898,8 @@ test "computers setup --recipe on a registered host sends the recipe and its loc
     try expectHolds(ran.out, "Found cached recipe disk ");
     try expectHolds(ran.out, "Recipe tools is ready: its disk is kept.\n");
     try expectHolds(ran.out, "Computer 1 is made from recipe tools, and may reach github.com.\n");
+    // The server's own `ravine` knows no name of it: this one says where its commands go.
+    try expectHolds(ran.err, "a ravine command it gives is run here with --server devbox.");
 
     const sessions = try readFile(ssh_dir.path(), "sessions");
     defer gpa.free(sessions);

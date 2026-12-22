@@ -85,7 +85,9 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
         .run => |*parsed| parsed.action,
         .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => null,
     };
-    return finish(world, req.json, action, failed);
+    // What a refusal says to run is for the machine the action went to.
+    const server = if (req.host) |name| (if (std.mem.eql(u8, name, io.hosts.local_name)) null else name) else null;
+    return finish(world, req.json, action, .{ .server = server }, failed);
 }
 
 /// Carries out a command line read: null when it was done, else its failure. Running out of
@@ -152,7 +154,7 @@ fn writeVersion(w: *Writer, json: bool) Writer.Error!void {
 }
 
 /// Says the failure, if any, and gives the exit code.
-fn finish(world: *const World, json: bool, action: ?table.Action, failed: ?Failure) u8 {
+fn finish(world: *const World, json: bool, action: ?table.Action, on: text.Machine, failed: ?Failure) u8 {
     const f = failed orelse {
         // What a command that was done still said on standard error, such as what a computer
         // still needs, goes out with it.
@@ -162,18 +164,21 @@ fn finish(world: *const World, json: bool, action: ?table.Action, failed: ?Failu
         };
         return 0;
     };
-    report(world, json, action, f) catch |err| switch (err) {
+    report(world, json, action, on, f) catch |err| switch (err) {
         // Standard error cannot be written: the exit code alone says what happened.
         error.WriteFailed => {},
     };
     return @backingInt(failure.exitOf(f));
 }
 
-/// Says `f`, a failure of `action` when the command line named one.
-fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Error!void {
+/// Says `f`, a failure of `action` when the command line named one, carried out on `on`.
+fn writeMessage(w: *Writer, action: ?table.Action, on: text.Machine, f: *const Failure) Writer.Error!void {
     switch (f.*) {
         .usage => |*u| try help.writeProblem(w, u),
-        .refused => |code| try w.print("The engine refused the call: {s}. {s}", .{ @tagName(code), if (action) |a| failure.aboutRefusal(code, a) else failure.aboutCode(code) }),
+        .refused => |code| {
+            try w.print("The engine refused the call: {s}. ", .{@tagName(code)});
+            if (action) |a| try failure.writeRefusal(w, code, a, on) else try w.writeAll(failure.aboutCode(code));
+        },
         .in_the_way => |*held| {
             try w.print("The engine refused the call: {s}. ", .{failure.nameOf(f.*)});
             try held.write(w);
@@ -200,12 +205,12 @@ fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Err
     }
 }
 
-fn report(world: *const World, json: bool, action: ?table.Action, f: Failure) Writer.Error!void {
+fn report(world: *const World, json: bool, action: ?table.Action, on: text.Machine, f: Failure) Writer.Error!void {
     const w = world.err;
     if (json) {
         var buf: [2048]u8 = undefined;
         var message: Writer = .fixed(&buf);
-        writeMessage(&message, action, &f) catch |err| switch (err) {
+        writeMessage(&message, action, on, &f) catch |err| switch (err) {
             // A message longer than the buffer is cut.
             error.WriteFailed => {},
         };
@@ -213,7 +218,7 @@ fn report(world: *const World, json: bool, action: ?table.Action, f: Failure) Wr
         return w.flush();
     }
     try w.writeAll("ravine: ");
-    try writeMessage(w, action, &f);
+    try writeMessage(w, action, on, &f);
     try w.writeAll("\n");
     switch (f) {
         // A refused input is no wrong command line: no usage is shown.
