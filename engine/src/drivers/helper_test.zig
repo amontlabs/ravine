@@ -4793,6 +4793,22 @@ fn statusAsked(f: *Fake) bool {
     return f.asked(.status_why) >= 1;
 }
 
+/// No effect is under way: what comes after its result was done too.
+fn idle(d: *HelperDriver) bool {
+    d.mutex.lock();
+    defer d.mutex.unlock();
+    for (d.busy) |e| if (e != null) return false;
+    return true;
+}
+
+/// The helper of computer 1 answered its last `status`, and is not to be asked another.
+fn asksNothing(d: *HelperDriver) bool {
+    d.watch_mutex.lock();
+    defer d.watch_mutex.unlock();
+    for (&d.watched) |*w| if (w.used and w.computer == 1) return !w.look and !w.asked;
+    return false;
+}
+
 const resume_1: core.Effect = .{ .resume_computer = .{ .computer = @fromBackingInt(1) } };
 
 test "a computer its helper paused for a full disk is seen paused, with why" {
@@ -4901,6 +4917,36 @@ test "a status older than a resume changes nothing, and is asked again" {
     };
 }
 
+test "a pause that no thread took has the helper asked again, after its result" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    try waitFor(&f, statusAsked);
+    // The engine took a pause of yours, and the disk fills before the driver is handed it: the
+    // engine lets go of what the helper says, since the pause holds the computer.
+    f.pauseForFault("no_space");
+    try waitFor(b.driver, idle);
+    try waitSeen(b.sink, &b.seen, isPaused);
+    try waitFor(b.driver, asksNothing);
+    while (b.sink.take()) |_| {}
+    b.seen = .{};
+    const row = rowOf(.{ .pause_computer = .{ .computer = cid(1) } });
+    const gpa = b.driver.gpa;
+    b.driver.gpa = testing.failing_allocator;
+    b.driver.driver().issue(&row, b.sink);
+    b.driver.gpa = gpa;
+    // The failure puts the row back to running: only a pause seen after it shows it paused.
+    switch (b.sink.take() orelse return error.TestUnexpectedResult) {
+        .driver => |d| try testing.expectEqual(Outcome{ .failed = .failed }, d.outcome),
+        .observation, .said => return error.TestUnexpectedResult,
+    }
+    try waitSeen(b.sink, &b.seen, isPaused);
+}
+
 test "no status is asked while a resume is out, and one is asked once it is answered" {
     var b: Bench = undefined;
     try b.make(.{});
@@ -4926,24 +4972,10 @@ test "no status is asked while a resume is out, and one is asked once it is answ
             }.has;
         }
     };
-    try waitFor(b.driver, struct {
-        fn idle(d: *HelperDriver) bool {
-            d.mutex.lock();
-            defer d.mutex.unlock();
-            for (d.busy) |e| if (e != null) return false;
-            return true;
-        }
-    }.idle);
+    try waitFor(b.driver, idle);
     try f.emit(.{ .port_finished = .{ .port_id = 49 } });
     try waitSeen(b.sink, &b.seen, Port.at(49));
-    try waitFor(b.driver, struct {
-        fn quiet(d: *HelperDriver) bool {
-            d.watch_mutex.lock();
-            defer d.watch_mutex.unlock();
-            for (&d.watched) |*w| if (w.used and w.computer == 1) return !w.look and !w.asked;
-            return false;
-        }
-    }.quiet);
+    try waitFor(b.driver, asksNothing);
     while (b.sink.take()) |_| {}
     b.seen = .{};
     {

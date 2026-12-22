@@ -1071,7 +1071,7 @@ pub const HelperDriver = struct {
     fn notIssued(self: *HelperDriver, sink: *Sink, row: *const EffectRow) void {
         if (narrowingOf(&row.effect)) |n| self.markStale(n);
         const outcome: Outcome = if (isImport(&row.effect)) .gave_up else .{ .failed = .failed };
-        self.completeNow(sink, row, outcome);
+        self.answer(sink, row, outcome, null);
     }
 
     /// Whether `effect` is an import, which runs on the import threads.
@@ -1086,12 +1086,16 @@ pub const HelperDriver = struct {
         };
     }
 
-    fn completeNow(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome) void {
-        sink.complete(row, outcome) catch |err| switch (err) {
+    /// Hands the engine the result of `row`, whoever carried it out or could not. The engine takes no
+    /// pause of a computer an operation holds: what its helper said meanwhile was let go, and it is
+    /// asked again now, after the result.
+    fn answer(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome, summary: ?api.ImportSummary) void {
+        sink.completeWith(row, outcome, summary) catch |err| switch (err) {
             error.Full => {
                 _ = self.dropped.fetchAdd(1, .monotonic);
             },
         };
+        if (heldBy(&row.effect)) |computer| self.lookAt(@backingInt(computer));
     }
 
     fn isBusy(self: *const HelperDriver, id: core.ids.EffectId) bool {
@@ -1342,11 +1346,7 @@ pub const HelperDriver = struct {
         if (turn.holder != null and !self.holderDone(job, came, at.?)) return;
         const outcome = if (turn.holder != null) job.deletion.outcome else came;
         if (outcome) |o| {
-            if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
-                error.Full => {
-                    _ = self.dropped.fetchAdd(1, .monotonic);
-                },
-            };
+            if (self.sink) |s| self.answer(s, &job.row, o, job.summary);
             // A set read before the result carried a generation the engine did not hold yet: it
             // is handed over again after it.
             switch (job.row.effect) {
@@ -1356,9 +1356,6 @@ pub const HelperDriver = struct {
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
                 .answer_ask, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
             }
-            // The engine takes no pause of a computer an operation holds: what the helper said
-            // meanwhile was let go, and it is asked now, after the result.
-            if (heldBy(&job.row.effect)) |computer| self.lookAt(@backingInt(computer));
         }
         self.mutex.lock();
         self.unmarkBusy(job.row.id);
