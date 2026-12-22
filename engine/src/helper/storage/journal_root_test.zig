@@ -124,6 +124,8 @@ const World = struct {
     /// written in place.
     txns: std.ArrayList(Txn) = .empty,
     waits: [blocks]u32 = @splat(0),
+    /// All it gave is in place, and the journal's tail is where it was: the next commit moves it.
+    drained: bool = false,
     /// The versions of blocks seen so far: what root writes again.
     past: std.ArrayList(Write) = .empty,
     queue: std.ArrayList(Write) = .empty,
@@ -361,6 +363,7 @@ const World = struct {
             error.JournalFull => {
                 w.j = was;
                 try w.checkpoint(w.txns.items.len);
+                try w.moveTail();
                 touched.clearRetainingCapacity();
                 try w.j.commit(w.mem.img, w.own.img, some, &touched, gpa);
             },
@@ -374,11 +377,17 @@ const World = struct {
             w.waits[@intCast(b)] = w.j.seq - 1;
             w.kept.of(b).* = w.mem.of(b).*;
         }
-        for (touched.items) |b| try w.put(b, w.own.of(b));
+        // A checkpoint for room names the transaction being committed once none before it waits, whatever
+        // of it landed.
+        const moves: ?usize = if (w.drained) w.rand.uintAtMost(usize, touched.items.len) else null;
+        for (touched.items, 0..) |b, i| {
+            if (moves == i) try w.moveTail();
+            try w.put(b, w.own.of(b));
+        }
+        if (moves == touched.items.len) try w.moveTail();
     }
 
-    /// Writes in place what the `n` oldest transactions gave and no newer one did, and moves the
-    /// tail past them.
+    /// Writes in place what the `n` oldest transactions gave and no newer one did.
     fn checkpoint(w: *World, n: usize) !void {
         if (n == 0) return;
         const last = w.txns.items[n - 1].seq;
@@ -389,6 +398,11 @@ const World = struct {
             try w.put(b, w.own.of(b));
         }
         for (0..n) |_| _ = w.txns.orderedRemove(0);
+    }
+
+    /// The journal's superblock names the oldest transaction that waits, or an empty log.
+    fn moveTail(w: *World) !void {
+        w.drained = false;
         const js = w.own.of(journal);
         w.j.start = if (w.txns.items.len > 0) w.txns.items[0].start else 0;
         std.mem.writeInt(u32, js[0x18..0x1C], if (w.txns.items.len > 0) w.txns.items[0].seq else w.j.seq, .big);
@@ -447,6 +461,7 @@ const World = struct {
         @memcpy(w.kept.img, w.mem.img);
         w.txns.clearRetainingCapacity();
         w.waits = @splat(0);
+        w.drained = false;
         w.j = .{ .seq = end +% @intFromBool(sup.start != 0 and w.rand.boolean()), .head = 1 + w.rand.uintLessThan(u32, journal_len - 1) };
         if (sup.start != 0) {
             const js = w.own.of(journal);
@@ -654,7 +669,12 @@ fn play(seed: u64) !void {
     for (0..60) |_| {
         switch (rand.uintLessThan(u8, 16)) {
             0...5 => try w.commit(),
-            6, 7 => try w.checkpoint(rand.uintAtMost(usize, w.txns.items.len)),
+            6, 7 => {
+                const n = rand.uintAtMost(usize, w.txns.items.len);
+                try w.checkpoint(n);
+                w.drained = n > 0 and w.txns.items.len == 0 and rand.boolean();
+                if (n > 0 and !w.drained) try w.moveTail();
+            },
             8...11 => try w.root(),
             12 => if (rand.uintLessThan(u8, 3) == 0) {
                 if (!try w.reset()) return;
@@ -678,6 +698,7 @@ fn play(seed: u64) !void {
         try w.log(&.{ 4, 5, 6 });
         try w.log(&.{ 7, image.root_block });
         try w.checkpoint(w.txns.items.len);
+        try w.moveTail();
         w.settleAll();
         w.steps(1000);
     }

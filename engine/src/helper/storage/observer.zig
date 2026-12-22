@@ -1314,7 +1314,9 @@ pub const Observer = struct {
         const next = x.seq == self.next.seq or ((empty or x.pos == 0) and x.seq == self.next.seq +% 1);
         if (x.pos == 0) return next and !self.waitsBefore(null);
         if (self.waitsBefore(x.seq)) return false;
-        if (next) return (empty or x.pos == self.next.pos) and !self.startsAt(x);
+        // Of an empty log nobody saw what lies where it starts. The next transaction may be on its way
+        // already, once none before it waits (`jbd2_journal_get_log_tail()`): what landed of it was seen.
+        if (next) return if (empty) !self.startsAt(x) else x.pos == self.next.pos;
         return !seqBefore(x.seq, self.tail.seq) and seqBefore(x.seq, self.next.seq) and self.starts[x.pos] == x.seq;
     }
 
@@ -5562,6 +5564,44 @@ test "a journal superblock written while a transaction is in flight keeps its bl
     r.land(&obs, commit_block);
     try testing.expectEqual(@as(usize, 2), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a journal superblock that names the transaction being committed, some of it landed, is no gap" {
+    // `jbd2_journal_get_log_tail()` gives the committing transaction once no older one waits to be
+    // written in place, and a checkpoint for room calls it while the commit goes on.
+    for (0..4) |landed| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        r.logical[46 * block_size] = 1;
+        try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.write(&obs, 46, r.logical[46 * block_size ..][0..block_size]);
+        const start = j.head;
+        const seq = j.seq;
+        try r.makeFile(11, "a", 40);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        try testing.expectEqual(@as(usize, 4), r.touched.items.len);
+        for (r.touched.items[0..landed]) |b| r.land(&obs, b);
+        var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+        std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
+        std.mem.writeInt(u32, js[0x1C..0x20], start, .big);
+        image.sealJournal(&js);
+        r.write(&obs, image.journal_block, &js);
+        for (r.touched.items[landed..]) |b| r.land(&obs, b);
+        r.touched.clearRetainingCapacity();
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        try testing.expectEqual(@as(usize, 1), r.facts(.create));
+        // What the log gives now is that transaction and no other.
+        try r.makeFile(12, "b", 41);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    }
 }
 
 test "a journal superblock that moves the next sequence of a fresh log is a gap" {

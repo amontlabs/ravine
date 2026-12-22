@@ -83,6 +83,9 @@ const Guest = struct {
     freed: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
     /// Committed and not written in place yet.
     pending: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
+    /// Written in place, with the journal's tail left where it was: the next commit moves it. A start before
+    /// then writes them in place again.
+    drained: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
     /// The names each commit takes away and gives, until the observer has said them.
     said: std.ArrayList(Said) = .empty,
     /// The tree as the last commit left it, a line a name.
@@ -121,6 +124,7 @@ const Guest = struct {
         for (g.tree.keys()) |k| gpa.free(k);
         g.tree.deinit(gpa);
         g.pending.deinit(gpa);
+        g.drained.deinit(gpa);
         g.landing.deinit(gpa);
         g.bytes.deinit(gpa);
         gpa.free(g.disk);
@@ -308,8 +312,10 @@ const Guest = struct {
         if (checkpoint) {
             try g.j.checkpoint(g.committed, scratch, g.pending.keys(), &touched, gpa);
             g.pending.clearRetainingCapacity();
+            g.drained.clearRetainingCapacity();
         } else {
             if (g.dirty.count() == 0) return;
+            const first = g.j;
             // Room for all of it, or none is written.
             if (g.freed.count() > 0) {
                 var list: [disk_blocks]u32 = undefined;
@@ -325,12 +331,37 @@ const Guest = struct {
             g.dirty.clearRetainingCapacity();
             @memcpy(g.committed, g.logical);
             try g.treeCommitted(g.j.seq - 1);
+            if (g.drained.count() > 0) {
+                // No transaction before this one waits any more: a checkpoint for room names it as the
+                // log's oldest, whatever of it landed.
+                g.drained.clearRetainingCapacity();
+                g.j.start = first.head;
+                const js = scratch[journal_at * bs ..][0..bs];
+                std.mem.writeInt(u32, js[0x18..0x1C], first.seq, .big);
+                std.mem.writeInt(u32, js[0x1C..0x20], first.head, .big);
+                image.sealJournal(js);
+                try touched.insert(gpa, g.rand.uintAtMost(usize, touched.items.len), journal_at);
+            }
         }
         for (touched.items) |b| {
             try g.landing.append(gpa, b);
             try g.bytes.append(gpa, scratch[@intCast(b * bs)..][0..bs].*);
         }
         touched.deinit(gpa);
+    }
+
+    /// Writes in place what was committed, and leaves the journal's tail for the next commit to move.
+    fn drain(g: *Guest, scratch: []u8) !void {
+        const start = g.j.start;
+        var blocks = try g.pending.clone(gpa);
+        defer blocks.deinit(gpa);
+        try g.write(scratch, true);
+        if (blocks.count() == 0) return;
+        // The journal's superblock is the last of them.
+        _ = g.landing.pop();
+        _ = g.bytes.pop();
+        g.j.start = start;
+        std.mem.swap(@TypeOf(blocks), &blocks, &g.drained);
     }
 
     /// Notes what transaction `seq` does to the names of the tree.
@@ -441,12 +472,21 @@ const Run = struct {
     wrong: bool = false,
     /// Holds each transaction's facts to what it did.
     exact: bool = false,
+    /// The kernel runs, nothing it does is missed and the tables hold all of it: no gap is said of its
+    /// log, nor of a block it writes in place.
+    whole: bool = false,
+    gapped: bool = false,
 
     fn emit(ctx: *anyopaque, e: observer.Event) void {
         const r: *Run = @ptrCast(@alignCast(ctx));
         switch (e) {
             .gap => |g| {
                 r.missed = true;
+                if (r.whole) switch (g.reason) {
+                    // A directory may not be read yet, and this guest clears no bit of the blocks it frees.
+                    .names_unknown, .taken_back => {},
+                    else => r.gapped = true,
+                };
                 r.unsure = r.unsure or g.ino != 0;
             },
             .fact => |f| r.hear(&f.fact) catch {
@@ -573,6 +613,7 @@ const Run = struct {
         if (r.g.j.start != 0) {
             // It goes on one transaction past the last it found.
             if (rand.boolean()) r.g.j.seq += 1;
+            for (r.g.drained.keys()) |b| try r.g.pending.put(gpa, b, {});
             try r.g.write(r.scratch, true);
             r.busy = rand.boolean();
             if (r.busy) for (0..rand.uintLessThan(usize, 80)) |_| {
@@ -589,6 +630,7 @@ const Run = struct {
     /// No path given is wrong; with `whole`, none is missing.
     fn check(r: *Run, whole: bool) !void {
         if (r.wrong) return error.WrongFact;
+        if (r.gapped) return error.Gap;
         var buf: [observer.path_max]u8 = undefined;
         for (image.first_ino..image.inodes + 1) |i| {
             const ino: u32 = @intCast(i);
@@ -635,6 +677,7 @@ fn play(seed: u64, limits: observer.Limits, faults: bool, roomy: bool) !void {
     defer r.stop();
     try r.boot();
     for (0..120) |_| {
+        r.whole = !faults and roomy;
         switch (rand.uintLessThan(u8, 16)) {
             0...6 => {
                 for (0..1 + rand.uintLessThan(usize, 5)) |_| try g.change();
@@ -647,11 +690,12 @@ fn play(seed: u64, limits: observer.Limits, faults: bool, roomy: bool) !void {
                 r.landAll();
             },
             7, 8 => {
-                try g.write(r.scratch, true);
+                if (rand.boolean()) try g.drain(r.scratch) else try g.write(r.scratch, true);
                 r.landAll();
             },
             9 => {
                 // The computer starts again on the disk as it is, its log empty or not.
+                r.whole = false;
                 r.stop();
                 try r.start(limits);
                 try r.boot();
