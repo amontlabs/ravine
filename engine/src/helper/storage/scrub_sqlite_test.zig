@@ -1268,6 +1268,8 @@ test "the name at the end of a journal, which joins the changes of many database
     const journal = try join(a, &.{ try journalOf(a, 4096, states[0], db, 0), &end });
     try forkJournal(db, journal);
     try testing.expect(std.mem.endsWith(u8, journal, &end));
+    // Without the journal it names, the change holds.
+    try expectLaw(a, (try Reader.read(a, states[1])).rows.items, (try Reader.read(a, db)).rows.items);
     try secrets.expectGone(journal);
 }
 
@@ -1427,4 +1429,30 @@ test "a journal that SQLite has not flushed yet, which nothing reads, is emptied
     try expectLaw(a, (try Reader.read(a, states[3])).rows.items, (try Reader.read(a, db)).rows.items);
     try secrets.expectGone(db);
     try secrets.expectGone(journal);
+}
+
+test "the pages of a change that was half written, which the journal takes back, hold no part of a key" {
+    for (0..12) |seed| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const page: u32 = if (seed % 2 == 0) 512 else 4096;
+        const states = try growing(a, r, &secrets, .{ .page = page, .spare = 6 }, 60, 20);
+        const was = states[0];
+        const db = try a.dupe(u8, states[2]);
+        const journal = try journalOf(a, page, was, db, 0);
+        // Some of its pages were not in the file yet: what they go on in is another text, or nothing.
+        for (1..db.len / page) |i| if (r.boolean()) {
+            const at = i * page;
+            if (at < was.len) @memcpy(db[at..][0..page], was[at..][0..page]) else @memset(db[at..][0..page], 0);
+        };
+        try forkJournal(db, journal);
+        const after = try putBack(a, db, journal);
+        try expectLaw(a, (try Reader.read(a, was)).rows.items, (try Reader.read(a, after.bytes)).rows.items);
+        try secrets.expectGone(db);
+        try secrets.expectGone(journal);
+    }
 }

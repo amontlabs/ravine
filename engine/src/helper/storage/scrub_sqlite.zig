@@ -887,12 +887,21 @@ const Scrub = struct {
         if (apart) |*v| v.live = &live;
         const alone: ?*const View = if (over == null) &live else if (apart) |*v| v else null;
 
+        // SQLite always puts a journal's pages back, but for one that names the journal of a change to many
+        // databases: that change holds when the other journal is gone. What only half a change reads is
+        // a part of nothing.
+        const half = if (over) |o| switch (o) {
+            .log => false,
+            .journal => |j| try Journal.nameAt(s.room, j.file) == j.file.size,
+        } else false;
+
         if (apart) |*v| try s.values(v, .look);
+        if (half) if (s.group.database) |db| db.used.unsetAll();
         try s.values(&live, .look);
         try s.rest(&live, alone, .look);
         // A piece of a key, with neither its header nor its end line, looks like nothing.
         if (s.key) {
-            if (apart) |*v| try s.values(v, .empty);
+            if (apart) |*v| if (!half) try s.values(v, .empty);
             try s.values(&live, .empty);
         }
         if (s.found) try s.rest(&live, alone, .empty);
