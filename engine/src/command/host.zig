@@ -731,14 +731,7 @@ fn uninstallRemoteServer(
 
     switch (res.outcome) {
         .unreachable_host => return fail(world, "the server is unreachable over ssh; nothing was uninstalled.", .engine_unreachable),
-        .failed => {
-            const why = res.detail orelse return fail(world, "uninstall failed on the server.", .failed);
-            say: {
-                world.err.print("ravine host: uninstall failed on the server: {f}{s}\n", .{ safeText(why), if (std.mem.endsWith(u8, why, ".")) "" else "." }) catch break :say;
-                world.err.flush() catch break :say;
-            }
-            return @backingInt(Exit.failed);
-        },
+        .failed => return uninstallRefused(world, "uninstall failed on the server: ", &res),
         .ok => {},
     }
 
@@ -767,12 +760,26 @@ fn uninstallLocalCmd(world: *const World, remote_data: ?[]const u8) (Writer.Erro
         error.WriteFailed => return fail(world, "could not remove one of the installed paths.", .failed),
         error.InstallRunning => return fail(world, "an install is still finishing on this machine, so nothing was removed. Try again in a few minutes.", .failed),
         error.EngineRunning => return fail(world, "the engine still runs here: systemctl --user stop ravine-engine.service did not stop it, or another engine runs with the same data directory. Nothing was removed.", .failed),
-        error.EngineUnknown => return fail(world, "whether the engine still runs here could not be told: systemctl --user did not answer for ravine-engine.service, or the data directory could not be opened. Nothing was removed.", .failed),
+        error.EngineUnknown => return fail(world, "whether the engine still runs here could not be told: the data directory could not be opened, or systemctl --user did not answer and the processes could not be looked at. Nothing was removed. Sign in as this user so that systemctl --user status answers, then run this again.", .failed),
         error.DataUnknown => return fail(world, "the way to the data directory could not be followed to its end: a place on it cannot be looked at by this user, or its path is too long. Nothing was removed.", .failed),
     };
     defer res.deinit(world.gpa);
+    switch (res.outcome) {
+        .ok => {},
+        .failed, .unreachable_host => return uninstallRefused(world, "uninstall failed: ", &res),
+    }
     try writeUninstallReport(world.out, &res, remote_data);
     return 0;
+}
+
+/// Says after `what` why an uninstall failed, and gives the exit code.
+fn uninstallRefused(world: *const World, what: []const u8, res: *const server_setup.UninstallResult) u8 {
+    const why = res.detail orelse "it did not say why";
+    say: {
+        world.err.print("ravine host: {s}{f}{s}\n", .{ what, safeText(why), if (std.mem.endsWith(u8, why, ".")) "" else "." }) catch break :say;
+        world.err.flush() catch break :say;
+    }
+    return @backingInt(Exit.failed);
 }
 
 fn writeUninstallReport(w: *Writer, res: *const server_setup.UninstallResult, fallback_data: ?[]const u8) Writer.Error!void {

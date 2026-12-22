@@ -964,6 +964,34 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    flock -n -s "$DATA_DIR" true 2>/dev/null || HELD=$?
     \\    if [ "$HELD" -gt 1 ]; then stop "$NO_FLOCK"; fi
     \\  }
+    \\  # Looks among the processes for an engine of this user started from the programs' directory, and
+    \\  # leaves its number in ENGINE, or nothing. Fails when they cannot all be seen. An engine keeps
+    \\  # what it runs from its own user (`/proc/<pid>/exe`): the command line tells.
+    \\  find_engine() {
+    \\    ENGINE=""
+    \\    # A system may show a user no process but their own, and then not this one of theirs.
+    \\    IFS= read -r NAME 2>/dev/null </proc/1/comm || return 1
+    \\    ME=$(id -u) || return 1
+    \\    for proc in /proc/[0-9]*; do
+    \\      NAME=""
+    \\      IFS= read -r NAME 2>/dev/null <"$proc/comm" || true
+    \\      if [ "$NAME" != ravine-engine ]; then continue; fi
+    \\      OWNER=""
+    \\      while read -r KEY ID REST; do if [ "$KEY" = Uid: ]; then OWNER="$ID"; fi; done 2>/dev/null <"$proc/status" || true
+    \\      if [ "$OWNER" != "$ME" ]; then continue; fi
+    \\      RUNS=$(tr '\0' '\n' 2>/dev/null <"$proc/cmdline" | head -n 1)
+    \\      case "$RUNS" in
+    \\        /*)
+    \\          WAY="$ROUTE"
+    \\          follow "$RUNS"
+    \\          ROUTE="$WAY"
+    \\          case "$AT/" in "$LIB_REAL/"*) ;; *) continue ;; esac
+    \\          ;;
+    \\      esac
+    \\      ENGINE=${proc#/proc/}
+    \\      return 0
+    \\    done
+    \\  }
     \\  # Asked before the engine is stopped too: what cannot be told then stops nothing.
     \\  ask_data
     \\  # The files go only once the engine is known to be stopped.
@@ -975,7 +1003,11 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    case "$NL$SHOWN$NL" in
     \\      *"${NL}ActiveState=inactive$NL"*|*"${NL}ActiveState=failed$NL"*) ;;
     \\      *"${NL}ActiveState="*) stop "the engine is still running, so nothing was removed" ;;
-    \\      *) stop "whether the engine is stopped could not be told, as systemctl --user did not answer, so nothing was removed" ;;
+    \\      *)
+    \\        # With no answer, the engine is stopped when no process is one.
+    \\        find_engine || stop "whether the engine is stopped could not be told, as systemctl --user did not answer and the processes of this server could not be looked at, so nothing was removed. Sign in to the server as this user so that systemctl --user status answers, then run this again."
+    \\        if [ -n "$ENGINE" ]; then stop "the engine is still running as process $ENGINE, and systemctl --user did not answer to stop it, so nothing was removed. On the server, run kill $ENGINE, then run this again."; fi
+    \\        ;;
     \\    esac
     \\  fi
     \\  ask_data
@@ -1675,7 +1707,11 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         else => return err,
     };
     if (systemctl) |run| {
-        try stopService(run);
+        if (try stopService(arena.allocator(), run, lib_real)) |pid| {
+            defer gpa.free(kept_data);
+            const why = "the engine is still running as process {d}, and systemctl --user did not answer to stop it, so nothing was removed. Run kill {d}, then run this again.";
+            return .{ .outcome = .failed, .detail = try std.fmt.allocPrint(gpa, why, .{ pid, pid }) };
+        }
     }
     try expectNoEngine(kept_data);
 
@@ -1734,34 +1770,64 @@ fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) Uni
 /// Whether the live process `pid` may be an install of `version`, by the words one is run with: it
 /// may only have the number of one that is no more.
 fn runsInstall(pid: c.pid_t, version: []const u8) bool {
-    var path_buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&path_buf, "/proc/{d}/cmdline", .{pid}) catch return true;
-    const fd = sys.open(path, .read) catch return true;
-    defer sys.close(fd);
     var words_buf: [4096]u8 = undefined;
-    const words = words_buf[0 .. sys.readFull(fd, &words_buf) catch return true];
+    const words = readProc(&words_buf, pid, "cmdline") orelse return true;
     var want_buf: [version_max + 8]u8 = undefined;
     const want = std.fmt.bufPrint(&want_buf, "-s\x00--\x00{s}\x00", .{version}) catch return true;
     return std.mem.indexOf(u8, words, want) != null;
 }
 
-/// Stops the user's service of the engine, and has systemd say that it is stopped: an answer that is
-/// missing is none.
-fn stopService(run: Systemctl) UninstallError!void {
+/// Stops the user's service of the engine, and has systemd say that it is stopped. When it does not
+/// answer, the processes tell: the engine that still runs from the programs' directory, whose real
+/// path is `lib_real`, is returned.
+fn stopService(arena: std.mem.Allocator, run: Systemctl, lib_real: []const u8) UninstallError!?c.pid_t {
     var out: [256]u8 = undefined;
     // A service whose unit has no file any more cannot be disabled, and can be stopped.
     if (run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }, &out) == null) {
         _ = run(&.{ "systemctl", "--user", "stop", "ravine-engine.service" }, &out);
     }
-    const shown = run(&.{ "systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "ravine-engine.service" }, &out) orelse return error.EngineUnknown;
+    const shown = run(&.{ "systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "ravine-engine.service" }, &out) orelse "";
     var lines = std.mem.splitScalar(u8, shown, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "ActiveState=")) continue;
         const state = line["ActiveState=".len..];
-        if (std.mem.eql(u8, state, "inactive") or std.mem.eql(u8, state, "failed")) return;
+        if (std.mem.eql(u8, state, "inactive") or std.mem.eql(u8, state, "failed")) return null;
         return error.EngineRunning;
     }
-    return error.EngineUnknown;
+    return findEngine(arena, lib_real);
+}
+
+/// The process of an engine of this user started from the programs' directory, whose real path is
+/// `lib_real`; null when there is none, an error when the processes cannot all be seen. An engine keeps
+/// what it runs from its own user (`/proc/<pid>/exe`): the command line tells.
+fn findEngine(arena: std.mem.Allocator, lib_real: []const u8) UninstallError!?c.pid_t {
+    var buf: [4096]u8 = undefined;
+    // A system may show a user no process but their own, and then not this one of theirs.
+    _ = readProc(&buf, 1, "comm") orelse return error.EngineUnknown;
+    const names = sys.listDir(arena, "/proc") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => error.EngineUnknown,
+    };
+    var me_buf: [32]u8 = undefined;
+    const me = std.fmt.bufPrint(&me_buf, "\nUid:\t{d}\t", .{sys.geteuid()}) catch return error.EngineUnknown;
+    for (names) |name| {
+        const pid = std.fmt.parseInt(c.pid_t, name, 10) catch continue;
+        // One that ended meanwhile is none.
+        if (!std.mem.eql(u8, readProc(&buf, pid, "comm") orelse continue, "ravine-engine\n")) continue;
+        if (std.mem.indexOf(u8, readProc(&buf, pid, "status") orelse continue, me) == null) continue;
+        const runs = std.mem.sliceTo(readProc(&buf, pid, "cmdline") orelse "", 0);
+        if (runs.len > 0 and runs[0] == '/' and !isIn((try Route.of(arena, runs)).end, lib_real)) continue;
+        return pid;
+    }
+    return null;
+}
+
+/// The start of the file `name` of the process `pid`; null when it does not read.
+fn readProc(buf: []u8, pid: c.pid_t, name: []const u8) ?[]const u8 {
+    var path_buf: sys.PathBuf = undefined;
+    const fd = sys.open(sys.pathZ(&path_buf, "/proc/{d}/{s}", .{ pid, name }) catch return null, .read) catch return null;
+    defer sys.close(fd);
+    return buf[0 .. sys.readFull(fd, buf) catch return null];
 }
 
 /// Fails unless no engine runs with the data directory `data`: one holds a lock on it for as long as
@@ -2902,6 +2968,67 @@ const FakeSystemd = struct {
     }
 };
 
+/// A program at `path` that hides what it runs from its own user, as the engine does, and
+/// stays until it is killed.
+fn startHidden(path: [:0]const u8) !proc.Pid {
+    const linux = std.os.linux;
+    const ready = try sys.pipe();
+    defer sys.close(ready[0]);
+    // A copy of a program of the system, made not to be dumped once it runs.
+    const from = try sys.readFileAlloc(testing.allocator, "/usr/bin/perl", 32 << 20);
+    defer testing.allocator.free(from);
+    try testdir.writeFile(std.fs.path.dirnamePosix(path).?, std.fs.path.basenamePosix(path), from);
+    try sys.chmod(path, 0o700);
+    var code_buf: [128]u8 = undefined;
+    const code = try std.fmt.bufPrintSentinel(&code_buf, "syscall({d}, {d}, 0, 0, 0, 0); $| = 1; print 'x'; sleep 60", .{ @backingInt(linux.SYS.prctl), @backingInt(linux.PR.SET_DUMPABLE) }, 0);
+    const pid = try proc.spawn(.{ .path = path, .argv = &[_:null]?[*:0]const u8{ path.ptr, "-e", code.ptr }, .stdin = .dev_null, .stdout = .{ .fd = ready[1] }, .stderr = .dev_null });
+    sys.close(ready[1]);
+    var one: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try sys.readFull(ready[0], &one));
+    return pid;
+}
+
+test "with no systemd to ask, an engine of the programs' folder is found by its process, and named" {
+    // The processes are read from `/proc`.
+    if (comptime sys.is_darwin) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |ours| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "program");
+        try rig.mkdirs("elsewhere");
+        // The way it was started goes through a link.
+        try rig.link(".local/lib/ravine", "programs");
+        var path_buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&path_buf, "{s}/{s}/ravine-engine", .{ rig.home, if (ours) "programs/0.2.0" else "elsewhere" });
+        const pid = try startHidden(path);
+        var runs = true;
+        defer if (runs) {
+            _ = c.kill(pid, c.SIG.KILL);
+            _ = proc.wait(pid);
+        };
+        const none: FakeSystemd = .{ .shown = null, .disables = false };
+        try none.install(&rig);
+        FakeSystemd.now = none;
+        FakeSystemd.was_stopped = false;
+        for (0..2) |_| {
+            var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallLocalWith(testing.allocator, rig.home, null, FakeSystemd.run);
+            defer res.deinit(testing.allocator);
+            if (!ours or !runs) {
+                try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+                try rig.expectNone(lib_path);
+                break;
+            }
+            try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+            var want_buf: [32]u8 = undefined;
+            try testing.expect(std.mem.indexOf(u8, res.detail.?, try std.fmt.bufPrint(&want_buf, "kill {d}", .{pid})) != null);
+            _ = c.kill(pid, c.SIG.KILL);
+            _ = proc.wait(pid);
+            runs = false;
+        }
+    };
+}
+
 test "an uninstall that cannot be done stops no engine first" {
     // The data cannot be opened, or on a server, flock is not there or does not work.
     for ([_]enum { data, flock }{ .data, .flock }) |lacks| for ([_]bool{ true, false }) |over_ssh| {
@@ -2946,9 +3073,10 @@ test "an uninstall goes on only when the engine is known to be stopped, and says
         .{ .systemd = .{ .shown = "LoadState=loaded\nActiveState=deactivating\n" }, .err = error.EngineRunning },
         // Between a crash and its next start.
         .{ .systemd = .{ .shown = "LoadState=loaded\nActiveState=activating\n" }, .err = error.EngineRunning },
-        // The user's bus is not there.
-        .{ .systemd = .{ .shown = null, .disables = false }, .err = error.EngineUnknown },
-        .{ .systemd = .{ .shown = "" }, .err = error.EngineUnknown },
+        // The user's bus is not there. On Linux the processes tell; a Mac has no list of them to read.
+        .{ .systemd = .{ .shown = null, .disables = false }, .err = if (sys.is_darwin) error.EngineUnknown else null },
+        .{ .systemd = .{ .shown = "" }, .err = if (sys.is_darwin) error.EngineUnknown else null },
+        .{ .systemd = .{ .shown = null, .disables = false }, .err = if (sys.is_darwin) error.EngineUnknown else error.EngineRunning, .locked = true },
         // An engine that systemd did not start.
         .{ .systemd = .{ .shown = FakeSystemd.inactive }, .err = error.EngineRunning, .locked = true },
     };
