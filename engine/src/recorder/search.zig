@@ -8,6 +8,11 @@
 //! written as an escaped name is (`named`), and as JSON writes it, again and again until none of
 //! them holds anything (`Guard.clean`). An export is searched once more as its bytes leave
 //! (`LastSearch`).
+//!
+//! Only a whole value is ever taken out. Nothing anyone reads says that a text begins, ends or
+//! holds a part of one: a program that chooses names and sees the record would try one letter
+//! after another, and read the value off the answers. So the start of a value that a helper's cut
+//! left at the end of a name stays.
 
 const std = @import("std");
 const io = @import("io");
@@ -22,15 +27,10 @@ const Writer = std.Io.Writer;
 /// The longest form of a value: its 4,096 bytes, six each in JSON.
 pub const form_max = 6 * @as(usize, api.SecretValue.capacity);
 
-/// An ending of a text that begins a value.
-pub const Begun = struct { len: usize, secret: api.SecretId };
-
 /// How a text was made.
 pub const How = struct {
     /// It is a name written escaped (`named`).
     escaped: bool = false,
-    /// What came after it was left out: it may end inside a value.
-    cut: bool = false,
 };
 
 pub const Guard = struct {
@@ -38,9 +38,6 @@ pub const Guard = struct {
     filter: json.Filter,
     /// Whether there is nothing to look for now.
     empty_fn: ?*const fn (ctx: *const anyopaque) bool = null,
-    /// The longest ending of a text, of `Begun.len` 4 or more, that begins a value and is not all
-    /// of it.
-    begun_fn: ?*const fn (ctx: *const anyopaque, text: []const u8) ?Begun = null,
     /// The key the digests of names are written with (`digestOf`). Without one none is written.
     name_key: ?*const [32]u8 = null,
 
@@ -69,8 +66,7 @@ pub const Guard = struct {
             defer wipeList(gpa, &bytes);
             if (try named.unescape(gpa, &bytes, text)) {
                 escapes = true;
-                const left = (if (drop) try g.without(bytes.items, .byte, true) else try g.filter.filter_fn(g.filter.ctx, gpa, bytes.items)) orelse
-                    if (how.cut) try g.withoutBegun(bytes.items, drop) else null;
+                const left = if (drop) try g.without(bytes.items, .byte, true) else try g.filter.filter_fn(g.filter.ctx, gpa, bytes.items);
                 if (left) |l| {
                     defer wipeFree(gpa, l);
                     var out: std.ArrayList(u8) = .empty;
@@ -84,7 +80,6 @@ pub const Guard = struct {
         // An escaped name stays one: what is found in its text goes with the whole escapes it is in.
         const plain = if (drop or (escapes and how.escaped)) try g.without(text, unit, drop) else try g.filter.filter_fn(g.filter.ctx, gpa, text);
         if (plain) |left| return left;
-        if (how.cut) if (try g.withoutBegun(text, drop)) |left| return left;
         return g.withoutInJson(text, unit, drop);
     }
 
@@ -192,13 +187,6 @@ pub const Guard = struct {
         if (kept == 0) return null;
         try out.appendSlice(gpa, text[kept..]);
         return try out.toOwnedSlice(gpa);
-    }
-
-    /// `text`, whose end was cut off, without the ending that begins a value.
-    fn withoutBegun(g: *const Guard, text: []const u8, drop: bool) error{OutOfMemory}!?[]u8 {
-        const begun = (g.begun_fn orelse return null)(g.filter.ctx, text) orelse return null;
-        const place = api.placeholder(begun.secret);
-        return try std.mem.concat(g.filter.gpa, u8, &.{ text[0 .. text.len - begun.len], if (drop) "" else place.slice() });
     }
 
     /// The digest of a name as it is written: `given`, the one its helper made of the whole name,

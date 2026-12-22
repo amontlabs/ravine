@@ -20,7 +20,6 @@
 //! after use.
 
 const std = @import("std");
-const recorder = @import("recorder");
 const engine = @import("engine");
 const io = @import("io");
 
@@ -480,25 +479,6 @@ pub const Vault = struct {
             if (e.forms.foundIn(text)) return true;
         }
         return false;
-    }
-
-    /// The longest ending of `text`, of four bytes or more, that begins a form of a value searched
-    /// for and is not all of it: what a cut inside the value leaves.
-    pub fn begunIn(self: *const Vault, text: []const u8) ?recorder.search.Begun {
-        var longest: ?recorder.search.Begun = null;
-        for (self.entries.items) |e| {
-            if (!e.used or e.len == 0) continue;
-            for (e.forms.slices()) |form| {
-                var len = @min(form.len -| 1, text.len);
-                const least = if (longest) |l| l.len + 1 else 4;
-                while (len >= least) : (len -= 1) {
-                    if (text[text.len - len] != form[0] or !std.mem.endsWith(u8, text, form[0..len])) continue;
-                    longest = .{ .len = len, .secret = e.id };
-                    break;
-                }
-            }
-        }
-        return longest;
     }
 
     /// A copy of `text` with every byte that a form of a value covers replaced. Matches that
