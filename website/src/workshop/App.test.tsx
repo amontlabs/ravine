@@ -231,6 +231,31 @@ describe('Workshop App', () => {
     expect(document.querySelectorAll('.ws-pillar-cell.is-hovered')).toHaveLength(0);
   });
 
+  it('brings the current area chip back into sight with its strip', async () => {
+    const user = userEvent.setup();
+    // Seven chips of 100 px in a strip 300 px wide, which jsdom does not lay out.
+    vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.parentElement ? [...this.parentElement.children].indexOf(this) * 100 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(100);
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(300);
+    const scrolled = new WeakMap<Element, number>();
+    vi.spyOn(Element.prototype, 'scrollLeft', 'get').mockImplementation(function (this: Element) { return scrolled.get(this) ?? 0; });
+    vi.spyOn(Element.prototype, 'scrollLeft', 'set').mockImplementation(function (this: Element, value: number) { scrolled.set(this, value); });
+    window.history.replaceState(null, '', '/workshop#area/core');
+    const view = render(<App data={REAL_DATA} />);
+    const strip = () => document.querySelector('.ws-area-strip') as HTMLElement;
+    expect(strip().scrollLeft).toBe(600);
+    await user.type(screen.getByLabelText('Search features'), 'x');
+    await user.clear(screen.getByLabelText('Search features'));
+    expect(strip().scrollLeft).toBe(600);
+    // The router takes the page off the document and puts it back: its strip is at the start again.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    strip().scrollLeft = 0;
+    view.rerender(<App data={REAL_DATA} navTick={1} />);
+    expect(strip().scrollLeft).toBe(600);
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);

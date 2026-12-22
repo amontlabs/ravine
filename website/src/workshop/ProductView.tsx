@@ -80,14 +80,16 @@ export function ProductView({
   }, []);
 
   // Scroll ONLY the horizontal area strip container (never window.scrollY) so active chip stays visible on narrow screens.
+  // The strip comes back unscrolled: after a search that took it away, and with a page that was off the document.
+  const searching = search.trim() !== '';
   useEffect(() => {
-    if (!areaId) return;
+    if (!areaId || searching || !active) return;
     const strip = areaStripRef.current;
     const chip = activeChipRef.current;
     if (!strip || !chip) return;
     const targetLeft = Math.max(0, chip.offsetLeft - (strip.clientWidth - chip.offsetWidth) / 2);
     strip.scrollLeft = targetLeft;
-  }, [areaId]);
+  }, [areaId, searching, active]);
 
   // Bring the area heading into view cleanly on desktop & mobile, and keep keyboard focus grounded.
   const scrollAreaIntoView = useCallback((source: 'card' | 'map' | 'chip') => {
