@@ -106,6 +106,36 @@ import Testing
         }
     }
 
+    // MARK: Checkpoints
+
+    /// Stepping to a checkpoint picks the moment it was taken, not the later restore to it, nor
+    /// the checkpoint of the same number of an earlier history.
+    @Test func steppingToACheckpointPicksTheMomentItWasTaken() {
+        let stop = OverviewCheckpointStep.Stop(computer: 1, checkpoint: 5, ns: 100)
+        let history = [
+            Self.entry("Restored web to checkpoint #5", .restore, id: "h2:9"),
+            Self.entry("Checkpoint #5 of web", .checkpoint, id: "h2:7"),
+            Self.entry("Checkpoint #5 of web", .checkpoint, id: "h1:7"),
+        ]
+        #expect(OverviewCheckpointStep.entry(for: stop, in: history, current: "h2")?.id == "h2:7")
+        #expect(OverviewCheckpointStep.entry(for: stop, in: [history[0], history[2]], current: "h2") == nil)
+    }
+
+    /// The arrow keys go on from the checkpoint they stopped at, whatever was taken or dropped
+    /// since on either side of it.
+    @Test func steppingGoesOnFromTheCheckpointItStoppedAt() {
+        func stop(_ checkpoint: UInt64) -> OverviewCheckpointStep.Stop { .init(computer: 1, checkpoint: checkpoint, ns: Int64(checkpoint)) }
+        let all = [3, 1, 4, 2].map(stop)
+        #expect(OverviewCheckpointStep.next(from: nil, delta: 1, in: all) == stop(1))
+        #expect(OverviewCheckpointStep.next(from: nil, delta: -1, in: all) == stop(4))
+        #expect(OverviewCheckpointStep.next(from: stop(4), delta: 1, in: all) == stop(4))
+        let without1 = [2, 3, 4].map(stop)
+        #expect(OverviewCheckpointStep.next(from: stop(3), delta: 1, in: without1) == stop(4))
+        #expect(OverviewCheckpointStep.next(from: stop(3), delta: -1, in: [2, 4].map(stop)) == stop(2))
+        #expect(OverviewCheckpointStep.next(from: stop(3), delta: 1, in: [2, 4].map(stop)) == stop(4))
+        #expect(OverviewCheckpointStep.next(from: stop(3), delta: 1, in: []) == nil)
+    }
+
     // MARK: The way
 
     /// The Mac's clock went back between #1 and #2: #1 is still on the way to #2.

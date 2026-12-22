@@ -17,7 +17,8 @@ struct OverviewContainerView: View {
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
     @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
-    @State private var checkpointStepIndex: Int = -1
+    /// The checkpoint the arrow keys stopped at last.
+    @State private var steppedCheckpoint: OverviewCheckpointStep.Stop?
     @State private var displayKinds: Set<HistoryDisplayKind> = []
     @State private var chipOrder: [HistoryFilterChip] = []
     @State private var searchQuery = ""
@@ -53,7 +54,7 @@ struct OverviewContainerView: View {
             selectedEntryId = nil
             confirmingEntryId = nil
             crosshairOverride = nil
-            checkpointStepIndex = -1
+            steppedCheckpoint = nil
             chipOrder.removeAll { if case .computer = $0 { return true }; return false }
         }
         .onExitCommand { handleOverviewEscape() }
@@ -111,7 +112,7 @@ struct OverviewContainerView: View {
                 selectedEntryId = nil
                 confirmingEntryId = nil
                 crosshairOverride = nil
-                checkpointStepIndex = -1
+                steppedCheckpoint = nil
             }
         )
 
@@ -317,29 +318,19 @@ struct OverviewContainerView: View {
     }
 
     private func stepCheckpoints(delta: Int, allHistory: [HistoryEntry]) {
-        var all: [(computerId: UInt64, row: CheckpointRow)] = []
-        for comp in store.fleetSummary.computers {
-            for cp in store.checkpointsByComputer[comp.id]?.value ?? [] {
-                all.append((comp.id, cp))
+        let stops = store.fleetSummary.computers.flatMap { computer in
+            (store.checkpointsByComputer[computer.id]?.value ?? []).map {
+                OverviewCheckpointStep.Stop(computer: computer.id, checkpoint: $0.id, ns: $0.createdAtNs)
             }
         }
-        all.sort { ($0.row.createdAtNs, $0.row.id) < ($1.row.createdAtNs, $1.row.id) }
-        guard !all.isEmpty else { return }
-        let next: Int = if checkpointStepIndex < 0 {
-            delta > 0 ? 0 : all.count - 1
-        } else {
-            min(max(checkpointStepIndex + delta, 0), all.count - 1)
-        }
-        checkpointStepIndex = next
-        let picked = all[next]
-        if let match = allHistory.first(where: {
-            $0.computer == picked.computerId && HistoryRowOpen.checkpointId(of: $0) == picked.row.id
-        }) {
+        guard let next = OverviewCheckpointStep.next(from: steppedCheckpoint, delta: delta, in: stops) else { return }
+        steppedCheckpoint = next
+        if let match = OverviewCheckpointStep.entry(for: next, in: allHistory, current: store.projection?.history) {
             selectedEntryId = match.id
             crosshairOverride = nil
         } else {
             selectedEntryId = nil
-            crosshairOverride = (picked.row.createdAtNs, picked.computerId)
+            crosshairOverride = (next.ns, next.computer)
         }
     }
 
@@ -365,9 +356,44 @@ struct OverviewContainerView: View {
         } else if selectedEntryId != nil || crosshairOverride != nil {
             selectedEntryId = nil
             crosshairOverride = nil
-            checkpointStepIndex = -1
+            steppedCheckpoint = nil
         } else {
             shellEscape()
+        }
+    }
+}
+
+// MARK: - Stepping through checkpoints
+
+/// The checkpoints of every computer on Overview, stepped through from the keyboard by time.
+enum OverviewCheckpointStep {
+    struct Stop: Equatable {
+        let computer: UInt64
+        let checkpoint: UInt64
+        let ns: Int64
+
+        fileprivate var order: (Int64, UInt64, UInt64) { (ns, checkpoint, computer) }
+    }
+
+    /// The stop `delta` after `current`, or before it, held at both ends. With no current stop it
+    /// is the first or the last; from one that is gone, the nearest on that side of its moment.
+    static func next(from current: Stop?, delta: Int, in stops: [Stop]) -> Stop? {
+        let stops = stops.sorted { $0.order < $1.order }
+        guard let current else { return delta > 0 ? stops.first : stops.last }
+        if let at = stops.firstIndex(where: { $0.computer == current.computer && $0.checkpoint == current.checkpoint }) {
+            return stops[min(max(at + delta, 0), stops.count - 1)]
+        }
+        return delta > 0
+            ? stops.first { $0.order > current.order } ?? stops.last
+            : stops.last { $0.order < current.order } ?? stops.first
+    }
+
+    /// The entry of the history shown in which this checkpoint was taken. Later restores to it name
+    /// it too, and an earlier history may hold a checkpoint of the same number.
+    static func entry(for stop: Stop, in history: [HistoryEntry], current: String?) -> HistoryEntry? {
+        history.first {
+            $0.category == .checkpoint && $0.computer == stop.computer
+                && HistoryRowOpen.matchesHistory($0, current: current) && HistoryRowOpen.checkpointId(of: $0) == stop.checkpoint
         }
     }
 }
