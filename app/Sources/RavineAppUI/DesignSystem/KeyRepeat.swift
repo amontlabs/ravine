@@ -21,6 +21,8 @@ enum KeyRepeat {
     struct Press: Equatable, Sendable {
         let keyCode: UInt16
         let modifiers: NSEvent.ModifierFlags
+        /// What the key gives, as the menus read it with Command down: on a keyboard that is not Latin,
+        /// that is the Latin letter, and not the one the key types.
         let characters: String?
         let isRepeat: Bool
         let windowNumber: Int
@@ -28,7 +30,7 @@ enum KeyRepeat {
         nonisolated init(_ event: NSEvent) {
             keyCode = event.keyCode
             modifiers = event.modifierFlags
-            characters = event.charactersIgnoringModifiers?.lowercased()
+            characters = (modifiers.contains(.command) ? event.characters : event.charactersIgnoringModifiers)?.lowercased()
             isRepeat = event.isARepeat
             windowNumber = event.windowNumber
         }

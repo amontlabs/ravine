@@ -17,9 +17,7 @@ import Testing
     /// A key held down acts once: what repeats is moving, and typing.
     @Test func aHeldKeyMovesAndTypesButNeverActs() {
         func press(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = [], held: Bool = true) -> KeyRepeat.Press {
-            KeyRepeat.Press(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
-                characters: text, charactersIgnoringModifiers: text, isARepeat: held, keyCode: code)!)
+            Self.press(code, text, modifiers, held: held)
         }
         let everywhere: [KeyRepeat.Focus] = [.nothing, .field, .text, .page]
         // Command-Return answers, whatever has the focus; so do the shortcuts of the menus.
@@ -44,6 +42,25 @@ import Testing
         }
         for text in ["j", "k", "h", "l"] { #expect(!KeyRepeat.acts(press(38, text), focus: .nothing)) }
         #expect(!KeyRepeat.acts(press(51, "\u{7F}", .command), focus: .field) && !KeyRepeat.acts(press(6, "z", .command), focus: .field))
+    }
+
+    static func press(
+        _ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = [], held: Bool = true, unmodified: String? = nil
+    ) -> KeyRepeat.Press {
+        KeyRepeat.Press(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+            characters: text, charactersIgnoringModifiers: unmodified ?? text, isARepeat: held, keyCode: code)!)
+    }
+
+    /// With Command down a keyboard that is not Latin gives the letter its menus have, which is not the
+    /// one it types: Russian, Greek and Hebrew here, then Dvorak with QWERTY under Command.
+    @Test func undoAndPasteRepeatOnEveryLayout() {
+        for typed in ["я", "ζ", "ז", ";"] {
+            #expect(!KeyRepeat.acts(Self.press(6, "z", .command, unmodified: typed), focus: .field), "\(typed)")
+            #expect(!KeyRepeat.acts(Self.press(6, "Z", [.command, .shift], unmodified: typed.uppercased()), focus: .text), "redo, \(typed)")
+        }
+        #expect(!KeyRepeat.acts(Self.press(9, "v", .command, unmodified: "м"), focus: .field))
+        #expect(KeyRepeat.acts(Self.press(45, "n", .command, unmodified: "z"), focus: .field), "New Computer, whatever it types")
     }
 
     /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.
