@@ -1226,9 +1226,9 @@ pub const Observer = struct {
             self.shadows[s].data = data.*;
             return;
         }
+        // With no room for it, the log on the disk still has it.
         const s = self.shadow_free.pop() orelse {
-            self.gap(.{ .reason = .table_full, .block = b });
-            self.note(b, .of(tag, seq, true));
+            if (!self.note(b, .of(tag, seq, true))) self.gap(.{ .reason = .table_full, .block = b, .commit = seq });
             return;
         };
         self.shadows[s] = .{ .block = b, .seq = seq, .data = data.* };
@@ -1880,7 +1880,7 @@ pub const Observer = struct {
     fn followedBlock(self: *Observer, b: u64, seq: u32) void {
         switch (self.reading) {
             // The log is still looked up: an older transaction in it must not win.
-            .log => self.note(b, .{ .at = .{ .pos = Logged.followed }, .seq = seq }),
+            .log => _ = self.note(b, .{ .at = .{ .pos = Logged.followed }, .seq = seq }),
             .off, .adrift, .in_place, .names => self.logged.remove(std.math.cast(u32, b) orelse return),
         }
     }
@@ -1889,22 +1889,24 @@ pub const Observer = struct {
         return self.logged.get(std.math.cast(u32, b) orelse return null);
     }
 
-    /// The newest committed bytes of block `b` are where `l` says. With no room to say it, only
-    /// the block's own place will do, once `l`'s transaction and those missed are written there.
-    fn note(self: *Observer, b: u64, l: Logged) void {
-        const key = std.math.cast(u32, b) orelse return;
-        if (self.logged.put(key, l)) return;
+    /// The newest committed bytes of block `b` are where `l` says. With no room to say it, false:
+    /// only the block's own place will do, once `l`'s transaction and those missed are written
+    /// there.
+    fn note(self: *Observer, b: u64, l: Logged) bool {
+        const key = std.math.cast(u32, b) orelse return false;
+        if (self.logged.put(key, l)) return true;
         self.forgetLogged();
-        if (self.logged.put(key, l)) return;
+        if (self.logged.put(key, l)) return true;
         const own = l.seq +% 1;
         const seq = switch (self.reading) {
-            .off => return,
+            .off => return false,
             .in_place => |n| if (seqBefore(own, n)) n else own,
             .log => |g| if (g.upto) |n| (if (seqBefore(own, n)) n else own) else own,
             .adrift, .names => own,
         };
         self.lose();
         self.read(.{ .in_place = seq });
+        return false;
     }
 
     /// Lets go what the log said of blocks that are written in place since.
@@ -2275,7 +2277,7 @@ pub const NameReader = struct {
                     if (!Observer.seqBefore(l.seq, t.seq)) continue;
                 }
                 const l: Logged = .of(tag, t.seq, false);
-                if (needed) obs.note(tag.fs_block, l) else _ = obs.logged.put(std.math.cast(u32, tag.fs_block) orelse continue, l);
+                if (needed) _ = obs.note(tag.fs_block, l) else _ = obs.logged.put(std.math.cast(u32, tag.fs_block) orelse continue, l);
             }
         }
         return true;
@@ -2299,7 +2301,7 @@ pub const NameReader = struct {
                 if (obs.loggedOf(b)) |l| {
                     if (Observer.seqBefore(t.seq, l.seq)) continue;
                 } else if (obs.shadow_at.get(b) == null) continue;
-                obs.note(b, .{ .at = .{ .pos = Logged.freed }, .seq = t.seq });
+                _ = obs.note(b, .{ .at = .{ .pos = Logged.freed }, .seq = t.seq });
             }
         }
     }
@@ -3041,6 +3043,24 @@ test "a write in place says the size and the mode of the file it is of" {
     try testing.expectEqual(@as(u32, 0x81A4), w.mode);
 }
 
+test "a large commit whose copies have no room is told whole, with no gap" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .shadows = 1 });
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    for ([_]u32{ 11, 27 }, 30..) |ino, at| {
+        var name: [4]u8 = undefined;
+        try r.makeFile(ino, try std.fmt.bufPrint(&name, "f{d}", .{ino}), at);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(ino), image.root_block, image.bbitmap_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+    }
+    try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    try testing.expectEqual(@as(usize, 0), r.facts(.link) + r.facts(.unlink));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
 test "a file saved over another is told after the one it replaced is gone" {
     const r = try Rig.init(64, true);
     defer r.deinit();
@@ -3197,7 +3217,6 @@ test "a block with no room for its copy is written in place with what the log ho
     var j: image.Journal = .{};
     try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    try testing.expectEqual(@as(usize, 2), r.gapsOf(.table_full));
     try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
