@@ -1005,6 +1005,7 @@ final class FleetHarness {
             _ = await remoteStore.loadSshInfo(computer: remoteId)
             let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
 
+            await fleet.firstLocalSetupRead.value
             // Absent in this Mac's ~/.ssh/config, even though remote engine says config_installed: true!
             // Before `ravine.conf` exists on disk, each host falls back to its own managed file
             // (`ssh/config` or `ssh/remote.conf`), matching `helper.zig:449-456`.
