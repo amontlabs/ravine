@@ -370,7 +370,7 @@ pub fn ensureConf(data: []const u8) error{ WriteFailed, NameTooLong }!void {
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 const keygen = @import("keygen.zig");
 
 /// The base64 of a host key made from `seed`, in `out`.

@@ -532,7 +532,7 @@ pub fn relay(streams: Streams, conn: Fd) RelayError!void {
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 fn pair() ![2]Fd {
     var fds: [2]Fd = undefined;

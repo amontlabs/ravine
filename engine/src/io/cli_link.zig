@@ -474,18 +474,7 @@ fn atomicRelink(gpa: std.mem.Allocator, link_path: []const u8, app_ravine_path: 
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
-
-fn makeTempDir(buf: *sys.PathBuf, prefix: []const u8) ![:0]const u8 {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const p = try sys.pathZ(buf, "/tmp/{s}-{x}", .{ prefix, std.mem.readInt(u64, &rnd, .little) });
-    try sys.mkdirExclusive(p);
-    return p;
-}
-
-fn removeTree(gpa: std.mem.Allocator, dir: [:0]const u8) void {
-    sys.removeTreeQuiet(gpa, dir, 16);
-}
+const testdir = @import("testdir.zig");
 
 fn makeFakeAppRavine(dir: [:0]const u8, app_name: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
     var sub: sys.PathBuf = undefined;
@@ -501,9 +490,9 @@ fn makeFakeAppRavine(dir: [:0]const u8, app_name: []const u8, buf: *sys.PathBuf)
 
 test "install prefers writable PATH dir over ~/.local/bin and points symlink into Ravine.app" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
@@ -559,9 +548,9 @@ test "install prefers writable PATH dir over ~/.local/bin and points symlink int
 
 test "install falls back to ~/.local/bin/ravine when no PATH dir is writable" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink-fb");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
@@ -606,9 +595,9 @@ test "install falls back to ~/.local/bin/ravine when no PATH dir is writable" {
 
 test "install refuses to replace an existing regular file and leaves its bytes untouched, with clean contrast" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink-reg");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
@@ -656,9 +645,9 @@ test "install refuses to replace an existing regular file and leaves its bytes u
 
 test "install refuses to replace a symlink pointing outside Ravine.app and leaves it untouched" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink-sym");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
@@ -699,9 +688,9 @@ test "install refuses to replace a symlink pointing outside Ravine.app and leave
 
 test "a link installed, moved or removed with no memory left frees what it holds once" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
     var bin_buf: sys.PathBuf = undefined;
     const bin = try sys.pathZ(&bin_buf, "{s}/bin", .{root});
     try mkdirPublic(bin);
@@ -730,9 +719,9 @@ test "a link installed, moved or removed with no memory left frees what it holds
 
 test "install atomically relinks when an existing symlink points to a moved Ravine.app" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink-move");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
@@ -783,9 +772,9 @@ test "install atomically relinks when an existing symlink points to a moved Ravi
 
 test "remove unlinks a Ravine symlink and refuses to remove a foreign file or symlink" {
     const gpa = testing.allocator;
-    var root_buf: sys.PathBuf = undefined;
-    const root = try makeTempDir(&root_buf, "ravine-clilink-rm");
-    defer removeTree(gpa, root);
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
 
     var home_buf: sys.PathBuf = undefined;
     const home = try sys.pathZ(&home_buf, "{s}/home", .{root});

@@ -70,7 +70,7 @@ pub const Helpers = struct {
 pub const request = "{\"connect\":{\"port\":22}}\n";
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 const c = std.c;
 
 /// The helper socket of computer `computer` in the test directory, whose `h/` folder is made.

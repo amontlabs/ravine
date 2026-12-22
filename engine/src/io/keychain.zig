@@ -836,11 +836,7 @@ const System = struct {
         const n: usize = @intCast(f.CFArrayGetCount(found));
         var out: std.ArrayList(Item) = .empty;
         errdefer {
-            for (out.items) |it| {
-                std.crypto.secureZero(u8, it.data);
-                gpa.free(it.data);
-                gpa.free(it.account);
-            }
+            freeItemContents(gpa, out.items);
             out.deinit(gpa);
         }
         for (0..n) |i| {
@@ -890,6 +886,7 @@ pub fn fallbackAllowed(signing: peer_auth.Signing) bool {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+const testdir = @import("testdir.zig");
 
 test "the Keychain in memory keeps, replaces, removes and lists items, and its planted failures are named" {
     var m: Memory = .init(testing.allocator);
@@ -926,20 +923,14 @@ test "the account and data limits hold for every Keychain" {
 
 /// A data directory of a test's own, removed with the files of a vault in it.
 const VaultDir = struct {
-    buf: sys.PathBuf = undefined,
-    len: usize = 0,
+    td: testdir.TestDir,
 
     fn make() !VaultDir {
-        var d: VaultDir = .{};
-        var rnd: [8]u8 = undefined;
-        try sys.randomBytes(&rnd);
-        d.len = (try sys.pathZ(&d.buf, "/tmp/ravine-vault-{x}", .{std.mem.readInt(u64, &rnd, .little)})).len;
-        try sys.mkdirExclusive(d.path());
-        return d;
+        return .{ .td = try testdir.make() };
     }
 
     fn path(d: *const VaultDir) [:0]const u8 {
-        return d.buf[0..d.len :0];
+        return d.td.path();
     }
 
     fn file(d: *const VaultDir, buf: *sys.PathBuf, name: []const u8) ![:0]const u8 {
@@ -947,10 +938,7 @@ const VaultDir = struct {
     }
 
     fn write(d: *const VaultDir, name: []const u8, bytes: []const u8) !void {
-        var buf: sys.PathBuf = undefined;
-        const fd = try sys.open(try d.file(&buf, name), .write_create);
-        defer sys.close(fd);
-        try sys.writeAll(fd, bytes);
+        try testdir.writeFile(d.path(), name, bytes);
     }
 
     fn read(d: *const VaultDir, name: []const u8) ![]u8 {
@@ -958,19 +946,8 @@ const VaultDir = struct {
         return sys.readFileAlloc(testing.allocator, try d.file(&buf, name), File.vault_max);
     }
 
-    /// What is left when a removal fails is a test's files under `/tmp`: nothing reads them.
-    fn remove(d: *const VaultDir) void {
-        const names = sys.listDir(testing.allocator, d.path()) catch return;
-        defer sys.freeNames(testing.allocator, names);
-        for (names) |name| {
-            var buf: sys.PathBuf = undefined;
-            sys.unlink(d.file(&buf, name) catch continue) catch |err| switch (err) {
-                error.WriteFailed => continue,
-            };
-        }
-        sys.rmdir(d.path()) catch |err| switch (err) {
-            error.WriteFailed => return,
-        };
+    fn remove(d: *VaultDir) void {
+        d.td.remove();
     }
 };
 
@@ -992,7 +969,7 @@ const VaultEnv = struct {
 };
 
 test "a vault file keeps, replaces, removes and lists items across restarts, under a key it makes once" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
     const none: VaultEnv = .{};
     {
@@ -1057,7 +1034,7 @@ test "a vault file keeps, replaces, removes and lists items across restarts, und
 }
 
 test "a vault file holds no account and no value in the clear, and is written anew under a new nonce" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
     const none: VaultEnv = .{};
     var f = try File.init(testing.allocator, dir.path(), none.env());
@@ -1079,7 +1056,7 @@ test "a vault file holds no account and no value in the clear, and is written an
 }
 
 test "a vault that does not open with the key is refused and never written over" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
     const none: VaultEnv = .{};
     {
@@ -1146,7 +1123,7 @@ test "a vault that does not open with the key is refused and never written over"
 }
 
 test "a vault or a key anyone else may read is refused" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
     const none: VaultEnv = .{};
     {
@@ -1176,9 +1153,9 @@ test "a vault or a key anyone else may read is refused" {
 }
 
 test "a vault's key is the file the environment names, then systemd's credential, and the engine makes neither" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
-    const keys = try VaultDir.make();
+    var keys = try VaultDir.make();
     defer keys.remove();
     var key_buf: sys.PathBuf = undefined;
     const key_path = try keys.file(&key_buf, "host.key");
@@ -1234,7 +1211,7 @@ test "a vault's key is the file the environment names, then systemd's credential
 }
 
 test "a vault that fails an allocation fails its call and loses no item" {
-    const dir = try VaultDir.make();
+    var dir = try VaultDir.make();
     defer dir.remove();
     const none: VaultEnv = .{};
     {

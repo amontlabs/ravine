@@ -341,6 +341,7 @@ fn converse(gpa: std.mem.Allocator, deadline: socket.Deadline, input: []const u8
 }
 
 const testing = std.testing;
+const testdir = @import("testdir.zig");
 
 test "a session forwards nothing, asks nothing, and runs the command's words after the target" {
     var words: [argv_max][]const u8 = undefined;
@@ -572,18 +573,12 @@ pub fn writeFakeSsh(dir: [:0]const u8, name: []const u8, body: []const u8, buf: 
 }
 
 test "a session's bytes go both ways, and its end is taken: no process is left" {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     var path_buf: sys.PathBuf = undefined;
     // The command's words are what the script is run with: it answers with them, then echoes.
     const fake = try writeFakeSsh(dir, "ssh", "echo \"$RAVINE_TARGET $*\"\nexec cat", &path_buf);
-    defer {
-        sys.unlink(fake) catch {};
-        sys.rmdir(dir) catch {};
-    }
     const session = try spawn(fake, "me@devbox", &.{ "ravine", "engine", "relay" }, 5);
     const want = "me@devbox ravine engine relay\n";
     var got: [want.len]u8 = undefined;
@@ -602,39 +597,24 @@ test "a session's bytes go both ways, and its end is taken: no process is left" 
 }
 
 test "a session that ends by itself gives its exit code" {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     var path_buf: sys.PathBuf = undefined;
     const fake = try writeFakeSsh(dir, "ssh", "exit 7", &path_buf);
-    defer {
-        sys.unlink(fake) catch {};
-        sys.rmdir(dir) catch {};
-    }
     const session = try spawn(fake, "devbox", &.{"ravine"}, 5);
     var one: [1]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), try sys.readFull(session.fd, &one));
     sys.close(session.fd);
-    switch (wait(session.pid)) {
-        .exited => |code| try testing.expectEqual(@as(u8, 7), code),
-        .signalled, .gone => return error.TestUnexpectedResult,
-    }
+    try testing.expectEqual(Ended{ .exited = 7 }, wait(session.pid));
 }
 
 test "spawnWithStderr separates child stdout and stderr cleanly" {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-err-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     var path_buf: sys.PathBuf = undefined;
     const fake = try writeFakeSsh(dir, "ssh", "printf 'out-line\\n'; printf 'err-line\\n' >&2; exit 2", &path_buf);
-    defer {
-        sys.unlink(fake) catch {};
-        sys.rmdir(dir) catch {};
-    }
     const session = try spawnWithStderr(fake, "devbox", &.{"ravine"}, 5);
     var out_buf: [64]u8 = undefined;
     var err_buf: [64]u8 = undefined;
@@ -644,19 +624,13 @@ test "spawnWithStderr separates child stdout and stderr cleanly" {
     try testing.expectEqualStrings("err-line\n", err_buf[0..err_n]);
     sys.close(session.fd);
     sys.close(session.stderr_fd);
-    switch (wait(session.pid)) {
-        .exited => |code| try testing.expectEqual(@as(u8, 2), code),
-        .signalled, .gone => return error.TestUnexpectedResult,
-    }
+    try testing.expectEqual(Ended{ .exited = 2 }, wait(session.pid));
 }
 
 test "a session that closes its streams and stays is ended at the deadline, as one that times out" {
-    var dir_buf: sys.PathBuf = undefined;
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(dir);
-    defer sys.removeTreeQuiet(testing.allocator, dir, 1);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     var path_buf: sys.PathBuf = undefined;
     const fake = try writeFakeSsh(dir, "ssh", "echo said; exec sleep 5 <&- >&- 2>&-", &path_buf);
     const began = try sys.tryAwakeNs();
@@ -669,68 +643,24 @@ test "a session that closes its streams and stays is ended at the deadline, as o
 }
 
 test "concurrent writeFakeSsh and spawn never race on writable script descriptors (Linux ETXTBSY)" {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-etxtbsy-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(dir);
-    defer {
-        for (0..4) |t_idx| {
-            for (0..8) |iter| {
-                var p_buf: sys.PathBuf = undefined;
-                if (sys.pathZ(&p_buf, "{s}/ssh-{d}-{d}", .{ dir, t_idx, iter })) |p| {
-                    sys.unlink(p) catch {};
-                } else |_| {}
-            }
-        }
-        sys.rmdir(dir) catch {};
-    }
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
 
-    const Worker = struct {
-        dir: [:0]const u8,
-        idx: usize,
-        err: ?anyerror = null,
-
-        fn run(w: *@This()) void {
-            w.runImpl() catch |err| {
-                w.err = err;
-            };
-        }
-
-        fn runImpl(w: *@This()) !void {
+    try testdir.runCasesParallel(4, dir, struct {
+        fn run(idx: usize, _: std.mem.Allocator, in: [:0]const u8) !void {
             for (0..8) |iter| {
                 var name_buf: [32]u8 = undefined;
-                const name = try std.fmt.bufPrint(&name_buf, "ssh-{d}-{d}", .{ w.idx, iter });
+                const name = try std.fmt.bufPrint(&name_buf, "ssh-{d}-{d}", .{ idx, iter });
                 var path_buf: sys.PathBuf = undefined;
-                const fake = try writeFakeSsh(w.dir, name, "printf 'ok\\n'", &path_buf);
+                const fake = try writeFakeSsh(in, name, "printf 'ok\\n'", &path_buf);
                 const session = try spawn(fake, "devbox", &.{"ravine"}, 5);
                 var out_buf: [16]u8 = undefined;
                 const n = try sys.readFull(session.fd, &out_buf);
                 sys.close(session.fd);
-                const ended = wait(session.pid);
-                switch (ended) {
-                    .exited => |code| try testing.expectEqual(@as(u8, 0), code),
-                    .signalled, .gone => return error.TestUnexpectedResult,
-                }
+                try testing.expectEqual(Ended{ .exited = 0 }, wait(session.pid));
                 try testing.expectEqualStrings("ok\n", out_buf[0..n]);
             }
         }
-    };
-
-    var workers: [4]Worker = undefined;
-    var threads: [4]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer {
-        for (0..spawned) |i| threads[i].join();
-    }
-    for (0..4) |i| {
-        workers[i] = .{ .dir = dir, .idx = i };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (0..spawned) |i| threads[i].join();
-    spawned = 0;
-    for (workers) |w| {
-        if (w.err) |err| return err;
-    }
+    }.run);
 }

@@ -24,7 +24,7 @@ pub const sync = @import("sync.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 test "ssh reads the entries through the include line, in a path with a space, and ahead of the user's own settings" {
     var td = try testdir.make();

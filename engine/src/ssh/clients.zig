@@ -285,7 +285,7 @@ fn publicOf(gpa: std.mem.Allocator, base_dir: []const u8, out: *[line_len]u8) er
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 /// A key made from `seed`: its pair, the same at every run.
 fn testPair(seed: u8) !keygen.Generated {

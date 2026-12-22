@@ -355,25 +355,7 @@ pub const Registry = struct {
 };
 
 const testing = std.testing;
-
-fn testDir(buf: *sys.PathBuf) ![:0]const u8 {
-    var rnd: [8]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const p = try sys.pathZ(buf, "/tmp/ravine-hosts-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-    try sys.mkdirExclusive(p);
-    return p;
-}
-
-fn removeDir(dir: [:0]const u8) void {
-    const found = sys.listDir(testing.allocator, dir) catch return;
-    defer sys.freeNames(testing.allocator, found);
-    for (found) |name| {
-        var buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-        sys.unlink(child) catch continue;
-    }
-    sys.rmdir(dir) catch return;
-}
+const testdir = @import("testdir.zig");
 
 test "a host's name is a computer's name, and never this machine's" {
     for ([_][]const u8{ "devbox", "a", "mac-mini", "h2", "x-" }) |ok| try testing.expect(validName(ok));
@@ -427,9 +409,9 @@ test "a word with no dot is a computer of this machine, and name.host one of a h
 }
 
 test "the list is written whole, private, and read back as it was" {
-    var buf: sys.PathBuf = undefined;
-    const dir = try testDir(&buf);
-    defer removeDir(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     {
         // No file yet: an empty list, and none is written by reading.
         var none = try Registry.load(testing.allocator, dir);
@@ -499,9 +481,9 @@ test "a host is added once, by a name and a target the list takes, and the list 
 }
 
 test "a file that is no list, or names a host ssh would misread, is refused whole and left as it is" {
-    var buf: sys.PathBuf = undefined;
-    const dir = try testDir(&buf);
-    defer removeDir(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     const damaged = [_][]const u8{
         "",
         "not json",
@@ -534,9 +516,9 @@ test "a file that is no list, or names a host ssh would misread, is refused whol
 }
 
 test "the lock serializes concurrent load-modify-save writers so no added host is lost" {
-    var buf: sys.PathBuf = undefined;
-    const dir = try testDir(&buf);
-    defer removeDir(dir);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     const Worker = struct {
         data: []const u8,
         prefix: []const u8,

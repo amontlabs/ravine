@@ -138,17 +138,7 @@ fn spawnSsh(command: [:0]const u8, extra: []const [:0]const u8) !c.pid_t {
         argv[n] = a.ptr;
         n += 1;
     }
-    const pid = c.fork();
-    if (pid < 0) return error.TestUnexpectedResult;
-    if (pid == 0) {
-        const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDWR });
-        _ = c.dup2(null_fd, 0);
-        _ = c.dup2(null_fd, 1);
-        _ = c.dup2(null_fd, 2);
-        _ = c.execve("/usr/bin/ssh", &argv, c.environ);
-        c._exit(127);
-    }
-    return pid;
+    return io.proc.spawn(.{ .path = "/usr/bin/ssh", .argv = &argv, .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null });
 }
 
 /// The process id the command wrote to the file `path`, once it is there.
@@ -182,7 +172,7 @@ fn stop(pid: c.pid_t) void {
 }
 
 test "an ssh above a wrapper is found: the walk goes through programs that are no ssh" {
-    var td = try @import("testdir.zig").make();
+    var td = try @import("io").testdir.make();
     defer td.remove();
     var file_buf: sys.PathBuf = undefined;
     const file = try sys.pathZ(&file_buf, "{s}/pid", .{td.path()});
@@ -208,7 +198,7 @@ test "an ssh above a wrapper is found: the walk goes through programs that are n
 }
 
 test "an ssh above whose arguments cannot be read is refused, not left out" {
-    var td = try @import("testdir.zig").make();
+    var td = try @import("io").testdir.make();
     defer td.remove();
     var file_buf: sys.PathBuf = undefined;
     const file = try sys.pathZ(&file_buf, "{s}/pid", .{td.path()});

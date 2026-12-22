@@ -23,16 +23,13 @@ pub const ParseError = error{
 };
 
 pub const comment_default = "ravine-base";
-const key_type = "ssh-ed25519";
+const key_type = wire.ed25519_key_type;
 const openssh_magic = "openssh-key-v1\x00";
 const pem_header = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
 const pem_footer = "-----END OPENSSH PRIVATE KEY-----\n";
 const pem_header_line = "-----BEGIN OPENSSH PRIVATE KEY-----";
 const pem_footer_line = "-----END OPENSSH PRIVATE KEY-----";
 const pem_max = 16 * 1024;
-const pub_blob_prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
-const pub_blob_len = pub_blob_prefix.len + Ed25519.PublicKey.encoded_length;
-
 pub const Generated = struct {
     private_pem: []u8,
     public_line: []u8,
@@ -60,30 +57,11 @@ pub fn generateFromSeed(gpa: std.mem.Allocator, seed: [Ed25519.KeyPair.seed_leng
     var kp = Ed25519.KeyPair.generateDeterministic(seed) catch return error.IdentityElement;
     defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
 
-    // Public key blob: string("ssh-ed25519") || string(pub32) = 4+11+4+32 = 51 bytes.
-    var pub_blob: [4 + key_type.len + 4 + 32]u8 = undefined;
-    var p: usize = 0;
-    p = putSshString(&pub_blob, p, key_type);
-    p = putSshString(&pub_blob, p, &kp.public_key.bytes);
-
-    const b64_pub_len = std.base64.standard.Encoder.calcSize(pub_blob.len);
-    const pub_line_len = key_type.len + 1 + b64_pub_len + (if (comment.len > 0) 1 + comment.len else 0) + 1;
-    const public_line = try gpa.alloc(u8, pub_line_len);
+    const pub_blob: wire.Ed25519Blob = wire.ed25519_key_prefix.* ++ kp.public_key.bytes;
+    var pub_b64: [wire.ed25519_b64_len]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&pub_b64, &pub_blob);
+    const public_line = try std.mem.concat(gpa, u8, &.{ key_type, " ", &pub_b64, if (comment.len > 0) " " else "", comment, "\n" });
     errdefer gpa.free(public_line);
-    var pos: usize = 0;
-    @memcpy(public_line[pos..][0..key_type.len], key_type);
-    pos += key_type.len;
-    public_line[pos] = ' ';
-    pos += 1;
-    _ = std.base64.standard.Encoder.encode(public_line[pos..][0..b64_pub_len], &pub_blob);
-    pos += b64_pub_len;
-    if (comment.len > 0) {
-        public_line[pos] = ' ';
-        pos += 1;
-        @memcpy(public_line[pos..][0..comment.len], comment);
-        pos += comment.len;
-    }
-    public_line[pos] = '\n';
 
     // Private section (unencrypted, 8-byte block padded with 1, 2, 3, ...):
     //   uint32 check1, uint32 check2,
@@ -172,7 +150,7 @@ pub fn generateFromSeed(gpa: std.mem.Allocator, seed: [Ed25519.KeyPair.seed_leng
 /// encodings.
 pub fn parsePublicKey(text: []const u8) error{InvalidKey}!Ed25519.PublicKey {
     const parsed = wire.parseEd25519Line(text) orelse return error.InvalidKey;
-    return Ed25519.PublicKey.fromBytes(parsed.blob[pub_blob_prefix.len..][0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidKey;
+    return Ed25519.PublicKey.fromBytes(parsed.blob[wire.ed25519_key_prefix.len..][0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidKey;
 }
 
 /// Parses an unencrypted `openssh-key-v1` Ed25519 private key PEM (the exact format written by
@@ -229,9 +207,9 @@ pub fn parsePrivateKey(gpa: std.mem.Allocator, pem: []const u8) ParseError!Ed255
     if (num_keys != 1) return error.InvalidKey;
 
     const pub_blob = r.readString() catch return error.InvalidKey;
-    if (pub_blob.len != pub_blob_len) return error.InvalidKey;
-    if (!std.mem.eql(u8, pub_blob[0..pub_blob_prefix.len], pub_blob_prefix)) return error.InvalidKey;
-    const outer_pk = pub_blob[pub_blob_prefix.len..][0..Ed25519.PublicKey.encoded_length];
+    if (pub_blob.len != wire.ed25519_key_len) return error.InvalidKey;
+    if (!std.mem.eql(u8, pub_blob[0..wire.ed25519_key_prefix.len], wire.ed25519_key_prefix)) return error.InvalidKey;
+    const outer_pk = pub_blob[wire.ed25519_key_prefix.len..][0..Ed25519.PublicKey.encoded_length];
 
     const priv_section = r.readString() catch return error.InvalidKey;
     if (r.remaining().len != 0) return error.InvalidKey;
@@ -282,52 +260,20 @@ test "generated OpenSSH Ed25519 private key matches its public key and is accept
     // Verify with real /usr/bin/ssh-keygen -y -f when available on the host.
     const keygen_path: [:0]const u8 = "/usr/bin/ssh-keygen";
     if (sys.stat(keygen_path)) |_| {
-        var rnd: [8]u8 = undefined;
-        try sys.randomBytes(&rnd);
-        var dir_buf: sys.PathBuf = undefined;
-        const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-kg-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-        try sys.mkdirExclusive(dir);
-        defer {
-            var k_buf: sys.PathBuf = undefined;
-            if (sys.pathZ(&k_buf, "{s}/id_ed25519", .{dir})) |kp| {
-                sys.unlink(kp) catch |err| switch (err) {
-                    error.WriteFailed => {},
-                };
-            } else |_| {}
-            sys.rmdir(dir) catch |err| switch (err) {
-                error.WriteFailed => {},
-            };
-        }
+        var td = try io.testdir.make();
+        defer td.remove();
+        const dir = td.path();
         try sys.writeFileAtomic(dir, "id_ed25519", gen.private_pem);
         var key_buf: sys.PathBuf = undefined;
         const key_path = try sys.pathZ(&key_buf, "{s}/id_ed25519", .{dir});
 
-        var pipe_fds: [2]std.c.fd_t = undefined;
-        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
-        const pid = std.c.fork();
-        try testing.expect(pid >= 0);
-        if (pid == 0) {
-            _ = std.c.close(pipe_fds[0]);
-            _ = std.c.dup2(pipe_fds[1], std.c.STDOUT_FILENO);
-            _ = std.c.close(pipe_fds[1]);
-            const argv = [_:null]?[*:0]const u8{ keygen_path.ptr, "-y", "-f", key_path.ptr };
-            const envp = [_:null]?[*:0]const u8{};
-            _ = std.c.execve(keygen_path.ptr, &argv, &envp);
-            std.c._exit(127);
-        }
-        _ = std.c.close(pipe_fds[1]);
         var out_buf: [512]u8 = undefined;
-        const n = try sys.readFull(pipe_fds[0], &out_buf);
-        _ = std.c.close(pipe_fds[0]);
-        var status: c_int = 0;
-        try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
-        const st: u32 = @bitCast(status);
-        try testing.expect(std.c.W.IFEXITED(st) and std.c.W.EXITSTATUS(st) == 0);
+        const said = try io.testdir.outputOf(&out_buf, &.{ keygen_path, "-y", "-f", key_path });
 
         // `ssh-keygen -y` prints `ssh-ed25519 <b64>` (older OpenSSH) or `ssh-ed25519 <b64> <comment>` (OpenSSH 8.2+).
         const want_full = std.mem.trimEnd(u8, gen.public_line, "\r\n");
         const want_prefix = want_full[0 .. want_full.len - (" " ++ comment_default).len];
-        const got = std.mem.trimEnd(u8, out_buf[0..n], "\r\n");
+        const got = std.mem.trimEnd(u8, said, "\r\n");
         try testing.expect(std.mem.eql(u8, got, want_full) or std.mem.eql(u8, got, want_prefix));
     } else |_| {}
 }

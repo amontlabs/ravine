@@ -315,16 +315,9 @@ pub fn writeRemoteConf(
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
-fn writeFixtureFile(dir: [:0]const u8, name: []const u8, bytes: []const u8) !void {
-    var buf: sys.PathBuf = undefined;
-    const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir, name });
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    try sys.writeAll(fd, bytes);
-}
-
+const writeFixtureFile = testdir.writeFile;
 const runCasesParallel = testdir.runCasesParallel;
 
 test "commandOn uses configured remote_ravine_path and remote_data_dir when set" {

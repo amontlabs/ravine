@@ -521,7 +521,7 @@ fn takeBaseLock(base_dir: [:0]const u8) CaError!sys.FileLock {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 /// Builds a custom certificate line for negative verification tests (wrong type, principals,
 /// expiry, critical options, or forbidden extensions).
@@ -749,32 +749,8 @@ test "signUserKey produces a valid certificate accepted by verifyClientCert and 
         var cert_path_buf: sys.PathBuf = undefined;
         const cert_path = try sys.pathZ(&cert_path_buf, "{s}/client-cert.pub", .{td.path()});
 
-        var pipe_fds: [2]std.c.fd_t = undefined;
-        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&pipe_fds));
-        const pid = std.c.fork();
-        try testing.expect(pid >= 0);
-        if (pid == 0) {
-            _ = std.c.close(pipe_fds[0]);
-            _ = std.c.dup2(pipe_fds[1], std.c.STDOUT_FILENO);
-            _ = std.c.dup2(pipe_fds[1], std.c.STDERR_FILENO);
-            _ = std.c.close(pipe_fds[1]);
-            const argv = [_:null]?[*:0]const u8{ keygen_path.ptr, "-L", "-f", cert_path.ptr };
-            const envp = [_:null]?[*:0]const u8{};
-            _ = std.c.execve(keygen_path.ptr, &argv, &envp);
-            std.c._exit(127);
-        }
-        _ = std.c.close(pipe_fds[1]);
         var out_buf: [4096]u8 = undefined;
-        const n = try sys.readFull(pipe_fds[0], &out_buf);
-        _ = std.c.close(pipe_fds[0]);
-        var status: c_int = 0;
-        try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
-        const st: u32 = @bitCast(status);
-        const out = out_buf[0..n];
-        if (!(std.c.W.IFEXITED(st) and std.c.W.EXITSTATUS(st) == 0)) {
-            std.debug.print("ssh-keygen -L failed:\n{s}\n", .{out});
-            return error.TestUnexpectedResult;
-        }
+        const out = try testdir.outputOf(&out_buf, &.{ keygen_path, "-L", "-f", cert_path });
         try testing.expect(std.mem.indexOf(u8, out, "Type: ssh-ed25519-cert-v01@openssh.com user certificate") != null);
         try testing.expect(std.mem.indexOf(u8, out, "Key ID: \"ravine-client\"") != null);
         try testing.expect(std.mem.indexOf(u8, out, "Valid: forever") != null);

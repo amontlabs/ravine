@@ -17,6 +17,7 @@ pub const peer_auth = @import("peer_auth.zig");
 pub const hosts = @import("hosts.zig");
 pub const proc = @import("proc.zig");
 pub const tar = @import("tar.zig");
+pub const testdir = @import("testdir.zig");
 pub const remote = @import("remote.zig");
 pub const xfs_store = @import("xfs_store.zig");
 pub const server_setup = @import("server_setup.zig");

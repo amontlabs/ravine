@@ -794,7 +794,7 @@ pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, da
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 const inc = "/Users/me/Library/Application Support/Ravine/ssh/ravine.conf";
 const inc_line = "Include \"" ++ inc ++ "\"";

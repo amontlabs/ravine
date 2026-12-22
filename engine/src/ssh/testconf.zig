@@ -5,7 +5,7 @@
 const std = @import("std");
 const io = @import("io");
 const config = @import("config.zig");
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 const sys = io.sys;
 

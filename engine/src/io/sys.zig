@@ -16,6 +16,7 @@ const c = std.c;
 /// This file, so that the functions of `real` can call the free functions they share names with.
 const file = @This();
 const peer_auth = @import("peer_auth.zig");
+const testdir = @import("testdir.zig");
 
 pub const Fd = c.fd_t;
 pub const Uid = c.uid_t;
@@ -1555,18 +1556,12 @@ const Real = struct {
 };
 
 test "a flush, a lock and an atomic write" {
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer _ = c.rmdir(dir.ptr);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     try writeFileAtomic(dir, "f", "hello");
     var f_buf: PathBuf = undefined;
     const f = try pathZ(&f_buf, "{s}/f", .{dir});
-    defer unlink(f) catch |err| switch (err) {
-        error.WriteFailed => @panic("the test file cannot be removed"),
-    };
     const back = try readFileAlloc(std.testing.allocator, f, 100);
     defer std.testing.allocator.free(back);
     try std.testing.expectEqualStrings("hello", back);
@@ -1583,12 +1578,9 @@ test "a flush, a lock and an atomic write" {
 }
 
 test "a directory that cannot be read is neither missing nor empty" {
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-list-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer _ = c.rmdir(dir.ptr);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     const empty = try listDir(std.testing.allocator, dir);
     defer freeNames(std.testing.allocator, empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
@@ -1606,23 +1598,9 @@ test "a directory that cannot be read is neither missing nor empty" {
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
 
 test "a directory read for named files stops at the first other entry and follows no link" {
-    const gpa = std.testing.allocator;
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-among-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer {
-        if (listDir(gpa, dir)) |left| {
-            defer freeNames(gpa, left);
-            for (left) |n| {
-                var p_buf: PathBuf = undefined;
-                const p = pathZ(&p_buf, "{s}/{s}", .{ dir, n }) catch continue;
-                if (c.unlink(p.ptr) != 0) _ = c.rmdir(p.ptr);
-            }
-        } else |_| {}
-        _ = c.rmdir(dir.ptr);
-    }
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     const names = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
     var p_buf: PathBuf = undefined;
 
@@ -1679,24 +1657,15 @@ test "a size below zero is refused, never read as an empty file" {
 }
 
 test "a file, a directory and a link read the same through a path and through a descriptor" {
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-stat-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer _ = c.rmdir(dir.ptr);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     try writeFileAtomic(dir, "f", "hello");
     var f_buf: PathBuf = undefined;
     const f = try pathZ(&f_buf, "{s}/f", .{dir});
-    defer unlink(f) catch |err| switch (err) {
-        error.WriteFailed => @panic("the test file cannot be removed"),
-    };
     var l_buf: PathBuf = undefined;
     const l = try pathZ(&l_buf, "{s}/l", .{dir});
     try std.testing.expectEqual(@as(c_int, 0), c.symlink("f", l.ptr));
-    defer unlink(l) catch |err| switch (err) {
-        error.WriteFailed => @panic("the test link cannot be removed"),
-    };
 
     const by_path = try stat(f);
     try std.testing.expectEqual(Info.Kind.file, by_path.kind);
@@ -1736,12 +1705,9 @@ test "random bytes fill the whole buffer, of any size, and differ between two ca
 }
 
 test "a directory is locked once, through any descriptor of it, and released when its holder closes" {
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-dirlock-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer _ = c.rmdir(dir.ptr);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     const a = try openDir(dir);
     const b = try openDir(dir);
     defer close(b);
@@ -1793,17 +1759,11 @@ test "a descriptor that cannot be set not to wait is a failure, never left as it
 }
 
 test "a file written only when none is there never replaces one, and leaves no new file beside it" {
-    var dir_buf: PathBuf = undefined;
-    var bytes: [8]u8 = undefined;
-    try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/ravine-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
-    try mkdirPrivate(dir);
-    defer _ = c.rmdir(dir.ptr);
+    var td = try testdir.make();
+    defer td.remove();
+    const dir = td.path();
     var f_buf: PathBuf = undefined;
     const f = try pathZ(&f_buf, "{s}/pin", .{dir});
-    defer unlink(f) catch |err| switch (err) {
-        error.WriteFailed => @panic("the test file cannot be removed"),
-    };
     try std.testing.expectEqual(Created.written, try writeFileNew(dir, "pin", "first"));
     try std.testing.expectEqual(@as(u32, 0o600), (try stat(f)).mode & 0o777);
     // No check of the caller first: the second write finds the first and leaves it.

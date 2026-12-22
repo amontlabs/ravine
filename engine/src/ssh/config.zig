@@ -180,7 +180,7 @@ pub fn writeManaged(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8,
 }
 
 const testing = std.testing;
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 
 const sample_ravine: Options = .{ .ravine = "/usr/local/bin/ravine" };
 fn sample(alias: []const u8, id: u64) Entry {

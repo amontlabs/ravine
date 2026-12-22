@@ -502,7 +502,7 @@ test "a setting that is missing, or in a form not known, is never allowed" {
 // the forms `judge` reads.
 
 const testconf = @import("testconf.zig");
-const testdir = @import("testdir.zig");
+const testdir = @import("io").testdir;
 const sys = @import("io").sys;
 
 /// The output of the last live run, which what it returns points into.
