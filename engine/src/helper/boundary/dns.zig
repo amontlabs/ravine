@@ -1161,7 +1161,8 @@ pub const Server = struct {
     /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
     /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
     const udp_max = 64;
-    const udp_workers = 8;
+    /// Workers that wait for the next query rather than end.
+    const udp_idle_max = 8;
     const udp_buf_len = 4096;
     const tcp_max = 16;
     /// How long one query over TCP may take, from its first byte to the last of its answer.
@@ -1174,45 +1175,80 @@ pub const Server = struct {
         buf: [udp_buf_len]u8,
     };
 
+    /// The queries over UDP that wait on the upstream, and the threads that ask them. Every query
+    /// in the queue has a worker of its own on its way to it, so one the upstream is slow to
+    /// answer, or never answers, holds up no other.
     const UdpPool = struct {
         mutex: c.pthread_mutex_t = .{},
-        cond: c.pthread_cond_t = .{},
+        /// A query was queued, the pool closed, or its last worker ended.
+        changed: c.pthread_cond_t = .{},
         jobs: [udp_max]UdpJob = undefined,
         head: usize = 0,
-        tail: usize = 0,
         count: usize = 0,
         closed: bool = false,
-        threads: [udp_workers]?std.Thread = @splat(null),
-        n_threads: usize = 0,
+        workers: usize = 0,
+        /// The workers that wait for a query.
+        idle: usize = 0,
+
+        fn lock(pool: *UdpPool) void {
+            _ = c.pthread_mutex_lock(&pool.mutex);
+        }
+        fn unlock(pool: *UdpPool) void {
+            _ = c.pthread_mutex_unlock(&pool.mutex);
+        }
+
+        /// Copies the next query into `job`, waiting for one. False when the worker is to end:
+        /// the pool closed, or enough others wait already. Called with the lock held.
+        fn take(pool: *UdpPool, job: *UdpJob) bool {
+            while (pool.count == 0) {
+                if (pool.closed or pool.idle >= udp_idle_max) return false;
+                pool.idle += 1;
+                _ = c.pthread_cond_wait(&pool.changed, &pool.mutex);
+                pool.idle -= 1;
+            }
+            const next = &pool.jobs[pool.head];
+            job.from = next.from;
+            job.len = next.len;
+            @memcpy(job.buf[0..job.len], next.buf[0..next.len]);
+            pool.head = (pool.head + 1) % udp_max;
+            pool.count -= 1;
+            return true;
+        }
     };
 
-    fn startUdpPool(s: *Server) !void {
-        const pool = std.heap.page_allocator.create(UdpPool) catch return error.SystemResources;
-        pool.* = .{};
-        s.udp_pool = pool;
-        errdefer s.stopUdpPool();
-        for (0..udp_workers) |i| {
-            pool.threads[i] = try std.Thread.spawn(.{}, udpWorker, .{ s, pool });
-            pool.n_threads = i + 1;
+    /// Queues the query `msg` for a worker, and starts one when none waits for it. A query past
+    /// `udp_max`, or with no thread to be had for it, is dropped.
+    fn queueUdp(s: *Server, pool: *UdpPool, msg: []const u8, from: net.Address) void {
+        pool.lock();
+        defer pool.unlock();
+        if (s.udp_inflight.load(.acquire) >= udp_max) return;
+        if (pool.count >= pool.idle) {
+            if (std.Thread.spawn(.{}, udpWorker, .{ s, pool })) |t| {
+                t.detach();
+                pool.workers += 1;
+            } else |_| if (pool.workers == 0) return;
         }
+        const job = &pool.jobs[(pool.head + pool.count) % udp_max];
+        job.from = from;
+        job.len = @intCast(msg.len);
+        @memcpy(job.buf[0..msg.len], msg);
+        pool.count += 1;
+        _ = s.udp_inflight.fetchAdd(1, .acq_rel);
+        _ = c.pthread_cond_signal(&pool.changed);
     }
 
+    /// Drops the queries no worker took, and waits for each worker to end. The UDP loop, which
+    /// queues them, has ended.
     fn stopUdpPool(s: *Server) void {
         const pool = s.udp_pool orelse return;
-        _ = c.pthread_mutex_lock(&pool.mutex);
+        pool.lock();
         pool.closed = true;
-        // Drop any unstarted queued jobs since the server is stopping.
-        if (pool.count > 0) {
-            _ = s.udp_inflight.fetchSub(@intCast(pool.count), .acq_rel);
-            pool.count = 0;
-            pool.head = pool.tail;
-        }
-        _ = c.pthread_cond_broadcast(&pool.cond);
-        _ = c.pthread_mutex_unlock(&pool.mutex);
-        for (pool.threads[0..pool.n_threads]) |maybe_t| {
-            if (maybe_t) |t| t.join();
-        }
-        _ = c.pthread_cond_destroy(&pool.cond);
+        _ = s.udp_inflight.fetchSub(@intCast(pool.count), .acq_rel);
+        pool.count = 0;
+        _ = c.pthread_cond_broadcast(&pool.changed);
+        while (pool.workers > 0) _ = c.pthread_cond_wait(&pool.changed, &pool.mutex);
+        pool.unlock();
+        _ = c.pthread_cond_destroy(&pool.changed);
         _ = c.pthread_mutex_destroy(&pool.mutex);
         std.heap.page_allocator.destroy(pool);
         s.udp_pool = null;
@@ -1235,9 +1271,11 @@ pub const Server = struct {
         s.tcp = pair.tcp;
         s.port = pair.port;
         errdefer s.closeSockets();
-        try s.startUdpPool();
+        const pool = std.heap.page_allocator.create(UdpPool) catch return error.SystemResources;
+        pool.* = .{};
+        s.udp_pool = pool;
         errdefer s.stopUdpPool();
-        s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
+        s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{ s, pool });
         if (builtin.is_test) {
             if (s.test_before_tcp_thread) |f| f(s);
         }
@@ -1282,7 +1320,7 @@ pub const Server = struct {
         s.tcp = -1;
     }
 
-    fn udpLoop(s: *Server) void {
+    fn udpLoop(s: *Server, pool: *UdpPool) void {
         var in_buf: [udp_buf_len]u8 = undefined;
         var out_buf: [udp_buf_len]u8 = undefined;
         while (!s.stopping.load(.acquire)) {
@@ -1303,57 +1341,36 @@ pub const Server = struct {
                 },
                 .upstream => {},
             }
-            const pool = s.udp_pool orelse continue;
-            _ = c.pthread_mutex_lock(&pool.mutex);
-            if (pool.closed or s.udp_inflight.load(.acquire) >= udp_max or pool.count >= udp_max) {
-                _ = c.pthread_mutex_unlock(&pool.mutex);
-                continue;
-            }
-            const job = &pool.jobs[pool.tail];
-            job.from = got.from;
-            job.len = @intCast(got.n);
-            @memcpy(job.buf[0..got.n], msg);
-            pool.tail = (pool.tail + 1) % udp_max;
-            pool.count += 1;
-            _ = s.udp_inflight.fetchAdd(1, .acq_rel);
-            _ = c.pthread_cond_signal(&pool.cond);
-            _ = c.pthread_mutex_unlock(&pool.mutex);
+            s.queueUdp(pool, msg, got.from);
         }
     }
 
     fn udpWorker(s: *Server, pool: *UdpPool) void {
-        const out = std.heap.page_allocator.alloc(u8, message_max) catch return;
-        defer std.heap.page_allocator.free(out);
-        var job_buf: [udp_buf_len]u8 = undefined;
-        while (true) {
-            _ = c.pthread_mutex_lock(&pool.mutex);
-            while (pool.count == 0 and !pool.closed) {
-                _ = c.pthread_cond_wait(&pool.cond, &pool.mutex);
-            }
-            if (pool.count == 0) {
-                _ = c.pthread_mutex_unlock(&pool.mutex);
-                return;
-            }
-            const slot = &pool.jobs[pool.head];
-            const from = slot.from;
-            const len: usize = slot.len;
-            @memcpy(job_buf[0..len], slot.buf[0..len]);
-            pool.head = (pool.head + 1) % udp_max;
-            pool.count -= 1;
-            _ = c.pthread_mutex_unlock(&pool.mutex);
-
-            defer _ = s.udp_inflight.fetchSub(1, .acq_rel);
-            const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
-            const reply = s.resolver.answerBy(job_buf[0..len], false, out, deadline, s.cancel_pipe[0]) orelse continue;
-            if (builtin.is_test and s.test_answer_hold_ms > 0) {
-                var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
-                _ = c.nanosleep(&ts, null);
-            }
-            // A computer that is gone asks again, or not: nothing to do.
-            net.sendTo(s.udp, reply, from) catch |err| switch (err) {
-                error.Closed, error.TimedOut => {},
-            };
+        var out: [message_max]u8 = undefined;
+        var job: UdpJob = undefined;
+        pool.lock();
+        while (pool.take(&job)) {
+            pool.unlock();
+            s.answerUdp(&job, &out);
+            _ = s.udp_inflight.fetchSub(1, .acq_rel);
+            pool.lock();
         }
+        pool.workers -= 1;
+        if (pool.workers == 0) _ = c.pthread_cond_broadcast(&pool.changed);
+        pool.unlock();
+    }
+
+    fn answerUdp(s: *Server, job: *const UdpJob, out: []u8) void {
+        const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
+        const reply = s.resolver.answerBy(job.buf[0..job.len], false, out, deadline, s.cancel_pipe[0]) orelse return;
+        if (builtin.is_test and s.test_answer_hold_ms > 0) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
+            _ = c.nanosleep(&ts, null);
+        }
+        // A computer that is gone asks again, or not: nothing to do.
+        net.sendTo(s.udp, reply, job.from) catch |err| switch (err) {
+            error.Closed, error.TimedOut => {},
+        };
     }
 
     fn tcpLoop(s: *Server) void {
@@ -1429,7 +1446,7 @@ fn testQuery(id: u16, name: []const u8, qtype: u16, opt: bool, out: []u8) []cons
 /// A resolver upstream on loopback that answers every name with a public and a private address,
 /// an `HTTPS` record, a record of another name, and an `SVCB` record in the additional section;
 /// `cname.*` as an alias of `real.example.net`; `missing.*` with "no such name"; `private.*` with
-/// private addresses only. It notes every name it is asked.
+/// private addresses only; `silent.*` never. It notes every name it is asked.
 const MockUpstream = struct {
     udp: net.Fd = -1,
     tcp: net.Fd = -1,
@@ -1568,6 +1585,7 @@ const MockUpstream = struct {
         if (q.malformed) return null;
         m.note(q.name.text(), q.question);
         const name = q.name.text();
+        if (std.mem.startsWith(u8, name, "silent.")) return null;
         var w: Writer = .{ .out = out };
         w.int16(q.id);
         const missing = std.mem.startsWith(u8, name, "missing.");
@@ -2300,6 +2318,36 @@ test "slow TCP clients neither starve lookups over UDP nor hold the resolver whe
     server.stop();
     stopped = true;
     try testing.expect(net.monotonicMs() - t0 < 2000);
+}
+
+test "lookups the upstream never answers hold up no other lookup" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var up = mock.upstream();
+    up.timeout_ms = 10_000;
+    var r: Resolver = .{ .policy = p.of(), .upstream = up, .cache = cache };
+    var server: Server = .{ .resolver = &r };
+    try server.start();
+    defer server.stop();
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    // All the places but one wait on the upstream.
+    for (0..Server.udp_max - 1) |i| {
+        try net.sendTo(fd, testQuery(@intCast(i), "silent.example.com", type_a, false, &qbuf), server.address());
+    }
+    try net.sendTo(fd, testQuery(1000, "example.com", type_a, false, &qbuf), server.address());
+    _ = try net.recvFrom(fd, &out, 5000);
+    try testing.expectEqual(@as(u16, 1000), readU16(&out, 0));
 }
 
 test "the boundary's own lookup with no resolver to answer is told apart from a name with no address" {
