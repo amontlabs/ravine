@@ -128,6 +128,8 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
     case unknown(String)
     case unreadable(String)
     case writeFailed(String)
+    /// The list holds as many servers as `ravine` reads.
+    case full
 
     public var errorDescription: String? {
         switch self {
@@ -139,6 +141,7 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
         case .unknown(let n): "No server \(n)."
         case .unreadable(let why): "hosts.json is unreadable: \(why)"
         case .writeFailed(let why): "hosts.json was not written: \(why)"
+        case .full: "Ravine keeps at most \(HostRegistry.hostsMax) servers. Remove one, then try again."
         }
     }
 }
@@ -298,14 +301,25 @@ public struct HostRegistry: Sendable {
         return try body()
     }
 
+    /// Whether `entry` can be registered beside `hosts`.
+    private static func admit(_ entry: HostEntry, beside hosts: [HostEntry]) throws(HostRegistryError) {
+        if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        guard hosts.count < hostsMax else { throw .full }
+    }
+
+    /// Throws what `add` would now, so that it is known before anything is done on the server.
+    public func checkAdding(_ entry: HostEntry) throws(HostRegistryError) {
+        try Self.validate(entry)
+        try Self.admit(entry, beside: try loadToChange())
+    }
+
     /// Registers `entry`, stamped `addedAtNs` when it has none.
     @discardableResult
     public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> [HostEntry] {
         try Self.validate(entry)
         return try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
             var hosts = try loadToChange()
-            if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
-            guard hosts.count < Self.hostsMax else { throw .writeFailed("Ravine keeps at most \(Self.hostsMax) servers.") }
+            try Self.admit(entry, beside: hosts)
             var stamped = entry
             if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
             hosts.append(stamped)

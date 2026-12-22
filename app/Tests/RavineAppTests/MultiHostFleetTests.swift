@@ -1749,6 +1749,26 @@ final class FleetHarness {
         }
     }
 
+    /// A server the list has no room for, or no other place for, is refused before anything is asked
+    /// of it or installed on it, also when `ravine` filled the list since the app read it.
+    @Test func aServerTheListCannotTakeIsNeverInstalledOn() async throws {
+        let ready = ServerCheckResult(outcome: .ready, os: "Linux", arch: "x86_64")
+        try await updating([ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9), ready]) {
+            fleet, _, checks, installs in
+            try await waitUntil("devbox was asked") { checks() == 1 }
+            let registry = try #require(fleet.registry)
+            try registry.add(HostEntry(name: "mini", sshTarget: "me@mini"), nowNs: 1)
+            #expect(await fleet.installAndAddServer(name: "mini", target: "me@other", remoteDataDir: nil, check: ready) == .target)
+            #expect(fleet.addServerError == "mini is already added.")
+            for i in 0..<62 { try registry.add(HostEntry(name: "h\(i)", sshTarget: "h"), nowNs: 1) }
+            #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready) == .target)
+            #expect(fleet.addServerError == "Ravine keeps at most 64 servers. Remove one, then try again.")
+            #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .target)
+            #expect(checks() == 1 && installs() == 0)
+            #expect(try registry.load().count == 64)
+        }
+    }
+
     /// Such a server cannot connect, so each try at it asks for its version until one check is
     /// answered, the one just before the install too.
     @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])

@@ -240,7 +240,7 @@ public final class FleetStore {
     private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
-    @ObservationIgnored private let registry: HostRegistry?
+    @ObservationIgnored let registry: HostRegistry?
     @ObservationIgnored private let transportFactory: TransportFactory
     @ObservationIgnored private let storeFactory: StoreFactory
     @ObservationIgnored private let sshIncludeReaderOp: SshIncludeOp
@@ -885,6 +885,18 @@ public final class FleetStore {
         } catch { return .failure(error) }
     }
 
+    /// Why `hosts.json` would not take `entry`, as it is now: `ravine` writes it too. Asked before
+    /// anything is done on the server; the add itself asks again under the lock.
+    private func refusal(of entry: HostEntry) async -> HostRegistryError? {
+        guard let registry else { return nil }
+        return await Self.runBlockingIO {
+            do throws(HostRegistryError) {
+                try registry.checkAdding(entry)
+                return nil
+            } catch { return error }
+        }
+    }
+
     /// Probes a remote server over SSH without changing anything on it.
     @discardableResult
     public func checkServerForAdd(target: String, name: String?, remoteDataDir: String?) async -> AddServerStage {
@@ -895,6 +907,11 @@ public final class FleetStore {
         case .success(let entry): candidate = entry
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
+        if let refused = await refusal(of: candidate) {
+            guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+            addServerError = refused.errorDescription; addServerStage = .target; return .target
+        }
+        guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
         addServerError = nil; addServerStage = .checking(target: candidate.sshTarget)
         let checker = serverChecker, version = localVersion
         let result: ServerCheckResult
@@ -950,6 +967,11 @@ public final class FleetStore {
         case .failure(let error): addServerError = error.errorDescription; addServerStage = .target; return .target
         }
         let resolvedName = candidate.name, trimmedTarget = candidate.sshTarget, resolvedDir = candidate.remoteDataDir
+        if let refused = await refusal(of: candidate) {
+            guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+            addServerError = refused.errorDescription; addServerStage = .target; return .target
+        }
+        guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
         addServerLastCheck = check
 
         let skipsLinuxInstall = check.outcome == .installed
