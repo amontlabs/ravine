@@ -614,6 +614,18 @@ const script_head: []const u8 =
     \\  squeeze "$HOME"
     \\  HOME_CLEAN=${OUT%/}
     \\  LIB="$HOME_CLEAN/.local/lib/ravine"
+    \\  # Held on descriptor 9 by the one install or uninstall that changes what is there. It is no lock
+    \\  # of the programs' directory, which may be the data directory: an engine holds that one's.
+    \\  LOCK="$HOME_CLEAN/.local/lib/.ravine-install.lock"
+    \\  # Takes it until this script ends, waiting as the options $@ of flock say.
+    \\  take_lock() {
+    \\    if [ -L "$LOCK" ] || { [ -e "$LOCK" ] && [ ! -f "$LOCK" ]; }; then stop "$LOCK is in the way"; fi
+    \\    if ! true 2>/dev/null >>"$LOCK"; then stop "$LOCK could not be opened"; fi
+    \\    exec 9>>"$LOCK"
+    \\    flock "$@" 9
+    \\  }
+    \\  # What it starts does not keep the lock.
+    \\  service() { systemctl --user "$@" 9>&-; }
     \\  # Whether the link $1 leads into the programs' directory, with no `..` that leaves it.
     \\  leads_in() {
     \\    squeeze "$(readlink "$1" 2>/dev/null || true)"
@@ -830,8 +842,7 @@ pub const install_script: []const u8 = script_head ++
     \\  # One install at a time from here: one that nobody waits for any more may still be at it. The
     \\  # lock goes with this process.
     \\  if command -v flock >/dev/null 2>&1; then
-    \\    exec 9<"$LIB"
-    \\    if ! flock -w 240 9; then stop "another install is still finishing on this server"; fi
+    \\    if ! take_lock -w 240; then stop "another install is still finishing on this server"; fi
     \\    step
     \\  fi
     \\  check_bin_target
@@ -848,7 +859,7 @@ pub const install_script: []const u8 = script_head ++
     \\  }
     \\  drop_kept() { if only_files "$1"; then take_files "$1" || true; fi; }
     \\  in_use() {
-    \\    [ "$(readlink "$BIN" 2>/dev/null)" = "$DEST/ravine" ] && systemctl --user is-active --quiet ravine-engine.service
+    \\    [ "$(readlink "$BIN" 2>/dev/null)" = "$DEST/ravine" ] && service is-active --quiet ravine-engine.service
     \\  }
     \\  RAN=1
     \\  if each_kept false && ! in_use; then RAN=0; fi
@@ -889,7 +900,7 @@ pub const install_script: []const u8 = script_head ++
     \\  chmod 0644 "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  mv -f "$UNIT_TMP" "$UNIT" || { rm -f "$UNIT_TMP"; exit 1; }
     \\  printf 'RAVINE_PHASE service\n'
-    \\  if ! (systemctl --user daemon-reload >/dev/null && step && systemctl --user enable ravine-engine.service >/dev/null && step && systemctl --user restart ravine-engine.service >/dev/null && step && systemctl --user is-active --quiet ravine-engine.service); then
+    \\  if ! (service daemon-reload >/dev/null && step && service enable ravine-engine.service >/dev/null && step && service restart ravine-engine.service >/dev/null && step && service is-active --quiet ravine-engine.service); then
     \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\    exit 1
     \\  fi
@@ -916,9 +927,9 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  # The files go only once the engine is known to be stopped.
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    # A service whose unit has no file any more cannot be disabled, and can be stopped.
-    \\    systemctl --user disable --now ravine-engine.service >/dev/null 2>&1 ||
-    \\      systemctl --user stop ravine-engine.service >/dev/null 2>&1 || true
-    \\    SHOWN=$(systemctl --user show -p LoadState -p ActiveState ravine-engine.service 2>/dev/null) || SHOWN=""
+    \\    service disable --now ravine-engine.service >/dev/null 2>&1 ||
+    \\      service stop ravine-engine.service >/dev/null 2>&1 || true
+    \\    SHOWN=$(service show -p LoadState -p ActiveState ravine-engine.service 2>/dev/null) || SHOWN=""
     \\    case "$NL$SHOWN$NL" in
     \\      *"${NL}ActiveState=inactive$NL"*|*"${NL}ActiveState=failed$NL"*) ;;
     \\      *"${NL}ActiveState="*) stop "the engine is still running, so nothing was removed" ;;
@@ -940,7 +951,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    REMOVED_SERVICE=1
     \\  fi
     \\  if command -v systemctl >/dev/null 2>&1; then
-    \\    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    \\    service daemon-reload >/dev/null 2>&1 || true
     \\  fi
     \\  if [ -L "$BIN" ] && leads_in "$BIN" && ! passes "$BIN_REAL"; then
     \\    rm -f "$BIN" || stop "$BIN could not be removed"
@@ -2613,7 +2624,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         var buf: sys.PathBuf = undefined;
         const data_dir = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, data });
 
-        if (over_ssh and std.mem.endsWith(u8, data, "/data")) {
+        if (over_ssh) {
             var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data_dir });
             defer ran.deinit(testing.allocator);
             const replaced = std.mem.indexOf(u8, data, "0.2.0") != null;
@@ -2675,6 +2686,40 @@ test "a data directory reached through the programs' directory keeps the link an
         try rig.expectFile("short/record", "kept");
         try rig.expectNone(lib_path ++ "/0.1.0");
     }
+}
+
+test "an install under way holds no lock of an engine's, and gives its own to nothing it starts" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    // The data directory is the programs' folder, and its engine runs and holds it.
+    try rig.write(lib_path, "record", "kept");
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/" ++ lib_path, .{rig.home});
+    const engine = try sys.openDir(data);
+    defer sys.close(engine);
+    // The restart ends that engine, and starts one that takes the lock as an engine does.
+    try rig.program("systemctl",
+        \\if (: >&9) 2>/dev/null; then echo inherited >> '{0s}/systemctl.log'; fi
+        \\case "$*" in *restart*) flock -n '{1s}' true || {{ echo locked >> '{0s}/systemctl.log'; exit 1; }} ;; esac
+        \\echo ran >> '{0s}/systemctl.log'
+        \\
+    , .{ rig.td.path(), data });
+    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+    const log = try rig.log("systemctl.log");
+    defer testing.allocator.free(log);
+    try testing.expect(std.mem.indexOf(u8, log, "ran") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "inherited") == null);
+
+    // While the first engine runs, the install waits for nothing: it is the service that is restarted.
+    try sys.lockExclusive(engine);
+    try rig.program("systemctl", "", .{});
+    var again = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data, .limits = .{ .finish_ms = 5000 } });
+    defer again.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, again.outcome);
+    try rig.expectFile(lib_path ++ "/record", "kept");
 }
 
 test "an uninstall that cannot tell where the data is removes nothing" {
