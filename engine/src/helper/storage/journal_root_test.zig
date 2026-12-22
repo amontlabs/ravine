@@ -131,8 +131,9 @@ const World = struct {
     /// are worth something else by then than they were `before`.
     owed: [blocks]bool = @splat(false),
     before: [blocks]u64 = undefined,
-    /// Those a gap was said for meanwhile.
-    excused: [blocks]bool = @splat(false),
+    /// What each was worth as the last gap was said meanwhile, or 0: that gap stands for it, and for
+    /// nothing written after it.
+    covered: [blocks]u64 = @splat(0),
     obs: observer.Observer = undefined,
     reader: observer.NameReader = undefined,
     live: bool = false,
@@ -236,7 +237,7 @@ const World = struct {
             if (!w.owed[b]) w.before[b] = w.was[b];
             if (logged) {
                 w.owed[b] = w.before[b] != w.is[b];
-                w.excused[b] = w.excused[b] or (w.gap and w.was[b] != w.is[b]);
+                if (w.gap) w.covered[b] = w.is[b];
                 continue;
             }
             // What the journal owes is for its next commit block or superblock to say, not for a
@@ -246,11 +247,12 @@ const World = struct {
             // Bytes written in place that are what the log gave before the part still owed are its own.
             const own = w.owed[b] and now == w.before[b];
             const needs = from != w.is[b] or (b == x.b and now != w.is[b] and !(placed and own));
-            const gap = w.gap or (!placed and needs and w.excused[b]);
+            const gap = w.gap or (!placed and w.covered[b] == w.is[b]);
             if (!placed) {
                 w.owed[b] = false;
-                w.excused[b] = false;
+                w.covered[b] = 0;
             }
+            if (placed and w.owed[b] and (w.gap or w.said[b])) w.covered[b] = w.is[b];
             if (gap) {
                 w.told[b] = if (needs) 0 else if (w.said[b]) now else w.told[b];
                 continue;
@@ -258,11 +260,11 @@ const World = struct {
             if (needs and !w.said[b] and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
             if (w.said[b]) w.told[b] = now;
         }
-        if (w.gap and !logged and x.b != journal and x.b >= journal and x.b < journal + journal_len) w.covered(ext4.be32(&x.data, 8));
+        if (w.gap and !logged and x.b != journal and x.b >= journal and x.b < journal + journal_len) w.applied(ext4.be32(&x.data, 8));
     }
 
     /// A gap was said as transaction `seq` committed: it stands for each value that one gives.
-    fn covered(w: *World, seq: u32) void {
+    fn applied(w: *World, seq: u32) void {
         const t = &w.obs.txn;
         if (t.seq != seq) return;
         for (t.tagSlice()) |tag| if (tag.fs_block < blocks) {
@@ -424,7 +426,7 @@ const World = struct {
         w.txns.clearRetainingCapacity();
         w.waits = @splat(0);
         w.owed = @splat(false);
-        w.excused = @splat(false);
+        w.covered = @splat(0);
         w.j = .{ .seq = end +% @intFromBool(sup.start != 0 and w.rand.boolean()), .head = 1 + w.rand.uintLessThan(u32, journal_len - 1) };
         if (sup.start != 0) {
             const js = w.own.of(journal);
