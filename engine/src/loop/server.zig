@@ -3348,9 +3348,8 @@ pub const Engine = struct {
         const found = try self.resolveReceipt(arena, &loaded, e.target, .left);
         var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
         defer src.deinit();
-        // Pass 1: check every line whole before a byte is written, piggybacking `sections_present`
-        // and `hostTotals` so export writers skip empty sections in 0 ns and omit a separate
-        // `hostTotals` scan.
+        // Every line is checked whole before a byte is written. The same pass finds which sections
+        // have lines and what each host was sent, so the writers never read for either.
         var leak_scratch = LeakScratch.init(self.gpa);
         defer leak_scratch.deinit(self.gpa);
         var sections_present: u8 = 0;
@@ -3375,7 +3374,7 @@ pub const Engine = struct {
             }
             sections_present |= recorder.sectionBit(item.section);
         }
-        src.precomputed = .{
+        src.sum = .{
             .sections_present = sections_present,
             .hosts = try host_acc.toSlice(arena),
         };
@@ -4035,7 +4034,7 @@ const ExportJob = struct {
     fn text(job: *const ExportJob, w: *std.Io.Writer) !void {
         switch (job.format) {
             .markdown => try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
-            .jsonl, .bundle => try receipts.writeJsonlFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
+            .jsonl, .bundle => try receipts.writeJsonlFrom(w, job.r, job.src, job.include_record, job.include_diffs),
         }
     }
 
@@ -4066,8 +4065,8 @@ comptime {
 }
 
 /// The lines of a receipt's pieces, read from the record a block-aligned chunk at a time with a
-/// cached segment fd and optional section filter pushdown (`receipts.SliceSource` says what a
-/// source is): it holds one chunk of text and one parsed line, whatever the size of the span.
+/// cached segment fd, the lines of one section or all of them (`receipts.BucketSource` says what
+/// a source of lines is): it holds one chunk of text and one parsed line, whatever the size of the span.
 const PieceSource = struct {
     engine: *Engine,
     pieces: []const Engine.Piece,
@@ -4075,7 +4074,7 @@ const PieceSource = struct {
     /// The next line to read of the piece, or null before the piece is begun.
     next_seq: ?u64 = null,
     section_mask: u8 = receipts.all_sections,
-    precomputed: ?receipts.Summary = null,
+    sum: receipts.Summary = .{},
     seg_fd: recorder.SegmentFd = .{},
     chunk: std.ArrayList(u8) = .empty,
     chunk_secs: std.ArrayList(recorder.Section) = .empty,
@@ -4090,7 +4089,7 @@ const PieceSource = struct {
 
     const chunk_max = 64 << 10;
     pub const Error = error{ OutOfMemory, Damaged };
-    pub const RawLine = struct { raw: []const u8, section: recorder.Section };
+    const RawLine = struct { raw: []const u8, section: recorder.Section };
 
     fn deinit(src: *PieceSource) void {
         src.seg_fd.close();
@@ -4099,16 +4098,12 @@ const PieceSource = struct {
         if (src.line_arena) |*a| a.deinit();
     }
 
-    pub fn summary(src: *const PieceSource) ?receipts.Summary {
-        return src.precomputed;
+    pub fn summary(src: *const PieceSource) receipts.Summary {
+        return src.sum;
     }
 
-    pub fn rewind(src: *PieceSource) void {
-        src.rewindSection(receipts.all_sections);
-    }
-
-    pub fn rewindSection(src: *PieceSource, mask: u8) void {
-        src.section_mask = mask;
+    pub fn rewind(src: *PieceSource, only: ?receipts.Section) void {
+        src.section_mask = if (only) |s| receipts.sectionBit(s) else receipts.all_sections;
         src.piece = 0;
         src.next_seq = null;
         src.chunk.clearRetainingCapacity();
@@ -4117,10 +4112,6 @@ const PieceSource = struct {
         src.chunk_line_idx = 0;
         src.chunk_all_clean = false;
         src.chunk_sections_mask = 0;
-    }
-
-    pub fn scratch(src: *PieceSource) std.mem.Allocator {
-        return src.arena().allocator();
     }
 
     fn arena(src: *PieceSource) *std.heap.ArenaAllocator {
@@ -4187,7 +4178,7 @@ const PieceSource = struct {
         return src.chunk_sections_mask;
     }
 
-    pub fn nextRawWithMeta(src: *PieceSource) Error!?RawLine {
+    fn nextRawWithMeta(src: *PieceSource) Error!?RawLine {
         while (true) {
             if (src.chunk_pos < src.chunk.items.len) {
                 const pc = &src.pieces[src.piece];
@@ -4235,7 +4226,7 @@ const PieceSource = struct {
         return &src.line;
     }
 
-    pub fn next(src: *PieceSource) Error!?*const receipts.Line {
+    fn next(src: *PieceSource) Error!?*const receipts.Line {
         while (true) {
             if (src.chunk_pos < src.chunk.items.len) {
                 if (try src.nextFromChunk()) |l| return l;
@@ -4257,7 +4248,7 @@ const PieceSource = struct {
 
     fn cutsOf(src: *PieceSource, scope: *const recorder.Scope, at: recorder.Located) Error!receipts.Cutoffs {
         _ = src.arena().reset(.retain_capacity);
-        return src.engine.cutsAt(src.scratch(), &src.seg_fd, scope, at) catch |err| switch (err) {
+        return src.engine.cutsAt(src.arena().allocator(), &src.seg_fd, scope, at) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
         };
