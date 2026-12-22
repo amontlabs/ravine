@@ -15,9 +15,9 @@ const filmSources = [
   read('src/trilogy/films/announcement.ts'),
 ];
 
-const HEADLINE = 'Computers for agents, built on deterministic primitives.';
+const HEADLINE = 'Isolated computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Give agents full autonomy in reproducible computers you can rewind, fork and share across Macs and Linux servers. Ravine keeps an untamperable record outside the VM and runs isolated extensions so you can build whatever you need on top.';
+  'Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, giving you reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
