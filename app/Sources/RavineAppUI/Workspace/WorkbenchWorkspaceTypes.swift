@@ -162,7 +162,7 @@ enum WorkbenchFormat {
     }
 
     private static func localParts(ns: Int64) -> (tm: Darwin.tm, ms: Int) {
-        let totalMs = ns >= 0 ? ns / 1_000_000 : -((-ns + 999_999) / 1_000_000)
+        let totalMs = ns / 1_000_000 - (ns % 1_000_000 < 0 ? 1 : 0)
         let ms = Int(((totalMs % 1_000) + 1_000) % 1_000)
         var secs = time_t((totalMs - Int64(ms)) / 1_000)
         var broken = Darwin.tm()

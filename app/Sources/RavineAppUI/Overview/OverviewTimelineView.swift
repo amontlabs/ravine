@@ -514,7 +514,9 @@ struct OverviewTimeRange: Equatable, Sendable {
         let usable = max(1, width - Self.leftMargin - Self.rightMargin)
         let part = Double((x - Self.leftMargin) / usable)
         let clamped = max(0, min(1, part))
-        return t0Ns &+ Int64(clamped * spanNs)
+        // The span can be wider than an `Int64` holds, never wider than a `UInt64` does.
+        let offset = UInt64(exactly: (clamped * spanNs).rounded(.down)) ?? .max
+        return t0Ns &+ Int64(truncatingIfNeeded: offset)
     }
 
     /// Adaptive tick step in minutes (`[1, 5, 10, 15, 30, 60, 120, ...]`) so adjacent ticks stay
@@ -525,6 +527,14 @@ struct OverviewTimeRange: Equatable, Sendable {
         let pxPerMin = usable / CGFloat(spanMinutes)
         let candidates = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720, 1440]
         return candidates.first { CGFloat($0) * pxPerMin >= 70 } ?? 1440
+    }
+
+    /// The first whole `stepNs` at or after the start of the range, or nil past the last moment an
+    /// `Int64` holds.
+    func firstTickNs(stepNs: Int64) -> Int64? {
+        let rem = t0Ns % stepNs
+        let (tick, overflow) = t0Ns.addingReportingOverflow(rem > 0 ? stepNs - rem : -rem)
+        return overflow ? nil : tick
     }
 
     static func fit(earliestNs: Int64?, latestNs: Int64?, nowNs: Int64) -> OverviewTimeRange {
@@ -543,8 +553,9 @@ struct OverviewTimeRange: Equatable, Sendable {
             let lead = min(rawStart, t1 - minuteNs) - 30_000_000_000
             return OverviewTimeRange(t0Ns: lead, t1Ns: max(t1, lead + minuteNs))
         }
-        let floored = (rawStart >= 0 ? (rawStart / stepNs) : ((rawStart - stepNs + 1) / stepNs)) * stepNs
-        return OverviewTimeRange(t0Ns: min(floored, t1 - minuteNs), t1Ns: t1)
+        let rem = rawStart % stepNs
+        let (floored, overflow) = rawStart.subtractingReportingOverflow(rem < 0 ? rem + stepNs : rem)
+        return OverviewTimeRange(t0Ns: overflow ? .min : min(floored, t1 - minuteNs), t1Ns: t1)
     }
 }
 
@@ -1161,20 +1172,12 @@ final class OverviewAxisCanvasNSView: NSView {
         // Adaptive HH:MM ticks
         let stepMin = range.tickStepMinutes(width: W)
         let stepNs = Int64(stepMin) * OverviewTimeRange.minuteNs
-        let firstTick: Int64 = {
-            if range.t0Ns >= 0 {
-                let rem = range.t0Ns % stepNs
-                return rem == 0 ? range.t0Ns : range.t0Ns + (stepNs - rem)
-            }
-            return (range.t0Ns / stepNs) * stepNs
-        }()
-
         let tickColor = palette.swatch(.ink3).opacity(0.7).cgColor
         let textColor = palette.swatch(.ink3).cgColor
 
-        var t = firstTick
+        var tick = range.firstTickNs(stepNs: stepNs)
         var guardCount = 0
-        while t <= range.t1Ns, guardCount < 512 {
+        while let t = tick, t <= range.t1Ns, guardCount < 512 {
             guardCount += 1
             let tx = range.x(for: t, width: W).rounded()
             let s = WorkbenchFormat.hourMinute(ns: t)
@@ -1190,8 +1193,7 @@ final class OverviewAxisCanvasNSView: NSView {
                 OverviewCGText.draw(s, font: font, color: textColor, x: l0, centerY: 12, in: ctx)
             }
             let (next, overflow) = t.addingReportingOverflow(stepNs)
-            if overflow { break }
-            t = next
+            tick = overflow ? nil : next
         }
 
         // NOW timestamp & 7pt tick (neutral ink, or amber while recorder is behind)
