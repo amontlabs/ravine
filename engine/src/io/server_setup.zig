@@ -422,6 +422,8 @@ pub const Reason = enum {
     wrong_files,
     /// Something no install made is where the link to `ravine` goes: nothing was installed.
     file_in_way,
+    /// The server's disk, or this user's part of it, has no room left: nothing was installed.
+    disk_full,
     /// The archive of the files did not unpack there: nothing was installed.
     tar_failed,
     /// The list of the files did not get there whole: nothing was installed.
@@ -455,6 +457,7 @@ pub const Reason = enum {
             .no_systemd => "The systemd of this user (systemctl --user) does not answer on this server, so Ravine could not start its engine. Nothing was installed. Sign in to the server as this user so that systemctl --user status answers, then run this again.",
             .wrong_files => "The files sent are not those of this release, or do not run on this server. Nothing was installed.",
             .file_in_way => "A file that no install of Ravine made is at ~/.local/bin/ravine on this server, so nothing was installed. Move or remove it, then run this again.",
+            .disk_full => "The disk of this server is full, so nothing was installed. Free some space there, then run this again.",
             .tar_failed => "The files could not be unpacked on this server, so nothing was installed. Look there for free disk space, and for whether this user may write in ~/.local. Then run this again.",
             .bad_manifest => "The list of the files did not reach this server whole, so nothing was installed. Run this again.",
             .missing_args => "The home folder of this user is not known on this server, so nothing was changed. Set HOME there, then run this again.",
@@ -1388,7 +1391,8 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  no_flock() {
     \\    refuse no_flock
     \\  }
-    \\  if ! command -v flock >/dev/null 2>&1; then no_flock; fi
+    \\  # The one of busybox cannot wait for a while, and says so as if the lock were held.
+    \\  case "$(flock --help 2>&1)" in *-w*) ;; *) no_flock ;; esac
     \\  if [ -z "$(show_service -p ActiveState)" ]; then
     \\    refuse no_systemd
     \\  fi
@@ -1400,14 +1404,21 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  no_drop_in
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
-    \\  mkdir -p "$LIB" || exit 1
+    \\  # Stops as something could not be written in the programs' directory: WHY is what the program that
+    \\  # tried says of it.
+    \\  cannot_write() {
+    \\    if [ "$LIB_EXISTED" -eq 0 ]; then rmdir "$LIB" 2>/dev/null || true; fi
+    \\    case "$WHY" in *"No space left"*|*"uota exceeded"*) refuse disk_full ;; esac
+    \\    stop "~/.local/lib/ravine could not be written on this server, so nothing was installed. Look there for what is at that place, and for whether this user may write there. Then run this again."
+    \\  }
+    \\  WHY=$(mkdir -p "$LIB" 2>&1) || cannot_write
     \\  DATA_DIR="${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
     \\  look "$DATA_DIR"
     \\  # An install that was cut between its two renames left the version it was to replace under
     \\  # another name.
     \\  for left in "$LIB"/.old-*; do
     \\    if is_left "${left##*/}" .old- && [ -f "$left/ravine-engine" ] && [ ! -e "$LIB/$LEFT" ] && [ ! -L "$LIB/$LEFT" ]; then
-    \\      mv "$left" "$LIB/$LEFT" || exit 1
+    \\      WHY=$(mv "$left" "$LIB/$LEFT" 2>&1) || cannot_write
     \\    fi
     \\  done
     \\  clear_all_left() { for kind in .staging- .ready- .gone-; do clear_left "$kind"; done; }
@@ -1420,7 +1431,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  done
     \\  STAGE="$LIB/.staging-$VER-$$"
     \\  # An uninstall that ends now takes the programs' directory with it.
-    \\  mkdir -m 0700 "$STAGE" 2>/dev/null || { mkdir -p "$LIB" && mkdir -m 0700 "$STAGE"; } || exit 1
+    \\  mkdir -m 0700 "$STAGE" 2>/dev/null || WHY=$(mkdir -p "$LIB" 2>&1 && mkdir -m 0700 "$STAGE" 2>&1) || cannot_write
     \\  # An uninstall takes the directory of an install that waits for its files.
     \\  TAKEN="an uninstall ran on this server meanwhile, so nothing was installed"
     \\  cleanup_stage() {
@@ -1468,7 +1479,13 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  AGAIN=no
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
-    \\  if ! true 2>/dev/null >"$MANIFEST"; then stop "$TAKEN"; fi
+    \\  # What the shell writes itself, it does not say why it cannot.
+    \\  not_listed() {
+    \\    if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
+    \\    WHY=$(head -c 65536 /dev/zero | tee "$STAGE/.room" 2>&1 >/dev/null)
+    \\    cannot_write
+    \\  }
+    \\  if ! true 2>/dev/null >"$MANIFEST"; then not_listed; fi
     \\  GOT_END=0
     \\  while IFS=' ' read -r fname fhash; do
     \\    if [ "$fname" = "END" ]; then
@@ -1486,7 +1503,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    if [ -z "$fhash" ]; then
     \\      refuse bad_manifest
     \\    fi
-    \\    if ! printf '%s %s\n' "$fname" "$fhash" 2>/dev/null >>"$MANIFEST"; then stop "$TAKEN"; fi
+    \\    if ! printf '%s %s\n' "$fname" "$fhash" 2>/dev/null >>"$MANIFEST"; then not_listed; fi
     \\  done
     \\  if [ "$GOT_END" -ne 1 ]; then
     \\    refuse bad_manifest
@@ -1495,8 +1512,9 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  trap '' HUP PIPE
     \\  printf 'RAVINE_STREAM\n'
     \\  if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
-    \\  if ! tar -xf - -C "$STAGE"; then
+    \\  if ! WHY=$(tar -xf - -C "$STAGE" 2>&1); then
     \\    if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
+    \\    case "$WHY" in *"No space left"*|*"uota exceeded"*) refuse disk_full ;; esac
     \\    refuse tar_failed
     \\  fi
     \\  # It has them all. An uninstall takes the directory by a rename too: only one of the two is made.
@@ -2429,7 +2447,7 @@ const Push = struct {
                 .changed_meanwhile => if (self.looks > 1) {
                     self.reason = reason;
                 },
-                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
+                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .unfinished, .putting_back => {},
             };
@@ -2555,7 +2573,7 @@ const Push = struct {
                         res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => {},
                 };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null) {
@@ -3363,7 +3381,7 @@ const Rig = struct {
         try rig.bundleOf("0.2.0");
         try writeFakeSystemd(rig.bin, rig.td.path());
         // The real one, and its use written down. A Mac has none.
-        const flock = if (sys.is_darwin) "exec /usr/bin/perl -e '" ++ mac_flock ++ "' -- \"$@\"" else "exec /usr/bin/flock \"$@\"";
+        const flock = if (sys.is_darwin) "if [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nexec /usr/bin/perl -e '" ++ mac_flock ++ "' -- \"$@\"" else "exec /usr/bin/flock \"$@\"";
         try rig.program("flock", "echo \"$*\" >> '{s}/flock.log'\n{s}\n", .{ rig.td.path(), flock });
         try rig.program("sudo", "touch '{s}/sudo.ran'\nexit 99\n", .{rig.td.path()});
         var body_buf: [512]u8 = undefined;
@@ -4342,7 +4360,7 @@ test "an install refuses before it changes anything" {
                 var buf: sys.PathBuf = undefined;
                 try sys.unlink(try sys.pathZ(&buf, "{s}/flock", .{rig.bin}));
             } else try rig.program("flock", "exit 66\n", .{}),
-            .lock => try rig.program("flock", "exit 1\n", .{}),
+            .lock => try rig.program("flock", "if [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nexit 1\n", .{}),
             .systemd => try rig.onSystemctl("exit 1\n"),
             .release => try rig.bundleOf("0.1.0"),
             .program => try testdir.writeFile(rig.bundle, "ravine", "#!/no/such/program\n"),
@@ -5088,6 +5106,47 @@ test "an answer of systemd that is missing once changes nothing of what an insta
             try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
         }
     }.run);
+}
+
+test "what a server lacks for an install is told as what it is: another flock, or room on the disk" {
+    const gpa = testing.allocator;
+    const full = "case \"$*\" in {s}) echo 'mkdir: cannot create directory: No space left on device' >&2; exit 1 ;; esac\nexec /bin/mkdir \"$@\"\n";
+    const Case = struct { what: enum { other_flock, no_room_for_programs, no_room_for_files, no_room_for_list, no_room_to_unpack, not_writable }, reason: ?Reason, says: []const u8 };
+    const cases = [_]Case{
+        .{ .what = .other_flock, .reason = .no_flock, .says = "The program flock, of the package util-linux, is missing" },
+        .{ .what = .no_room_for_programs, .reason = .disk_full, .says = "The disk of this server is full" },
+        .{ .what = .no_room_for_files, .reason = .disk_full, .says = "The disk of this server is full" },
+        .{ .what = .no_room_for_list, .reason = .disk_full, .says = "The disk of this server is full" },
+        .{ .what = .no_room_to_unpack, .reason = .disk_full, .says = "The disk of this server is full" },
+        .{ .what = .not_writable, .reason = null, .says = "~/.local/lib/ravine could not be written on this server" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{t}\n", .{case.what});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        switch (case.what) {
+            // As busybox has it: with no `-w`, which it refuses with the end of a lock that is held.
+            .other_flock => try rig.program("flock", "case \"$*\" in *--help*|*-w*) echo 'Usage: flock [-sxun] FD | {{ FILE [-c] PROG ARGS }}' >&2; exit 1 ;; esac\nexit 0\n", .{}),
+            .no_room_for_programs => try rig.program("mkdir", full, .{"*/.local/lib/ravine*"}),
+            .no_room_for_files => try rig.program("mkdir", full, .{"*/.staging-*"}),
+            // The directory of the files takes none, and what says why is what writes there.
+            .no_room_for_list => {
+                try rig.program("mkdir", "case \"$*\" in *.staging-*) shift 2; exec /bin/mkdir -m 0500 \"$@\" ;; esac\nexec /bin/mkdir \"$@\"\n", .{});
+                try rig.program("tee", "cat >/dev/null; echo 'tee: No space left on device' >&2; exit 1\n", .{});
+            },
+            .no_room_to_unpack => try rig.program("tar", "cat >/dev/null; echo 'tar: ravine: Cannot write: No space left on device' >&2; exit 2\n", .{}),
+            .not_writable => try rig.write(".local/lib", "ravine", "a file"),
+        }
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        errdefer std.debug.print("{t} {?t}: {?s}\n", .{ res.outcome, res.reason, res.detail });
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(case.reason, res.reason);
+        try testing.expect(std.mem.startsWith(u8, res.detail.?, case.says));
+        if (case.what != .not_writable) try rig.expectNone(lib_path);
+        try rig.expectNone(unit_path);
+    }
 }
 
 test "an engine at a path with other letters is asked by that path" {

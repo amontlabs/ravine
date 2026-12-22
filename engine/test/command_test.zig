@@ -6285,7 +6285,7 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     // Fake tools on server PATH: systemctl, uname (Linux x86_64), stat (btrfs CoW), loginctl, sha256sum.
     try io.server_setup.writeFakeSystemd(fake_bin, tmp.path());
     // A Mac has none, and nothing holds a lock here.
-    const fl = try writeExe(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n");
+    const fl = try writeExe(fake_bin, "flock", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n");
     defer gpa.free(fl);
     const un = try writeExe(fake_bin, "uname", "#!/bin/sh\nif [ \"$1\" = -s ]; then echo Linux; elif [ \"$1\" = -m ]; then echo x86_64; else echo 'Linux x86_64'; fi\n");
     defer gpa.free(un);

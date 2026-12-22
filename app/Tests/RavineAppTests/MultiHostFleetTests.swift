@@ -2061,7 +2061,7 @@ final class FleetHarness {
             (.wrongFiles, "The server files are not of this release."), (.wentBack, "Ravine did not start on devbox."),
             (.noneRuns, "Ravine did not start on devbox."), (.systemdFailed, "systemd did not do as asked on devbox."),
             (.stillStarting, "Ravine on devbox is still starting."),
-            (.fileInWay, "File in the way on devbox."), (.tarFailed, "Could not unpack files on devbox."),
+            (.fileInWay, "File in the way on devbox."), (.diskFull, "The disk of devbox is full."), (.tarFailed, "Could not unpack files on devbox."),
             (.badManifest, "The list of files did not reach devbox whole."), (.missingArgs, "The home folder on devbox is not known."),
             (.unfinished, "The install on devbox may still be finishing."), (.puttingBack, "Ravine on devbox is being put back."),
         ]

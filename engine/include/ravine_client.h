@@ -639,7 +639,7 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
  * the service starts cannot be read, or a drop-in names its engine), "changed_meanwhile" (the server has another release than before the files were sent),
  * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
  * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
- * "file_in_way" (something no install made is at ~/.local/bin/ravine), "tar_failed" (the files did not
+ * "file_in_way" (something no install made is at ~/.local/bin/ravine), "disk_full", "tar_failed" (the files did not
  * unpack), "bad_manifest" (the list of them did not arrive whole), "missing_args" (the home folder is not known),
  * "went_back" (the engine did not start and "found_version" runs there again) and "none_runs" (it did
  * not start and no other runs), both with "outcome" "service_start_failed", "systemd_failed" (the user's

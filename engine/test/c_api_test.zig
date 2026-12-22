@@ -4764,7 +4764,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     try io.server_setup.writeFakeSystemd(fake_bin, root);
     // A Mac has none, and nothing holds a lock here.
     var fl_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
+    _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
     const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
@@ -4818,7 +4818,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     const tamper_bin = try sys.pathZ(&tamper_bin_buf, "{s}/tamper-bin", .{root});
     try sys.mkdirPrivate(tamper_bin);
     try io.server_setup.writeFakeSystemd(tamper_bin, root);
-    _ = try writeExecutableFile(tamper_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
+    _ = try writeExecutableFile(tamper_bin, "flock", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo ' -w, --timeout <secs>'; exit; fi\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
     var tamper_tar_buf: sys.PathBuf = undefined;
     _ = try writeExecutableFile(tamper_bin, "tar",
         \\#!/bin/sh

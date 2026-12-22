@@ -977,6 +977,7 @@ public final class FleetStore {
         case .noSystemd: "systemctl --user does not answer on \(hostName)"
         case .wrongFiles: "The server files are not of this release"
         case .fileInWay: "File in the way on \(hostName)"
+        case .diskFull: "The disk of \(hostName) is full"
         case .tarFailed: "Could not unpack files on \(hostName)"
         case .badManifest: "The list of files did not reach \(hostName) whole"
         case .missingArgs: "The home folder on \(hostName) is not known"
@@ -1239,7 +1240,7 @@ public final class FleetStore {
                 addServerLastCheck = newer; addServerStage = .serverNewer(newer)
             case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
             case .unfinished, .puttingBack, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
-            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
+            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .diskFull, .tarFailed, .badManifest, .missingArgs,
                  .wentBack, .noneRuns, .systemdFailed, nil:
                 addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
             }
@@ -1490,7 +1491,7 @@ public final class FleetStore {
                 updateUnanswered(hostName, fromVersion: check.installedVersion, before: before, mayBeDoneLater: true)
                 return
             }
-        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
+        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .diskFull, .tarFailed, .badManifest, .missingArgs,
              .wentBack, .noneRuns, .systemdFailed, nil: break
         }
         updateEndKnown(hostName)

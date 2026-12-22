@@ -551,7 +551,7 @@ fn runInstall(
 fn exitOf(reason: ?server_setup.Reason) Exit {
     return switch (reason orelse return .failed) {
         .newer_installed, .engine_unknown => .refused,
-        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => .failed,
+        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => .failed,
     };
 }
 
