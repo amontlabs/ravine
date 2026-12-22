@@ -2532,6 +2532,31 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.stop();
 }
 
+fn caseFaultPauseEndsHolds(slot: usize) !void {
+    const hold = @import("boundary").hold;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    var held: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    switch (try holds.admit(&held, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    run.r.hook.mutex.lock();
+    run.r.hook.paused_by_fault = true;
+    run.r.hook.mutex.unlock();
+    run.r.mutex.lock();
+    run.r.pauseOnFault();
+    run.r.mutex.unlock();
+    const still_held = holds.parked(&held);
+    if (still_held) holds.endAll();
+    try testing.expect(!still_held);
+    try run.stop();
+}
+
 fn caseFactLineAfterFaultGap(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -2585,6 +2610,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseResumeAfterFault,
+        caseFaultPauseEndsHolds,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,

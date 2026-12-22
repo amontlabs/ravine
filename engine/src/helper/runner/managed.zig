@@ -784,6 +784,8 @@ pub const Runner = struct {
                     return;
                 };
                 r.phase = .paused;
+                // Its held requests end as at any pause, saying so.
+                r.net.endHolds();
                 if (r.serving) r.server.push(.paused_by_fault);
                 if (r.link) |l| l.storageFault();
             },
