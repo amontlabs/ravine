@@ -909,6 +909,8 @@ pub const Fs = struct {
         const size = self.geo.inode_size;
         const per = block_size / size;
         const before = raw.*;
+        const any = scanFirst(raw, 0, block_size, tokens);
+        const holds = any.tok != null or any.pem != null;
         var changed = false;
         var i: usize = 0;
         // Each turn goes past an inode in use, or past a run of the others.
@@ -916,10 +918,10 @@ pub const Fs = struct {
             var end = i + 1;
             if (live.isSet(i)) {
                 self.where.ino = first + @as(u32, @intCast(i));
-                if (try self.scrubInode(raw[i * size ..][0..size], tokens)) changed = true;
+                if (try self.scrubInode(raw[i * size ..][0..size], holds, tokens)) changed = true;
             } else {
                 while (end < per and !live.isSet(end)) end += 1;
-                if (names.erase(raw[i * size .. end * size], tokens)) changed = true;
+                if (holds and names.erase(raw[i * size .. end * size], tokens)) changed = true;
             }
             i = end;
         }
@@ -935,15 +937,12 @@ pub const Fs = struct {
     }
 
     /// Scrubs what the inode of bytes `bytes`, in use, holds besides its data; returns whether they
-    /// changed.
-    fn scrubInode(self: *Fs, bytes: []u8, tokens: []const []const u8) Error!bool {
+    /// changed. `holds` says whether a token or a private key may start in its block: few do, and a
+    /// disk may hold a million inodes.
+    fn scrubInode(self: *Fs, bytes: []u8, holds: bool, tokens: []const []const u8) Error!bool {
         const inode = try ext4.Inode.parse(bytes);
         const attributes = self.attributesBlock(bytes);
         if (attributes != 0 and self.geo.within(attributes, 1)) try self.scrubAttributes(attributes, tokens);
-        // The fields end where a list of attributes starts; with no list, the rest is in use by
-        // nothing.
-        const extra: usize = if (bytes.len > 128) @min(bytes.len, 128 + @as(usize, ext4.le16(bytes, 128))) else 128;
-        const listed = names.holdsAttributes(bytes[extra..], .in_inode);
         var target: usize = 0;
         switch (inode.kind()) {
             .link => if (inode.flags & ext4.inline_flag == 0) {
@@ -953,6 +952,11 @@ pub const Fs = struct {
             },
             .file, .dir, .other => {},
         }
+        if (!holds) return false;
+        // The fields end where a list of attributes starts; with no list, the rest is in use by
+        // nothing.
+        const extra: usize = if (bytes.len > 128) @min(bytes.len, 128 + @as(usize, ext4.le16(bytes, 128))) else 128;
+        const listed = names.holdsAttributes(bytes[extra..], .in_inode);
         var changed = false;
         if (target == 0) {
             try names.refuseOver(bytes, extra, tokens);
