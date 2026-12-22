@@ -164,4 +164,39 @@ if RAVINE_LINUX_BUNDLE_DIR="$bad_dep" \
   exit 1
 fi
 
+# 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
+# download, the hash and the unpacking are faked, so it needs no network and compiles nothing.
+fakes="$tmp/fakes"
+mkdir -p "$fakes" "$tmp/scratch" "$tmp/deps"
+cat >"$fakes/curl" <<'SH'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { printf 'x' >"$2"; exit 0; }; shift; done
+exit 1
+SH
+cat >"$fakes/sha256sum" <<SH
+#!/bin/sh
+[ \$# -gt 0 ] || { cat >/dev/null; printf '%064d  -\n' 0; exit 0; }
+case "\${1##*/}" in
+  openssl-*) name=OPENSSL ;;
+  zstd-*) name=ZSTD ;;
+  brotli-*) name=BROTLI ;;
+  *) name=ZLIB ;;
+esac
+sed -n "s/^\${name}_SHA256=\"\(.*\)\"\$/\1  x/p" "$stage"
+SH
+printf '#!/bin/sh\nexit 1\n' >"$fakes/tar"
+printf '#!/bin/sh\necho 0.0.0\n' >"$fakes/zig"
+chmod +x "$fakes/curl" "$fakes/sha256sum" "$fakes/tar" "$fakes/zig"
+if PATH="$fakes:$PATH" TMPDIR="$tmp/scratch" ZIG="$fakes/zig" RAVINE_LINUX_DEPS_CACHE="$tmp/deps" \
+  "$stage" --bins-only --out "$tmp/deps-out" >"$tmp/deps.log" 2>&1; then
+  echo "test-linux-bundle.sh: a library build whose sources do not unpack succeeded" >&2
+  exit 1
+fi
+grep -q 'building static zlib' "$tmp/deps.log" || { cat "$tmp/deps.log" >&2; exit 1; }
+left="$(find "$tmp/scratch" "$tmp/deps" -mindepth 1 -maxdepth 1 ! -name tarballs)"
+if [[ -n "$left" ]]; then
+  echo "test-linux-bundle.sh: a failed library build left: $left" >&2
+  exit 1
+fi
+
 echo "test-linux-bundle.sh: all checks passed"

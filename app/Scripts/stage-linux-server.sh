@@ -175,6 +175,11 @@ ensure_linux_boundary_deps() {
   local zig_bin="$1"
   local zig_ver cache_root key prefix tar_cache work tmp_prefix wrap_dir jobs
 
+  # Runs in a command substitution, a subshell the script's own trap does not reach: what it
+  # makes is removed by a trap of its own.
+  cleanup_paths=()
+  trap cleanup_all EXIT
+
   zig_ver="$("$zig_bin" version)"
   cache_root="${RAVINE_LINUX_DEPS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ravine/linux-x86_64-boundary}"
   key="$(printf '%s\n' \
