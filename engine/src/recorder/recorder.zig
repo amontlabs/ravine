@@ -431,7 +431,7 @@ const Missing = struct {
 /// What `line` says of a record mended before it, if it is a line that says lines are missing
 /// (`Missing`): the first of them, and the hash of the line the head named then.
 fn mendedFrom(arena: std.mem.Allocator, line: *const Line) error{OutOfMemory}!?struct { first: u64, hash: [32]u8 } {
-    if (!std.mem.eql(u8, line.kind_name, "gap") or std.mem.indexOf(u8, line.bytes, "\"named\":{") == null) return null;
+    if (line.is_report or !std.mem.eql(u8, line.kind_name, "gap") or std.mem.indexOf(u8, line.bytes, "\"named\":{") == null) return null;
     const Said = struct { first_line: u64, named: struct { hash: []const u8 } };
     const said = std.json.parseFromSliceLeaky(Said, arena, line.bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1932,6 +1932,9 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
             error.OutOfMemory => return error.OutOfMemory,
         };
         while (true) {
+            // What the writer took back, or a part of a line it could not write, is no line: it
+            // cuts it before its next.
+            if (writer) |w| if (w.cut_due and n == w.segment and stream.file_offset + stream.pos == w.size) break;
             _ = arena.reset(.retain_capacity);
             switch (try stream.next(gpa)) {
                 .line => |l| {
@@ -3269,6 +3272,56 @@ test "the first start after an engine that forgot a failed flush saves the lines
     }
     try testing.expect(saved > 0);
     try testing.expect(struck_calls > 100);
+}
+
+test "a writer whose cut still waits calls its record whole, and counts no line it took back" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    for (1..3) |n| try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+    try scope.commit();
+    // A line whose flush failed, or a part of one, and then the cut of it: the disk is broken still.
+    for ([_]usize{ 0, 20 }) |cut_short| {
+        try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 3 });
+        const seg = "/rec/c1/000001.ravinerec";
+        const bytes = try gpa.dupe(u8, sim.contents(seg).?);
+        defer gpa.free(bytes);
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+        try testing.expectError(error.WriteFailed, scope.commit());
+        sim.writeDurable(seg, bytes[0 .. bytes.len - cut_short]);
+        scope.cut_due = true;
+        const report = try scope.verify();
+        try testing.expectEqual(Outcome.intact, report.outcome);
+        try testing.expectEqual(@as(u64, 2), report.lines);
+        try testing.expectEqual(@as(u64, 2), report.head.?.seq);
+    }
+    try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 3 });
+    try scope.commit();
+    try expectLines(&ops, "/rec/c1", 3);
+}
+
+test "a record whose every segment was taken away goes on after its head, and says how many lines are missing" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    const segs = try listSegments(gpa, &ops, "/rec/c1");
+    defer gpa.free(segs);
+    for (segs) |n| {
+        var pbuf: sys.PathBuf = undefined;
+        sim.removeDurable(try sys.pathZ(&pbuf, "/rec/c1/{d:0>6}.ravinerec", .{n}));
+    }
+    try testing.expectError(error.Damaged, Scope.openWithSysOptions(gpa, &ops, "/rec/c1", 1, .{ .mends_changed = false }));
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try expectMended(gpa, &ops, &sim, .{ .line = 1, .how = .taken }, "", 0);
 }
 
 /// A writer the process keeps running after a call failed, as the engine does: it writes again the
