@@ -407,6 +407,14 @@ pub const nix_hosts = [_][]const u8{
     "api.github.com",
 };
 
+/// The hosts a GitHub release is looked up at and downloaded from.
+const github_hosts = [_][]const u8{
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+};
+
 pub fn isNixHost(host: []const u8) bool {
     for (nix_hosts) |h| {
         if (std.mem.eql(u8, h, host)) return true;
@@ -482,12 +490,7 @@ pub fn buildHosts(recipe: *const Recipe, resolved: ?*const Resolved, arch: Arch)
         for (recipe.packages()) |*rp| {
             switch (rp.origin) {
                 .nixpkgs => {},
-                .github => {
-                    try hosts.add("github.com", rp.name);
-                    try hosts.add("api.github.com", rp.name);
-                    try hosts.add("objects.githubusercontent.com", rp.name);
-                    try hosts.add("release-assets.githubusercontent.com", rp.name);
-                },
+                .github => for (github_hosts) |h| try hosts.add(h, rp.name),
                 .url => {
                     if (rp.directUrl(arch)) |u| {
                         if (catalog.parseHttpsUrl(u)) |parsed| try hosts.add(parsed.host, rp.name);
@@ -506,12 +509,7 @@ pub fn resolveHosts(recipe: *const Recipe) error{TooManyBuildHosts}!BuildHosts {
     for (recipe.packages()) |*rp| {
         switch (rp.origin) {
             .nixpkgs => {},
-            .github => {
-                try hosts.add("github.com", rp.name);
-                try hosts.add("api.github.com", rp.name);
-                try hosts.add("objects.githubusercontent.com", rp.name);
-                try hosts.add("release-assets.githubusercontent.com", rp.name);
-            },
+            .github => for (github_hosts) |h| try hosts.add(h, rp.name),
             .url => |u| {
                 for ([_]?[]const u8{ u.any, u.arm64, u.x86_64 }) |maybe| {
                     const url = maybe orelse continue;
@@ -778,16 +776,12 @@ fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *cons
     try jw.beginArray();
     for (resolved.nixpkgs, 0..) |*c, idx| {
         const id_str = [1]u8{NixpkgsCommit.idByte(idx)};
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(&id_str);
-        try jw.objectField("branch");
-        try jw.write(nixpkgs_branch);
-        try jw.objectField("rev");
-        try jw.write(@as([]const u8, &c.rev));
-        try jw.objectField("nar_hash");
-        try jw.write(@as([]const u8, &c.nar_hash));
-        try jw.endObject();
+        try jw.write(.{
+            .id = @as([]const u8, &id_str),
+            .branch = nixpkgs_branch,
+            .rev = @as([]const u8, &c.rev),
+            .nar_hash = @as([]const u8, &c.nar_hash),
+        });
     }
     try jw.endArray();
 
@@ -823,9 +817,7 @@ fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *cons
                 try jw.write(if (n.unfree) "unfree" else "free");
                 if (n.unfree_names.len != 0) {
                     try jw.objectField("unfree_names");
-                    try jw.beginArray();
-                    for (n.unfree_names) |un| try jw.write(un);
-                    try jw.endArray();
+                    try jw.write(n.unfree_names);
                 }
                 for (std.enums.values(Arch)) |arch| {
                     const na = lp.nixpkgsArch(arch) orelse continue;
@@ -835,9 +827,7 @@ fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *cons
                     try jw.write(na.prebuilt);
                     if (na.downloads.len != 0) {
                         try jw.objectField("downloads");
-                        try jw.beginArray();
-                        for (na.downloads) |dl| try jw.write(dl);
-                        try jw.endArray();
+                        try jw.write(na.downloads);
                     }
                     try jw.endObject();
                 }
@@ -848,16 +838,7 @@ fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *cons
                 for (std.enums.values(Arch)) |arch| {
                     const da = lp.directArch(arch) orelse continue;
                     try jw.objectField(arch.name());
-                    try jw.beginObject();
-                    try jw.objectField("url");
-                    try jw.write(da.url);
-                    try jw.objectField("sha256");
-                    try jw.write(@as([]const u8, &da.sha256));
-                    try jw.objectField("hosts");
-                    try jw.beginArray();
-                    for (da.hosts) |h| try jw.write(h);
-                    try jw.endArray();
-                    try jw.endObject();
+                    try jw.write(.{ .url = da.url, .sha256 = @as([]const u8, &da.sha256), .hosts = da.hosts });
                 }
             },
         }
@@ -1038,21 +1019,17 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
                     .x86_64 = if (pj.x86_64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
                 } };
             },
-            .github => |g| {
-                if (!std.mem.eql(u8, pj.origin, "github")) return error.LockMismatch;
+            .github, .url => {
+                const repo: ?[]const u8 = switch (rp.origin) {
+                    .github => |g| g.repo,
+                    .nixpkgs, .url => null,
+                };
+                if (!std.mem.eql(u8, pj.origin, if (repo == null) "url" else "github")) return error.LockMismatch;
                 if (pj.nixpkgs != null or pj.licence != null or pj.unfree_names != null) return error.BadLock;
-                const r = pj.repo orelse return error.BadLock;
-                if (!std.mem.eql(u8, r, g.repo)) return error.LockMismatch;
-                const bin = pj.bin orelse return error.BadLock;
-                if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
-                dst.kind = .{ .direct = .{
-                    .arm64 = if (pj.arm64) |aj| (try parseDirectArchJson(a, aj)) else null,
-                    .x86_64 = if (pj.x86_64) |aj| (try parseDirectArchJson(a, aj)) else null,
-                } };
-            },
-            .url => {
-                if (!std.mem.eql(u8, pj.origin, "url")) return error.LockMismatch;
-                if (pj.nixpkgs != null or pj.licence != null or pj.unfree_names != null or pj.repo != null) return error.BadLock;
+                if (repo) |want| {
+                    const got = pj.repo orelse return error.BadLock;
+                    if (!std.mem.eql(u8, got, want)) return error.LockMismatch;
+                } else if (pj.repo != null) return error.BadLock;
                 const bin = pj.bin orelse return error.BadLock;
                 if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
                 dst.kind = .{ .direct = .{
@@ -1084,9 +1061,7 @@ fn parseNixpkgsArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!NixpkgsAr
     const prebuilt = aj.prebuilt orelse return error.BadLock;
     const raw_dls = aj.downloads orelse &[_][]const u8{};
     if (raw_dls.len > pkg_downloads_max) return error.BadLock;
-    const dls = try a.alloc([]const u8, raw_dls.len);
-    for (raw_dls, dls) |u, *dst| dst.* = try a.dupe(u8, u);
-    return .{ .prebuilt = prebuilt, .downloads = dls };
+    return .{ .prebuilt = prebuilt, .downloads = try OwnedResolved.cloneStringSlice(a, raw_dls) };
 }
 
 fn parseDirectArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!DirectArch {
@@ -1096,11 +1071,7 @@ fn parseDirectArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!DirectArch
     if (!catalog.validSha256(sha)) return error.BadLock;
     const raw_hosts = aj.hosts orelse return error.BadLock;
     if (raw_hosts.len == 0 or raw_hosts.len > pkg_hosts_max) return error.BadLock;
-    var sha_buf: [hash_hex_len]u8 = undefined;
-    @memcpy(&sha_buf, sha);
-    const hs = try a.alloc([]const u8, raw_hosts.len);
-    for (raw_hosts, hs) |h, *dst| dst.* = try a.dupe(u8, h);
-    return .{ .url = try a.dupe(u8, url), .sha256 = sha_buf, .hosts = hs };
+    return .{ .url = try a.dupe(u8, url), .sha256 = sha[0..hash_hex_len].*, .hosts = try OwnedResolved.cloneStringSlice(a, raw_hosts) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1135,6 +1106,52 @@ pub fn markerPath(buf: *[marker_max]u8, content_hash: *const [hash_hex_len]u8) [
 }
 
 const flake_end = "RAVINE_FLAKE_END";
+
+/// Writes the two stages with which a script gets Nix `version` in a blank computer: it waits for
+/// the network, then installs Nix for one user, and leaves its path in `$nix`. The script has set
+/// `$dir`, and `say` and `$stage` say where it failed.
+pub fn writeNixInstall(w: *Writer, version: []const u8) Writer.Error!void {
+    try w.print(
+        \\
+        \\stage='network'
+        \\i=0
+        \\while [ "$i" -lt 60 ]; do
+        \\  if getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\    break
+        \\  fi
+        \\  i=$((i + 1))
+        \\  sleep 0.5
+        \\done
+        \\if ! getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\  say "network did not become ready"
+        \\  exit 1
+        \\fi
+        \\
+        \\stage='nix-install'
+        \\find_nix() {{
+        \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do
+        \\    if [ -x "$candidate" ]; then
+        \\      printf '%s\n' "$candidate"
+        \\      return 0
+        \\    fi
+        \\  done
+        \\  return 1
+        \\}}
+        \\if ! find_nix >/dev/null; then
+        \\  say "installing Nix {[v]s} for one user"
+        \\  mkdir -p /etc/nix
+        \\  # Nix run by root alone builds as root: there is no group of build users to hand a build to.
+        \\  printf '%s\n' 'build-users-group =' > /etc/nix/nix.conf
+        \\  curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+        \\    --output "$dir/nix-install" "https://releases.nixos.org/nix/nix-{[v]s}/install"
+        \\  sh "$dir/nix-install" --no-daemon
+        \\  rm -f "$dir/nix-install"
+        \\fi
+        \\nix=$(find_nix) || {{ say "Nix {[v]s} is not installed"; exit 1; }}
+        \\
+        \\
+    , .{ .v = version });
+}
 
 pub const ScriptError = Writer.Error || error{
     FlakeEndsScript,
@@ -1182,45 +1199,9 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
     , .{ .dir = guest_dir, .end = flake_end });
     try w.writeAll(flake);
     if (flake.len == 0 or flake[flake.len - 1] != '\n') try w.writeAll("\n");
+    try w.writeAll(flake_end ++ "\n");
+    try writeNixInstall(w, nix_version);
     try w.print(
-        \\{[end]s}
-        \\
-        \\stage='network'
-        \\i=0
-        \\while [ "$i" -lt 60 ]; do
-        \\  if getent ahosts releases.nixos.org >/dev/null 2>&1; then
-        \\    break
-        \\  fi
-        \\  i=$((i + 1))
-        \\  sleep 0.5
-        \\done
-        \\if ! getent ahosts releases.nixos.org >/dev/null 2>&1; then
-        \\  say "network did not become ready"
-        \\  exit 1
-        \\fi
-        \\
-        \\stage='nix-install'
-        \\find_nix() {{
-        \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do
-        \\    if [ -x "$candidate" ]; then
-        \\      printf '%s\n' "$candidate"
-        \\      return 0
-        \\    fi
-        \\  done
-        \\  return 1
-        \\}}
-        \\if ! find_nix >/dev/null; then
-        \\  say "installing Nix {[v]s} for one user"
-        \\  mkdir -p /etc/nix
-        \\  # Nix run by root alone builds as root: there is no group of build users to hand a build to.
-        \\  printf '%s\n' 'build-users-group =' > /etc/nix/nix.conf
-        \\  curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-        \\    --output "$dir/nix-install" "https://releases.nixos.org/nix/nix-{[v]s}/install"
-        \\  sh "$dir/nix-install" --no-daemon
-        \\  rm -f "$dir/nix-install"
-        \\fi
-        \\nix=$(find_nix) || {{ say "Nix {[v]s} is not installed"; exit 1; }}
-        \\
         \\stage='nix-build'
         \\say "building the recipe"
         \\out=$("$nix" build --extra-experimental-features 'nix-command flakes' --pure-eval \
@@ -1254,7 +1235,7 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
         \\printf '%s\n' '{[hash]s}' > "$dir/built-{[hash]s}"
         \\say "built {[hash]s}"
         \\
-    , .{ .end = flake_end, .v = nix_version, .profile = guest_profile, .profile_script = guest_profile_script, .hash = content_hash });
+    , .{ .profile = guest_profile, .profile_script = guest_profile_script, .hash = content_hash });
 }
 
 pub fn buildScriptAlloc(gpa: std.mem.Allocator, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) (error{ OutOfMemory, FlakeEndsScript })![]u8 {

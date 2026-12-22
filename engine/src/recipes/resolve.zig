@@ -27,6 +27,10 @@ const Arch = catalog.Arch;
 pub const guest_output_path = nix.guest_dir ++ "/resolved.json";
 pub const output_max: usize = 256 * 1024;
 const script_end = "RAVINE_RESOLVE_END";
+/// The program that resolves the packages in the resolve computer: Python's standard library
+/// alone, which the base system always has.
+const resolver = @embedFile("resolve.py");
+const resolver_end = "RAVINE_PY_END";
 
 pub const Mode = enum {
     /// `recipe add`: keep unchanged lines from `previous` if present; resolve new/changed lines.
@@ -79,10 +83,22 @@ pub const Report = struct {
         return r.log_tail_buf[0..r.log_tail_len];
     }
 
+    fn setLogTail(r: *Report, tail: []const u8) void {
+        @memcpy(r.log_tail_buf[0..tail.len], tail);
+        r.log_tail_len = tail.len;
+    }
+
     pub fn setPackage(r: *Report, name: []const u8) void {
         const n = @min(name.len, r.package_buf.len);
         @memcpy(r.package_buf[0..n], name[0..n]);
         r.package_len = @intCast(n);
+    }
+
+    /// Says that `name` is refused for `why`, and gives `err` back.
+    fn refuse(r: *Report, name: []const u8, why: []const u8, err: Error) Error {
+        r.setPackage(name);
+        r.setDetail(why);
+        return err;
     }
 
     pub fn setDetail(r: *Report, msg: []const u8) void {
@@ -260,6 +276,15 @@ fn previousMatchesRecipe(rp: *const toml.Package, prev_pkg: *const nix.ResolvedP
     };
 }
 
+/// What the resolve computer may say of a package in place of "ok", and what stands for its reason
+/// when it gives none.
+const refusals = [_]struct { status: []const u8, err: Error, why: []const u8 }{
+    .{ .status = "not_found", .err = error.PackageNotFound, .why = "package not found" },
+    .{ .status = "ambiguous_asset", .err = error.AmbiguousAsset, .why = "multiple release assets matched; set asset = \"...\"" },
+    .{ .status = "unstated_downloads", .err = error.UnstatedDownloads, .why = "package is not prebuilt and requires unstated downloads or compilation" },
+    .{ .status = "download_failed", .err = error.DownloadFailed, .why = "download failed" },
+};
+
 /// Parses untrusted `raw_json` from the resolve computer, merges with `previous` per `mode` and
 /// `scope`, compacts the nixpkgs commit list, and validates the resulting `nix.Resolved`.
 pub fn parseAndMerge(
@@ -327,31 +352,12 @@ pub fn parseAndMerge(
     for (recipe.packages()) |*rp| {
         if (shouldKeepPrevious(rp, previous, mode, scope) != null) continue;
         const raw = findPkgRaw(doc.packages, rp.name) orelse continue;
-        if (std.mem.eql(u8, raw.status, "not_found")) {
-            report.setPackage(rp.name);
-            report.setDetail(if (raw.detail.len != 0) raw.detail else "package not found");
-            return error.PackageNotFound;
+        if (std.mem.eql(u8, raw.status, "ok")) continue;
+        for (refusals) |refusal| {
+            if (!std.mem.eql(u8, raw.status, refusal.status)) continue;
+            return report.refuse(rp.name, if (raw.detail.len != 0) raw.detail else refusal.why, refusal.err);
         }
-        if (std.mem.eql(u8, raw.status, "ambiguous_asset")) {
-            report.setPackage(rp.name);
-            report.setDetail(if (raw.detail.len != 0) raw.detail else "multiple release assets matched; set asset = \"...\"");
-            return error.AmbiguousAsset;
-        }
-        if (std.mem.eql(u8, raw.status, "unstated_downloads")) {
-            report.setPackage(rp.name);
-            report.setDetail(if (raw.detail.len != 0) raw.detail else "package is not prebuilt and requires unstated downloads or compilation");
-            return error.UnstatedDownloads;
-        }
-        if (std.mem.eql(u8, raw.status, "download_failed")) {
-            report.setPackage(rp.name);
-            report.setDetail(if (raw.detail.len != 0) raw.detail else "download failed");
-            return error.DownloadFailed;
-        }
-        if (!std.mem.eql(u8, raw.status, "ok")) {
-            report.setPackage(rp.name);
-            report.setDetail("resolve computer reported an unknown status");
-            return error.ResolveFailed;
-        }
+        return report.refuse(rp.name, "resolve computer reported an unknown status", error.ResolveFailed);
     }
 
     const pkgs = try a.alloc(nix.ResolvedPackage, recipe.packages().len);
@@ -361,11 +367,8 @@ pub fn parseAndMerge(
             continue;
         }
 
-        const raw = findPkgRaw(doc.packages, rp.name) orelse {
-            report.setPackage(rp.name);
-            report.setDetail("resolve computer returned no result for this package");
-            return error.ResolveFailed;
-        };
+        const raw = findPkgRaw(doc.packages, rp.name) orelse
+            return report.refuse(rp.name, "resolve computer returned no result for this package", error.ResolveFailed);
 
         switch (rp.origin) {
             .nixpkgs => |orig| {
@@ -388,11 +391,8 @@ pub fn parseAndMerge(
                     return error.PinUnsatisfied;
                 }
                 const chosen_commit: nix.NixpkgsCommit = if (orig.rev) |want_rev|
-                    findExplicitCommit(doc.explicit_commits, want_rev) orelse {
-                        report.setPackage(rp.name);
-                        report.setDetail("explicit nixpkgs commit was not resolved");
-                        return error.ResolveFailed;
-                    }
+                    findExplicitCommit(doc.explicit_commits, want_rev) orelse
+                        return report.refuse(rp.name, "explicit nixpkgs commit was not resolved", error.ResolveFailed)
                 else
                     head_commit;
                 const cidx = try internCommit(&commits_buf, &commits_len, chosen_commit);
@@ -436,23 +436,57 @@ pub fn parseAndMerge(
         }
     }
 
-    const commits_slice = try compactCommits(a, pkgs, commits_buf[0..commits_len]);
-    const nix_ver = try a.dupe(u8, nix.default_nix_version);
+    const resolved = try settle(a, recipe, nix.default_nix_version, pkgs, commits_buf[0..commits_len]) orelse {
+        report.setDetail("resolved facts failed lock verification against recipe");
+        return error.ResolveFailed;
+    };
+    return .{ .arena = arena_state, .value = resolved };
+}
+
+/// The facts of `recipe` at `pkgs`, with only the commits a package is locked on; null when they
+/// do not hold against the recipe.
+fn settle(a: std.mem.Allocator, recipe: *const Recipe, nix_version: []const u8, pkgs: []nix.ResolvedPackage, commits: []const nix.NixpkgsCommit) Error!?nix.Resolved {
     const resolved: nix.Resolved = .{
-        .nix_version = nix_ver,
-        .nixpkgs = commits_slice,
+        .nix_version = try a.dupe(u8, nix_version),
+        .nixpkgs = try compactCommits(a, pkgs, commits),
         .packages = pkgs,
     };
-
     for (std.enums.values(Arch)) |arch| {
         _ = nix.buildHosts(recipe, &resolved, arch) catch return error.TooManyBuildHosts;
     }
-    if (!nix.validateResolved(recipe, &resolved)) {
-        report.setDetail("resolved facts failed lock verification against recipe");
-        return error.ResolveFailed;
-    }
+    return if (nix.validateResolved(recipe, &resolved)) resolved else null;
+}
 
-    return .{ .arena = arena_state, .value = resolved };
+fn compactCommits(
+    a: std.mem.Allocator,
+    pkgs: []nix.ResolvedPackage,
+    commits: []const nix.NixpkgsCommit,
+) error{OutOfMemory}![]const nix.NixpkgsCommit {
+    var used: [nix.nixpkgs_max]bool = @splat(false);
+    var any_nixpkgs = false;
+    for (pkgs) |*p| switch (p.kind) {
+        .nixpkgs => |n| {
+            used[n.nixpkgs_index] = true;
+            any_nixpkgs = true;
+        },
+        .direct => {},
+    };
+    if (!any_nixpkgs) used[0] = true;
+
+    var remap: [nix.nixpkgs_max]u8 = @splat(0);
+    var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    var final_len: usize = 0;
+    for (commits, 0..) |c, i| {
+        if (!used[i]) continue;
+        remap[i] = @intCast(final_len);
+        final_commits[final_len] = c;
+        final_len += 1;
+    }
+    for (pkgs) |*p| switch (p.kind) {
+        .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
+        .direct => {},
+    };
+    return a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
 }
 
 fn findPkgRaw(list: []const PkgRaw, name: []const u8) ?PkgRaw {
@@ -511,46 +545,28 @@ fn copyPreviousPackage(
 fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw) Error!nix.NixpkgsArch {
     const prebuilt = ar.prebuilt orelse return error.ResolveFailed;
     if (ar.downloads.len > nix.pkg_downloads_max) return error.ResolveFailed;
-    const dls = try a.alloc([]const u8, ar.downloads.len);
-    for (ar.downloads, dls) |u, *dst| {
+    for (ar.downloads) |u| {
         const parsed = catalog.parseHttpsUrl(u) orelse return error.ResolveFailed;
         if (catalog.classifyHost(parsed.host) != .public) return error.ResolveFailed;
-        dst.* = try a.dupe(u8, u);
     }
-    return .{ .prebuilt = prebuilt, .downloads = dls };
+    return nix.OwnedResolved.cloneNixpkgsArch(a, .{ .prebuilt = prebuilt, .downloads = ar.downloads });
 }
 
 fn dupDirectArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report: *Report) Error!nix.DirectArch {
     const url = ar.url orelse return error.ResolveFailed;
     const sha = ar.sha256 orelse return error.ResolveFailed;
-    if (!catalog.validSha256(sha)) {
-        report.setPackage(pkg_name);
-        report.setDetail("resolve computer produced an invalid SHA-256");
-        return error.ResolveFailed;
-    }
-    const parsed = catalog.parseHttpsUrl(url) orelse {
-        report.setPackage(pkg_name);
-        report.setDetail("resolved URL is not a valid https address");
-        return error.DownloadFailed;
-    };
-    if (catalog.classifyHost(parsed.host) != .public) {
-        report.setPackage(pkg_name);
-        report.setDetail("resolved URL points to a non-public host");
-        return error.DownloadFailed;
-    }
+    if (!catalog.validSha256(sha)) return report.refuse(pkg_name, "resolve computer produced an invalid SHA-256", error.ResolveFailed);
+    const parsed = catalog.parseHttpsUrl(url) orelse return report.refuse(pkg_name, "resolved URL is not a valid https address", error.DownloadFailed);
+    if (catalog.classifyHost(parsed.host) != .public) return report.refuse(pkg_name, "resolved URL points to a non-public host", error.DownloadFailed);
     if (ar.hosts.len == 0 or ar.hosts.len > nix.pkg_hosts_max) return error.ResolveFailed;
-    const hs = try a.alloc([]const u8, ar.hosts.len);
-    for (ar.hosts, hs) |h, *dst| {
+    for (ar.hosts) |h| {
         if (!catalog.validHost(h) or catalog.classifyHost(h) != .public) {
             report.setPackage(pkg_name);
             report.setDetailFmt("download redirected to non-public host {s}", .{h});
             return error.DownloadFailed;
         }
-        dst.* = try a.dupe(u8, h);
     }
-    var sha_buf: [nix.hash_hex_len]u8 = undefined;
-    @memcpy(&sha_buf, sha);
-    return .{ .url = try a.dupe(u8, url), .sha256 = sha_buf, .hosts = hs };
+    return nix.OwnedResolved.cloneDirectArch(a, .{ .url = url, .sha256 = sha[0..nix.hash_hex_len].*, .hosts = ar.hosts });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -597,45 +613,13 @@ pub fn writeResolveScript(
         \\rm -f "$dir/resolved.json" "$log"
         \\exec >>"$log" 2>&1
         \\
-        \\stage='network'
-        \\i=0
-        \\while [ "$i" -lt 60 ]; do
-        \\  if getent ahosts releases.nixos.org >/dev/null 2>&1; then
-        \\    break
-        \\  fi
-        \\  i=$((i + 1))
-        \\  sleep 0.5
-        \\done
-        \\if ! getent ahosts releases.nixos.org >/dev/null 2>&1; then
-        \\  say "network did not become ready"
-        \\  exit 1
-        \\fi
-        \\
-        \\stage='nix-install'
-        \\find_nix() {{
-        \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do
-        \\    if [ -x "$candidate" ]; then
-        \\      printf '%s\n' "$candidate"
-        \\      return 0
-        \\    fi
-        \\  done
-        \\  return 1
-        \\}}
-        \\if ! find_nix >/dev/null; then
-        \\  say "installing Nix {[v]s} for one user"
-        \\  mkdir -p /etc/nix
-        \\  printf '%s\n' 'build-users-group =' > /etc/nix/nix.conf
-        \\  curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
-        \\    --output "$dir/nix-install" "https://releases.nixos.org/nix/nix-{[v]s}/install"
-        \\  sh "$dir/nix-install" --no-daemon
-        \\  rm -f "$dir/nix-install"
-        \\fi
-        \\nix=$(find_nix) || {{ say "Nix {[v]s} is not installed"; exit 1; }}
-        \\
+    , .{ .dir = nix.guest_dir });
+    try nix.writeNixInstall(w, nix_version);
+    try w.print(
         \\stage='request'
         \\cat > "$dir/request.json" <<'{[end]s}'
         \\
-    , .{ .dir = nix.guest_dir, .v = nix_version, .end = script_end });
+    , .{ .end = script_end });
 
     // Emit the resolve request as canonical JSON so Python never interpolates shell strings.
     var jw: std.json.Stringify = .{ .writer = w };
@@ -689,370 +673,14 @@ pub fn writeResolveScript(
     try jw.endObject();
     try w.print("\n{s}\n", .{script_end});
 
-    // Self-contained Python 3 resolver (Ubuntu base always has /usr/bin/python3 -I).
-    try w.writeAll(
+    try w.print(
         \\
         \\stage='resolve'
         \\say "resolving packages"
-        \\NIX_BIN="$nix" /usr/bin/python3 -I - <<'RAVINE_PY_END'
-        \\import fnmatch, hashlib, json, os, re, subprocess, sys, tempfile, urllib.parse
+        \\NIX_BIN="$nix" /usr/bin/python3 -I - <<'{[end]s}'
+        \\{[resolver]s}{[end]s}
         \\
-        \\NIX = os.environ["NIX_BIN"]
-        \\NIX_FLAGS = ["--extra-experimental-features", "nix-command flakes"]
-        \\DIR = "/var/lib/ravine/recipe"
-        \\
-        \\def run(cmd, check=True):
-        \\    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check)
-        \\
-        \\def flake_meta(ref):
-        \\    p = run([NIX, *NIX_FLAGS, "flake", "metadata", "--json", ref])
-        \\    d = json.loads(p.stdout)
-        \\    locked = d.get("locked", {})
-        \\    return locked["rev"], locked["narHash"]
-        \\
-        \\def check_on_branch(rev, branch):
-        \\    url = f"https://api.github.com/repos/NixOS/nixpkgs/compare/{branch}...{rev}?per_page=1"
-        \\    p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", url], check=False)
-        \\    if p.returncode != 0:
-        \\        return False
-        \\    data = json.loads(p.stdout)
-        \\    return data.get("status") in ("behind", "identical") and data.get("ahead_by") == 0
-        \\
-        \\def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
-        \\    if not attrs:
-        \\        return {}
-        \\    ref = f"github:NixOS/nixpkgs/{rev}?narHash={nar_hash}"
-        \\    nix_attrs = "[" + " ".join(json.dumps(a) for a in attrs) + "]"
-        \\    expr = (
-        \\        'let pkgs = import (builtins.getFlake ' + json.dumps(ref) + ') '
-        \\        '{ system = ' + json.dumps(nix_sys) + '; config.allowUnfree = true; }; '
-        \\        'isPkgUnfree = p: let meta = p.meta or {}; lic = meta.license or {}; in '
-        \\        '  (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
-        \\        'collectUnfree = depth: p: if depth <= 0 || !(builtins.isAttrs p) then [] else '
-        \\        '  let self = if isPkgUnfree p then [ (pkgs.lib.getName p) ] else []; '
-        \\        '      inputs = (p.buildInputs or []) ++ (p.propagatedBuildInputs or []) ++ (p.nativeBuildInputs or []) ++ (p.depsTargetTarget or []); '
-        \\        '      sub = builtins.concatMap (x: if builtins.isAttrs x && (x ? drvPath) then collectUnfree (depth - 1) x else []) inputs; '
-        \\        '  in self ++ sub; '
-        \\        'evalOne = attr: let '
-        \\        '  parts = builtins.filter builtins.isString (builtins.split "\\\\." attr); '
-        \\        '  val = builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts; '
-        \\        'in if val == null then { found = false; } else '
-        \\        'let res = builtins.tryEval ( '
-        \\        '  let unfree_names = pkgs.lib.unique (collectUnfree 4 val); '
-        \\        '      isUnfree = (builtins.length unfree_names) > 0; '
-        \\        '      drv = builtins.unsafeDiscardStringContext val.drvPath; '
-        \\        '      out = builtins.unsafeDiscardStringContext val.outPath; '
-        \\        '      ver = val.version or (builtins.parseDrvName (val.name or "")).version; '
-        \\        '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit unfree_names drv out; }) '
-        \\        '); in if res.success then res.value else { found = false; }; '
-        \\        'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + nix_attrs + ')'
-        \\    )
-        \\    p = run([NIX, *NIX_FLAGS, "eval", "--impure", "--json", "--expr", expr], check=False)
-        \\    if p.returncode != 0:
-        \\        lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip() and not set(ln.strip()) <= {"^", "~"}]
-        \\        err = " | ".join(lines)[:400] or p.stderr.strip()[:400]
-        \\        print(f"ravine-resolve: nix eval failed ({nix_sys}): {err}", flush=True)
-        \\        return {a: {"found": False, "err": err} for a in attrs}
-        \\    return json.loads(p.stdout)
-        \\
-        \\def batch_cached(out_paths):
-        \\    if not out_paths:
-        \\        return set()
-        \\    p = run([NIX, *NIX_FLAGS, "path-info", "--store", "https://cache.nixos.org", "--json", *out_paths], check=False)
-        \\    if not p.stdout.strip():
-        \\        return set()
-        \\    try:
-        \\        data = json.loads(p.stdout)
-        \\    except Exception:
-        \\        return set()
-        \\    if isinstance(data, dict):
-        \\        return {k for k, v in data.items() if v is not None}
-        \\    if isinstance(data, list):
-        \\        return {x["path"] for x in data if isinstance(x, dict) and x.get("path")}
-        \\    return set()
-        \\
-        \\def inspect_uncached(drv_path):
-        \\    p = run([NIX, *NIX_FLAGS, "build", "--dry-run", "--option", "extra-platforms", "aarch64-linux x86_64-linux", f"{drv_path}^*"], check=False)
-        \\    if p.returncode != 0:
-        \\        lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip()]
-        \\        err = " | ".join(lines)[:300] or f"exit {p.returncode}"
-        \\        return False, [], f"dry-run failed for {drv_path}: {err}"
-        \\    to_build = []
-        \\    in_build = False
-        \\    for line in (p.stderr + "\n" + p.stdout).splitlines():
-        \\        if "will be built:" in line:
-        \\            in_build = True
-        \\            continue
-        \\        if in_build:
-        \\            s = line.strip()
-        \\            if s.startswith("/nix/store/") and s.endswith(".drv"):
-        \\                to_build.append(s)
-        \\            else:
-        \\                in_build = False
-        \\    if not to_build:
-        \\        return True, [], ""
-        \\    downloads = []
-        \\    non_fod = 0
-        \\    for drv in to_build:
-        \\        sp = run([NIX, *NIX_FLAGS, "derivation", "show", drv], check=False)
-        \\        if sp.returncode != 0:
-        \\            return False, [], f"could not inspect derivation {drv}"
-        \\        shown = json.loads(sp.stdout)
-        \\        for _, body in shown.items():
-        \\            outs = body.get("outputs", {})
-        \\            env = body.get("env", {})
-        \\            sa = {}
-        \\            if isinstance(body.get("structuredAttrs"), dict):
-        \\                sa = body["structuredAttrs"]
-        \\            elif isinstance(env.get("__json"), str) and env["__json"]:
-        \\                try:
-        \\                    parsed_sa = json.loads(env["__json"])
-        \\                    if isinstance(parsed_sa, dict):
-        \\                        sa = parsed_sa
-        \\                except Exception:
-        \\                    pass
-        \\            is_fod = any(isinstance(v, dict) and v.get("hash") for v in outs.values())
-        \\            if is_fod:
-        \\                urls = []
-        \\                raw_urls = sa.get("urls") if "urls" in sa else env.get("urls")
-        \\                if isinstance(raw_urls, list):
-        \\                    urls.extend(u for u in raw_urls if isinstance(u, str))
-        \\                elif isinstance(raw_urls, str) and raw_urls.strip():
-        \\                    urls.extend(raw_urls.split())
-        \\                raw_url = sa.get("url") if "url" in sa else env.get("url")
-        \\                if not urls and isinstance(raw_url, str) and raw_url.strip():
-        \\                    urls.append(raw_url.strip())
-        \\                if not urls:
-        \\                    return False, [], f"uncached fetch derivation {drv} states no download URL (env={sorted(env.keys())[:8]}, sa={sorted(sa.keys())[:8]})"
-        \\                first_https = next((u for u in urls if u.startswith("https://")), None)
-        \\                if not first_https:
-        \\                    return False, [], f"uncached fetch derivation {drv} has no https URL"
-        \\                if first_https not in downloads:
-        \\                    downloads.append(first_https)
-        \\            else:
-        \\                non_fod += 1
-        \\    if non_fod > 4 or not downloads:
-        \\        return False, [], f"requires building {non_fod} uncached derivation(s) from source"
-        \\    return True, downloads, ""
-        \\
-        \\def download_and_hash(url):
-        \\    with tempfile.TemporaryDirectory() as td:
-        \\        hdr = os.path.join(td, "headers.txt")
-        \\        proc = subprocess.Popen(
-        \\            ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-D", hdr, url],
-        \\            stdout=subprocess.PIPE,
-        \\            stderr=subprocess.PIPE,
-        \\        )
-        \\        h = hashlib.sha256()
-        \\        assert proc.stdout is not None
-        \\        for chunk in iter(lambda: proc.stdout.read(256 * 1024), b""):
-        \\            h.update(chunk)
-        \\        proc.stdout.close()
-        \\        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-        \\        if proc.stderr is not None:
-        \\            proc.stderr.close()
-        \\        if proc.wait() != 0:
-        \\            return None, [], stderr_bytes.decode("utf-8", errors="replace").strip()[-300:]
-        \\        hosts = []
-        \\        u_host = urllib.parse.urlparse(url).hostname
-        \\        if u_host:
-        \\            hosts.append(u_host.lower())
-        \\        with open(hdr, "r", errors="replace") as f:
-        \\            for line in f:
-        \\                if line.lower().startswith("location:"):
-        \\                    loc = line.split(":", 1)[1].strip()
-        \\                    lh = urllib.parse.urlparse(loc).hostname
-        \\                    if lh and lh.lower() not in hosts:
-        \\                        hosts.append(lh.lower())
-        \\        return h.hexdigest(), hosts, ""
-        \\
-        \\def strip_tag_version(tag):
-        \\    m = re.search(r"(\d+\.\d[\w.+-]*)$", tag)
-        \\    return m.group(1) if m else tag.lstrip("v")
-        \\
-        \\def match_github_asset(assets, arch, pattern):
-        \\    bad_ext = (".sha256", ".sha256sum", ".sig", ".asc", ".sbom", ".deb", ".rpm", ".apk", ".dmg", ".pkg", ".msi", ".exe", ".appimage", ".zsync", ".txt", ".json")
-        \\    bad_os = ("darwin", "macos", "osx", "apple", "windows", "win32", "win64", "freebsd", "openbsd", "netbsd")
-        \\    arch_tokens = ("aarch64", "arm64") if arch == "arm64" else ("x86_64", "amd64", "x64")
-        \\    other_arch = ("x86_64", "amd64", "x64", "i386", "i686", "armv7", "armhf") if arch == "arm64" else ("aarch64", "arm64", "armv7", "armhf", "i386", "i686")
-        \\    matched = []
-        \\    for a in assets:
-        \\        name = a.get("name", "")
-        \\        low = name.lower()
-        \\        if any(low.endswith(e) for e in bad_ext):
-        \\            continue
-        \\        if any(o in low for o in bad_os):
-        \\            continue
-        \\        if pattern:
-        \\            if "{arch}" in pattern:
-        \\                if not any(fnmatch.fnmatchcase(name, pattern.replace("{arch}", t)) for t in arch_tokens):
-        \\                    continue
-        \\            elif not fnmatch.fnmatchcase(name, pattern):
-        \\                continue
-        \\        if "linux" not in low:
-        \\            continue
-        \\        if not any(t in low for t in arch_tokens):
-        \\            continue
-        \\        if any(t in low for t in other_arch):
-        \\            continue
-        \\        matched.append(a)
-        \\    return matched
-        \\
-        \\def resolve_github(pkg):
-        \\    repo = pkg["repo"]
-        \\    asks = pkg["asks"]
-        \\    pat = pkg.get("asset")
-        \\    if asks == "latest":
-        \\        p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", f"https://api.github.com/repos/{repo}/releases/latest"], check=False)
-        \\        if p.returncode != 0:
-        \\            return {"name": pkg["name"], "status": "not_found", "detail": f"GitHub latest release lookup failed for {repo}"}
-        \\        rel = json.loads(p.stdout)
-        \\    else:
-        \\        p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", f"https://api.github.com/repos/{repo}/releases?per_page=50"], check=False)
-        \\        if p.returncode != 0:
-        \\            return {"name": pkg["name"], "status": "not_found", "detail": f"GitHub releases lookup failed for {repo}"}
-        \\        rel = None
-        \\        for r in json.loads(p.stdout):
-        \\            if strip_tag_version(r.get("tag_name", "")) == asks:
-        \\                rel = r
-        \\                break
-        \\        if rel is None:
-        \\            return {"name": pkg["name"], "status": "not_found", "detail": f"no GitHub release matching {asks} in {repo}"}
-        \\    ver = strip_tag_version(rel.get("tag_name", ""))
-        \\    assets = rel.get("assets", [])
-        \\    res = {"name": pkg["name"], "status": "ok", "version": ver}
-        \\    any_arch = False
-        \\    for arch in ("arm64", "x86_64"):
-        \\        cands = match_github_asset(assets, arch, pat)
-        \\        if len(cands) > 1:
-        \\            names = ", ".join(c["name"] for c in cands[:6])
-        \\            return {"name": pkg["name"], "status": "ambiguous_asset", "detail": f"multiple {arch} assets matched: {names}"}
-        \\        if len(cands) == 1:
-        \\            dl_url = cands[0]["browser_download_url"]
-        \\            sha, hosts, err = download_and_hash(dl_url)
-        \\            if not sha:
-        \\                return {"name": pkg["name"], "status": "download_failed", "detail": err or f"failed to download {dl_url}"}
-        \\            res[arch] = {"url": dl_url, "sha256": sha, "hosts": hosts}
-        \\            any_arch = True
-        \\    if not any_arch:
-        \\        return {"name": pkg["name"], "status": "not_found", "detail": f"no Linux release assets found in {repo}@{ver}"}
-        \\    return res
-        \\
-        \\with open(os.path.join(DIR, "request.json")) as f:
-        \\    req = json.load(f)
-        \\
-        \\branch = req["branch"]
-        \\head_rev, head_hash = flake_meta(f"github:NixOS/nixpkgs/{branch}")
-        \\explicit_map = {}
-        \\explicit_out = []
-        \\branch_rejected = False
-        \\for pkg in req["packages"]:
-        \\    if pkg["origin"] == "nixpkgs" and pkg.get("rev"):
-        \\        r = pkg["rev"]
-        \\        if r not in explicit_map:
-        \\            ok_branch = check_on_branch(r, branch)
-        \\            if not ok_branch:
-        \\                explicit_map[r] = (r, "", False)
-        \\                explicit_out.append({"rev": r, "nar_hash": "", "on_branch": False})
-        \\                branch_rejected = True
-        \\            else:
-        \\                er, eh = flake_meta(f"github:NixOS/nixpkgs/{r}")
-        \\                explicit_map[r] = (er, eh, True)
-        \\                explicit_out.append({"rev": er, "nar_hash": eh, "on_branch": True})
-        \\
-        \\# Batch-evaluate all nixpkgs packages per (commit, arch) so nixpkgs is imported at most twice per commit.
-        \\eval_cache = {}
-        \\if not branch_rejected:
-        \\    by_commit = {}
-        \\    for pkg in req["packages"]:
-        \\        if pkg["origin"] == "nixpkgs":
-        \\            if pkg.get("rev"):
-        \\                rev, nar_hash, _ = explicit_map[pkg["rev"]]
-        \\            else:
-        \\                rev, nar_hash = head_rev, head_hash
-        \\            by_commit.setdefault((rev, nar_hash), []).append(pkg["name"])
-        \\    for (rev, nar_hash), attrs in by_commit.items():
-        \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
-        \\            eval_cache[(rev, arch)] = eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys)
-        \\
-        \\cached_outs = set()
-        \\if eval_cache:
-        \\    all_outs = list(dict.fromkeys(
-        \\        info["out"]
-        \\        for per_pkg in eval_cache.values()
-        \\        for info in per_pkg.values()
-        \\        if info.get("found") and info.get("out")
-        \\    ))
-        \\    cached_outs = batch_cached(all_outs)
-        \\
-        \\pkg_out = []
-        \\for pkg in ([] if branch_rejected else req["packages"]):
-        \\    origin = pkg["origin"]
-        \\    if origin == "nixpkgs":
-        \\        if pkg.get("rev"):
-        \\            rev, nar_hash, _ = explicit_map[pkg["rev"]]
-        \\        else:
-        \\            rev, nar_hash = head_rev, head_hash
-        \\        entry = {"name": pkg["name"], "status": "ok", "rev": rev, "unfree": False, "unfree_names": []}
-        \\        unfree_seen = set()
-        \\        found_any = False
-        \\        failed = None
-        \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
-        \\            info = eval_cache.get((rev, arch), {}).get(pkg["name"], {"found": False})
-        \\            if not info.get("found"):
-        \\                continue
-        \\            found_any = True
-        \\            entry["version"] = info["version"]
-        \\            if info.get("unfree"):
-        \\                entry["unfree"] = True
-        \\                for un in info.get("unfree_names", []):
-        \\                    if isinstance(un, str) and un and un not in unfree_seen:
-        \\                        unfree_seen.add(un)
-        \\                        entry["unfree_names"].append(un)
-        \\            if info["out"] in cached_outs:
-        \\                entry[arch] = {"prebuilt": True, "downloads": []}
-        \\            else:
-        \\                ok_dl, dls, reason = inspect_uncached(info["drv"])
-        \\                if not ok_dl:
-        \\                    failed = {"name": pkg["name"], "status": "unstated_downloads", "detail": reason}
-        \\                    break
-        \\                entry[arch] = {"prebuilt": False, "downloads": dls}
-        \\        if failed:
-        \\            pkg_out.append(failed)
-        \\        elif not found_any:
-        \\            err = eval_cache.get((rev, "arm64"), {}).get(pkg["name"], {}).get("err") or eval_cache.get((rev, "x86_64"), {}).get(pkg["name"], {}).get("err") or ""
-        \\            if err:
-        \\                pkg_out.append({"name": pkg["name"], "status": "download_failed", "detail": f"nix eval failed: {err}"})
-        \\            else:
-        \\                pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"attribute {pkg['name']} not found in nixpkgs"})
-        \\        else:
-        \\            pkg_out.append(entry)
-        \\    elif origin == "github":
-        \\        pkg_out.append(resolve_github(pkg))
-        \\    elif origin == "url":
-        \\        entry = {"name": pkg["name"], "status": "ok", "version": pkg["asks"] or "direct"}
-        \\        err_entry = None
-        \\        for arch in ("arm64", "x86_64"):
-        \\            u = pkg.get(arch)
-        \\            if not u:
-        \\                continue
-        \\            sha, hosts, err = download_and_hash(u)
-        \\            if not sha:
-        \\                err_entry = {"name": pkg["name"], "status": "download_failed", "detail": err or f"failed to download {u}"}
-        \\                break
-        \\            entry[arch] = {"url": u, "sha256": sha, "hosts": hosts}
-        \\        pkg_out.append(err_entry or entry)
-        \\
-        \\out = {"nixpkgs_head": {"rev": head_rev, "nar_hash": head_hash}, "explicit_commits": explicit_out, "packages": pkg_out}
-        \\tmp = os.path.join(DIR, "resolved.json.tmp")
-        \\with open(tmp, "w") as f:
-        \\    json.dump(out, f, indent=2)
-        \\    f.write("\n")
-        \\os.replace(tmp, os.path.join(DIR, "resolved.json"))
-        \\print("ravine-resolve: done")
-        \\RAVINE_PY_END
-        \\
-    );
+    , .{ .end = resolver_end, .resolver = resolver });
 }
 
 pub fn resolveScriptAlloc(
@@ -1096,38 +724,6 @@ pub const VmResolver = struct {
     }
 };
 
-fn compactCommits(
-    a: std.mem.Allocator,
-    pkgs: []nix.ResolvedPackage,
-    commits: []const nix.NixpkgsCommit,
-) error{OutOfMemory}![]const nix.NixpkgsCommit {
-    var used: [nix.nixpkgs_max]bool = @splat(false);
-    var any_nixpkgs = false;
-    for (pkgs) |*p| switch (p.kind) {
-        .nixpkgs => |n| {
-            used[n.nixpkgs_index] = true;
-            any_nixpkgs = true;
-        },
-        .direct => {},
-    };
-    if (!any_nixpkgs) used[0] = true;
-
-    var remap: [nix.nixpkgs_max]u8 = @splat(0);
-    var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
-    var final_len: usize = 0;
-    for (commits, 0..) |c, i| {
-        if (!used[i]) continue;
-        remap[i] = @intCast(final_len);
-        final_commits[final_len] = c;
-        final_len += 1;
-    }
-    for (pkgs) |*p| switch (p.kind) {
-        .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
-        .direct => {},
-    };
-    return a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
-}
-
 /// Zero-VM fast path: when `previous` already satisfies every package in `recipe` per
 /// `shouldKeepPrevious`, reconstructs and validates `nix.OwnedResolved` directly without spawning
 /// a resolve VM. Returns `null` when any package still requires live resolution.
@@ -1146,12 +742,10 @@ fn tryInstantResolve(
         .all => if (mode == .update) return null,
         .one => {},
     }
-    for (recipe.packages()) |*rp| {
-        if (shouldKeepPrevious(rp, prev, mode, scope) == null) return null;
-    }
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    errdefer arena_state.deinit();
+    var kept = false;
+    defer if (!kept) arena_state.deinit();
     const a = arena_state.allocator();
 
     var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
@@ -1164,18 +758,8 @@ fn tryInstantResolve(
         dst.* = try copyPreviousPackage(a, prev_pkg, prev, &commits_buf, &commits_len);
     }
 
-    const resolved: nix.Resolved = .{
-        .nix_version = try a.dupe(u8, prev.nix_version),
-        .nixpkgs = try compactCommits(a, pkgs, commits_buf[0..commits_len]),
-        .packages = pkgs,
-    };
-    for (std.enums.values(Arch)) |arch| {
-        _ = nix.buildHosts(recipe, &resolved, arch) catch return error.TooManyBuildHosts;
-    }
-    if (!nix.validateResolved(recipe, &resolved)) {
-        arena_state.deinit();
-        return null;
-    }
+    const resolved = try settle(a, recipe, prev.nix_version, pkgs, commits_buf[0..commits_len]) orelse return null;
+    kept = true;
     return .{ .arena = arena_state, .value = resolved };
 }
 
@@ -1247,33 +831,23 @@ pub fn resolveInVm(
         .log_path = log_path,
     };
 
-    const child = cfg.runner.spawn(&launch) catch return error.ResolveFailed;
-    var reaped = false;
-    defer if (!reaped) child.killAndWait();
-    const start = s.awakeNs() catch return error.IoFailed;
-    while (true) {
-        switch (child.poll()) {
-            .running => {},
-            .exited_ok => {
-                reaped = true;
-                break;
-            },
-            .exited_failed => {
-                reaped = true;
-                readLogTail(s, log_path, report);
-                report.setDetail("resolve computer exited with a failure");
-                return error.ResolveFailed;
-            },
-        }
-        if (cfg.stopping) |flag| if (flag.load(.acquire)) return error.Cancelled;
-        const now = s.awakeNs() catch return error.IoFailed;
-        if (now - start >= @as(u64, cfg.build_timeout_ms) * std.time.ns_per_ms) {
-            readLogTail(s, log_path, report);
+    var run: builder.Report = .{};
+    builder.runBuild(cfg, &launch, &run) catch |err| switch (err) {
+        error.BuildFailed => {
+            // A computer that did not start printed nothing.
+            if (run.failure == .runner) return error.ResolveFailed;
+            report.setLogTail(run.logTail());
+            report.setDetail("resolve computer exited with a failure");
+            return error.ResolveFailed;
+        },
+        error.BuildTimedOut => {
+            report.setLogTail(run.logTail());
             report.setDetail("resolve computer timed out");
             return error.ResolveTimedOut;
-        }
-        sys.sleepMs(@max(cfg.poll_ms, 1));
-    }
+        },
+        error.Cancelled => return error.Cancelled,
+        else => return error.IoFailed,
+    };
 
     const raw_json = readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1292,16 +866,12 @@ fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const 
     if (readExt4RegularFile(gpa, disk_path, nix.guest_dir ++ "/resolve.log", 256 * 1024)) |bytes| {
         defer gpa.free(bytes);
         if (bytes.len != 0) {
-            const from = if (bytes.len > builder.log_tail_max) bytes.len - builder.log_tail_max else 0;
-            const slice = bytes[from..];
-            @memcpy(report.log_tail_buf[0..slice.len], slice);
-            report.log_tail_len = slice.len;
-            return;
+            return report.setLogTail(bytes[bytes.len -| builder.log_tail_max..]);
         }
     } else |err| switch (err) {
         error.OutOfMemory, error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {},
     }
-    readLogTail(s, host_log_path, report);
+    report.log_tail_len = builder.readTail(s, host_log_path, &report.log_tail_buf).len;
 }
 
 const store = @import("store.zig");
@@ -1311,13 +881,4 @@ fn copyBaseDisk(s: *const Sys, from: [:0]const u8, to: [:0]const u8) Error!void 
         error.OutOfMemory => error.OutOfMemory,
         error.NoSpace, error.AlreadyExists, error.IoFailed => error.IoFailed,
     };
-}
-
-fn readLogTail(s: *const Sys, log_path: [:0]const u8, report: *Report) void {
-    const fd = s.open(log_path, .read) catch return;
-    defer s.close(fd);
-    const info = s.fstat(fd) catch return;
-    const from = if (info.size > builder.log_tail_max) info.size - builder.log_tail_max else 0;
-    const n = s.preadFull(fd, &report.log_tail_buf, from) catch return;
-    report.log_tail_len = n;
 }

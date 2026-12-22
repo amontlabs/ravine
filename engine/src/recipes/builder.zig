@@ -521,15 +521,18 @@ fn holdsFile(disk: *Ext4Disk, path: []const u8, report: *Report) Error!bool {
 /// the script in the computer when it cannot (`helper_build.SshDeliver`).
 pub const failed_at = "ravine-recipe: failed at stage ";
 
+/// The end of the log at `path`, in `buf`; empty when it does not read.
+pub fn readTail(s: *const Sys, path: [:0]const u8, buf: *[log_tail_max]u8) []const u8 {
+    const fd = s.open(path, .read) catch return "";
+    defer s.close(fd);
+    const info = s.fstat(fd) catch return "";
+    const n = s.preadFull(fd, buf, info.size -| log_tail_max) catch return "";
+    return buf[0..n];
+}
+
 /// Reads the end of the build's log into `report`, and the stage its script failed at.
 fn readLog(cfg: *const Config, log_path: [:0]const u8, report: *Report) void {
-    const s = cfg.s;
-    const fd = s.open(log_path, .read) catch return;
-    defer s.close(fd);
-    const info = s.fstat(fd) catch return;
-    const from = if (info.size > log_tail_max) info.size - log_tail_max else 0;
-    const n = s.preadFull(fd, &report.log_tail_buf, from) catch return;
-    report.log_tail_len = n;
+    report.log_tail_len = readTail(cfg.s, log_path, &report.log_tail_buf).len;
     const tail = report.logTail();
     const at = std.mem.lastIndexOf(u8, tail, failed_at) orelse return;
     const rest = tail[at + failed_at.len ..];
@@ -630,7 +633,7 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
 }
 
 /// Starts the build computer and waits for it to power off.
-fn runBuild(cfg: *const Config, launch: *const BuildLaunch, report: *Report) Error!void {
+pub fn runBuild(cfg: *const Config, launch: *const BuildLaunch, report: *Report) Error!void {
     const s = cfg.s;
     const child = cfg.runner.spawn(launch) catch |err| switch (err) {
         error.RunnerFailed => {
