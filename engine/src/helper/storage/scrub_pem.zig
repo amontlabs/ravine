@@ -320,8 +320,13 @@ fn nextRun(window: []const u8, at: usize, to: usize) ?Span {
     var from = at;
     while (from < to) {
         const b = window[from..to];
+        // All of them at once: a guest may write a file of nothing else.
+        if (b[0] == '+') {
+            from += std.mem.indexOfNone(u8, b, "+") orelse b.len;
+            continue;
+        }
         const len = runAt(b);
-        if (len > 0 and b[0] != '+') return .{ .from = from, .to = from + len };
+        if (len > 0) return .{ .from = from, .to = from + len };
         from += @max(1, escapeAt(b));
     }
     return null;
