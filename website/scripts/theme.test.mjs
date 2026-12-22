@@ -66,3 +66,15 @@ test('Theme menu opens at the selection, supports arrow navigation, and restores
   assert.equal(menu.hidden, true);
   t.close();
 });
+
+test('The theme button closes its own menu where a press on it takes focus from the menu first', () => {
+  const t = setup(); const d = t.w.document;
+  const trigger = d.querySelector('[data-theme-trigger]');
+  const menu = d.querySelector('#theme-menu');
+  trigger.click();
+  // Safari does not give a button focus on a press: the focused option loses it, and nothing gains it.
+  d.activeElement.blur();
+  trigger.click();
+  assert.equal(menu.hidden, true);
+  t.close();
+});

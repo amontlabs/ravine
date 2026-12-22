@@ -48,7 +48,9 @@
         if (event.key === 'Tab') close(true);
       });
       document.addEventListener('pointerdown', event => { if (!picker.contains(event.target)) close(); });
-      picker.addEventListener('focusout', event => { if (!picker.contains(event.relatedTarget)) close(); });
+      // Focus that moves on to another element closes the menu. A press is the pointerdown above: Safari takes focus
+      // from the menu without giving it to the button pressed, which may be the one that closes it.
+      picker.addEventListener('focusout', event => { if (event.relatedTarget && !picker.contains(event.relatedTarget)) close(); });
       options.forEach(option => option.addEventListener('click', () => {
         preference = valid(option.dataset.themeOption);
         try { localStorage.setItem(key, preference); } catch { /* Still works for this visit. */ }
