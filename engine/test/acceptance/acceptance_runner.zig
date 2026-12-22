@@ -314,18 +314,11 @@ fn buildImportFixture(gpa: std.mem.Allocator, tio: std.Io, root: []const u8) !vo
 
 /// The real-VM scenarios of `files-imported-from-your-mac`: a second computer is set up with a
 /// copy-in of the fixture folder, and what lands inside is read over SSH.
-fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: [:0]const u8) !void {
-    var rnd: [4]u8 = undefined;
-    try sys.randomBytes(&rnd);
+fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: [:0]const u8, scratch: []const u8) !void {
+    // In a folder of the run, which goes with it even when the runner is killed.
     var src_buf: sys.PathBuf = undefined;
-    const src_root = try sys.pathZ(&src_buf, "/private/tmp/rvi-{x:0>8}", .{std.mem.readInt(u32, &rnd, .little)});
+    const src_root = try sys.pathZ(&src_buf, "{s}/import", .{scratch});
     try sys.mkdirPrivate(src_root);
-    defer {
-        if (runCmd(gpa, tio, &.{ "/bin/rm", "-rf", src_root }, null)) |*r| {
-            var rm_res = r.*;
-            rm_res.deinit(gpa);
-        } else |_| {}
-    }
     try buildImportFixture(gpa, tio, src_root);
     var app_buf: sys.PathBuf = undefined;
     const app_dir = try sys.pathZ(&app_buf, "{s}/app", .{src_root});
@@ -1677,7 +1670,7 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run2.appendToEnvManifest();
     std.debug.print("acceptance: PASS {s}\n", .{scenario_hostile_name});
 
-    try runImportScenarios(gpa, tio, ravine_bin, data_dir);
+    try runImportScenarios(gpa, tio, ravine_bin, data_dir, export_dir);
 
     try runServiceScenarios(gpa, tio, ravine_bin, data_dir, ssh_config, ssh_alias);
 
