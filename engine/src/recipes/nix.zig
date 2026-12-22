@@ -46,7 +46,8 @@ pub const nix_version_max = 16;
 pub const nixpkgs_max = 8;
 /// Matches `helper/daemon/lease.zig` `hosts_max`.
 pub const build_hosts_max = 64;
-pub const build_hosts_entries_max = 128;
+/// Every package beside each host it downloads from: only the hosts themselves are few.
+pub const build_hosts_entries_max = 8 + toml.limits.packages_max * pkg_downloads_max + toml.limits.direct_packages_max * pkg_hosts_max;
 pub const pkg_downloads_max = 4;
 pub const pkg_hosts_max = 8;
 pub const pkg_unfree_names_max = 16;
