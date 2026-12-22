@@ -380,6 +380,51 @@ import Testing
         #expect(named.header(count: "1 request", computer: "web").text == "1 request · web · conversation 2 requests")
     }
 
+    // MARK: What cannot be seen
+
+    @Test func textIsShownAsTheEngineShowsIt() {
+        #expect(ShownText.escaped("a\u{1B}[2J\u{9B}\u{202E}b\n") == #"a\x1b[2J\u{9b}\u{202e}b\x0a"#)
+        #expect(ShownText.escaped(#"plain é 😀 a\b"#) == #"plain é 😀 a\b"#)
+        #expect(ShownText.escaped("a\u{200B}b\u{3164}\u{E0041}") == #"a\u{200b}b\u{3164}\u{e0041}"#)
+        #expect(ShownText.inRow("plain é") == "plain é")
+        #expect(ShownText.inRow("שלום.txt") == "\u{2068}שלום.txt\u{2069}", "as it is, and apart from the text around it")
+        #expect(ShownText.inRow("ملف\u{202E}") == "\u{2068}ملف\\u{202e}\u{2069}")
+        #expect(ShownText.json("{\"a\": \"\u{202E}\u{E0041}\"}") == #"{"a": "\u202e\udb40\udc41"}"#)
+    }
+
+    /// Every row that names a file, a command or a report shows the marks that turn text around, and
+    /// keeps a right-to-left name from turning what follows it.
+    @MainActor
+    @Test func aNameNeverTurnsItsRow() {
+        let mark = "a\u{202E}b", shown = #"a\u{202e}b"#, hebrew = "קובץ", apart = "\u{2068}קובץ\u{2069}"
+        func file(_ fields: [String: Any]) -> RecordLine { Self.line("file_change", fields.merging(["size": 1]) { a, _ in a }, outside: "disk_tap") }
+        func report(_ kind: String, _ fields: [String: Any]) -> RecordLine { Self.line(kind, fields, is: "report", outside: "agent") }
+        let rows: [(RecordLine, String)] = [
+            (file(["op": "write", "path": mark]), "write \(shown)"),
+            (file(["op": "rename", "old_path": mark, "path": hebrew]), "rename \(shown) → \(apart)"),
+            (file(["op": "write", "path": mark, "path_cut": true, "path_bytes": 5000]), "write, its path cut (5.0 KB in all): \(shown)"),
+            (report("process", ["op": "exec", "argv": ["sh", mark]]), "\u{201C}ran sh \(shown)\u{201D} · agent"),
+            (report("file", ["op": "rename", "old_name": hebrew, "name": mark]), "\u{201C}rename \(apart) → \(shown)\u{201D} · agent"),
+            (report("note", ["text": mark]), "\u{201C}\(shown)\u{201D} · agent"),
+            (report("note", ["text": hebrew]), "\u{201C}\(apart)\u{201D} · agent"),
+            (report("odd", ["what": mark]), "\u{201C}odd  what=\(shown)\u{201D} · agent"),
+            (Self.line("tool_call", ["tool": "bash", "command": mark], outside: "boundary"), "bash · \(shown)"),
+        ]
+        for (line, words) in rows {
+            #expect(Self.shown(line) == words)
+            let plain = WorkbenchRecordFormatter.plainText(PresentedRecordLine(line))
+            #expect(!plain.contains("\u{202E}"), "\(plain)")
+            let fields = WorkbenchRecordFormatter.inspectorFields(PresentedRecordLine(line))
+            #expect(fields.allSatisfy { !$0.value.contains("\u{202E}") && !$0.value.contains(#"\u{2068}"#) }, "\(words)")
+            #expect(WorkspaceRecordText.prettyLines(line).allSatisfy { !$0.contains("\u{202E}") })
+        }
+        let long = report("odd", Dictionary(uniqueKeysWithValues: (0..<9).map { ("k\($0)", String(repeating: "ק", count: 90)) }))
+        let cut = Self.shown(long).unicodeScalars
+        #expect(cut.filter { $0 == "\u{2068}" }.count == cut.filter { $0 == "\u{2069}" }.count, "cut to fit, a name is still closed")
+        // A fact of a model call comes escaped from the boundary, and is not escaped again.
+        #expect(Self.shown(Self.call(#"model_asked=a\u202eb\\c"#, seq: 1)) == #"asks for a\u202eb\\c · request 1"#)
+    }
+
     /// Where a format names its model in the path, the boundary writes it as a field of the line.
     @MainActor
     @Test func aModelNamedInThePathIsTheCallsModel() throws {

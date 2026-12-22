@@ -854,9 +854,9 @@ private struct TrafficRequestInspector: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(recentCalls) { other in
                         let f = other.line.fields
-                        let tool = TrafficFactParser.tool(in: f) ?? "tool"
+                        let tool = ShownText.inRow(TrafficFactParser.tool(in: f) ?? "tool")
                         let side = f["side"]?.stringValue ?? ""
-                        let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
+                        let target = ShownText.inRow(f["command"]?.stringValue ?? f["path"]?.stringValue ?? "")
                         let detail: String = if let fact = f["fact"]?.stringValue {
                             ModelFactWords.text(fact).text
                         } else if side == "reply" || f["exit"] != nil {

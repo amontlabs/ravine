@@ -47,8 +47,8 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
         mutating func appendInterpolation(_ words: String) { add(words, isName: false) }
         mutating func appendInterpolation(_ number: UInt64) { add(String(number), isName: false) }
         mutating func appendInterpolation(_ phrase: RecordPhrase) { pieces += phrase.pieces }
-        /// A text Ravine did not choose.
-        mutating func appendInterpolation(name: String) { add(name, isName: true) }
+        /// A text Ravine did not choose, with what cannot be seen in it shown.
+        mutating func appendInterpolation(name: String) { add(ShownText.inRow(name), isName: true) }
     }
 }
 

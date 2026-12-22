@@ -90,4 +90,12 @@ import Testing
         #expect(count(1, acrossAFork: true, whole: false) == 2, "the line's own fact can be among those not sent")
         #expect(count(1, acrossAFork: false, whole: false) == 1)
     }
+
+    // MARK: Files whose names turn text around
+
+    /// A file's name shows what it holds, and never turns the row around it.
+    @Test func aFilesNameShowsWhatCannotBeSeen() {
+        #expect(DiffRowText.path("a\u{202E}gpj.exe") == #"a\u{202e}gpj.exe"#)
+        #expect(DiffRowText.path("/work/a b") == "/work/a b")
+    }
 }

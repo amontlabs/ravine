@@ -458,6 +458,9 @@ enum DiffRowText {
         }
     }
 
+    /// The path as its row shows it.
+    static func path(_ path: String) -> String { ShownText.inRow(path) }
+
     /// The rows whose path holds `query`, in any case.
     static func filter(_ rows: [DiffRow], query: String) -> [DiffRow] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -679,12 +682,12 @@ private struct DiffFileRow: View {
             Color.clear.frame(width: 12)
             DiffKindLetter(kind: row.kind)
                 .padding(.trailing, 12)
-            Text(row.path)
+            Text(verbatim: DiffRowText.path(row.path))
                 .font(RavineFonts.monoFont(size: 12))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(row.path)
+                .help(DiffRowText.path(row.path))
             Spacer(minLength: 8)
             Text(DiffRowText.size(row))
                 .font(RavineFonts.monoFont(size: 12))
@@ -700,7 +703,7 @@ private struct DiffFileRow: View {
         .onTapGesture(count: 1) { onSelect() }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(row.kind.workspaceTitle): \(row.path), \(DiffRowText.size(row))")
+        .accessibilityLabel("\(row.kind.workspaceTitle): \(DiffRowText.path(row.path)), \(DiffRowText.size(row))")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -767,7 +770,7 @@ private struct DiffInspector: View {
                 }
             } else if let row {
                 DiffKindLetter(kind: row.kind)
-                Text(row.path.split(separator: "/").last.map(String.init) ?? row.path)
+                Text(verbatim: DiffRowText.path(row.path.split(separator: "/").last.map(String.init) ?? row.path))
                     .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
@@ -810,7 +813,7 @@ private struct DiffInspector: View {
     private func fileBody(_ row: DiffRow) -> some View {
         let matching = linesByPath[row.path] ?? []
         WorkbenchKeyValueGrid(items: [
-            .init(key: "path", value: row.path),
+            .init(key: "path", value: DiffRowText.path(row.path)),
             .init(key: "kind", value: row.kind.rawValue),
             .init(key: "before", value: row.sizeBefore.map { "\(WorkbenchFormat.number($0)) B" } ?? "—"),
             .init(key: "after", value: row.sizeAfter.map { "\(WorkbenchFormat.number($0)) B" } ?? "—"),

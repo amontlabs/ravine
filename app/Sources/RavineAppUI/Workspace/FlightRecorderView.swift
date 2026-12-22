@@ -129,7 +129,7 @@ enum WorkspaceRecordText {
         }
         for (index, key) in keys.enumerated() {
             guard let value = line.fields[key] else { continue }
-            let text = clip(scalar(value), 200)
+            let text = ShownText.inRow(clip(scalar(value), 200))
             if index == 0, leadKeys.contains(key) {
                 parts.append(text)
             } else {
@@ -138,7 +138,9 @@ enum WorkspaceRecordText {
         }
         // Ravine's own words, for the recorder's gap only: never beside what a program inside said.
         if parts.isEmpty, EpistemicClassifier.classify(recordLine: line) == .gap { parts.append("Lines missing from the record") }
-        return clip(parts.joined(separator: "  "), 600)
+        let text = clip(parts.joined(separator: "  "), 600)
+        // A name set apart whose end is cut off is closed here, for what the row says after it.
+        return text.lastIndex(of: "\u{2068}").map { !text[$0...].contains("\u{2069}") } ?? false ? text + "\u{2069}" : text
     }
 
     static func scalar(_ value: JSONValue) -> String {
@@ -183,8 +185,8 @@ enum WorkspaceRecordText {
               let object = try? JSONSerialization.jsonObject(with: Data(line.raw.utf8)),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: data, encoding: .utf8)
-        else { return [line.raw] }
-        return text.components(separatedBy: "\n")
+        else { return [ShownText.json(line.raw)] }
+        return ShownText.json(text).components(separatedBy: "\n")
     }
 }
 
@@ -378,12 +380,12 @@ enum WorkbenchRecordFormatter {
         let f = line.fields
         switch row.kind {
         case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
+            let text = reportText(line, on: host)
             return "\(text) unverified report"
         case .gap:
             return "record gap \(WorkspaceRecordText.summary(line, on: host))"
         case .unreadable:
-            return "unreadable \(f["bytes"]?.stringValue ?? line.raw)"
+            return "unreadable \(ShownText.inRow(f["bytes"]?.stringValue ?? line.raw))"
         case .fact, .opinion:
             break
         }
@@ -396,19 +398,19 @@ enum WorkbenchRecordFormatter {
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["model"] != nil) {
-                let model = f["model"]?.stringValue ?? "model"
+                let model = ShownText.inRow(f["model"]?.stringValue ?? "model")
                 return req.map { "\(model) request \($0)" } ?? model
             }
             let status = f["status"].map(WorkspaceRecordText.scalar) ?? ""
             return req.map { "reply \(status) request \($0)" } ?? "reply \(status)"
         case .toolCall:
-            let tool = f["tool"]?.stringValue ?? "tool"
-            let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
+            let tool = ShownText.inRow(f["tool"]?.stringValue ?? "tool")
+            let target = ShownText.inRow(f["command"]?.stringValue ?? f["path"]?.stringValue ?? "")
             return target.isEmpty ? tool : "\(tool) \(target)"
         case .fileChange:
             let op = f["op"]?.stringValue ?? "change"
-            let old = f["old_path"]?.stringValue
-            let path = f["path"]?.stringValue ?? ""
+            let old = (f["old_path"]?.stringValue).map(ShownText.inRow)
+            let path = ShownText.inRow(f["path"]?.stringValue ?? "")
             return "\(op) \(old.map { "\($0) " } ?? "")\(path)"
         case .hostReached:
             let host = line.reachedHost ?? ""
@@ -421,7 +423,7 @@ enum WorkbenchRecordFormatter {
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             return controlText(line, on: host, port: port)
         case .report:
-            return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)) + " unverified report"
+            return reportText(line, on: host) + " unverified report"
         case .gap:
             return "record gap \(WorkspaceRecordText.summary(line, on: host))"
         }
@@ -464,7 +466,7 @@ enum WorkbenchRecordFormatter {
 
         switch row.kind {
         case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
+            let text = reportText(line, on: host)
             append("\u{201C}\(text)\u{201D}", font: sansItalic, color: ink2)
             let src = f["source"]?.stringValue ?? sourceWord(line.source)
             if !src.isEmpty { append(" · \(src)", font: sansItalic, color: ink3) }
@@ -480,7 +482,7 @@ enum WorkbenchRecordFormatter {
             }
             return out
         case .unreadable:
-            append(f["bytes"]?.stringValue ?? line.raw, font: mono, color: ink)
+            append(ShownText.inRow(f["bytes"]?.stringValue ?? line.raw), font: mono, color: ink)
             return out
         case .opinion:
             append(WorkspaceRecordText.summary(line, on: host), font: sans, color: palette.nsOpinionText)
@@ -501,7 +503,7 @@ enum WorkbenchRecordFormatter {
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["status"] == nil && f["model"] != nil) {
-                let model = f["model"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
+                let model = (f["model"]?.stringValue).map(ShownText.inRow) ?? WorkspaceRecordText.summary(line, on: host)
                 append(model, font: sans, color: ink)
                 var tail: [String] = []
                 if let req { tail.append("request \(req)") }
@@ -520,8 +522,8 @@ enum WorkbenchRecordFormatter {
                 append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             }
         case .toolCall:
-            let tool = f["tool"]?.stringValue ?? "tool"
-            let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
+            let tool = ShownText.inRow(f["tool"]?.stringValue ?? "tool")
+            let target = ShownText.inRow(f["command"]?.stringValue ?? f["path"]?.stringValue ?? "")
             let side = f["side"]?.stringValue ?? ""
             if side == "reply" || f["exit"] != nil {
                 append(tool, font: sans, color: ink)
@@ -541,8 +543,8 @@ enum WorkbenchRecordFormatter {
             }
         case .fileChange:
             let op = f["op"]?.stringValue ?? "change"
-            let path = f["path"]?.stringValue ?? ""
-            if op == "rename", let oldPath = f["old_path"]?.stringValue {
+            let path = ShownText.inRow(f["path"]?.stringValue ?? "")
+            if op == "rename", let oldPath = (f["old_path"]?.stringValue).map(ShownText.inRow) {
                 append("rename ", font: sans, color: ink)
                 append(oldPath, font: mono, color: ink)
                 append(" → ", font: sans, color: ink3)
@@ -582,14 +584,27 @@ enum WorkbenchRecordFormatter {
         return out
     }
 
+    /// What a program inside says in a report, or its report in words.
+    private static func reportText(_ line: RecordLine, on host: HostID) -> String {
+        (line.fields["text"]?.stringValue).map(ShownText.inRow) ?? WorkspaceRecordText.summary(line, on: host)
+    }
+
     static func inspectorFields(_ row: PresentedRecordLine) -> [InspectorField] {
+        fields(of: row).map {
+            // A report's text is shown already, as its row has it.
+            let value = row.kind == .report && $0.key == "text" ? $0.value : ShownText.escaped($0.value)
+            return InspectorField(key: $0.key, value: value, isAlert: $0.isAlert, isSans: $0.isSans)
+        }
+    }
+
+    private static func fields(of row: PresentedRecordLine) -> [InspectorField] {
         let line = row.line
         let f = line.fields
         switch row.kind {
         case .report:
             var items: [InspectorField] = []
             items.append(InspectorField(key: "source", value: f["source"]?.stringValue ?? sourceWord(line.source)))
-            items.append(InspectorField(key: "text", value: f["text"]?.stringValue ?? WorkspaceRecordText.summary(line), isSans: true))
+            items.append(InspectorField(key: "text", value: reportText(line, on: .local), isSans: true))
             return items
         case .gap:
             var items: [InspectorField] = []
