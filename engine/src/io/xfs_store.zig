@@ -545,7 +545,11 @@ fn extendFile(path: [:0]const u8, from: u64, to: u64) GrowError!void {
         if (rc == 0) break;
         switch (c.errno(rc)) {
             .INTR => continue,
-            .NOSPC, .DQUOT => return error.NoSpace,
+            .NOSPC, .DQUOT => {
+                // What did fit was kept, and fills the drive: nothing is changed.
+                sys.truncate(fd, from) catch return error.Failed;
+                return error.NoSpace;
+            },
             .OPNOTSUPP => {
                 sys.truncate(fd, to) catch return error.Failed;
                 break;
