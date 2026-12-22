@@ -563,12 +563,13 @@ public final class FleetStore {
     }
 
     /// Registers a remote host in `hosts.json` and starts following it.
-    public func addHost(_ entry: HostEntry) throws(HostRegistryError) {
+    public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
         try HostRegistry.validate(entry)
         if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
         var stamped = entry
         if let registry {
-            let saved = try registry.add(entry, nowNs: nowNs())
+            let now = nowNs()
+            let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
             stamped = saved.first { $0.name == entry.name } ?? entry
         } else if stamped.addedAtNs == nil {
             stamped.addedAtNs = nowNs()
@@ -581,8 +582,11 @@ public final class FleetStore {
     /// Stops following a remote host, takes it out of `hosts.json`, and removes its kept SSH
     /// entries from `remote.conf`. Its engine and computers are left as they are.
     public func removeHost(_ name: String) async throws(HostRegistryError) {
+        guard entry(for: .remote(name)) != nil else { throw .unknown(name) }
+        if let registry {
+            _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+        }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
-        if let registry { try registry.remove(name: name) }
         registryError = nil
         let host = HostID.remote(name)
         let inflightSync = syncTasks.removeValue(forKey: name)
@@ -976,7 +980,7 @@ public final class FleetStore {
         candidate: HostEntry, check: ServerCheckResult, remoteRavinePath: String?,
         remoteVersion: String?, markAutoUpdated: Bool, generation gen: UInt64
     ) async throws(HostRegistryError) {
-        try addHost(HostEntry(
+        try await addHost(HostEntry(
             name: candidate.name, sshTarget: candidate.sshTarget, remoteDataDir: candidate.remoteDataDir,
             remoteRavinePath: remoteRavinePath, arch: check.arch.isEmpty ? nil : check.arch, os: check.os.isEmpty ? nil : check.os))
         let host = HostID.remote(candidate.name)

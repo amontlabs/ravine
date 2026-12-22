@@ -414,13 +414,13 @@ final class FleetHarness {
         h.fleet.start()
         #expect(h.fleet.hosts == [.local, devbox])
 
-        try h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+        try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
         #expect(h.fleet.hosts == [.local, devbox, .remote("mini")])
         #expect(try h.registry.load().map(\.name) == ["devbox", "mini"])
         try await h.settle(.remote("mini"), h.remote("mini"), "mini live once added")
         #expect(!h.fleet.secretsReadableByHostRoot(.remote("mini")), "a remote Mac keeps secrets in its Keychain")
-        #expect(throws: HostRegistryError.duplicate("mini")) { try h.fleet.addHost(HostEntry(name: "mini", sshTarget: "x")) }
-        #expect(throws: HostRegistryError.reservedName("local")) { try h.fleet.addHost(HostEntry(name: "local", sshTarget: "x")) }
+        await #expect(throws: HostRegistryError.duplicate("mini")) { try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "x")) }
+        await #expect(throws: HostRegistryError.reservedName("local")) { try await h.fleet.addHost(HostEntry(name: "local", sshTarget: "x")) }
 
         h.fleet.select(host: .remote("mini"))
         try await h.fleet.removeHost("mini")
@@ -428,6 +428,41 @@ final class FleetHarness {
         #expect(h.fleet.selectedHost == .local)
         #expect(try h.registry.load().map(\.name) == ["devbox"])
         #expect(h.transport("mini")?.shutDownCount == 1)
+        await h.cleanUp()
+    }
+
+    /// `ravine` may hold the lock of `hosts.json`: adding or removing a host waits for it while the
+    /// main actor goes on.
+    @Test func theMainActorGoesOnWhileHostsJsonIsLocked() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
+        let lockPath = h.folder.appendingPathComponent(".hosts.json.lock").path
+        /// Runs `change` with the lock held elsewhere until the main actor ran beside it.
+        func whileLocked(_ change: @escaping @MainActor () async throws -> Void) async throws {
+            let locked = DispatchSemaphore(value: 0)
+            let wentOn = DispatchSemaphore(value: 0)
+            let holder = Task.detached {
+                await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+                    Thread.detachNewThread {
+                        let fd = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+                        let held = flock(fd, LOCK_EX) == 0
+                        locked.signal()
+                        let went = wentOn.wait(timeout: .now() + 2) == .success
+                        close(fd)
+                        done.resume(returning: held && went)
+                    }
+                }
+            }
+            try await waitUntil("the lock is held") { locked.wait(timeout: .now()) == .success }
+            let changing = Task { try await change() }
+            await Task.yield()
+            wentOn.signal()
+            #expect(await holder.value)
+            try await changing.value
+        }
+        try await whileLocked { try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini")) }
+        #expect(try h.registry.load().map(\.name) == ["devbox", "mini"] && h.fleet.hosts.count == 3)
+        try await whileLocked { try await h.fleet.removeHost("mini") }
+        #expect(try h.registry.load().map(\.name) == ["devbox"] && h.fleet.hosts == [.local, devbox])
         await h.cleanUp()
     }
 
