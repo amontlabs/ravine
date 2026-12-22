@@ -1988,9 +1988,11 @@ private struct RecordInspector: View {
     @ViewBuilder
     private func jumpButtons(item: RecorderModel.DisplayRow, foldKey: String?, foldCount: Int?) -> some View {
         let line = item.line
-        let diffPath = line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
-        let netHost = line.kind == .hostReached ? line.reachedHost : nil
-        let isCall = line.is == .fact && (line.kind == .modelCall || line.kind == .toolCall)
+        // The other lenses list what Ravine saw, never a report.
+        let seen = line.is == .fact
+        let diffPath = seen && line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
+        let netHost = seen && line.kind == .hostReached ? line.reachedHost : nil
+        let isCall = seen && (line.kind == .modelCall || line.kind == .toolCall)
         let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)
 
         if hasAny {

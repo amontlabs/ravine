@@ -8,6 +8,18 @@ import Testing
 /// What the workspace says of a span it does not hold whole.
 @MainActor
 @Suite struct WorkspaceStateTests {
+    // MARK: Files
+
+    /// A program inside can report a change of any file: the Diff lens lists only those Ravine saw.
+    @Test func aReportedChangeIsNotListedAsSeen() {
+        func change(_ seq: UInt64, is epistemic: String) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+                is: epistemic, fields: ["op": "write", "path": "/work/a"], outside: epistemic == "fact" ? "disk_tap" : "agent")
+        }
+        #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
+    }
+
     // MARK: Gaps
 
     /// A receipt names the gaps of its own span: those whose lines the app holds are listed once,

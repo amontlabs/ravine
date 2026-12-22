@@ -234,7 +234,7 @@ struct DiffPaneView: View {
             let span = (!scope.isLive ? sharedSpan : nil)
                 ?? WorkspaceScoping.span(store: store, computer: computerId, scope: factScope, receiptShown: !scope.isLive)
             facts.span = span
-            let lines = span.receiptLines.filter { $0.kind == .fileChange }.map(PresentedRecordLine.init)
+            let lines = Self.changesSeen(in: span.receiptLines)
             facts.lines = lines
             var byPath: [String: [PresentedRecordLine]] = [:]
             for item in lines.reversed() {
@@ -250,6 +250,12 @@ struct DiffPaneView: View {
             facts.gaps = DiffGapItem.of(lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin)
             return facts
         }
+    }
+
+    /// The changes of files Ravine saw. What a program inside reports of its own is in the Record lens,
+    /// marked as a report.
+    static func changesSeen(in lines: [RecordLine]) -> [PresentedRecordLine] {
+        lines.filter { $0.kind == .fileChange && $0.is == .fact }.map(PresentedRecordLine.init)
     }
 
     // MARK: Content
