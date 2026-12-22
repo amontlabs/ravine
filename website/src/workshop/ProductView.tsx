@@ -130,17 +130,20 @@ export function ProductView({
   const handleSelectArea = useCallback((next: string | null, fromMap = false) => {
     onSearch('');
     onSelectArea(next);
+    // What was pointed at leaves the page with this view, and no leave event follows it. The map stays.
+    if (!fromMap) handleHoverArea(null, true);
     if (next) scrollAreaIntoView(fromMap ? 'map' : 'card');
-  }, [onSearch, onSelectArea, scrollAreaIntoView]);
+  }, [onSearch, onSelectArea, handleHoverArea, scrollAreaIntoView]);
 
   const handleSelectAreaFromChip = useCallback((next: string | null) => {
     onSearch('');
     onSelectArea(next);
     scrollAreaIntoView('chip');
     if (next === null) {
+      handleHoverArea(null, true);
       requestAnimationFrame(() => focusTitleRef.current?.focus({ preventScroll: true }));
     }
-  }, [onSearch, onSelectArea, scrollAreaIntoView]);
+  }, [onSearch, onSelectArea, handleHoverArea, scrollAreaIntoView]);
 
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();

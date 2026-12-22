@@ -218,6 +218,19 @@ describe('Workshop App', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Engine & checks' })));
   });
 
+  it('leaves no area highlighted once the card that was clicked has gone', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('scrollTo', () => {});
+    render(<App data={REAL_DATA} />);
+    await user.click(document.querySelector('.ws-pillar-cell[data-area="rules"]') as HTMLElement);
+    // The click hands focus to the area's heading a frame later.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Rules & secrets' })));
+    screen.getByRole('button', { name: 'All areas' }).focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(document.querySelectorAll('.ws-pillar-cell')).toHaveLength(7));
+    expect(document.querySelectorAll('.ws-pillar-cell.is-hovered')).toHaveLength(0);
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);
