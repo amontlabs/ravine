@@ -68,8 +68,8 @@ pub const Limits = struct {
     owners: u32 = 4096,
     /// Names of the disk known, for paths.
     names: names_mod.Limits = .{},
-    /// Blocks known by their copy in the journal on the disk.
-    logged: u32 = 1 << 14,
+    /// Blocks known by their copy in the journal on the disk. When null, as many as `loggedRoom` says.
+    logged: ?u32 = null,
     /// Facts and gaps said of the transactions of one call of the write hook: about three times what
     /// the largest that `journal_blocks` holds says when it is an install, some 15,000 files made and
     /// named, each holding its blocks and one forgotten for it. The rest is for files in many runs
@@ -101,7 +101,8 @@ pub const GapReason = enum {
     /// were known: those known are said, and other files of it may have gained or lost a name.
     names_unknown,
     /// Something of a transaction was compared with a copy that may be older than what one missed
-    /// before it gave: what is said of it is true, and more may have changed.
+    /// before it gave: what is said of it is true, and more may have changed. Said once for each
+    /// transaction, of the first block or file it is so for.
     older_copy,
     /// The kernel wrote back the log it found at its start, up to transaction `Gap.commit`. All of it
     /// was read before the guest ran, and seen written in place: nothing of it is missing.
@@ -145,6 +146,13 @@ const none = std.math.maxInt(u32);
 const resyncs_max = 4;
 /// The most blocks of an extent tree read for one inode.
 const tree_max = 64;
+
+/// The blocks to note of a log of `positions`: each of them may give another block, and half as many
+/// more may be freed or written in place while it is looked up. With what a hash table adds, 13 to 40
+/// bytes a position: 0.4 MiB for a journal of 64 MiB, 13.6 MiB for the largest, of 1 GiB.
+fn loggedRoom(positions: usize) u32 {
+    return @intCast(@max(16, positions + positions / 2));
+}
 const root_ino = 2;
 
 /// A hash map whose capacity is fixed at the start: it never grows, and a new key past the
@@ -622,6 +630,8 @@ pub const Observer = struct {
     txn_had: []EntrySet = &.{},
     /// Some inode of the transaction is of another file than before.
     any_replaced: bool = false,
+    /// It was said of the transaction being applied that it was compared with what may be old.
+    older_said: bool = false,
     /// What `growth` found of the last directory asked for.
     grown: Growth = .{},
     old_exts: []ext4.Extent = &.{},
@@ -682,6 +692,7 @@ pub const Observer = struct {
             error.OutOfMemory => return err,
             else => self.gap(.{ .reason = .journal }),
         };
+        self.logged = try Table(u32, Logged).init(gpa, limits.logged orelse loggedRoom(self.jslot.len));
         if (self.sup) |sup| {
             self.names.expect(root_ino);
             self.tail = .{ .pos = sup.start, .seq = sup.sequence };
@@ -706,7 +717,6 @@ pub const Observer = struct {
         self.dirs = try Known.init(gpa, limits.dir_blocks);
         self.owners = try Known.init(gpa, limits.owners);
         self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
-        self.logged = try Table(u32, Logged).init(gpa, limits.logged);
         self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
         self.txn_revokes = try gpa.alloc(u32, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
@@ -1599,7 +1609,14 @@ pub const Observer = struct {
     /// Says that block `b` was compared with a copy that may be older than a transaction missed:
     /// what is told of it is true, and more may have changed.
     fn compared(self: *Observer, seq: u32, b: u64) void {
-        if (!self.newest(b).sure) self.gap(.{ .reason = .older_copy, .block = b, .commit = seq });
+        if (!self.newest(b).sure) self.older(.{ .reason = .older_copy, .block = b, .commit = seq });
+    }
+
+    /// Says `g`, once for each transaction: the doubt is about all of it.
+    fn older(self: *Observer, g: Gap) void {
+        if (self.applying and self.older_said) return;
+        self.older_said = true;
+        self.gap(g);
     }
 
     /// As `readLayered`, for the blocks of extent trees, as many as one call may read.
@@ -1645,6 +1662,7 @@ pub const Observer = struct {
         defer self.txn_at.clear();
         for (tags, 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
         self.applying = true;
+        self.older_said = false;
         self.left_out = 0;
         self.tell(seq, tags, marks);
         self.applying = false;
@@ -1936,7 +1954,7 @@ pub const Observer = struct {
         };
         // The blocks that list its own may be older than what a transaction missed gave them.
         if (self.unsure) {
-            self.gap(.{ .reason = .older_copy, .commit = seq, .ino = ino });
+            self.older(.{ .reason = .older_copy, .commit = seq, .ino = ino });
             return null;
         }
         const exts = self.exts[0..got.extents];
@@ -2186,7 +2204,7 @@ pub const Observer = struct {
         self.unsure = false;
         const n = self.inode(e.ino) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
         // Which file it is may have changed in a transaction missed.
-        if (self.unsure) return self.gap(.{ .reason = .older_copy, .block = b, .commit = seq, .ino = e.ino });
+        if (self.unsure) return self.older(.{ .reason = .older_copy, .block = b, .commit = seq, .ino = e.ino });
         const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
         var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
         if (from) |o| {
@@ -2412,8 +2430,10 @@ pub const NameReader = struct {
     const chunk = 256;
 
     pub fn init(gpa: std.mem.Allocator, obs: *Observer, guard: Guard) error{OutOfMemory}!NameReader {
-        // jbd2 gives a transaction a quarter of the log at most.
-        const room: usize = if (obs.sup) |s| s.maxlen / 4 + 64 else 0;
+        // Room for any transaction the log can hold: the kernel's largest is a third of it
+        // (`jbd2_journal_get_max_txn_bufs()` in Linux 6.12, a quarter in older ones), and root's may
+        // be all of it. 20 bytes a position: 320 KiB for a journal of 64 MiB, 5 MiB for the largest.
+        const room: usize = if (obs.sup) |s| s.maxlen else 0;
         const tags = try gpa.alloc(jbd2.Tag, room);
         errdefer gpa.free(tags);
         const revokes = try gpa.alloc(u32, room);
@@ -3024,6 +3044,71 @@ test "a transaction of more than a thousand blocks is read whole when the cache 
 
 test "a transaction larger than the cache is a gap, and the next ones are followed" {
     try largeThenSmall(.{});
+}
+
+test "a transaction of a third of the log, missed for its size, is looked up with what stands before it" {
+    const r = try Rig.init(64 + 1200 + 900, true);
+    defer r.deinit();
+    var j = try bigJournal(r, 1200);
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    r.sync();
+    var obs = try r.observer(.{ .journal_blocks = 300, .shadows = 4 });
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var blocks: [900]u64 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = 64 + 1200 + i;
+    // The log holds four hundred blocks already when the kernel makes its largest transaction, of
+    // more than is kept.
+    for ([_][]const u64{ blocks[0..200], blocks[200..400] }) |some| {
+        try j.commit(r.logical, r.disk, some, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+    }
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    try j.commit(r.logical, r.disk, blocks[400..800], &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.table_full));
+    try r.readNames(&obs);
+    try testing.expect(obs.following == .whole);
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    // The kernel's next is told, after the one line that says from where the log was looked up.
+    r.rec.events.clearRetainingCapacity();
+    try r.makeFile(12, "b", 41);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
+    try testing.expectEqual(@as(usize, 1), r.facts(.create));
+}
+
+test "the blocks known by the log have room for all that a log of the journal's length gives" {
+    const r = try Rig.init(64 + 1200, true);
+    defer r.deinit();
+    _ = try bigJournal(r, 1200);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try testing.expectEqual(@as(u32, 1800), obs.logged.cap);
+}
+
+test "what is compared with copies that may be old is one gap a transaction, however many names it gives" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    // A transaction missed, and before the log is looked up one that makes files in three blocks of
+    // the inode table.
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.disk[(image.journal_block + j.head - 2) * block_size + 9] ^= 0xFF;
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    const inos = [_]u32{ 11, 20, 40 };
+    for (inos, "abc") |ino, name| try r.makeFile(ino, &.{name}, 10 + ino);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.inodeBlock(20), image.inodeBlock(40), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 3), r.facts(.create));
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.older_copy));
 }
 
 test "a transaction that revokes more blocks than the cache holds is followed" {
