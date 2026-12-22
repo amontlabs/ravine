@@ -89,9 +89,7 @@ pub const Job = struct {
                         const chain = try chain_mod.Chain.load(s);
                         const h = try s.open(tmp);
                         defer s.close(h);
-                        var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
-                        defer done.deinit(store.gpa);
-                        _ = try chain_mod.apply(s, chain.sourceOf(k).deltas, store.disk_blocks, &done, .{ .file = h }, store.planted.skip_crc);
+                        try chain_mod.applyToFile(store.gpa, s, chain.sourceOf(k).deltas, store.disk_blocks, h, store.planted.skip_crc);
                     },
                     .fork => {},
                 }

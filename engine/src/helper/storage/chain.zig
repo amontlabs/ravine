@@ -157,16 +157,17 @@ pub const Chain = struct {
 
 /// Where a checkpoint's blocks go: a file or a buffer.
 pub const Sink = union(enum) {
-    file: io_mod.Handle,
+    /// A disk (`applyToFile`).
+    file: *FileRun,
     buffer: []u8,
     /// Nowhere: the blocks that read whole are only marked in `done`.
     none,
     /// Appended to another delta, data then entry (`thin.zig`).
     append: *Append,
 
-    fn put(self: Sink, s: StorageIo, block: u64, bytes: []const u8) Error!void {
+    fn put(self: Sink, s: StorageIo, block: u64, bytes: *const [block_size]u8) Error!void {
         switch (self) {
-            .file => |h| try s.pwrite(h, bytes, block * block_size),
+            .file => |run| try run.put(s, block, bytes),
             .buffer => |buf| {
                 const at = block * block_size;
                 if (at >= buf.len) return error.Failed;
@@ -176,6 +177,29 @@ pub const Sink = union(enum) {
             .none => {},
             .append => |a| try a.put(s, block, bytes),
         }
+    }
+};
+
+/// A disk that blocks are laid over: blocks that follow one another are written together.
+const FileRun = struct {
+    file: io_mod.Handle,
+    /// `buf` holds `len` bytes to write from block `first` on.
+    first: u64 = 0,
+    len: usize = 0,
+    buf: [32 * block_size]u8 = undefined,
+
+    fn put(self: *FileRun, s: StorageIo, block: u64, bytes: *const [block_size]u8) Error!void {
+        if (self.len == self.buf.len or block != self.first + self.len / block_size) try self.finish(s);
+        if (self.len == 0) self.first = block;
+        self.buf[self.len..][0..block_size].* = bytes.*;
+        self.len += block_size;
+    }
+
+    /// Writes what is held.
+    fn finish(self: *FileRun, s: StorageIo) Error!void {
+        if (self.len == 0) return;
+        try s.pwrite(self.file, self.buf[0..self.len], self.first * block_size);
+        self.len = 0;
     }
 };
 
@@ -259,6 +283,15 @@ pub fn apply(
         written += try applyOne(s, idx, data, disk_blocks, done, sink, trust, null);
     }
     return written;
+}
+
+/// Lays the deltas over the disk in `file`, as `apply` does.
+pub fn applyToFile(gpa: std.mem.Allocator, s: StorageIo, deltas: []const u64, disk_blocks: u64, file: io_mod.Handle, trust: bool) ChainError!void {
+    var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(disk_blocks));
+    defer done.deinit(gpa);
+    var run: FileRun = .{ .file = file };
+    _ = try apply(s, deltas, disk_blocks, &done, .{ .file = &run }, trust);
+    try run.finish(s);
 }
 
 /// Lays one delta over the sink: each entry that reads whole and whose block no earlier entry
@@ -399,4 +432,65 @@ test "a checkpoint reads from its segment" {
     try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, b.deltas);
     const d = c.sourceOf(4);
     try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, d.deltas);
+}
+
+test "deltas read a run at a time lay the same blocks over a buffer and a disk as entry by entry" {
+    const gpa = std.testing.allocator;
+    const blocks = 96;
+    var prng = std.Random.DefaultPrng.init(0xde17a);
+    const r = prng.random();
+    const data = try gpa.alloc(u8, 160 * block_size);
+    defer gpa.free(data);
+    const want = try gpa.alloc(u8, blocks * block_size);
+    defer gpa.free(want);
+    const got = try gpa.alloc(u8, blocks * block_size);
+    defer gpa.free(got);
+    var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, blocks);
+    defer done.deinit(gpa);
+    for (0..30) |round| {
+        var sim = io_mod.SimStorageIo.init(gpa, round);
+        defer sim.deinit();
+        const s = sim.storage();
+        @memset(want, 0xEE);
+        done.unsetAll();
+        for ([_]u64{ 1, 2 }) |id| {
+            var idx: std.ArrayList(u8) = .empty;
+            defer idx.deinit(gpa);
+            r.bytes(data);
+            var off: u64 = 0;
+            while (off < data.len) {
+                // A run of a disk's blocks copied one after another, now and then past its end,
+                // with zeros, and entries torn, of other bytes or past the data's end among them.
+                const first = r.uintLessThan(u64, blocks);
+                for (0..1 + r.uintLessThan(usize, 48)) |k| {
+                    var e: index.Entry = .{ .batch = 1, .block = first + k, .off = off, .data_crc = 0 };
+                    const kind = r.uintLessThan(u8, 24);
+                    if (kind == 0) e.off = index.zero;
+                    if (kind == 1) e.off = data.len;
+                    const bytes = if (e.off < data.len) data[@intCast(e.off)..][0..block_size] else &index.zero_block;
+                    e.data_crc = if (kind == 2) 7 else crc.of(bytes);
+                    var raw = e.encode();
+                    if (kind == 3) raw[9] ^= 1;
+                    try idx.appendSlice(gpa, &raw);
+                    if (kind > 1) off += block_size;
+                    const whole = kind == 0 or (kind > 3 and e.off < data.len);
+                    if (!whole or e.block >= blocks or done.isSet(@intCast(e.block))) continue;
+                    done.set(@intCast(e.block));
+                    @memcpy(want[@intCast(e.block * block_size)..][0..block_size], bytes);
+                }
+            }
+            var nb: [io_mod.name_max]u8 = undefined;
+            try sim.writeDurable(idx_name(&nb, id), idx.items);
+            try sim.writeDurable(data_name(&nb, id), data);
+        }
+        const written = done.count();
+        @memset(got, 0xEE);
+        try sim.writeDurable(disk_name, got);
+        try std.testing.expectEqual(@as(u64, written), try apply(s, &.{ 1, 2 }, blocks, &done, .{ .buffer = got }, false));
+        try std.testing.expectEqualSlices(u8, want, got);
+        const h = try s.open(disk_name);
+        defer s.close(h);
+        try applyToFile(gpa, s, &.{ 1, 2 }, blocks, h, false);
+        try std.testing.expectEqualSlices(u8, want, sim.contents(disk_name).?);
+    }
 }

@@ -102,9 +102,7 @@ fn prepare(store: *delta.Store, target: u64, save: u64) Error!void {
     try s.clone(if (src.base) |b| chain_mod.base_name(&nb, b) else chain_mod.disk_name, chain_mod.restore_tmp);
     const out = try s.open(chain_mod.restore_tmp);
     defer s.close(out);
-    var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
-    defer done.deinit(store.gpa);
-    _ = try chain_mod.apply(s, src.deltas, store.disk_blocks, &done, .{ .file = out }, store.planted.skip_crc);
+    try chain_mod.applyToFile(store.gpa, s, src.deltas, store.disk_blocks, out, store.planted.skip_crc);
     try s.fullsync(out);
     try s.syncDir();
     const m = try s.create(chain_mod.restore_marker, true);
