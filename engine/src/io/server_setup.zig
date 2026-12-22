@@ -136,6 +136,17 @@ pub fn compareSemver(a_text: []const u8, b_text: []const u8) ?std.math.Order {
 pub const ParsedVersion = struct {
     version: []const u8,
     protocol: ?u16,
+
+    fn relationTo(self: ParsedVersion, mine: Release) VersionRelation {
+        if (self.protocol) |spoken| {
+            if (spoken > mine.protocol) return .newer;
+            if (spoken < mine.min_protocol) return .older;
+        }
+        if (compareSemver(self.version, mine.version)) |order| {
+            if (order != .eq) return if (order == .lt) .older else .newer;
+        } else if (!std.mem.eql(u8, self.version, mine.version) and self.protocol == null) return .older;
+        return if (self.protocol != null and self.protocol.? < mine.protocol) .older else .same;
+    }
 };
 
 /// Parses a `ravine --version` output line such as `ravine 0.2.0, protocol 9` or `0.2.0`.
@@ -251,10 +262,18 @@ pub const CheckResult = struct {
     cow_detail: []u8 = &.{},
     linger_ok: bool = false,
     linger_detail: []u8 = &.{},
+    /// The release of the engine the service starts, or when that tells none, or the first `ravine` in
+    /// the path is the newer of the two, of that one.
     installed_version: ?[]u8 = null,
     installed_protocol: ?u16 = null,
     installed_ravine_path: ?[]u8 = null,
     service_active: bool = false,
+    /// Whether the engine the service starts told its release. When it did not, what is installed is
+    /// no ground to update the server: what runs there can be a newer one.
+    tells_running_engine: bool = true,
+    /// How the server's release stands to this machine's; null when it has none, or an engine runs
+    /// there that does not tell its own.
+    relation: ?VersionRelation = null,
     lib_dir_exists: bool = false,
     /// What root runs before an install, for `root_needed`; null when no command would do.
     root_command: ?[]u8 = null,
@@ -421,8 +440,119 @@ pub const UninstallResult = struct {
 // Compile-time constant POSIX remote scripts (ZERO interpolated user input, ZERO sudo, ZERO network)
 // ---------------------------------------------------------------------------------------------
 
+/// What both scripts ask of the releases a server has: the one whose engine `ravine-engine.service`
+/// starts, and the one of the first `ravine` in its path. The two can differ.
+const release_lib: []const u8 =
+    \\  # Runs $@ with nothing to read, and for at most 10 s where the server can tell the time of one.
+    \\  limited() {
+    \\    if command -v timeout >/dev/null 2>&1; then timeout 10 "$@" </dev/null; else "$@" </dev/null; fi
+    \\  }
+    \\  # The first line of what it reads: $1 bytes of it at most, each one `|` or not printable made `?`.
+    \\  one_line() { head -n 1 | tr -d '\n' | LC_ALL=C tr -c ' -{}~' '?' | head -c "$1"; }
+    \\  # Prints where the `ravine` beside the engine of ravine-engine.service is, then what it says of
+    \\  # its release: nothing when no service is set up, or it does not say which engine it starts. The
+    \\  # engine is the program `ExecStart` runs, or the one that `nice`, `env`, `sudo`, `systemd-run`, or
+    \\  # the `exec` of an `sh -c` that does nothing else, runs in its place. A path anywhere else can be
+    \\  # an argument, or lie in a container. The file is named `ravine-engine` and is a binary: a script
+    \\  # of that name can start any engine.
+    \\  read_served() (
+    \\    set -f
+    \\    named() {
+    \\      if [ -z "$engine" ]; then engine="$1"; elif [ "$engine" != "$1" ]; then several=1; fi
+    \\    }
+    \\    # The words after a starter, up to the program it runs. A word that is neither an option, the
+    \\    # value of one, a variable nor that program leaves the engine unknown.
+    \\    follow() {
+    \\      starter="$1"; shift
+    \\      while [ $# -gt 0 ]; do
+    \\        case "$1" in
+    \\          -*)
+    \\            case "$starter$1" in
+    \\              # On another machine, or under another root, the path is not this one's.
+    \\              sudo-R*|sudo--chroot*|sudo-h*|sudo--host*) return ;;
+    \\              systemd-run-H*|systemd-run--host*|systemd-run-M*|systemd-run--machine*) return ;;
+    \\              systemd-run-pRoot[DI]*=*|systemd-run--property=Root[DI]*=*) return ;;
+    \\              systemd-run-p|systemd-run--property) case "$2" in Root[DI]*=*) return ;; esac; shift ;;
+    \\              # Options whose value is the next word.
+    \\              nice-n|nice--adjustment|env-u|env--unset|env-C|env--chdir) shift ;;
+    \\              sudo-[ugpCDTrtU]|sudo--user|sudo--group|sudo--prompt|sudo--close-from|sudo--chdir) shift ;;
+    \\              sudo--command-timeout|sudo--role|sudo--type|sudo--other-user) shift ;;
+    \\              systemd-run-[uE]|systemd-run--unit|systemd-run--setenv) shift ;;
+    \\              systemd-run--slice|systemd-run--description|systemd-run--uid|systemd-run--gid) shift ;;
+    \\              systemd-run--nice|systemd-run--working-directory|systemd-run--service-type) shift ;;
+    \\            esac
+    \\            ;;
+    \\          /*/ravine-engine) named "$1"; return ;;
+    \\          nice|/*/nice|env|/*/env|sudo|/*/sudo|systemd-run|/*/systemd-run) starter="${1##*/}" ;;
+    \\          [A-Za-z_]*=*) case "$starter" in env|sudo) ;; *) return ;; esac ;;
+    \\          *) return ;;
+    \\        esac
+    \\        [ $# -gt 0 ] && shift
+    \\      done
+    \\    }
+    \\    systemctl --user show -p ExecStart --value ravine-engine.service 2>/dev/null | {
+    \\      engine=""
+    \\      several=""
+    \\      while IFS= read -r line; do
+    \\        program=${line#*path=}
+    \\        program=${program%% ;*}
+    \\        words=${line#*argv\[\]=}
+    \\        words=${words%% ; ignore_errors=*}
+    \\        case "${program##*/}" in
+    \\          ravine-engine) named "$program" ;;
+    \\          nice|env|sudo|systemd-run) set -- $words; [ $# -gt 0 ] && shift; follow "${program##*/}" "$@" ;;
+    \\          sh|bash|dash)
+    \\            case "$words" in *[\;\|\&\`]*) continue ;; esac
+    \\            set -- $words
+    \\            if [ "$2" = -c ] && [ "$3" = exec ]; then shift 3; follow exec "$@"; fi
+    \\            ;;
+    \\        esac
+    \\      done
+    \\      if [ -z "$engine" ] || [ -n "$several" ]; then exit; fi
+    \\      real=$(readlink -f "$engine" 2>/dev/null || true)
+    \\      case "$real" in /*/ravine-engine) ;; *) exit ;; esac
+    \\      if [ "$(head -c 4 "$real" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then exit; fi
+    \\      printf '%s\n' "${real%/*}/ravine" | one_line 4000
+    \\      printf '\n'
+    \\      limited "${real%/*}/ravine" --version 2>/dev/null | one_line 200
+    \\    }
+    \\  )
+    \\  # Leaves both in SERVED_PATH and SERVED.
+    \\  see_served() {
+    \\    SERVED=$(read_served)
+    \\    SERVED_PATH=${SERVED%%"$NL"*}
+    \\    case "$SERVED" in *"$NL"*) SERVED=${SERVED#*"$NL"} ;; *) SERVED="" ;; esac
+    \\  }
+    \\  # Leaves in FOUND_PATH the first `ravine` in the path, and in FOUND what it says of its release.
+    \\  see_found() {
+    \\    FOUND_PATH=""
+    \\    FOUND=""
+    \\    if [ -f "$HOME/.local/bin/ravine" ] && [ -x "$HOME/.local/bin/ravine" ]; then
+    \\      FOUND_PATH="$HOME/.local/bin/ravine"
+    \\    else
+    \\      found_bin=$(command -v ravine 2>/dev/null || true)
+    \\      if [ -n "$found_bin" ] && [ -f "$found_bin" ] && [ -x "$found_bin" ]; then
+    \\        FOUND_PATH="$found_bin"
+    \\      elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    \\        for cand in /opt/homebrew/bin/ravine /usr/local/bin/ravine /Applications/Ravine.app/Contents/Helpers/ravine; do
+    \\          if [ -f "$cand" ] && [ -x "$cand" ]; then
+    \\            FOUND_PATH="$cand"
+    \\            break
+    \\          fi
+    \\        done
+    \\      fi
+    \\    fi
+    \\    if [ -n "$FOUND_PATH" ]; then FOUND=$(limited "$FOUND_PATH" --version 2>/dev/null | one_line 200); fi
+    \\  }
+    \\
+;
+
 pub const check_script: []const u8 =
     \\{
+    \\  NL='
+    \\'
+    \\
+++ release_lib ++
     \\  DATA_ARG="${1:-}"
     \\  os=$(uname -s 2>/dev/null || true)
     \\  arch=$(uname -m 2>/dev/null || true)
@@ -538,26 +668,8 @@ pub const check_script: []const u8 =
     \\      fi
     \\    fi
     \\  fi
-    \\  ravine_bin=""
-    \\  if [ -f "$HOME/.local/bin/ravine" ] && [ -x "$HOME/.local/bin/ravine" ]; then
-    \\    ravine_bin="$HOME/.local/bin/ravine"
-    \\  else
-    \\    found_bin=$(command -v ravine 2>/dev/null || true)
-    \\    if [ -n "$found_bin" ] && [ -f "$found_bin" ] && [ -x "$found_bin" ]; then
-    \\      ravine_bin="$found_bin"
-    \\    elif [ "$os" = "Darwin" ]; then
-    \\      for cand in /opt/homebrew/bin/ravine /usr/local/bin/ravine /Applications/Ravine.app/Contents/Helpers/ravine; do
-    \\        if [ -f "$cand" ] && [ -x "$cand" ]; then
-    \\          ravine_bin="$cand"
-    \\          break
-    \\        fi
-    \\      done
-    \\    fi
-    \\  fi
-    \\  ravine_ver=""
-    \\  if [ -n "$ravine_bin" ]; then
-    \\    ravine_ver=$("$ravine_bin" --version 2>/dev/null | head -n 1 || true)
-    \\  fi
+    \\  see_found
+    \\  see_served
     \\  service_active="no"
     \\  if command -v systemctl >/dev/null 2>&1; then
     \\    if systemctl --user is-active --quiet ravine-engine.service 2>/dev/null; then
@@ -578,8 +690,10 @@ pub const check_script: []const u8 =
     \\  printf 'cow_state=%s\n' "$cow_state"
     \\  printf 'cow_detail=%s\n' "$cow_detail"
     \\  printf 'linger_state=%s\n' "$linger_state"
-    \\  printf 'ravine_path=%s\n' "$ravine_bin"
-    \\  printf 'ravine_version=%s\n' "$ravine_ver"
+    \\  printf 'ravine_path=%s\n' "$FOUND_PATH"
+    \\  printf 'ravine_version=%s\n' "$FOUND"
+    \\  printf 'served_path=%s\n' "$SERVED_PATH"
+    \\  printf 'served_version=%s\n' "$SERVED"
     \\  printf 'service_active=%s\n' "$service_active"
     \\  printf 'lib_exists=%s\n' "$lib_exists"
     \\  printf 'RAVINE_CHECK_END\n'
@@ -1145,6 +1259,8 @@ const CheckSaid = struct {
     linger_state: []const u8 = "",
     ravine_path: []const u8 = "",
     ravine_version: []const u8 = "",
+    served_path: []const u8 = "",
+    served_version: []const u8 = "",
     service_active: []const u8 = "",
     lib_exists: []const u8 = "",
 
@@ -1181,12 +1297,17 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.distro = try gpa.dupe(u8, if (said.distro.len > 0) said.distro else said.os);
     res.home_dir = try gpa.dupe(u8, said.home);
     res.data_dir = try gpa.dupe(u8, said.data_dir);
-    if (said.ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, said.ravine_path);
-    const installed = parseVersionLine(said.ravine_version);
-    if (installed) |v| {
+    const ravine_path = if (said.ravine_path.len > 0) said.ravine_path else said.served_path;
+    if (ravine_path.len > 0) res.installed_ravine_path = try gpa.dupe(u8, ravine_path);
+    const mine: Release = .{ .version = opts.local_version, .protocol = opts.local_protocol, .min_protocol = opts.min_protocol };
+    const seen: Seen = .{ .active = res.service_active, .served = parseServed(said.served_version), .found = parseVersionLine(said.ravine_version) };
+    const judged = judge(seen, mine);
+    if (seen.shown(judged)) |v| {
         res.installed_version = try gpa.dupe(u8, v.version);
         res.installed_protocol = v.protocol;
     }
+    res.tells_running_engine = res.platform != .linux or seen.served != null;
+    res.relation = judged.relation();
 
     const kvm, const cow, const linger = switch (res.platform) {
         .linux => linux: {
@@ -1212,8 +1333,7 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.cow_detail = try std.mem.concat(gpa, u8, &.{ cow, store_hint });
     res.linger_detail = try gpa.dupe(u8, linger);
 
-    const relation = classifyInstalledVersion(res.installed_version, res.installed_protocol, opts.local_version, opts.local_protocol, opts.min_protocol);
-    res.outcome = checkOutcome(res, relation);
+    res.outcome = checkOutcome(res, if (judged != .hidden) judged.relation() else if (seen.found) |v| v.relationTo(mine) else null);
     // Turning virtualization on is done where the server is set up, by no command run on it.
     if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {
         res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
@@ -1240,39 +1360,69 @@ fn checkOutcome(res: *const CheckResult, relation: ?VersionRelation) Outcome {
     }
 }
 
-const VersionRelation = enum { same, older, newer };
+/// How a release stands to this machine's.
+pub const VersionRelation = enum { older, same, newer };
 
-fn classifyInstalledVersion(
-    installed_version: ?[]const u8,
-    installed_protocol: ?u16,
-    local_version: []const u8,
-    local_protocol: u16,
-    min_protocol: u16,
-) ?VersionRelation {
-    const remote_ver = installed_version orelse return null;
-    if (installed_protocol) |rp| {
-        if (rp > local_protocol) return .newer;
-        if (rp < min_protocol) return .older;
+/// The release this machine would install, and the wire protocols it speaks.
+const Release = struct { version: []const u8, protocol: u16, min_protocol: u16 };
+
+/// What a script saw of the releases a server has.
+const Seen = struct {
+    /// Whether `ravine-engine.service` runs.
+    active: bool,
+    /// The release of the engine that service starts; null when it does not tell it.
+    served: ?ParsedVersion,
+    /// The release of the first `ravine` in the path.
+    found: ?ParsedVersion,
+
+    /// The release a server judged so is told to have.
+    fn shown(self: Seen, judged: Judged) ?ParsedVersion {
+        const served = self.served orelse return self.found;
+        const found = self.found orelse return served;
+        // Of a newer one, the newer of the two.
+        if (judged == .newer and compareSemver(found.version, served.version) == .gt) return found;
+        return served;
     }
-    if (compareSemver(remote_ver, local_version)) |ord| {
-        return switch (ord) {
-            .lt => .older,
-            .gt => .newer,
-            .eq => blk: {
-                if (installed_protocol) |rp| {
-                    if (rp < local_protocol) break :blk .older;
-                }
-                break :blk .same;
-            },
+};
+
+/// What may be done to a server: a `newer` one is never set back, and over a `hidden` one, whose
+/// engine runs and does not tell its release, nothing is installed.
+const Judged = enum {
+    none,
+    older,
+    same,
+    newer,
+    hidden,
+
+    fn relation(self: Judged) ?VersionRelation {
+        return switch (self) {
+            .none, .hidden => null,
+            .older => .older,
+            .same => .same,
+            .newer => .newer,
         };
     }
-    if (std.mem.eql(u8, remote_ver, local_version)) return .same;
-    if (installed_protocol) |rp| {
-        if (rp < local_protocol) return .older;
-        if (rp > local_protocol) return .newer;
-        return .same;
-    }
-    return .older;
+};
+
+/// The one judge of a server's release, for its check and for an install. The release is that of the
+/// engine the service starts: the first `ravine` in the path can be another. The server is newer as
+/// soon as one of the two is, as an install replaces both.
+fn judge(seen: Seen, mine: Release) Judged {
+    const found = if (seen.found) |v| v.relationTo(mine) else null;
+    if (found == .newer) return .newer;
+    const relation = if (seen.served) |v| v.relationTo(mine) else if (seen.active) return .hidden else found orelse return .none;
+    return switch (relation) {
+        .older => .older,
+        .same => .same,
+        .newer => .newer,
+    };
+}
+
+/// The release in the line a service's own `ravine` says of itself: `ravine 0.2.0, protocol 9`.
+fn parseServed(line: []const u8) ?ParsedVersion {
+    if (!std.mem.startsWith(u8, line, "ravine ")) return null;
+    const parsed = parseVersionLine(line) orelse return null;
+    return if (parseSemver(parsed.version) != null) parsed else null;
 }
 
 /// Builds the single copy-paste root command when Linux prerequisites are missing.
@@ -2306,6 +2456,10 @@ const Rig = struct {
         return installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
     }
 
+    fn check(rig: *const Rig, gpa: std.mem.Allocator) !CheckResult {
+        return checkServer(gpa, .{ .ssh_target = "me@gpu-box", .local_version = "0.2.0", .local_protocol = 9, .ssh_path = rig.ssh });
+    }
+
     fn uninstall(rig: *const Rig, gpa: std.mem.Allocator) !UninstallResult {
         return uninstallServer(gpa, .{ .ssh_target = "me@gpu-box", .ssh_path = rig.ssh });
     }
@@ -2608,6 +2762,164 @@ test "checkServer: installed, older_installed, newer_installed, Darwin, and unre
             try testing.expectEqualDeep(case.version, @as(?[]const u8, res.installed_version));
         }
     }.run);
+}
+
+/// The first bytes of a program that is no script.
+const elf = "\x7fELF";
+
+/// A release in the directory `dir` of the home: a `ravine` that says `line`, and an engine.
+fn writeRelease(rig: *const Rig, dir: []const u8, line: []const u8) !void {
+    try rig.write(dir, "ravine-engine", elf);
+    var buf: [256]u8 = undefined;
+    try rig.write(dir, "ravine", try std.fmt.bufPrint(&buf, "#!/bin/sh\necho '{s}'\n", .{line}));
+    var path_buf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.chmod(try sys.pathZ(&path_buf, "{s}/{s}/ravine", .{ rig.home, dir }), 0o755));
+}
+
+/// Has the service of `rig` start `commands`, `@` in each standing for the home; and be up or not.
+fn serve(rig: *const Rig, active: bool, commands: []const []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (commands) |command| {
+        const program = command[0 .. std.mem.indexOfScalar(u8, command, ' ') orelse command.len];
+        for ([_][]const u8{ "{ path=", program, " ; argv[]=", command, " ; ignore_errors=no ; start_time=[n/a] ; pid=7 }\n" }) |part| {
+            var rest = std.mem.splitScalar(u8, part, '@');
+            try w.writeAll(rest.first());
+            while (rest.next()) |after| try w.print("{s}{s}", .{ rig.home, after });
+        }
+    }
+    try testdir.writeFile(rig.td.path(), "exec-start", w.buffered());
+    try rig.program("systemctl", "case \"$*\" in *ExecStart*) cat '{s}/exec-start' ;; *is-active*) exit {d} ;; esac\n", .{ rig.td.path(), @as(u8, if (active) 0 else 3) });
+}
+
+test "the engine a service starts tells its release" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+    try writeRelease(&rig, "opt", "ravine 0.3.0, protocol 9");
+    try writeRelease(&rig, "usr", "ravine 0.1.4, protocol 9");
+    try writeRelease(&rig, "old", "ravine 0.1.0, protocol 9");
+    // A link leads to the engine: the `ravine` beside the link can be of another release.
+    var path_buf: sys.PathBuf = undefined;
+    try sys.unlink(try sys.pathZ(&path_buf, "{s}/usr/ravine-engine", .{rig.home}));
+    var engine_buf: sys.PathBuf = undefined;
+    try rig.link(try sys.pathZ(&engine_buf, "{s}/opt/ravine-engine", .{rig.home}), "usr/ravine-engine");
+    for ([_][]const u8{
+        "@/opt/ravine-engine --driver helper --helper @/old/ravine-helper",
+        "@/usr/nice -n 5 @/opt/ravine-engine --data /d",
+        "@/usr/env A=@/old/ravine-engine @/opt/ravine-engine",
+        "@/usr/systemd-run --scope @/opt/ravine-engine",
+        "@/usr/systemd-run --user -p MemoryMax=2G --unit x --nice=5 -- @/opt/ravine-engine --data /d",
+        "@/usr/sudo -n -u me A=1 @/opt/ravine-engine",
+        "@/usr/sudo -u me nice -n 5 @/opt/ravine-engine",
+        "@/usr/sh -c exec @/opt/ravine-engine --data $HOME/d",
+        "@/usr/sh -c exec nice @/opt/ravine-engine",
+        "@/usr/ravine-engine --data /d",
+    }) |command| {
+        errdefer std.debug.print("started by: {s}\n", .{command});
+        try serve(&rig, true, &.{command});
+        var res = try rig.check(gpa);
+        defer res.deinit(gpa);
+        try testing.expect(res.tells_running_engine);
+        try testing.expectEqual(Outcome.newer_installed, res.outcome);
+        try testing.expectEqualStrings("0.3.0", res.installed_version.?);
+        try testing.expect(std.mem.endsWith(u8, res.installed_ravine_path.?, "/home/opt/ravine"));
+    }
+
+    try writeRelease(&rig, "script", "ravine 0.1.4, protocol 9");
+    try rig.write("script", "ravine-engine", "#!/bin/sh\n");
+    for ([_][]const []const u8{
+        &.{"@/script/ravine-engine"},
+        &.{"@/usr/podman run --rm ravine:0.3 @/old/ravine-engine"},
+        &.{"@/usr/start --fallback @/old/ravine-engine"},
+        &.{"@/usr/sh -c [ -x @/old/ravine-engine ] && exec @/opt/run"},
+        &.{"@/usr/sh -c exec @/opt/run --fallback @/old/ravine-engine"},
+        &.{"@/usr/sh -c @/old/ravine-engine"},
+        &.{"@/usr/sh -c exec @/old/ravine-engine ; exec @/opt/run"},
+        &.{"@/usr/nice -5 start @/old/ravine-engine"},
+        &.{"@/usr/env start @/old/ravine-engine"},
+        &.{"@/usr/systemd-run -M box @/old/ravine-engine"},
+        &.{"@/usr/systemd-run --user -Mbox @/old/ravine-engine"},
+        &.{"@/usr/systemd-run -Hbox @/old/ravine-engine"},
+        &.{"@/usr/sudo -R /srv @/old/ravine-engine"},
+        &.{"@/usr/sudo -hbox @/old/ravine-engine"},
+        &.{"@/usr/sudo -R/srv @/old/ravine-engine"},
+        &.{"@/usr/systemd-run -p RootDirectory=/srv @/old/ravine-engine"},
+        &.{"@/usr/systemd-run -pRootImage=/srv.raw @/old/ravine-engine"},
+        &.{"@/usr/systemd-run --property=RootDirectory=/srv @/old/ravine-engine"},
+        &.{"@/usr/systemd-run --property RootImage=/srv.raw @/old/ravine-engine"},
+        &.{"@/usr/start-ravine"},
+        &.{"@/usr/nice -n 5 ravine-engine"},
+        &.{"@/usr/sh -c @/opt/run"},
+        &.{},
+        &.{"@/usr/sh -c @/opt/ravine-engine || @/old/ravine-engine"},
+        &.{ "@/opt/ravine-engine", "@/old/ravine-engine" },
+    }) |commands| {
+        errdefer std.debug.print("started by: {s}\n", .{if (commands.len > 0) commands[0] else "nothing"});
+        try serve(&rig, true, commands);
+        var res = try rig.check(gpa);
+        defer res.deinit(gpa);
+        try testing.expect(!res.tells_running_engine and res.service_active);
+        try testing.expectEqual(null, res.installed_version);
+    }
+}
+
+test "a server's release is the one its service starts, and it is newer as soon as one of its two is" {
+    const older = "ravine 0.1.4, protocol 8";
+    const same = "ravine 0.2.0, protocol 9";
+    const newer = "ravine 0.3.0, protocol 10";
+    const Row = struct {
+        found: []const u8 = "",
+        served: []const u8,
+        active: []const u8 = "yes",
+        linger: []const u8 = "on",
+        outcome: Outcome,
+        version: ?[]const u8,
+        tells: bool = true,
+        relation: ?VersionRelation,
+    };
+    var td = try testdir.make();
+    defer td.remove();
+    for ([_]Row{
+        .{ .found = older, .served = newer, .outcome = .newer_installed, .version = "0.3.0", .relation = .newer },
+        .{ .found = older, .served = "ravine 0.10.0, protocol 9", .outcome = .newer_installed, .version = "0.10.0", .relation = .newer },
+        .{ .found = older, .served = same, .outcome = .installed, .version = "0.2.0", .relation = .same },
+        .{ .found = older, .served = "ravine 0.2.0-beta.2, protocol 9", .outcome = .older_installed, .version = "0.2.0-beta.2", .relation = .older },
+        .{ .found = older, .served = older, .outcome = .older_installed, .version = "0.1.4", .relation = .older },
+        // A service whose `ravine` is not in the path is seen all the same, running or not.
+        .{ .served = newer, .outcome = .newer_installed, .version = "0.3.0", .relation = .newer },
+        .{ .served = same, .outcome = .installed, .version = "0.2.0", .relation = .same },
+        .{ .served = older, .outcome = .older_installed, .version = "0.1.4", .relation = .older },
+        .{ .served = newer, .active = "no", .outcome = .newer_installed, .version = "0.3.0", .relation = .newer },
+        .{ .served = same, .active = "no", .outcome = .installed, .version = "0.2.0", .relation = .same },
+        .{ .served = older, .active = "no", .outcome = .older_installed, .version = "0.1.4", .relation = .older },
+        .{ .served = "", .active = "no", .outcome = .ready, .version = null, .tells = false, .relation = null },
+        .{ .served = "gibberish", .active = "no", .outcome = .ready, .version = null, .tells = false, .relation = null },
+        // The release in the path is replaced as well: neither is ever set back.
+        .{ .found = newer, .served = older, .outcome = .newer_installed, .version = "0.3.0", .relation = .newer },
+        .{ .found = same, .served = older, .outcome = .older_installed, .version = "0.1.4", .relation = .older },
+        .{ .found = same, .served = older, .linger = "off", .outcome = .root_needed, .version = "0.1.4", .relation = .older },
+        // A service that runs and tells no release.
+        .{ .found = older, .served = "", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
+        .{ .found = older, .served = "ravine $(evil), protocol 9", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
+        .{ .found = older, .served = "ravine gibberish", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
+        .{ .found = newer, .served = "", .outcome = .newer_installed, .version = "0.3.0", .tells = false, .relation = .newer },
+        .{ .served = "", .outcome = .ready, .version = null, .tells = false, .relation = null },
+    }) |row| {
+        errdefer std.debug.print("found: {s}; served: {s}; active: {s}\n", .{ row.found, row.served, row.active });
+        var buf: [1024]u8 = undefined;
+        const output = try std.fmt.bufPrint(&buf, "{s}service_active={s}\nlinger_state={s}\nravine_version={s}\nserved_version={s}\n{s}", .{ prepared_server, row.active, row.linger, row.found, row.served, check_end });
+        var res = try checkOf(testing.allocator, td.path(), "ssh", output);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(row.outcome, res.outcome);
+        if (row.version) |version| try testing.expectEqualStrings(version, res.installed_version.?) else try testing.expectEqual(null, res.installed_version);
+        try testing.expectEqual(row.tells, res.tells_running_engine);
+        try testing.expectEqual(row.relation, res.relation);
+        // An older engine that needs root first comes with the command.
+        if (row.outcome == .root_needed) try testing.expect(std.mem.indexOf(u8, res.root_command.?, "loginctl enable-linger") != null);
+    }
 }
 
 test "checkServer executes real POSIX check_script locally without writing any files" {
