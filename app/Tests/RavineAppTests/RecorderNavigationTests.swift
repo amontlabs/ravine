@@ -66,6 +66,18 @@ import Testing
         #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
     }
 
+    // MARK: Runs
+
+    /// The boundary writes no bytes when a connection begins: a run of those has none to add up.
+    @Test func aRunWithoutBytesSaysNone() async throws {
+        let model = try await Self.model((1...3).map { Self.line(UInt64($0), ["host": "a.example", "id": Int($0), "way": "ended"]) })
+        guard case .folded(let run)? = model.entries.first else {
+            Issue.record("not folded")
+            return
+        }
+        #expect(run.aggregatedMetric == "")
+    }
+
     // MARK: Headers
 
     static func headers(_ cut: [ReceiptCut.Segment], checkpoints: [UInt64: [UInt64: UInt64]], forkedAt: [UInt64: UInt64] = [:]) -> [RecorderSegmentMeta] {

@@ -1314,6 +1314,8 @@ struct RecorderModel: Sendable {
                 if line.fields["denied"]?.boolValue == true { return "" }
                 var bytesOut: UInt64 = 0
                 var bytesIn: UInt64 = 0
+                // A connection that only began has no count of bytes yet, which is not zero.
+                guard rows.contains(where: { $0.line.fields["bytes_out"] != nil || $0.line.fields["bytes_in"] != nil }) else { return "" }
                 for item in rows {
                     bytesOut &+= item.line.fields["bytes_out"]?.uint64Value ?? 0
                     bytesIn &+= item.line.fields["bytes_in"]?.uint64Value ?? 0

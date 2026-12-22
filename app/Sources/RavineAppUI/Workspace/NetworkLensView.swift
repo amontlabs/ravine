@@ -435,7 +435,8 @@ private struct NetworkHostInspector: View {
                     let refused = line.fields["denied"]?.boolValue == true
                     let out = line.fields["bytes_out"]?.uint64Value ?? 0
                     let inc = line.fields["bytes_in"]?.uint64Value ?? 0
-                    let trailing = refused
+                    let counted = line.fields["bytes_out"] != nil || line.fields["bytes_in"] != nil
+                    let trailing = refused || !counted
                         ? WorkbenchFormat.clock(ns: line.timeNs)
                         : "↑ \(WorkbenchFormat.bytes(out)) ↓ \(WorkbenchFormat.bytes(inc))"
                     WorkbenchInspectorLinkRow(
