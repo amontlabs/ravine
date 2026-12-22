@@ -288,6 +288,8 @@ pub const CheckResult = struct {
     tells_running_engine: bool = true,
     /// Whether an install refuses this server as `Reason.engine_unknown`.
     engine_unknown: bool = false,
+    /// What an install says as it refuses it so; null when it does not, or first ends one that was cut.
+    refusal: ?[]u8 = null,
     /// Whether the engine the service starts has the data directory asked for. One that tells no
     /// release is not known to have another.
     serves_data_dir: bool = true,
@@ -314,6 +316,7 @@ pub const CheckResult = struct {
         if (self.installed_version) |s| gpa.free(s);
         if (self.installed_ravine_path) |s| gpa.free(s);
         if (self.root_command) |s| gpa.free(s);
+        if (self.refusal) |s| gpa.free(s);
         self.install_paths.deinit(gpa);
     }
 };
@@ -1831,6 +1834,7 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
 
     res.outcome = checkOutcome(res, if (judged != .hidden) judged.relation() else if (seen.found) |v| v.relationTo(mine) else null);
     res.cut_install = is(u8, said.cut, "yes");
+    if (res.engine_unknown and !res.cut_install) res.refusal = try unknownDetail(gpa, res.service_active, opts.local_version);
     if (res.cut_install and (res.outcome == .installed or res.outcome == .newer_installed)) res.outcome = .older_installed;
     // Turning virtualization on is done where the server is set up, by no command run on it.
     if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {

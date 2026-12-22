@@ -6142,6 +6142,51 @@ test "ravine server check reports ready, root_needed with exact root command, an
     try expectHolds(newer.out, "update Ravine on this Mac");
 }
 
+test "ravine server check says of a service whose release cannot be read what ravine server setup says" {
+    var tmp = try support.TmpDir.make("cmd-srv-hidden");
+    defer tmp.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try tmp.sub(&data_buf, "data");
+    try sys.mkdirPrivate(data);
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for (io.server_setup.payload_files) |payload| try sys.writeFileAtomic(bundle, payload.name, "x");
+    // It runs, or it is stopped and its `ravine` says something else. An older `ravine` in the path
+    // tells nothing of it, and with this very release there setup installs nothing. An install that
+    // was cut is ended first, and may be what hides it.
+    for ([_]struct { active: []const u8, served: []const u8, found: []const u8, cut: []const u8 = "no", says: ?[]const u8, setup: u8 = 1 }{
+        .{ .active = "yes", .served = "", .found = "", .says = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
+        .{ .active = "yes", .served = "", .found = "ravine 0.0.0-rc.1, protocol 9", .says = "stop it there with systemctl --user stop ravine-engine.service" },
+        .{ .active = "no", .served = "of mine", .found = "", .says = "Which release ravine-engine.service starts on this server could not be read" },
+        .{ .active = "yes", .served = "", .found = "", .cut = "yes", .says = null },
+        // Registered; it lets this machine's key in later, as the ssh here gives no `ravine`.
+        .{ .active = "yes", .served = "", .found = "ravine 0.0.0, protocol 9", .says = null, .setup = 2 },
+    }) |row| {
+        var body_buf: [2048]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-hidden", try std.fmt.bufPrint(&body_buf,
+            \\if [ "$4" = 0.0.0 ]; then printf 'RAVINE_SEEN {0s}|yes|no|yes|{1s}|{2s}\nRAVINE_READY\n'; cat >/dev/null; exit 1; fi
+            \\cat >/dev/null
+            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=/home/me/d\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nravine_path=/usr/bin/ravine\nravine_version={2s}\nserved_version={1s}\nservice_active={0s}\nlib_exists=no\ncut={3s}\nRAVINE_CHECK_END\n'
+        , .{ row.active, row.served, row.found, row.cut }), &ssh_buf);
+        const checked = try runProgram(&.{ "server", "check", "me@gpu-box", "--ssh-path", ssh }, null);
+        defer checked.deinit();
+        const setup = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
+        defer setup.deinit();
+        try setup.expectCode(row.setup);
+        const says = row.says orelse {
+            try checked.expectCode(0);
+            try testing.expect(std.mem.indexOf(u8, checked.out, "could not be read") == null);
+            continue;
+        };
+        try expectHolds(setup.err, says);
+        try checked.expectCode(1);
+        // The whole of it, without the command's name before it.
+        try expectHolds(checked.out, setup.err["ravine host: ".len..]);
+    }
+}
+
 test "ravine server update never sets a server back, and says why it installs nothing" {
     var tmp = try support.TmpDir.make("cmd-srv-back");
     defer tmp.remove();

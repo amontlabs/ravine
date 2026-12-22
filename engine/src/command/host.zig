@@ -453,13 +453,20 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
         try w.print("Root command required before setup:\n  {s}\n", .{cmd});
     }
     if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before.\n");
+    const refusal: ?[]const u8 = switch (res.outcome) {
+        // An install is the next step there, and the server's service has it refused. One that has this
+        // release in its path is registered with nothing installed.
+        .ready, .older_installed => res.refusal,
+        .installed, .root_needed, .newer_installed, .unsupported_platform, .unreachable_host => null,
+    };
+    if (refusal) |why| try w.print("{f}\n", .{safeText(why)});
     switch (res.outcome) {
         .newer_installed => try w.writeAll("The server runs a newer Ravine than this machine: update Ravine on this Mac (servers are never downgraded).\n"),
         .unsupported_platform => try w.writeAll("This server platform or architecture is not supported (requires Linux x86_64).\n"),
         .ready, .installed, .older_installed, .root_needed, .unreachable_host => {},
     }
     return switch (res.outcome) {
-        .ready, .installed, .older_installed => 0,
+        .ready, .installed, .older_installed => if (refusal == null) 0 else @backingInt(Exit.refused),
         .root_needed, .newer_installed, .unsupported_platform => @backingInt(Exit.refused),
         .unreachable_host => @backingInt(Exit.engine_unreachable),
     };
