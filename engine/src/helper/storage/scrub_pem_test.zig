@@ -1,6 +1,7 @@
 //! The fork's scrub and private keys, in whatever a program wrote them (`scrub_pem.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const image = @import("image.zig");
 const scrub = @import("scrub.zig");
@@ -331,14 +332,14 @@ test "a text about private keys that holds none is left as it is" {
 /// What `sqlite3` prints for `command` on the database `name` in `dir`, which the caller frees.
 fn sqlite(dir: std.Io.Dir, name: []const u8, command: []const u8) ![]u8 {
     const run = std.process.run(gpa, testing.io, .{ .argv = &.{ "sqlite3", name, command }, .cwd = .{ .dir = dir } }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        // Every Mac has it.
+        error.FileNotFound => return if (builtin.os.tag.isDarwin()) err else error.SkipZigTest,
         else => return err,
     };
     defer gpa.free(run.stderr);
     errdefer gpa.free(run.stdout);
-    errdefer std.debug.print("sqlite3 says: {s}{s}\n", .{ run.stderr, run.stdout[0..@min(run.stdout.len, 400)] });
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
     try testing.expectEqualStrings("", run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
     return run.stdout;
 }
 

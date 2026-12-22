@@ -493,8 +493,10 @@ fn hasWord(mark: []const u8) bool {
 fn nextOf(mark: *[]const u8, side: Side) ?u8 {
     while (mark.len > 0) {
         const m = mark.*;
-        const c = if (side == .start) m[0] else m[m.len - 1];
-        mark.* = if (side == .start) m[1..] else m[0 .. m.len - 1];
+        const c, mark.* = switch (side) {
+            .start => .{ m[0], m[1..] },
+            .end => .{ m[m.len - 1], m[0 .. m.len - 1] },
+        };
         switch (c) {
             '0'...'9', ' ', '+' => {},
             else => return c,
