@@ -29,12 +29,15 @@ pub const Said = struct {
     /// Whether it was given its whole input.
     sent: bool,
     ended: remote.Ended,
+    /// Its time passed before it ended.
+    timed_out: bool = false,
 };
 
 /// How a command run on a host went.
 pub const Went = enum { done, unreachable_host, failed };
 
 pub fn wentOf(said: *const Said) Went {
+    if (said.timed_out) return .unreachable_host;
     return switch (said.ended) {
         // ssh's own failure, 255, is a host that did not answer.
         .exited => |code| switch (code) {
@@ -75,7 +78,7 @@ pub fn runOn(
     const ran = try session(gpa, opts, h.ssh_target, command, .{ .input = input, .stdout_max = max }) orelse return null;
     // Nothing of its standard error was asked for: only the output is held.
     std.debug.assert(ran.stderr.len == 0);
-    return .{ .text = ran.stdout, .cut = ran.cut, .sent = ran.sent and !ran.timed_out, .ended = ran.ended };
+    return .{ .text = ran.stdout, .cut = ran.cut, .sent = ran.sent and !ran.timed_out, .ended = ran.ended, .timed_out = ran.timed_out };
 }
 
 /// `remote.runBounded` with the ssh and the times of `opts`.
@@ -184,6 +187,7 @@ pub fn signKeyOnHost(
         .stderr_max = 4096,
     }) orelse return .spawn_failed;
     defer said.deinit(gpa);
+    if (said.timed_out) return .unreachable_host;
     switch (said.ended) {
         .exited => |code| switch (code) {
             0 => {
@@ -770,8 +774,13 @@ test "runOn enforces total_timeout_ms deadline and handles interleaved write/rea
     const h: hosts.Host = .{ .name = "slow", .ssh_target = "me@slow", .added_at_ns = 1 };
     const said = (try runOn(gpa, .{ .ssh_path = slow_ssh, .total_timeout_ms = 120 }, &h, &.{"ssh-entries"}, "hello", 4096)).?;
     defer gpa.free(said.text);
-    try testing.expectEqual(Went.failed, wentOf(&said));
+    // It said nothing in its time: a host that did not answer, not a `ravine` that failed there.
+    try testing.expectEqual(Went.unreachable_host, wentOf(&said));
     try testing.expect(!said.sent);
+    const data = td.path();
+    var key_buf: [clients.line_len + 1]u8 = undefined;
+    const key_line = try ensureIdentityLine(gpa, data, &key_buf);
+    try testing.expectEqual(SignKeyResult.unreachable_host, try signKeyOnHost(gpa, .{ .ssh_path = slow_ssh, .total_timeout_ms = 120 }, data, &h, key_line));
 }
 
 test "the entries written after a session hold a host added while it ran, and none removed meanwhile" {
