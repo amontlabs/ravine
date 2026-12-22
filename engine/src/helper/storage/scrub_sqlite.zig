@@ -1,5 +1,5 @@
-//! A SQLite database to a fork's scrub (`scrub.zig`): which of its bytes are one text. What a token
-//! or a private key is stays in `scrub_tokens.zig` and `scrub_pem.zig`.
+//! A SQLite database to a fork's scrub (`scrub.zig`), with its write-ahead log: which of their bytes
+//! are one text. What a token or a private key is stays in `scrub_tokens.zig` and `scrub_pem.zig`.
 //!
 //! 1. A value is one text: each text or blob of a row is judged by itself, from its first byte to its
 //!    last, over all the pages it lies on. What stands beside it, a length, a number or the next
@@ -10,6 +10,14 @@
 //!    free ones. There a sign of a secret is enough, and no proof is needed.
 //! 4. When a secret was found, the pages that nothing uses are emptied, since a piece of one looks
 //!    like nothing; when it was a private key, the free space inside pages goes too.
+//! 5. A checksum that held is written again, and one that did not is left wrong: a log ends where it
+//!    ended.
+//!
+//! A log holds newer images of pages. A reader gets those, and the database's file for the rest;
+//! someone who removes the log gets the file alone. Both states are gone over, so both stay sound. A
+//! long row that both hold may start on two images of one page and go on in the same others. The file
+//! alone is gone over first, and nothing is written there that a reader of both gets: each of the two
+//! is judged by the whole text, before a part of it is gone.
 //!
 //! Every byte is the guest's. What does not read as SQLite's own format is left to the plain rule,
 //! which reads a file as a run of bytes. Each page joins one row at most and the list of free pages
@@ -63,18 +71,31 @@ pub const File = struct {
     next: u64 = 0,
     /// The page images a view read, by their place in the file: two lie a page apart or more.
     used: std.DynamicBitSetUnmanaged = .{},
+    /// The first byte the scrub changed.
+    changed: ?u64 = null,
 };
 
 /// The files read as one database.
-pub const Group = struct { database: ?*File = null };
+pub const Group = struct { database: ?*File = null, log: ?*File = null };
 
 /// How a group was scrubbed.
-pub const Outcome = enum {
+pub const Outcome = union(enum) {
     /// As a database.
     read,
-    /// Not at all: it is the plain rule's, and nothing was written.
-    plain,
+    /// Not at all: it is the plain rule's, nothing was written, and once that rule went over the files
+    /// their checksums are written again (`seal`).
+    plain: Held,
 };
+
+/// The files whose checksums held.
+pub const Held = struct { log: ?Log = null };
+
+/// Writes again the checksums of the files of a group that went by the plain rule.
+pub fn seal(room: *Room, held: *const Held) Error!void {
+    room.cache.drop();
+    if (held.log) |*l| try l.seal(room, 0);
+    try room.cache.flush();
+}
 
 /// The blocks read last, of the files of a group. A changed one is written when its room is needed
 /// or by `flush`; one that stays as it was is not written.
@@ -94,10 +115,10 @@ const Cache = struct {
     turn: u64 = 0,
     bytes: [slots][slot_blocks * block_size]u8 = undefined,
 
-    const Held = struct { bytes: *Block, slot: *Slot, bit: u16 };
+    const Place = struct { bytes: *Block, slot: *Slot, bit: u16 };
 
     /// Block `b` of `f`.
-    fn hold(c: *Cache, f: *File, b: u64) Error!Held {
+    fn hold(c: *Cache, f: *File, b: u64) Error!Place {
         const chunk = b / slot_blocks;
         var i: usize = 0;
         for (&c.slot, 0..) |*s, k| {
@@ -142,10 +163,12 @@ const Cache = struct {
 
     /// Writes every block that changed, and holds none after it.
     fn flush(c: *Cache) Error!void {
-        for (0..slots) |i| {
-            try c.write(i);
-            c.slot[i] = .{};
-        }
+        for (0..slots) |i| try c.write(i);
+        c.drop();
+    }
+
+    fn drop(c: *Cache) void {
+        c.slot = @splat(.{});
     }
 
     fn read(c: *Cache, f: *File, at: u64, out: []u8) Error!void {
@@ -171,6 +194,7 @@ const Cache = struct {
             if (!same) {
                 if (bytes) |b| @memcpy(to, b[n..][0..take]) else @memset(to, 0);
                 held.slot.changed |= held.bit;
+                f.changed = @min(at + n, f.changed orelse at + n);
             }
             n += take;
         }
@@ -184,7 +208,8 @@ const Text = struct {
     /// A part is what one page holds of a row, but for the first and the last.
     const parts_max = cap / (usable_min - number_size) + 4;
 
-    const Part = struct { from: usize, file: *File, at: u64 };
+    /// `write` says whether what is found in it is erased there.
+    const Part = struct { from: usize, file: *File, at: u64, write: bool };
 
     bytes: [cap]u8 = undefined,
     n: usize = 0,
@@ -211,8 +236,9 @@ pub const Room = struct {
 
     pub fn create(gpa: std.mem.Allocator) error{OutOfMemory}!*Room {
         const room = try gpa.create(Room);
-        room.cache = .{};
-        room.text = .{};
+        room.cache.turn = 0;
+        room.cache.drop();
+        room.text.clear();
         return room;
     }
 };
@@ -257,16 +283,141 @@ fn columnLen(t: u64) u64 {
     };
 }
 
+/// A write-ahead log: frames, each the image of a page behind a header, whose checksum goes over all
+/// that lies before it.
+pub const Log = struct {
+    const magic_low = 0x377f0682;
+    const version = 3007000;
+    const head_size = 32;
+    const frame_head = 24;
+    /// More frames than this are not followed.
+    const frames_max = 1 << 20;
+
+    file: *File,
+    page: u32,
+    /// Its sums read the bytes as words with the high byte first.
+    big: bool,
+    /// The frames it has room for, those whose checksums hold, and those up to the last commit.
+    frames: u64,
+    held: u64 = 0,
+    committed: u64 = 0,
+    /// The pages of the database after the last commit.
+    pages: u32 = 0,
+
+    /// Whether a file starts as a log does.
+    pub fn isStart(start: []const u8) bool {
+        return start.len >= 4 and u32At(start, 0) & ~@as(u32, 1) == magic_low;
+    }
+
+    fn at(l: *const Log, k: u64) u64 {
+        return head_size + k * (frame_head + @as(u64, l.page));
+    }
+
+    /// Reads `f` as SQLite does when it opens a database after a crash; null when that takes nothing of
+    /// it. `newest` gets the last committed image of each page, in the order of the pages.
+    fn open(room: *Room, a: std.mem.Allocator, f: *File, newest: *std.ArrayList(u64)) Error!?Log {
+        if (f.size < head_size) return null;
+        var head: [head_size]u8 = undefined;
+        try room.cache.read(f, 0, &head);
+        if (!isStart(&head) or u32At(&head, 4) != version) return null;
+        const page = pageSize(u32At(&head, 8)) orelse return null;
+        var l: Log = .{ .file = f, .page = page, .big = head[3] & 1 != 0, .frames = (f.size - head_size) / (frame_head + page) };
+        var sum: Sum = .{ .big = l.big };
+        sum.add(head[0..24]);
+        if (!sum.is(head[24..32])) return null;
+        for (0..l.frames) |k| {
+            var frame: [frame_head]u8 = undefined;
+            try room.cache.read(f, l.at(k), &frame);
+            const p = u32At(&frame, 0);
+            if (p == 0 or !std.mem.eql(u8, frame[8..16], head[16..24])) break;
+            sum.add(frame[0..8]);
+            try room.cache.read(f, l.at(k) + frame_head, room.page[0..page]);
+            sum.add(room.page[0..page]);
+            if (!sum.is(frame[16..24])) break;
+            l.held = k + 1;
+            if (k < frames_max) try newest.append(a, @as(u64, p) << 32 | k);
+            const pages = u32At(&frame, 4);
+            if (pages == 0) continue;
+            l.committed = k + 1;
+            l.pages = pages;
+        }
+        newest.shrinkRetainingCapacity(@min(newest.items.len, l.committed));
+        // By their pages, and of the frames of one page the last: it is the one a reader gets.
+        std.mem.sort(u64, newest.items, {}, std.sort.asc(u64));
+        var n: usize = 0;
+        for (newest.items, 0..) |x, i| {
+            if (i + 1 < newest.items.len and newest.items[i + 1] >> 32 == x >> 32) continue;
+            newest.items[n] = x;
+            n += 1;
+        }
+        newest.shrinkRetainingCapacity(n);
+        return l;
+    }
+
+    /// Writes again the checksum of each frame that held, from the one at byte `from` on: each goes over
+    /// those before it.
+    fn seal(l: *const Log, room: *Room, from: u64) Error!void {
+        const first = (from -| head_size) / (frame_head + l.page);
+        if (first >= l.held) return;
+        var sum: Sum = .{ .big = l.big };
+        var before: [8]u8 = undefined;
+        try room.cache.read(l.file, if (first == 0) 24 else l.at(first - 1) + 16, &before);
+        sum.words = .{ u32At(&before, 0), u32At(&before, 4) };
+        for (first..l.held) |k| {
+            var frame: [frame_head]u8 = undefined;
+            try room.cache.read(l.file, l.at(k), &frame);
+            sum.add(frame[0..8]);
+            try room.cache.read(l.file, l.at(k) + frame_head, room.page[0..l.page]);
+            sum.add(room.page[0..l.page]);
+            var now: [8]u8 = undefined;
+            std.mem.writeInt(u32, now[0..4], sum.words[0], .big);
+            std.mem.writeInt(u32, now[4..8], sum.words[1], .big);
+            try room.cache.put(l.file, l.at(k) + 16, now.len, &now);
+        }
+    }
+
+    /// The checksum of a log.
+    const Sum = struct {
+        words: [2]u32 = .{ 0, 0 },
+        big: bool,
+
+        fn add(s: *Sum, bytes: []const u8) void {
+            if (s.big) s.addAs(bytes, .big) else s.addAs(bytes, .little);
+        }
+
+        fn addAs(s: *Sum, bytes: []const u8, comptime endian: std.builtin.Endian) void {
+            var a, var b = s.words;
+            var i: usize = 0;
+            while (i + 8 <= bytes.len) : (i += 8) {
+                a +%= std.mem.readInt(u32, bytes[i..][0..4], endian) +% b;
+                b +%= std.mem.readInt(u32, bytes[i + 4 ..][0..4], endian) +% a;
+            }
+            s.words = .{ a, b };
+        }
+
+        fn is(s: *const Sum, stored: *const [8]u8) bool {
+            return s.words[0] == u32At(stored, 0) and s.words[1] == u32At(stored, 4);
+        }
+    };
+};
+
 /// One state of a database: which image of each page a reader gets, and which of them are free.
 const View = struct {
     page: u32,
     usable: u32 = 0,
+    /// The images that stand for the file's, in the order of the pages: the page in the high half, and
+    /// the frame of `log` in the low one.
+    over: []const u64 = &.{},
+    log: ?*const Log = null,
     database: ?*File,
     /// The pages the database's own file holds.
     own: u32,
     /// The pages a reader sees, and the last of them that has an image.
     count: u32,
     top: u32 = 0,
+    /// The state that a reader gets, when this is that of the file alone: this one's rows are gone over
+    /// for the pages that the other hides, and no more.
+    live: ?*const View = null,
     /// It keeps page maps.
     maps: bool = false,
     free: std.DynamicBitSetUnmanaged = .{},
@@ -277,8 +428,35 @@ const View = struct {
 
     fn image(v: *const View, p: u32) ?Image {
         if (p == 0 or p > v.count) return null;
+        if (v.log) |l| if (v.overAt(p)) |k| return .{ .file = l.file, .at = l.at(k) + Log.frame_head };
         if (p > v.own) return null;
         return .{ .file = v.database orelse return null, .at = @as(u64, p - 1) * v.page };
+    }
+
+    /// The frame that stands for page `p` of the file.
+    fn overAt(v: *const View, p: u32) ?u32 {
+        const i = std.sort.lowerBound(u64, v.over, @as(u64, p) << 32, struct {
+            fn order(want: u64, x: u64) std.math.Order {
+                return std.math.order(want, x);
+            }
+        }.order);
+        if (i == v.over.len or v.over[i] >> 32 != p) return null;
+        return @truncate(v.over[i]);
+    }
+
+    fn isFree(v: *const View, p: u32) bool {
+        return p <= v.top and v.free.isSet(p);
+    }
+
+    /// Whether someone who reads the file without its log gets another image of page `p`, or one of
+    /// another state.
+    fn hides(v: *const View, p: u32) bool {
+        return p > v.count or v.overAt(p) != null or v.isFree(p);
+    }
+
+    /// Whether page `p` is gone over, and written, in this state.
+    fn owns(v: *const View, p: u32) bool {
+        return if (v.live) |l| l.hides(p) else true;
     }
 
     /// Whether page `p` maps others, or is the one SQLite locks: neither holds a row.
@@ -385,6 +563,7 @@ const Row = struct {
     /// on the row's own page, which is held.
     file: *File,
     at: u64,
+    write: bool = true,
     here: usize,
     held: ?[]const u8,
     /// The bytes on the pages after this part, the number of the next, and where the last one read
@@ -394,14 +573,14 @@ const Row = struct {
     pages: usize = 0,
     page_at: u64 = 0,
 
-    const Part = struct { file: *File, at: u64, len: usize, held: ?[]const u8 };
+    const Part = struct { file: *File, at: u64, write: bool, len: usize, held: ?[]const u8 };
 
     /// The next bytes of the row that lie together, `most` of them at most; null when it ends, or
     /// its next page is none that a row can go on in.
     fn take(r: *Row, most: usize) Error!?Part {
         if (r.here == 0 and (r.left == 0 or !try r.onward())) return null;
         const n = @min(most, r.here);
-        const part: Part = .{ .file = r.file, .at = r.at, .len = n, .held = if (r.held) |h| h[0..n] else null };
+        const part: Part = .{ .file = r.file, .at = r.at, .write = r.write, .len = n, .held = if (r.held) |h| h[0..n] else null };
         r.at += n;
         r.here -= n;
         if (r.held) |h| r.held = h[n..];
@@ -418,7 +597,8 @@ const Row = struct {
         // The number of another page: one of a tree starts with a greater byte.
         if (number[0] > pages_max >> 24) return false;
         v.seen.set(p);
-        r.s.use(im);
+        r.write = v.owns(p);
+        if (r.write) r.s.use(im);
         r.pages += 1;
         r.page_at = im.at;
         r.file = im.file;
@@ -442,12 +622,15 @@ const Row = struct {
     }
 };
 
-/// Scrubs the files of `group` as one database, or says that they are the plain rule's.
-pub fn scrub(gpa: std.mem.Allocator, room: *Room, tokens: []const []const u8, group: Group) Error!Outcome {
+/// Scrubs the files of `group` as one database, or says that they are the plain rule's: they are when
+/// one of them is not `dense`, longer than what it holds lets it be.
+pub fn scrub(gpa: std.mem.Allocator, room: *Room, tokens: []const []const u8, group: Group, dense: bool) Error!Outcome {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var s: Scrub = .{ .a = arena.allocator(), .room = room, .tokens = tokens, .group = group };
-    return s.run();
+    room.cache.drop();
+    if (try s.run(dense)) return .read;
+    return .{ .plain = .{ .log = s.log } };
 }
 
 const Scrub = struct {
@@ -455,6 +638,7 @@ const Scrub = struct {
     room: *Room,
     tokens: []const []const u8,
     group: Group,
+    log: ?Log = null,
     page: u32 = 0,
     /// The bytes of the page held that something uses.
     taken: std.DynamicBitSetUnmanaged = .{},
@@ -475,22 +659,45 @@ const Scrub = struct {
         }
     };
 
-    fn run(s: *Scrub) Error!Outcome {
-        s.room.cache = .{};
-        const db = s.group.database orelse return .plain;
-        s.page = (try s.ownPageSize(db)) orelse return .plain;
-        const own = std.math.cast(u32, db.size / s.page) orelse return .plain;
-        var live = (try s.view(db, own)) orelse return .plain;
-        try db.used.resize(s.a, @intCast(db.count * block_size / s.page + 1), false);
+    /// Whether the group is a database; nothing is written before that is known.
+    fn run(s: *Scrub, dense: bool) Error!bool {
+        var newest: std.ArrayList(u64) = .empty;
+        if (s.group.log) |f| s.log = try Log.open(s.room, s.a, f, &newest);
+        if (!dense) return false;
+        var own: u32 = 0;
+        if (s.group.database) |db| {
+            s.page = (try s.ownPageSize(db)) orelse return false;
+            own = std.math.cast(u32, db.size / s.page) orelse return false;
+            try db.used.resize(s.a, @intCast(db.count * block_size / s.page + 1), false);
+        }
+        var over: ?*const Log = null;
+        if (s.log) |*l| {
+            if (l.committed > Log.frames_max) return false;
+            if (s.page == 0) s.page = l.page;
+            if (s.page != l.page) return false;
+            if (l.committed > 0) over = l;
+        }
+        if (s.group.log) |f| try f.used.resize(s.a, @intCast(f.count * block_size / s.page + 1), false);
+        // With a log, a reader gets as many pages as its last commit says.
+        var live = (try s.view(over, newest.items, own)) orelse return false;
         s.taken = try .initEmpty(s.a, live.usable);
+        // The file as someone finds it who removes the log.
+        var apart: ?View = if (over != null) try s.view(null, &.{}, own) else null;
+        if (apart) |*v| v.live = &live;
+        const alone: ?*const View = if (over == null) &live else if (apart) |*v| v else null;
 
+        if (apart) |*v| try s.values(v, .look);
         try s.values(&live, .look);
-        try s.rest(&live, .look);
+        try s.rest(&live, alone, .look);
         // A piece of a key, with neither its header nor its end line, looks like nothing.
-        if (s.key) try s.values(&live, .empty);
-        if (s.found) try s.rest(&live, .empty);
+        if (s.key) {
+            if (apart) |*v| try s.values(v, .empty);
+            try s.values(&live, .empty);
+        }
+        if (s.found) try s.rest(&live, alone, .empty);
+        if (s.log) |*l| if (l.file.changed) |from| try l.seal(s.room, from);
         try s.room.cache.flush();
-        return .read;
+        return true;
     }
 
     fn ownPageSize(s: *Scrub, db: *File) Error!?u32 {
@@ -506,10 +713,10 @@ const Scrub = struct {
         return pageSize(if (size == 1) page_max else size);
     }
 
-    /// The database that a reader of `db` sees, whose file holds `own` pages; null when its first
-    /// page does not say what SQLite writes there.
-    fn view(s: *Scrub, db: *File, own: u32) Error!?View {
-        var v: View = .{ .page = s.page, .database = db, .own = own, .count = own };
+    /// The database that a reader sees whose file holds `own` pages, those of `over` in the frames of
+    /// `log`; null when its first page does not say what SQLite writes there.
+    fn view(s: *Scrub, log: ?*const Log, over: []const u64, own: u32) Error!?View {
+        var v: View = .{ .page = s.page, .over = over, .log = log, .database = s.group.database, .own = own, .count = if (log) |l| l.pages else own };
         const first = v.image(1) orelse return null;
         var head: [header_size]u8 = undefined;
         try s.room.cache.read(first.file, first.at, &head);
@@ -519,10 +726,15 @@ const Scrub = struct {
         // The number of pages holds when the last to write it knew of it: a database may be shorter
         // than its file.
         const said = u32At(&head, 28);
-        if (said > 0 and said < own and std.mem.eql(u8, head[24..28], head[92..96])) v.count = said;
+        if (log == null and said > 0 and said < own and std.mem.eql(u8, head[24..28], head[92..96])) v.count = said;
         if (v.count >= pages_max) return null;
         v.maps = u32At(&head, 52) != 0;
-        v.top = v.count;
+        v.top = @min(v.count, own);
+        for (over) |x| if (x >> 32 <= v.count) {
+            v.top = @max(v.top, @as(u32, @intCast(x >> 32)));
+        };
+        // Every page past the file's end is in the log. A number that a guest wrote costs it nothing.
+        if (v.top > 4 * (@as(u64, own) + over.len) + 1024) return null;
         v.free = try .initEmpty(s.a, v.top + 1);
         v.trunks = try .initEmpty(s.a, v.top + 1);
         v.seen = try .initEmpty(s.a, v.top + 1);
@@ -570,7 +782,10 @@ const Scrub = struct {
     /// Goes over every row that `v` holds, and the free space of its pages.
     fn values(s: *Scrub, v: *View, pass: Pass) Error!void {
         v.seen.unsetAll();
-        for (1..@as(usize, v.top) + 1) |p| try s.leaf(v, @intCast(p), pass);
+        for (1..@as(usize, v.top) + 1) |n| {
+            const p: u32 = @intCast(n);
+            if (v.owns(p)) try s.leaf(v, p, pass);
+        }
     }
 
     fn leaf(s: *Scrub, v: *View, p: u32, pass: Pass) Error!void {
@@ -621,7 +836,7 @@ const Scrub = struct {
         // What the row holds past its last value.
         if (!try s.column(&r, cell.size - end, pass.looks())) return;
         // What the last page of a long row held before.
-        if (r.pages > 0) try s.loose(v, r.file, r.at, r.page_at + v.usable - r.at, pass);
+        if (r.pages > 0 and r.write) try s.loose(v, r.file, r.at, r.page_at + v.usable - r.at, pass);
     }
 
     /// Reads the header of row `r` of `size` bytes: how long it is, and where the types of its columns
@@ -656,7 +871,7 @@ const Scrub = struct {
         while (left > 0) {
             const part = try r.take(@intCast(@min(left, Text.cap))) orelse break;
             left -= part.len;
-            if (is_text) try s.add(part.file, part.at, part.len, part.held, null);
+            if (is_text) try s.add(part.file, part.at, part.len, part.held, part.write, null);
         }
         if (is_text and len > 0) try s.scan(true, null);
         return left == 0;
@@ -697,23 +912,61 @@ const Scrub = struct {
         }
     }
 
-    /// Goes over every image that no view read, and what lies in none.
-    fn rest(s: *Scrub, live: *const View, pass: Pass) Error!void {
-        const db = s.group.database orelse return;
-        const own = live.own;
-        for (1..@as(usize, own) + 1) |n| {
-            const p: u32 = @intCast(n);
-            const im: Image = .{ .file = db, .at = @as(u64, p - 1) * s.page };
-            const free = p <= live.top and live.free.isSet(p);
-            if (s.isUsed(im)) {
-                // The bytes at a page's end that SQLite leaves to an extension.
-                if (pass.looks()) try s.piece(db, im.at + live.usable, s.page - live.usable);
-            } else if (p > 1 and (free or p > live.count)) {
-                try s.unused(live, im, try s.numbersLen(live, p), pass);
-            } else if (pass.looks()) try s.piece(db, im.at, s.page);
+    /// Goes over every image that no view read, and what lies in none. `alone` is the database's file
+    /// without its log.
+    fn rest(s: *Scrub, live: *const View, alone: ?*const View, pass: Pass) Error!void {
+        if (s.group.database) |db| {
+            const own = live.own;
+            for (1..@as(usize, own) + 1) |n| {
+                const p: u32 = @intCast(n);
+                const im: Image = .{ .file = db, .at = @as(u64, p - 1) * s.page };
+                const replaced = p > live.count or live.overAt(p) != null;
+                if (s.isUsed(im)) {
+                    try s.extension(live, im, pass);
+                    continue;
+                }
+                // The state that this image is a free page of, or a page that another took the place of.
+                const of: ?*const View = if (p == 1) null else if (replaced) alone else if (live.isFree(p)) live else null;
+                if (of) |v| if (!v.isMap(p)) {
+                    try s.unused(live, im, try s.numbersLen(v, p), pass);
+                    continue;
+                };
+                // A page of numbers, or one that nothing leads to.
+                if (pass.looks()) try s.piece(db, im.at, s.page);
+            }
+            const end = @as(u64, own) * s.page;
+            if (pass.looks()) try s.piece(db, end, db.count * block_size - end);
         }
-        const end = @as(u64, own) * s.page;
-        if (pass.looks()) try s.piece(db, end, db.count * block_size - end);
+        const file = s.group.log orelse return;
+        const l = if (s.log) |*l| l else {
+            // SQLite takes nothing of it.
+            if (pass.looks()) try s.piece(file, 0, file.count * block_size);
+            return;
+        };
+        for (0..@intCast(l.frames)) |k| {
+            const im: Image = .{ .file = file, .at = l.at(k) + Log.frame_head };
+            if (s.isUsed(im)) {
+                try s.extension(live, im, pass);
+                continue;
+            }
+            var number: [number_size]u8 = undefined;
+            try s.room.cache.read(file, l.at(k), &number);
+            const p = u32At(&number, 0);
+            const newest = p <= live.count and if (live.overAt(p)) |i| i == k else false;
+            if (!newest) {
+                try s.unused(live, im, 0, pass);
+            } else if (live.isFree(p)) {
+                try s.unused(live, im, try s.numbersLen(live, p), pass);
+            } else if (pass.looks()) try s.piece(file, im.at, s.page);
+        }
+        const end = l.at(l.frames);
+        try s.loose(live, file, end, file.count * block_size - end, pass);
+    }
+
+    /// Goes over the bytes at the end of `im`, a page that a view read, which SQLite leaves to an
+    /// extension.
+    fn extension(s: *Scrub, v: *const View, im: Image, pass: Pass) Error!void {
+        if (pass.looks()) try s.piece(im.file, im.at + v.usable, s.page - v.usable);
     }
 
     /// Goes over the page image `im`, which no reader gets, past its first `numbers` bytes.
@@ -740,7 +993,7 @@ const Scrub = struct {
     /// Reads `len` bytes from `at` on as one text.
     fn piece(s: *Scrub, f: *File, at: u64, len: u64) Error!void {
         if (len == 0) return;
-        try s.add(f, at, len, null, null);
+        try s.add(f, at, len, null, true, null);
         try s.scan(true, null);
     }
 
@@ -752,14 +1005,14 @@ const Scrub = struct {
             .look => {
                 // All of it goes after this pass.
                 if (s.found and s.key) return;
-                try s.add(f, at, len, null, v.count);
+                try s.add(f, at, len, null, true, v.count);
                 try s.scan(true, v.count);
             },
         }
     }
 
     /// Puts `len` bytes at the end of the text, scanning it as its window fills.
-    fn add(s: *Scrub, f: *File, at: u64, len: u64, held: ?[]const u8, unused_of: ?u32) Error!void {
+    fn add(s: *Scrub, f: *File, at: u64, len: u64, held: ?[]const u8, write: bool, unused_of: ?u32) Error!void {
         const t = &s.room.text;
         var done: u64 = 0;
         while (done < len) {
@@ -767,7 +1020,7 @@ const Scrub = struct {
             const n: usize = @intCast(@min(len - done, Text.cap - t.n));
             const to = t.bytes[t.n..][0..n];
             if (held) |h| @memcpy(to, h[@intCast(done)..][0..n]) else try s.room.cache.read(f, at + done, to);
-            t.parts[t.parts_n] = .{ .from = t.n, .file = f, .at = at + done };
+            t.parts[t.parts_n] = .{ .from = t.n, .file = f, .at = at + done, .write = write };
             t.parts_n += 1;
             t.n += n;
             done += n;
@@ -790,7 +1043,7 @@ const Scrub = struct {
         if (!found.changed and all) return t.clear();
         for (t.parts[0..t.parts_n], 0..) |part, i| {
             const end = if (i + 1 < t.parts_n) t.parts[i + 1].from else t.n;
-            if (end == part.from) continue;
+            if (end == part.from or !part.write) continue;
             const touched = for (dirty[part.from / block_size .. (end - 1) / block_size + 1]) |d| {
                 if (d) break true;
             } else false;
@@ -804,7 +1057,7 @@ const Scrub = struct {
             const end = if (i + 1 < t.parts_n) t.parts[i + 1].from else t.n;
             if (end <= from) continue;
             const cut = from -| part.from;
-            t.parts[kept] = .{ .from = part.from + cut - from, .file = part.file, .at = part.at + cut };
+            t.parts[kept] = .{ .from = part.from + cut - from, .file = part.file, .at = part.at + cut, .write = part.write };
             kept += 1;
         }
         t.parts_n = kept;

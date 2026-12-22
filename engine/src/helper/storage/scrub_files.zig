@@ -59,7 +59,7 @@ const orphan_blocks_max = 4096;
 /// The most host keys removed; a disk with more fails the scrub.
 const host_keys_max = 64;
 /// The longest name of a file.
-const name_max = 255;
+pub const name_max = 255;
 /// The flag of an inode that counts its blocks in blocks of the filesystem, not of 512 bytes.
 const huge_file_flag = 0x40000;
 pub const root_ino = 2;
@@ -222,6 +222,8 @@ pub const Fs = struct {
     counted: u64 = 0,
     /// The files put aside, in the order of their inodes.
     aside: std.ArrayList(groups.Aside) = .empty,
+    /// The names of logs of databases, met in folders.
+    notes: std.ArrayList(groups.Note) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, counter: *Counter, sb: []const u8, where: *Where) Error!Fs {
         return .{
@@ -243,6 +245,7 @@ pub const Fs = struct {
         self.kept.deinit(self.gpa);
         self.orphans.deinit(self.gpa);
         self.aside.deinit(self.gpa);
+        self.notes.deinit(self.gpa);
     }
 
     /// Whether inode `ino` is marked in use in its group's inode bitmap.
@@ -357,7 +360,7 @@ pub const Fs = struct {
 
     /// The entry named `name` in directory `dir`, of inode `ino` when that is given, and the block
     /// that holds it. Null when there is none.
-    fn find(self: *Fs, dir: u32, name: []const u8, ino: ?u32) Error!?Found {
+    pub fn find(self: *Fs, dir: u32, name: []const u8, ino: ?u32) Error!?Found {
         const Find = struct {
             name: []const u8,
             ino: ?u32,
@@ -1041,7 +1044,7 @@ pub const Fs = struct {
     /// the disk: the kernel reads no name there.
     fn scrubFolder(self: *Fs, ino: u32, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
         if (inode.flags & ext4.inline_flag != 0) return;
-        const folder: Folder = .{ .seed = meta_csum.inodeSeed(self.seed, ino, inode.generation), .indexed = inode.flags & index_flag != 0 };
+        const folder: Folder = .{ .ino = ino, .seed = meta_csum.inodeSeed(self.seed, ino, inode.generation), .indexed = inode.flags & index_flag != 0 };
         self.eachFolderBlock(folder, inode, tokens) catch |err| switch (err) {
             error.Extent => return,
             else => |e| return e,
@@ -1063,6 +1066,7 @@ pub const Fs = struct {
         const whole = self.sums and meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(folder.seed, &block);
         const changed = try names.scrubFolder(&block, folder.indexed, tokens, &self.where.ino);
         self.kept.set(@intCast(b));
+        try groups.note(self, folder.ino, &block);
         if (!changed) return;
         if (whole) meta_csum.sealDirBlock(folder.seed, &block);
         try self.s.pwrite(self.h, &block, b * block_size);
@@ -1171,6 +1175,7 @@ const pointers = block_size / 4;
 
 /// A directory as its blocks are scrubbed.
 const Folder = struct {
+    ino: u32,
     /// Of the checksum of each block.
     seed: u32,
     indexed: bool,

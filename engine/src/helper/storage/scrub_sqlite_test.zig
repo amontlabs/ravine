@@ -600,6 +600,127 @@ const Disk = struct {
     }
 };
 
+/// A write-ahead log as it is written: the pages that each commit changed, one behind the other.
+const Log = struct {
+    a: std.mem.Allocator,
+    page: usize,
+    big: bool,
+    salt: u32,
+    sum: [2]u32,
+    out: std.ArrayList(u8) = .empty,
+
+    fn start(a: std.mem.Allocator, page: usize, big: bool, salt: u32) !Log {
+        var l: Log = .{ .a = a, .page = page, .big = big, .salt = salt, .sum = .{ 0, 0 } };
+        var head: [32]u8 = undefined;
+        for ([_]u32{ 0x377f0682 + @as(u32, @intFromBool(big)), 3007000, @intCast(page), 0, salt, salt +% 77 }, 0..) |v, i| put32(&head, 4 * i, v);
+        l.sum = sumOf(l.sum, head[0..24], big);
+        put32(&head, 24, l.sum[0]);
+        put32(&head, 28, l.sum[1]);
+        try l.out.appendSlice(a, &head);
+        return l;
+    }
+
+    fn sumOf(before: [2]u32, bytes: []const u8, big: bool) [2]u32 {
+        var s = before;
+        for (0..bytes.len / 4) |i| {
+            const word = bytes[4 * i ..][0..4];
+            s[i % 2] +%= std.mem.readInt(u32, word, if (big) .big else .little) +% s[1 - i % 2];
+        }
+        return s;
+    }
+
+    /// Adds the image `is` of page `p`; with it ends a commit after which there are `pages`, or none
+    /// at 0.
+    fn frame(l: *Log, p: u32, is: []const u8, pages: u32) !void {
+        var head: [24]u8 = undefined;
+        for ([_]u32{ p, pages, l.salt, l.salt +% 77 }, 0..) |v, i| put32(&head, 4 * i, v);
+        l.sum = sumOf(sumOf(l.sum, head[0..8], l.big), is, l.big);
+        put32(&head, 16, l.sum[0]);
+        put32(&head, 20, l.sum[1]);
+        try l.out.appendSlice(l.a, &head);
+        try l.out.appendSlice(l.a, is);
+    }
+
+    /// Adds what changes `was` into `is`, as one commit, or as one that was not finished.
+    fn commit(l: *Log, was: []const u8, is: []const u8, whole: bool) !void {
+        const pages = is.len / l.page;
+        var changed: std.ArrayList(u32) = .empty;
+        for (0..pages) |i| {
+            const now = is[i * l.page ..][0..l.page];
+            if (i * l.page < was.len and std.mem.eql(u8, was[i * l.page ..][0..l.page], now)) continue;
+            try changed.append(l.a, @intCast(i + 1));
+        }
+        for (changed.items, 1..) |p, n| {
+            const last = whole and n == changed.items.len;
+            try l.frame(p, is[(p - 1) * l.page ..][0..l.page], if (last) @intCast(pages) else 0);
+        }
+    }
+};
+
+/// What a reader of `db` with `wal` beside it gets, and after how many commits.
+fn through(a: std.mem.Allocator, db: []const u8, wal: []const u8) !struct { bytes: []u8, commits: usize } {
+    const page = get32(wal, 8);
+    const big = get32(wal, 0) & 1 != 0;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, db);
+    var pending: std.ArrayList(usize) = .empty;
+    var commits: usize = 0;
+    var sum = Log.sumOf(.{ 0, 0 }, wal[0..24], big);
+    if (sum[0] != get32(wal, 24) or sum[1] != get32(wal, 28)) return .{ .bytes = out.items, .commits = 0 };
+    var at: usize = 32;
+    while (at + 24 + page <= wal.len) : (at += 24 + page) {
+        const f = wal[at..];
+        sum = Log.sumOf(Log.sumOf(sum, f[0..8], big), f[24..][0..page], big);
+        if (!std.mem.eql(u8, f[8..16], wal[16..24]) or sum[0] != get32(f, 16) or sum[1] != get32(f, 20)) break;
+        try pending.append(a, at);
+        const pages = get32(f, 4);
+        if (pages == 0) continue;
+        commits += 1;
+        const had = out.items.len;
+        try out.resize(a, pages * page);
+        if (out.items.len > had) @memset(out.items[had..], 0);
+        for (pending.items) |i| {
+            const p = get32(wal, i);
+            if (p <= pages) @memcpy(out.items[(p - 1) * page ..][0..page], wal[i + 24 ..][0..page]);
+        }
+        pending.clearRetainingCapacity();
+    }
+    return .{ .bytes = out.items, .commits = commits };
+}
+
+/// Forks a computer that holds `wal` beside the database `db`, or alone, and reads the fork's back in
+/// their place.
+fn forkLog(db: ?[]u8, wal: []u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var disk = try Disk.make(arena.allocator(), if (db) |d| d.len + wal.len else wal.len);
+    // The one or the other comes first on the disk.
+    const log_first = wal.len % 3 == 0;
+    var log_at: []const image.Run = &.{};
+    if (log_first) log_at = try disk.add("state.db-wal", wal);
+    const db_at = if (db) |d| try disk.add("state.db", d) else null;
+    if (!log_first) log_at = try disk.add("state.db-wal", wal);
+    _ = try disk.fork();
+    disk.get(log_at, wal);
+    if (db_at) |at| if (db) |d| disk.get(at, d);
+}
+
+/// Forks a computer with `db` and `wal`, and holds what is read with the wal, and without it, to the
+/// law; no commit is lost, and no part of a secret is in either file.
+fn expectLogFork(a: std.mem.Allocator, db: []const u8, wal: []const u8, commits: usize, secrets: *const Secrets) !void {
+    const was = try through(a, db, wal);
+    try testing.expectEqual(commits, was.commits);
+    const new_db = try a.dupe(u8, db);
+    const new_log = try a.dupe(u8, wal);
+    try forkLog(new_db, new_log);
+    const is = try through(a, new_db, new_log);
+    try testing.expectEqual(commits, is.commits);
+    try expectLaw(a, (try Reader.read(a, was.bytes)).rows.items, (try Reader.read(a, is.bytes)).rows.items);
+    try expectLaw(a, (try Reader.read(a, db)).rows.items, (try Reader.read(a, new_db)).rows.items);
+    try secrets.expectGone(new_db);
+    try secrets.expectGone(new_log);
+}
+
 /// Forks a computer that holds the database `db`, and reads the fork's back in its place; how many
 /// blocks changed.
 fn fork(db: []u8) !usize {
@@ -796,4 +917,137 @@ test "a row whose header is wrong hides nothing on its further pages" {
         try secrets.expectGone(db);
         try testing.expectEqual(1, (try Reader.read(a, db)).rows.items.len);
     }
+}
+
+/// The states of a database that grows by some rows at a time, each with a secret, up to `count` rows.
+fn growing(a: std.mem.Allocator, r: std.Random, secrets: *Secrets, shape: Shape, count: usize, step: usize) ![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (0..count) |i| {
+        const secret = if (i % 5 == 0) try secrets.key(12, "\\n") else try secrets.token("sk-proj-");
+        const before = r.uintLessThan(usize, 2 * shape.page);
+        try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, before), " ", secret, " ", try words(a, r, 9) }) }, .{ .number = @intCast(1797900000 + i) } }));
+        if ((i + 1) % step == 0) try out.append(a, try (try Db.make(a, shape, rows.items, "")).bytes());
+    }
+    return out.items;
+}
+
+test "a log keeps every commit" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |big| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{ .page = page }, 40, 5);
+        var wal = try Log.start(a, page, big, 1000);
+        for (states[1..6], states[0..5]) |is, was| try wal.commit(was, is, true);
+        // A commit that was not finished, and behind it one of the log as it was before it started
+        // anew, whose frames held then.
+        try wal.commit(states[5], states[6], false);
+        var old = try Log.start(a, page, big, 999);
+        for (states[1..], states[0 .. states.len - 1]) |is, was| try old.commit(was, is, true);
+        const behind = try join(a, &.{ wal.out.items, old.out.items[wal.out.items.len..] });
+        try expectLogFork(a, states[0], behind, 5, &secrets);
+        // The same with no more than one frame of the old wal, not whole.
+        try expectLogFork(a, states[0], behind[0 .. wal.out.items.len + page / 2], 5, &secrets);
+    };
+}
+
+test "a row in the log whose text goes on in the database is one text" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A token, and a key whose lines the page cuts.
+    for ([_]usize{ 1, 2, 3, 8, 20, 30, 50, 100, 200, 333 }) |cut| {
+        var prng = std.Random.DefaultPrng.init(cut);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const row = try record(a, &.{ .nothing, .{ .text = try words(a, r, 6000) } });
+        const secret = if (cut < 30) try secrets.token("ghp_") else try secrets.key(6, "\n");
+        const db: Db = .{ .a = a, .shape = .{}, .usable = 4096 };
+        @memcpy(row[db.local(row.len) - cut ..][0..secret.len], secret);
+        const was = try (try Db.make(a, .{ .spare = 9 }, &.{row}, "")).bytes();
+        // One more row beside it: its own page is new, and the one it goes on in is not.
+        const is = try (try Db.make(a, .{ .spare = 9 }, &.{ row, try record(a, &.{ .nothing, .{ .text = "hello" } }) }, "")).bytes();
+        var wal = try Log.start(a, 4096, false, 5);
+        try wal.commit(was, is, true);
+        try testing.expectEqual(32 + 24 + 4096, wal.out.items.len);
+        try expectLogFork(a, was, wal.out.items, 1, &secrets);
+    }
+}
+
+test "a page map that lives in the log is still one, and so is one of a database that a commit made shorter" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |shorter| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{ .page = page, .maps = true }, 40, 20);
+        const was, const is = if (shorter) .{ states[1], states[0] } else .{ states[0], states[1] };
+        if (page == 512) try testing.expect(states[0].len < states[1].len);
+        var wal = try Log.start(a, page, false, 5);
+        try wal.commit(was, is, true);
+        try expectLogFork(a, was, wal.out.items, 1, &secrets);
+        // Every map is as it was.
+        const before = try through(a, was, wal.out.items);
+        const new = try a.dupe(u8, was);
+        try forkLog(new, wal.out.items);
+        const after = try through(a, new, wal.out.items);
+        const each = page / 5 + 1;
+        var p: usize = 2;
+        while (p * page <= before.bytes.len) : (p += each) try testing.expect(std.mem.eql(u8, before.bytes[(p - 1) * page ..][0..page], after.bytes[(p - 1) * page ..][0..page]));
+    };
+}
+
+test "a log that found no database keeps every commit" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(8);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    // Twenty states of a table of tokens, whose first page never changes; the text behind a token is
+    // no part of one.
+    var states: std.ArrayList([]const u8) = .empty;
+    for (0..20) |_| {
+        var rows: std.ArrayList([]const u8) = .empty;
+        for (0..20) |_| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ "say ", try secrets.token("ghp_"), "                " }) } }));
+        try states.append(a, try (try Db.make(a, .{}, rows.items, "")).bytes());
+    }
+    var wal = try Log.start(a, 4096, false, 5);
+    for (states.items[1..], states.items[0..19]) |is, was| try wal.commit(was, is, true);
+    for (0..(wal.out.items.len - 32) / 4120) |k| try testing.expect(get32(wal.out.items, 32 + k * 4120) != 1);
+    const was = try through(a, states.items[0], wal.out.items);
+    try testing.expectEqual(19, was.commits);
+    try forkLog(null, wal.out.items);
+    const is = try through(a, states.items[0], wal.out.items);
+    try testing.expectEqual(19, is.commits);
+    try expectLaw(a, (try Reader.read(a, was.bytes)).rows.items, (try Reader.read(a, is.bytes)).rows.items);
+    try secrets.expectGone(wal.out.items);
+}
+
+test "a log that holds the first page but found no database keeps every commit and every row" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(9);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const states = try growing(a, r, &secrets, .{}, 40, 5);
+    var wal = try Log.start(a, 4096, true, 5);
+    for (states[1..], states[0 .. states.len - 1]) |is, was| try wal.commit(was, is, true);
+    try testing.expectEqual(1, get32(wal.out.items, 32));
+    const was = try through(a, states[0], wal.out.items);
+    try forkLog(null, wal.out.items);
+    const is = try through(a, states[0], wal.out.items);
+    try testing.expectEqual(was.commits, is.commits);
+    const rows = (try Reader.read(a, was.bytes)).rows.items;
+    const new = (try Reader.read(a, is.bytes)).rows.items;
+    try testing.expectEqual(rows.len, new.len);
+    // The time behind each text is there.
+    for (rows, new) |x, y| try testing.expect(std.mem.eql(u8, x[x.len - 4 ..], y[y.len - 4 ..]));
 }

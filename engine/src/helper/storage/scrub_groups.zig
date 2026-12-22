@@ -2,6 +2,11 @@
 //! files (`scrub_files.zig`) meets them. That pass knows one by its first bytes and puts it aside;
 //! once it went over every other file, each is scrubbed here as a database. One that does not read
 //! as SQLite's format goes by the rule of every other file.
+//!
+//! A database is read with the log beside it, which the pass over folders notes by its name. A log
+//! whose database is not found is a database's state by itself when it holds the first page. When it
+//! does not, it goes by the plain rule, and keeps its commits: its database is still beside it in the
+//! fork.
 
 const std = @import("std");
 const ext4 = @import("ext4.zig");
@@ -17,16 +22,81 @@ const Error = files.Error;
 /// size alone, which costs a guest nothing. A database has one hole at most, SQLite's locked page.
 const size_per_held = 2;
 
+/// The most logs whose names are kept, and the most blocks of folders read to find the files beside
+/// them: past them a log is one that found no database.
+const notes_max = 4096;
+const search_blocks_max = 1 << 18;
+
 /// What the first bytes of a file say it is.
-pub const Kind = enum { database };
+pub const Kind = enum { database, log };
 
 pub fn kindOf(start: []const u8) ?Kind {
     if (std.mem.startsWith(u8, start, sqlite.magic)) return .database;
+    if (sqlite.Log.isStart(start)) return .log;
     return null;
 }
 
-/// A file put aside.
-pub const Aside = struct { ino: u32, kind: Kind };
+/// A file put aside, and the one beside it, by their places in the list.
+pub const Aside = struct { ino: u32, kind: Kind, log: ?usize = null, taken: bool = false };
+
+/// The name of a log, in folder `folder`.
+pub const Note = struct {
+    folder: u32,
+    ino: u32,
+    len: u8,
+    name: [files.name_max]u8,
+
+    const suffix = "-wal";
+
+    /// The name of the database it is the log of.
+    fn database(n: *const Note) []const u8 {
+        return n.name[0 .. n.len - suffix.len];
+    }
+};
+
+/// Notes the names of logs in `block`, one of folder `folder`.
+pub fn note(fs: *Fs, folder: u32, block: *const Block) error{OutOfMemory}!void {
+    if (std.mem.indexOf(u8, block, Note.suffix) == null) return;
+    var it: ext4.Dirents = .{ .block = block };
+    // A folder that does not read on holds no more names for the kernel either.
+    while (it.next() catch null) |e| {
+        if (fs.notes.items.len == notes_max) return;
+        if (e.name.len <= Note.suffix.len or !std.mem.endsWith(u8, e.name, Note.suffix)) continue;
+        var n: Note = .{ .folder = folder, .ino = e.ino, .len = @intCast(e.name.len), .name = undefined };
+        @memcpy(n.name[0..e.name.len], e.name);
+        try fs.notes.append(fs.gpa, n);
+    }
+}
+
+/// The place of file `ino` of kind `kind` in the list, which is in the order of the numbers, unless
+/// another has it already.
+fn placeOf(fs: *const Fs, ino: u32, kind: Kind) ?usize {
+    const list = fs.aside.items;
+    const i = std.sort.lowerBound(Aside, list, ino, struct {
+        fn order(want: u32, a: Aside) std.math.Order {
+            return std.math.order(want, a.ino);
+        }
+    }.order);
+    return if (i < list.len and list[i].ino == ino and list[i].kind == kind and !list[i].taken) i else null;
+}
+
+/// Puts each log beside its database. A folder that cannot be read finds none.
+fn pair(fs: *Fs) Error!void {
+    fs.past_link = false;
+    const before = fs.counter.blocks;
+    for (fs.notes.items) |*n| {
+        if (fs.counter.blocks - before > search_blocks_max) return;
+        const log = placeOf(fs, n.ino, .log) orelse continue;
+        const found = fs.find(n.folder, n.database(), null) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => continue,
+        } orelse continue;
+        const db = placeOf(fs, found.ino, .database) orelse continue;
+        if (fs.aside.items[db].log != null) continue;
+        fs.aside.items[db].log = log;
+        fs.aside.items[log].taken = true;
+    }
+}
 
 /// Where the blocks of a file lie on the disk, found in its extent tree as they are asked for. The
 /// tree was walked whole once (`open`); what a forged disk makes of it since reads as a hole.
@@ -166,23 +236,65 @@ const Map = struct {
 /// Scrubs the files that the pass over files put aside.
 pub fn scrubAside(fs: *Fs, stream: *files.Stream, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
     if (fs.aside.items.len == 0) return;
-    const room = try sqlite.Room.create(fs.gpa);
-    defer fs.gpa.destroy(room);
-    const map = try fs.gpa.create(Map);
-    defer fs.gpa.destroy(map);
+    try pair(fs);
+    const work = try fs.gpa.create(Work);
+    defer fs.gpa.destroy(work);
+    work.* = .{ .fs = fs, .stream = stream, .tokens = tokens, .clean = clean, .room = try sqlite.Room.create(fs.gpa) };
+    defer fs.gpa.destroy(work.room);
     for (fs.aside.items) |a| {
+        if (a.taken) continue;
+        work.n = 0;
+        var group: sqlite.Group = switch (a.kind) {
+            .database => .{ .database = try work.open(a.ino) },
+            .log => .{ .log = try work.open(a.ino) },
+        };
+        if (a.log) |i| group.log = try work.open(fs.aside.items[i].ino);
         fs.where.ino = a.ino;
-        var raw: Block = undefined;
-        const inode = (try fs.load(a.ino, &raw)).inode;
-        try map.open(fs, &inode, tokens);
-        var file = map.file(inode.size);
-        const outcome: sqlite.Outcome = if (map.isDense(inode.size)) try sqlite.scrub(fs.gpa, room, tokens, .{ .database = &file }) else .plain;
-        switch (outcome) {
-            .read => try map.keep(),
-            .plain => {
-                try fs.scrubFile(stream, &inode, tokens, clean, null);
-                if (stream.cut) fs.where.cut.add(a.ino);
-            },
-        }
+        try work.scrub(group);
     }
 }
+
+/// The files of the group at hand.
+const Work = struct {
+    const Member = struct { ino: u32, inode: ext4.Inode, map: Map, file: sqlite.File };
+
+    fs: *Fs,
+    stream: *files.Stream,
+    tokens: []const []const u8,
+    clean: ?*std.DynamicBitSetUnmanaged,
+    room: *sqlite.Room,
+    member: [2]Member = undefined,
+    n: usize = 0,
+
+    fn open(w: *Work, ino: u32) Error!*sqlite.File {
+        w.fs.where.ino = ino;
+        const m = &w.member[w.n];
+        w.n += 1;
+        m.ino = ino;
+        var raw: Block = undefined;
+        m.inode = (try w.fs.load(ino, &raw)).inode;
+        try m.map.open(w.fs, &m.inode, w.tokens);
+        m.file = m.map.file(m.inode.size);
+        return &m.file;
+    }
+
+    fn scrub(w: *Work, group: sqlite.Group) Error!void {
+        const members = w.member[0..w.n];
+        const dense = for (members) |*m| {
+            if (!m.map.isDense(m.inode.size)) break false;
+        } else true;
+        switch (try sqlite.scrub(w.fs.gpa, w.room, w.tokens, group, dense)) {
+            .read => {},
+            .plain => |held| {
+                for (members) |*m| {
+                    w.fs.where.ino = m.ino;
+                    try w.fs.scrubFile(w.stream, &m.inode, w.tokens, w.clean, null);
+                    if (w.stream.cut) w.fs.where.cut.add(m.ino);
+                }
+                try sqlite.seal(w.room, &held);
+            },
+        }
+        // What was read as pages, or sealed, is no run of bytes for the pass over the disk.
+        for (members) |*m| try m.map.keep();
+    }
+};
