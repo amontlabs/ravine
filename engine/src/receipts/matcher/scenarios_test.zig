@@ -1462,6 +1462,30 @@ test "of the facts left out, those whose line the record kept are said, and no o
     try testing.expect(said > many / 3 * 2 - 2 and said <= many / 3 * 2 + 2);
 }
 
+test "facts left out past the last row are said in it" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset);
+    // Each far past the one before, so none joins its row while there is room for another.
+    const many = 20;
+    for (0..many) |i| {
+        const f: FileFact = .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600 };
+        try m.fact(0, 5, 1 + 1000 * @as(u64, @intCast(i)), &f);
+    }
+    try m.applied(0, 5);
+    try m.flush(0, 0, null, 5);
+    try m.delivered(0, 5);
+    _ = try m.decide();
+    var at = m.untaken();
+    var seen: [many]bool = @splat(false);
+    while (m.next(&at)) |s| {
+        if (s.fact.line % 1000 == 1) seen[@intCast(s.fact.line / 1000)] = true;
+        try testing.expectEqual(FactOpinion{ .unattributed = .gap }, s.fact.opinion);
+    }
+    for (seen) |x| try testing.expect(x);
+}
+
 test "a write report reaches back one transaction only for a change of time or size, never for data" {
     var w = try W.init();
     defer w.deinit();

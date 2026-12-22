@@ -1120,7 +1120,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 s.closed = !disk;
                 return;
             }
-            const at = @min(self.skip_len, size.skips - 1);
+            const at: u32 = @min(self.skip_len, size.skips - 1);
             self.skips[at] = .{ .line = line, .lines = 1, .closed = !disk, .row = .{ .disk = disk } };
             self.skips[at].row.kept[0] = 1;
             self.skip_len = at + 1;
