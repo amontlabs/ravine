@@ -2942,3 +2942,35 @@ test "checkpoints given up while the guest's change lands leave the helper's con
     try expectOk(try taken);
     try run.stop();
 }
+
+test "a helper whose machine ended in the middle of the guest's change ends too, with a checkpoint waiting for that change" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+    defer closeClient(checkpoint);
+    try awaitHookCallers(run.r, 1);
+    // libkrun's loop ends, and its disk's worker with it: nobody will say the change is done.
+    try run.stopMachine();
+    const Ending = struct {
+        fn end(r: *Running, ended: *std.atomic.Value(bool)) void {
+            r.finish() catch {};
+            ended.store(true, .release);
+        }
+    };
+    var ended: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Ending.end, .{ &run, &ended });
+    for (0..2000) |_| {
+        if (ended.load(.acquire)) break;
+        sys.sleepMs(5);
+    }
+    const in_time = ended.load(.acquire);
+    // Whatever it found, the test ends: the change is said done.
+    if (!in_time) hook.done.?(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    t.join();
+    try testing.expect(in_time);
+}

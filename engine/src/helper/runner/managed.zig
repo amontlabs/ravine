@@ -674,6 +674,13 @@ pub const Runner = struct {
         r.stopping.store(true, .release);
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
+        // A checkpoint that waits for a change of the guest's is not made: the disk's worker ended
+        // with the machine, and may never say that the change is done. Under the hook's lock, so
+        // that one about to wait hears it.
+        if (r.hook_ready) {
+            r.hook.enter();
+            r.hook.leave();
+        }
         // The links and the ports send events through the server: they end first.
         if (r.links_running) r.links.stop();
         r.links_running = false;
@@ -1404,10 +1411,18 @@ pub const Runner = struct {
 
     /// Checkpoint `id`, asked for on connection `asker`. The guest's change in flight is waited for,
     /// and the engine may give the checkpoint up meanwhile: it is in no list of its own then, and
-    /// is not made.
+    /// is not made. Nor is it once the helper ends.
     fn checkpoint(r: *Runner, id: u64, asker: Fd) control.Reply {
         if (!r.hook_ready or !r.bridge_ready) return failed;
-        const made = r.hook.takeMomentIf(id, asker, peerThere) catch return failed;
+        const Waiting = struct {
+            r: *Runner,
+            asker: Fd,
+
+            fn wanted(w: @This()) bool {
+                return !w.r.stopping.load(.acquire) and peerThere(w.asker);
+            }
+        };
+        const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch return failed;
         if (!made) return refused;
         var out: [storage.delta.moments_max]u64 = undefined;
         const taken = r.hook.flushDisk(&out) catch return failed;
