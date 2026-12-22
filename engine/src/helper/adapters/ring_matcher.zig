@@ -587,7 +587,7 @@ pub const Bridge = struct {
                     // The log a kernel found is of transactions before this run, and none is missing.
                     .written_back => return,
                     .transaction, .replayed_transaction, .resync => g.commit != 0,
-                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out, .names_unknown => false,
+                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out, .names_unknown, .taken_back => false,
                 };
                 self.stats.disk_gaps += 1;
                 // A gap of a transaction names it; one of a block written in place reaches the

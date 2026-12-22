@@ -100,6 +100,9 @@ pub const GapReason = enum {
     /// Directory `Gap.ino` was removed, or its names moved among its blocks, while not all of them
     /// were known: those known are said, and other files of it may have gained or lost a name.
     names_unknown,
+    /// A transaction revoked block `Gap.block`, which the filesystem still holds: the next start writes
+    /// back nothing the log gave it. What was said of it from transaction `Gap.commit` on is in doubt.
+    taken_back,
     /// The kernel wrote back the log it found at its start, up to transaction `Gap.commit`. All of it
     /// was read before the guest ran, and seen written in place: nothing of it is missing.
     written_back,
@@ -1090,7 +1093,7 @@ pub const Observer = struct {
             return self.miss(sup);
         }
         self.starts[self.next.pos] = self.next.seq;
-        self.apply(sup, &self.txn);
+        self.apply(sup);
         self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
         self.dropKept();
         self.next = self.head;
@@ -1590,22 +1593,22 @@ pub const Observer = struct {
 
     // --- Transactions.
 
-    fn apply(self: *Observer, sup: *const jbd2.Super, t: *const jbd2.Txn) void {
+    /// Applies the transaction just read, `self.txn`.
+    fn apply(self: *Observer, sup: *const jbd2.Super) void {
+        const t = &self.txn;
         const seq = t.seq;
-        const tags = t.tagSlice();
-        const marks = self.txn_inodes[0..tags.len];
         self.version +%= 1;
-        // A block revoked was freed: its committed copy is no longer the filesystem's.
-        var revokes = t.revokes(sup, self.source());
-        while (revokes.next()) |b| self.settle(b);
         self.txn_at.clear();
         defer self.txn_at.clear();
-        for (tags, 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
+        for (t.tagSlice(), 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
+        const freed_own = self.dropRevoked(sup);
+        const tags = t.tagSlice();
         self.applying = true;
         self.left_out = 0;
-        self.tell(seq, tags, marks);
+        self.tell(seq, tags, self.txn_inodes[0..tags.len]);
         self.applying = false;
         if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = seq, .events = self.left_out });
+        self.takeBack(sup, freed_own);
         // The copies before the transaction were what it was compared with: they go last.
         for (tags) |tag| {
             const copy = get(self, tag.pos) orelse continue;
@@ -1615,6 +1618,65 @@ pub const Observer = struct {
             self.remember(seq, tag, &data);
             if (self.following == .lost) return;
         }
+    }
+
+    /// Takes the blocks the transaction revokes itself out of those it gives: the kernel that starts
+    /// writes none of them. Returns the first of them. A kernel does not write such a transaction: a
+    /// block it changes again is revoked no more, and one it frees is given no more.
+    fn dropRevoked(self: *Observer, sup: *const jbd2.Super) ?u64 {
+        const t = &self.txn;
+        var first: ?u64 = null;
+        var revokes = t.revokes(sup, self.source());
+        while (revokes.next()) |b| {
+            const i = self.txn_at.map.getPtr(b) orelse continue;
+            i.* = none;
+            if (first == null) first = b;
+        }
+        if (first == null) return null;
+        var n: usize = 0;
+        for (t.tagSlice()) |tag| {
+            const i = self.txn_at.map.getPtr(tag.fs_block) orelse continue;
+            if (i.* == none) continue;
+            i.* = @intCast(n);
+            t.tags[n] = tag;
+            n += 1;
+        }
+        t.tag_count = n;
+        revokes = t.revokes(sup, self.source());
+        while (revokes.next()) |b| if (self.txn_at.get(b) == @as(u32, none)) self.txn_at.remove(b);
+        return first;
+    }
+
+    /// Lets go of the copies of the blocks the transaction revokes: the kernel that starts writes none
+    /// of those the log had until then. A kernel revokes only what it freed. When the filesystem still
+    /// holds one that waits to be written, or the transaction gave `own` itself, what the log said of
+    /// it is taken back: one gap says so for the transaction, and the names and files are read again.
+    fn takeBack(self: *Observer, sup: *const jbd2.Super, own: ?u64) void {
+        var held = own;
+        var revokes = self.txn.revokes(sup, self.source());
+        while (revokes.next()) |b| {
+            if (self.newest(b).waits() and held == null and !self.isFreed(b)) held = b;
+            self.settle(b);
+        }
+        self.gap(.{ .reason = .taken_back, .block = held orelse return, .commit = self.tail.seq });
+        self.forgetNames();
+        self.forgetFiles();
+    }
+
+    /// Whether the transaction just told freed block `b`: ext4 clears its bit in the bitmap of the
+    /// blocks with the same handle that revokes it, and gives it to nobody else before the commit. Root
+    /// may write that bit as well: a block of the filesystem's own, one a directory keeps and one that
+    /// lists a file's others are held whatever it says.
+    fn isFreed(self: *Observer, b: u64) bool {
+        if (!self.geo.within(b, 1) or b < self.geo.first_data or self.isMetadata(b)) return false;
+        if (self.owners.lookup(b)) |f| if (f.lists) return false;
+        const bit = b - self.geo.first_data;
+        const i = self.txn_at.get(self.geo.groups[@intCast(bit / self.geo.bpg)].bbitmap) orelse return false;
+        const copy = get(self, self.txn.tags[i].pos) orelse return false;
+        var bits: Block = undefined;
+        jbd2.Txn.dataOf(self.txn.tags[i], copy, &bits);
+        const at: usize = @intCast(bit % self.geo.bpg);
+        return bits[at / 8] >> @intCast(at % 8) & 1 == 0;
     }
 
     /// Says what the transaction being applied changed, and brings the names to what it leaves:
@@ -3883,6 +3945,142 @@ test "after a journal superblock that is not taken, every write to the journal i
         try testing.expectEqual(@as(usize, 0), r.rec.gaps());
         try testing.expectEqual(@as(usize, 1), r.facts(.create));
     }
+}
+
+test "a transaction that revokes a block the filesystem holds is a gap from the log's start on, and the names are read again" {
+    for ([_]enum { alone, freed_too, kept_free }{ .alone, .freed_too, .kept_free }) |how| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        const seq = j.seq;
+        // The kernel removes /a: said.
+        removeFile(r, 11, image.root_block, "a");
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 1), r.facts(.unlink));
+        r.rec.events.clearRetainingCapacity();
+        // Root's own transaction where the next one goes revokes both blocks, or the root's alone and
+        // gives the bitmap of the blocks with that one free, or as it was.
+        if (how == .freed_too) image.setBlockUsed(r.logical, image.root_block, false);
+        const both = [_]u32{ image.root_block, @intCast(image.inodeBlock(11)) };
+        try j.revoke(r.disk, both[0..if (how == .freed_too) 1 else 2], &r.touched, testing.allocator);
+        try j.commit(r.logical, r.disk, &.{if (how == .alone) 46 else image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        // The next start's kernel writes back neither: /a is on the disk as it was, inode and name.
+        try testing.expect(logGives(r.disk, image.root_block) == null);
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        for (r.rec.events.items) |e| switch (e) {
+            .gap => |g| {
+                try testing.expectEqual(GapReason.taken_back, g.reason);
+                try testing.expectEqual(seq, g.commit);
+            },
+            .fact, .commit => {},
+        };
+        try r.readNames(&obs);
+        var buf: [path_max]u8 = undefined;
+        try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    }
+}
+
+test "a revoke of a block no table knows is a gap unless its transaction frees it in the bitmap" {
+    for ([_]enum { freed, used, no_bitmap }{ .freed, .used, .no_bitmap }) |how| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        // Extended attributes, say: told as a block of the filesystem's own.
+        image.setBlockUsed(r.logical, 45, true);
+        try j.commit(r.logical, r.disk, &.{ 45, image.bbitmap_block }, &r.touched, testing.allocator);
+        image.setBlockUsed(r.logical, 45, how != .freed);
+        // A bitmap that starts as a block of the journal's own is escaped in the log.
+        std.mem.writeInt(u32, r.logical[image.bbitmap_block * block_size ..][0..4], jbd2.magic, .big);
+        try j.revoke(r.disk, &.{45}, &r.touched, testing.allocator);
+        try j.commit(r.logical, r.disk, &.{if (how == .no_bitmap) 46 else image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, @intFromBool(how != .freed)), r.gapsOf(.taken_back));
+        try testing.expectEqual(r.gapsOf(.taken_back), r.rec.gaps());
+    }
+}
+
+test "a revoke of the block that lists a file's is a gap, whatever the bitmap says of it" {
+    const r = try Rig.init(100, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 40);
+    var runs: [5]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = 40 + 2 * i, .len = 1 };
+    image.writeInodeTree(r.logical, 11, 0x81A4, 5 * block_size, 1, 60, &runs, 11);
+    image.setBlockUsed(r.logical, 60, true);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block, 60, image.bbitmap_block }, &r.touched, testing.allocator);
+    image.setBlockUsed(r.logical, 60, false);
+    try j.revoke(r.disk, &.{60}, &r.touched, testing.allocator);
+    try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.taken_back));
+    // Whose the blocks it listed are is not known.
+    r.write(&obs, 42, &@as(Block, @splat(1)));
+    try testing.expectEqual(@as(usize, 0), r.facts(.write));
+}
+
+test "a block a transaction both gives and revokes is not said as given, and its bytes in place are" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    try image.makeFile(r.disk, 13, 41, image.root_block, "c", "two");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    r.logical[image.root_block * block_size ..][0..block_size].* = renamedRoot(r.logical, 13);
+    var j: image.Journal = .{};
+    try j.revoke(r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+    try j.commit(r.logical, r.disk, &.{ image.root_block, 46 }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expect(logGives(r.disk, image.root_block) == null);
+    try testing.expectEqual(@as(usize, 0), r.facts(.unlink) + r.facts(.link));
+    try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.taken_back));
+    try r.readNames(&obs);
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    r.rec.events.clearRetainingCapacity();
+    r.write(&obs, image.root_block, r.logical[image.root_block * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+}
+
+test "a directory removed with the blocks it had, each revoked as the bitmap frees it, is no gap" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 12, 40, root_ino, image.root_block, "d");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    // A file is made in /d and removed, and /d after it: its block waits in the log when it is freed.
+    try image.makeFile(r.logical, 13, 41, 40, "f", "x");
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(13), 40, image.bbitmap_block }, &r.touched, testing.allocator);
+    removeFile(r, 13, 40, "f");
+    removeFile(r, 12, image.root_block, "d");
+    image.setBlockUsed(r.logical, 40, false);
+    try j.revoke(r.disk, &.{40}, &r.touched, testing.allocator);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block, image.bbitmap_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    try testing.expectEqual(@as(usize, 2), r.facts(.unlink));
+    // The block holds a file's data next: no metadata astray.
+    r.write(&obs, 40, &@as(Block, @splat(1)));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 
 test "a commit block and a block it gives, in one write, are told: the block is not compared with itself" {
