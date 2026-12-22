@@ -448,6 +448,14 @@ enum WorkbenchRecordFormatter {
         let line = row.line
         let f = line.fields
 
+        /// `text`, with the names in it set as those of files are when it is the line's own words.
+        func appendWords(_ text: String) {
+            guard let phrase = RecordLineWords.phrase(of: line, on: host), phrase.text == text else {
+                return append(text, font: sans, color: ink)
+            }
+            for piece in phrase.pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+        }
+
         switch row.kind {
         case .report:
             let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
@@ -479,10 +487,10 @@ enum WorkbenchRecordFormatter {
         case .fileChange where f["path"] == nil:
             append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
         case .modelCall where f["fact"] != nil:
-            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
+            appendWords(WorkspaceRecordText.summary(line, on: host))
             if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
         case .toolCall where f["fact"] != nil:
-            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
+            appendWords(WorkspaceRecordText.summary(line, on: host))
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
@@ -556,7 +564,7 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            append(controlText(line, on: host), font: sans, color: ink)
+            appendWords(controlText(line, on: host))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
                 // The call's own words already end with "by you".
             } else if let by = f["by"]?.stringValue {

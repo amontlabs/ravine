@@ -237,19 +237,28 @@ enum TrafficFactParser {
         return String(text.dropFirst().dropLast())
     }
 
-    /// A field of a fact about a tool. Its texts are written as they are, so one can hold what looks
-    /// like a later field: a text ends at the next field's mark only when that mark comes once in
-    /// the rest, and a field that could be read two ways is not read, as the engine's panels do.
+    /// A field of a fact about a tool. Its place and who runs it come first, before any text of the
+    /// program's or the provider's, and are read from there. The texts are written as they are, so
+    /// one can hold what looks like a later field: a text ends at the next field's mark only when
+    /// that mark comes once in the rest, and a field that could be read two ways is not read, as the
+    /// engine's panels do.
     static func toolField(_ key: String, in fact: String) -> String? {
         let keys: [String]
         if fact.hasPrefix("tool_call ") {
-            keys = ["index", "runs", "kind", "id", "name"]
+            keys = ["kind", "id", "name"]
         } else if fact.hasPrefix("tool_declared ") {
-            keys = ["index", "runs", "kind", "name"]
+            keys = ["kind", "name"]
         } else {
             return nil
         }
         var rest = fact.drop { $0 != " " }
+        for name in ["index", "runs"] {
+            guard rest.hasPrefix(" \(name)=") else { return nil }
+            rest = rest.dropFirst(name.count + 2)
+            let value = rest.prefix { $0 != " " }
+            if name == key { return String(value) }
+            rest = rest[value.endIndex...]
+        }
         for (at, name) in keys.enumerated() where rest.hasPrefix(" \(name)=") {
             rest = rest.dropFirst(name.count + 2)
             let next = keys[(at + 1)...].lazy.map { " \($0)=" }.first { rest.contains($0) }
@@ -781,7 +790,7 @@ private struct TrafficRequestInspector: View {
                         let side = f["side"]?.stringValue ?? ""
                         let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
                         let detail: String = if let fact = f["fact"]?.stringValue {
-                            ModelFactWords.text(fact)
+                            ModelFactWords.text(fact).text
                         } else if side == "reply" || f["exit"] != nil {
                             "\(tool) · reply · exit \(f["exit"].map(WorkspaceRecordText.scalar) ?? "0")"
                         } else {

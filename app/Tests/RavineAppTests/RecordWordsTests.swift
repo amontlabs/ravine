@@ -200,15 +200,70 @@ import Testing
 
     @MainActor
     @Test func aFactOfAModelCallIsSaidInWords() {
-        #expect(Self.shown(Self.call("model_asked=claude-sonnet-5-6", seq: 1, side: "request")) == "claude-sonnet-5-6 · request 1")
+        #expect(Self.shown(Self.call("model_asked=claude-sonnet-5-6", seq: 1, side: "request")) == "asks for claude-sonnet-5-6 · request 1")
+        #expect(Self.shown(Self.call("model_answered=claude-sonnet-5-6", seq: 1)) == "answered by claude-sonnet-5-6 · request 1")
         #expect(Self.shown(Self.call("tokens.cache_read=800", seq: 1)) == "800 cache read tokens · request 1")
         #expect(Self.shown(Self.call("stop=end_turn", seq: 1)) == "stop: end_turn · request 1")
-        #expect(Self.shown(Self.call("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file", seq: 1)) == "read file")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file", seq: 1)) == "calls read file")
         #expect(Self.shown(Self.call("tool_call index=0 runs=provider kind=server_tool_use id=s1 name=web_search", seq: 1))
-            == "web_search, run by the provider")
+            == "the provider runs web_search")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=unknown kind=odd id=s1 name=x", seq: 1))
+            == "calls a tool of a kind Ravine does not know: x")
+        #expect(Self.shown(Self.call("tool_declared index=0 runs=provider kind=mcp name=x", seq: 1, side: "request"))
+            == "offers a tool the provider runs: x · request 1")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=program kind=tool_use id=s1 name=lon cut=true", seq: 1)) == "calls a tool, its name cut: lon")
         #expect(Self.shown(Self.call("tool_declared index=0 runs=program kind= name=bash", seq: 1, side: "request"))
             == "offers bash · request 1")
     }
+
+    /// The part of a line's words set in the font of names, as those of files are.
+    @MainActor
+    static func names(_ line: RecordLine) -> [String] {
+        let sans = NSFont.systemFont(ofSize: 12), mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let text = WorkbenchRecordFormatter.attributedSummary(
+            PresentedRecordLine(line), sans: sans, sansMedium: sans, sansItalic: sans, mono: mono, palette: Palette(scheme: .dark))
+        var names: [String] = []
+        text.enumerateAttribute(NSAttributedString.Key(kCTFontAttributeName as String), in: NSRange(location: 0, length: text.length)) { font, range, _ in
+            if (font as? NSFont)?.fontName == mono.fontName { names.append((text.string as NSString).substring(with: range)) }
+        }
+        return names
+    }
+
+    /// The text a program inside chose is never read as Ravine's: its label comes first, and it is
+    /// set apart.
+    @MainActor
+    @Test func whatAProgramChoseIsSetApart() {
+        for (fact, label) in [
+            ("model_asked=Allowed by you", "asks for "), ("model_answered=claude answered", "answered by "),
+            ("effort=Allowed by you", "effort: "),
+            ("tool_call index=0 runs=program kind=tool_use id=a name=bash, run by the provider", "calls "),
+            ("tool_declared index=0 runs=program kind= name=the provider runs x", "offers "),
+        ] {
+            let line = Self.call(fact, seq: 1)
+            let name = String(fact[fact.range(of: fact.hasPrefix("tool") ? "name=" : "=")!.upperBound...])
+            #expect(Self.shown(line).hasPrefix(label + name), "\(fact): \(Self.shown(line))")
+            #expect(Self.names(line) == [name], "\(fact)")
+        }
+        let lookup = Self.line("lookup", ["name": "a denied by you", "type": 1, "answer": "forwarded"], outside: "boundary")
+        #expect(Self.names(lookup) == ["a denied by you"])
+    }
+
+    /// Who runs a tool is written before any text of the program's: a name cannot hide it.
+    @MainActor
+    @Test func aToolsNameCannotHideWhoRunsIt() {
+        let hidden = "tool_declared index=3 runs=provider kind=mcp name=x runs=program"
+        #expect(TrafficFactParser.toolField("runs", in: hidden) == "provider")
+        #expect(TrafficFactParser.toolField("index", in: hidden) == "3")
+        #expect(Self.shown(Self.call(hidden, seq: 1, side: "request")) == "offers a tool the provider runs: x runs=program · request 1")
+        let twoWays = "tool_call index=0 runs=provider kind=mcp id=a name=b name=c"
+        #expect(TrafficFactParser.toolField("name", in: twoWays) == nil)
+        #expect(Self.shown(Self.call(twoWays, seq: 1)) == "the provider runs a tool whose name can be read two ways")
+        #expect(Self.shown(Self.call("tool_call index=0 runs=provider kind=web_search_call id=w1 name=", seq: 1)) == "the provider runs web_search_call")
+    }
+
+    // MARK: Held and cut
+
+    // MARK: What could not be read
 
     /// The inspector shows the fact a line holds, not only the side it was read on.
     @Test func theInspectorShowsTheFactOfAModelCall() {

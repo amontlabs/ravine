@@ -1,13 +1,56 @@
 import RavineAppCore
 import RavineClient
 
+/// Words of Ravine's with names in them: of hosts, files, tools and models, and any other text a
+/// program or a server chose. A name is kept apart from the words around it, so that a row can set
+/// it as the names of files are set, and none reads as Ravine's own.
+struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
+    struct Piece: Equatable, Sendable {
+        let text: String
+        let isName: Bool
+    }
+
+    private(set) var pieces: [Piece]
+
+    var text: String { pieces.map(\.text).joined() }
+
+    init(stringLiteral value: String) { pieces = value.isEmpty ? [] : [Piece(text: value, isName: false)] }
+    init(stringInterpolation: StringInterpolation) { pieces = stringInterpolation.pieces }
+
+    static func + (a: RecordPhrase, b: RecordPhrase) -> RecordPhrase {
+        var sum = a
+        sum.pieces += b.pieces
+        return sum
+    }
+
+    struct StringInterpolation: StringInterpolationProtocol {
+        fileprivate var pieces: [Piece] = []
+
+        init(literalCapacity: Int, interpolationCount: Int) {}
+
+        private mutating func add(_ text: String, isName: Bool) {
+            if !text.isEmpty { pieces.append(Piece(text: text, isName: isName)) }
+        }
+
+        mutating func appendLiteral(_ literal: String) { add(literal, isName: false) }
+        /// Words of Ravine's own.
+        mutating func appendInterpolation(_ words: String) { add(words, isName: false) }
+        mutating func appendInterpolation(_ number: UInt64) { add(String(number), isName: false) }
+        mutating func appendInterpolation(_ phrase: RecordPhrase) { pieces += phrase.pieces }
+        /// A text Ravine did not choose.
+        mutating func appendInterpolation(name: String) { add(name, isName: true) }
+    }
+}
+
 /// What a line of the record says, in words, for the kinds Ravine's own sources write: the engine,
 /// the boundary, the disk tap and the recorder. The names of hosts, rules, secrets and files are
 /// those the line holds. Nil for a line whose fields are not those its kind has, and for a kind
 /// not known here: such a line shows its fields. `host` is where the computer runs: the ports and
 /// files its lines name are that host's.
 enum RecordLineWords {
-    static func text(of line: RecordLine, on host: HostID = .local) -> String? {
+    static func text(of line: RecordLine, on host: HostID = .local) -> String? { phrase(of: line, on: host)?.text }
+
+    static func phrase(of line: RecordLine, on host: HostID = .local) -> RecordPhrase? {
         guard line.is == .fact else { return reported(line) }
         switch line.kind {
         case .event(let kind): return event(line, kind, on: host)
@@ -17,7 +60,7 @@ enum RecordLineWords {
             // Blocks no file is known to own have no path.
             return line.fields["path"] == nil ? "Blocks changed that no file is known to hold" : nil
         case .hostReached, .control, .report, .other, .network: return nil
-        case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line)
+        case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line).map { "\($0)" }
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
              .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:
@@ -30,7 +73,7 @@ enum RecordLineWords {
         String(code.map { $0 == "-" || $0 == "_" ? " " : $0 })
     }
 
-    private static func why(_ code: String?) -> String {
+    private static func why(_ code: String?) -> RecordPhrase {
         guard let code, !code.isEmpty else { return "" }
         return ": \(plain(code))"
     }
@@ -39,7 +82,7 @@ enum RecordLineWords {
 
     // MARK: The engine
 
-    private static func event(_ line: RecordLine, _ kind: RavineEventKind, on host: HostID) -> String? {
+    private static func event(_ line: RecordLine, _ kind: RavineEventKind, on host: HostID) -> RecordPhrase? {
         let f = line.fields
         func text(_ key: String) -> String? { f[key]?.stringValue }
         func number(_ key: String) -> UInt64? { f[key]?.whole }
@@ -81,18 +124,20 @@ enum RecordLineWords {
         }
     }
 
-    private static func decoded(_ event: RavineEvent, on host: HostID) -> String? {
+    private static func decoded(_ event: RavineEvent, on host: HostID) -> RecordPhrase? {
         let place = place(of: host)
         switch event {
         case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(named(row.rule, on: host))"
         case .portGranted(let range): return "Pre-granted \(ports(range))"
         case .portRevoked(let range): return "Removed the pre-grant of \(ports(range))"
         case .askLine(let row):
-            let what = row.isServiceCall ? "a call to port \(row.service) on \(place)" : "a request to \(row.host)"
+            func what(_ article: String) -> RecordPhrase {
+                row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.host)"
+            }
             switch row.status {
-            case .held: return "Held \(what) for your answer" + (row.copies > 1 ? " · \(row.copies) copies" : "")
-            case .notAnswered: return "\(what.prefix(1).uppercased())\(what.dropFirst()) ended without your answer"
-            case .answered: return row.answer.map { "\($0.title) for \(what)" }
+            case .held: return "Held \(what("a")) for your answer" + (row.copies > 1 ? " · \(UInt64(row.copies)) copies" : "")
+            case .notAnswered: return "\(what("A")) ended without your answer"
+            case .answered: return row.answer.map { "\($0.title) for \(what("a"))" }
             }
         case .filesImported(let e):
             let dest = "~/\(e.spec.dest)"
@@ -125,7 +170,7 @@ enum RecordLineWords {
 
     // MARK: The recorder and the disk tap
 
-    private static func recorder(_ line: RecordLine) -> String? {
+    private static func recorder(_ line: RecordLine) -> RecordPhrase? {
         let f = line.fields
         switch line.kind {
         case .gap:
@@ -154,7 +199,8 @@ enum RecordLineWords {
             }
         case .caller:
             guard let session = f["session"]?.whole else { return nil }
-            return "Session #\(session) was opened by \(f["path"]?.stringValue ?? "a program Ravine could not name")"
+            guard let path = f["path"]?.stringValue else { return "Session #\(session) was opened by a program Ravine could not name" }
+            return "Session #\(session) was opened by \(name: path)"
         case .keychainStore: return f["why"]?.stringValue.map { "Where the values of secrets are kept: \($0)" }
         default: return nil
         }
@@ -162,28 +208,29 @@ enum RecordLineWords {
 
     // MARK: The boundary
 
-    private static func boundary(_ line: RecordLine, on place: HostID) -> String? {
+    private static func boundary(_ line: RecordLine, on place: HostID) -> RecordPhrase? {
         let f = line.fields
         func text(_ key: String) -> String? { f[key]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } }
         /// The host a request goes to, or the port of a service on the computer's host.
-        let host = text("host") ?? f["port"]?.whole.flatMap { $0 == 0 ? nil : "port \($0) on \(Self.place(of: place))" }
-        let request = host.map { "a request to \($0)" } ?? "a request"
-        let reply = host.map { "a reply of \($0)" } ?? "a reply"
-        let by = text("rule").map { " by \($0)" } ?? ""
+        let host: RecordPhrase? = text("host").map { "\(name: $0)" }
+            ?? f["port"]?.whole.flatMap { $0 == 0 ? nil : "port \($0) on \(Self.place(of: place))" }
+        let request: RecordPhrase = host.map { "a request to \($0)" } ?? "a request"
+        let reply: RecordPhrase = host.map { "a reply of \($0)" } ?? "a reply"
+        let by: RecordPhrase = text("rule").map { " by \(name: $0)" } ?? ""
         let reason = why(text("why"))
         switch line.kind {
         case .firstSeenHost: return host.map { "\($0) named for the first time" }
         case .lookup:
             guard let name = text("name") else { return nil }
             switch text("answer") {
-            case "forwarded": return "Looked up \(name)"
-            case "denied": return "Lookup of \(name) denied\(by)"
-            case "refused": return "Lookup of \(name) refused"
-            case "not_found": return "Looked up \(name): no such name"
-            case "empty": return "Looked up \(name): no address"
-            case "failed": return "Lookup of \(name) failed"
+            case "forwarded": return "Looked up \(name: name)"
+            case "denied": return "Lookup of \(name: name) denied\(by)"
+            case "refused": return "Lookup of \(name: name) refused"
+            case "not_found": return "Looked up \(name: name): no such name"
+            case "empty": return "Looked up \(name: name): no address"
+            case "failed": return "Lookup of \(name: name) failed"
             case "malformed": return "A lookup that does not read"
-            case "placeholder": return "Looked up \(name), which waits for your answer"
+            case "placeholder": return "Looked up \(name: name), which waits for your answer"
             default: return nil
             }
         case .handshakeFailed:
@@ -192,19 +239,19 @@ enum RecordLineWords {
         case .requestRefused:
             return text("why") == "denied-by-rule" ? "Denied \(request)\(by)" : "Refused \(request)\(reason)"
         case .foreignCredential: return "A credential that is not this computer's in \(request)"
-        case .secretSwapped: return text("secret").map { "Put secret \($0) in \(request)" }
+        case .secretSwapped: return text("secret").map { "Put secret \(name: $0) in \(request)" }
         case .placeholderSeen:
             if let more = f["more"]?.whole { return "\(more) more placeholders of secrets left in \(request)" }
-            return text("secret").map { "The placeholder of secret \($0) left in \(request)\(reason)" }
+            return text("secret").map { "The placeholder of secret \(name: $0) left in \(request)\(reason)" }
         case .request:
             guard let method = text("method"), let path = text("path") else { return nil }
-            return "\(method) \(path)" + (host.map { " to \($0)" } ?? "")
+            return "\(name: "\(method) \(path)")" + (host.map { " to \($0)" } ?? "")
         case .replyRefused: return "Refused \(reply)\(reason)"
         case .requestBodyNotRead: return "The body of \(request) not read\(reason)"
         case .replyCut: return "Cut short \(reply)\(reason)"
         case .secretRemoved:
             if let more = f["more"]?.whole { return "Took \(more) more values of secrets out of \(reply)" }
-            return text("secret").map { "Took the value of secret \($0) out of \(reply)" }
+            return text("secret").map { "Took the value of secret \(name: $0) out of \(reply)" }
         case .reply: return f["status"]?.whole.map { "Reply \($0)" + (host.map { " of \($0)" } ?? "") }
         case .replyRewritten: return "Rewrote \(reply)\(reason)"
         case .websocket:
@@ -214,10 +261,10 @@ enum RecordLineWords {
                 + (unread.isEmpty ? "" : ", messages not read: \(unread.joined(separator: ", "))")
         case .held:
             let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
-            if !what.isEmpty { return "Held \(what)\(host.map { " to \($0)" } ?? "") for your answer" }
+            if !what.isEmpty { return "Held \(name: what)\(host.map { " to \($0)" } ?? "") for your answer" }
             guard let name = text("host") else { return "Held a connection for your answer" }
             let port = f["port"]?.whole.flatMap { $0 == 0 ? nil : ":\($0)" } ?? ""
-            return "Held a connection to \(name)\(port) for your answer"
+            return "Held a connection to \(name: name + port) for your answer"
         case .holdEnded:
             switch text("how") {
             case "allowed-by-you": return "A held request went on: you allowed it"
@@ -240,7 +287,7 @@ enum RecordLineWords {
 
     /// What Ravine's kernel in the computer, and the programs' own model requests, say. These are
     /// reports: whoever shows them says so.
-    private static func reported(_ line: RecordLine) -> String? {
+    private static func reported(_ line: RecordLine) -> RecordPhrase? {
         guard case .other(let kind) = line.kind else { return nil }
         let f = line.fields
         let op = f["op"]?.stringValue ?? ""
@@ -251,7 +298,7 @@ enum RecordLineWords {
             case "exec":
                 guard case .array(let argv)? = f["argv"] else { return nil }
                 let words = argv.compactMap(\.stringValue).filter { !$0.isEmpty }
-                return words.isEmpty ? nil : "ran \(words.joined(separator: " "))"
+                return words.isEmpty ? nil : "ran \(name: words.joined(separator: " "))"
             case "fork": return "\(process) started"
             case "exit": return "\(process) ended" + (f["exit_code"]?.whole.map { " with \($0)" } ?? "")
             case "ptrace", "memwrite": return "\(process) touched another process"
@@ -260,10 +307,10 @@ enum RecordLineWords {
         case "file":
             let name = f["name"]?.stringValue ?? f["ino"]?.whole.map { "file \($0)" }
             guard let name, !op.isEmpty else { return nil }
-            return "\(plain(op)) " + (f["old_name"]?.stringValue.map { "\($0) → " } ?? "") + name
+            return "\(plain(op)) " + (f["old_name"]?.stringValue.map { "\(name: $0) → " } ?? "") + "\(name: name)"
         case "connection":
             guard let dst = f["dst"]?.stringValue, let port = f["dport"]?.whole else { return nil }
-            return "\(op == "connect" ? "connected to" : "sent to") \(dst):\(port)"
+            return "\(op == "connect" ? "connected to" : "sent to") \(name: "\(dst):\(port)")"
         case "program_account":
             guard let fact = f["fact"]?.stringValue else { return nil }
             return ModelFactWords.text(fact.hasPrefix("program.") ? String(fact.dropFirst("program.".count)) : fact)
@@ -272,34 +319,36 @@ enum RecordLineWords {
     }
 }
 
-/// One fact the boundary read of a model call (`engine/src/helper/decoders/facts.zig`), in words.
+/// One fact the boundary read of a model call (`engine/src/helper/decoders/facts.zig`), in words. A
+/// text of the program or the provider comes after what it is, so that none can pass for it.
 enum ModelFactWords {
-    static func text(_ fact: String) -> String {
-        if fact.hasPrefix("tool_call ") { return tool(fact) }
-        if fact.hasPrefix("tool_declared ") { return "offers \(tool(fact))" }
-        guard let equals = fact.firstIndex(of: "="), !fact[..<equals].contains(" ") else { return fact }
+    static func text(_ fact: String) -> RecordPhrase {
+        if fact.hasPrefix("tool_call ") || fact.hasPrefix("tool_declared ") { return tool(fact) }
+        guard let equals = fact.firstIndex(of: "="), !fact[..<equals].contains(" ") else { return "\(fact)" }
         let key = String(fact[..<equals])
         let value = TrafficFactParser.stringValue(prefix: "\(key)=", in: fact) ?? String(fact[fact.index(after: equals)...])
         switch key {
-        case "model_asked": return value
-        case "model_answered": return "\(value) answered"
-        case "failure": return "failed: \(value)"
+        case "model_asked": return "asks for \(name: value)"
+        case "model_answered": return "answered by \(name: value)"
+        case "failure": return "failed: \(name: value)"
         case "reasoning_bytes": return "\(value) bytes of hidden reasoning"
         case _ where key.hasPrefix("tokens."): return "\(value) \(RecordLineWords.plain(String(key.dropFirst("tokens.".count)))) tokens"
-        default: return "\(RecordLineWords.plain(key)): \(value)"
+        default: return "\(RecordLineWords.plain(key)): \(name: value)"
         }
     }
 
-    /// `bash`, or `web_search, run by the provider`.
-    private static func tool(_ fact: String) -> String {
-        func field(_ key: String) -> String? {
-            TrafficFactParser.toolField(key, in: fact).flatMap { $0.isEmpty ? nil : $0 }
-        }
-        let name = field("name") ?? field("kind") ?? "a tool"
-        switch field("runs") {
-        case "provider": return "\(name), run by the provider"
-        case "unknown": return "\(name), of a kind Ravine does not know"
-        default: return name
+    /// `calls bash`, `the provider runs web_search`, or `offers bash`.
+    private static func tool(_ fact: String) -> RecordPhrase {
+        let offered = fact.hasPrefix("tool_declared ")
+        let name = TrafficFactParser.toolField("name", in: fact)
+        let named: RecordPhrase? = [name, name == nil ? nil : TrafficFactParser.toolField("kind", in: fact)]
+            .compactMap { $0 }.first { !$0.isEmpty }.map { "\(name: $0)" }
+        let unnamed: RecordPhrase = name == nil ? "a tool whose name can be read two ways" : "a tool"
+        let what: RecordPhrase = fact.hasSuffix(" cut=true") ? "a tool, its name cut: \(named ?? "")" : named ?? unnamed
+        switch TrafficFactParser.toolField("runs", in: fact) {
+        case "provider": return offered ? "offers a tool the provider runs: \(what)" : "the provider runs \(what)"
+        case "unknown": return "\(offered ? "offers" : "calls") a tool of a kind Ravine does not know: \(what)"
+        default: return "\(offered ? "offers" : "calls") \(what)"
         }
     }
 }
