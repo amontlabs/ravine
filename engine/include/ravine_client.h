@@ -606,9 +606,11 @@ RavineStatus ravine_cli_link_remove(RavineStr app_ravine_path, RavineStr path_en
  * {"v":9,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"...","cert_signed":bool}.
  * AliasCollision and UserConfigUnsafe are reported with ok=false and never swallowed. */
 RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
-/* Removes kept SSH entries for host_name and rewrites `{data_dir}/ssh/remote.conf` for the remaining
- * hosts in hosts.json. On RAVINE_OK, out_json holds {"v":9,"ok":bool,"entries":N,"error":null|"<tag>",
- * "message":null|"..."}. */
+/* Removes kept SSH entries for host_name and rewrites `{data_dir}/ssh/remote.conf` for the hosts in
+ * hosts.json. Does nothing, and answers ok, when a host is registered under host_name: what is kept
+ * is that one's. Waits for the lock of hosts.json, as long as another process holds it, and keeps it
+ * to the end. On RAVINE_OK, out_json holds {"v":9,"ok":bool,"entries":N,"error":null|"<tag>",
+ * "message":null|"..."}; "error" is "write_failed" also when that lock could not be taken. */
 RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":9,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
