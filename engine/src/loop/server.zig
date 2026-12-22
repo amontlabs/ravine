@@ -796,7 +796,7 @@ pub const Engine = struct {
             .refuse => |code| return self.closeWith(c, code),
         };
         const msg: socket.Message = .{ .header = header, .body = buf[api.header_size..c.need] };
-        api.checkFrame(header, msg.body) catch |err| {
+        api.checkFrameSum(header, msg.body.len, io.crc32c.of(msg.body)) catch |err| {
             self.stats.add(.closed_bad_frames, 1);
             std.crypto.secureZero(u8, buf[0..c.in_len]);
             return switch (api.frameVerdict(err)) {
@@ -1021,7 +1021,7 @@ pub const Engine = struct {
             .extensions => {},
             .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels => return false,
         }
-        api.checkFrame(msg.header, msg.body) catch return false;
+        api.checkFrameSum(msg.header, msg.body.len, io.crc32c.of(msg.body)) catch return false;
         var req: api.Request = undefined;
         api.decodeAll(api.Request, msg.body, &req) catch return false;
         const call_value = switch (req.call) {

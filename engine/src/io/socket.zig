@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("engine").api;
 const sys = @import("sys.zig");
+const crc32c = @import("crc32c.zig");
 const c = std.c;
 
 pub const Fd = sys.Fd;
@@ -449,7 +450,7 @@ pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
         error.RecvFailed => return .bad,
     };
     if (n != body.len) return .bad;
-    api.checkFrame(header, body) catch |err| switch (api.frameVerdict(err)) {
+    api.checkFrameSum(header, body.len, crc32c.of(body)) catch |err| switch (api.frameVerdict(err)) {
         .close => return .bad,
         .refuse => |code| return .{ .refuse = code },
     };
@@ -525,7 +526,7 @@ pub fn encodeRawVersioned(buf: *FrameBuf, version: u16, kind: api.Kind, session:
         .version = version,
         .kind = kind,
         .body_size = @intCast(body_len),
-        .body_crc = api.crc32c(body),
+        .body_crc = crc32c.of(body),
         .session = session,
         .number = number,
         .nonce = nonce.*,
