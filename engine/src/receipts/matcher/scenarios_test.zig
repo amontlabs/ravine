@@ -1952,6 +1952,33 @@ test "the last remover of a file is not known past a removal there was no room f
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(freed).?);
 }
 
+test "what was not decided at a restore does not hang on what there is no room for after it" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    const key: FileKey = .{ .dev = root_dev, .ino = 40, .gen = 1 };
+    // A file with no name is made, and what is said of that is taken.
+    try m.report(.{ .count = 0, .n = 0, .pser = 100, .body = .{ .name = .{ .op = .tmpfile, .file = key, .tid = 20, .entry = try entry(500, "") } } });
+    try m.commit(0, 20, 1, 1, &.{.{ .op = .create, .file = key, .mode = 0o600 }});
+    try m.drained(0, 1);
+    try m.delivered(0, 20);
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .no_run }, m.ofFact(0).?);
+    var at = m.untaken();
+    while (m.next(&at)) |_| {}
+    m.took(at);
+    try m.letGo();
+    // Its inode is freed just before a restore, and the restored computer changes more than there is
+    // room for.
+    try m.commit(0, 21, 1, 2, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+    try m.delivered(0, 21);
+    const c = try m.restore(.{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 10, .boundary = 0 }, 1, 21);
+    for (0..12) |i| try m.fact(c, 11, 3 + i, &.{ .op = .change, .file = .{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 });
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .no_run }, m.ofFact(1).?);
+}
+
 test "a raw write whose fact there was no room for does not account for the next write of its block" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
     const m = try testing.allocator.create(M);

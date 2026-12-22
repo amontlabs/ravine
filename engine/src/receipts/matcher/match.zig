@@ -1610,9 +1610,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (info.delivered < disk_head) return error.DiskNotDelivered;
             self.unsettled = true;
             if (planted == .one_count_across_restore) return self.current;
-            // Which files the disk source forgot is known of the open count alone: what can be decided
-            // with it is, and with the ring drained and the disk delivered that is all of it.
-            if (self.forgotten[self.current].blocks) _ = try self.decide();
+            // What the new count brings can empty the table of files, and which of them the disk source
+            // forgot is kept for the open count alone: all that waits is decided first. It can be, with the
+            // ring drained and the disk delivered.
+            _ = try self.decide();
             self.current = try self.counts.open(to.count, to.kernel, to.commit);
             self.settled[self.current] = to.commit;
             if (!self.procs.restored(&self.counts, self.current)) try self.counts.lost(self.current, .lifecycle, to.kernel, 1);

@@ -460,8 +460,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         const is_tight = size.reports < roomy.reports;
 
         m: *M,
-        /// A twin fed every input of `m` that decides only once the faults stop: an opinion,
-        /// of a fact or of a report, never depends on when `decide` runs.
+        /// A twin fed every input of `m` that decides only once the faults stop, and where a restore
+        /// does: an opinion, of a fact or of a report, never depends on when `decide` runs.
         once: *Once,
         opts: Options,
         up: bool = true,
