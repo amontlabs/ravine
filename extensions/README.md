@@ -190,7 +190,8 @@ A rule written in a manifest:
 
 Ravine reads a manifest whole or refuses it whole, and names the reason and where, such as
 `presets.hosts[2]`. The app refuses exactly what the engine refuses, for the same reason and at
-the same place. Ravine refuses a manifest that:
+the same place. `ravine extensions import` and the app also say the line and what is wrong there.
+Ravine refuses a manifest that:
 
 - is larger than 64 KiB, or is not strict JSON in UTF-8, in its panels too: a trailing comma, an
   escape JSON does not have, half of a surrogate pair, a number such as `01` or `1.`, a byte
@@ -220,10 +221,20 @@ the same place. Ravine refuses a manifest that:
 - puts a secret anywhere but the boundary's places: `header:<name>`, `authorization:<scheme>`,
   `query:<name>`, `cookie:<name>`, `basic-password` or `path-segment`;
 - gives a rule an action other than `allow`, `hold` or `deny`, or an `ask` where it does not hold;
+- asks a question that holds a double quote or a backslash, or names a tool's kind longer than 64
+  characters;
 - points a decoder or panel at anything but a plain file name beside it, so neither `..` nor `/`;
 - goes over a limit: 32 hosts, 8 secret templates, 8 services, 64 rules, 16 decoders, 16 panels,
   8 values of a field, a panel nesting 8 levels deep, the manifest 12 levels deep, or 4096 values;
 - takes the id of an extension Ravine ships.
+
+An import sends the engine the manifest alone. Before that, `ravine extensions import` and the app
+check the reading maps and the panels the manifest names, in the folder it is in, and the panels
+written in it. When Ravine would refuse one, or when a map or a panel file is a link, nothing is
+imported, and you are told the file, the line when it is known, and what is wrong. A file that is
+not there is passed over. The engine does not make this check itself, so a manifest that reaches it
+another way, such as through `ravine extensions import -`, which reads no file, is taken without its
+files being read.
 
 ## Importing and enabling
 
