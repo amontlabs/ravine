@@ -109,7 +109,7 @@ import Testing
     static let boundaryKinds = [
         "request_refused", "foreign_credential", "secret_swapped", "placeholder_seen", "request", "reply_refused",
         "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket",
-        "held", "hold_ended", "yes_spent", "host_reconnected", "network",
+        "held", "hold_ended", "yes_spent", "yes_not_kept", "host_reconnected", "host_not_reached", "network",
         "service", "service_call", "header_set", "header_removed",
     ]
 

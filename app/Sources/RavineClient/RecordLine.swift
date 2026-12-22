@@ -142,6 +142,10 @@ public enum RecordLineKind: Hashable, Sendable {
     case yesSpent
     /// A host the boundary connected to again for a request it let through.
     case hostReconnected
+    /// A host the boundary could not reach for a request it let through, and why.
+    case hostNotReached
+    /// A yes of yours the boundary had no room to keep: not used, the same request takes it again.
+    case yesNotKept
     /// A host the boundary reached, as records of the first version name it.
     case network
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -166,7 +170,7 @@ public enum RecordLineKind: Hashable, Sendable {
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
         .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-        .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved,
+        .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved,
     ]
 
     private static let namedByRaw: [String: RecordLineKind] = Dictionary(uniqueKeysWithValues: named.map { ($0.rawValue, $0) })
@@ -197,6 +201,7 @@ public enum RecordLineKind: Hashable, Sendable {
         case .secretRemoved: "secret_removed"; case .reply: "reply"; case .replyRewritten: "reply_rewritten"
         case .websocket: "websocket"; case .held: "held"; case .holdEnded: "hold_ended"
         case .yesSpent: "yes_spent"; case .hostReconnected: "host_reconnected"; case .network: "network"
+        case .yesNotKept: "yes_not_kept"; case .hostNotReached: "host_not_reached"
         case .service: "service"; case .serviceCall: "service_call"
         case .headerSet: "header_set"; case .headerRemoved: "header_removed"
         case .other(let s): s
