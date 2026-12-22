@@ -94,7 +94,7 @@ export const SCOPES = Object.freeze({
     toolchain: () => ['platform'],
   },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },

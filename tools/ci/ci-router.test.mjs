@@ -950,3 +950,9 @@ test('CLI writes GITHUB_OUTPUT cleanly, supports --force-all and --json, and rej
     assert.equal(badFlag.status, 2);
   });
 });
+
+test('the scheduled and forced runs of CI rerun every check, taking no earlier verdict', () => {
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const env = workflow.slice(workflow.indexOf('\nenv:\n'), workflow.indexOf('\nconcurrency:'));
+  assert.match(env, /^ {2}RAVINE_NO_CACHE: \$\{\{ \(github\.event_name == 'schedule' \|\| inputs\.force_all == true\) && '1' \|\| '0' \}\}$/m);
+});
