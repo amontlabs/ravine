@@ -1034,7 +1034,7 @@ pub const Resolver = struct {
 /// IPv4 then IPv6, and returns the first address a connection may reach. A name written as an
 /// address, a name inside and a reverse name are never asked. Nothing is remembered: what a
 /// computer may connect to is only what Ravine answered it (`ResolvedCache`). `no_answer` when the
-/// resolver could not be reached, apart from a name that has no address.
+/// resolver could not be reached or answered with an error, apart from a name that has no address.
 pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
     var refused = false;
@@ -1062,6 +1062,8 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
             return .{ .found = a };
         }
         if (got.denied > 0) refused = true;
+        // An answer that is an error says nothing of the name.
+        if (got.rcode != rcode_noerror and got.rcode != rcode_nxdomain) failed = true;
     }
     if (refused) return .refused;
     if (failed) return .no_answer;
@@ -1542,6 +1544,12 @@ const MockUpstream = struct {
         var w: Writer = .{ .out = out };
         w.int16(q.id);
         const missing = std.mem.startsWith(u8, name, "missing.");
+        // A resolver that could not find out: it says so, with no record.
+        if (std.mem.startsWith(u8, name, "servfail.")) {
+            for ([_]u16{ flag_qr | flag_rd | flag_ra | rcode_servfail, 1, 0, 0, 0 }) |v| w.int16(v);
+            w.bytes(q.question);
+            return out[0..w.n];
+        }
         w.int16(flag_qr | flag_rd | flag_ra | @as(u16, if (missing) rcode_nxdomain else 0));
         w.int16(1);
         const counts_at = w.n;
@@ -2381,6 +2389,14 @@ test "the boundary's own lookup with no resolver to answer is told apart from a 
         .no_answer => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "the boundary's own lookup the resolver could not answer is not a name with no address" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    try testing.expect(resolveHost(mock.upstream(), "servfail.example.com", 443) == .no_answer);
+    try testing.expect(resolveHost(mock.upstream(), "missing.example.com", 443) == .not_found);
 }
 
 test "an answer over TCP that says it is cut is refused, and none of its addresses remembered" {
