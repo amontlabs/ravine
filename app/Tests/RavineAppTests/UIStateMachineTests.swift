@@ -741,6 +741,30 @@ struct QuitStopCoordinatorTests {
         await h.stop()
     }
 
+    /// A computer another client holds as the app asks it to stop, and lets go of as it was: the stop
+    /// is asked again at the engine's next state, though the computer looks the same in it.
+    @Test func aComputerHeldElsewhereForAMomentIsStoppedOnceItIsFree() async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        let shown = h.store.projection?.computer(main)
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.autoFinish = false
+        let ravine = try h.engine.connect()
+        _ = try ravine.checkpointsCreate(computer: main, label: nil)
+        let quitting = Task {
+            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(3), pollInterval: .milliseconds(2))
+        }
+        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
+        h.engine.finishAll(outcome: .failed(.driverFailed))
+        #expect(h.engine.currentProjection.computer(main) == shown)
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.holdFollow = false }
+        #expect(await quitting.value == .allStopped)
+        ravine.close()
+        await h.stop()
+    }
+
     @Test func surfacesStopFailureInsteadOfSilentlyQuitting() async throws {
         let h = Harness()
         try await h.start()

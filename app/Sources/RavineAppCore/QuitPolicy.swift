@@ -326,10 +326,10 @@ public enum QuitStopCoordinator {
         }
         let initialHistory = initialProjection.history
         let deadline = ContinuousClock.now + timeout
-        var tracked: [UInt64: (row: ComputerRow, actionId: ActionID)] = [:]
-        // Computers another client moved before the app heard of it, as shown when asked to stop: they
-        // are asked again only once the state shows how they stand.
-        var movedElsewhere: [UInt64: ComputerRow] = [:]
+        var tracked: [UInt64: (row: ComputerRow, actionId: ActionID, askedAt: UInt64)] = [:]
+        // Computers another client held or moved before the app heard of it, with the state of the
+        // engine they were asked to stop at: they are asked again at any newer one that shows them free.
+        var movedElsewhere: [UInt64: UInt64] = [:]
 
         while true {
             if Task.isCancelled { return .cancelled }
@@ -349,7 +349,7 @@ public enum QuitStopCoordinator {
                         tracked.removeValue(forKey: computerId)
                     case .refused(let error) where Self.isOfAnEarlierState(error):
                         tracked.removeValue(forKey: computerId)
-                        movedElsewhere[computerId] = entry.row
+                        movedElsewhere[computerId] = entry.askedAt
                     case .refused, .failed, .unknown:
                         let detail = ended.end.text ?? "The stop did not finish."
                         return .failed("Could not stop \(entry.row.name): \(detail)")
@@ -369,12 +369,13 @@ public enum QuitStopCoordinator {
             }
 
             for computer in summary.stoppable
-            where tracked[computer.id] == nil && !store.computerIsHeld(computer.id) && movedElsewhere[computer.id] != computer {
+            where tracked[computer.id] == nil && !store.computerIsHeld(computer.id)
+                && movedElsewhere[computer.id].map({ projection.seq > $0 }) != false {
                 switch store.submit(.stop(computer: computer.id), history: projection.history) {
                 case .started(let actionId):
-                    tracked[computer.id] = (computer, actionId)
+                    tracked[computer.id] = (computer, actionId, projection.seq)
                 case .notStarted(.alreadyUnderWay(let existingId)):
-                    tracked[computer.id] = (computer, existingId)
+                    tracked[computer.id] = (computer, existingId, projection.seq)
                 case .notStarted(.notConnected):
                     return .failed("Lost connection to Ravine's engine.")
                 case .notStarted(.otherHistory):
