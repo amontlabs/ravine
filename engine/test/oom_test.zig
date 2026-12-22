@@ -599,15 +599,18 @@ fn runCommand(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Wri
 }
 
 /// Each line of `text` is one JSON object with its version: the record's own for a line of the
-/// record, the form's for any other.
+/// record, the form's for any other; and there is one at least.
 fn expectWholeLines(text: []const u8, version: u16) !void {
     var it = std.mem.splitScalar(u8, text, '\n');
+    var seen: usize = 0;
     while (it.next()) |line| {
         if (line.len == 0) continue;
+        seen += 1;
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
         defer parsed.deinit();
         try testing.expectEqual(@as(i64, version), parsed.value.object.get("v").?.integer);
     }
+    try testing.expect(seen > 0);
 }
 
 test "the command against a live engine, every allocation failed, then carrying on" {
@@ -653,6 +656,11 @@ test "the command against a live engine, every allocation failed, then carrying 
         .{ .args = &.{ "panels", "list", "--json" }, .json = api.version },
         .{ .args = &.{ "panels", "show", "1", "anthropic", "anthropic-traffic" } },
         .{ .args = &.{ "panels", "show", "1", "anthropic", "anthropic-traffic", "--json" }, .json = api.version },
+        .{ .args = &.{ "extensions", "list" } },
+        .{ .args = &.{ "extensions", "list", "--json" }, .json = api.version },
+        .{ .args = &.{ "extensions", "inspect", "anthropic", "--computer", "1" } },
+        .{ .args = &.{ "extensions", "inspect", "anthropic", "--json" }, .json = api.version },
+        .{ .args = &.{ "ports", "list", "1" } },
         .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
         .{ .args = &.{ "network", "read_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
     };
