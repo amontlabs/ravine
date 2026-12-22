@@ -546,6 +546,11 @@ pub const Shared = struct {
 
     pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
 
+    /// The number of the last connection begun; 0 before the first.
+    pub fn lastNumber(self: *const Shared) u64 {
+        return self.next_id.load(.monotonic) - 1;
+    }
+
     /// Takes `cfg`, the first policy, over. Its roots and its TLS settings are the boundary's
     /// for as long as it runs; a newer policy changes what is allowed and the secrets, not them.
     pub fn init(gpa: std.mem.Allocator, cfg: config.Config, record: *rec.Record, authority_seed: [32]u8) InitError!*Shared {

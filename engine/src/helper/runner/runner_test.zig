@@ -2502,6 +2502,42 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     try run.stop();
 }
 
+/// A report lost before a checkpoint puts in doubt the connection that began before it, and not one
+/// that began after it.
+fn caseConnectionAfterCheckpoint(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const before = shared.next_id.fetchAdd(1, .monotonic);
+    rings.drops = 1;
+    rings.write(61, 0x99, 1);
+    run.r.bridge_mutex.lock();
+    run.r.region = rings.buf;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    for ([_]u64{ before, shared.next_id.fetchAdd(1, .monotonic) }) |id| {
+        var buf: [256]u8 = undefined;
+        hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":{d},\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20,\"isn\":{d}}}\n", .{ id, 70 + id }));
+    }
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "gap", "no_report" }, 0..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 1, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
+    try run.stop();
+}
+
 /// Data written in place after the last commit, which none follows, still has its opinion once the
 /// computer stopped.
 fn caseLastWriteInPlace(slot: usize) !void {
@@ -3094,6 +3130,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseConnectionReadsItsReport,
         caseLastWriteInPlace,
         caseLossBeforeCheckpoint,
+        caseConnectionAfterCheckpoint,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,

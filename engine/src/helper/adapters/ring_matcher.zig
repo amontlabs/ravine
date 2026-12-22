@@ -718,16 +718,17 @@ pub const Bridge = struct {
 
     /// A checkpoint was taken: its moment is now, with the rings and the disk read up to it. The
     /// journal can have a transaction committing and another running past the last one applied,
-    /// both begun before it, and the boundary's connections say when they ended, not when they
-    /// began: a fact is said to come after the moment only when it surely does.
-    pub fn checkpoint(self: *Bridge) void {
+    /// both begun before it: a fact is said to come after the moment only when it surely does.
+    /// `connections` is the number of the last connection the boundary began, read once the rings
+    /// were: a line says it when the connection ends.
+    pub fn checkpoint(self: *Bridge, connections: u64) void {
         const begun: Tid = if (self.last_commit) |t| t +| 2 else std.math.maxInt(Tid);
         self.m.checkpoint(.{
             .count = self.count,
             .kernel = self.next,
             .kernel_at_line = self.next,
             .commit = begun,
-            .boundary = std.math.maxInt(u64),
+            .boundary = connections,
         }) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };

@@ -1652,7 +1652,8 @@ pub const Runner = struct {
         r.bridge_mutex.lock();
         defer r.letBridgeGo();
         r.bridge.flushFacts();
-        r.bridge.checkpoint();
+        // With no boundary to ask, no connection is known to begin after this.
+        r.bridge.checkpoint(if (r.net.shared) |s| s.lastNumber() else std.math.maxInt(u64));
         return .ok;
     }
 
