@@ -207,63 +207,103 @@ fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
 /// A mount, as a line of `/proc/self/mountinfo` says it.
 const Mount = struct { point: Text, type_name: Text, source: Text };
 
-/// The mount the line `line` says, or null when it does not hold `path`. A line reads
-/// `id parent major:minor root point options [tags...] - type source options`; it is `NotAMount`
-/// when a word up to the last options is missing.
-fn mountHolding(line: []const u8, path: []const u8) error{ NotAMount, TooLong }!?Mount {
-    var fields = std.mem.tokenizeScalar(u8, line, ' ');
-    for (0..4) |_| _ = fields.next() orelse return error.NotAMount;
-    const point_text = fields.next() orelse return error.NotAMount;
-    // Past the tags, whose number varies, to the dash that ends them.
-    while (fields.next()) |field| {
-        if (std.mem.eql(u8, field, "-")) break;
-    } else return error.NotAMount;
-    const type_name = fields.next() orelse return error.NotAMount;
-    const source = fields.next() orelse return error.NotAMount;
-    if (fields.rest().len == 0) return error.NotAMount;
-    // A point longer than any path holds none.
-    const point = unescape(point_text) orelse return null;
-    if (!holds(point.slice(), path)) return null;
-    return .{
-        .point = point,
-        .type_name = Text.of(type_name) orelse return error.TooLong,
-        .source = Text.of(source) orelse return error.TooLong,
+/// The first `max` bytes of a word, and how long the word was.
+fn Word(comptime max: usize) type {
+    return struct {
+        buf: [max]u8 = undefined,
+        len: usize = 0,
+
+        fn add(self: *@This(), byte: u8) void {
+            if (self.len < max) self.buf[self.len] = byte;
+            self.len += 1;
+        }
+
+        /// The word, or null when it was longer than what is kept.
+        fn whole(self: *const @This()) ?[]const u8 {
+            return if (self.len <= max) self.buf[0..self.len] else null;
+        }
     };
 }
+
+/// A line of `/proc/self/mountinfo`, read a byte at a time: `id parent major:minor root point
+/// options [tags...] - type source options`, one space between two words. Its root, its tags and
+/// its last options have no limit, and a source may have no byte.
+const MountLine = struct {
+    at: enum { id, parent, device, root, point, options, tag, type_name, source, last_options } = .id,
+    /// Each byte of a path may be written as four.
+    point: Word(4 * text_max) = .{},
+    tag: Word(1) = .{},
+    type_name: Word(text_max) = .{},
+    source: Word(text_max) = .{},
+
+    fn add(self: *MountLine, byte: u8) void {
+        if (byte == ' ') {
+            self.at = switch (self.at) {
+                .id => .parent,
+                .parent => .device,
+                .device => .root,
+                .root => .point,
+                .point => .options,
+                .options => .tag,
+                // A dash alone ends the tags, whose number varies.
+                .tag => if (std.mem.eql(u8, self.tag.whole() orelse "", "-")) .type_name else .tag,
+                .type_name => .source,
+                .source, .last_options => .last_options,
+            };
+            self.tag = .{};
+            return;
+        }
+        switch (self.at) {
+            .point => self.point.add(byte),
+            .tag => self.tag.add(byte),
+            .type_name => self.type_name.add(byte),
+            .source => self.source.add(byte),
+            .id, .parent, .device, .root, .options, .last_options => {},
+        }
+    }
+
+    /// The mount this whole line says when it holds `path`; null when it does not, and when a word
+    /// is missing.
+    fn holding(self: *const MountLine, path: []const u8) ?Found {
+        if (self.at != .last_options) return null;
+        // A point longer than any path holds none.
+        const point = unescape(self.point.whole() orelse return null) orelse return null;
+        if (!holds(point.slice(), path)) return null;
+        var found: Found = .{ .depth = point.len, .mount = null };
+        const type_name = Text.of(self.type_name.whole() orelse return found) orelse return found;
+        const source = Text.of(self.source.whole() orelse return found) orelse return found;
+        found.mount = .{ .point = point, .type_name = type_name, .source = source };
+        return found;
+    }
+};
+
+/// A mount that holds a path, its point `depth` bytes long. `mount` is null when its type or its
+/// source is too long to keep.
+const Found = struct { depth: usize, mount: ?Mount };
 
 /// The mount that holds `path`, which has every link resolved, among the lines of
 /// `/proc/self/mountinfo` read from `fd`: the one whose mount point is the longest start of the
 /// path, and of two on one point the later, which covers the earlier. Null when none does, and
-/// when a line does not read far enough to be told from it: never an outer mount in its place.
+/// when that one is too long to keep: never an outer mount in its place.
 fn mountOf(fd: sys.Fd, path: []const u8) ?Mount {
-    var best: ?Mount = null;
-    // The options that end a line have no limit (an overlay names each of its layers): of a line
-    // longer than the buffer, its start says the mount and the rest is passed over.
-    var buf: [16 * 1024]u8 = undefined;
-    var len: usize = 0;
-    var passing_over = false;
+    var best: ?Found = null;
+    var line: MountLine = .{};
+    var buf: [4096]u8 = undefined;
     while (true) {
-        const got = sys.readSome(fd, buf[len..]) catch return null;
-        if (got == 0) return best;
-        len += got;
-        var at: usize = 0;
-        while (at < len) {
-            const end = std.mem.indexOfScalarPos(u8, buf[0..len], at, '\n');
-            const cut = end == null and at == 0 and len == buf.len;
-            if (end == null and !cut) break;
-            const line = buf[at .. end orelse len];
-            at += line.len + @intFromBool(end != null);
-            defer passing_over = cut;
-            if (passing_over) continue;
-            const mount = mountHolding(line, path) catch |err| switch (err) {
-                error.NotAMount => if (cut) return null else continue,
-                error.TooLong => return null,
-            } orelse continue;
-            if (best == null or mount.point.len >= best.?.point.len) best = mount;
+        const got = sys.readSome(fd, &buf) catch return null;
+        if (got == 0) break;
+        for (buf[0..got]) |byte| {
+            if (byte != '\n') {
+                line.add(byte);
+                continue;
+            }
+            if (line.holding(path)) |found| {
+                if (best == null or found.depth >= best.?.depth) best = found;
+            }
+            line = .{};
         }
-        std.mem.copyForwards(u8, &buf, buf[at..len]);
-        len -= at;
     }
+    return (best orelse return null).mount;
 }
 
 /// Whether the directory `point` is `path` or holds it.
@@ -602,6 +642,14 @@ fn mountIn(parts: []const []const u8, path: []const u8) !?Mount {
     return mountOf(pipe_fds[0], path);
 }
 
+/// The table of `parts` says that `path` is on the mount at `point`, a `type_name` of `source`.
+fn expectMount(parts: []const []const u8, path: []const u8, point: []const u8, type_name: []const u8, source: []const u8) !void {
+    const found = (try mountIn(parts, path)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(point, found.point.slice());
+    try testing.expectEqualStrings(type_name, found.type_name.slice());
+    try testing.expectEqualStrings(source, found.source.slice());
+}
+
 test "the mount that holds a path is the deepest one, the later of two on one point, with its spaces read back" {
     const table =
         "25 30 0:23 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n" ++
@@ -617,19 +665,15 @@ test "the mount that holds a path is the deepest one, the later of two on one po
     try testing.expectEqualStrings("xfs", store.type_name.slice());
     try testing.expectEqualStrings("/dev/loop7", store.source.slice());
     try testing.expectEqualStrings("loop7", loopName(store.source.slice()).?);
-    for ([_][3][]const u8{
+    for ([_][4][]const u8{
         // The directory itself, and one whose name only starts alike.
-        .{ "/home/u/.local/share/ravine", "/home/u/.local/share/ravine", "/dev/loop7" },
-        .{ "/home/u/.local/share/ravine-old", "/", "/dev/sda6" },
-        .{ "/home/u", "/", "/dev/sda6" },
-        .{ "/tmp/x", "/tmp", "tmpfs" },
-        .{ "/mnt/my disk/data", "/mnt/my disk", "/dev/sdb1" },
-        .{ "/mnt/over/a", "/mnt/over", "/dev/sdd1" },
-    }) |want| {
-        const found = (try mountIn(&.{table}, want[0])).?;
-        try testing.expectEqualStrings(want[1], found.point.slice());
-        try testing.expectEqualStrings(want[2], found.source.slice());
-    }
+        .{ "/home/u/.local/share/ravine", "/home/u/.local/share/ravine", "xfs", "/dev/loop7" },
+        .{ "/home/u/.local/share/ravine-old", "/", "ext4", "/dev/sda6" },
+        .{ "/home/u", "/", "ext4", "/dev/sda6" },
+        .{ "/tmp/x", "/tmp", "tmpfs", "tmpfs" },
+        .{ "/mnt/my disk/data", "/mnt/my disk", "btrfs", "/dev/sdb1" },
+        .{ "/mnt/over/a", "/mnt/over", "xfs", "/dev/sdd1" },
+    }) |want| try expectMount(&.{table}, want[0], want[1], want[2], want[3]);
     try testing.expect(try mountIn(&.{}, "/home") == null);
     try testing.expect(try mountIn(&.{table}, "relative") == null);
     for ([_][]const u8{ "/dev/sda6", "/dev/loop", "/dev/loop7p1", "/dev/looper", "loop7", "tmpfs" }) |source| {
@@ -727,18 +771,47 @@ test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a s
 test "a table of any length, and a line of any length, is read to its end: never an outer mount in place of the one that holds the path" {
     const root = "30 1 8:6 / / rw - ext4 /dev/sda6 rw\n";
     const others: [600][]const u8 = @splat("30 1 8:6 / /mnt/other rw - ext4 /dev/sda6 rw\n");
-    const store = (try mountIn(&(.{root} ++ others ++ .{"98 30 7:7 / /home/u/ravine rw - xfs /dev/loop7 rw\n"}), "/home/u/ravine/data")).?;
-    try testing.expectEqualStrings("/home/u/ravine", store.point.slice());
-    try testing.expectEqualStrings("/dev/loop7", store.source.slice());
+    try expectMount(&(.{root} ++ others ++ .{"98 30 7:7 / /home/u/ravine rw - xfs /dev/loop7 rw\n"}), "/home/u/ravine/data", "/home/u/ravine", "xfs", "/dev/loop7");
 
-    // An overlay of many layers: its options do not fit the buffer, and the line after it reads.
+    // An overlay of many layers: the line after its long options reads too.
     const layers: [2000][]const u8 = @splat("/var/lib/layer:");
     const overlay = .{ root, "31 30 0:70 / /srv/box rw - overlay overlay rw,lowerdir=" } ++ layers ++ .{"/end\n32 30 0:71 / /srv/t rw - tmpfs tmpfs rw\n"};
-    try testing.expectEqualStrings("overlay", (try mountIn(&overlay, "/srv/box/data")).?.type_name.slice());
-    try testing.expectEqualStrings("tmpfs", (try mountIn(&overlay, "/srv/t/data")).?.type_name.slice());
+    try expectMount(&overlay, "/srv/box/data", "/srv/box", "overlay", "overlay");
+    try expectMount(&overlay, "/srv/t/data", "/srv/t", "tmpfs", "tmpfs");
 
-    // A source too long to keep, and a line whose start does not say its mount.
+    // A directory with a long name of spaces bound elsewhere, and a mount of many tags.
+    const long_root: [6000][]const u8 = @splat("\\040");
+    const tags: [2000][]const u8 = @splat(" shared:1234");
+    const bound = .{"31 30 8:6 /"} ++ long_root ++ .{" /mnt/bound rw - ext4 /dev/sdb1 rw\n"};
+    const tagged = .{"32 30 8:7 / /mnt/tagged rw"} ++ tags ++ .{" - btrfs /dev/sdc1 rw\n"};
+    for ([_][]const []const u8{ &(.{root} ++ bound ++ tagged), &(bound ++ tagged ++ .{root}) }) |table| {
+        try expectMount(table, "/home/u", "/", "ext4", "/dev/sda6");
+        try expectMount(table, "/mnt/bound/a", "/mnt/bound", "ext4", "/dev/sdb1");
+        try expectMount(table, "/mnt/tagged/a", "/mnt/tagged", "btrfs", "/dev/sdc1");
+    }
+}
+
+test "a mount whose source does not read is no answer for what it holds, and hides no mount below it" {
     const long: [text_max + 1]u8 = @splat('s');
-    try testing.expect(try mountIn(&.{ root, "31 30 0:70 / /srv/box rw - fuse ", &long, " rw\n" }, "/srv/box") == null);
-    try testing.expect(try mountIn(&(.{ root, "31 30 0:70 " } ++ layers ++ .{" /srv/box rw - ext4 /dev/sdb rw\n"}), "/srv/box") == null);
+    const fuse_root = "30 1 0:50 / / rw - fuse.box " ++ long ++ " rw\n";
+    const store = "31 30 7:7 / /srv/ravine rw - xfs /dev/loop7 rw\n";
+    const empty = "32 31 0:71 / /srv/ravine/tmp rw - tmpfs  rw,size=4k\n";
+    for ([_][]const []const u8{ &.{ fuse_root, store, empty }, &.{ empty, store, fuse_root } }) |table| {
+        try expectMount(table, "/srv/ravine/data", "/srv/ravine", "xfs", "/dev/loop7");
+        // A source of no byte is read as it is, not as the options after it.
+        try expectMount(table, "/srv/ravine/tmp/a", "/srv/ravine/tmp", "tmpfs", "");
+        try testing.expect(try mountIn(table, "/srv") == null);
+    }
+
+    // Below a mount that reads, it is no answer either, never that of the outer mount.
+    const root = "30 1 8:6 / / rw - ext4 /dev/sda6 rw\n";
+    const box = "31 30 0:50 / /srv/box rw - fuse.box " ++ long ++ " rw\n";
+    for ([_][]const []const u8{ &.{ root, box }, &.{ box, root } }) |table| {
+        try testing.expect(try mountIn(table, "/srv/box/a") == null);
+        try expectMount(table, "/srv/boxes", "/", "ext4", "/dev/sda6");
+    }
+    // Of two on one point, the later covers the earlier, whether that one reads or not.
+    const over = "32 31 7:7 / /srv/box rw - xfs /dev/loop7 rw\n";
+    try expectMount(&.{ root, box, over }, "/srv/box/a", "/srv/box", "xfs", "/dev/loop7");
+    try testing.expect(try mountIn(&.{ root, over, box }, "/srv/box/a") == null);
 }
