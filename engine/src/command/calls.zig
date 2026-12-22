@@ -925,7 +925,14 @@ fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure
         },
         .computers, .network, .checkpoints, .links, .ports, .extensions => null,
     };
-    if (name == null and attach == null) return plain;
+    const rule: ?*const api.RuleAdd = switch (c.*) {
+        .network => |*cc| switch (cc.*) {
+            .add_rule => |*x| x,
+            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .remove_rule, .ask_unlisted, .answer_ask, .dismiss_ask, .grant_service, .revoke_service => null,
+        },
+        .computers, .secrets, .checkpoints, .links, .ports, .extensions => null,
+    };
+    if (name == null and attach == null and rule == null) return plain;
     // The engine refused the call, whatever becomes of the look at its state.
     const reads = s.reads() catch return plain;
     const view = switch (reads.snapshot() catch return plain) {
@@ -934,7 +941,10 @@ fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure
     };
     defer s.world.gpa.destroy(view);
     if (name) |n| for (view.computers.constSlice()) |*row| {
-        if (row.name.eql(n)) return .{ .in_the_way = .{ .name = .{ .computer = row.id, .state = row.state, .name = row.name } } };
+        if (row.name.eql(n)) return nameTaken(row);
+    };
+    if (rule) |a| for (view.rules.constSlice()) |*row| {
+        if (row.computer == a.computer and row.rule.id.eql(&a.rule.id)) return .{ .in_the_way = .{ .rule = .{ .computer = row.computer, .id = row.rule.id } } };
     };
     if (attach) |a| {
         for (view.attachments.constSlice()) |*row| {
@@ -945,6 +955,11 @@ fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure
         }
     }
     return plain;
+}
+
+/// The refusal of a new computer of the name `row` has: a computer of the state, or of a list.
+fn nameTaken(row: anytype) Failure {
+    return .{ .in_the_way = .{ .name = .{ .computer = row.id, .state = row.state, .name = row.name } } };
 }
 
 /// The refusal the engine's validation gives `c` whatever its state, or null.
@@ -1919,7 +1934,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 
     // A name the engine would refuse is refused before the recipe is built, by the name the
     // engine gives it. It is asked with a read, which opens no session: a build may take long.
-    if (try computerNamed(s, &name)) |_| return .{ .refused = .invalid_input };
+    if (try computerNamed(s, &name)) |*row| return nameTaken(row);
 
     var ready = switch (try recipe.ready(world, s.data, recipe_name, s.json)) {
         .ready => |r| r,
@@ -1941,7 +1956,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const f = try s.follows();
     defer f.close();
     for (f.view().computers.constSlice()) |*row| {
-        if (row.name.eql(&name)) return .{ .refused = .invalid_input };
+        if (row.name.eql(&name)) return nameTaken(row);
     }
     var claim = switch (try ready.claim(world, s.data, name.slice())) {
         .laid => |c| c,
@@ -1955,7 +1970,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
         // The engine may have taken the setup: the computer of this name, if it holds one now,
         // is the one the stamp is for.
         if (computerNamed(s, &name) catch null) |made| {
-            claim.asked(@backingInt(made)) catch |e| switch (e) {
+            claim.asked(@backingInt(made.id)) catch |e| switch (e) {
                 error.IoFailed => {},
             };
             claim.leave();
@@ -2050,13 +2065,13 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 }
 
 /// The computer the engine holds under `name`, if it holds one.
-fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerId {
+fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerSummary {
     const list = switch (try readAnswer(try s.reads(), .computers_list, &{})) {
         .ok => |v| v,
         .refused => return error.ProtocolViolation,
     };
     for (list.rows.constSlice()) |*row| {
-        if (row.name.eql(name)) return row.id;
+        if (row.name.eql(name)) return row.*;
     }
     return null;
 }

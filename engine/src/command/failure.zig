@@ -298,6 +298,8 @@ pub const InTheWay = union(enum) {
     attached: api.AttachmentRow,
     /// Another secret is under the variable asked for on the computer.
     variable: api.AttachmentRow,
+    /// The computer has another rule of the id asked for.
+    rule: struct { computer: api.ComputerId, id: api.RuleId },
 
     pub fn write(self: *const InTheWay, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self.*) {
@@ -320,6 +322,11 @@ pub const InTheWay = union(enum) {
                 try printable.writeEscaped(w, a.env_var.slice());
                 try w.print(" on computer {d} already: give another variable, or detach that secret first.", .{@backingInt(a.computer)});
             },
+            .rule => |*r| {
+                try w.print("Computer {d} already has another rule of the id ", .{@backingInt(r.computer)});
+                try printable.writeEscaped(w, r.id.slice());
+                try w.writeAll(": give another id, or remove that rule first.");
+            },
         }
     }
 };
@@ -332,17 +339,19 @@ fn words(comptime own: std.enums.EnumFieldStruct(api.ErrorCode, ?[]const u8, @as
 }
 
 const no_such_checkpoint = "The computer has no checkpoint of this id. ravine checkpoints list prints those it has.";
-const name_taken = "A computer already has this name: give another.";
+const not_taken = "The engine does not take this call as it is. ";
 const might_show_a_secret = "The engine does not print this: it might show a secret's value.";
 
-/// What a code several calls share means for some of them, and what to do next: each is what the
-/// core refuses that call for. A secret's value is never repeated, nor which rule it breaks.
+/// What a code several calls share means for some of them, and what to do next: each is true of
+/// every cause the engine has to refuse that call with that code. A cause its state can show is
+/// `InTheWay`'s to name. The engine also refuses a text that holds a secret's value, which is
+/// never said nor hinted at: it would tell whoever asks that a guess is right.
 const own_words: std.EnumArray(table.Action, Words) = blk: {
     @setEvalBranchQuota(100_000);
     break :blk .initDefault(words(.{}), .{
         .network_answer_ask = words(.{
             .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks, and answer it with the line and the revision printed there.",
-            .invalid_input = "This answer adds a rule that would change nothing, since one of the computer's rules decides the request already: allow it once, or deny it.",
+            .invalid_input = "This answer adds a rule, and one of the computer's rules decides the request already: allow it once, or deny it.",
             .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks shows which.",
         }),
         .network_dismiss_ask = words(.{
@@ -355,24 +364,24 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
         .checkpoints_restore = words(.{ .unknown_checkpoint = no_such_checkpoint }),
         .checkpoints_fork = words(.{
             .unknown_checkpoint = no_such_checkpoint,
-            .invalid_input = name_taken,
+            .invalid_input = not_taken ++ "Check the name given.",
         }),
         .checkpoints_diff = words(.{
             .unknown_checkpoint = no_such_checkpoint,
             .not_allowed = might_show_a_secret,
         }),
-        .computers_setup = words(.{ .invalid_input = name_taken }),
+        .computers_setup = words(.{ .invalid_input = not_taken ++ "Check the name, and the paths of an import." }),
         .secrets_attach = words(.{
-            .invalid_input = "The secret is attached to this computer already, or another secret is under this variable there: detach that one first.",
+            .invalid_input = not_taken ++ "Check the variable given.",
         }),
         .secrets_detach = words(.{
             .invalid_input = "The secret is not attached to this computer.",
         }),
         .secrets_add = words(.{
-            .invalid_input = "A secret's value is one line of at least 8 bytes, and neither a name, a host nor a record of Ravine's holds it already: this one was not kept.",
+            .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of at least 8 bytes.",
         }),
         .network_add_rule = words(.{
-            .invalid_input = "The computer already has another rule of this id: give another id, or remove that rule first.",
+            .invalid_input = not_taken ++ "Check the id, the host and the values given.",
         }),
         .engine_stop = words(.{
             .operation_under_way = "An operation is under way: wait until it ends, or stop the engine anyway with --force.",

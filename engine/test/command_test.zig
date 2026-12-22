@@ -1231,7 +1231,62 @@ test "a refusal is said even when what is in the way of the call cannot be read"
     defer fake.stop();
     fake.answer_read = answerAside;
     fake.answerRequests(&.{.{ .reply = .{ .refused = .invalid_input } }});
-    try refusedSaying(tmp.path(), &.{ "computers", "setup", "api", "open" }, .invalid_input, "A computer already has this name", "protocol");
+    try refusedSaying(tmp.path(), &.{ "computers", "setup", "api", "open" }, .invalid_input, "The engine does not take this call as it is.", "protocol");
+}
+
+test "a cause of a refused input is named only when the engine's state shows it" {
+    var tmp = try support.TmpDir.make("cmd-cause-shown");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    // The second value could be a variable's name.
+    for ([_][2][]const u8{ .{ "hook", "t0b0abcdef123" }, .{ "var", "T0B0ABCDEF123" } }) |secret| {
+        const added = try runProgram(&.{ "--data", data, "secrets", "add", secret[0], "--host", "a.example.com", "--value-stdin" }, secret[1]);
+        defer added.deinit();
+        try added.expectCode(0);
+    }
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "checkpoints", "create", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try tmp.sub(&dir_buf, "t0b0abcdef123");
+    try sys.mkdirPrivate(dir);
+
+    // A text of each call holds a stored value, and nothing in the state is in its way: no name,
+    // id or variable is said to be taken, and nothing says that a value was met.
+    for ([_][]const []const u8{
+        &.{ "network", "add-rule", "api", "hook", "allow", "hooks.example.com", "--method", "POST", "--path", "/services/t0b0abcdef123" },
+        &.{ "computers", "setup", "t0b0abcdef123", "open" },
+        &.{ "computers", "setup", "fresh", "open", "--import", dir, "--to", "work" },
+        &.{ "checkpoints", "fork", "api", "1", "t0b0abcdef123" },
+        &.{ "secrets", "attach", "1", "api", "T0B0ABCDEF123" },
+    }) |args| {
+        try refusedSaying(data, args, .invalid_input, "The engine does not take this call as it is. Check ", "already");
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        for ([_][]const u8{ "secret's", "value of", "holds", "stored" }) |hint| try expectLacks(ran.err, hint);
+    }
+    const named = try runProgram(&.{ "--data", data, "secrets", "add", "t0b0abcdef123", "--host", "a.example.com", "--value-stdin" }, "cafe-4713-value");
+    defer named.deinit();
+    try named.expectCode(1);
+    try expectHolds(named.err, "The engine does not take this secret as it is, and it was not kept. Check ");
+    for ([_][]const u8{ "already", "holds", "stored" }) |hint| try expectLacks(named.err, hint);
+
+    // The rule that has the id is in the state: it is named.
+    const rule = [_][]const u8{ "network", "add-rule", "api", "hook", "allow", "hooks.example.com" };
+    const first = try runIn(data, &rule, .{});
+    defer first.deinit();
+    try first.expectCode(0);
+    try support.waitIdle(data);
+    try refusedSaying(data, &(rule ++ [_][]const u8{ "--method", "POST" }), .invalid_input, "Computer 1 already has another rule of the id hook: give another id, or remove that rule first.", "as it is");
+    stopped = true;
+    try r.stop(gpa);
 }
 
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
@@ -5580,6 +5635,7 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-package: a recipe that 
     try taken.expectCode(1);
     try testing.expectEqualStrings("", taken.out);
     try expectHolds(taken.err, "invalid_input");
+    try expectHolds(taken.err, "already has the name web: give another.");
     try testing.expectEqualStrings("web", try computerNames(arena, data.path()));
     try data.expectNoClaim();
 
