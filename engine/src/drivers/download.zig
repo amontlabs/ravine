@@ -69,7 +69,7 @@ pub const Options = struct {
 /// `{dir_path}/{part_name}` if present and falling back across `opts.urls`.
 pub fn fetchVerified(gpa: std.mem.Allocator, opts: Options) Error!void {
     if (opts.urls.len == 0) return error.InvalidConfig;
-    const expected_digest = parseHexSha256(opts.expected_sha256_hex) orelse return error.InvalidConfig;
+    const expected = parseHexSha256(opts.expected_sha256_hex) orelse return error.InvalidConfig;
 
     var dest_buf: sys.PathBuf = undefined;
     const dest_path = sys.pathZ(&dest_buf, "{s}/{s}", .{ opts.dir_path, opts.dest_name }) catch return error.InvalidConfig;
@@ -77,92 +77,118 @@ pub fn fetchVerified(gpa: std.mem.Allocator, opts: Options) Error!void {
     const part_path = sys.pathZ(&part_buf, "{s}/{s}", .{ opts.dir_path, opts.part_name }) catch return error.InvalidConfig;
 
     // If `dest_path` already exists and matches the pinned SHA-256, nothing to download.
-    if (fileMatchesSha256(dest_path, expected_digest)) return;
+    if (fileMatchesSha256(dest_path, expected)) return;
 
+    var fetch: Fetch = .{
+        .gpa = gpa,
+        .opts = &opts,
+        .dest_path = dest_path,
+        .part_path = part_path,
+        .expected = expected,
+        .part = try Part.read(part_path),
+    };
     // If `part_path` already holds the complete verified file (crash right before rename),
     // promote it without hitting the network.
-    if (fileMatchesSha256(part_path, expected_digest)) {
+    if (fetch.part.matches(expected)) {
         try flushPath(part_path);
-        sys.rename(part_path, dest_path) catch return error.IoFailed;
-        sys.flushDir(opts.dir_path) catch return error.IoFailed;
-        return;
+        return fetch.promote();
     }
 
     var last_err: Error = error.Offline;
     for (opts.urls) |url| {
         if (isStopped(opts.stopping)) return error.Cancelled;
-        const attempt = fetchOneUrl(gpa, url, part_path, dest_path, expected_digest, opts);
-        if (attempt) |_| {
-            return;
-        } else |err| switch (err) {
-            error.Cancelled => return error.Cancelled,
-            error.NoSpace => return error.NoSpace,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidConfig => return error.InvalidConfig,
-            error.ChecksumMismatch, error.Offline, error.HttpError, error.IoFailed => {
-                last_err = err;
-                continue;
-            },
+        if (fetch.from(url)) |_| return else |err| switch (err) {
+            error.Cancelled, error.NoSpace, error.OutOfMemory, error.InvalidConfig => return err,
+            error.ChecksumMismatch, error.Offline, error.HttpError, error.IoFailed => last_err = err,
         }
     }
     return last_err;
 }
 
-fn fetchOneUrl(
-    gpa: std.mem.Allocator,
-    initial_url: []const u8,
-    part_path: [:0]const u8,
-    dest_path: [:0]const u8,
-    expected_digest: [32]u8,
-    opts: Options,
-) Error!void {
-    var threaded: std.Io.Threaded = .init_single_threaded;
-    threaded.allocator = gpa;
-    var client: std.http.Client = .{
-        .allocator = gpa,
-        .io = threaded.io(),
-    };
-    defer client.deinit();
+/// What a file holds so far, the partial one while it grows: its length and its SHA-256.
+const Part = struct {
+    hasher: Sha256 = .init(.{}),
+    len: u64 = 0,
 
-    // At most one restart from byte 0 if the server replies 416 Range Not Satisfiable.
-    var restart_attempt: u8 = 0;
-    while (restart_attempt < 2) : (restart_attempt += 1) {
-        if (isStopped(opts.stopping)) return error.Cancelled;
-
-        var existing_len: u64 = fileLenIfExists(part_path);
-        if (opts.expected_size) |exp| {
-            if (existing_len > exp) {
-                unlinkQuiet(part_path);
-                existing_len = 0;
-            }
+    /// Reads the file at `path`; empty when there is none.
+    fn read(path: [:0]const u8) Error!Part {
+        var part: Part = .{};
+        const fd = sys.open(path, .read) catch |err| switch (err) {
+            error.NotFound => return part,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
+        };
+        defer sys.close(fd);
+        var buf: [chunk_size]u8 = undefined;
+        while (true) {
+            const n = sys.preadFull(fd, &buf, part.len) catch return error.IoFailed;
+            if (n == 0) return part;
+            part.hasher.update(buf[0..n]);
+            part.len += n;
         }
+    }
+
+    /// Writes `bytes` at the end of the file open on `fd`.
+    fn append(part: *Part, fd: sys.Fd, bytes: []const u8) Error!void {
+        try pwriteAll(fd, bytes, part.len);
+        part.hasher.update(bytes);
+        part.len += bytes.len;
+    }
+
+    fn matches(part: *const Part, expected: [32]u8) bool {
+        var hasher = part.hasher;
+        return std.crypto.timing_safe.eql([32]u8, hasher.finalResult(), expected);
+    }
+};
+
+/// One download under way, from one address after another.
+const Fetch = struct {
+    gpa: std.mem.Allocator,
+    opts: *const Options,
+    dest_path: [:0]const u8,
+    part_path: [:0]const u8,
+    expected: [32]u8,
+    part: Part,
+
+    /// Downloads from `url`, starting over once when the server says the partial file is past
+    /// the end of what it serves.
+    fn from(f: *Fetch, url: []const u8) Error!void {
+        return f.attempt(url) catch |first| switch (first) {
+            error.PastEnd => f.attempt(url) catch |second| switch (second) {
+                error.PastEnd => error.HttpError,
+                else => |err| err,
+            },
+            else => |err| err,
+        };
+    }
+
+    fn attempt(f: *Fetch, url: []const u8) (Error || error{PastEnd})!void {
+        const gpa = f.gpa;
+        const opts = f.opts;
+        if (opts.expected_size) |exp| {
+            if (f.part.len > exp) f.dropPart();
+        }
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        threaded.allocator = gpa;
+        var client: std.http.Client = .{ .allocator = gpa, .io = threaded.io() };
+        defer client.deinit();
 
         // Resolve redirects manually so we enforce HTTPS-only and forbid HTTPS -> HTTP downgrade.
-        var current_url = try gpa.dupe(u8, initial_url);
+        var current_url = try gpa.dupe(u8, url);
         defer gpa.free(current_url);
         var was_https = false;
-
         var hop: u8 = 0;
-        var need_restart = false;
         while (true) : (hop += 1) {
             if (hop > max_redirects) return error.HttpError;
             if (isStopped(opts.stopping)) return error.Cancelled;
 
             const uri = std.Uri.parse(current_url) catch return error.InvalidConfig;
-            const is_https = try checkUrlPolicy(uri, was_https, opts.allow_http_loopback);
-            if (is_https) was_https = true;
+            if (try checkUrlPolicy(uri, was_https, opts.allow_http_loopback)) was_https = true;
 
             var range_buf: [64]u8 = undefined;
-            var extra_headers_buf: [2]std.http.Header = undefined;
-            var extra_len: usize = 0;
-            extra_headers_buf[extra_len] = .{ .name = "User-Agent", .value = "Ravine/1.0" };
-            extra_len += 1;
-            if (existing_len > 0) {
-                const range_val = std.fmt.bufPrint(&range_buf, "bytes={d}-", .{existing_len}) catch return error.InvalidConfig;
-                extra_headers_buf[extra_len] = .{ .name = "Range", .value = range_val };
-                extra_len += 1;
-            }
-
+            const headers = [_]std.http.Header{
+                .{ .name = "User-Agent", .value = "Ravine/1.0" },
+                .{ .name = "Range", .value = std.fmt.bufPrint(&range_buf, "bytes={d}-", .{f.part.len}) catch return error.InvalidConfig },
+            };
             var req = client.request(.GET, uri, .{
                 .redirect_behavior = .unhandled,
                 .keep_alive = false,
@@ -170,7 +196,7 @@ fn fetchOneUrl(
                     // Request uncompressed bytes so Range offsets match the raw file bytes.
                     .accept_encoding = .{ .override = "identity" },
                 },
-                .extra_headers = extra_headers_buf[0..extra_len],
+                .extra_headers = headers[0..if (f.part.len > 0) 2 else 1],
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Cancelled,
@@ -197,117 +223,93 @@ fn fetchOneUrl(
                 current_url = next_url;
                 continue;
             }
+            return f.receive(&response, status_code);
+        }
+    }
 
-            if (status_code == 416) {
-                // Local .part is at or past EOF: verify checksum first; if corrupt, truncate and retry once.
-                if (fileMatchesSha256(part_path, expected_digest)) {
-                    try flushPath(part_path);
-                    sys.rename(part_path, dest_path) catch return error.IoFailed;
-                    sys.flushDir(opts.dir_path) catch return error.IoFailed;
-                    return;
-                }
-                unlinkQuiet(part_path);
-                need_restart = true;
-                break;
-            }
-
-            var write_offset: u64 = 0;
-            var total_size: ?u64 = opts.expected_size;
-
-            if (status_code == 206) {
-                if (existing_len == 0) return error.HttpError;
-                const cr_info = parseContentRangeHeader(response.head.bytes) orelse return error.HttpError;
-                if (cr_info.start != existing_len) return error.HttpError;
-                write_offset = existing_len;
-                if (cr_info.total) |t| {
+    /// Takes the answer of the server that has the file: the rest of the partial file, or the
+    /// whole one again.
+    fn receive(f: *Fetch, response: *std.http.Client.Response, status_code: u16) (Error || error{PastEnd})!void {
+        const opts = f.opts;
+        const content_length = response.head.content_length;
+        var total_size: ?u64 = opts.expected_size;
+        switch (status_code) {
+            206 => {
+                if (f.part.len == 0) return error.HttpError;
+                const range = parseContentRangeHeader(response.head.bytes) orelse return error.HttpError;
+                if (range.start != f.part.len) return error.HttpError;
+                if (range.total) |t| {
                     total_size = t;
-                } else if (response.head.content_length) |cl| {
-                    total_size = existing_len + cl;
+                } else if (content_length) |cl| {
+                    total_size = f.part.len + cl;
                 }
-            } else if (status_code == 200) {
-                write_offset = 0;
-                if (response.head.content_length) |cl| total_size = cl;
-            } else {
-                return error.HttpError;
-            }
-
-            const fd = openPartForWrite(part_path, write_offset) catch |err| return err;
-            defer sys.close(fd);
-
-            if (opts.on_progress) |cb| cb(opts.progress_ctx, write_offset, total_size);
-
-            var transfer_buf: [chunk_size]u8 = undefined;
-            const body_reader = response.reader(&transfer_buf);
-
-            // Single-pass streaming SHA-256: on resume (`write_offset > 0`), seed the hasher with
-            // the existing prefix once, then feed every downloaded chunk as it is written.
-            var hasher = Sha256.init(.{});
-            var read_buf: [chunk_size]u8 = undefined;
-            if (write_offset > 0) {
-                var off: u64 = 0;
-                while (off < write_offset) {
-                    const take: usize = @intCast(@min(@as(u64, read_buf.len), write_offset - off));
-                    const n = sys.preadFull(fd, read_buf[0..take], off) catch return error.IoFailed;
-                    if (n != take) return error.IoFailed;
-                    hasher.update(read_buf[0..n]);
-                    off += n;
+            },
+            200 => {
+                f.part = .{};
+                if (content_length) |cl| total_size = cl;
+            },
+            416 => {
+                // The partial file is at or past the end: whole already, or not this file's.
+                if (f.part.matches(f.expected)) {
+                    try flushPath(f.part_path);
+                    return f.promote();
                 }
-            }
-
-            var cur_offset = write_offset;
-            while (true) {
-                if (isStopped(opts.stopping)) {
-                    // Preserve downloaded prefix durably for resume.
-                    flushQuiet(fd);
-                    return error.Cancelled;
-                }
-                const n = body_reader.readSliceShort(&read_buf) catch {
-                    // Connection dropped mid-stream: preserve partial file for resume!
-                    flushQuiet(fd);
-                    return error.Offline;
-                };
-                if (n == 0) break;
-                try pwriteAll(fd, read_buf[0..n], cur_offset);
-                hasher.update(read_buf[0..n]);
-                cur_offset += n;
-                if (opts.on_progress) |cb| cb(opts.progress_ctx, cur_offset, total_size);
-            }
-
-            // If server declared a Content-Length, verify we received every promised byte.
-            if (response.head.content_length) |cl| {
-                if (cur_offset - write_offset != cl) {
-                    flushQuiet(fd);
-                    return error.Offline;
-                }
-            }
-            // Also guard against truncated chunked responses (no Content-Length) when the
-            // pinned expected size is known: preserve `.part` for resume instead of deleting it.
-            if (opts.expected_size) |exp| {
-                if (cur_offset < exp) {
-                    flushQuiet(fd);
-                    return error.Offline;
-                }
-            }
-
-            try flushFd(fd);
-
-            // Verify SHA-256 of the complete `.part` file. On mismatch, delete `.part` immediately!
-            var actual: [32]u8 = undefined;
-            hasher.final(&actual);
-            if (!std.crypto.timing_safe.eql([32]u8, actual, expected_digest)) {
-                unlinkQuiet(part_path);
-                return error.ChecksumMismatch;
-            }
-
-            sys.rename(part_path, dest_path) catch return error.IoFailed;
-            sys.flushDir(opts.dir_path) catch return error.IoFailed;
-            return;
+                f.dropPart();
+                return error.PastEnd;
+            },
+            else => return error.HttpError,
         }
 
-        if (!need_restart) break;
+        const fd = try openPartForWrite(f.part_path, f.part.len);
+        defer sys.close(fd);
+        const begun_at = f.part.len;
+        if (opts.on_progress) |cb| cb(opts.progress_ctx, f.part.len, total_size);
+
+        var transfer_buf: [chunk_size]u8 = undefined;
+        const body_reader = response.reader(&transfer_buf);
+        var read_buf: [chunk_size]u8 = undefined;
+        while (true) {
+            // What is there is kept, durable, for the next call to resume from.
+            if (isStopped(opts.stopping)) {
+                flushQuiet(fd);
+                return error.Cancelled;
+            }
+            const n = body_reader.readSliceShort(&read_buf) catch {
+                flushQuiet(fd);
+                return error.Offline;
+            };
+            if (n == 0) break;
+            try f.part.append(fd, read_buf[0..n]);
+            if (opts.on_progress) |cb| cb(opts.progress_ctx, f.part.len, total_size);
+        }
+
+        // An answer that ended before what the server promised, or before the file's known size
+        // when the server promised nothing, is a connection cut.
+        const cut = (if (content_length) |cl| f.part.len - begun_at != cl else false) or
+            (if (opts.expected_size) |exp| f.part.len < exp else false);
+        if (cut) {
+            flushQuiet(fd);
+            return error.Offline;
+        }
+        sys.flush(fd) catch return error.IoFailed;
+        if (!f.part.matches(f.expected)) {
+            f.dropPart();
+            return error.ChecksumMismatch;
+        }
+        return f.promote();
     }
-    return error.HttpError;
-}
+
+    /// Gives the partial file, verified and flushed, its final name.
+    fn promote(f: *const Fetch) Error!void {
+        sys.rename(f.part_path, f.dest_path) catch return error.IoFailed;
+        sys.flushDir(f.opts.dir_path) catch return error.IoFailed;
+    }
+
+    fn dropPart(f: *Fetch) void {
+        unlinkQuiet(f.part_path);
+        f.part = .{};
+    }
+};
 
 fn checkUrlPolicy(uri: std.Uri, was_https: bool, allow_http_loopback: bool) Error!bool {
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
@@ -383,29 +385,21 @@ fn isStopped(stopping: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
-fn fileLenIfExists(path: [:0]const u8) u64 {
-    const info = sys.stat(path) catch return 0;
-    return switch (info.kind) {
-        .file => info.size,
-        .directory, .socket, .symlink, .other => 0,
-    };
-}
-
-fn openPartForWrite(path: [:0]const u8, write_offset: u64) Error!sys.Fd {
+/// Opens the partial file cut to `len` bytes, the ones its hash covers: a write that failed may
+/// have left more.
+fn openPartForWrite(path: [:0]const u8, len: u64) Error!sys.Fd {
     const fd = sys.open(path, .read_write_create) catch return error.IoFailed;
     errdefer sys.close(fd);
-    if (write_offset == 0) {
-        while (true) {
-            const rc = c.ftruncate(fd, 0);
-            if (rc == 0) break;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                .NOSPC => return error.NoSpace,
-                else => return error.IoFailed,
-            }
+    const end = std.math.cast(c.off_t, len) orelse return error.IoFailed;
+    while (true) {
+        const rc = c.ftruncate(fd, end);
+        if (rc == 0) return fd;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .NOSPC => return error.NoSpace,
+            else => return error.IoFailed,
         }
     }
-    return fd;
 }
 
 fn pwriteAll(fd: sys.Fd, bytes: []const u8, offset: u64) Error!void {
@@ -423,10 +417,6 @@ fn pwriteAll(fd: sys.Fd, bytes: []const u8, offset: u64) Error!void {
     }
 }
 
-fn flushFd(fd: sys.Fd) Error!void {
-    sys.flush(fd) catch return error.IoFailed;
-}
-
 fn flushQuiet(fd: sys.Fd) void {
     sys.flush(fd) catch |err| switch (err) {
         error.WriteFailed => {},
@@ -436,7 +426,7 @@ fn flushQuiet(fd: sys.Fd) void {
 fn flushPath(path: [:0]const u8) Error!void {
     const fd = sys.open(path, .read_write_create) catch return error.IoFailed;
     defer sys.close(fd);
-    try flushFd(fd);
+    sys.flush(fd) catch return error.IoFailed;
 }
 
 fn unlinkQuiet(path: [:0]const u8) void {
@@ -449,43 +439,13 @@ fn unlinkQuiet(path: [:0]const u8) void {
 pub fn parseHexSha256(hex: []const u8) ?[32]u8 {
     if (hex.len != sha256_hex_len) return null;
     var out: [32]u8 = undefined;
-    for (0..32) |i| {
-        const hi = hexNibble(hex[i * 2]) orelse return null;
-        const lo = hexNibble(hex[i * 2 + 1]) orelse return null;
-        out[i] = (hi << 4) | lo;
-    }
+    _ = std.fmt.hexToBytes(&out, hex) catch return null;
     return out;
 }
 
-fn hexNibble(ch: u8) ?u8 {
-    return switch (ch) {
-        '0'...'9' => ch - '0',
-        'a'...'f' => ch - 'a' + 10,
-        'A'...'F' => ch - 'A' + 10,
-        else => null,
-    };
-}
-
-pub fn computeFileSha256(fd: sys.Fd) Error![32]u8 {
-    var hasher = Sha256.init(.{});
-    var buf: [chunk_size]u8 = undefined;
-    var off: u64 = 0;
-    while (true) {
-        const n = sys.preadFull(fd, &buf, off) catch return error.IoFailed;
-        if (n == 0) break;
-        hasher.update(buf[0..n]);
-        off += n;
-    }
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
-pub fn fileMatchesSha256(path: [:0]const u8, expected: [32]u8) bool {
-    const fd = sys.open(path, .read) catch return false;
-    defer sys.close(fd);
-    const actual = computeFileSha256(fd) catch return false;
-    return std.crypto.timing_safe.eql([32]u8, actual, expected);
+fn fileMatchesSha256(path: [:0]const u8, expected: [32]u8) bool {
+    const whole = Part.read(path) catch return false;
+    return whole.matches(expected);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -493,6 +453,14 @@ pub fn fileMatchesSha256(path: [:0]const u8, expected: [32]u8) bool {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+fn fileLenIfExists(path: [:0]const u8) u64 {
+    const info = sys.stat(path) catch return 0;
+    return switch (info.kind) {
+        .file => info.size,
+        .directory, .socket, .symlink, .other => 0,
+    };
+}
 
 const TestServerMode = enum {
     full,
@@ -672,13 +640,7 @@ const TestServer = struct {
 fn sha256HexOf(bytes: []const u8) [sha256_hex_len]u8 {
     var digest: [32]u8 = undefined;
     Sha256.hash(bytes, &digest, .{});
-    const alphabet = "0123456789abcdef";
-    var out: [sha256_hex_len]u8 = undefined;
-    for (digest, 0..) |b, i| {
-        out[i * 2] = alphabet[b >> 4];
-        out[i * 2 + 1] = alphabet[b & 0x0f];
-    }
-    return out;
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 fn makeTestDir(buf: *sys.PathBuf) ![:0]const u8 {
