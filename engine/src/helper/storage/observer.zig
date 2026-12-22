@@ -1518,7 +1518,7 @@ pub const Observer = struct {
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
         // A kernel empties the log before it says that the disk needs no recovery. The one that starts
         // on such a disk wipes the log, and writes nothing of it back.
-        if (b == 0 and self.tail.pos != 0 and !self.needsRecovery(data)) {
+        if (b == 0 and self.mayHold() and !self.needsRecovery(data)) {
             self.settle(b);
             return self.outside(b, pending);
         }
@@ -1608,6 +1608,12 @@ pub const Observer = struct {
             } else return false;
         }
         return true;
+    }
+
+    /// Whether the log on the disk may give anything: where it goes is not known, or its superblock says
+    /// that it starts somewhere.
+    fn mayHold(self: *const Observer) bool {
+        return self.isLost() or self.tail.pos != 0;
     }
 
     /// Whether block 0, as `data`, says that the journal is to be written back at the next start.
@@ -4417,6 +4423,43 @@ test "the filesystem's superblock written in place with no recovery needed is a 
     r.rec.events.clearRetainingCapacity();
     r.write(&obs, 0, &clean);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "while where the log goes is not known, the superblock written with no recovery needed is a gap" {
+    const r = try ubuntuRig();
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    image.sealChecksums(r.disk);
+    r.sync();
+    const at = 1024 + 0x60;
+    const clean = r.disk[0..block_size].*;
+    var dirty = clean;
+    std.mem.writeInt(u32, dirty[at..][0..4], ext4.le32(&dirty, at) | ext4.incompat_recover, .little);
+    meta_csum.sealSuper(dirty[1024..2048]);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    r.write(&obs, 0, &dirty);
+    try testing.expectEqual(@as(usize, 0), r.rec.events.items.len);
+    // The log is empty. Root writes a transaction and a superblock that starts the log with it, one
+    // byte of its padding changed: a kernel takes it, the observer does not.
+    const seq = (image.Journal{}).super(r.disk).?.sequence;
+    r.logical[image.root_block * block_size ..][0..block_size].* = renamedRoot(r.logical, 12);
+    var planted: image.Journal = .{ .seq = seq, .head = 1, .start = 1 };
+    try planted.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
+    std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
+    js[0x60] ^= 1;
+    image.sealJournal(&js);
+    r.write(&obs, image.journal_block, &js);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
+    try testing.expect(logGives(r.disk, image.root_block) != null);
+    r.rec.events.clearRetainingCapacity();
+    // The kernel that starts then wipes that log.
+    r.write(&obs, 0, &clean);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
 }
 
 test "a transaction that gives only the block that lists a file's tells what the file holds from then on" {
