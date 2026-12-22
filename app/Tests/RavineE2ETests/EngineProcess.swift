@@ -564,6 +564,43 @@ final class E2EEnvironment {
         return try body(client)
     }
 
+    /// Makes a new history apart from the test's data: an engine in a folder of its own, whose
+    /// first computer, `e2e-rebuilt`, has the number of the first computer of the history before.
+    /// `also` does more on it once it is set up, and the engine is stopped again. Returns the new
+    /// history and that computer; `startStagedHistory` puts it in the old one's place.
+    func stageNewHistory(
+        _ also: (EngineProcess, LiveRavineClient, UInt64) throws -> Void = { _, _, _ in }
+    ) throws -> (history: String, computer: UInt64) {
+        let staging = try EngineProcess(.mock, dataDirectory: folder.staging)
+        let made = Result { () throws -> (history: String, computer: UInt64) in
+            try withOwnClient(dataDirectory: folder.staging) { client in
+                let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
+                let id = try #require(accepted.computer)
+                try Self.spin("e2e-rebuilt is set up") { try client.computersGet(computer: id).state == .stopped }
+                try also(staging, client, id)
+                return (try client.snapshot().history, id)
+            }
+        }
+        staging.terminate()
+        return try made.get()
+    }
+
+    /// Starts the engine again on the history `stageNewHistory` made, in place of the data it had.
+    func startStagedHistory() throws {
+        try folder.wipeData()
+        try FileManager.default.moveItem(atPath: folder.staging, toPath: folder.data)
+        try startEngine()
+    }
+
+    /// Asks `done` every 2 ms, holding the thread, for at most 10 s.
+    static func spin(_ what: String, until done: () throws -> Bool) throws {
+        let until = Date().addingTimeInterval(10)
+        while try !done() {
+            guard Date() < until else { throw E2EFailure("timed out waiting until \(what)") }
+            usleep(2_000)
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Actions
     // -----------------------------------------------------------------------------------------

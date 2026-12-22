@@ -18,36 +18,14 @@ extension RavineE2ETests {
         @MainActor
         static func rebuild(_ env: E2EEnvironment, linkURL url: String) throws -> (history: String, computer: UInt64) {
             env.stopEngine()
-            try env.folder.wipeData()
-            let staging = try EngineProcess(.mock, dataDirectory: env.folder.staging)
-            let made = Result { () throws -> (String, UInt64) in
-                try env.withOwnClient(dataDirectory: env.folder.staging) { client -> (String, UInt64) in
-                    let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
-                    let id = try #require(accepted.computer)
-                    func wait(_ state: ComputerState) throws {
-                        let until = Date().addingTimeInterval(10)
-                        while try client.computersGet(computer: id).state != state {
-                            guard Date() < until else { throw E2EFailure("e2e-rebuilt is not \(state)") }
-                            usleep(2_000)
-                        }
-                    }
-                    try wait(.stopped)
-                    _ = try client.computersStart(computer: id)
-                    try wait(.running)
-                    guard try staging.command("link \(id) \(url)") == "ok" else { throw E2EFailure("no link in the new history") }
-                    let until = Date().addingTimeInterval(10)
-                    while try client.linksListPending().isEmpty {
-                        guard Date() < until else { throw E2EFailure("the new history's link never waited") }
-                        usleep(2_000)
-                    }
-                    return (try client.snapshot().history, id)
-                }
+            let made = try env.stageNewHistory { staging, client, id in
+                _ = try client.computersStart(computer: id)
+                try E2EEnvironment.spin("e2e-rebuilt runs") { try client.computersGet(computer: id).state == .running }
+                guard try staging.command("link \(id) \(url)") == "ok" else { throw E2EFailure("no link in the new history") }
+                try E2EEnvironment.spin("the new history's link waits") { try !client.linksListPending().isEmpty }
             }
-            staging.terminate()
-            let result = try made.get()
-            try FileManager.default.moveItem(atPath: env.folder.staging, toPath: env.data)
-            try env.startEngine()
-            return result
+            try env.startStagedHistory()
+            return made
         }
 
         /// W3-1. A view draws a link and a computer in one history, and its click reaches the

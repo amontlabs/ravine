@@ -637,28 +637,12 @@ extension RavineE2ETests {
                 // in a folder of its own, which then takes the wiped data's place.
                 env.stopEngine()
                 try await env.waitUntil("the store to lose the engine") { !store.connectionState.isLive }
-                try env.folder.wipeData()
-                let staging = try EngineProcess(.mock, dataDirectory: env.folder.staging)
-                let made = Result { () throws -> (String, UInt64) in
-                    try env.withOwnClient(dataDirectory: env.folder.staging) { client -> (String, UInt64) in
-                        let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
-                        let id = try #require(accepted.computer)
-                        let until = Date().addingTimeInterval(10)
-                        while try client.computersGet(computer: id).state != .stopped {
-                            guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
-                            usleep(2_000)
-                        }
-                        return (try client.snapshot().history, id)
-                    }
-                }
-                staging.terminate()
-                let (newHistory, rebuilt) = try made.get()
+                let (newHistory, rebuilt) = try env.stageNewHistory()
                 #expect(newHistory != history)
                 #expect(rebuilt == main, "the new history's first computer has another number")
                 #expect(store.activeView == .computer(main))
                 #expect(!store.connectionState.isLive)
-                try FileManager.default.moveItem(atPath: env.folder.staging, toPath: env.data)
-                try env.startEngine()
+                try env.startStagedHistory()
 
                 try await env.waitUntil("the store to follow the new history on its own") {
                     store.connectionState == .live && store.projection?.history == newHistory
@@ -726,26 +710,10 @@ extension RavineE2ETests {
                     try await env.waitUntil("no follow on its way") { gate.idle }
 
                     env.stopEngine()
-                    try env.folder.wipeData()
-                    let staging = try EngineProcess(.mock, dataDirectory: env.folder.staging)
-                    let made = Result { () throws -> (String, UInt64) in
-                        try env.withOwnClient(dataDirectory: env.folder.staging) { client -> (String, UInt64) in
-                            let accepted = try client.computersSetup(name: "e2e-rebuilt", networkMode: .limited)
-                            let id = try #require(accepted.computer)
-                            let until = Date().addingTimeInterval(10)
-                            while try client.computersGet(computer: id).state != .stopped {
-                                guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
-                                usleep(2_000)
-                            }
-                            return (try client.snapshot().history, id)
-                        }
-                    }
-                    staging.terminate()
-                    let (newHistory, rebuilt) = try made.get()
+                    let (newHistory, rebuilt) = try env.stageNewHistory()
                     #expect(newHistory != oldHistory)
                     #expect(rebuilt == main, "the new history's first computer has another number")
-                    try FileManager.default.moveItem(atPath: env.folder.staging, toPath: env.data)
-                    try env.startEngine()
+                    try env.startStagedHistory()
 
                     // The store still shows the old history, live, on its first handle.
                     #expect(store.connectionState == .live)
