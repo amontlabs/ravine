@@ -3750,6 +3750,12 @@ function closeDock() {
 function openMenu(kind, anchor, data = {}) { S.ui.menu = { kind, anchor, ...data }; renderMenu(); if (kind !== 'tags') { renderTitlebarAria(); } }
 function closeMenu() { if (!S.ui.menu) return false; const k = S.ui.menu.kind; S.ui.menu = null; renderMenu(); renderTitlebarAria(); if (k !== 'tags') focusList(); return true; }
 function renderTitlebarAria() { for (const b of $$('[aria-haspopup]')) b.setAttribute('aria-expanded', !!(S.ui.menu && S.ui.menu.anchor === b)); }
+// What the network of a fork starts with, given the mode of the computer it is made from. The Mac
+// app's `forkStartingNetworkNote` says the same.
+function forkStartingNetworkNote(mode) {
+  return mode === 'closed' ? 'The fork starts in closed mode with no hosts, rules, services or secrets.'
+    : 'The fork starts in limited mode with no hosts, rules, services or secrets.';
+}
 function menuHTML(m) {
   const cid = S.cid, c = comp(cid), w = cid ? ws(cid) : null;
   switch (m.kind) {
@@ -3798,7 +3804,7 @@ function menuHTML(m) {
       return `<div class="menu" role="menu" style="min-width:${Math.max(180, m.anchor ? m.anchor.offsetWidth : 0)}px">${items.length ? items.map(it => `<button class="mi${it.v === cur ? ' act' : ''}" role="menuitemradio" aria-checked="${it.v === cur}" data-act="pick-set" data-pk="${esc(m.pk)}" data-v="${esc(it.v)}"><span class="chk">${it.v === cur ? ic('check', 's12') : ''}</span><span class="${it.mono ? 'mono' : ''}">${esc(it.v)}</span><span class="m" style="margin-left:auto">${esc(it.m || '')}</span></button>`).join('') : `<div class="mi dis">${m.pk.endsWith('preset') ? (S.ext.view === 'loading' ? '<span class="spin"></span>' + PRESETS.loading : PRESETS.none) : 'None free'}</div>`}</div>`;
     }
     case 'tags': return `<div class="menu" role="listbox" style="min-width:220px">${m.items.map((t, i) => `<button class="mi${i === 0 ? ' act' : ''}" data-act="tag-add" data-i="${i}"><span class="m" style="width:62px">${t.k === 'cat' ? 'kind' : 'computer'}</span>${esc(t.v)}</button>`).join('')}</div>`;
-    case 'fork': return `<div class="menu" role="dialog" aria-label="Fork ${esc(cid)} from #${m.cp}" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">Fork ${esc(cid)} from #${m.cp}</div><div class="addrow" style="margin:0"><label class="inp"><input id="forkName" value="${esc(cid + '-' + m.cp)}" autocomplete="off" spellcheck="false" aria-label="Name of the new computer"></label><button class="btn primary" data-act="fork-go" data-cp="${m.cp}" data-mut>${ic('fork')}Fork</button></div></div>`;
+    case 'fork': return `<div class="menu" role="dialog" aria-label="Fork ${esc(cid)} from #${m.cp}" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">Fork ${esc(cid)} from #${m.cp}</div><div class="addrow" style="margin:0"><label class="inp"><input id="forkName" value="${esc(cid + '-' + m.cp)}" autocomplete="off" spellcheck="false" aria-label="Name of the new computer"></label><button class="btn primary" data-act="fork-go" data-cp="${m.cp}" data-mut>${ic('fork')}Fork</button></div><div class="note" style="max-width:256px;margin-top:8px">${forkStartingNetworkNote(c.mode)}</div></div>`;
     case 'newcomp': return newcompHTML();
     case 'import': return importHTML(m.cid);
     case 'ssh': return sshDetailsPopHTML(c, cid);
