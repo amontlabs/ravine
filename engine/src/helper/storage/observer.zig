@@ -147,8 +147,8 @@ const resyncs_max = 4;
 const tree_max = 64;
 
 /// The blocks to note of a log of `positions`: each of them may give another block, and half as many
-/// more may be freed or written in place while it is looked up. With what a hash table adds, 13 to 40
-/// bytes a position: 0.4 MiB for a journal of 64 MiB, 13.6 MiB for the largest, of 1 GiB.
+/// more leave the hash table room. For the lengths `mke2fs` makes, 26 bytes a position: 0.4 MiB for a
+/// journal of 64 MiB, 6.5 MiB for the largest, of 1 GiB.
 fn loggedRoom(positions: usize) u32 {
     return @intCast(@max(16, positions + positions / 2));
 }
@@ -618,7 +618,8 @@ pub const Observer = struct {
     meta: []ext4.Range,
     itables: []ITable,
     txn: jbd2.Txn = .{},
-    /// Room for any transaction the log holds: one missed is read from the disk.
+    /// Room for any transaction the log holds: one missed is read from the disk. 20 bytes a position of
+    /// the journal with `txn_revokes`, as much as the names' reader has for its own.
     txn_tags: []jbd2.Tag = &.{},
     txn_revokes: []u32 = &.{},
     /// The tag of each block of the transaction being applied.
