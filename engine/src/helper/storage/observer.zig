@@ -97,6 +97,9 @@ pub const GapReason = enum {
     table_full,
     /// The log was followed again from a later transaction.
     resync,
+    /// The kernel wrote back the log it found at its start, up to transaction `Gap.commit`. All of it
+    /// was read before the guest ran, and seen written in place: nothing of it is missing.
+    written_back,
     /// A file or directory forgotten to make room for a newer one, or because the write it changed
     /// in had as many blocks of extent trees read as one may: its blocks are said without it until
     /// its inode changes again.
@@ -1191,11 +1194,11 @@ pub const Observer = struct {
     /// Where the log held anything that is said in one line: what it gave was written in place.
     fn ownLog(self: *Observer, x: Place, end: Place, whole: bool) void {
         const right = whole and !self.waitsBefore(null) and (x.seq == end.seq or x.seq == end.seq +% 1);
-        if (!whole or !end.eql(self.tail)) self.gap(.{ .reason = .resync, .commit = self.tail.seq });
         if (!right) {
-            if (whole) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0), .commit = end.seq });
+            self.gap(.{ .reason = if (whole) .journal else .resync, .block = self.fsBlockOf(0), .commit = if (whole) end.seq else self.tail.seq });
             return self.again(x);
         }
+        if (!end.eql(self.tail)) self.gap(.{ .reason = .written_back, .commit = end.seq -% 1 });
         self.logged.clear();
         self.following = .whole;
         self.tail = x;
@@ -3574,7 +3577,7 @@ test "copies older than a transaction missed leave once their blocks are written
     try testing.expectEqual(@as(usize, 8), obs.shadow_free.items.len);
 }
 
-test "what the kernel writes in place from the log it found is no gap, and no write of anything" {
+test "what the kernel writes in place from the log it found is one line, and no write of anything" {
     const r = try Rig.init(64, true);
     defer r.deinit();
     // The computer was stopped with a file's making in the log, as a restore and a fork leave it.
@@ -3590,9 +3593,10 @@ test "what the kernel writes in place from the log it found is no gap, and no wr
     j.seq += 1;
     try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
     try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
-    // Bytes the log does not hold are still one.
+    // Bytes the log does not hold are still a gap of their own.
     r.disk[image.ibitmap_block * block_size + 9] ^= 1;
     r.land(&obs, image.ibitmap_block);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));

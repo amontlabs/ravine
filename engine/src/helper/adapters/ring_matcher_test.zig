@@ -680,6 +680,14 @@ test "a gap of the disk source is a disk gap of its commit, and the boundary's f
     try testing.expect(!other.m.counts.diskGapUpTo(0, 3));
 }
 
+test "a log the kernel found and wrote back whole leaves no commit of the run in doubt" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .written_back, .commit = 6 } });
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 50));
+}
+
 test "a commit the bridge cannot hold or the matcher refuses is a disk gap, and delivered never passes one it cannot tell" {
     var r: Rig = undefined;
     try r.init();

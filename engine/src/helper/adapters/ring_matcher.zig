@@ -580,6 +580,8 @@ pub const Bridge = struct {
             },
             .commit => |t| self.close(t),
             .gap => |g| {
+                // The log a kernel found is of transactions before this run, and none of it is missing.
+                if (g.reason == .written_back) return;
                 self.stats.disk_gaps += 1;
                 // A gap of a transaction names it; one of a block written in place reaches the
                 // next commit, by which the disk holds it.
@@ -588,7 +590,7 @@ pub const Bridge = struct {
                 // block, a structure or a table, in a transaction still to come.
                 const abandoned = g.commit != 0 and switch (g.reason) {
                     .transaction, .replayed_transaction, .resync => true,
-                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out => false,
+                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out, .written_back => false,
                 };
                 self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit(), abandoned);
             },
