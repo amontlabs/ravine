@@ -2465,6 +2465,7 @@ const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/io/server_setup.zig", .reason = "makes a data directory whose real path is longer than a Mac makes, and finds an engine among the processes of /proc: each skipped on a Mac only" },
     .{ .path = "src/io/sys.zig", .reason = "locks a file as the Finder does, which only a Mac has, and resolves a real path longer than a Mac makes, on Linux: each skipped off its own system only" },
     .{ .path = "src/drivers/helper_test.zig", .reason = "launches a helper, which the driver starts itself only on a Mac and on Linux, and launchctl, which only a Mac has: each skipped where it cannot run only" },
+    .{ .path = "src/helper/storage/scrub_pem_test.zig", .reason = "makes and reads a database with the sqlite3 program, which every Mac has: skipped only off a Mac, where it is missing" },
 };
 
 /// The directories of the engine that hold its code and its checks, under the engine's directory.

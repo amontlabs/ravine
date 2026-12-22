@@ -1050,6 +1050,14 @@ fn caseCheckpointAndFork(slot: usize) !void {
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
     // The folder it made for the fork is gone with it.
     try testing.expectError(error.NotFound, sys.stat(dest2));
+    // A disk the scrub refuses makes no fork, and the computer's log says why.
+    try fake.guestWrite(0, &after);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    try expectErr(.failed, try ask(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest2, .fork_id = 5 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const said = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&log_buf, "{s}/helper.log", .{w.dir()}), 1 << 20);
+    defer testing.allocator.free(said);
+    try testing.expectEqualStrings("fork 5 was not made: removing the logins: reading the filesystem's layout: NotExt4\n", said);
     try run.stop();
 }
 

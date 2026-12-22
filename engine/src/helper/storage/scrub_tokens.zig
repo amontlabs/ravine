@@ -1,0 +1,245 @@
+//! What a login token is to a fork's scrub (`scrub.zig`): a known program's prefix, whatever
+//! follows it, unless packed bytes hold it by chance.
+
+const std = @import("std");
+
+/// The longest token overwritten past its prefix.
+pub const token_span_max = 512;
+/// The shortest token that is one by itself, its prefix and the characters after it: the tokens of
+/// every program known are of 26 or more. Eight characters after four bytes of a prefix come by
+/// chance once in many thousands of GiB.
+pub const token_min = 12;
+/// The longest prefix of a token.
+pub const prefix_max = 64;
+/// The longest prefix that packed bytes hold by chance: four given bytes come once in 4 GiB, six
+/// once in 256 TiB.
+const chance_max = 5;
+/// The windows beside a prefix that say what holds it, and how many of their bytes are text where
+/// text does. By measure, of random bytes one place in 700 looks like text on a side, and of the
+/// Git packs, archives and videos of a Mac one in 350 to 700. A page of a database that a row runs
+/// into starts with a few bytes that are not text: the longer window looks past them.
+const near: Window = .{ .len = 16, .text = 14 };
+const wide: Window = .{ .len = 64, .text = 46 };
+
+const Window = struct { len: usize, text: usize };
+
+/// Whether `c` can be part of a token after its prefix.
+pub fn tokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}
+
+/// The end of the token of prefix `t` that starts at `i` in `bytes`, where its characters stop, or
+/// null when packed bytes hold the prefix by chance: too few characters follow it to make a token,
+/// and what lies before it and what lies after them are both no text. Zeros there would break a
+/// compressed or an encrypted file. Two zeros right after them are no chance. A text splits a token in more ways than can be told (an escape,
+/// a wrapped line, two joined texts, the end of a page of a database), and a program that reads it
+/// has the login back unless its prefix is gone.
+pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
+    const end = runEnd(bytes, i + t.len, token_span_max);
+    if (t.len > chance_max or end - i >= token_min) return end;
+    // The number of the next page, where a page of a database ends in the token: it starts with two
+    // zeros in one of fewer than 65,536 pages. By chance they follow one prefix in 65,536.
+    if (std.mem.startsWith(u8, bytes[end..], &.{ 0, 0 })) return end;
+    for ([_]Window{ near, wide }) |w| {
+        if (textIn(bytes, i -| w.len, i) + (w.len -| i) >= w.text) return end;
+        const seen = @min(w.len, bytes.len - end);
+        if (textIn(bytes, end, end + seen) + w.len - seen >= w.text) return end;
+    }
+    return null;
+}
+
+/// Where the token characters from `at` stop, `most` of them at most.
+fn runEnd(bytes: []const u8, at: usize, most: usize) usize {
+    var end = at;
+    while (end < bytes.len and end - at < most and tokenChar(bytes[end])) end += 1;
+    return end;
+}
+
+/// How many of `bytes[from..to]` are text: what ASCII prints, white space, zeros, and the bytes of
+/// whole characters of UTF-8, those that run over an edge too. What the caller does not see past
+/// the ends of `bytes` it counts as text.
+fn textIn(bytes: []const u8, from: usize, to: usize) usize {
+    var at = from;
+    // A character that starts before the window and ends in it.
+    for (1..4) |back| {
+        if (back > from) break;
+        const len = wideChar(bytes[from - back ..]);
+        if (len > back) {
+            at = @min(to, from + len - back);
+            break;
+        }
+    }
+    var n = at - from;
+    // Each turn goes past a byte, or past a character of more.
+    while (at < to) {
+        const len = switch (bytes[at]) {
+            0, '\t', '\n', '\r', 0x20...0x7E => 1,
+            else => wideChar(bytes[at..]),
+        };
+        n += @min(len, to - at);
+        at += @max(1, len);
+    }
+    return n;
+}
+
+/// The length of the character of two bytes or more that `bytes` starts with, or 0.
+pub fn wideChar(bytes: []const u8) usize {
+    if (bytes[0] < 0x80) return 0;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
+    return if (len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[0..len])) len else 0;
+}
+
+/// Whether a token starts in `bytes[0..starts]` whose characters are enough by themselves, whatever
+/// lies around them. It is what is looked for in fields that the kernel reads as numbers: a prefix
+/// alone comes there by chance.
+pub fn holdsLong(bytes: []const u8, starts: usize, tokens: []const []const u8) bool {
+    for (tokens) |t| {
+        var at: usize = 0;
+        // Each turn looks at one place the prefix is at, past the last.
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
+            if (i >= starts) break;
+            if (runEnd(bytes, i + t.len, token_span_max) - i >= token_min) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `text` holds a whole key of a known program, by the length and the characters of the
+/// keys it gives. A name of words that only starts like one holds none.
+pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
+    for (tokens) |t| {
+        var at: usize = 0;
+        // Each turn looks at one place the prefix is at, past the last.
+        while (std.mem.indexOfPos(u8, text, at, t)) |i| : (at = i + 1) {
+            if (isKey(text, i, t)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether what follows prefix `t` at `i` makes a whole key. No letter or digit stands before one:
+/// that is a word which ends like a prefix. Of a prefix that is none of the known programs', any
+/// long token is one.
+fn isKey(text: []const u8, i: usize, t: []const u8) bool {
+    if (i > 0 and std.ascii.isAlphanumeric(text[i - 1])) return false;
+    const rest = text[i + t.len ..];
+    // The characters of base64 as an address writes it: no dot.
+    const dense = rest[0 .. std.mem.indexOfNone(u8, rest, letters ++ capitals ++ digits ++ "-_") orelse rest.len];
+    const is = struct {
+        fn any(prefix: []const u8, of: []const []const u8) bool {
+            for (of) |o| if (std.mem.eql(u8, prefix, o)) return true;
+            return false;
+        }
+    }.any;
+    // Words and hashes lack one of the three. So does one GitHub key in 500, and one GitLab key in
+    // 30, which are shorter.
+    const mixed = std.mem.indexOfAny(u8, dense, letters) != null and std.mem.indexOfAny(u8, dense, capitals) != null and std.mem.indexOfAny(u8, dense, digits) != null;
+    if (is(t, &.{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" })) {
+        if (!mixed) return false;
+        if (plain(dense) >= 36) return true;
+        // An app's token of its number and a signed text, since 2026.
+        const number = std.mem.indexOfNone(u8, dense, digits) orelse return false;
+        return number > 0 and std.mem.startsWith(u8, dense[number..], "_eyJ");
+    }
+    if (is(t, &.{"github_pat_"})) return mixed and plain(dense) == 22 and dense.len > 23 and dense[22] == '_' and plain(dense[23..]) >= 59;
+    if (is(t, &.{"glpat-"})) return mixed and dense.len >= 20;
+    if (is(t, &.{"sk-ant-"})) {
+        // The kind of key and its version: `api03-`, `oat01-`.
+        const kind = std.mem.indexOfScalar(u8, dense, '-') orelse return false;
+        return kind >= 3 and std.ascii.isDigit(dense[kind - 1]) and std.ascii.isDigit(dense[kind - 2]) and dense.len - kind > 80;
+    }
+    if (is(t, &.{ "sk-proj-", "sk-svcacct-", "sk-admin-" })) {
+        // "OpenAI" in base64, in the middle of each of its keys.
+        const mark = std.mem.indexOf(u8, dense, "T3BlbkFJ") orelse return false;
+        return mark >= 20 and dense.len - mark >= 28;
+    }
+    if (is(t, &.{ "xoxb-", "xoxp-" })) {
+        const workspace = std.mem.indexOfNone(u8, dense, digits) orelse return false;
+        return workspace >= 8 and dense[workspace] == '-' and dense.len - workspace > 18;
+    }
+    if (is(t, &.{"ya29."})) {
+        const all = text[i + t.len .. runEnd(text, i + t.len, token_span_max)];
+        return all.len >= 40 and std.mem.indexOfAny(u8, all, capitals) != null and std.mem.indexOfAny(u8, all, digits) != null;
+    }
+    return runEnd(text, i + t.len, token_span_max) - i >= token_min;
+}
+
+const letters = "abcdefghijklmnopqrstuvwxyz";
+const capitals = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const digits = "0123456789";
+
+/// How many letters and digits `bytes` starts with.
+fn plain(bytes: []const u8) usize {
+    return std.mem.indexOfNone(u8, bytes, letters ++ capitals ++ digits) orelse bytes.len;
+}
+
+const testing = std.testing;
+
+/// The shortest token each known program gives: its prefix, and how many characters follow it.
+const shortest = [_]struct { []const u8, usize }{
+    .{ "ghp_", 36 },        .{ "gho_", 36 },   .{ "ghu_", 36 },    .{ "ghs_", 36 },     .{ "ghr_", 36 },
+    .{ "github_pat_", 82 }, .{ "glpat-", 20 }, .{ "sk-ant-", 80 }, .{ "sk-proj-", 48 }, .{ "sk-svcacct-", 48 },
+    .{ "sk-admin-", 48 },   .{ "xoxb-", 29 },  .{ "xoxp-", 29 },   .{ "ya29.", 40 },
+};
+
+test "the shortest token of every known program is a token, whatever follows it" {
+    const known = @import("scrub.zig").login_token_prefixes;
+    try testing.expectEqual(known.len, shortest.len);
+    for (known, shortest) |prefix, s| {
+        try testing.expectEqualStrings(prefix, s[0]);
+        var buf: [128]u8 = @splat('7');
+        @memcpy(buf[0..prefix.len], prefix);
+        const len = prefix.len + s[1];
+        try testing.expectEqual(len, tokenEnd(buf[0..len], 0, prefix));
+        for ([_]u8{ 0, '\n', '"', '\\', 0xFF }) |after| {
+            buf[len] = after;
+            try testing.expectEqual(len, tokenEnd(buf[0 .. len + 1], 0, prefix));
+        }
+    }
+}
+
+test "a name of words that starts like a key holds none, and a key in a name is one" {
+    const known = @import("scrub.zig").login_token_prefixes;
+    const words = [_][]const u8{
+        "task-admin-list.tsx",
+        "risk-admin-2026-Q1-report-for-the-finance-department-final-version.pdf",
+        "task-ant-colony-optimization-with-a-very-long-name-that-goes-on-and-on-and-on-and-on-and-on.py",
+        "ghp_helper_module_for_the_pages_of_every_repository_2.rb",
+        "glpat-rotation-helper-script.sh",
+        "disk-project-x",
+        "maya29.scene-of-the-castle-at-night-with-more-light-in-it.mb",
+        "xoxb-tokens-and-how-they-are-made-in-2026.md",
+        // A prefix inside a word, then a hash; and words with a year.
+        "highs_e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.json",
+        "walkthroughs_da39a3ee5e6b4b0d3255bfef95601890afd80709.html",
+        "raghu_da39a3ee5e6b4b0d3255bfef95601890afd80709.png",
+        "ghs_da39a3ee5e6b4b0d3255bfef95601890afd80709.png",
+        "rotate-glpat-tokens-in-gitlab-17-0.md",
+        "glpat-rotation-2026-helper.sh",
+        "glpat-expiry-report-2026-10.csv",
+        "priya29.Final-Cut_of_the_wedding_video_2026-10-02.mp4",
+    };
+    for (words) |w| {
+        errdefer std.debug.print("taken for a key: {s}\n", .{w});
+        try testing.expect(!holdsKey(w, &known));
+    }
+    const a36 = "0123456789abcdefghijABCDEFGHIJ012345";
+    const a59 = a36 ++ "0123456789abcdefghijABC";
+    const keys = [_][]const u8{
+        "token-ghp_" ++ a36 ++ ".txt",               "gho_" ++ a36,                                                  "ghu_" ++ a36,
+        "ghs_" ++ a36,                               "ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NTY3In0.sig", "ghr_" ++ a36 ++ a36,
+        "github_pat_11ABCDEFG0123456789abc_" ++ a59, "glpat-abcDEF0123456789-_xy",                                   "sk-ant-api03-" ++ a36 ++ "-_" ++ a59,
+        "sk-ant-oat01-" ++ a36 ++ "-_" ++ a59,       "sk-proj-0123456789abcdefghijT3BlbkFJ0123456789abcdefghij",     "sk-svcacct-" ++ a59 ++ "T3BlbkFJ" ++ a59,
+        "sk-admin-" ++ a59 ++ "T3BlbkFJ" ++ a59,     "xoxb-012345678901-0123456789012-abcdefghijABCDEFGHIJ0123",     "xoxp-0123456789-abcdefghijABCDEFGHIJ",
+        "ya29.a0" ++ a59,
+    };
+    for (keys) |k| {
+        errdefer std.debug.print("not taken for a key: {s}\n", .{k});
+        try testing.expect(holdsKey(k, &known));
+    }
+    for (known) |prefix| {
+        for (keys) |k| {
+            if (std.mem.indexOf(u8, k, prefix) != null) break;
+        } else return error.TestUnexpectedResult;
+    }
+}

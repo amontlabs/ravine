@@ -58,6 +58,23 @@ const sys = io.sys;
 const Lease = lease.Lease;
 const Policy = lease.Policy;
 
+/// Adds `line` to `helper.log` in the computer's folder `dir`, where what its helper says goes. A
+/// log that cannot be written changes nothing of what the line is about.
+pub fn logLine(dir: []const u8, line: []const u8) void {
+    if (line.len == 0) return;
+    var buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&buf, "{s}/helper.log", .{dir}) catch |err| switch (err) {
+        error.NameTooLong => return,
+    };
+    const fd = sys.open(path, .append_create) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return,
+    };
+    defer sys.close(fd);
+    sys.writeAll(fd, line) catch |err| switch (err) {
+        error.WriteFailed => return,
+    };
+}
+
 pub const Helper = struct {
     computer: u64,
     generation: u64,

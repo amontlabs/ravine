@@ -44,6 +44,9 @@ pub const Job = struct {
     source: Source,
     tokens: []const []const u8,
     step: Step = .clone,
+    /// Where the fork says which step failed and why, and where a private key was cut, in a line.
+    log: ?*std.Io.Writer = null,
+    where: scrub_mod.Where = .{},
 
     /// Starts fork `id` from `source`, scrubbed of `tokens`.
     pub fn start(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8) Error!Job {
@@ -66,9 +69,40 @@ pub const Job = struct {
     /// Runs the next step. A step that fails removes the fork's file: the job is over.
     pub fn advance(self: *Job, store: *delta.Store) Error!void {
         self.runStep(store) catch |err| {
+            if (self.log) |w| self.say(w, err) catch |full| switch (full) {
+                // The line is cut where the writer's room ends.
+                error.WriteFailed => {},
+            };
             self.abandon(store) catch |e| return e;
             return err;
         };
+    }
+
+    /// Says that the fork was not made, at which step, and for a scrub what of the disk it was at.
+    fn say(self: *const Job, w: *std.Io.Writer, err: Error) std.Io.Writer.Error!void {
+        try w.print("fork {d} was not made: {s}: ", .{ self.id, switch (self.step) {
+            .clone => "cloning the disk",
+            .apply => "laying the checkpoint over the disk",
+            .scrub => "removing the logins",
+            .sync => "flushing the disk",
+            .rename => "naming the disk",
+            .made => "after it was made",
+        } });
+        switch (self.step) {
+            .scrub => {
+                try self.where.write(w);
+                try w.print(": {s}\n", .{scrubReason(err)});
+            },
+            .clone, .apply, .sync, .rename, .made => try w.print("{s}\n", .{reason(err)}),
+        }
+    }
+
+    /// Says in which file a private key was cut, when one was.
+    fn sayCut(self: *const Job, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.where.cut.places == 0) return;
+        try w.print("fork {d}: a private key with one end missing was in ", .{self.id});
+        try self.where.cut.write(w);
+        try w.writeAll(": what was found of it is erased, and a part of it may be left\n");
     }
 
     fn runStep(self: *Job, store: *delta.Store) Error!void {
@@ -99,7 +133,11 @@ pub const Job = struct {
                 if (!store.planted.no_scrub) {
                     const h = try s.open(tmp);
                     defer s.close(h);
-                    try scrub_mod.scrub(store.gpa, s, h, self.tokens);
+                    try scrub_mod.scrubSaying(store.gpa, s, h, self.tokens, &self.where);
+                    if (self.log) |w| self.sayCut(w) catch |full| switch (full) {
+                        // The line is cut where the writer's room ends.
+                        error.WriteFailed => {},
+                    };
                 }
                 self.step = if (scrub_first) .apply else .sync;
             },
@@ -135,6 +173,36 @@ pub const Job = struct {
     }
 };
 
+/// Why a step failed, in words where the name of the error does not say it.
+fn reason(err: Error) []const u8 {
+    return switch (err) {
+        error.NoSpace => "the volume is full",
+        error.TooMany => "the folder holds as many forks or checkpoints as Ravine keeps of one computer",
+        else => |e| @errorName(e),
+    };
+}
+
+/// Why the scrub refused the disk.
+fn scrubReason(err: Error) []const u8 {
+    return switch (err) {
+        error.Dirent => "a folder or a link that cannot be read, or something that is neither where a folder should be",
+        error.TooMany => "more entries than Ravine reads",
+        error.Links => "links that lead through more folders than Ravine reads",
+        error.Owner => "a link of a user leads to a file that is not theirs",
+        error.Extent => "the blocks of a file cannot be read",
+        error.Inode => "a name that leads to no file",
+        error.Unreadable => "a block cannot be read",
+        error.Checksum => "a wrong checksum",
+        error.LoginInFields => "the size and times of this inode read as a login",
+        error.Overwritten => "a login or a private key written over the filesystem itself",
+        error.KeyInName => "a file, a link or an attribute whose name holds a whole key: rename it",
+        error.Orphans => "a broken list of deleted files",
+        error.Journal => "a journal that cannot be replayed",
+        error.Feature => "a feature of ext4 that Ravine does not read",
+        else => |e| reason(e),
+    };
+}
+
 /// Refuses a fork more than the folder holds, which would keep the store from listing it: every
 /// fork's file counts, made or being made.
 fn roomForOne(s: StorageIo) Error!void {
@@ -163,9 +231,21 @@ fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
     }
 }
 
-/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once.
-pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8) Error!void {
-    var job = try Job.start(store, source, id, tokens);
+/// The longest line a fork that is not made says of itself.
+pub const log_line_max = 2048;
+
+/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. `lines` gets a line when a
+/// private key was cut, and one that says at which step and for what reason when the fork is not
+/// made, with nothing in them of the disk's text.
+pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, lines: *std.Io.Writer) Error!void {
+    var job = Job.start(store, source, id, tokens) catch |err| {
+        lines.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
+            // The line is cut where the writer's room ends.
+            error.WriteFailed => {},
+        };
+        return err;
+    };
+    job.log = lines;
     for (0..std.enums.values(Step).len) |_| {
         if (job.isMade()) return;
         try job.advance(store);
@@ -214,6 +294,86 @@ test "a fork that fails after its rename leaves no made disk" {
     try testing.expectError(error.NoSpace, job.advance(&store));
     var rb: [io_mod.name_max]u8 = undefined;
     try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 9)) == null);
+}
+
+/// The line a fork of `disk` says of itself, in `out`; `made` says whether it must be made.
+fn forkLine(disk: []const u8, made: bool, out: *[log_line_max]u8) ![]const u8 {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try sim.writeDurable(chain_mod.disk_name, disk);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var w: std.Io.Writer = .fixed(out);
+    make(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"}, &w) catch {
+        try testing.expect(!made);
+        return w.buffered();
+    };
+    try testing.expect(made);
+    return w.buffered();
+}
+
+test "a fork that is not made says at which login and inode and why, and nothing of the disk's text" {
+    const disk = try testing.allocator.alloc(u8, 64 * image.block_size);
+    defer testing.allocator.free(disk);
+    var out: [log_line_max]u8 = undefined;
+    try image.format(disk, true);
+    try testing.expectEqualStrings("", try forkLine(disk, true, &out));
+    // A home whose name holds a token, and in it a link to a folder that is broken.
+    try image.makeDir(disk, 13, 40, image.root_ino, image.root_block, "home");
+    try image.makeDir(disk, 14, 41, 13, 40, "ghp_0123456789abcdefghijABCDEFGHIJ012345");
+    try image.makeDir(disk, 15, 42, image.root_ino, image.root_block, "secretplace");
+    try image.makeLink(disk, 16, 41, ".codex", "/secretplace", 0);
+    std.mem.writeInt(u16, disk[image.itable_block * image.block_size + 14 * image.inode_size ..][0..2], 0, .little);
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: looking for logins and host keys, .codex/auth.json in a home, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, false, &out));
+    // A file whose times spell a token: its owner may set two of them, and wait for the third.
+    try image.format(disk, true);
+    try image.makeFile(disk, 13, 40, image.root_block, "a.txt", "a text");
+    @memcpy(image.inodeBytes(disk, 13)[8..20], "RAVINETOK-ab");
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: reading the files for tokens and keys, inode 13: the size and times of this inode read as a login\n", try forkLine(disk, false, &out));
+    // A file with a key that starts and never ends: the fork is made.
+    const big = try testing.allocator.alloc(u8, 140 * image.block_size);
+    defer testing.allocator.free(big);
+    try image.format(big, true);
+    image.writeInode(big, 13, 0x8180, 100 * image.block_size, 1, 30, 100, 1);
+    image.setInodeUsed(big, 13, true);
+    @memset(big[30 * image.block_size ..][0 .. 100 * image.block_size], 'Q');
+    const key_line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    const head = "-----BEGIN RSA PRIVATE KEY-----\n" ++ key_line ++ key_line;
+    @memcpy(big[30 * image.block_size ..][0..head.len], head);
+    try testing.expectEqualStrings("fork 9: a private key with one end missing was in inode 13: what was found of it is erased, and a part of it may be left\n", try forkLine(big, true, &out));
+}
+
+test "a fork says that a key was cut only when a line of one went and an end of it was not found" {
+    const disk = try testing.allocator.alloc(u8, 64 * image.block_size);
+    defer testing.allocator.free(disk);
+    var out: [log_line_max]u8 = undefined;
+    const line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    // As Go's own tests hold a key: its header says it is one for tests.
+    const whole = "-----BEGIN RSA TESTING KEY-----\n" ++ line ++ line ++ "TUlJRQ==\n-----END RSA PRIVATE KEY-----\n";
+    const none = "It starts with -----BEGIN PRIVATE KEY-----\nssh-rsa " ++ line[0..64] ++ line[0..64] ++ " ana@example.org\n";
+    for ([_][]const u8{ whole, none }) |text| {
+        try image.format(disk, true);
+        try image.makeFile(disk, 13, 40, image.root_block, "a.txt", text);
+        try testing.expectEqualStrings("", try forkLine(disk, true, &out));
+    }
+}
+
+test "a fork refused before it starts says why" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var rb: [io_mod.name_max]u8 = undefined;
+    for (0..forks_max) |i| try sim.writeDurable(chain_mod.fork_raw(&rb, 100 + i), "made");
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var out: [log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try testing.expectError(error.TooMany, make(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"}, &w));
+    try testing.expectEqualStrings("fork 9 was not made: starting: the folder holds as many forks or checkpoints as Ravine keeps of one computer\n", w.buffered());
 }
 
 test "a start removes the disks of forks the engine never recorded made" {
