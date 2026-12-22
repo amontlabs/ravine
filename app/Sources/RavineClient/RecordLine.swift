@@ -85,11 +85,74 @@ public struct RecordQuery: Hashable, Sendable {
 /// which `UIContractParityTests` holds the same.
 public enum RecordLineKind: Hashable, Sendable {
     case event(RavineEventKind)
-    case modelCall, toolCall, fileChange, hostReached, control, gap, diskGap, silence, report
-    case mark, caller, keychainStore, firstSeenHost, lookup, handshakeFailed
-    case requestRefused, foreignCredential, secretSwapped, placeholderSeen, request, replyRefused
-    case requestBodyNotRead, replyCut, secretRemoved, reply, replyRewritten, websocket
-    case held, holdEnded, yesSpent, hostReconnected, network, service, serviceCall, headerSet, headerRemoved
+    case modelCall
+    case toolCall
+    case fileChange
+    case hostReached
+    case control
+    /// Lines the recorder lost.
+    case gap
+    /// Changes the disk tap could not see.
+    case diskGap
+    /// A source that said nothing when it should have.
+    case silence
+    case report
+    /// The recorder's marks of where a count opens and ends.
+    case mark
+    /// Who called the engine, as the recorder writes it.
+    case caller
+    /// Where the engine keeps its keys, as the recorder writes it.
+    case keychainStore
+    /// A host the boundary saw named for the first time.
+    case firstSeenHost
+    /// A name the boundary looked up.
+    case lookup
+    /// A TLS handshake the boundary could not complete.
+    case handshakeFailed
+    /// A request the boundary refused to send.
+    case requestRefused
+    /// A credential that is not the computer's own, sent to a secret's host.
+    case foreignCredential
+    /// A placeholder the boundary swapped for its secret.
+    case secretSwapped
+    /// A secret's placeholder the boundary saw and did not swap.
+    case placeholderSeen
+    /// A request the boundary sent.
+    case request
+    /// A reply the boundary refused to pass on.
+    case replyRefused
+    /// A request whose body the boundary sent without reading it.
+    case requestBodyNotRead
+    /// A reply the boundary cut short.
+    case replyCut
+    /// A secret's value the boundary removed from a reply before the computer read it.
+    case secretRemoved
+    /// A reply the boundary passed on.
+    case reply
+    /// A reply the boundary changed before passing it on.
+    case replyRewritten
+    /// A WebSocket the boundary carried, and what of it the boundary did not read.
+    case websocket
+    /// A request or connection the boundary held for your answer.
+    case held
+    /// A held request that ended without going on: at Ravine's limit, by its program, by a stop,
+    /// or by a rule.
+    case holdEnded
+    /// A yes the boundary spent on the request it let through.
+    case yesSpent
+    /// A host the boundary connected to again for a request it let through.
+    case hostReconnected
+    /// A host the boundary reached, as records of the first version name it.
+    case network
+    /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
+    /// refused (no preamble, a port not granted, a grant revoked).
+    case service
+    /// A call on a channel to a service of your Mac, as the boundary decided it.
+    case serviceCall
+    /// A header the boundary set on a call to a service of your Mac (`Host`).
+    case headerSet
+    /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
+    case headerRemoved
     case other(String)
 
     /// Every kind named here that is not an engine event or `other`, as written.
@@ -98,7 +161,8 @@ public enum RecordLineKind: Hashable, Sendable {
         .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
     ] + boundary
 
-    /// The kinds the boundary writes of what it did to a request or a reply, and v1 `network`.
+    /// The kinds the boundary writes of what it did to a request or a reply, and the first
+    /// version's `network`: facts, each shown under its own name.
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
         .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
@@ -107,8 +171,14 @@ public enum RecordLineKind: Hashable, Sendable {
 
     private static let namedByRaw: [String: RecordLineKind] = Dictionary(uniqueKeysWithValues: named.map { ($0.rawValue, $0) })
 
+    /// The kind a line names. Only a line whose source is an engine event names an engine
+    /// event: the same name on a line from outside the engine is kept as `other`, so nothing
+    /// written from outside is ever read as the engine's.
     public init(rawValue: String, fromEngine: Bool = true) {
-        if let e = RavineEventKind(rawValue: rawValue) { self = fromEngine ? .event(e) : .other(rawValue); return }
+        if let e = RavineEventKind(rawValue: rawValue) {
+            self = fromEngine ? .event(e) : .other(rawValue)
+            return
+        }
         self = Self.namedByRaw[rawValue] ?? .other(rawValue)
     }
 
@@ -281,8 +351,9 @@ public struct RecordEventDecoder {
 }
 
 /// Single-pass strict UTF-8 JSON parser for record lines: enforces UTF-8/no-NUL, bounded depth
-/// (`<= RavineJSON.maxDepth`), canonical top-level `"source"` (no duplicates, strict integer
-/// `engine_event`), and extracts the 8 common fields directly without a throwaway dictionary.
+/// (`<= RavineJSON.maxDepth`), canonical top-level `"source"` (no duplicates, and
+/// `engine_event` written with digits alone, since Zig's `std.json` reads `3.0` as a float),
+/// and extracts the 8 common fields directly without a throwaway dictionary.
 private struct RecordJSONParser {
     private static let syntaxError = RavineError.decodingFailed("RecordLine: invalid JSON")
     private static let notUTF8Error = RavineError.decodingFailed("JSON is not UTF-8")
@@ -346,7 +417,10 @@ private struct RecordJSONParser {
         guard let isText = isVal?.stringValue, let isVal = RecordLineIs(rawValue: isText) else { throw fail("no is") }
         let fromEngine = if case .engineEvent = parsedSource { true } else { false }
         let fromInside = if case .inside = parsedSource { true } else { false }
+        // The recorder writes every engine event as a fact.
         guard !fromEngine || isVal == .fact else { throw fail("an engine event that is a report") }
+        // A program inside the computer only ever reports: a line of it that says it is a fact
+        // is not one Ravine wrote. Its lines, and only its, are of version 2.
         guard !fromInside || isVal == .report else { throw fail("a source inside the computer that says it is a fact") }
         guard fromInside == (vNum == 2) else { throw fail("a source inside the computer is written in version 2 alone") }
         guard let kindText = kind?.stringValue else { throw fail("no kind") }
@@ -894,7 +968,9 @@ public struct RecordEntryDecoder: Sendable {
     }
 }
 
-/// Reads a time as the engine writes it (`2026-11-28T10:01:00.000000000Z`).
+/// Reads a time as the engine writes it (`2026-11-28T10:01:00.000000000Z`): exactly that form, a
+/// real instant of the UTC calendar from 1970 to the last nanosecond an `Int64` holds. Anything
+/// else is nil.
 public func parseRFC3339(_ text: String) -> Int64? {
     var copy = text
     return copy.withUTF8 { s in

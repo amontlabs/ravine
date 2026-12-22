@@ -232,6 +232,8 @@ public final class LiveRavineClient: RavineClientProtocol {
     public func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists { try readDecoded(HostLists.self) { ravine_network_list_hosts($0, computer, $1) } }
 
     public func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
+        // Each kind of rule has a call of its own, without the other kinds' fields: a rule that
+        // names one is refused, never sent with it lost.
         if rule.isServiceRule {
             guard rule.host.isEmpty, !rule.isToolRule else { throw .failed(.invalidArgument, message: "a service rule names no host or tool") }
             return try networkAddServiceRule(computer: computer, rule: rule)
@@ -271,6 +273,8 @@ public final class LiveRavineClient: RavineClientProtocol {
 
     // secrets
     public func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult {
+        // The bytes are wiped on every way out: here when the handle is closed, else inside
+        // `consumeAndWipe`, under its lock, whatever the call does.
         let raw: UInt64
         do { raw = try handle.openRaw() } catch { value.wipe(); throw error }
         return try value.consumeAndWipe { (bytes) throws(RavineError) -> RavineAcceptedResult in
@@ -370,6 +374,7 @@ public final class LiveRavineClient: RavineClientProtocol {
         do {
             data = try read { h, out in
                 manifest.withUnsafeBytes { raw in
+                    // Never NULL, even for no bytes, which the engine refuses as text that is not JSON.
                     withUnsafePointer(to: CChar(0)) { none in
                         ravine_extensions_import(h, RavineStr(ptr: raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none, len: raw.count), out)
                     }

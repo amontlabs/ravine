@@ -125,7 +125,7 @@ public enum JSONValue: Hashable, Sendable, Codable {
 
 /// The JSON forms of `libravine_client`'s answers: snake_case keys, `"v"` first.
 enum RavineJSON {
-    /// Every answer of this build's form carries `"v": 7`, the protocol's version. Record lines
+    /// Every answer of this build's form carries `"v"`, the protocol's version. Record lines
     /// carry the record's own version instead (`RecordLine.formatVersion`), and the JSON text of
     /// an extensions or a panels read, which the engine writes as its own form, carries none.
     static let version = 9
