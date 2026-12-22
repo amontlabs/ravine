@@ -1638,6 +1638,16 @@ final class FleetHarness {
         }
     }
 
+    /// An older server that speaks no version of the protocol this Mac does is updated in place, as
+    /// any older one: it is never taken for a newer one that asks for this Mac's app to be updated.
+    @Test func anOlderServerPastABreakingVersionIsUpdatedInPlace() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        try await updating([older], unsupported: true) { fleet, _, checks, installs in
+            try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
+            #expect(fleet.serverUpdateState[devbox] == .same && fleet.remoteVersions[devbox] == "0.2.0")
+        }
+    }
+
     @Test func disconnectReconnectAfterAutoUpdateDoesNotTriggerSecondAutoUpdateLoop() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-autolatch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

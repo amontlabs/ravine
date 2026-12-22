@@ -719,7 +719,8 @@ public final class FleetStore {
                 self.refreshPlatform(for: host)
                 self.noteSeen(host)
             }
-            if case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
+            let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
+            if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
                 let alreadyNewer: String? = if case .newer(let probed) = self.serverUpdateState[host] {
                     probed.flatMap { $0 != self.localVersion ? $0 : nil }
                 } else {
@@ -1049,7 +1050,14 @@ public final class FleetStore {
             defer { if !Task.isCancelled { self?.versionProbeTasks.removeValue(forKey: hostName) } }
             let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
             guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil, case .newer = self.serverUpdateState[host],
-                  let check, check.outcome == .newerInstalled,
+                  let check else { return }
+            if check.outcome == .olderInstalled, check.platform == .linux, self.attemptedAutoUpdateVersions[hostName] != version {
+                // It is this Mac that is newer: the server is updated as any older one.
+                self.remoteVersions[host] = check.installedVersion
+                await self.updateServer(hostName)
+                return
+            }
+            guard check.outcome == .newerInstalled,
                   let installed = check.installedVersion, !installed.isEmpty, installed != self.localVersion else { return }
             self.remoteVersions[host] = installed
             self.serverUpdateState[host] = .newer(remoteVersion: installed)
