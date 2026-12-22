@@ -355,16 +355,24 @@ fn runPrep(p: PrepArgs) u8 {
     };
 }
 
-/// Computers whose helpers publish a socket in `{data}/h` now, this one among them: each gets
-/// its share of the Mac's budget for gvproxy.
-fn computersRunning(data: []const u8) u32 {
+/// Computers whose helpers answer on a socket in `{data}/h` now, and this one, `computer`: each gets
+/// its share of the Mac's budget for gvproxy. A helper that ended leaves its socket there until the
+/// computer is dropped, and nothing answers on it.
+fn computersRunning(data: []const u8, computer: u64) u32 {
     var buf: sys.PathBuf = undefined;
     const h = sys.pathZ(&buf, "{s}/h", .{data}) catch return 1;
     const names = sys.listDir(std.heap.c_allocator, h) catch return 1;
     defer sys.freeNames(std.heap.c_allocator, names);
     var n: u32 = 1;
     for (names) |name| {
-        if (std.mem.endsWith(u8, name, ".sock")) n += 1;
+        const hex = std.mem.cutSuffix(u8, name, ".sock") orelse continue;
+        const id = computerId(hex) orelse continue;
+        if (id == computer) continue;
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ h, name }) catch continue;
+        const fd = io.socket.connect(path) catch continue;
+        sys.close(fd);
+        n += 1;
     }
     return n;
 }
@@ -393,7 +401,7 @@ fn runManaged(r: RunArgs) u8 {
         .data = r.data,
         .generation = r.generation,
         .kernel = kernel,
-        .gvproxy = .{ .program = gv, .guard = exe, .computers = computersRunning(r.data) },
+        .gvproxy = .{ .program = gv, .guard = exe, .computers = computersRunning(r.data, r.computer) },
         .lifeline = r.lifeline,
         .vcpus = r.cpus,
         .ram_mib = r.mem,
@@ -539,6 +547,25 @@ test "a helper started with launchd's few open files may hold every connection i
     var code: c_int = 0;
     try testing.expectEqual(pid, std.c.waitpid(pid, &code, 0));
     try testing.expectEqual(@as(c_int, 0), code);
+}
+
+test "a computer's share of the Mac's budget counts the computers that run, not the sockets left" {
+    const dir = try daemon.lock.TestDir.make();
+    var h_buf: sys.PathBuf = undefined;
+    const h = try sys.pathZ(&h_buf, "{s}/h", .{dir.path()});
+    try sys.mkdirPrivate(h);
+    defer sys.removeTree(testing.allocator, dir.path(), 4) catch |err| std.debug.print("left behind: {t}\n", .{err});
+    // libkrun ends a helper's process when its guest powers off: its socket stays. This computer
+    // has one from its last run, another computer is stopped, and a third runs.
+    var live: daemon.control.Listener = undefined;
+    for ([_]u64{ 1, 2, 3 }) |id| {
+        var buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const l = try daemon.control.Listener.open(try daemon.control.socketPath(&buf, dir.path(), id));
+        if (id == 3) live = l else sys.close(l.fd);
+    }
+    defer live.close();
+    try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 1));
+    try testing.expectEqual(@as(u32, 2), computersRunning(dir.path(), 9));
 }
 
 test "the helper's process can write no core file" {
