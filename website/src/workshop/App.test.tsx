@@ -187,8 +187,11 @@ describe('Workshop App', () => {
     const skip = document.body.appendChild(Object.assign(document.createElement('a'), { href: '#main', className: 'skip-link' }));
     const main = document.body.appendChild(Object.assign(document.createElement('main'), { id: 'main' }));
     render(<App data={REAL_DATA} />, { container: main });
+    const focus = vi.spyOn(main, 'focus');
     await user.click(skip);
     await new Promise((done) => setTimeout(done, 0));
+    // The focus the page gives leaves the scroll where it is.
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
     expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
     expect(window.location.hash).toBe('#area/core');
     expect(document.activeElement).toBe(main);

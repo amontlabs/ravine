@@ -500,6 +500,63 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('never scrolls the page with a focus it gives', () => {
+    const { controller, audio } = setup();
+    const q = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+    // The test moves the focus with the browser's own method, so that only the page's calls are recorded.
+    const own = HTMLElement.prototype.focus;
+    const given = vi.spyOn(HTMLElement.prototype, 'focus');
+    const start = (selector: string) => {
+      own.call(q(selector));
+      q(selector).click();
+    };
+    const key = (name: string) =>
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+    start('[data-video-play]');
+    audio.dispatchEvent(new Event('ended'));
+    start('[data-video-replay]');
+    q('[data-stage-chapter-btn]').click();
+    for (const name of ['ArrowDown', 'ArrowUp', 'End', 'Home', 'Escape']) key(name);
+    q('[data-stage-chapter-btn]').click();
+    (document.activeElement as HTMLElement).click();
+    audio.dispatchEvent(new Event('ended'));
+    start('[data-video-next]');
+    controller.select('overview');
+    own.call(q('#tab-overview'));
+    key('ArrowRight');
+    // Play, the end card twice, Replay, both menus and their arrows, Escape, the chosen chapter, next, the tab.
+    expect(given.mock.calls.length).toBeGreaterThanOrEqual(12);
+    for (const call of given.mock.calls) expect(call).toEqual([{ preventScroll: true }]);
+    controller.destroy();
+  });
+
+  it('scrolls the chapter menu itself to the chapter it moves to', () => {
+    const { controller } = setup();
+    controller.play();
+    const menu = document.querySelector<HTMLElement>('[data-stage-chapter-menu]')!;
+    const items = [...menu.querySelectorAll<HTMLElement>('.stage-chapter-item')];
+    // The menu shows three of its chapters at a time.
+    Object.defineProperty(menu, 'clientHeight', { configurable: true, get: () => 108 });
+    items.forEach((item, i) => {
+      Object.defineProperty(item, 'offsetTop', { configurable: true, get: () => 4 + i * 34 });
+      Object.defineProperty(item, 'offsetHeight', { configurable: true, get: () => 34 });
+    });
+    // It opens on the chapter the film is in.
+    controller.seek(150);
+    document.querySelector<HTMLElement>('[data-stage-chapter-btn]')!.click();
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    expect(menu.scrollTop).toBe(4 + items.length * 34 - 108);
+    const key = (name: string) =>
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+    key('Home');
+    expect(menu.scrollTop).toBe(4);
+    key('ArrowDown');
+    expect(menu.scrollTop).toBe(4);
+    key('End');
+    expect(menu.scrollTop).toBe(4 + items.length * 34 - 108);
+    controller.destroy();
+  });
+
   it('closes the chapter menu when the keyboard leaves it, and not for a press that only drops focus', () => {
     const { controller } = setup();
     const q = (selector: string) => document.querySelector<HTMLElement>(selector)!;

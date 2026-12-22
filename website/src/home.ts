@@ -17,6 +17,8 @@ const STORAGE_SPEED = 'ravine-trilogy-speed';
 const STORAGE_CC = 'ravine-trilogy-cc';
 /** How long Play waits for a film's drawing code before the film plays as scenes in words. */
 const FILM_WAIT_MS = 15_000;
+/** For every focus the page gives: it never moves the page. */
+const IN_PLACE: FocusOptions = { preventScroll: true };
 
 type FullscreenDocument = Document & {
   webkitFullscreenEnabled?: boolean;
@@ -347,9 +349,18 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (chapterMenu) chapterMenu.hidden = true;
     if (chapterBtn) {
       chapterBtn.setAttribute('aria-expanded', 'false');
-      if (returnFocus) chapterBtn.focus();
+      if (returnFocus) chapterBtn.focus(IN_PLACE);
     }
     scheduleFsQuiet();
+  };
+
+  /** Moves to a chapter in the menu. The menu scrolls itself to it, and the page stays where it is. */
+  const focusChapter = (item: HTMLButtonElement | undefined) => {
+    if (!item || !chapterMenu) return;
+    item.focus(IN_PLACE);
+    const bottom = item.offsetTop + item.offsetHeight;
+    if (item.offsetTop < chapterMenu.scrollTop) chapterMenu.scrollTop = item.offsetTop;
+    else if (bottom > chapterMenu.scrollTop + chapterMenu.clientHeight) chapterMenu.scrollTop = bottom - chapterMenu.clientHeight;
   };
 
   const openChapterMenu = () => {
@@ -358,8 +369,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     chapterMenu.hidden = false;
     chapterBtn.setAttribute('aria-expanded', 'true');
     clearFsQuiet();
-    const active = chapterButtons[Math.max(0, lastChapterIndex)] ?? chapterButtons[0];
-    active?.focus();
+    focusChapter(chapterButtons[Math.max(0, lastChapterIndex)] ?? chapterButtons[0]);
   };
 
   const setTranscriptOpen = (next: boolean) => {
@@ -410,12 +420,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
     if (focusLeaves) {
       keyboardFocus = false;
-      toggleBtn?.focus();
+      toggleBtn?.focus(IN_PLACE);
     }
     if (next === 'ended' && focusInsideStage) {
       keyboardFocus = false;
       const target = nextBtn && !nextBtn.hidden ? nextBtn : workshopLink;
-      target?.focus();
+      target?.focus(IN_PLACE);
     }
   };
 
@@ -1331,7 +1341,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     // Between the two films the stage is idle for a moment, so the start itself does not see this button.
     if (focused) {
       keyboardFocus = false;
-      toggleBtn?.focus();
+      toggleBtn?.focus(IN_PLACE);
     }
   });
 
@@ -1432,16 +1442,16 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       closeChapterMenu(true);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
-      chapterButtons[(idx + 1) % chapterButtons.length]?.focus();
+      focusChapter(chapterButtons[(idx + 1) % chapterButtons.length]);
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      chapterButtons[(idx - 1 + chapterButtons.length) % chapterButtons.length]?.focus();
+      focusChapter(chapterButtons[(idx - 1 + chapterButtons.length) % chapterButtons.length]);
     } else if (event.key === 'Home') {
       event.preventDefault();
-      chapterButtons[0]?.focus();
+      focusChapter(chapterButtons[0]);
     } else if (event.key === 'End') {
       event.preventDefault();
-      chapterButtons[chapterButtons.length - 1]?.focus();
+      focusChapter(chapterButtons[chapterButtons.length - 1]);
     }
   });
 
@@ -1677,7 +1687,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (target === null) return;
       event.preventDefault();
       const nextTab = tabs[target];
-      nextTab.focus();
+      nextTab.focus(IN_PLACE);
       const id = nextTab.dataset.videoTab as FilmId;
       if (id in FILMS && id !== current) select(id, { autoplay: false });
     });

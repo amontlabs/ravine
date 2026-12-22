@@ -108,7 +108,7 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
       if (!main) return;
       event.preventDefault();
       main.tabIndex = -1;
-      main.focus();
+      main.focus({ preventScroll: true });
     };
     document.addEventListener('click', skip);
     return () => document.removeEventListener('click', skip);

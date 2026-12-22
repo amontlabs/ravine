@@ -67,6 +67,20 @@ test('Theme menu opens at the selection, supports arrow navigation, and restores
   t.close();
 });
 
+test('No focus the theme menu gives scrolls the page', () => {
+  const t = setup(); const d = t.w.document;
+  const given = [];
+  const own = t.w.HTMLElement.prototype.focus;
+  t.w.HTMLElement.prototype.focus = function (options) { given.push(options?.preventScroll); own.call(this, options); };
+  const trigger = d.querySelector('[data-theme-trigger]');
+  trigger.click();
+  d.activeElement.dispatchEvent(new t.w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  d.activeElement.dispatchEvent(new t.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(d.activeElement, trigger);
+  assert.deepEqual(given, [true, true, true]);
+  t.close();
+});
+
 test('The theme button closes its own menu where a press on it takes focus from the menu first', () => {
   const t = setup(); const d = t.w.document;
   const trigger = d.querySelector('[data-theme-trigger]');
