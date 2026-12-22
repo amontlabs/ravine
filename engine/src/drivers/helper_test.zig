@@ -3751,3 +3751,138 @@ test "a launchctl that hangs is ended at its time, and does not keep the driver 
         b.driver.config.launchctl_path = "/usr/bin/true";
     }
 }
+
+/// Computer 1 as an engine that starts finds it: running, its helper a process of its own that this
+/// driver did not start, which the monitor reaches.
+fn takeBack(b: *Bench) !Stubborn {
+    try b.setUp(1, "main", .limited);
+    const h = try Stubborn.start(b.tmp.path(), 1);
+    errdefer h.end();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    b.driver.driver().setView(b.world.view());
+    try waitSeen(b.sink, &b.seen, isReached);
+    return h;
+}
+
+/// Whether the engine was told that the helper of computer 1 is reached.
+fn isReached(s: *const Seen) bool {
+    for (s.all()) |o| switch (o) {
+        .helper_listening => |l| if (l.computer == cid(1)) return true,
+        .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+    };
+    return false;
+}
+
+fn msSince(begun: u64) !u64 {
+    return (try sys.tryAwakeNs() - begun) / std.time.ns_per_ms;
+}
+
+test "a helper that hangs holds up no other computer, whatever is asked of its own" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    // What the hung helper's own computer waits for meanwhile: nothing but its lifeline, a stop
+    // asked of it, more changes than there are workers, or the stop of a computer whose lease is
+    // wider than asked.
+    const Case = enum { idle, stopping, asked, stale };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = 3_000, .lifeline_retry_ms = 20 });
+        defer b.deinit();
+        const h = try takeBack(&b);
+        defer h.end();
+        // Its number is 64 past the other's.
+        try b.setUp(65, "other", .open);
+        var f: Fake = undefined;
+        try b.fake(&f, 65);
+        defer f.stop();
+        f.relaunch = true;
+        b.computerRow(1).state = .starting;
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(65), .helper_gen = 1, .policy_epoch = 1 } }));
+        b.computerRow(1).state = .running;
+        b.computerRow(1).helper_gen = 1;
+        b.sink.setLive(&.{ cid(1), cid(65) });
+
+        try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.STOP));
+        var stopping = rowOf(.{ .stop_computer = .{ .computer = cid(1) } });
+        switch (case) {
+            .idle => {},
+            .stopping => b.driver.driver().issue(&stopping, b.sink),
+            .asked => for (2..6) |epoch| {
+                const row = rowOf(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = epoch } });
+                b.driver.driver().issue(&row, b.sink);
+            },
+            .stale => {
+                try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+                b.world.state.computer_marks.items[0].last_narrowing = 5;
+                const begun = try sys.tryAwakeNs();
+                b.driver.driver().setView(b.world.view());
+                try testing.expect(try msSince(begun) < 1_000);
+            },
+        }
+        // The monitor comes to the hung one.
+        sys.sleepMs(100);
+        const begun = try sys.tryAwakeNs();
+        for (2..7) |epoch| {
+            try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(65), .mode = .limited }, .epoch = epoch, .narrowing = true } }));
+        }
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(65), .helper_gen = 2, .policy_epoch = 6 } }));
+        // And what the other's helper does is seen: here, that it ended.
+        f.goDown();
+        try waitSeen(b.sink, &b.seen, struct {
+            fn ended(s: *const Seen) bool {
+                return s.exitOf(65) == 2;
+            }
+        }.ended);
+        const took = try msSince(begun);
+        errdefer std.debug.print("took {d} ms\n", .{took});
+        try testing.expect(took < 1_500);
+    }
+}
+
+/// How many more connections the helper of computer 1 has room for, up to `want`: each is made, and
+/// closed once they are counted.
+fn roomLeft(b: *Bench, want: usize) !usize {
+    var buf: [socket.path_len_max + 1]u8 = undefined;
+    const path = try control.socketPath(&buf, b.tmp.path(), 1);
+    var held: [80]sys.Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| sys.close(fd);
+    while (n < want) {
+        const conn = socket.connectStarted(path) catch break;
+        if (conn.pending) {
+            sys.close(conn.fd);
+            break;
+        }
+        held[n] = conn.fd;
+        n += 1;
+    }
+    return n;
+}
+
+test "what is asked of a helper that does not answer does not fill its queue" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 10, .lifeline_retry_ms = 1 });
+    defer b.deinit();
+    const h = try takeBack(&b);
+    defer h.end();
+    try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.STOP));
+    // As a person, or the core, that asks again and again for as long as nothing comes of it.
+    for (2..102) |epoch| {
+        try testing.expect(try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = epoch } }) != .ok);
+    }
+    sys.sleepMs(500);
+    try testing.expectEqual(@as(usize, 40), try roomLeft(&b, 40));
+    // One that answers again is asked again, and the engine told that it is reached.
+    b.seen = .{};
+    b.driver.config.cmd_timeout_ms = 2_000;
+    try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.CONT));
+    try waitSeen(b.sink, &b.seen, isReached);
+    for (0..2_000) |_| {
+        if (try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 200 } }) == .ok) break;
+        sys.sleepMs(1);
+    } else return error.TestUnexpectedResult;
+}
