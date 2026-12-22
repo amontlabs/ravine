@@ -123,7 +123,7 @@ test "a hundred writes go through one at a time, each forgotten, none landed by 
     try testing.expectEqual(@as(u64, 0), r.hook.stats.failed);
     // The hook copied and flushed, and never wrote `disk.raw`: libkrun does.
     try testing.expectEqualSlices(u8, before_img, r.disk());
-    try testing.expect(!r.hook.paused_by_fault);
+    try testing.expect(!r.hook.pausedByFault());
 }
 
 test "the copies of a first write are on the drive before the hook lets it through" {
@@ -162,27 +162,27 @@ test "a copy or a flush that fails fails the change and pauses; a change past th
     // The volume is full when the copy is written.
     r.sim.fault = .{ .at = r.sim.op_calls[@backingInt(sio.Op.write)] + 1, .op = .write, .effect = .no_space };
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
-    try testing.expect(r.hook.paused_by_fault);
+    try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(usize, 0), r.store.inFlight());
     // A change failed in `before` gets no `done`: nothing is in flight.
     try testing.expect(!r.hook.in_flight);
     // Paused, every change fails until the helper lets the computer go on.
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, bs, bs));
     r.hook.unpause();
-    try testing.expect(!r.hook.paused_by_fault);
+    try testing.expect(!r.hook.pausedByFault());
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 0, bs));
     try r.done(.write, 0, bs, true);
 
     // The flush fails.
     r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write_zeroes, 5 * bs, bs));
-    try testing.expect(r.hook.paused_by_fault);
+    try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(u64, 3), r.hook.stats.failed);
     r.hook.unpause();
 
     // Past the disk's end: refused, nothing paused.
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.discard, 32 * bs, bs));
-    try testing.expect(!r.hook.paused_by_fault);
+    try testing.expect(!r.hook.pausedByFault());
     // A change of nothing changes nothing.
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, 0, 0));
     try testing.expectEqual(@as(usize, 0), r.store.inFlight());
@@ -441,7 +441,7 @@ test "a flush of the disk that fails pauses the computer" {
     var out: [delta.moments_max]u64 = undefined;
     r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectError(error.NoSpace, r.hook.flushDisk(&out));
-    try testing.expect(r.hook.paused_by_fault);
+    try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
 }
 
@@ -522,5 +522,30 @@ test "a guest writing without a pause never keeps a moment waiting" {
     writer.stop.store(true, .release);
     t.join();
     try testing.expectEqual(@as(?u64, 39), r.store.openId());
-    try testing.expect(!r.hook.paused_by_fault);
+    try testing.expect(!r.hook.pausedByFault());
+}
+
+test "a computer that goes on is not paused for the fault it was resumed from, and is for the next one" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
+    try testing.expect(r.hook.pausedByFault());
+    // A change the guest had asked for before it was paused is refused, and says the same fault.
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, bs, bs));
+    try testing.expect(r.hook.pausedByFault());
+    {
+        // Resumed while the worker is in the middle of a change: nothing waits for it.
+        r.hook.mutex.lock();
+        defer r.hook.mutex.unlock();
+        r.hook.unpause();
+        try testing.expect(!r.hook.pausedByFault());
+    }
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 0, bs));
+    try r.done(.write, 0, bs, true);
+    try testing.expect(!r.hook.pausedByFault());
+    r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 8 * bs, bs));
+    try testing.expect(r.hook.pausedByFault());
 }

@@ -27,8 +27,10 @@
 //! process, and the lock goes with it. A stand-in for libkrun returns instead, and `deinit` tears
 //! everything down in the reverse order.
 //!
-//! Every command is taken under one lock, one at a time: a pause, a checkpoint and a policy
-//! never interleave.
+//! Every command that changes what the computer may do is taken under one lock, one at a time: a
+//! pause, a policy and a secret never interleave. A checkpoint and a fork wait for the guest's disk,
+//! which the guest may keep busy for as long as it likes, so they are taken under a lock of their
+//! own (`disk_mutex`), and nothing waits for the disk or its hook while it holds the first.
 
 const std = @import("std");
 const io = @import("io");
@@ -188,8 +190,11 @@ pub const Runner = struct {
 
     helper: daemon.Helper,
     held: ?daemon.lock.Lock = null,
-    /// Every command, and the supervisor's tick, under it.
+    /// Every command but those of the disk, and the supervisor's tick, under it. Its holder never
+    /// waits for `disk_mutex`, the write hook's lock or `bridge_mutex`, which the guest's disk keeps.
     mutex: sys.Mutex = .{},
+    /// A checkpoint or a fork, one at a time. Taken before the write hook's lock.
+    disk_mutex: sys.Mutex = .{},
     phase: control.Phase = .waiting,
     stopping: std.atomic.Value(bool) = .init(false),
     stop_asked: std.atomic.Value(bool) = .init(false),
@@ -768,11 +773,7 @@ pub const Runner = struct {
     }
 
     pub fn pauseOnFault(r: *Runner) void {
-        if (!r.hook_ready) return;
-        r.hook.mutex.lock();
-        const fault = r.hook.paused_by_fault;
-        r.hook.mutex.unlock();
-        if (!fault) return;
+        if (!r.hook_ready or !r.hook.pausedByFault()) return;
         switch (r.phase) {
             .booted => {
                 const h = r.handle orelse return;
@@ -823,6 +824,10 @@ pub const Runner = struct {
     fn drain(r: *Runner) void {
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
+        r.drainLocked();
+    }
+
+    fn drainLocked(r: *Runner) void {
         r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
@@ -992,6 +997,16 @@ pub const Runner = struct {
                 r.reached.pushLast();
                 return .ok;
             },
+            .register_launch => |l| return r.registerLaunch(l.run, l.name, l.token),
+            .checkpoint, .fork => {
+                r.disk_mutex.lock();
+                defer r.disk_mutex.unlock();
+                return switch (cmd.*) {
+                    .checkpoint => |k| r.checkpoint(k.id),
+                    .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
+                    else => refused,
+                };
+            },
             else => {},
         }
         r.mutex.lock();
@@ -1012,11 +1027,8 @@ pub const Runner = struct {
             .wipe_secret => |w| r.detachSecret(w.id),
             .pause => r.pause(),
             .@"resume" => r.unpause(),
-            .checkpoint => |k| r.checkpoint(k.id),
-            .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
-            .register_launch => |l| r.registerLaunch(l.run, l.name, l.token),
             // Taken before the lock, by `command`.
-            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again => refused,
+            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again, .register_launch, .checkpoint, .fork => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
@@ -1285,7 +1297,11 @@ pub const Runner = struct {
         r.phase = .paused;
         // A paused computer's held requests end, saying so; their asks stay open.
         r.net.endHolds();
-        r.drain();
+        // Another thread that has the bridge drains the rings itself, or their loop does next.
+        if (r.bridge_mutex.tryLock()) {
+            defer r.bridge_mutex.unlock();
+            r.drainLocked();
+        }
         return .ok;
     }
 
@@ -1355,8 +1371,8 @@ pub const Runner = struct {
         };
         {
             // The store is the write hook's: no change lands while the fork reads it.
-            r.hook.mutex.lock();
-            defer r.hook.mutex.unlock();
+            r.hook.enter();
+            defer r.hook.leave();
             const st = if (r.store) |*s| s else return error.Failed;
             // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
             const chain = storage.chain.Chain.load(st.s) catch return error.Failed;

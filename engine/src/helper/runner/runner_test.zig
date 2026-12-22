@@ -2485,9 +2485,7 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
 
-    run.r.hook.mutex.lock();
-    run.r.hook.paused_by_fault = true;
-    run.r.hook.mutex.unlock();
+    run.r.hook.fault.store(.failed, .release);
     run.r.pauseOnFault();
     switch (try mon.next()) {
         .paused_by_fault => {},
@@ -2606,6 +2604,54 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
             try testing.expectEqual(@as(u64, 1), conn.boundary_n);
         },
         .file => return error.TestUnexpectedResult,
+    }
+    try run.stop();
+}
+
+/// A command sent on a connection of its own and not answered yet.
+fn send(r: *managed.Runner, cmd: control.Command) !*control.Client {
+    const cl = try client(r);
+    errdefer closeClient(cl);
+    try cl.send(cmd);
+    return cl;
+}
+
+/// Waits, 10 s at most, until `n` calls of the control threads wait for the write hook or hold it.
+fn awaitHookCallers(r: *managed.Runner, n: u32) !void {
+    for (0..2000) |_| {
+        if (r.hook.callers.load(.acquire) == n) return;
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a change of the guest's that keeps the disk hook's lock holds up no command but a checkpoint" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hosts = [_][]const u8{"example.com"};
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &hosts, .value = "value-five-0123456789" } }));
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &hosts, .value = "value-six-0123456789" } }));
+    {
+        // As a discard of the whole disk keeps it, while each block is copied.
+        run.r.hook.mutex.lock();
+        defer run.r.hook.mutex.unlock();
+        const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+        defer closeClient(checkpoint);
+        try awaitHookCallers(run.r, 1);
+        // The tick looks at the store every 10 ms meanwhile.
+        try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+        try expectOk(try ask(run.r, .{ .register_launch = .{ .run = 1, .name = "agent", .token = "0123456789abcdef" } }));
+        try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+        try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 3 } }));
+        try expectOk(try ask(run.r, .{ .wipe_secret = .{ .id = 6 } }));
+        try testing.expect(!run.r.vault.holds(5) and !run.r.vault.holds(6));
+        try expectOk(try ask(run.r, .pause));
+        try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+        try expectOk(try ask(run.r, .@"resume"));
+        try expectOk(try ask(run.r, .stop));
     }
     try run.stop();
 }

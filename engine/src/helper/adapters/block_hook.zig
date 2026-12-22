@@ -19,7 +19,7 @@
 //! comes first: `before` lets no new change through while one waits, so a guest that writes
 //! without a pause never keeps it waiting past the change in flight.
 //!
-//! A copy or a flush that fails fails the change and pauses the store; `paused_by_fault` tells
+//! A copy or a flush that fails fails the change and pauses the store; `pausedByFault` tells
 //! the helper's control loop to pause the computer. A change past the disk's end is refused and
 //! pauses nothing.
 //!
@@ -29,8 +29,11 @@
 //! same way. A write of zeroes or a discard is handed to it as the zeros that landed, up to
 //! `zeroes_read_max` bytes, and as a `zeroes_unread` gap past that.
 //!
-//! Every function takes `mutex`: libkrun's worker thread calls `before`, `written` and `done`,
-//! the helper's control thread `takeMoment`, `flushDisk` and `unpause`.
+//! libkrun's worker thread calls `before`, `written` and `done`, and a control thread of the
+//! helper `takeMoment`, `flushDisk`, and `enter` and `leave` around what else it does with the
+//! store: each takes `mutex`, which the guest may keep for as long as its change takes. The helper
+//! never waits for it while it holds the lock its commands are taken under. `pausedByFault` and
+//! `unpause` take no lock.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -69,6 +72,15 @@ pub const Stats = struct {
     moments_waited: u64 = 0,
 };
 
+/// What the disk's worker and the helper's control loop tell each other of a fault.
+pub const Fault = enum(u8) {
+    none,
+    /// A copy or a flush failed: the computer is to be paused.
+    failed,
+    /// The computer goes on: the worker tells the store before the next change.
+    resumed,
+};
+
 pub const Hook = struct {
     mutex: io.sys.Mutex = .{},
     store: *storage.Store,
@@ -78,13 +90,14 @@ pub const Hook = struct {
     /// Where the filesystem the observer reads starts on the disk, in bytes.
     fs_offset: u64 = 0,
     next_req_id: u64 = 1,
-    /// A copy or a flush failed: the helper pauses the computer.
-    paused_by_fault: bool = false,
+    /// One word, so that neither side ever undoes what the other said last.
+    fault: std.atomic.Value(Fault) = .init(.none),
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
-    /// Moments waiting for the change in flight: `before` lets no new change through meanwhile.
-    moment_waiters: u32 = 0,
-    /// Signalled when the change in flight is done, and when a moment was made.
+    /// Calls of the control threads that wait for `mutex` or hold it, each counted before it asks:
+    /// `before` lets them in before a new change.
+    callers: std.atomic.Value(u32) = .init(0),
+    /// Signalled when the change in flight is done, and when a control thread leaves.
     settled: io.sys.Cond = .{},
     stats: Stats = .{},
 
@@ -116,7 +129,8 @@ pub const Hook = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         // A moment asked for is made before the next change.
-        while (self.moment_waiters > 0) self.settled.wait(&self.mutex);
+        self.letIn();
+        if (self.fault.cmpxchgStrong(.resumed, .none, .acq_rel, .acquire) == null) self.store.unpause();
         switch (kind) {
             .write => self.stats.writes += 1,
             .write_zeroes => self.stats.zeroes += 1,
@@ -144,6 +158,11 @@ pub const Hook = struct {
         return self.letThrough(kind);
     }
 
+    /// Lets every control thread that waits go first; the lock is free meanwhile.
+    fn letIn(self: *Hook) void {
+        while (self.callers.load(.acquire) > 0) self.settled.wait(&self.mutex);
+    }
+
     /// The change goes on to the disk: in flight until `done`. A write's bytes are asked for
     /// only while an observer reads them.
     fn letThrough(self: *Hook, kind: krun.WriteKind) krun.HookVerdict {
@@ -166,7 +185,10 @@ pub const Hook = struct {
         self.stats.failed += 1;
         switch (err) {
             error.OutOfRange => {},
-            else => self.paused_by_fault = true,
+            // The store paused before: said again only when nobody was told, so a computer that
+            // goes on is not paused for the fault it was resumed from.
+            error.Paused => _ = self.fault.cmpxchgStrong(.none, .failed, .acq_rel, .acquire),
+            else => self.fault.store(.failed, .release),
         }
         return .fail;
     }
@@ -252,21 +274,27 @@ pub const Hook = struct {
         }
     }
 
-    // --- The helper's control thread.
+    // --- The helper's control threads.
+
+    /// Takes the hook's lock for a control thread, before the guest's next change.
+    pub fn enter(self: *Hook) void {
+        _ = self.callers.fetchAdd(1, .acq_rel);
+        self.mutex.lock();
+    }
+
+    pub fn leave(self: *Hook) void {
+        _ = self.callers.fetchSub(1, .acq_rel);
+        self.settled.broadcast();
+        self.mutex.unlock();
+    }
 
     /// A checkpoint's moment, made between two changes: once the change in flight, if any, is
     /// done. libkrun's worker makes the change it let through in one call to the disk and then
     /// says so, so the wait lasts that call, landed or failed.
     pub fn takeMoment(self: *Hook, id: u64) delta.Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.enter();
+        defer self.leave();
         if (self.in_flight) self.stats.moments_waited += 1;
-        self.moment_waiters += 1;
-        defer {
-            self.moment_waiters -= 1;
-            // `before` waits for the moment: it goes on, made or refused.
-            self.settled.broadcast();
-        }
         while (self.in_flight) self.settled.wait(&self.mutex);
         try self.store.moment(id);
     }
@@ -274,21 +302,27 @@ pub const Hook = struct {
     /// `F_FULLFSYNC` of `disk.raw`: the moments it takes, copied into `out`. A flush that fails
     /// pauses the store, and the computer.
     pub fn flushDisk(self: *Hook, out: *[delta.moments_max]u64) delta.Error![]const u64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.enter();
+        defer self.leave();
         const taken = self.store.flushDisk() catch |err| {
-            self.paused_by_fault = true;
+            self.fault.store(.failed, .release);
             return err;
         };
         @memcpy(out[0..taken.len], taken);
         return out[0..taken.len];
     }
 
-    /// The computer goes on after a pause for a fault the helper dealt with.
+    /// Whether a copy or a flush failed and the computer is to be paused.
+    pub fn pausedByFault(self: *const Hook) bool {
+        return switch (self.fault.load(.acquire)) {
+            .failed => true,
+            .none, .resumed => false,
+        };
+    }
+
+    /// The computer goes on after a pause for a fault the helper dealt with: the store takes
+    /// changes again from the next one.
     pub fn unpause(self: *Hook) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.store.unpause();
-        self.paused_by_fault = false;
+        self.fault.store(.resumed, .release);
     }
 };
