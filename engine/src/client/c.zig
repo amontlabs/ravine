@@ -1703,8 +1703,10 @@ pub export fn ravine_record_query(h: RavineClient, computer: u64, since_ns: Ravi
     var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     const which = std.enums.fromInt(api.RecordIs, is) orelse {
+        // Said before the handle is let go: the library may be shut down right after.
+        const status = refused(.invalid_input);
         release(e);
-        return refused(.invalid_input);
+        return status;
     };
     release(e);
     return readAllLines(h, o, client_mod.RecordPages, recordQueryOf(computer, since_ns, until_ns, kinds, which, limit, after_seq));
