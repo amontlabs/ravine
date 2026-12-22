@@ -966,9 +966,11 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  }
     \\  # Looks among the processes for an engine of this user started from the programs' directory, and
     \\  # leaves its number in ENGINE, or nothing. Fails when they cannot all be seen. An engine keeps
-    \\  # what it runs from its own user (`/proc/<pid>/exe`): the command line tells.
+    \\  # what it runs from its own user (`/proc/<pid>/exe`): the command line tells, unless it is no
+    \\  # whole path. One of those is left in MAYBE: it may be another install's.
     \\  find_engine() {
     \\    ENGINE=""
+    \\    MAYBE=""
     \\    # A system may show a user no process but their own, and then not this one of theirs.
     \\    IFS= read -r NAME 2>/dev/null </proc/1/comm || return 1
     \\    ME=$(id -u) || return 1
@@ -977,19 +979,22 @@ pub const uninstall_script: []const u8 = script_head ++
     \\      IFS= read -r NAME 2>/dev/null <"$proc/comm" || true
     \\      if [ "$NAME" != ravine-engine ]; then continue; fi
     \\      OWNER=""
-    \\      while read -r KEY ID REST; do if [ "$KEY" = Uid: ]; then OWNER="$ID"; fi; done 2>/dev/null <"$proc/status" || true
-    \\      if [ "$OWNER" != "$ME" ]; then continue; fi
+    \\      STATE=""
+    \\      while read -r KEY ID REST; do
+    \\        case "$KEY" in Uid:) OWNER="$ID" ;; State:) STATE="$ID" ;; esac
+    \\      done 2>/dev/null <"$proc/status" || true
+    \\      # One that ended and was not collected yet runs no more.
+    \\      if [ "$OWNER" != "$ME" ] || [ "$STATE" = Z ] || [ "$STATE" = X ]; then continue; fi
     \\      RUNS=$(tr '\0' '\n' 2>/dev/null <"$proc/cmdline" | head -n 1)
     \\      case "$RUNS" in
     \\        /*)
     \\          WAY="$ROUTE"
     \\          follow "$RUNS"
     \\          ROUTE="$WAY"
-    \\          case "$AT/" in "$LIB_REAL/"*) ;; *) continue ;; esac
+    \\          case "$AT/" in "$LIB_REAL/"*) ENGINE=${proc#/proc/}; return 0 ;; esac
     \\          ;;
+    \\        *) MAYBE=${proc#/proc/} ;;
     \\      esac
-    \\      ENGINE=${proc#/proc/}
-    \\      return 0
     \\    done
     \\  }
     \\  # Asked before the engine is stopped too: what cannot be told then stops nothing.
@@ -1007,6 +1012,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\        # With no answer, the engine is stopped when no process is one.
     \\        find_engine || stop "whether the engine is stopped could not be told, as systemctl --user did not answer and the processes of this server could not be looked at, so nothing was removed. Sign in to the server as this user so that systemctl --user status answers, then run this again."
     \\        if [ -n "$ENGINE" ]; then stop "the engine is still running as process $ENGINE, and systemctl --user did not answer to stop it, so nothing was removed. On the server, run kill $ENGINE, then run this again."; fi
+    \\        if [ -n "$MAYBE" ]; then stop "systemctl --user did not answer, and a ravine-engine runs as process $MAYBE; if it is this install's, stop it with kill $MAYBE. Nothing was removed. Run this again once it has ended."; fi
     \\        ;;
     \\    esac
     \\  fi
@@ -1707,9 +1713,11 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         else => return err,
     };
     if (systemctl) |run| {
-        if (try stopService(arena.allocator(), run, lib_real)) |pid| {
-            const why = "the engine is still running as process {d}, and systemctl --user did not answer to stop it, so nothing was removed. Run kill {d}, then run this again.";
-            const detail = try std.fmt.allocPrint(gpa, why, .{ pid, pid });
+        if (try stopService(arena.allocator(), run, lib_real)) |found| {
+            const detail = try switch (found) {
+                .engine => |pid| std.fmt.allocPrint(gpa, "the engine is still running as process {d}, and systemctl --user did not answer to stop it, so nothing was removed. Run kill {d}, then run this again.", .{ pid, pid }),
+                .maybe => |pid| std.fmt.allocPrint(gpa, "systemctl --user did not answer, and a ravine-engine runs as process {d}; if it is this install's, stop it with kill {d}. Nothing was removed. Run this again once it has ended.", .{ pid, pid }),
+            };
             gpa.free(kept_data);
             return .{ .outcome = .failed, .detail = detail };
         }
@@ -1781,7 +1789,7 @@ fn runsInstall(pid: c.pid_t, version: []const u8) bool {
 /// Stops the user's service of the engine, and has systemd say that it is stopped. When it does not
 /// answer, the processes tell: the engine that still runs from the programs' directory, whose real
 /// path is `lib_real`, is returned.
-fn stopService(arena: std.mem.Allocator, run: Systemctl, lib_real: []const u8) UninstallError!?c.pid_t {
+fn stopService(arena: std.mem.Allocator, run: Systemctl, lib_real: []const u8) UninstallError!?Found {
     var out: [256]u8 = undefined;
     // A service whose unit has no file any more cannot be disabled, and can be stopped.
     if (run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }, &out) == null) {
@@ -1798,10 +1806,15 @@ fn stopService(arena: std.mem.Allocator, run: Systemctl, lib_real: []const u8) U
     return findEngine(arena, lib_real);
 }
 
+/// A process that is this install's engine, or one that may be another's.
+const Found = union(enum) { engine: c.pid_t, maybe: c.pid_t };
+
 /// The process of an engine of this user started from the programs' directory, whose real path is
 /// `lib_real`; null when there is none, an error when the processes cannot all be seen. An engine keeps
-/// what it runs from its own user (`/proc/<pid>/exe`): the command line tells.
-fn findEngine(arena: std.mem.Allocator, lib_real: []const u8) UninstallError!?c.pid_t {
+/// what it runs from its own user (`/proc/<pid>/exe`): the command line tells, unless it is no whole
+/// path.
+fn findEngine(arena: std.mem.Allocator, lib_real: []const u8) UninstallError!?Found {
+    var maybe: ?Found = null;
     var buf: [4096]u8 = undefined;
     // A system may show a user no process but their own, and then not this one of theirs.
     _ = readProc(&buf, 1, "comm") orelse return error.EngineUnknown;
@@ -1815,12 +1828,16 @@ fn findEngine(arena: std.mem.Allocator, lib_real: []const u8) UninstallError!?c.
         const pid = std.fmt.parseInt(c.pid_t, name, 10) catch continue;
         // One that ended meanwhile is none.
         if (!std.mem.eql(u8, readProc(&buf, pid, "comm") orelse continue, "ravine-engine\n")) continue;
-        if (std.mem.indexOf(u8, readProc(&buf, pid, "status") orelse continue, me) == null) continue;
+        const status = readProc(&buf, pid, "status") orelse continue;
+        if (std.mem.indexOf(u8, status, me) == null) continue;
+        // One that ended and was not collected yet runs no more.
+        if (std.mem.indexOf(u8, status, "\nState:\tZ") != null or std.mem.indexOf(u8, status, "\nState:\tX") != null) continue;
         const runs = std.mem.sliceTo(readProc(&buf, pid, "cmdline") orelse "", 0);
-        if (runs.len > 0 and runs[0] == '/' and !isIn((try Route.of(arena, runs)).end, lib_real)) continue;
-        return pid;
+        if (runs.len == 0 or runs[0] != '/') {
+            maybe = .{ .maybe = pid };
+        } else if (isIn((try Route.of(arena, runs)).end, lib_real)) return .{ .engine = pid };
     }
-    return null;
+    return maybe;
 }
 
 /// The start of the file `name` of the process `pid`; null when it does not read.
@@ -2969,9 +2986,9 @@ const FakeSystemd = struct {
     }
 };
 
-/// A program at `path` that hides what it runs from its own user, as the engine does, and
-/// stays until it is killed.
-fn startHidden(path: [:0]const u8) !proc.Pid {
+/// A program at `path`, started as `called`, that hides what it runs from its own user, as the engine
+/// does, and stays until it is killed.
+fn startHidden(path: [:0]const u8, called: [:0]const u8) !proc.Pid {
     const linux = std.os.linux;
     const ready = try sys.pipe();
     defer sys.close(ready[0]);
@@ -2982,7 +2999,7 @@ fn startHidden(path: [:0]const u8) !proc.Pid {
     try sys.chmod(path, 0o700);
     var code_buf: [128]u8 = undefined;
     const code = try std.fmt.bufPrintSentinel(&code_buf, "syscall({d}, {d}, 0, 0, 0, 0); $| = 1; print 'x'; sleep 60", .{ @backingInt(linux.SYS.prctl), @backingInt(linux.PR.SET_DUMPABLE) }, 0);
-    const pid = try proc.spawn(.{ .path = path, .argv = &[_:null]?[*:0]const u8{ path.ptr, "-e", code.ptr }, .stdin = .dev_null, .stdout = .{ .fd = ready[1] }, .stderr = .dev_null });
+    const pid = try proc.spawn(.{ .path = path, .argv = &[_:null]?[*:0]const u8{ called.ptr, "-e", code.ptr }, .stdin = .dev_null, .stdout = .{ .fd = ready[1] }, .stderr = .dev_null });
     sys.close(ready[1]);
     var one: [1]u8 = undefined;
     try testing.expectEqual(@as(usize, 1), try sys.readFull(ready[0], &one));
@@ -3002,7 +3019,7 @@ test "with no systemd to ask, an engine of the programs' folder is found by its 
         try rig.link(".local/lib/ravine", "programs");
         var path_buf: sys.PathBuf = undefined;
         const path = try sys.pathZ(&path_buf, "{s}/{s}/ravine-engine", .{ rig.home, if (ours) "programs/0.2.0" else "elsewhere" });
-        const pid = try startHidden(path);
+        const pid = try startHidden(path, path);
         var runs = true;
         defer if (runs) {
             _ = c.kill(pid, c.SIG.KILL);
@@ -3041,6 +3058,52 @@ test "with no systemd to ask, an engine of the programs' folder is found by its 
             runs = false;
         }
     };
+}
+
+test "with no systemd to ask, an engine that may be another's is not called this one's, and one that ended is none" {
+    // The processes are read from `/proc`.
+    if (comptime sys.is_darwin) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "program");
+        try rig.mkdirs("elsewhere");
+        const none: FakeSystemd = .{ .shown = null, .disables = false };
+        try none.install(&rig);
+        FakeSystemd.now = none;
+        FakeSystemd.was_stopped = false;
+        var path_buf: sys.PathBuf = undefined;
+        const pid = try startHidden(try sys.pathZ(&path_buf, "{s}/elsewhere/ravine-engine", .{rig.home}), "./ravine-engine");
+        var collected = false;
+        defer if (!collected) {
+            _ = c.kill(pid, c.SIG.KILL);
+            _ = proc.wait(pid);
+        };
+        for ([_]bool{ true, false }) |runs| {
+            if (!runs) {
+                // It ends, and nothing collects it yet.
+                _ = c.kill(pid, c.SIG.KILL);
+                var info: [128]u8 align(8) = undefined;
+                const linux = std.os.linux;
+                try testing.expectEqual(@as(usize, 0), linux.syscall5(.waitid, @backingInt(linux.P.PID), @intCast(pid), @intFromPtr(&info), linux.W.EXITED | linux.W.NOWAIT, 0));
+            }
+            var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallLocalWith(testing.allocator, rig.home, null, FakeSystemd.run);
+            defer res.deinit(testing.allocator);
+            if (runs) {
+                try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+                var want_buf: [96]u8 = undefined;
+                const want = try std.fmt.bufPrint(&want_buf, "a ravine-engine runs as process {d}; if it is this install's, stop it", .{pid});
+                try testing.expect(std.mem.indexOf(u8, res.detail.?, want) != null);
+                try testing.expect(std.mem.indexOf(u8, res.detail.?, "still running") == null);
+            } else {
+                try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+                try rig.expectNone(lib_path);
+            }
+        }
+        _ = proc.wait(pid);
+        collected = true;
+    }
 }
 
 test "an uninstall that cannot be done stops no engine first" {
