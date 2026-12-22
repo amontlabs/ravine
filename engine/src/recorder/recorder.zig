@@ -1459,7 +1459,7 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
         defer ops.close(fd);
         var stream = try SegmentStream.begin(gpa, ops, fd, &stream_buf);
         const hbytes = stream.headerBytes();
-        if (stream.filled < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
+        if (stream.filled < segment.header_size) return fail(&report, tornOutcome(&report, n == segments.len, head_file), n, 0);
         chain.header(n, hbytes) catch |err| switch (err) {
             error.Damaged => return fail(&report, .damaged, n, 0),
             error.VersionUnsupported => return fail(&report, .version_unsupported, n, 0),
@@ -1481,12 +1481,7 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
                     };
                 },
                 .end => break,
-                .torn => |at| {
-                    // A tail cut short is only after the line the head names, in the last
-                    // segment: one before it took lines that were committed.
-                    const before_head = if (head_file) |hf| report.lines < hf.seq else false;
-                    return fail(&report, if (n == segments.len and !before_head) .torn_tail else .damaged, n, at);
-                },
+                .torn => |at| return fail(&report, tornOutcome(&report, n == segments.len, head_file), n, at),
                 .damaged => |at| return fail(&report, .damaged, n, at),
             }
         }
@@ -1498,6 +1493,14 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
         if (!whole) return fail(&report, .damaged, @intCast(segments.len), 0);
     }
     return report;
+}
+
+/// What a segment that ends inside its header or a frame is, once `report.lines` lines were read:
+/// a tail cut short is only after the line the head names, in the last segment. One before it
+/// took lines that were committed.
+fn tornOutcome(report: *const Report, last_segment: bool, head_file: ?Head) Outcome {
+    const before_head = if (head_file) |hf| report.lines < hf.seq else false;
+    return if (last_segment and !before_head) .torn_tail else .damaged;
 }
 
 fn openSegmentForRead(ops: *const sys.Sys, dir: [:0]const u8, n: u32) error{ ReadFailed, NameTooLong }!sys.Fd {
@@ -2031,6 +2034,35 @@ test "lines written and not yet committed leave a scope whole to its writer, and
     try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
     // To a reader of the files alone, a line past the head is one the writer never said it wrote.
     try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+}
+
+test "a last segment cut inside its header is damage when the head names a line of it, and a tail cut short when it does not" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    const segs = try listSegments(testing.allocator, &ops, "/rec/c1");
+    defer testing.allocator.free(segs);
+    var buf: sys.PathBuf = undefined;
+    var name_buf: [32]u8 = undefined;
+    const last = try sys.pathZ(&buf, "/rec/c1/{s}", .{segment.segmentName(&name_buf, segs[segs.len - 1])});
+    var header: [10]u8 = undefined;
+    @memcpy(&header, sim.contents(last).?[0..header.len]);
+    sim.writeDurable(last, &header);
+    try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+    try testing.expectError(error.Damaged, Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1));
+
+    var next_buf: sys.PathBuf = undefined;
+    var sim2: SimSys = .init(testing.allocator, .{});
+    defer sim2.deinit();
+    sim2.mkdirDurable("/rec");
+    const ops2 = sim2.ops();
+    var w2: Writer = .{};
+    try w2.run(&ops2);
+    sim2.writeDurable(try sys.pathZ(&next_buf, "/rec/c1/{s}", .{segment.segmentName(&name_buf, segs[segs.len - 1] + 1)}), &header);
+    try testing.expectEqual(Outcome.torn_tail, (try verifyWithSys(testing.allocator, &ops2, "/rec/c1", 1)).outcome);
 }
 
 test "a line whose write failed part way leaves nothing of it under the lines written after, in its segment or the next" {
