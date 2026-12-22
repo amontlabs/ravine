@@ -138,13 +138,13 @@ fn writeRecipeHelp(w: *Writer) Error!void {
         \\  ravine recipe show <name>
         \\  ravine recipe plan <name-or-file.toml> [--arch arm64|x86_64] [--json]
         \\  ravine recipe remove <name>
-        \\  ravine recipe build <name> [--host <host>] [--helper <path>] [--base-disk <path>]
+        \\  ravine recipe build <name> [--server <name>] [--helper <path>] [--base-disk <path>]
         \\                           [--kernel <path>] [--libkrun <path>] [--gvproxy <path>]
         \\  ravine recipe stamp <name> <computer-dir> [--disk-mib N]
         \\
         \\Make a computer from a registered recipe:
         \\
-        \\  ravine computers setup <name> <network_mode> --recipe <recipe> [--host <host>]
+        \\  ravine computers setup <name> <network_mode> --recipe <recipe> [--server <name>]
         \\
         \\Use --data <dir> to choose the data directory. add resolves packages in an isolated
         \\computer, shows the plan (including any unfree packages, build hosts and first-seen
@@ -206,7 +206,7 @@ fn writeRavineHelp(w: *Writer) Error!void {
         \\ravine recipe manages, preflights and builds recipes. Run ravine recipe --help for its actions.
         \\
     );
-    try w.writeAll("\nFlags of every command:\n");
+    try w.writeAll("\nFlags of every action of a group:\n");
     for (&table.global_params) |*p| try writeParamLine(w, p);
     try writeExitCodes(w);
     try w.writeAll(
@@ -473,9 +473,9 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .host_conflict => try w.writeAll("The command line names two servers. An action is carried out on one: the server --server (or --host) names, or the one its computers are named with, as api.devbox."),
         .relay_usage => try w.writeAll("ravine engine relay takes only the data directory: ravine engine relay [--data <dir>]. ssh runs it on a server, for a ravine on another machine."),
         .proxy_vm_usage => try w.writeAll("ravine proxy-vm takes one computer id: ravine proxy-vm <computer> [--data <dir>]. ssh runs it on a server, for the ravine proxy of another machine."),
-        .host_usage => try w.writeAll("ravine server (alias: ravine host) takes one of: check <ssh-target> [--remote-data <dir>] [--ssh-path <path>], setup <name> <ssh-target> --bundle <dir> [--remote-data <dir>] [--ssh-path <path>], update <name> --bundle <dir> [--ssh-path <path>], uninstall <name> [--ssh-path <path>], uninstall --local [--remote-data <dir>], add <name> <ssh-target> [--remote-data <dir>] [--remote-ravine <path>], list, remove <name>, status [<name>], sync-ssh [<name>], sign-key, authorize-key; each with or without --data <dir>."),
+        .host_usage => try w.writeAll("ravine server (alias: ravine host) takes one of: check <ssh-target> [--remote-data <dir>] [--ssh-path <path>], setup <name> <ssh-target> --bundle <dir> [--remote-data <dir>] [--ssh-path <path>], update <name> --bundle <dir> [--ssh-path <path>], uninstall <name> [--ssh-path <path>], uninstall --local [--remote-data <dir>], add <name> <ssh-target> [--remote-data <dir>] [--remote-ravine <path>], list, remove <name>, status [<name>], sync-ssh [<name>], sign-key, authorize-key; each with or without --data <dir>. They print plain text: none takes --json."),
         .ssh_entries_usage => try w.writeAll("ravine ssh-entries takes only the data directory: ravine ssh-entries [--data <dir>]. ssh runs it on a server, for the ravine server sync-ssh of another machine."),
-        .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--server <name>], ravine store grow <size-gib> [--server <name>] (alias --host); each with or without --data <dir>."),
+        .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--server <name>], ravine store grow <size-gib> [--server <name>] (alias --host); each with or without --data <dir>. They print plain text: neither takes --json."),
         .recipe_usage => try w.writeAll("Wrong arguments for ravine recipe."),
     }
 }
