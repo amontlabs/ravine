@@ -360,6 +360,9 @@ pub const UninstallOptions = struct {
     remote_data_dir: ?[]const u8 = null,
     ssh_path: []const u8 = remote.ssh_default,
     connect_timeout_s: u16 = 10,
+    /// The whole session's time: the service is stopped first, and systemd waits for it for as
+    /// long as its `TimeoutStopSec`.
+    limit_ms: u32 = 180 * 1000,
 };
 
 pub const UninstallOutcome = enum {
@@ -1287,6 +1290,7 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     var words: [5][]const u8 = undefined;
     const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, scriptCommand(&words, null, opts.remote_data_dir), .{
         .connect_timeout_s = opts.connect_timeout_s,
+        .total_timeout_ms = opts.limit_ms,
         .input = uninstall_script,
         .stdout_max = output_max,
     })) orelse return .{ .outcome = .unreachable_host };
@@ -2075,6 +2079,24 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
             }
         }
     }.run);
+}
+
+test "uninstallServer waits for a service for as long as systemd gives it to stop, and no longer than its own limit" {
+    const at = std.mem.indexOf(u8, install_script, "TimeoutStopSec=").? + "TimeoutStopSec=".len;
+    const end = std.mem.indexOfScalarPos(u8, install_script, at, '\\').?;
+    const stop_ms = try std.fmt.parseInt(u32, install_script[at..end], 10) * 1000;
+    const usual: UninstallOptions = .{ .ssh_target = "me@gpu-box" };
+    try testing.expect(usual.limit_ms > stop_ms + (@as(u32, usual.connect_timeout_s) + 20) * 1000);
+
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.program("systemctl", "exec sleep 60\n", .{});
+    const deadline = try socket.Deadline.afterMs(30_000);
+    var res = try uninstallServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .ssh_path = rig.ssh, .limit_ms = 300 });
+    defer res.deinit(testing.allocator);
+    try testing.expect(!deadline.expired());
+    try testing.expectEqual(UninstallOutcome.failed, res.outcome);
 }
 
 test "uninstallServer reports the last value the server says of each thing removed" {
