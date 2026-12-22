@@ -25,6 +25,8 @@ pub const Error = error{
     Pem,
     /// A name, a link's target or an attribute's name holds a whole key.
     KeyInName,
+    /// A token or a private key lies over what the kernel reads of the filesystem itself.
+    Overwritten,
 };
 
 /// Whether `text` holds a whole key: one of a known program, or a private key with its end line.
@@ -41,6 +43,20 @@ pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
 pub fn erase(bytes: []u8, tokens: []const []const u8) error{Pem}!bool {
     var carry: files.Carry = .{};
     return files.scrubWindow(bytes, bytes.len, tokens, &.{}, &carry, true);
+}
+
+/// Refuses a token or a private key that starts in `bytes[0..starts]`, which the kernel reads as
+/// numbers and pointers of the filesystem: only root in the computer, writing on the disk past the
+/// filesystem, puts one there, and with zeros in its place the fork would be damaged and nothing
+/// would say so. A prefix alone is a number that looks like one.
+pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) Error!void {
+    if (token_forms.holdsLong(bytes, starts, tokens)) return error.Overwritten;
+    var at: usize = 0;
+    // Each turn looks at one header, past the last.
+    while (std.mem.indexOfPos(u8, bytes, at, "-----BEGIN ")) |i| : (at = i + 1) {
+        if (i >= starts) return;
+        if (files.pemStart(bytes, i)) return error.Overwritten;
+    }
 }
 
 /// Erases what the names of directory block `block` do not use; returns whether it changed. `index`

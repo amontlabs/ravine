@@ -260,39 +260,72 @@ test "a token in an inode no file uses goes, and in one that is no longer whole"
     try image.expectSealed(out);
 }
 
-test "a token in the fields of an inode goes, up to what is a name" {
+test "a token or a key over what the kernel reads of the filesystem refuses the fork" {
+    const Case = enum { map, times, link_past_target, free_inode, list_of_groups, inode_bitmap, tree_block, key_in_list_of_groups, key_in_fields };
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n";
+    for (std.enums.values(Case)) |case| {
+        const d = try testImage();
+        defer gpa.free(d);
+        try image.makeLink(d, 15, 40, "page", "task-admin-list.tsx", 0);
+        image.writeInodeTree(d, 17, 0x8180, block_size, 1, 46, &.{.{ .start = 47, .len = 1 }}, 1);
+        image.setInodeUsed(d, 17, true);
+        for ([_]u64{ 46, 47 }) |b| image.setBlockUsed(d, b, true);
+        var goes = false;
+        switch (case) {
+            .map => @memcpy(image.inodeBytes(d, 14)[76..][0..24], key[0..24]),
+            .times => @memcpy(image.inodeBytes(d, 14)[132..][0..40], key),
+            // The kernel reads a target to its end and nothing of what is after it.
+            .link_past_target => {
+                @memcpy(image.inodeBytes(d, 15)[80..][0..16], key[0..16]);
+                goes = true;
+            },
+            .free_inode => {
+                @memcpy(image.inodeBytes(d, 16)[60..][0..key.len], key);
+                goes = true;
+            },
+            .list_of_groups => @memcpy(blockOf(d, image.gdt_block)[2000..][0..key.len], key),
+            .inode_bitmap => @memcpy(blockOf(d, image.ibitmap_block)[2000..][0..key.len], key),
+            .tree_block => @memcpy(blockOf(d, 46)[2000..][0..key.len], key),
+            .key_in_list_of_groups => @memcpy(blockOf(d, image.gdt_block)[2000..][0..pem.len], pem),
+            .key_in_fields => @memcpy(image.inodeBytes(d, 14)[132..][0..pem.len], pem),
+        }
+        image.sealAll(d);
+        errdefer std.debug.print("{t}\n", .{case});
+        if (!goes) {
+            try testing.expectError(error.Overwritten, scrubbed(d));
+            continue;
+        }
+        const out = try scrubbed(d);
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
+        try image.expectSealed(out);
+    }
+}
+
+test "four bytes of a prefix among the filesystem's own numbers are left as they are" {
     const d = try testImage();
     defer gpa.free(d);
-    // Root inside writes a token over what is no name: a file's map and times, and a link's fields
-    // past its target.
-    try image.makeLink(d, 15, 40, "page", "task-admin-list.tsx", 0);
-    @memcpy(image.inodeBytes(d, 14)[76..][0..24], key[0..24]);
-    @memcpy(image.inodeBytes(d, 14)[132..][0..40], key);
-    @memcpy(image.inodeBytes(d, 15)[80..][0..16], key[0..16]);
-    @memcpy(image.inodeBytes(d, 15)[132..][0..24], key[0..24]);
+    // A time, a bitmap, and the unused room of a list of groups, by chance.
+    @memcpy(image.inodeBytes(d, 14)[132..136], "ghp_");
+    @memcpy(blockOf(d, image.ibitmap_block)[2000..2004], "gho_");
+    @memcpy(blockOf(d, image.gdt_block)[2000..2004], "ghs_");
     image.sealAll(d);
-    const out = try scrubbed(d);
-    defer gpa.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
-    try testing.expectEqualSlices(u8, image.inodeBytes(d, 15)[0..80], image.inodeBytes(out, 15)[0..80]);
+    try expectKept(d);
 }
 
 test "what lies before a block of names on the disk is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);
     // A file's last bytes are the start of a token, and the next block on the disk is a link's
-    // target; a key with no end in a block no file names comes before a folder.
+    // target.
     const target = "admin-list/of/pages/that/are/kept/in/a/folder/of/their/own/for/the/app";
     try image.makeLink(d, 15, 40, "lock", target, 44);
     try image.makeFile(d, 16, 43, 40, "end.txt", "");
     @memcpy(blockOf(d, 43)[block_size - 7 ..], "sk-ant-");
     std.mem.writeInt(u32, image.inodeBytes(d, 16)[4..8], block_size, .little);
-    @memcpy(blockOf(d, 39)[4000..][0..37], "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n");
-    image.setBlockUsed(d, 39, true);
     image.sealAll(d);
     const out = try scrubbed(d);
     defer gpa.free(out);
-    try testing.expectEqualSlices(u8, blockOf(d, 40), blockOf(out, 40));
     try testing.expectEqualSlices(u8, blockOf(d, 44), blockOf(out, 44));
-    try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "sk-ant-") == null);
 }

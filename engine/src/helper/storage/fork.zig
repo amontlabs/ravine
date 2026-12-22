@@ -181,6 +181,7 @@ fn scrubReason(err: Error) []const u8 {
         error.Inode => "a name that leads to no file",
         error.Unreadable => "a block cannot be read",
         error.Checksum => "a wrong checksum",
+        error.Overwritten => "a login or a private key written over the filesystem itself",
         error.KeyInName => "a file, a link or an attribute whose name holds a whole key: rename it",
         error.Pem => "a private key that starts and never ends",
         error.Orphans => "a broken list of deleted files",

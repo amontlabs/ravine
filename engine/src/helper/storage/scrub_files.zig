@@ -786,12 +786,14 @@ pub const Fs = struct {
     /// extents (`len > look_blocks`) are marked in `clean` so the physical pass can skip them. The
     /// blocks that hold names, targets and attributes are scrubbed as `scrub_names.zig` says, and
     /// marked in `kept`: the physical pass, which cannot tell a name from other bytes, stops there.
+    /// So are the blocks the filesystem keeps for itself, which are checked and never rewritten.
     pub fn fileOrderPass(self: *Fs, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
         var bitmap: Block = undefined;
         var raw: Block = undefined;
         const stream = try self.gpa.create(Stream);
         defer self.gpa.destroy(stream);
         const per = block_size / self.geo.inode_size;
+        try self.keepOwn(tokens);
         for (self.geo.groups, 0..) |g, gi| {
             if (g.flags & ext4.bg_inode_uninit != 0) continue;
             try self.reader.get(g.ibitmap, &bitmap);
@@ -828,6 +830,32 @@ pub const Fs = struct {
         }
     }
 
+    /// Keeps the superblocks and their lists of groups, the bitmaps in use, and the journal's
+    /// superblock from the pass over the disk.
+    fn keepOwn(self: *Fs, tokens: []const []const u8) Error!void {
+        for (self.geo.groups, 0..) |g, gi| {
+            if (self.geo.hasSuper(@intCast(gi))) {
+                const first = self.geo.first_data + @as(u64, gi) * self.geo.bpg;
+                for (0..1 + self.geo.gdt_blocks) |k| {
+                    if (self.geo.within(first + k, 1)) try self.keepBlock(first + k, tokens);
+                }
+            }
+            if (g.flags & ext4.bg_block_uninit == 0) try self.keepBlock(g.bbitmap, tokens);
+            if (g.flags & ext4.bg_inode_uninit == 0) try self.keepBlock(g.ibitmap, tokens);
+        }
+        if (self.geo.journal_ino == 0) return;
+        const journal = try ext4.readInode(self.geo, self.reader, self.geo.journal_ino);
+        var pieces = try self.piecesOf(&journal);
+        if (try pieces.next()) |first| try self.keepBlock(first.pblk, tokens);
+    }
+
+    fn keepBlock(self: *Fs, b: u64, tokens: []const []const u8) Error!void {
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        try names.refuseOver(&block, block_size, tokens);
+        self.kept.set(@intCast(b));
+    }
+
     /// Overwrites the tokens and keys in the data of regular file `inode`.
     fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
         stream.n = 0;
@@ -838,6 +866,7 @@ pub const Fs = struct {
             return self.flush(stream, tokens, true);
         }
         var pieces = try self.piecesOf(inode);
+        pieces.kept_from = tokens;
         while (try pieces.next()) |e| {
             try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
             // Scanned by the flush below at the latest: one that fails ends the scrub.
@@ -888,11 +917,9 @@ pub const Fs = struct {
         const attributes = self.attributesBlock(bytes);
         if (attributes != 0 and self.geo.within(attributes, 1)) try self.scrubAttributes(attributes, tokens);
         // The fields end where a list of attributes starts; with no list, the rest is in use by
-        // nothing and is erased with them.
+        // nothing.
         const extra: usize = if (bytes.len > 128) @min(bytes.len, 128 + @as(usize, ext4.le16(bytes, 128))) else 128;
         const listed = names.holdsAttributes(bytes[extra..], .in_inode);
-        const fields = bytes[0..if (listed) extra else bytes.len];
-        var changed = listed and try names.scrubAttributes(bytes[extra..], .in_inode, tokens);
         var target: usize = 0;
         switch (inode.kind()) {
             .link => if (inode.flags & ext4.inline_flag == 0) {
@@ -902,9 +929,16 @@ pub const Fs = struct {
             },
             .file, .dir, .other => {},
         }
-        if (target == 0) return try names.erase(fields, tokens) or changed;
-        if (try names.erase(fields[0..40], tokens)) changed = true;
-        return try names.scrubTarget(fields[40..], target, tokens) or changed;
+        var changed = false;
+        if (target == 0) {
+            try names.refuseOver(bytes, extra, tokens);
+        } else {
+            try names.refuseOver(bytes[0..40], 40, tokens);
+            changed = try names.scrubTarget(bytes[40..100], target, tokens);
+            try names.refuseOver(bytes[100..], extra - 100, tokens);
+        }
+        const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else try names.erase(bytes[extra..], tokens);
+        return changed or rest;
     }
 
     /// The block of the attributes of the inode of bytes `bytes`, 0 for none.
@@ -955,6 +989,7 @@ pub const Fs = struct {
     fn eachFolderBlock(self: *Fs, folder: Folder, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
         if (inode.flags & ext4.extents_flag == 0) return self.blockMapPass(.{ .folder = folder }, tokens, &inode.iblock);
         var pieces = try self.piecesOf(inode);
+        pieces.kept_from = tokens;
         while (try pieces.next()) |e| {
             for (0..e.len) |k| try self.scrubFolderBlock(folder, e.pblk + k, tokens);
         }
@@ -1099,6 +1134,9 @@ const Pieces = struct {
     used: usize = 0,
     depth: u16 = 0,
     next_lblk: u64 = 0,
+    /// The blocks of the tree are kept from the pass over the disk, once none of these tokens is
+    /// found over one.
+    kept_from: ?[]const []const u8 = null,
 
     /// Puts in use the node whose `len` bytes were read after the last; `depth` is what the node
     /// above says of it.
@@ -1131,6 +1169,10 @@ const Pieces = struct {
                 if (!p.fs.geo.within(b, 1)) return error.Extent;
                 try p.fs.count(1);
                 try p.fs.reader.get(b, &p.nodes[p.used].bytes);
+                if (p.kept_from) |tokens| {
+                    try names.refuseOver(&p.nodes[p.used].bytes, block_size, tokens);
+                    p.fs.kept.set(@intCast(b));
+                }
                 try p.enter(block_size, p.depth - 1);
                 continue;
             }
