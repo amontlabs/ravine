@@ -1242,7 +1242,14 @@ pub const Observer = struct {
         return exts;
     }
 
-    const Name = struct { ino: u32, name: []const u8 };
+    const Name = struct {
+        ino: u32,
+        name: []const u8,
+
+        fn eql(a: Name, b: Name) bool {
+            return a.ino == b.ino and std.mem.eql(u8, a.name, b.name);
+        }
+    };
 
     fn entries(block: *const Block, out: []Name) ext4.Error!usize {
         var it: ext4.Dirents = .{ .block = block };
@@ -1257,9 +1264,20 @@ pub const Observer = struct {
 
     fn has(list: []const Name, x: Name) bool {
         for (list) |y| {
-            if (y.ino == x.ino and std.mem.eql(u8, y.name, x.name)) return true;
+            if (x.eql(y)) return true;
         }
         return false;
+    }
+
+    /// How many entries the two lists share at their start, and past those at their end: a change
+    /// of a directory leaves the block's other entries in their order.
+    fn sharedEnds(a: []const Name, b: []const Name) struct { usize, usize } {
+        const n = @min(a.len, b.len);
+        var head: usize = 0;
+        while (head < n and a[head].eql(b[head])) head += 1;
+        var tail: usize = 0;
+        while (tail < n - head and a[a.len - 1 - tail].eql(b[b.len - 1 - tail])) tail += 1;
+        return .{ head, tail };
     }
 
     fn dirBlock(self: *Observer, seq: u32, b: u64, dir: u32, old: *const Block, new: *const Block) void {
@@ -1269,12 +1287,16 @@ pub const Observer = struct {
         // whatever the block held, and none of its entries were there.
         const on = entries(old, &ob) catch 0;
         const nn = entries(new, &nb) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
-        self.namesAdded(seq, b, dir, ob[0..on], nb[0..nn]);
-        self.namesRemoved(seq, b, dir, ob[0..on], nb[0..nn]);
+        const olds = ob[0..on];
+        const news = nb[0..nn];
+        const head, const tail = sharedEnds(olds, news);
+        self.namesAdded(seq, b, dir, olds, news, news[head .. nn - tail]);
+        self.namesRemoved(seq, b, dir, olds, news, olds[head .. on - tail]);
     }
 
-    fn namesAdded(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name) void {
-        for (news) |e| {
+    /// Says each entry of `changed`, a part of `news`, that `olds` does not hold.
+    fn namesAdded(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
+        for (changed) |e| {
             if (has(olds, e)) continue;
             self.setName(e.ino, dir, e.name);
             const entry = self.entryOf(seq, b, dir, e.name) orelse continue;
@@ -1300,8 +1322,9 @@ pub const Observer = struct {
         }
     }
 
-    fn namesRemoved(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name) void {
-        for (olds) |o| {
+    /// Says each entry of `changed`, a part of `olds`, that `news` does not hold.
+    fn namesRemoved(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
+        for (changed) |o| {
             if (has(news, o)) continue;
             self.clearName(o.ino, dir, o.name);
             // A name moved within the block was said as a rename.
