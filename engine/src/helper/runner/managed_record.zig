@@ -1195,21 +1195,46 @@ fn jwField(jw: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Wri
 const name_json_max = 7 * 1024;
 
 /// `jwField` for a name of the computer's: any bytes but zero, which JSON holds only when they are
-/// UTF-8 (`Text`). One too long is cut, and the line says so in `<field>_cut`, with its length in
-/// `<field>_bytes`, as the boundary's `request` line says it of a path.
+/// UTF-8 (`Text`). What a name reads as and which name it is are two things, and the fields after
+/// it keep them apart: two names are the same only when the name and all of these are.
+///
+/// - `<field>_escaped`: the name is not UTF-8, and is written as `jwText` escapes it. A valid name
+///   that spells the same says nothing.
+/// - `<field>_cut`: the name was too long, and is cut, as the boundary's `request` line says it of
+///   a path; `<field>_bytes` is its whole length and `<field>_digest` its `digestOf`.
 fn jwName(jw: *std.json.Stringify, comptime field: []const u8, value: []const u8) std.Io.Writer.Error!void {
     try jw.objectField(field);
     var room: usize = name_json_max;
-    if (try jwText(jw, value, &room)) return;
-    try jwField(jw, field ++ "_cut", true);
-    try jwField(jw, field ++ "_bytes", value.len);
+    const wrote = try jwText(jw, value, &room);
+    try jwHow(jw, field, wrote, value);
 }
 
+/// The fields after `field` that say how `whole`, its bytes, was written.
+fn jwHow(jw: *std.json.Stringify, comptime field: []const u8, wrote: Wrote, whole: []const u8) std.Io.Writer.Error!void {
+    if (wrote.escaped) try jwField(jw, field ++ "_escaped", true);
+    if (!wrote.cut) return;
+    try jwField(jw, field ++ "_cut", true);
+    try jwField(jw, field ++ "_bytes", whole.len);
+    var hex: [16]u8 = undefined;
+    try jwField(jw, field ++ "_digest", digestOf(whole, &hex));
+}
+
+/// The first 8 bytes of the SHA-256 of `bytes`, as 16 lowercase hex digits.
+fn digestOf(bytes: []const u8, hex: *[16]u8) []const u8 {
+    var sum: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &sum, .{});
+    hex.* = std.fmt.bytesToHex(sum[0..8].*, .lower);
+    return hex;
+}
+
+/// How `jwText` wrote a text: whether it is not UTF-8, and whether its end is missing.
+const Wrote = struct { escaped: bool = false, cut: bool = false };
+
 /// Writes `value` as a JSON string of at most `room` bytes between its quotes, which it takes from
-/// `room`; false when it was cut. A text that is not UTF-8 has each byte that is no part of a
+/// `room`. A text that is not UTF-8 has each byte that is no part of a
 /// character written `\xNN`, and its backslashes `\\`, as the decoders write a program's text:
-/// two names that differ stay two names.
-fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Writer.Error!bool {
+/// two such texts that differ are written as two.
+fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Writer.Error!Wrote {
     const whole = std.unicode.utf8ValidateSlice(value);
     // No byte takes more than six.
     if (whole and value.len * 6 <= room.*) {
@@ -1217,7 +1242,7 @@ fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Write
         const before = jw.writer.end;
         try jw.write(value);
         room.* -|= jw.writer.end - before;
-        return true;
+        return .{};
     }
     try jw.beginWriteRaw();
     defer jw.endWriteRaw();
@@ -1237,7 +1262,7 @@ fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Write
         try jw.writer.writeAll(w.buffered());
     } else true;
     try jw.writer.writeByte('"');
-    return fits;
+    return .{ .escaped = !whole, .cut = !fits };
 }
 
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8) std.Io.Writer.Error!void {
@@ -1334,16 +1359,23 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jw.beginArray();
                 var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
                 var room: usize = 2 * name_json_max;
-                const fits = while (parts.next()) |a| {
+                var wrote: Wrote = .{};
+                while (parts.next()) |a| {
                     // The quotes and the comma of each count too: a program may have thousands.
-                    if (room < 3) break false;
+                    wrote.cut = room < 3;
+                    if (wrote.cut) break;
                     room -= 3;
-                    if (!try jwText(jw, a, &room)) break false;
-                } else true;
+                    const one = try jwText(jw, a, &room);
+                    wrote.escaped = wrote.escaped or one.escaped;
+                    wrote.cut = one.cut;
+                    if (wrote.cut) break;
+                }
                 try jw.endArray();
-                if (!fits) {
-                    try jwField(jw, "argv_cut", true);
-                    try jwField(jw, "argv_bytes", r.text.len);
+                try jwHow(jw, "argv", wrote, r.text);
+                // Nothing says which of them was escaped: the digest tells two such lists apart.
+                if (wrote.escaped and !wrote.cut) {
+                    var hex: [16]u8 = undefined;
+                    try jwField(jw, "argv_digest", digestOf(r.text, &hex));
                 }
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
@@ -1743,9 +1775,10 @@ test "a name that is not UTF-8 is still a name, each byte that is no character w
     var p: [64]u8 = undefined;
     try writeFileChange(&jw, 9, &.{ .op = .create }, false, try std.fmt.bufPrint(&p, "/{s}", .{raw}), null);
     try testing.expectEqualStrings(
-        \\{"op":"create","path":"/caf\\xe9 \"\\\\\\xe2\\x82.txt","commit":9,"size":0,"mode":0,"metadata":false,"checksum_unchecked":false}
+        \\{"op":"create","path":"/caf\\xe9 \"\\\\\\xe2\\x82.txt","path_escaped":true,"commit":9,"size":0,"mode":0,"metadata":false,"checksum_unchecked":false}
     , w.buffered());
-    // A name that is UTF-8 is written as it is, a backslash in it too.
+    // A name that is UTF-8 is written as it is, a backslash in it too: one that spells `\xe9` reads
+    // as the one above, and only that one says that its bytes were escaped.
     try testing.expectEqualStrings(
         \\{"path":"/a\\xe9 é"}
     , blk: {
@@ -1758,11 +1791,11 @@ test "a name that is not UTF-8 is still a name, each byte that is no character w
     });
     var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "rm\x00caf\xe9\x00", .text_whole = true, .passed_over_before = 0 };
     var m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\\\\xe9\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"argv\":[\"rm\",\"caf\\\\xe9\"],\"argv_escaped\":true,\"argv_digest\":\"") != null);
     r.kind = .unlink;
     r.text = "caf\xe9";
     m = kernelLine(&out, &r) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\\\\xe9\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m.fields, "\"name\":\"caf\\\\xe9\",\"name_escaped\":true") != null);
 }
 
 test "a path or arguments no line can hold are cut and said to be, never a line lost" {
@@ -1785,6 +1818,27 @@ test "a path or arguments no line can hold are cut and said to be, never a line 
             try testing.expect(o.get(cut).?.bool);
             try testing.expectEqual(@as(i64, path.len), o.get(bytes).?.integer);
         }
+        try testing.expectEqual(b == 0xff, o.get("path_escaped") != null);
+    }
+    // Two paths alike as far as a line holds them are told apart by the digest of the whole.
+    {
+        @memset(&path, 1);
+        var other = path;
+        other[path.len - 1] = 2;
+        var w: std.Io.Writer = .fixed(out);
+        var jw: std.json.Stringify = .{ .writer = &w };
+        try writeFileChange(&jw, 7, &.{ .op = .rename }, false, &path, &other);
+        const got = try std.json.parseFromSlice(std.json.Value, testing.allocator, w.buffered(), .{});
+        defer got.deinit();
+        const o = got.value.object;
+        try testing.expectEqualStrings(o.get("path").?.string, o.get("old_path").?.string);
+        const digest = (o.get("path_digest") orelse return error.TestUnexpectedResult).string;
+        try testing.expectEqual(@as(usize, 16), digest.len);
+        try testing.expect(!std.mem.eql(u8, digest, o.get("old_path_digest").?.string));
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&path, &sum, .{});
+        var hex: [16]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&hex, "{x}", .{sum[0..8]}), digest);
     }
     // The longest ordinary path is whole, and nothing is said of it.
     @memset(&path, 'x');
@@ -1805,6 +1859,7 @@ test "a path or arguments no line can hold are cut and said to be, never a line 
     try testing.expect(argv[1].string.len > 1000 and argv[1].string.len < 3000);
     try testing.expect(got.value.object.get("argv_cut").?.bool);
     try testing.expectEqual(@as(i64, args.len), got.value.object.get("argv_bytes").?.integer);
+    try testing.expectEqual(@as(usize, 16), (got.value.object.get("argv_digest") orelse return error.TestUnexpectedResult).string.len);
     // Many short ones, each of them six times as long in the line.
     const short: [2000][3]u8 = @splat("\x01\x01\x00".*);
     r.text = std.mem.asBytes(&short);
