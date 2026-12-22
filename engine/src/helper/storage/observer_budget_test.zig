@@ -523,8 +523,8 @@ test "past its budget a write still says each transaction given up and the log f
     try Guest.log(&out, 3, 1, files);
     g.write(out.items);
     try testing.expect(g.left_out > 0);
-    // That the second was given up, and that the log goes on at the third: the matcher waits for
-    // no commit that will not come.
-    try testing.expectEqual(@as(u64, 2), g.log_gaps);
+    // That the second was given up, that the log is looked up from then on, and that the third commits
+    // meanwhile: the matcher waits for no commit that will not come.
+    try testing.expectEqual(@as(u64, 3), g.log_gaps);
     try testing.expectEqual(@as(u32, 4), g.obs.head.seq);
 }

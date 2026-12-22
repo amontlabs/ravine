@@ -687,7 +687,7 @@ test "a log the kernel found and wrote back whole leaves no commit of the run in
     r.b.onDiskEvent(.{ .gap = .{ .reason = .written_back, .commit = 6 } });
     try testing.expect(!r.m.counts.diskGapUpTo(0, 50));
     // Doubt about a block of a transaction reaches that one, and it still waits for its commit.
-    r.b.onDiskEvent(.{ .gap = .{ .reason = .older_copy, .block = 9, .commit = 7 } });
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .names_unknown, .block = 9, .commit = 7 } });
     try testing.expect(r.m.counts.diskGapUpTo(0, 7));
     try testing.expect(!r.m.counts.diskGapUpTo(0, 6));
     r.b.flushFacts();
