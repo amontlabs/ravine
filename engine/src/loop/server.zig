@@ -7451,6 +7451,14 @@ test "a list of hosts and a diff are answered whatever secret there is, one of a
         try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
         const seen = e.reply.read.network_list_hosts.seen.constSlice();
         try std.testing.expect(seen.len > 0);
+        // A placeholder that holds the value is searched again: a name of many stays of a size to answer.
+        const many = try gpa.alloc(u8, 300 * value.len);
+        defer gpa.free(many);
+        for (many, 0..) |*b, at| b.* = value[at % value.len];
+        const guarded = e.guard().?;
+        const left = (try guarded.clean(many, .{})).?;
+        defer gpa.free(left);
+        try std.testing.expect(!guarded.finds(left) and left.len < 512 << 10);
         try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
         switch (e.reply.read) {
             .checkpoints_diff => |*page| try std.testing.expectEqual(@as(usize, 4), page.rows.len),

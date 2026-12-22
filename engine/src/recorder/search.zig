@@ -56,9 +56,11 @@ pub const Guard = struct {
         var now: ?[]u8 = null;
         errdefer if (now) |t| wipeFree(g.filter.gpa, t);
         var round: usize = 0;
-        // A placeholder can end where a value begins, or hold one. Past a few rounds what is found
-        // is taken out with nothing in its place: the text gets shorter each time, so this ends.
-        while (try g.once(now orelse text, how, round >= rounds_max)) |left| : (round += 1) {
+        // A placeholder can end where a value begins, or hold one. Past a few rounds, or once they made
+        // the text many times longer, what is found is taken out with nothing in its place: the text
+        // gets shorter each time, so this ends.
+        const longest = text.len *| 8 +| 4096;
+        while (try g.once(now orelse text, how, round >= rounds_max or (now orelse text).len > longest)) |left| : (round += 1) {
             if (now) |t| wipeFree(g.filter.gpa, t);
             now = left;
         }
