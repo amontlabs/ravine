@@ -2655,3 +2655,60 @@ test "a change of the guest's that keeps the disk hook's lock holds up no comman
     }
     try run.stop();
 }
+
+/// `cmd` as the helper gets to it once the engine closed the connection it came on.
+fn carryOutLate(r: *managed.Runner, cmd: control.Command) !control.Reply {
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer sys.close(pair[0]);
+    sys.close(pair[1]);
+    var conn: serve.Conn = .{ .server = &r.server, .fd = pair[0] };
+    const t = r.server.target;
+    return t.command_fn(t.ctx, &conn, &cmd);
+}
+
+test "a command the engine gave up on is not carried out after a newer one, and one that takes away still is" {
+    const hosts = [_][]const u8{"example.com"};
+    var w = try World.make(1, try limited(1, &hosts));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const value = "value-five-0123456789";
+    const attach: control.Command = .{ .attach_secret = .{ .id = 5, .epoch = 7, .hosts = &hosts, .value = value } };
+    // A secret detached is not attached again by the attach given up before.
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 8 } }));
+    _ = try carryOutLate(run.r, attach);
+    try testing.expect(!run.r.vault.holds(5));
+    // One attached again is not taken by the detach given up before, and is by a newer one.
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .epoch = 9, .hosts = &hosts, .value = value } }));
+    _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 8 } });
+    try testing.expect(run.r.vault.holds(5));
+    _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 10 } });
+    try testing.expect(!run.r.vault.holds(5));
+    // A secret deleted has no newer attach.
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .epoch = 11, .hosts = &hosts, .value = value } }));
+    _ = try carryOutLate(run.r, .{ .wipe_secret = .{ .id = 6 } });
+    try testing.expect(!run.r.vault.holds(6));
+    // A computer paused does not run again, and one resumed is not paused again.
+    try expectOk(try ask(run.r, .pause));
+    _ = try carryOutLate(run.r, .@"resume");
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try expectOk(try ask(run.r, .@"resume"));
+    _ = try carryOutLate(run.r, .pause);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    // A policy that widens stays given up; one that narrows is applied.
+    _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 12, .mode = .open, .narrowing = false } });
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 13, .mode = .closed } });
+    try testing.expectEqual(@as(u64, 13), (try status(run.r)).policy_epoch);
+    // A checkpoint given up is in no list of the engine's: none is made, and nothing is forked.
+    _ = try carryOutLate(run.r, .{ .checkpoint = .{ .id = 1 } });
+    try testing.expectEqual(@as(?u64, null), run.r.store.?.openId());
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e09", .{w.data()});
+    _ = try carryOutLate(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest } });
+    try testing.expectError(error.NotFound, sys.stat(dest));
+    try run.stop();
+}

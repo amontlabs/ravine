@@ -950,7 +950,7 @@ pub const Runner = struct {
 
     // --- Commands.
 
-    fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
+    fn command(ctx: *anyopaque, conn: *serve.Conn, cmd: *const control.Command) control.Reply {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
             .ping => return .ok,
@@ -1001,6 +1001,7 @@ pub const Runner = struct {
             .checkpoint, .fork => {
                 r.disk_mutex.lock();
                 defer r.disk_mutex.unlock();
+                if (r.givenUp(conn, cmd)) return refused;
                 return switch (cmd.*) {
                     .checkpoint => |k| r.checkpoint(k.id),
                     .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
@@ -1011,7 +1012,42 @@ pub const Runner = struct {
         }
         r.mutex.lock();
         defer r.mutex.unlock();
+        if (r.givenUp(conn, cmd)) return refused;
         return r.decide(cmd);
+    }
+
+    /// Whether `cmd`, whose turn has come, is to be left undone: the engine gave it up and closed
+    /// its connection, so a newer command may have been carried out before it, which it would undo.
+    /// While its connection is open, no newer one that waited for its answer has been sent. Looked
+    /// at under the lock it is carried out under: a newer one then waits for that lock.
+    ///
+    /// What only takes away is carried out all the same: a policy that narrows, whose epoch says
+    /// when it is an old one; a secret deleted, for good; the stop of this helper; and a detach,
+    /// unless the secret was attached at a later epoch.
+    fn givenUp(r: *Runner, conn: *const serve.Conn, cmd: *const control.Command) bool {
+        if (!peerClosed(conn.fd)) return false;
+        return switch (cmd.*) {
+            .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
+            .apply_policy => |a| !a.narrowing,
+            .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
+            .wipe_secret, .stop, .status, .ping => false,
+            // Decided before any lock.
+            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again, .register_launch, .connect, .lifeline => false,
+        };
+    }
+
+    /// Whether the other end of `fd` closed it. Bytes it sent before are left where they are.
+    fn peerClosed(fd: Fd) bool {
+        var b: [1]u8 = undefined;
+        while (true) {
+            const n = c.recv(fd, &b, 1, c.MSG.PEEK | c.MSG.DONTWAIT);
+            if (n >= 0) return n == 0;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => return false,
+                else => return true,
+            }
+        }
     }
 
     const failed: control.Reply = .{ .err = .{ .code = .failed } };
