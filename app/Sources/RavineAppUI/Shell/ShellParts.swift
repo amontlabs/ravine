@@ -427,7 +427,7 @@ struct WindowKeyEventMonitor: NSViewRepresentable {
     /// key that would act. AppKit can call this monitor before the one that drops those for the app.
     @MainActor
     static func take(_ event: NSEvent, in window: NSWindow, handle: @MainActor (NSEvent, NSWindow) -> Bool) -> NSEvent? {
-        if KeyRepeat.acts(KeyRepeat.Press(event), focus: KeyRepeat.focus(in: window)) { return nil }
+        if KeyRepeat.acts(KeyRepeat.Press(event), in: window) { return nil }
         return handle(event, window) ? nil : event
     }
 

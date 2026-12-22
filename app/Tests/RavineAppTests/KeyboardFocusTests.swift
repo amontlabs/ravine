@@ -22,7 +22,7 @@ import Testing
         let everywhere: [KeyRepeat.Focus] = [.nothing, .field, .text, .page]
         // Command-Return answers, whatever has the focus; so do the shortcuts of the menus.
         for (code, text) in [(36, "\r"), (76, "\u{3}"), (45, "n"), (12, "q"), (40, "k")] as [(UInt16, String)] {
-            for focus in everywhere {
+            for focus in everywhere where focus != .page {
                 #expect(KeyRepeat.acts(press(code, text, .command), focus: focus), "\(text) \(focus)")
                 #expect(!KeyRepeat.acts(press(code, text, .command, held: false), focus: focus), "pressed once")
             }
@@ -61,6 +61,31 @@ import Testing
         }
         #expect(!KeyRepeat.acts(Self.press(9, "v", .command, unmodified: "м"), focus: .field))
         #expect(KeyRepeat.acts(Self.press(45, "n", .command, unmodified: "z"), focus: .field), "New Computer, whatever it types")
+    }
+
+    /// A page gets the repeats of its own keys, Command ones too. Those of the app's menus act once.
+    @Test func aPageGetsTheRepeatsOfItsOwnKeys() {
+        final class Page: NSView { @objc func copy(_ sender: Any?) {} }
+        let page = Page(), target = NSObject(), menu = NSMenu(), file = NSMenu(), top = NSMenuItem()
+        menu.addItem(top)
+        top.submenu = file
+        func item(_ key: String, _ modifiers: NSEvent.ModifierFlags, _ action: Selector, to target: NSObject? = nil) {
+            let item = NSMenuItem(title: key, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = target
+            file.addItem(item)
+        }
+        item("n", .command, #selector(NSObject.isProxy), to: target)
+        item("q", [.command, .option], #selector(NSObject.isProxy), to: target)
+        item("c", .command, #selector(NSText.copy(_:)))
+        item("w", .command, #selector(NSWindow.performClose(_:)))
+        func dropped(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags = .command, held: Bool = true) -> Bool {
+            KeyRepeat.acts(Self.press(code, text, modifiers, held: held), on: page, menu: menu)
+        }
+        #expect(!dropped(30, "]") && !dropped(36, "\r") && !dropped(40, "k") && !dropped(12, "q"), "keys of its own")
+        #expect(dropped(45, "n") && dropped(12, "q", [.command, .option]) && dropped(13, "w"), "the app's")
+        #expect(!dropped(8, "c"), "a command of the menus that is done to the page")
+        #expect(!dropped(45, "n", held: false) && !dropped(45, "n", []))
     }
 
     /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.

@@ -24,13 +24,15 @@ enum KeyRepeat {
         /// What the key gives, as the menus read it with Command down: on a keyboard that is not Latin,
         /// that is the Latin letter, and not the one the key types.
         let characters: String?
+        let unmodified: String?
         let isRepeat: Bool
         let windowNumber: Int
 
         nonisolated init(_ event: NSEvent) {
             keyCode = event.keyCode
             modifiers = event.modifierFlags
-            characters = (modifiers.contains(.command) ? event.characters : event.charactersIgnoringModifiers)?.lowercased()
+            unmodified = event.charactersIgnoringModifiers?.lowercased()
+            characters = modifiers.contains(.command) ? event.characters?.lowercased() : unmodified
             isRepeat = event.isARepeat
             windowNumber = event.windowNumber
         }
@@ -48,13 +50,43 @@ enum KeyRepeat {
     /// Whether `press` is a repeat that would act, and is to be dropped.
     static func acts(_ press: Press, focus: Focus) -> Bool {
         guard press.isRepeat, !movingKeys.contains(press.keyCode) else { return false }
+        // Whether the app's own menus have the key is asked apart (`acts(_:on:menu:)`).
+        if focus == .page { return false }
         let typing = focus != .nothing
         if press.modifiers.contains(.command) {
             return !typing || !(deleteKeys.contains(press.keyCode) || editingLetters.contains(press.characters ?? ""))
         }
-        if returnKeys.contains(press.keyCode) || press.keyCode == escapeKey { return focus == .nothing || focus == .field }
+        if returnKeys.contains(press.keyCode) || press.keyCode == escapeKey { return focus != .text }
         if typing { return false }
         return press.modifiers.contains(.control) || !movingLetters.contains(press.characters ?? "")
+    }
+
+    @MainActor
+    /// Whether `press` is a repeat to drop in `window`.
+    static func acts(_ press: Press, in window: NSWindow?) -> Bool {
+        let focus = focus(in: window)
+        guard focus == .page, let page = window?.firstResponder else { return acts(press, focus: focus) }
+        return acts(press, on: page, menu: NSApplication.shared.mainMenu)
+    }
+
+    /// Whether `press` is a repeat of a key of the app's menus while `page` has the keys. Every other
+    /// key is the page's own, and so is a command of the menus that is done to the page, such as Cut.
+    @MainActor
+    static func acts(_ press: Press, on page: NSResponder, menu: NSMenu?) -> Bool {
+        guard press.isRepeat, press.modifiers.contains(.command), !(press.characters.map(editingLetters.contains) ?? false)
+        else { return false }
+        return (menu?.items ?? []).contains { item in
+            if let submenu = item.submenu { return acts(press, on: page, menu: submenu) }
+            return isKey(press, of: item) && !(item.target == nil && item.action.map(page.responds(to:)) ?? false)
+        }
+    }
+
+    @MainActor
+    private static func isKey(_ press: Press, of item: NSMenuItem) -> Bool {
+        let key = item.keyEquivalent.lowercased()
+        let held: NSEvent.ModifierFlags = [.command, .option, .control]
+        return !key.isEmpty && (key == press.characters || key == press.unmodified)
+            && press.modifiers.intersection(held) == item.keyEquivalentModifierMask.intersection(held)
     }
 
     @MainActor

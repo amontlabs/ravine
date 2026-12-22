@@ -95,7 +95,7 @@ final class KeyboardFocusTracker {
             // A local monitor runs on the main thread, where AppKit delivers events.
             let dropped = MainActor.assumeIsolated {
                 KeyboardFocusTracker.shared.note(type: type, keyCode: keyCode)
-                return press.map { KeyRepeat.acts($0, focus: KeyRepeat.focus(in: NSApp.window(withWindowNumber: $0.windowNumber))) } ?? false
+                return press.map { KeyRepeat.acts($0, in: NSApp.window(withWindowNumber: $0.windowNumber)) } ?? false
             }
             return dropped ? nil : event
         }
