@@ -1606,7 +1606,8 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
                 .refused => |code| if (!refusedWith(reply, &.{code})) return "a control the table refuses was not refused with its failure",
                 .moves => |m| switch (reply.*) {
                     .refused => |code| switch (code) {
-                        .table_full => if (t.before.operations.len < limits.operations) return "a control was refused for room while there was room",
+                        // A stop starts the close of each open port with itself.
+                        .table_full => if (!noRoom(t.before, &r.call)) return "a control was refused for room while there was room",
                         .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .port_grant_overlaps, .unknown_port_grant => return "a control the table lets through was refused with a failure that is not its own",
                         .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed => return "a control the table lets through was refused with a failure that is not its own",
                         .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => return "a control the table lets through was refused with a failure that is not its own",
