@@ -914,6 +914,37 @@ describe('the controls over a fullscreen film', () => {
     p.controller.destroy();
   });
 
+  it('keeps them for a focus that lands on them with no press and no key', () => {
+    const p = open();
+    goFullAndPlay(p);
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    // A screen reader's cursor, or voice or switch control: the page hears no key and no press.
+    p.q('[data-stage-speed]').focus();
+    expect(p.hidden()).toBe(false);
+    p.wait();
+    expect(p.hidden()).toBe(false);
+    // A tap moves the focus after the finger has left.
+    const mute = p.q('[data-stage-mute]');
+    mute.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    mute.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    mute.focus();
+    mute.click();
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    // Coming back to the window, the browser gives the control its focus again: nothing moved it.
+    window.dispatchEvent(new FocusEvent('blur'));
+    mute.blur();
+    mute.focus();
+    p.wait();
+    expect(p.hidden()).toBe(true);
+    // From there, a move to another control is one.
+    p.q('[data-stage-cc]').focus();
+    p.wait();
+    expect(p.hidden()).toBe(false);
+    p.controller.destroy();
+  });
+
   it('brings them back before a key acts, wherever the focus is', () => {
     const p = open();
     goFullAndPlay(p);
@@ -973,6 +1004,19 @@ describe('the controls over a fullscreen film', () => {
           moves.push([`click ${control}`, () => { p.click(p.q(control)); byKeyboard = false; }]);
           moves.push(['move the mouse', () => { p.stage.dispatchEvent(new MouseEvent('pointermove', { bubbles: true })); byKeyboard = false; }]);
           moves.push(['Enter', () => { p.key('Enter'); }]);
+          moves.push([`a screen reader moves to ${control}`, () => {
+            const target = p.q(control);
+            if (p.focused() === target) return;
+            target.focus();
+            byKeyboard = true;
+          }]);
+          moves.push(['the window goes and comes back', () => {
+            const held = p.focused();
+            if (held === document.body) return;
+            window.dispatchEvent(new FocusEvent('blur'));
+            held.blur();
+            held.focus();
+          }]);
           moves.push(['a shortcut', () => { p.key(['k', 'm', 'c', 'ArrowRight'][random(4)]); }]);
           if (is('playing')) moves.push(['the end', () => { p.end(); byKeyboard = false; }]);
         }

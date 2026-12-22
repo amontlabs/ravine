@@ -17,8 +17,6 @@ const STORAGE_SPEED = 'ravine-trilogy-speed';
 const STORAGE_CC = 'ravine-trilogy-cc';
 /** How long Play waits for a film's drawing code before the film plays as scenes in words. */
 const FILM_WAIT_MS = 15_000;
-/** For every focus the page gives: it never moves the page. */
-const IN_PLACE: FocusOptions = { preventScroll: true };
 
 type FullscreenDocument = Document & {
   webkitFullscreenEnabled?: boolean;
@@ -217,6 +215,18 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   // Whether the keyboard was the last to move the focus. Only then do the controls it is on stay over a fullscreen
   // film: a click, or a focus the page gives, does not hold them.
   let keyboardFocus = false;
+  // What tells those two apart from a focus moved with no key at all, by a screen reader, voice or switch control:
+  // the press under way, the page moving the focus, and the window coming back to where the focus was.
+  let pressed: Node | null = null;
+  let givingFocus = false;
+  let focusLeftAt: Element | null = null;
+
+  /** Moves the focus for the page, which scrolls nothing. */
+  const giveFocus = (el: HTMLElement | null | undefined) => {
+    givingFocus = true;
+    el?.focus({ preventScroll: true });
+    givingFocus = false;
+  };
 
   let chapterButtons: HTMLButtonElement[] = [];
   let transcriptLineButtons: { btn: HTMLButtonElement; start: number; end: number }[] = [];
@@ -349,7 +359,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (chapterMenu) chapterMenu.hidden = true;
     if (chapterBtn) {
       chapterBtn.setAttribute('aria-expanded', 'false');
-      if (returnFocus) chapterBtn.focus(IN_PLACE);
+      if (returnFocus) giveFocus(chapterBtn);
     }
     scheduleFsQuiet();
   };
@@ -357,7 +367,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   /** Moves to a chapter in the menu. The menu scrolls itself to it, and the page stays where it is. */
   const focusChapter = (item: HTMLButtonElement | undefined) => {
     if (!item || !chapterMenu) return;
-    item.focus(IN_PLACE);
+    giveFocus(item);
     const bottom = item.offsetTop + item.offsetHeight;
     if (item.offsetTop < chapterMenu.scrollTop) chapterMenu.scrollTop = item.offsetTop;
     else if (bottom > chapterMenu.scrollTop + chapterMenu.clientHeight) chapterMenu.scrollTop = bottom - chapterMenu.clientHeight;
@@ -420,12 +430,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
     if (focusLeaves) {
       keyboardFocus = false;
-      toggleBtn?.focus(IN_PLACE);
+      giveFocus(toggleBtn);
     }
     if (next === 'ended' && focusInsideStage) {
       keyboardFocus = false;
       const target = nextBtn && !nextBtn.hidden ? nextBtn : workshopLink;
-      target?.focus(IN_PLACE);
+      giveFocus(target);
     }
   };
 
@@ -1342,7 +1352,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     // Between the two films the stage is idle for a moment, so the start itself does not see this button.
     if (focused) {
       keyboardFocus = false;
-      toggleBtn?.focus(IN_PLACE);
+      giveFocus(toggleBtn);
     }
   });
 
@@ -1408,8 +1418,29 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
   stage.addEventListener('pointermove', onFsPointer);
   stage.addEventListener('pointerdown', onFsPointer);
+  // A press lasts to its click: a tap moves the focus only after the finger has left.
+  stage.addEventListener('pointerdown', (event) => {
+    pressed = event.target as Node;
+  });
+  stage.addEventListener('click', () => {
+    pressed = null;
+  }, true);
+  const onWindowBlur = () => {
+    focusLeftAt = document.activeElement;
+  };
+  window.addEventListener('blur', onWindowBlur);
+  controlsEl?.addEventListener('focusin', (event) => {
+    const target = event.target as Element;
+    const cameBack = target === focusLeftAt;
+    focusLeftAt = null;
+    if (givingFocus || cameBack || (pressed && target.contains(pressed))) return;
+    keyboardFocus = true;
+    onFsActivity();
+  });
   // Heard before the key acts, wherever the focus is: hidden controls come back first.
   const onFsKey = (event: KeyboardEvent) => {
+    // A press that ended with no click is over once a key is used.
+    pressed = null;
     if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey) keyboardFocus = true;
     onFsActivity();
   };
@@ -1688,7 +1719,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (target === null) return;
       event.preventDefault();
       const nextTab = tabs[target];
-      nextTab.focus(IN_PLACE);
+      giveFocus(nextTab);
       const id = nextTab.dataset.videoTab as FilmId;
       if (id in FILMS && id !== current) select(id, { autoplay: false });
     });
@@ -1838,6 +1869,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       motionQuery?.removeEventListener?.('change', onMotionChange);
       window.removeEventListener('resize', updateScale);
       window.removeEventListener('scroll', invalidateRects);
+      window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
       document.removeEventListener('pointerdown', onDocPointerDown);
