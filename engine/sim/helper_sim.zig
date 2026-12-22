@@ -168,6 +168,9 @@ pub const Law = enum {
     a_fault_free_sign_in_completes,
     secrets_delete_converges,
     a_link_is_written,
+    /// The model has neither the engine's workers nor its locks, so only `claim_holds_every_computer`
+    /// can break this one. That the driver's own code holds nothing of another computer over a wait
+    /// is held by the tests of a helper that hangs in `src/drivers/helper_test.zig`.
     no_computer_waits_for_anothers_helper,
 };
 
@@ -355,6 +358,9 @@ const Comp = struct {
     /// The helper's lifeline: held by this engine, or asked for.
     line: bool = false,
     claim: Deadline = .{},
+    /// A narrowing was to end gvproxy while the engine held no line: the one that comes next is
+    /// ended.
+    cut_due: bool = false,
     phase: Phase = .stopped,
     /// The lease as the engine wrote it last, and the file's bytes.
     lease: Lease,
@@ -396,6 +402,8 @@ const Comp = struct {
     acked_epoch: u64 = 0,
     policy_deadline: Deadline = .{},
     narrowing: bool = false,
+    /// The narrowing under way was told failed: it is asked again once its helper answers.
+    failed: bool = false,
     kill_floor: u64 = 0,
     // A control (pause, resume, checkpoint) under way, and the heartbeat of a running computer.
     control: ?u64 = null,
@@ -446,6 +454,7 @@ const Comp = struct {
         c.asks = 0;
         c.silent = false;
         c.line = false;
+        c.cut_due = false;
         c.claim.clear();
     }
 
@@ -622,6 +631,8 @@ fn spanOf(a: Action) u64 {
         .f_guest_exit => 16,
         // Weighed as much: what is planted for it needs an engine restarted first.
         .f_queue_fills => 16,
+        // Weighed more: only an engine started after another takes helpers back.
+        .f_engine_crash => 4,
         else => 1,
     };
 }
@@ -1644,25 +1655,33 @@ pub const World = struct {
             },
             .e_policy_deadline => blk: {
                 const e = c.pending_epoch orelse break :blk false;
+                if (c.failed) {
+                    if (c.silent) break :blk false;
+                    w.askPolicy(ci);
+                    break :blk true;
+                }
                 if (!c.policy_deadline.passed(w.now)) break :blk false;
                 c.silent = c.lock_holder != null;
                 const op: Op = if (c.narrowing) .narrowing else .widening;
                 switch (hd.deadline.onDeadline(op)) {
                     .kill_gvproxy => {
-                        if (c.unreads(e)) w.unread_kills += 1;
                         // GvKill: the engine closes gvproxy's lifeline; its guard ends it, never
                         // the helper, and every connection with it.
-                        const cut = switch (w.opts.planted) {
-                            .taken_back_line_not_taken => !c.direct or c.child,
-                            else => true,
-                        };
-                        for (&c.procs) |*p| {
-                            if (!p.alive or !cut) continue;
-                            p.gv = null;
-                            p.belief.ended(p.belief.socket);
-                            p.conns.clear();
-                            p.requests_len = 0;
+                        switch (w.opts.planted) {
+                            .taken_back_line_not_taken => if (!c.direct or c.child) w.endGvproxy(ci),
+                            else => {
+                                // With no line to close, nothing ended: the narrowing is told
+                                // failed, never done, and the core asks it again.
+                                if (c.direct and !c.line) {
+                                    c.cut_due = true;
+                                    c.failed = true;
+                                    c.policy_deadline.clear();
+                                    break :blk true;
+                                }
+                                w.endGvproxy(ci);
+                            },
                         }
+                        if (c.unreads(e)) w.unread_kills += 1;
                         c.line = false;
                         c.kill_floor = @max(c.kill_floor, e);
                         w.tell(ci, e, true);
@@ -1713,7 +1732,9 @@ pub const World = struct {
             .h_line => blk: {
                 if (c.claim.at_ns == null or c.lockFree() or c.holderHangs()) break :blk false;
                 c.claim.clear();
-                c.line = true;
+                c.line = !c.cut_due;
+                if (c.cut_due) w.endGvproxy(ci);
+                c.cut_due = false;
                 if (w.held_by == ci) w.held_by = null;
                 break :blk true;
             },
@@ -1993,6 +2014,7 @@ pub const World = struct {
             x.control = null;
             x.control_deadline.clear();
             x.narrowing = false;
+            x.failed = false;
             x.pending_epoch = null;
             x.policy_deadline.clear();
             if (x.lease.policy.epoch > x.told_epoch) {
@@ -2061,9 +2083,27 @@ pub const World = struct {
             if (c.policies[e].widerThan(&p)) c.narrowing = true;
         }
         c.pending_epoch = p.epoch;
+        w.askPolicy(ci);
+    }
+
+    /// Asks the helper of computer `ci` to apply the policy under way.
+    fn askPolicy(w: *World, ci: usize) void {
+        const c = &w.comps[ci];
+        c.failed = false;
         c.policy_deadline.clear();
         c.policy_deadline.set(w.now, deadline_span);
-        w.send(ci, .{ .kind = .policy, .computer = c.id, .gen = c.lease.generation, .epoch = p.epoch });
+        w.send(ci, .{ .kind = .policy, .computer = c.id, .gen = c.lease.generation, .epoch = c.pending_epoch.? });
+    }
+
+    /// The line of computer `ci`'s gvproxy is closed: it ends, and every connection with it.
+    fn endGvproxy(w: *World, ci: usize) void {
+        for (&w.comps[ci].procs) |*p| {
+            if (!p.alive) continue;
+            p.gv = null;
+            p.belief.ended(p.belief.socket);
+            p.conns.clear();
+            p.requests_len = 0;
+        }
     }
 
     fn tell(w: *World, ci: usize, epoch: u64, by_kill: bool) void {
@@ -2072,6 +2112,7 @@ pub const World = struct {
         c.told_by_kill = by_kill;
         c.pending_epoch = null;
         c.narrowing = false;
+        c.failed = false;
         c.policy_deadline.clear();
     }
 
@@ -2864,6 +2905,50 @@ test "a hung helper holds up no start of another computer, and one whose claim h
         try testing.expectEqual(planted == .none, In.second(w, {}));
         try testing.expectEqual(if (planted == .none) null else @as(?Law, .no_computer_waits_for_anothers_helper), if (w.violation) |v| v.law else null);
     }
+}
+
+test "a narrowing whose deadline finds no lifeline held is not told done, and the line that comes next is ended" {
+    const w = try std.testing.allocator.create(World);
+    defer std.testing.allocator.destroy(w);
+    w.init(.{ .seed = 4, .faults_max = 0 });
+    w.calm = true;
+    const c = &w.comps[0];
+    c.direct = true;
+    const In = struct {
+        fn running(x: *World, _: void) bool {
+            const y = &x.comps[0];
+            return y.phase == .running and y.reach != null and x.policyConverged(0);
+        }
+        fn applied(x: *World, _: void) bool {
+            return x.policyConverged(0);
+        }
+    };
+    try testing.expect(w.run(.u_start, 0, 0));
+    try testing.expect(w.settleUntil(probe_bound, {}, In.running));
+    var open: Policy = .{ .epoch = c.lease.policy.epoch + 1, .mode = .open };
+    for (hosts) |h| try open.hosts.add(h);
+    w.setPolicy(0, open);
+    try testing.expect(w.settleUntil(probe_bound, {}, In.applied));
+    // The engine started next holds no lifeline of it yet.
+    w.crashEngine();
+    const i = c.lock_holder.?;
+    w.setPolicy(0, .{ .epoch = open.epoch + 1, .mode = .closed });
+    c.to_h.len = 0;
+    w.now = c.policy_deadline.at_ns.?;
+    try testing.expect(w.run(.e_policy_deadline, 0, 0));
+    try testing.expect(c.told_epoch != open.epoch + 1);
+    try testing.expect(c.procs[i].gv != null);
+    // Its line comes, and gvproxy ends with it.
+    try testing.expect(c.reach != null or w.run(.e_connect, 0, 0));
+    try testing.expect(w.run(.h_pong, 0, 0));
+    try testing.expect(w.run(.e_claim, 0, 0));
+    try testing.expect(w.run(.h_line, 0, 0));
+    try testing.expect(c.procs[i].gv == null);
+    try testing.expect(!c.line);
+    // Asked again, it is applied.
+    try testing.expect(w.settleUntil(probe_bound, {}, In.applied));
+    try testing.expectEqual(open.epoch + 1, c.told_epoch);
+    try testing.expect(w.violation == null);
 }
 
 test "fixed seeds: every law holds, every action fires, and an unread's deadline ends gvproxy" {
