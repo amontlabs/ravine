@@ -1956,7 +1956,12 @@ pub const World = struct {
             },
             .link_requested_plain_second => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=2&redirect_uri=http://localhost:3001/cb") } } }, Sink{ .w = w });
+                // As a helper says it until it is told that the engine has it: what is told is among
+                // the inputs acknowledged from here on.
+                const gen = helperGenOf(p.state(), main_id);
+                const before = p.state().last_input;
+                const told = try p.fromHelper(.{ .link_requested = .{ .computer = main_id, .helper_gen = gen, .url = try api.Url.init("https://login.example.com/cb?x=2&redirect_uri=http://localhost:3001/cb") } }, .{ .computer = main_id, .helper_gen = gen, .n = w.step + 1 }, Sink{ .w = w });
+                if (!told and p.state().last_input != before) w.fail(.acknowledged_inputs_survive, "a link was taken and its helper is told to say it again", .{});
             },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;

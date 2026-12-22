@@ -3594,6 +3594,48 @@ fn resolveLink(ctx: *Ctx, index: usize, outcome: api.LinkOutcome) Error!void {
 // Observations and the clock
 // ---------------------------------------------------------------------------------------------
 
+/// What comes of something a helper says until it is told that the engine has it.
+pub const Fate = enum {
+    /// It is taken in, as `observation` takes it.
+    now,
+    /// Not in the state the computer is in, and it may be once that passed: the helper says it again.
+    later,
+    /// The engine has it, or will never take it.
+    settled,
+};
+
+/// The fate of a link or of the end of a hold, in `state` as it is between two inputs. Anything else
+/// a helper says is `now`.
+pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
+    switch (o.*) {
+        .link_requested => |*l| {
+            const c = &state.computers.items[state_mod.indexOf(&state.computers, l.computer) orelse return .settled];
+            switch (c.network_mode) {
+                .closed => return .settled,
+                .open, .limited => {},
+            }
+            // The helper a restore launches speaks before the restore is done.
+            if (l.helper_gen != c.helper_gen) return if (l.helper_gen > c.helper_gen) .later else .settled;
+            switch (c.state) {
+                .running, .pausing, .paused, .resuming => {},
+                // An operation that fails leaves the computer to the run it had.
+                .setting_up, .starting, .stopping, .restoring, .not_observed => return .later,
+                .stopped, .dropping => return .settled,
+            }
+            for (state.links.constSlice()) |*row| {
+                if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
+            }
+            return .now;
+        },
+        .hold_ended => |*e| {
+            const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
+            if (e.helper_gen != c.helper_gen) return if (e.helper_gen > c.helper_gen) .later else .settled;
+            return .now;
+        },
+        .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
+    }
+}
+
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
     const state = ctx.state;
     switch (o.*) {

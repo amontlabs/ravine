@@ -303,6 +303,7 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d.outcome,
+            .said => {},
             .observation => |o| seen.add(o),
         };
         waited_us += backoffUs(&step_us, 2_000);
@@ -321,7 +322,7 @@ fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !voi
     var step_us: u64 = 250;
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
-            .driver => {},
+            .driver, .said => {},
             .observation => |o| seen.add(o),
         };
         if (want(seen)) return;
@@ -852,6 +853,8 @@ const Fake = struct {
                 f.phase = .booted;
                 f.fault = "";
             },
+            // A helper from before numbers: it says each thing once, with none.
+            .numbered, .taken => r = .{ .err = .{ .code = .bad_command } },
             .connect, .stop, .lifeline, .register_launch, .answer, .ask_again => {},
         }
         var out: [1024]u8 = undefined;
@@ -880,7 +883,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => !f.ignores_stop,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
+            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again, .numbered, .taken => false,
             .open_forward, .open_preview, .open_keyed_preview => false,
         };
     }
@@ -1150,6 +1153,7 @@ fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d,
+            .said => {},
             .observation => {},
         };
         waited_us += backoffUs(&step_us, 2_000);
@@ -1957,7 +1961,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                         if (d.effect == one.id) answered[0] = true;
                         if (d.effect == two.id) answered[1] = true;
                     },
-                    .observation => {},
+                    .observation, .said => {},
                 };
                 waited_us += backoffUs(&step_us, 2_000);
             }
@@ -4262,7 +4266,7 @@ test "a deletion some of whose holders are done when the driver is let go answer
     ender.join();
     while (b.sink.take()) |p| switch (p) {
         .driver => |d| try testing.expect(d.effect != deletion.id),
-        .observation => {},
+        .observation, .said => {},
     };
     try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
 

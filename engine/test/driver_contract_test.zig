@@ -360,7 +360,7 @@ const HelperModel = struct {
             // As a helper's held-request table, which keeps its own lock: an answer to a request
             // it does not hold is kept for the same request sent again, and nothing held is told
             // again.
-            .answer, .ask_again => return ok,
+            .answer, .ask_again, .numbered, .taken => return ok,
             else => {},
         }
         switch (m.phase) {
@@ -372,7 +372,7 @@ const HelperModel = struct {
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping, .open_port, .close_port, .answer, .ask_again, .open_forward, .open_preview, .open_keyed_preview => unreachable,
+            .ping, .open_port, .close_port, .answer, .ask_again, .numbered, .taken, .open_forward, .open_preview, .open_keyed_preview => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;
@@ -604,7 +604,7 @@ fn runDriverResult(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect
     while (waited < 15_000) : (waited += 5) {
         while (sink.take()) |p| switch (p) {
             .driver => |res| if (res.effect == row.id) return res,
-            .observation => {},
+            .observation, .said => {},
         };
         sys.sleepMs(5);
     }
@@ -677,7 +677,7 @@ fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effec
     while (waited < 15_000) : (waited += 5) {
         while (sink.take()) |p| switch (p) {
             .driver => |res| if (res.effect == row.id) return res.outcome,
-            .observation => {},
+            .observation, .said => {},
         };
         sys.sleepMs(5);
     }
@@ -1237,7 +1237,7 @@ test "a listener set is never dropped: the latest one is handed over after a ful
             },
             else => {},
         },
-        .driver => {},
+        .driver, .said => {},
     };
     try checkListenersKept(taken, &want);
     // The newer set took the older one's place: one set, the latest.
@@ -1257,7 +1257,7 @@ fn pushedUntilTaken(fake: *ContractFakeHelper, sink: *Sink, ports: []const u8) ?
                 .listeners_seen => |l| return l,
                 else => {},
             },
-            .driver => {},
+            .driver, .said => {},
         };
     }
     return null;
@@ -1274,7 +1274,7 @@ fn reachedAgain(sink: *Sink, set: *?core.input.ListenersSeen) bool {
                 .listeners_seen => |l| set.* = l,
                 else => {},
             },
-            .driver => {},
+            .driver, .said => {},
         };
         sys.sleepMs(10);
     }

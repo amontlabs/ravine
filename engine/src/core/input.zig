@@ -158,6 +158,11 @@ pub const ListenersSeen = struct {
 /// `cause` is why it paused it by itself, as it says with the answer; null when it named none.
 pub const ComputerPaused = struct { computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause };
 
+/// Names what a helper says until it is told that the engine has it: the computer and the generation
+/// of the helper, and the number the helper gave it. It goes beside the observation, never into the
+/// log.
+pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 };
+
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {
     link_requested: AskedLink = 1,

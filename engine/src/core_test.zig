@@ -4744,6 +4744,45 @@ fn pausedSeen(computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause)
     return .{ .observation = .{ .computer_paused = .{ .computer = computer, .helper_gen = helper_gen, .cause = cause } } };
 }
 
+test "what a helper says until it is told is taken now, later or never, as the core takes it" {
+    for (std.enums.values(Origin)) |origin| for (std.enums.values(api.ComputerState)) |state| for ([_]i2{ -1, 0, 1 }) |newer| {
+        var b = try bring(origin, state);
+        defer b.h.deinit();
+        errdefer std.debug.print("{t} computer that is {t}, from helper {d}\n", .{ origin, state, newer });
+        // A computer never started has helper 0: an older one is none of its.
+        if (newer < 0 and genOf(&b.h, b.computer) == 0) continue;
+        const gen: u32 = @intCast(@as(i64, genOf(&b.h, b.computer)) + newer);
+        const link = try askedGen(b.computer, gen, "https://example.com/login");
+        const in = try input.validate(&link);
+        const fate = core.fateOf(b.h.state, &in.body.observation);
+        const want: core.Fate = if (newer < 0) .settled else if (newer > 0) .later else switch (state) {
+            .running, .pausing, .paused, .resuming => .now,
+            .setting_up, .starting, .stopping, .restoring, .not_observed => .later,
+            .stopped, .dropping => .settled,
+        };
+        try testing.expectEqual(want, fate);
+        const links = b.h.state.links.len;
+        try b.h.run(link);
+        // What is not taken now changes nothing when it comes all the same.
+        try testing.expectEqual(fate == .now, b.h.out.changed);
+        try testing.expectEqual(links + @intFromBool(fate == .now), b.h.state.links.len);
+        // Said again, it is there; of another computer, it is not.
+        if (fate == .now) try testing.expectEqual(core.Fate.settled, core.fateOf(b.h.state, &in.body.observation));
+        const ended = try input.validate(&.{ .observation = .{ .hold_ended = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
+        const end_want: core.Fate = if (newer < 0) .settled else if (newer > 0) .later else .now;
+        try testing.expectEqual(end_want, core.fateOf(b.h.state, &ended.body.observation));
+        const gone = try input.validate(&try askedGen(@fromBackingInt(999), gen, "https://example.com/login"));
+        try testing.expectEqual(core.Fate.settled, core.fateOf(b.h.state, &gone.body.observation));
+    };
+    // A closed computer opens no link, whatever helper asks.
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
+    const in = try input.validate(&try askedGen(m.base, genOf(&h, m.base), "https://example.com/login"));
+    try testing.expectEqual(core.Fate.settled, core.fateOf(h.state, &in.body.observation));
+}
+
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {
     var h = try Harness.init();
     defer h.deinit();

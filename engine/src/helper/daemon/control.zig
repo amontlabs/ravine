@@ -305,6 +305,14 @@ pub const Command = union(enum) {
     /// Asks the helper to send `held` again for every request it holds now: the engine came
     /// back, and raises its asks again from them. Sent on the monitor's connection, after `ping`.
     ask_again: void,
+    /// Whoever asks on this connection answers what the helper says once with `taken`: each such
+    /// line carries its number, and is said again until then. Sent before `ping`, so that none
+    /// comes here without its number. An engine that does not know of it never sends it, and is
+    /// told each such thing once.
+    numbered: void,
+    /// The engine has what the helper said as number `n`, or will never take it: it is not said
+    /// again.
+    taken: struct { n: u64 },
     stop: void,
     status: void,
     ping: void,
@@ -331,7 +339,8 @@ pub const Command = union(enum) {
             .open_keyed_preview => |o| o.port_id != 0 and o.host_port != 0,
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .answer => |a| a.key() != null and a.line != 0,
-            .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again => true,
+            .taken => |t| t.n != 0,
+            .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again, .numbered => true,
         };
     }
 };
@@ -385,8 +394,9 @@ pub const Reply = union(enum) {
     /// full, `failed` for another failure of the disk. Empty, and left out of the line, when it did
     /// not.
     status: struct { generation: u64, phase: Phase, policy_epoch: u64, fault: []const u8 = "" },
-    /// A computer asked to open a sign-in link: the engine shows it.
-    link_requested: struct { url: []const u8 },
+    /// A computer asked to open a sign-in link: the engine shows it. `n` is the number `taken`
+    /// answers it by; 0, and left out of the line, on a connection that sent no `numbered`.
+    link_requested: struct { url: []const u8, n: u64 = 0 },
     /// A sign-in's callback port is done: taken or closed.
     port_finished: struct { port_id: u64 },
     /// The helper paused the computer after a storage copy/flush fault (`B20f`).
@@ -399,8 +409,8 @@ pub const Reply = union(enum) {
     /// used up by a deny.
     yes_spent: struct { fingerprint: []const u8, line: u32 },
     /// A held request ended without going on: `how` says why (`limit`, `closed`, `stopped`,
-    /// `rule`, `you`, `other_copy`). Its ask line stays open.
-    hold_ended: struct { fingerprint: []const u8, how: []const u8 },
+    /// `rule`, `you`, `other_copy`). Its ask line stays open. `n` is as `link_requested`'s.
+    hold_ended: struct { fingerprint: []const u8, how: []const u8, n: u64 = 0 },
     /// The TCP ports a program in the computer listens on, as its port agent reports them: each
     /// port, followed by `/loopback` when it listens on loopback only, separated by spaces.
     /// Pushed when the set changes, and again to each monitor that connects.
@@ -408,6 +418,17 @@ pub const Reply = union(enum) {
     /// The answer to `open_keyed_preview`, and to nothing else: the preview is open, and `key` is
     /// what its proxy asks for, 64 lowercase hex digits. Who is given it keeps it in memory only.
     preview_opened: struct { key: []const u8 },
+
+    /// The same event with the number it is answered by: of those the helper says once, and says
+    /// again until then.
+    pub fn numbered(r: Reply, n: u64) Reply {
+        var out = r;
+        switch (out) {
+            inline .link_requested, .hold_ended => |*e| e.n = n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => {},
+        }
+        return out;
+    }
 };
 
 pub const Held = struct {

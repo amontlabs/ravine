@@ -52,6 +52,8 @@ fn Numbered(comptime T: type) type {
     return struct { seq: u64, item: T };
 }
 
+pub const Said = core.input.Said;
+
 /// What drivers hand back to the engine, from any thread. Results, links asked for, ports that
 /// ended and helpers that exited each have a place of their own, so however many links the
 /// programs inside the computers ask for, or ports they end, the answer to an effect and a
@@ -61,7 +63,7 @@ fn Numbered(comptime T: type) type {
 pub const Sink = struct {
     mutex: sys.Mutex = .{},
     results: Queue(Numbered(DriverResult), results_capacity) = .{},
-    observations: Queue(Numbered(Observation), observations_capacity) = .{},
+    observations: Queue(Numbered(Heard), observations_capacity) = .{},
     endings: Queue(Numbered(Observation), endings_capacity) = .{},
     /// One place per computer: the last exit seen of each, a later generation in place of an
     /// earlier one, since only the current helper's exit means anything to the engine.
@@ -100,7 +102,13 @@ pub const Sink = struct {
     pub const Pending = union(enum) {
         driver: DriverResult,
         observation: Observation,
+        /// An observation the helper says again until the driver is told that the engine has it
+        /// (`Driver.taken`).
+        said: struct { observation: Observation, said: Said },
     };
+
+    /// What waits among the observations, with what its helper calls it when it is to be told.
+    const Heard = struct { observation: Observation, said: ?Said = null };
 
     pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
         return self.completeWith(row, outcome, null);
@@ -123,7 +131,7 @@ pub const Sink = struct {
         switch (observation) {
             // What a helper says of a held request goes as a link does: in order, and dropped,
             // not waited for, when the queue is full; the helper tells it again (`ask_again`).
-            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => try self.observations.push(.{ .seq = self.next_seq, .item = .{ .observation = observation } }),
             .port_finished => {
                 if (self.waiting(observation)) return;
                 try self.endings.push(.{ .seq = self.next_seq, .item = observation });
@@ -132,6 +140,20 @@ pub const Sink = struct {
             .listeners_seen => |*l| self.listened(l),
             .computer_paused => |p| self.paused(p),
         }
+        self.next_seq += 1;
+        if (self.wake) |w| w.signal();
+    }
+
+    /// Takes in what a helper says until it is told `taken`. One that finds no room is refused: it
+    /// is said again. One said again while it still waits here takes no second place.
+    pub fn observeSaid(self: *Sink, observation: Observation, said: Said) error{Full}!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (0..self.observations.len) |i| {
+            const queued = &self.observations.items[(self.observations.head + i) % observations_capacity].item;
+            if (std.meta.eql(queued.said, said)) return;
+        }
+        try self.observations.push(.{ .seq = self.next_seq, .item = .{ .observation = observation, .said = said } });
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
     }
@@ -290,7 +312,10 @@ pub const Sink = struct {
         };
         return switch (from orelse return null) {
             .results => .{ .driver = self.results.pop().?.item },
-            .observations => .{ .observation = self.observations.pop().?.item },
+            .observations => blk: {
+                const heard = self.observations.pop().?.item;
+                break :blk if (heard.said) |said| .{ .said = .{ .observation = heard.observation, .said = said } } else .{ .observation = heard.observation };
+            },
             .endings => .{ .observation = self.endings.pop().?.item },
             .exit => |i| blk: {
                 const e = self.exits[i].?.item;
@@ -351,6 +376,9 @@ pub const Driver = struct {
     /// The alias alone, as `ssh_info_fn` gives it, read from nothing but the name: what every
     /// computer's summary holds.
     ssh_alias_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias = null,
+    /// The engine has what a helper said, or will never take it: called on the engine's thread once
+    /// that is safe. A driver whose helpers say nothing again has none.
+    taken_fn: ?*const fn (ctx: *anyopaque, said: Said) void = null,
     /// Whether the record of a computer this driver runs holds the file changes its checkpoints
     /// are compared by: the disk tap's `file_change` facts.
     supports_diff: bool = false,
@@ -361,6 +389,10 @@ pub const Driver = struct {
 
     pub fn attach(self: Driver, sink: ?*Sink) void {
         if (self.attach_fn) |f| f(self.ctx, sink);
+    }
+
+    pub fn taken(self: Driver, said: Said) void {
+        if (self.taken_fn) |f| f(self.ctx, said);
     }
 
     pub fn setView(self: Driver, view: ?EngineView) void {
@@ -683,6 +715,28 @@ test "the local driver completes metadata and fails what needs a helper" {
     try std.testing.expectEqual(@as(u64, 1), local.unavailable);
 }
 
+test "what a helper says again while it waits takes one place, and leaves with its name" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    const asked: Observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .helper_gen = 2, .url = try engine.api.Url.init("https://example.com/login") } };
+    const said: Said = .{ .computer = @fromBackingInt(1), .helper_gen = 2, .n = 7 };
+    // The engine's loop takes nothing for a while: each beat of the helper says it again.
+    for (0..2 * Sink.observations_capacity) |_| try sink.observeSaid(asked, said);
+    var other = said;
+    other.helper_gen = 3;
+    try sink.observeSaid(asked, other);
+    try std.testing.expectEqual(said, sink.take().?.said.said);
+    try std.testing.expectEqual(other, sink.take().?.said.said);
+    try std.testing.expect(sink.take() == null);
+    // One taken and said again has a place again: the engine tells the helper once more.
+    try sink.observeSaid(asked, said);
+    try std.testing.expectEqual(said, sink.take().?.said.said);
+    // Without room it is refused, and no other place is taken for it.
+    for (0..Sink.observations_capacity) |_| try sink.observe(asked);
+    try std.testing.expectError(error.Full, sink.observeSaid(asked, said));
+}
+
 test "observations never keep a driver's result out of the sink, nor results an observation" {
     const sink = try std.testing.allocator.create(Sink);
     defer std.testing.allocator.destroy(sink);
@@ -716,14 +770,14 @@ test "observations never keep a driver's result out of the sink, nor results an 
     while (observed < taken) : (observed += 1) {
         switch (sink.take().?) {
             .observation => {},
-            .driver => return error.TestUnexpectedResult,
+            .driver, .said => return error.TestUnexpectedResult,
         }
     }
     n = 1;
     while (n <= core.limits.operations) : (n += 1) {
         switch (sink.take().?) {
             .driver => |d| try std.testing.expectEqual(n, @backingInt(d.effect)),
-            .observation => return error.TestUnexpectedResult,
+            .observation, .said => return error.TestUnexpectedResult,
         }
     }
     try std.testing.expect(sink.take() == null);
@@ -758,7 +812,7 @@ test "a flood of links never keeps out a port that finished or a helper that exi
             .port_finished, .computer_exited => endings += 1,
             .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
-        .driver => return error.TestUnexpectedResult,
+        .driver, .said => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, core.limits.ports + core.limits.computers), endings);
     // Each computer's place holds its last exit: the second of each replaced the first.
@@ -795,7 +849,7 @@ test "a helper's exit always finds its place, however many ports ended before it
             },
             .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
-        .driver => return error.TestUnexpectedResult,
+        .driver, .said => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, 2 * core.limits.computers), exits);
 }
@@ -826,7 +880,7 @@ test "a computer dropped long ago never takes a live computer's place, however m
             },
             .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
-        .driver => return error.TestUnexpectedResult,
+        .driver, .said => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, core.limits.computers), seen);
 }
@@ -853,7 +907,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
             .computer_exited => |e| seen[@backingInt(e.computer)] = true,
             .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
-        .driver => return error.TestUnexpectedResult,
+        .driver, .said => return error.TestUnexpectedResult,
     };
     var c: u64 = 1;
     while (c < core.limits.computers) : (c += 1) try std.testing.expect(seen[c]);
@@ -886,7 +940,7 @@ test "both helpers of a computer whose swap is out keep their exits: the one it 
             },
             .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
-        .driver => return error.TestUnexpectedResult,
+        .driver, .said => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, 2 * core.limits.computers), count);
     for (live) |id| try std.testing.expect(seen[@backingInt(id)][0] and seen[@backingInt(id)][1]);

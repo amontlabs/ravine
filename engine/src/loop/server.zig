@@ -1425,6 +1425,11 @@ pub const Engine = struct {
         const raw: input.Raw = switch (pending) {
             .driver => |d| .{ .driver = d },
             .observation => |o| .{ .observation = o },
+            .said => |s| {
+                // Told only once it is in the log: an engine that dies before is told it again.
+                if (try self.rt.fromHelper(s.observation, s.said, DriverSink{ .engine = self })) self.opts.driver.taken(s.said);
+                return;
+            },
         };
         try self.rt.fromDriver(raw, DriverSink{ .engine = self });
     }

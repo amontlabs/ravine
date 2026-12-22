@@ -4,8 +4,8 @@
 //! - **Links.** The guest's `BROWSER` connects to the Mac's vsock port `browser_port`, which
 //!   libkrun connects to `{computer}/signin.sock`, and writes one `SILK` frame. The link is read
 //!   again here (`signin.browser.decode`) and only a link that reads is sent to the monitors as
-//!   `link_requested`, or kept until an engine asks again when none is there (`owed`). Nothing is
-//!   opened here: the engine asks the owner first.
+//!   `link_requested`, and kept until an engine has it (`owed`). Nothing is opened here: the engine
+//!   asks the owner first.
 //! - **Callback ports.** `open_port` binds the link's `redirect_uri` port on the Mac's loopback
 //!   (`signin.listener`), served on a thread of its own until `close_port`. Its one forward goes to
 //!   the same port in the computer through the Mac's vsock port `callback_port`, which libkrun
@@ -44,7 +44,7 @@ pub const frame_timeout_ms = 2_000;
 /// The links sent by the guest's `BROWSER`, read off `{computer}/signin.sock`.
 pub const Links = struct {
     server: *serve.Server,
-    /// The links no monitor took.
+    /// The links the engine has not said it has.
     owed: *owed.Links,
     listener: control.Listener,
     frame_timeout_ms: u32 = frame_timeout_ms,
@@ -118,7 +118,7 @@ pub const Links = struct {
         // A frame holds no link longer than one that is kept.
         var link = owed.Link.init(url, at_ns) orelse return;
         defer link.forget();
-        l.owed.say(l.server, &link);
+        l.owed.say(l.server, &link, at_ns);
     }
 };
 

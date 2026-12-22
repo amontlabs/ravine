@@ -770,8 +770,17 @@ fn readBlock(path: [:0]const u8, block: u64, out: *[storage.ext4.block_size]u8) 
 
 /// A monitor: a connection that sent `ping` and waits for what the helper sends unasked.
 fn monitor(r: *managed.Runner) !*control.Client {
+    return monitorWith(r, false);
+}
+
+/// `monitor`, of an engine that answers what the helper says once with `taken` when `numbered`.
+fn monitorWith(r: *managed.Runner, numbered: bool) !*control.Client {
     const cl = try client(r);
     errdefer closeClient(cl);
+    if (numbered) {
+        try cl.send(.numbered);
+        try expectOk(try cl.next());
+    }
     try cl.send(.ping);
     try expectOk(try cl.next());
     // A connection is a monitor once its ping's answer is sent, a moment after the peer may
@@ -1102,20 +1111,35 @@ fn caseLinkReachesMonitors(slot: usize) !void {
 /// What `mon` is told as it asks again, up to the answer: each event of the kinds a helper says
 /// once, in order, as `<kind> <what>;`.
 fn askedAgain(mon: *control.Client, out: []u8) ![]const u8 {
+    var numbers: [4]u64 = @splat(0);
+    return askedAgainWith(mon, out, &numbers);
+}
+
+/// `askedAgain`, with the number of each line that has one, in order.
+fn askedAgainWith(mon: *control.Client, out: []u8, numbers: *[4]u64) ![]const u8 {
     var wr: std.Io.Writer = .fixed(out);
+    var n: usize = 0;
     try mon.send(.ask_again);
     while (true) switch (try mon.next()) {
         .ok => return wr.buffered(),
-        .link_requested => |l| try wr.print("link {s};", .{l.url}),
+        .link_requested => |l| {
+            try wr.print("link {s};", .{l.url});
+            numbers[n] = l.n;
+            n += 1;
+        },
         .port_finished => |p| try wr.print("port {d};", .{p.port_id}),
-        .hold_ended => |e| try wr.print("ended {s};", .{e.how}),
+        .hold_ended => |e| {
+            try wr.print("ended {s};", .{e.how});
+            numbers[n] = e.n;
+            n += 1;
+        },
         .held => |h| try wr.print("held {s};", .{h.host}),
         .listeners => {},
         .yes_spent, .paused_by_fault, .status, .err, .preview_opened => return error.TestUnexpectedResult,
     };
 }
 
-test "a link asked for and a request given up while no engine is there are told once to the one that comes back" {
+test "a link asked for and a request given up are told to each engine that asks until one has them, and once to one that knows no numbers" {
     const hold = @import("boundary").hold;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
@@ -1132,38 +1156,64 @@ test "a link asked for and a request given up while no engine is there are told 
         _ = try hungUp(fd, 5000);
     }
     const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
-    // Two requests are held; one is given up, and its program sends it again.
-    var held: [3]hold.Waiter = .{
+    // Three requests are held; two are given up, and the program of one sends it again.
+    var held: [4]hold.Waiter = .{
         .{ .fp = .ofConnection("api.example.com", 443) },
+        .{ .fp = .ofConnection("cdn.example.com", 443) },
         .{ .fp = .ofConnection("www.example.com", 443) },
         .{ .fp = .ofConnection("api.example.com", 443) },
     };
-    for (held[0..2]) |*h| switch (try holds.admit(h, .hold)) {
+    for (held[0..3]) |*h| switch (try holds.admit(h, .hold)) {
         .parked => {},
         .go, .refuse => return error.TestUnexpectedResult,
     };
     // Whatever the test finds, no thread of the runner is left with a waiter of this frame.
     errdefer holds.endAll();
-    const gone: hold.Outcome = holds.wait(&held[0], std.math.maxInt(i64), {}, struct {
-        fn gone(_: void) bool {
-            return true;
-        }
-    }.gone, 1);
-    try testing.expectEqual(hold.Ended.closed, gone.refuse);
-    switch (try holds.admit(&held[2], .hold)) {
+    for (held[0..2]) |*h| {
+        const gone: hold.Outcome = holds.wait(h, std.math.maxInt(i64), {}, struct {
+            fn gone(_: void) bool {
+                return true;
+            }
+        }.gone, 1);
+        try testing.expectEqual(hold.Ended.closed, gone.refuse);
+    }
+    switch (try holds.admit(&held[3], .hold)) {
         .parked => {},
         .go, .refuse => return error.TestUnexpectedResult,
     }
-    const mon = try monitor(run.r);
-    defer closeClient(mon);
     var buf: [512]u8 = undefined;
-    const told = try askedAgain(mon, &buf);
-    // The end comes before the request sent again, whose line it would otherwise close.
+    // The end of the request sent again is not told: it would close the line of the one held now.
     const now = "held api.example.com;held www.example.com;";
     const other = "held www.example.com;held api.example.com;";
     const said = "link https://example.com/login;ended closed;";
-    try testing.expect(std.mem.startsWith(u8, told, said));
-    try testing.expect(std.mem.eql(u8, told[said.len..], now) or std.mem.eql(u8, told[said.len..], other));
+    var numbers: [2][4]u64 = @splat(@splat(0));
+    // An engine that read them and died before it saved them says nothing: the next is told.
+    for (&numbers) |*of| {
+        const mon = try monitorWith(run.r, true);
+        defer closeClient(mon);
+        const told = try askedAgainWith(mon, &buf, of);
+        try testing.expect(std.mem.startsWith(u8, told, said));
+        try testing.expect(std.mem.eql(u8, told[said.len..], now) or std.mem.eql(u8, told[said.len..], other));
+        try testing.expect(of[0] != 0 and of[1] != 0 and of[0] != of[1]);
+    }
+    try testing.expectEqual(numbers[0], numbers[1]);
+    {
+        const mon = try monitorWith(run.r, true);
+        defer closeClient(mon);
+        try mon.send(.{ .taken = .{ .n = numbers[0][0] } });
+        // What is said meanwhile on this connection comes before the answers.
+        _ = try askedAgainWith(mon, &buf, &numbers[1]);
+        const rest = try askedAgainWith(mon, &buf, &numbers[1]);
+        try testing.expect(std.mem.startsWith(u8, rest, "ended closed;held "));
+        try testing.expectEqual(numbers[0][1], numbers[1][0]);
+    }
+    // An engine from before numbers is told what is left, once, without one.
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    numbers[1] = @splat(9);
+    const told = try askedAgainWith(mon, &buf, &numbers[1]);
+    try testing.expect(std.mem.startsWith(u8, told, "ended closed;held "));
+    try testing.expectEqual(@as(u64, 0), numbers[1][0]);
     const rest = try askedAgain(mon, &buf);
     try testing.expect(std.mem.eql(u8, rest, now) or std.mem.eql(u8, rest, other));
     holds.endAll();
