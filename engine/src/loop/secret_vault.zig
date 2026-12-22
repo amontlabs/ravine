@@ -536,15 +536,24 @@ pub const Vault = struct {
             }
             return null;
         }
-        var start: ?usize = null;
-        for (self.entries.items) |e| {
-            if (!e.used or e.len == 0) continue;
-            for (e.forms.slices()) |form| {
-                const at = std.mem.indexOfPos(u8, text, from, form) orelse continue;
-                if (start == null or at < start.?) start = at;
+        var at = from;
+        var width: usize = 256;
+        while (at < text.len) : (width *|= 2) {
+            // Where the next one has to start to be the first.
+            var until = @min(text.len, at +| width);
+            const last = until;
+            for (self.entries.items) |e| {
+                if (!e.used or e.len == 0) continue;
+                for (e.forms.slices()) |form| {
+                    if (form.len == 0) continue;
+                    const end = @min(text.len, until + form.len - 1);
+                    until = std.mem.indexOfPos(u8, text[0..end], at, form) orelse continue;
+                }
             }
+            if (until < last) return self.foundAt(text, until);
+            at = until;
         }
-        return if (start) |s| self.foundAt(text, s) else null;
+        return null;
     }
 
     fn foundAt(self: *const Vault, text: []const u8, start: usize) recorder.search.Found {
@@ -1247,6 +1256,8 @@ test "the first value in a text from any place is the one a plain reading finds,
             try v.putSearched(@fromBackingInt(id), value[0..len.*]);
             f.fill(value[0..len.*]);
         }
+        // Past the number of values the index holds, the text is read for each form.
+        if (r.boolean()) v.pf.overflow = true;
         var text: [700]u8 = undefined;
         for (&text) |*b| b.* = if (r.uintLessThan(u8, 8) == 0) 'z' else "ab\"\\"[r.uintLessThan(usize, 4)];
         var from: usize = 0;
