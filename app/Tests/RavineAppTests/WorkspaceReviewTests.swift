@@ -557,4 +557,18 @@ import Testing
         #expect(unreadable.isTruncated && unreadable.lines.isEmpty && !unreadable.unreadable.isEmpty)
         #expect(WorkspaceScoping.isCut(own: unreadable, window: .live, ancestors: []))
     }
+
+    /// A receipt bounded by time holds the lines of its own record, whatever the record of another
+    /// host's computer with the same number, line count and last line looked like.
+    @Test func aTimeWindowReadsTheTimesOfItsOwnRecord() {
+        func log(seconds: [Int64]) -> RecordLog {
+            RecordLog(lines: seconds.enumerated().map { index, second in
+                Wave2OverviewSpineV3Tests.line(UInt64(index + 1), at: second, kind: "model_call")
+            })
+        }
+        let window = WorkspaceWindow.time(from: 12_000_000_000, to: 40_000_000_000)
+        #expect(WorkspaceScoping.slice(log(seconds: [10, 20, 30, 40, 50]), window: window).map(\.seq) == [2, 3, 4])
+        // The clock went back after line 2.
+        #expect(WorkspaceScoping.slice(log(seconds: [10, 30, 11, 50, 12]), window: window).map(\.seq) == [2])
+    }
 }

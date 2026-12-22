@@ -1336,31 +1336,8 @@ enum WorkspaceScoping {
         error.userMessage
     }
 
-    private static var monotonicTimeCache: [RecordScope: (lastSeq: UInt64?, count: Int, mono: Bool)] = [:]
-
-    private static func isTimeMonotonic(_ lines: [RecordLine]) -> Bool {
-        guard lines.count > 1 else { return true }
-        let scope = lines[0].computer
-        let lastSeq = lines.last?.seq
-        if let cached = monotonicTimeCache[scope], cached.lastSeq == lastSeq, cached.count == lines.count {
-            return cached.mono
-        }
-        var mono = true
-        var prev = lines[0].timeNs
-        for idx in 1..<lines.count {
-            let t = lines[idx].timeNs
-            if t < prev {
-                mono = false
-                break
-            }
-            prev = t
-        }
-        monotonicTimeCache[scope] = (lastSeq, lines.count, mono)
-        return mono
-    }
-
-    /// Slices `log.lines` to `window` in O(log N + K) when bounded by `seq` or monotonic `timeNs`.
-    private static func slice(_ log: RecordLog?, window: WorkspaceWindow) -> [RecordLine] {
+    /// The lines of `log` in `window`, oldest first. Lines are held in `seq` order, so bounds by `seq` are searched for; the clock can go back between two lines, so bounds by time are checked line by line.
+    static func slice(_ log: RecordLog?, window: WorkspaceWindow) -> [RecordLine] {
         guard let log else { return [] }
         let lines = log.lines
         if window.isLive { return lines }
@@ -1368,11 +1345,6 @@ enum WorkspaceScoping {
         if window.bySeq {
             let lo = window.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
             let hi = window.throughSeq.map { upperBoundSeq(lines, after: $0) } ?? lines.count
-            return lo < hi ? Array(lines[lo..<hi]) : []
-        }
-        if isTimeMonotonic(lines) {
-            let lo = window.fromNs.map { upperBoundTime(lines, after: $0) } ?? 0
-            let hi = window.toNs.map { upperBoundTime(lines, after: $0) } ?? lines.count
             return lo < hi ? Array(lines[lo..<hi]) : []
         }
         return lines.filter(window.contains)
@@ -1395,27 +1367,7 @@ enum WorkspaceScoping {
         return lo
     }
 
-    private static func upperBoundTime(_ lines: [RecordLine], after target: Int64) -> Int {
-        var lo = 0
-        var hi = lines.count
-        while lo < hi {
-            let mid = (lo + hi) >> 1
-            if lines[mid].timeNs <= target { lo = mid + 1 } else { hi = mid }
-        }
-        return lo
-    }
-
-    /// The record lines the window holds, oldest first: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way come first.
-    static func lines(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [RecordLine] {
-        let own = slice(store.recordsByComputer[computer]?.value, window: window)
-        if window.isLive { return own }
-        let above = window.ancestors.flatMap { segment in
-            sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment)
-        }
-        return above.isEmpty ? own : (above + own)
-    }
-
-    /// The versions of the records `lines` reads for the same window, in the same order: they change whenever those lines may, and reading them costs nothing per line.
+    /// The versions of the records the lines of `window` are read from, in the order of those lines: they change whenever those lines may, and reading them costs nothing per line.
     static func recordVersions(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [UInt64] {
         let own = store.recordVersion(of: computer)
         if window.isLive { return [own] }
