@@ -175,6 +175,18 @@ pub fn readFull(fd: Fd, buf: []u8) ReadError!usize {
     return done;
 }
 
+/// A pipe, its read end first, that no program this process starts keeps: a copy of the write end
+/// held by one would keep the read from ever ending.
+pub fn pipe() error{OpenFailed}![2]Fd {
+    var ends: [2]Fd = undefined;
+    if (c.pipe(&ends) != 0) return error.OpenFailed;
+    errdefer for (ends) |end| close(end);
+    for (ends) |end| {
+        if (c.fcntl(end, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.OpenFailed;
+    }
+    return ends;
+}
+
 /// Whether `fd` is an open file descriptor of the process.
 pub fn isOpen(fd: Fd) bool {
     return fd >= 0 and c.fcntl(fd, c.F.GETFD) != -1;
@@ -769,12 +781,7 @@ pub fn selfPath(buf: *PathBuf) ?[]const u8 {
         if (n <= 0 or @as(usize, @intCast(n)) >= raw.len) return null;
         raw[@intCast(n)] = 0;
     }
-    var resolved: [path_max]u8 = undefined;
-    const p = realpath(std.mem.sliceTo(&raw, 0), &resolved) catch return null;
-    if (p.len > path_max) return null;
-    @memcpy(buf[0..p.len], p);
-    buf[p.len] = 0;
-    return buf[0..p.len];
+    return realpath(std.mem.sliceTo(&raw, 0), buf[0..path_max]) catch null;
 }
 
 /// Reads a whole file, of at most `max` bytes.
@@ -800,38 +807,29 @@ pub const Created = enum { written, kept };
 /// `name`, which fails when `name` exists, then the new name removed and the directory flushed. A
 /// file another writer put there first, even after any check of the caller, is `kept`.
 pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!Created {
-    var name_buf: [96]u8 = undefined;
     var tmp_buf: PathBuf = undefined;
     var dst_buf: PathBuf = undefined;
-    const tmp_name = uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
-        error.EntropyFailed => return error.WriteFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
     const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-    const fd = open(tmp, .create_exclusive) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
+    const new = try real.newFile(&tmp_buf, dir);
     // A failure before the new name is removed below removes it here. `unlink` takes a name
     // already gone, so a failure after it changes nothing.
-    errdefer unlink(tmp) catch |err| switch (err) {
+    errdefer unlink(new.path) catch |err| switch (err) {
         // The call already failed and says so. A new file left beside the target is never read:
         // readers open only `name`.
         error.WriteFailed => {},
     };
     {
-        defer close(fd);
-        try writeAll(fd, bytes);
-        try flush(fd);
+        defer close(new.fd);
+        try writeAll(new.fd, bytes);
+        try flush(new.fd);
     }
-    const made: Created = if (c.link(tmp.ptr, dst.ptr) == 0) .written else switch (errnoOf(@as(c_int, -1))) {
+    const made: Created = if (c.link(new.path.ptr, dst.ptr) == 0) .written else switch (errnoOf(@as(c_int, -1))) {
         .EXIST => .kept,
         else => return error.WriteFailed,
     };
     // The new name goes before the directory is flushed, so no crash leaves it on the disk:
     // `name` is the file's only name, or the file is gone.
-    try unlink(tmp);
+    try unlink(new.path);
     try flushDir(dir);
     return made;
 }
@@ -1052,15 +1050,11 @@ pub const Wake = struct {
     /// A pipe that does not wait: a signal never blocks on a full pipe, nor a drain on an empty
     /// one. One that cannot be set so is not made.
     pub fn init() error{OpenFailed}!Wake {
-        var fds: [2]Fd = undefined;
-        if (c.pipe(&fds) != 0) return error.OpenFailed;
+        const fds = try pipe();
         errdefer for (fds) |fd| close(fd);
-        for (fds) |fd| {
-            if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.OpenFailed;
-            setNonBlocking(fd) catch |err| switch (err) {
-                error.NonBlockingFailed => return error.OpenFailed,
-            };
-        }
+        for (fds) |fd| setNonBlocking(fd) catch |err| switch (err) {
+            error.NonBlockingFailed => return error.OpenFailed,
+        };
         return .{ .read_fd = fds[0], .write_fd = fds[1] };
     }
 
@@ -1319,64 +1313,62 @@ pub const Sys = struct {
     /// made with `O_EXCL` and `O_NOFOLLOW`, flushed, then renamed over it, then the directory
     /// flushed. A reader sees the old file or the new one, never a part.
     pub fn writeFileAtomic(s: *const Sys, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
-        var name_buf: [96]u8 = undefined;
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
-        // A file of no name of its own is not written.
-        const tmp_name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
-            error.EntropyFailed => return error.WriteFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
-        const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-        const fd = s.open(tmp, .create_exclusive) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
-        errdefer s.unlink(tmp) catch |err| switch (err) {
+        const new = try s.newFile(&tmp_buf, dir);
+        errdefer s.unlink(new.path) catch |err| switch (err) {
             // The write already failed and says so. A new file left beside the old one is never
             // read: readers open only `name`.
             error.WriteFailed => {},
         };
         {
-            defer s.close(fd);
-            try s.writeAll(fd, bytes);
-            try s.flush(fd);
+            defer s.close(new.fd);
+            try s.writeAll(new.fd, bytes);
+            try s.flush(new.fd);
         }
-        try s.rename(tmp, dst);
+        try s.rename(new.path, dst);
         try s.flushDir(dir);
     }
 
     /// `writeFileAtomic`, its bytes made by `write(ctx, writer)` and written as they are made,
     /// through a buffer of 64 KiB: a file of any size is never held whole.
     pub fn writeFileAtomicWith(s: *const Sys, dir: [:0]const u8, name: []const u8, ctx: anytype, comptime write: anytype) !void {
-        var name_buf: [96]u8 = undefined;
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
-        const tmp_name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
-            error.EntropyFailed => return error.WriteFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
-        const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-        const fd = s.open(tmp, .create_exclusive) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-            error.NameTooLong => return error.NameTooLong,
-        };
-        errdefer s.unlink(tmp) catch |err| switch (err) {
-            // The write already failed and says so; a new file left is never read.
+        const new = try s.newFile(&tmp_buf, dir);
+        errdefer s.unlink(new.path) catch |err| switch (err) {
+            // The write already failed and says so. A new file left beside the old one is never
+            // read: readers open only `name`.
             error.WriteFailed => {},
         };
         {
-            defer s.close(fd);
+            defer s.close(new.fd);
             var buf: [64 << 10]u8 = undefined;
-            var fw: FdWriter = .{ .sys = s, .fd = fd, .interface = .{ .vtable = &.{ .drain = FdWriter.drain }, .buffer = &buf } };
+            var fw: FdWriter = .{ .sys = s, .fd = new.fd, .interface = .{ .vtable = &.{ .drain = FdWriter.drain }, .buffer = &buf } };
             try write(ctx, &fw.interface);
             try fw.interface.flush();
-            try s.flush(fd);
+            try s.flush(new.fd);
         }
-        try s.rename(tmp, dst);
+        try s.rename(new.path, dst);
         try s.flushDir(dir);
+    }
+
+    /// Makes an empty file in `dir`, under a name no other has.
+    fn newFile(s: *const Sys, path_buf: *PathBuf, dir: [:0]const u8) (WriteError || error{NameTooLong})!struct { path: [:0]const u8, fd: Fd } {
+        var name_buf: [96]u8 = undefined;
+        // A file of no name of its own is not written.
+        const name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        const path = try pathZ(path_buf, "{s}/{s}", .{ dir, name });
+        const fd = s.open(path, .create_exclusive) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        return .{ .path = path, .fd = fd };
     }
 
     /// Removes from `dir` every new file `writeFileAtomic` wrote there and a stop left before its
