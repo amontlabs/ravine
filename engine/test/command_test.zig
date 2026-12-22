@@ -3087,10 +3087,10 @@ fn expectTerminalSafe(out: []const u8) !void {
 
 /// What a hostile engine puts in every text it sends: a sequence that clears the screen, the C1
 /// control that begins one, and a character that turns the reading direction around.
-const hostile_word = "\x1b[2J\xc2\x9b\u{202e}";
+const hostile_word = "\x1b[2J\xc2\x9b\u{202e}\u{115f}\u{fe0f}\u{fff0}";
 
 /// The same in a JSON string, which reads as those characters.
-const hostile_json = "\\u001b[2J\\u009b\\u202e";
+const hostile_json = "\\u001b[2J\\u009b\\u202e\\u115f\\ufe0f\\ufff0";
 
 /// A value of `T` in which every text is `hostile_word`, every list holds one item and every
 /// optional a value; a union is of its case `nth`, counted round.
@@ -3401,6 +3401,19 @@ fn holdsText(comptime T: type) bool {
         } else false,
         else => false,
     };
+}
+
+test "the characters the tests take for unseen are those the command escapes, over all of Unicode" {
+    var cp: u21 = 0x20;
+    while (cp <= 0x10ffff) : (cp += 1) {
+        if (cp >= 0xd800 and cp <= 0xdfff) continue;
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(cp, &buf);
+        const shown = support.unsafeForTerminal(buf[0..len]) == null;
+        if (shown == io.printable.isShown(cp)) continue;
+        std.debug.print("U+{X:0>4} is {s} to the tests alone\n", .{ cp, if (shown) "shown" else "unseen" });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "a closed standard input is never the engine's socket, and --value-fd is checked before anything is asked" {

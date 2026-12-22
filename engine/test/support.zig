@@ -601,12 +601,15 @@ pub fn expectLacks(text: []const u8, needle: []const u8) !void {
 }
 
 /// The characters that change how a terminal shows text without being seen: bidi controls,
-/// zero-width and other format characters, line and paragraph separators, and tags. Kept here,
+/// zero-width and other format characters, line and paragraph separators, fillers that show as a
+/// blank, variation selectors, and tags with the planes kept for more of them. Kept here,
 /// apart from the code that escapes them, so a test holds that code to a list of its own.
 fn invisible(cp: u21) bool {
-    return cp == 0xad or cp == 0x61c or cp == 0x180e or (cp >= 0x200b and cp <= 0x200f) or
+    return cp == 0xad or cp == 0x34f or cp == 0x61c or cp == 0x115f or cp == 0x1160 or cp == 0x17b4 or cp == 0x17b5 or
+        (cp >= 0x180b and cp <= 0x180f) or cp == 0x3164 or (cp >= 0xfe00 and cp <= 0xfe0f) or cp == 0xffa0 or
+        (cp >= 0x1bca0 and cp <= 0x1bca3) or (cp >= 0x1d173 and cp <= 0x1d17a) or (cp >= 0x200b and cp <= 0x200f) or
         (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or cp == 0xfeff or
-        (cp >= 0xfff9 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe007f);
+        (cp >= 0xfff0 and cp <= 0xfffb) or (cp >= 0xe0000 and cp <= 0xe0fff);
 }
 
 /// Where `out` holds what must not reach a terminal as it is: a control character but the
