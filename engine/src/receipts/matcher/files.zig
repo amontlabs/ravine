@@ -100,7 +100,7 @@ pub const State = struct { mode: u16, size: u64 };
 pub const Names = struct {
     /// Its creation was seen, so `count` is of every name it has that the disk source said.
     whole: bool = false,
-    /// A report made one where the disk source did not see it.
+    /// One was made where the disk source did not see it, or can have been.
     unseen: bool = false,
     dir_len: u8 = 0,
     /// Names made less names removed.
@@ -110,6 +110,8 @@ pub const Names = struct {
     dirs: [2]u64 = @splat(0),
     since: [2]Tid = @splat(0),
     more: ?Tid = null,
+    /// The commit its freeing began in, since the last change of its names; 0 when it did not.
+    freed_at: Tid = 0,
 
     /// One was made in directory `dir`, in commit `commit`.
     pub fn make(self: *Names, dir: u64, commit: Tid) void {

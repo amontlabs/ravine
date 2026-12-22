@@ -384,6 +384,8 @@ const HeldFile = struct {
 
     /// Counts what the fact of commit `commit` did to the file's names.
     fn count(self: *const HeldFile, names: *files_mod.Names, commit: Tid) void {
+        if (self.is.name) names.freed_at = 0;
+        if (self.is.freed and names.freed_at == 0) names.freed_at = commit;
         switch (self.op) {
             .create => {
                 names.whole = true;
@@ -2019,6 +2021,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 last.lands = false;
                 last.did = .{};
                 last.taken = .{};
+                // The inode changed in what no fact names, as a link made changes it.
+                var rest = false;
                 var to = from;
                 while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
                     const h = &self.facts[all[to]].body.file;
@@ -2026,6 +2030,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
+                    if (h.op == .change and h.parts.rest and !h.is.freed and !h.is.accessed) rest = true;
                     if (h.op == .unlink or h.isUnnamed()) last.removal = all[to];
                     switch (h.op) {
                         .create, .change => if (last.state == null or commit_n >= last.state_at) {
@@ -2039,6 +2044,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.forgotten[l.count].blocks) while (told < names.len and self.tids[names[told]] <= commit_n) {
                     if (self.madeUnseen(names, &told)) last.known.unseen = true;
                 };
+                if (rest and !last.known.unseen and self.anyBlind(l.count, commit_n) and !self.isReported(l, commit_n)) last.known.unseen = true;
                 const left = self.leftOf(l.count, &last.known);
                 for (all[from..to]) |i| {
                     const g = &self.facts[i];
@@ -2279,6 +2285,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 },
             }
             const known = self.files.find(f.count, l.key);
+            const names = if (self.lists.upTo(l, f.commit)) |x| x.known else if (known) |x| x.names else files_mod.Names{};
             var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
             var said = if (known) |x| x.removed else null;
             const shown = self.lists.upTo(l, f.commit);
@@ -2291,6 +2298,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 sum.gap = true;
                 return;
             };
+            // Of a file from before anything was seen, a name could have been in a directory not seen,
+            // and removed since: unless the freeing began with the removal.
+            if (!names.whole and removed < names.freed_at and self.anyBlind(f.count, f.commit)) {
+                sum.gap = true;
+                return;
+            }
             if (removed < f.commit) if (said) |o| return sum.as(o);
             for (self.within(l.names, removed, removed)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
@@ -2438,8 +2451,23 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             for (names.dirs[0..names.dir_len], names.since[0..names.dir_len]) |dir, since| {
                 if (self.isBlind(c, dir, since)) return .unseen;
             }
-            if (names.more) |since| if (self.forgotten[c].blocks and (c != self.current or self.blind.any(since))) return .unseen;
+            if (names.more) |since| if (self.anyBlind(c, since)) return .unseen;
             return .{ .known = names.count };
+        }
+
+        /// Whether the disk source did not see all of some directory or file in commit `tid`.
+        fn anyBlind(self: *const Self, c: Count, tid: Tid) bool {
+            return self.forgotten[c].blocks and (c != self.current or self.blind.any(tid));
+        }
+
+        /// Whether a report of the file names transaction `tid`.
+        fn isReported(self: *const Self, l: *const List, tid: Tid) bool {
+            for ([_]lists_mod.Span{ l.names, l.attributes, l.writes_by_tid }) |s| {
+                const ids = self.lists.ids[s.lo..][0..s.len];
+                const at = self.tidPlace(ids, tid);
+                if (at < ids.len and self.tids[ids[at]] == tid) return true;
+            }
+            return false;
         }
 
         /// Whether the reports of the transaction of `names[at]`, a file's, made a name where the disk

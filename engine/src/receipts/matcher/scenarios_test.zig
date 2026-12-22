@@ -776,6 +776,48 @@ test "an inode freed with a name left is not its last remover's, and is a gap wh
     };
 }
 
+test "a name made with no report where the disk source does not see leaves the count not known" {
+    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const key: FileKey = .{ .dev = root_dev, .ino = 2400, .gen = 1 };
+        const a = try entry(500, "a");
+        try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = a } });
+        _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = a }});
+        if (forgotten) w.m.forgetBlocks(700, 20);
+        // A link into directory 700, which only the inode shows; or a change that is no link.
+        try w.expect(try w.commit(21, &.{inodeChange(key, .{}, 10)}), .{ .unattributed = .no_report });
+        if (taken) try w.take(&tally);
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 22, .entry = a } });
+        try w.expect(try w.commit(22, &.{ .{ .op = .unlink, .file = key, .entry = a }, inodeChange(key, .{}, 10) }), .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        // The link removed with no report, the inode is freed: A did not free it.
+        try w.expect(try w.commit(24, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), if (forgotten) .{ .unattributed = .gap } else .{ .matched = run_a });
+    };
+}
+
+test "a file from before anything was seen, freed after its name was removed, may have had another unseen" {
+    const freed = inodeBeside(notes, .{ .size = true }, 0, .{ .freed = true });
+    const name = try entry(500, "old");
+    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| for ([_]bool{ false, true }) |at_once| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        if (forgotten) w.m.forgetBlocks(700, 19);
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = notes, .tid = 20, .entry = name } });
+        const gone: FileFact = .{ .op = .unlink, .file = notes, .entry = name };
+        const f = try w.commit(20, if (at_once) &.{ gone, freed } else &.{ gone, inodeChange(notes, .{}, 10) });
+        for (0..2) |k| try w.expect(f + k, .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        // Over two transactions more.
+        for ([_]types.Tid{ 23, 24 }) |tid| {
+            try w.expect(try w.commit(tid, &.{freed}), if (forgotten and !at_once) .{ .unattributed = .gap } else .{ .matched = run_a });
+            if (taken) try w.take(&tally);
+        }
+    };
+}
+
 test "an inode freed once its names in every directory were removed is its last remover's" {
     for ([_]bool{ false, true }) |taken| {
         var w = try W.init();
