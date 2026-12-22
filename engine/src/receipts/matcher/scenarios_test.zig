@@ -128,7 +128,7 @@ fn World(comptime planted: match.Planted) type {
                         .unattributed => |why| switch (why) {
                             .gap => tally.gaps += 1,
                             .no_report => tally.no_report += 1,
-                            .several_runs, .no_run, .serial_reused, .no_serial => {},
+                            .several_runs, .no_run, .serial_reused, .no_serial, .no_key => {},
                         },
                         .unverified_touched => {},
                     }
@@ -388,6 +388,22 @@ test "TCP is joined by its initial sequence number and remote address and port" 
     const g = try w.conn(.{ .proto = .tcp, .flow = .{ .src = ip4(192, 168, 127, 3), .sport = 40946, .dst = web, .dport = 80 }, .isn = 78, .boundary_n = 2 });
     try w.expect(f, .{ .matched = run_a });
     try w.expect(g, .{ .unattributed = .no_report });
+}
+
+test "a connection whose line names no key is not a hidden act: nothing could be held against it" {
+    var w = try W.init();
+    defer w.deinit();
+    const web = ip4(1, 1, 1, 1);
+    // Run A connects, and the boundary's line gives the address alone.
+    try w.rep(100, .{ .tcp_syn = .{ .flow = .{ .src = ip4(10, 0, 0, 2), .sport = 40000, .dst = web, .dport = 443 }, .isn = 77 } });
+    try w.rep(100, .{ .udp_send = .{ .flow = .{ .src = ip4(10, 0, 0, 2), .sport = 5353, .dst = web, .dport = 53 } } });
+    const tcp = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .boundary_n = 1 });
+    const udp = try w.conn(.{ .proto = .udp, .flow = .{ .dst = web, .dport = 53 }, .boundary_n = 2 });
+    try w.expect(tcp, .{ .unattributed = .no_key });
+    try w.expect(udp, .{ .unattributed = .no_key });
+    // One that names its key and has no report is still the sign of a hidden act.
+    const hidden = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .isn = 78, .boundary_n = 3 });
+    try w.expect(hidden, .{ .unattributed = .no_report });
 }
 
 test "a restore opens a new count: a report of one side never matches a fact of the other" {

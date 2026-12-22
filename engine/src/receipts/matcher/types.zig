@@ -263,9 +263,18 @@ pub const FileFact = struct {
 pub const Connection = struct {
     proto: Proto,
     flow: Flow,
+    /// 0 when the boundary's line does not say it, as a source port of 0 for UDP.
     isn: u32 = 0,
     /// The boundary's own number for the line.
     boundary_n: u64,
+
+    /// Whether a report of its socket could be told from another's.
+    pub fn hasKey(self: *const Connection) bool {
+        return switch (self.proto) {
+            .tcp => self.isn != 0,
+            .udp => self.flow.sport != 0,
+        };
+    }
 };
 
 pub const FactBody = union(enum) {
@@ -315,6 +324,9 @@ pub const Reason = enum {
     serial_reused,
     /// The process had no serial.
     no_serial,
+    /// The fact names nothing a report could be held against: a connection whose line has no
+    /// initial sequence number, or no source port.
+    no_key,
 };
 
 /// An opinion of a fact. Until the ring is drained past the fact's mark it has none: it is not

@@ -35,7 +35,8 @@
 //!   gap.
 //! - TCP joins the boundary's line to the socket's SYN by initial sequence number and remote
 //!   address and port; UDP to the socket's first send by source port, the original one before
-//!   Docker's translation when the device report carries it.
+//!   Docker's translation when the device report carries it. A line with neither can be held
+//!   against no report, and says so (`no_key`): it is not the sign of a hidden act.
 //! - A fact is attributed to a run only when reports of that run's processes alone account for
 //!   it; never shared out. A process touched by another (`ptrace`, a remote memory write) makes
 //!   every later fact its reports account for unverified.
@@ -1261,6 +1262,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (self.counts.diskGapUpTo(f.count, f.commit) or self.leftOutOf(f) or self.couldBeForgotten(f)) sum.gap = true;
                 },
                 .connection => |*c| {
+                    if (!c.hasKey()) return .{ .unattributed = .no_key };
                     place = .{ .boundary = c.boundary_n };
                     self.accountsConnection(f, c, &sum);
                 },

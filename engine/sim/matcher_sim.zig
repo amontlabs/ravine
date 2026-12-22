@@ -1200,7 +1200,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         .gap => self.cov.gap += 1,
                         .no_report => self.cov.no_report += 1,
                         .several_runs => self.cov.several_runs += 1,
-                        .no_run, .serial_reused, .no_serial => {},
+                        .no_run, .serial_reused, .no_serial, .no_key => {},
                     },
                     .unverified_touched => self.cov.unverified_touched += 1,
                 }
