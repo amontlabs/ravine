@@ -381,6 +381,85 @@ describe('persistent shell router (nav.ts)', () => {
     expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 300 }));
   });
 
+  /**
+   * A home and a Workshop on a page whose scroll is followed, with real back and forward steps. As on the real page,
+   * a home that kept the Technical walkthrough names it in an address that names none.
+   */
+  const visits = () => {
+    // Every test starts at the Workshop's address (test-setup.ts).
+    window.history.replaceState(null, '', '/');
+    const dom = mountShell('home');
+    let y = 0;
+    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
+    vi.spyOn(window, 'scrollTo').mockImplementation(((to: ScrollToOptions) => { y = to.top ?? 0; }) as typeof window.scrollTo);
+    const home = makeController('home', dom.main).controller;
+    const workshop = makeController('workshop').controller;
+    const stage = { kept: 'overview' };
+    const name = (film: string) => {
+      stage.kept = film;
+      window.history.replaceState(window.history.state, '', `/?watch=${film}`);
+    };
+    home.activate = (url) => {
+      stage.kept = url.searchParams.get('watch') ?? stage.kept;
+      if (!url.searchParams.has('watch') && stage.kept === 'architecture') name(stage.kept);
+    };
+    activeNav = installNavigation({ initial: home, loaders: { home: async () => home, workshop: async () => workshop }, prewarmOnIdle: false });
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    return {
+      ...dom,
+      name,
+      y: () => y,
+      scrollBy: (to: number) => {
+        y = to;
+        window.dispatchEvent(new Event('scroll'));
+      },
+      go: async (href: string) => {
+        await activeNav!.navigate(href);
+        await settle();
+      },
+      /** A back or forward step. The browser moves the scroll, here to `restored`, before the page hears of it. */
+      step: async (by: -1 | 1, restored = 33) => {
+        const arrived = new Promise<void>((done) => {
+          window.addEventListener('popstate', () => {
+            window.dispatchEvent(new Event('scroll'));
+            done();
+          }, { once: true });
+        });
+        y = restored;
+        window.history.go(by);
+        await arrived;
+        await settle();
+      },
+    };
+  };
+
+  it('finds the place left under the address it was left at, though Home renames it on arriving', async () => {
+    const page = visits();
+    page.scrollBy(700);
+    await page.go('/workshop');
+    await page.go('/?watch=architecture');
+    await page.step(-1);
+    await page.step(-1);
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(700);
+  });
+
+  it('does the same going forward to a home entry the stage renames', async () => {
+    const page = visits();
+    page.scrollBy(50);
+    await page.go('/workshop');
+    await page.go('/');
+    page.scrollBy(700);
+    await page.step(-1);
+    await page.step(-1);
+    // The Technical walkthrough is chosen on the first visit: the later one still says just `/`.
+    page.name('architecture');
+    await page.step(1);
+    await page.step(1);
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(700);
+  });
+
   it('gives up a page still loading when Back or Forward is used meanwhile', async () => {
     const { shell, workshopLink } = mountShell('home');
     vi.spyOn(window, 'scrollTo').mockImplementation(() => {});

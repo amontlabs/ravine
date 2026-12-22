@@ -215,11 +215,13 @@ export function installNavigation({
 
     syncShellChrome(doc, next.page);
     syncHeadMeta(doc, next.meta);
+    // Looked up before the route is activated: that may rename the address, as Home names the walkthrough its
+    // stage kept.
+    const left = mode === 'pop' ? savedScroll.get(historyKey()) : undefined;
     next.activate(targetUrl);
 
     if (mode === 'pop') {
-      const y = savedScroll.get(historyKey()) ?? 0;
-      instantScroll(win, y);
+      instantScroll(win, left ?? 0);
     } else if (next.page === 'home' && targetUrl.hash.length > 1) {
       const anchor = doc.getElementById(targetUrl.hash.slice(1));
       if (anchor) anchor.scrollIntoView({ behavior: 'auto', block: 'start' });
@@ -227,7 +229,7 @@ export function installNavigation({
     } else {
       instantScroll(win, 0);
     }
-    seen = { href: nextHref, y: win.scrollY };
+    seen = { href: historyKey(), y: win.scrollY };
 
     syncChrome(doc);
   };
