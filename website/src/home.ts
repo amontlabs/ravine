@@ -1469,6 +1469,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncScrubActive();
     });
     scrubEl.addEventListener('pointerdown', (event) => {
+      // Only the main button drags: a right or middle press belongs to the browser.
+      if (event.button !== 0) return;
       scrubRect = scrubEl.getBoundingClientRect();
       scrubbing = true;
       scrubDragged = false;

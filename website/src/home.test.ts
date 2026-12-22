@@ -495,6 +495,17 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('leaves the timeline alone on a right or middle press', () => {
+    const { controller, pauseSpy } = setup();
+    controller.play();
+    pauseSpy.mockClear();
+    const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
+    for (const button of [1, 2]) scrub.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button }));
+    expect(pauseSpy).not.toHaveBeenCalled();
+    expect(scrub.classList.contains('is-scrubbing')).toBe(false);
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.
