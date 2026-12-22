@@ -671,9 +671,9 @@ const script_head: []const u8 =
     \\    follow "$1"
     \\  }
     \\  # Removes from the directory $1 every file an install puts in one of its own, and the directory
-    \\  # when nothing else is in it.
+    \\  # when nothing else is in it. The engine goes last: a version's directory is known by it.
     \\  take_files() {
-    \\    for file in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux .manifest; do
+    \\    for file in ravine ravine-helper libkrun.so gvproxy vmlinux .manifest ravine-engine; do
     \\      if [ -d "$1/$file" ] && [ ! -L "$1/$file" ]; then continue; fi
     \\      rm -f "$1/$file" || return 1
     \\    done
@@ -923,8 +923,13 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    clear_left .staging-
     \\    clear_left .old-
     \\    for entry in "$LIB"/*; do
-    \\      if [ ! -d "$entry" ] || [ -L "$entry" ] || [ ! -f "$entry/ravine-engine" ]; then continue; fi
+    \\      if [ ! -d "$entry" ] || [ -L "$entry" ]; then continue; fi
     \\      if on_route "/${entry##*/}"; then continue; fi
+    \\      if [ ! -f "$entry/ravine-engine" ]; then
+    \\        # An uninstall that was cut may have left a version's directory empty.
+    \\        case "${entry##*/}" in [0-9]*) if rmdir "$entry" 2>/dev/null; then REMOVED_LIB=1; fi ;; esac
+    \\        continue
+    \\      fi
     \\      take_files "$entry" || stop "$entry could not be removed"
     \\      REMOVED_LIB=1
     \\    done
@@ -1708,14 +1713,9 @@ const Route = struct {
     }
 };
 
-/// Every file an install puts in a directory of its own: the bundle's, and while it is under way
-/// their list.
-const install_files = blk: {
-    var names: [payload_files.len + 1][]const u8 = undefined;
-    for (payload_files, names[0..payload_files.len]) |payload, *name| name.* = payload.name;
-    names[payload_files.len] = ".manifest";
-    break :blk names;
-};
+/// Every file an install puts in a directory of its own, in the order they are removed: the bundle's,
+/// and while it is under way their list. The engine goes last: a version's directory is known by it.
+const install_files = [_][]const u8{ "ravine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux", ".manifest", "ravine-engine" };
 
 /// Removes from the programs' directory `lib`, whose real path is `lib_real`, the files installs put
 /// there, the directories they were in, and `lib` when nothing else is left. A directory on the way
@@ -1742,7 +1742,12 @@ fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u
             if (!only_files or !isGone(pid)) continue;
         } else {
             var program_buf: sys.PathBuf = undefined;
-            if (name[0] == '.' or try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) continue;
+            if (name[0] == '.') continue;
+            if (try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) {
+                // An uninstall that was cut may have left a version's directory empty.
+                if (std.ascii.isDigit(name[0]) and removedEmpty(entry)) removed = true;
+                continue;
+            }
         }
         for (install_files) |file| {
             var file_buf: sys.PathBuf = undefined;
@@ -2801,6 +2806,32 @@ test "a link to the programs written with more slashes is Ravine's own all the s
         try testing.expect(res.removed_bin);
         try rig.expectNone(bin_path);
     }
+}
+
+test "an uninstall that was cut is finished by the next one, wherever it was cut" {
+    // A version's folder keeps its engine for as long as it keeps anything of an install.
+    const order = std.mem.indexOf(u8, script_head, "take_files() {").?;
+    const line = script_head[order..][0..std.mem.indexOf(u8, script_head[order..], "; do").?];
+    try testing.expect(std.mem.endsWith(u8, line, " ravine-engine"));
+    try testing.expectEqualStrings("ravine-engine", install_files[install_files.len - 1]);
+    var files = std.mem.tokenizeScalar(u8, line[std.mem.indexOf(u8, line, " in ").? + 4 ..], ' ');
+    for (install_files) |file| try testing.expectEqualStrings(file, files.next().?);
+
+    for (0..install_files.len + 1) |cut| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.mkdirs(lib_path ++ "/0.2.0");
+        for (install_files[cut..]) |file| try rig.write(lib_path ++ "/0.2.0", file, "program");
+        // Empty too, and no version.
+        try rig.mkdirs(lib_path ++ "/notes");
+        var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallHere(testing.allocator, rig.home, null);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.removed_lib);
+        try rig.expectNone(lib_path ++ "/0.2.0");
+        var buf: sys.PathBuf = undefined;
+        _ = try sys.stat(try sys.pathZ(&buf, "{s}/" ++ lib_path ++ "/notes", .{rig.home}));
+    };
 }
 
 /// A process that has ended, for the name of what an install left.
