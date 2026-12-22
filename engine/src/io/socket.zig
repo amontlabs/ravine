@@ -854,7 +854,7 @@ test "a connect that signals keep cutting short ends once its time passed" {
         fn send(to: c.pthread_t) void {
             for (0..1000) |_| {
                 if (over.load(.acquire)) return;
-                _ = pthread_kill(to, @intFromEnum(std.posix.SIG.USR1));
+                _ = pthread_kill(to, @backingInt(std.posix.SIG.USR1));
                 _ = c.poll(&.{}, 0, 10);
             }
         }
