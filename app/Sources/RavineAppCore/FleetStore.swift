@@ -257,6 +257,9 @@ public final class FleetStore {
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
     /// Counts the changes made to this Mac's SSH include and CLI link.
     @ObservationIgnored private var localSetupChanges: UInt64 = 0
+    /// Counts the reads made of them, and holds the number of the last one shown for each.
+    @ObservationIgnored private var localSetupReads: UInt64 = 0
+    @ObservationIgnored private var localSetupReadShown: [PartialKeyPath<FleetStore>: UInt64] = [:]
     @ObservationIgnored private var ravineConfExistsCache: (path: String, exists: Bool) = ("", false)
     @ObservationIgnored private let seenWriter = SeenWriter()
 
@@ -1086,16 +1089,22 @@ public final class FleetStore {
     }
 
     /// Reads a part of this Mac's setup off the main actor. A read that a change overtook may
-    /// hold what was there before it, so it is read again.
+    /// hold what was there before it, so it is read again. Reads can overlap and end in any order:
+    /// one that ends after a later read was shown is dropped.
     private func rereadLocalSetup<T: Sendable>(
         _ read: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) async {
         var changes: UInt64
+        var number: UInt64
         var found: Result<T, RavineError>
         repeat {
             changes = localSetupChanges
+            localSetupReads += 1
+            number = localSetupReads
             found = await Self.runBlockingIO(read)
         } while changes != localSetupChanges
+        guard number > localSetupReadShown[path, default: 0] else { return }
+        localSetupReadShown[path] = number
         keepLocalSetup(found, into: path, clearErrorOnSuccess: false)
     }
 

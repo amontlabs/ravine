@@ -1575,29 +1575,31 @@ final class FleetHarness {
         }
     }
 
+    /// A part of this Mac's setup as the fleet reads it; a read can be held after it looked.
+    private final class Setup: Sendable {
+        let state = Mutex((reads: 0, onMain: 0, enabled: true, holdNext: false))
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+
+        func read() -> Bool {
+            let (enabled, held) = state.withLock { s in
+                s.reads += 1
+                if Thread.isMainThread { s.onMain += 1 }
+                defer { s.holdNext = false }
+                return (s.enabled, s.holdNext)
+            }
+            if held {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2)
+            }
+            return enabled
+        }
+    }
+
     /// Reading `~/.ssh/config` and the CLI link can block, so after the fleet is made neither a
     /// view's refresh nor the one after a sync does it on the main thread; and a read that a
     /// change overtook never puts back what was there before the change.
     @Test func thisMacsSetupIsReadOffTheMainThreadAndNeverUndoesAChange() async throws {
-        final class Setup: Sendable {
-            let state = Mutex((reads: 0, onMain: 0, enabled: true, holdNext: false))
-            let entered = DispatchSemaphore(value: 0)
-            let release = DispatchSemaphore(value: 0)
-
-            func read() -> Bool {
-                let (enabled, held) = state.withLock { s in
-                    s.reads += 1
-                    if Thread.isMainThread { s.onMain += 1 }
-                    defer { s.holdNext = false }
-                    return (s.enabled, s.holdNext)
-                }
-                if held {
-                    entered.signal()
-                    _ = release.wait(timeout: .now() + 2)
-                }
-                return enabled
-            }
-        }
         let ssh = Setup()
         let cli = Setup()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-setup-\(UUID().uuidString)")
@@ -1634,6 +1636,31 @@ final class FleetHarness {
         #expect(!fleet.localSshInclude.isEnabled)
         #expect(ssh.state.withLock { $0.onMain } == 0 && cli.state.withLock { $0.onMain } == 0)
         await fleet.stopRemoteHosts()
+    }
+
+    /// Of two reads that overlap, the one asked for last is what the state keeps, whichever ends last.
+    @Test func aReadThatEndsLateNeverReplacesALaterOne() async throws {
+        let ssh = Setup()
+        let cli = Setup()
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
+            cliLinkReader: {
+                LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
+            })
+        for (setup, refresh) in [(ssh, fleet.refreshLocalSshInclude), (cli, fleet.refreshCliLinkState)] {
+            setup.state.withLock { $0.holdNext = true }
+            let older = refresh()
+            try await waitUntil("the older read is under way") { setup.entered.wait(timeout: .now()) == .success }
+            setup.state.withLock { $0.enabled = false }
+            await refresh().value
+            setup.release.signal()
+            await older.value
+        }
+        #expect(!fleet.localSshInclude.isEnabled)
+        #expect(fleet.cliLinkState.status == .absent)
     }
 
     @Test func uninstallAndRemoveHostDropsRegistryAndReturnsKeptDataDir() async throws {
