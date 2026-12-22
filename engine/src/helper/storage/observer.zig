@@ -1085,8 +1085,16 @@ pub const Observer = struct {
 
     /// Says the fact of the blocks written in place that was held for the next to join it.
     fn say(self: *Observer, pending: *?FileFact) void {
-        const f = pending.* orelse return;
+        var f = pending.* orelse return;
         pending.* = null;
+        if (f.file) |k| {
+            // The write itself says nothing of its file: its size and its mode are those of the
+            // last commit.
+            if (ext4.readInode(&self.geo, .{ .ctx = self, .read = readPrevious }, @intCast(k.ino))) |n| {
+                f.mode = n.mode;
+                f.size = n.size;
+            } else |_| self.gap(.{ .reason = .structure, .ino = @intCast(k.ino) });
+        }
         self.fact(0, f);
     }
 
@@ -3015,6 +3023,22 @@ test "a file made and removed in one commit is not told" {
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 0), r.facts(.change) + r.facts(.create));
     try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+}
+
+test "a write in place says the size and the mode of the file it is of" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.makeFile(11, "a", 30);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var data: Block = @splat(1);
+    obs.written(30, &data);
+    const w = r.rec.find(.write).?;
+    try testing.expectEqual(@as(u64, 10), w.size);
+    try testing.expectEqual(@as(u32, 0x81A4), w.mode);
 }
 
 test "a file saved over another is told after the one it replaced is gone" {
