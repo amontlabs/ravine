@@ -182,7 +182,14 @@ fn remove(world: *const World, data: []const u8, registry: *hosts.Registry, name
 
 /// Writes the list; the exit code when it could not be written.
 fn save(world: *const World, data: []const u8, registry: *const hosts.Registry) ?u8 {
-    registry.save(world.gpa, data) catch |err| switch (err) {
+    return codeOf(world, registry.save(world.gpa, data));
+}
+
+/// What `save` answers when the save ended as `saved`, with what is said of it on stderr.
+fn codeOf(world: *const World, saved: hosts.SaveError!void) ?u8 {
+    saved catch |err| switch (err) {
+        // The list is the new one: the command goes on.
+        error.NotFlushed => _ = fail(world, "hosts.json is saved, but it may be lost if this machine loses power now.", .failed),
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
         error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be written in the data directory: the list is as it was.", .failed),
     };
@@ -900,6 +907,21 @@ test "a host is added once, listed, and removed, and adding one says who reads i
         defer reg.deinit();
         try testing.expectEqual(@as(usize, 0), reg.hosts.items.len);
     }
+}
+
+test "a list that is in place, and not surely on the disk, is said to be saved, and the command goes on" {
+    var err: Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process };
+    try testing.expectEqual(@as(?u8, null), codeOf(&world, {}));
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(@as(?u8, null), codeOf(&world, error.NotFlushed));
+    try testing.expectEqualStrings("ravine host: hosts.json is saved, but it may be lost if this machine loses power now.\n", err.written());
+    err.clearRetainingCapacity();
+    try testing.expectEqual(@as(?u8, @backingInt(Exit.failed)), codeOf(&world, error.WriteFailed));
+    try testing.expect(std.mem.endsWith(u8, err.written(), "the list is as it was.\n"));
 }
 
 test "a list of hosts that does not read is never written over" {

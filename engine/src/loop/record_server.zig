@@ -24,7 +24,8 @@
 //! recorder itself as its source, is closed. A peer that ends its side, or is closed so, without
 //! ending a count it sent frames for, is a source that died: the count ends with a gap of
 //! unknown size. A line the recorder refuses for now, or cannot write, closes the peer without
-//! that: its source takes the count up again from the last number held.
+//! that: its source takes the count up again from the last number held. So does every peer that
+//! sends for a computer whose lines a failed flush took back.
 
 const std = @import("std");
 const io = @import("io");
@@ -355,7 +356,7 @@ pub const Server = struct {
                     };
                     if (was_open) self.stats.died += 1;
                     var replies: counts.Replies = .initBuffer(&replies_buf);
-                    cs.flush(&replies) catch |err| switch (err) {
+                    self.flushInto(cs, o.computer, &replies, now_ns) catch |err| switch (err) {
                         else => continue,
                     };
                     self.route(o.computer, replies.items, now_ns);
@@ -494,10 +495,33 @@ pub const Server = struct {
         const cs = self.target.counts_fn(self.target.ctx, computer) orelse return;
         var replies_buf: [counts.replies_max]counts.Reply = undefined;
         var replies: counts.Replies = .initBuffer(&replies_buf);
-        cs.flush(&replies) catch |err| switch (err) {
+        self.flushInto(cs, computer, &replies, now_ns) catch |err| switch (err) {
             // Nothing is answered: the next flush answers what it then makes durable.
             else => return,
         };
         self.route(computer, replies.items, now_ns);
+    }
+
+    /// Flushes `cs`, the counts of `computer`, and puts its answers in `replies`. When that takes
+    /// lines back, the peers that send for the computer are closed, whichever of their sources the
+    /// lines were of: each says hello again, and sends from the last number held.
+    fn flushInto(self: *Server, cs: *Counts, computer: u64, replies: *counts.Replies, now_ns: u64) Counts.Error!void {
+        const backs = cs.log.place().backs;
+        cs.flush(replies) catch |err| {
+            if (cs.log.place().backs != backs) self.closeSources(computer, now_ns);
+            return err;
+        };
+    }
+
+    fn closeSources(self: *Server, computer: u64, now_ns: u64) void {
+        for (&self.conns) |*c| {
+            if (!c.live()) continue;
+            for (c.opened[0..c.opened_len]) |o| {
+                if (o.computer != computer) continue;
+                self.stats.closed_refused += 1;
+                self.closeConn(c, .refused, now_ns);
+                break;
+            }
+        }
     }
 };

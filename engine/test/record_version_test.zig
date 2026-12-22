@@ -63,7 +63,7 @@ fn writeHead(dir: [:0]const u8, seq: u64) !void {
     try sys.writeFileAtomic(dir, "head", try headText(&buf, seq));
 }
 
-test "a line the head names is never cut, and damage before it stops the start" {
+test "a line the head names is never cut: a start that finds it changed sets it aside and says so, or stops" {
     var tmp = try support.TmpDir.make("record-head");
     defer tmp.remove();
     const copy = try gpa.dupe(u8, fixture);
@@ -75,10 +75,22 @@ test "a line the head names is never cut, and damage before it stops the start" 
     var dir_buf: sys.PathBuf = undefined;
     const dir = try scopeWith(&tmp, copy, &dir_buf);
     try writeHead(dir, fixture_lines);
-    try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
-    const back = try readBack(dir);
-    defer gpa.free(back);
-    try testing.expectEqualSlices(u8, copy, back);
+    try testing.expectError(error.Damaged, recorder.Scope.openWithSysOptions(gpa, &sys.real, dir, fixture_computer, .{ .mends_changed = false }));
+    {
+        const back = try readBack(dir);
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, copy, back);
+        var mended = try recorder.Scope.open(gpa, dir, fixture_computer);
+        defer mended.close();
+        // The lines before it, and the one that says one is missing.
+        try testing.expectEqual(@as(u64, fixture_lines), mended.head().?.seq);
+        var kept_buf: sys.PathBuf = undefined;
+        const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&kept_buf, "{s}/000001.lost-{d}", .{ dir, fixture_lines }), 1 << 20);
+        defer gpa.free(kept);
+        try testing.expectEqualSlices(u8, copy[frames[fixture_lines - 1].offset..], kept);
+        // Put back as it was.
+        try sys.writeFileAtomic(dir, "000001.ravinerec", copy);
+    }
 
     // With the head one line before it, the same bytes are a write cut short: the line is cut.
     try writeHead(dir, fixture_lines - 1);
@@ -100,7 +112,13 @@ test "lines cut from the end are found against the head" {
     // A query reads to the end too, past the page it hands out.
     try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{}, &out));
     try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 1 }, &out));
-    try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+    // The writer's start says that one line is missing, after the three there are as they were.
+    var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+    defer scope.close();
+    try testing.expectEqual(@as(u64, fixture_lines), scope.head().?.seq);
+    const back = try readBack(dir);
+    defer gpa.free(back);
+    try testing.expectEqualSlices(u8, fixture[0..frames[fixture_lines - 2].end], back[0..frames[fixture_lines - 2].end]);
 }
 
 test "lines past the head, or a head of another segment, are found by readers" {
@@ -451,10 +469,13 @@ test "a line whose time no clock can hold is damage to every reader" {
         defer out.deinit(gpa);
         // Even a reader that asks for no line past the fixture's.
         try testing.expectError(error.Damaged, recorder.query(gpa, dir, fixture_computer, .{ .limit = 1 }, &out));
-        try testing.expectError(error.Damaged, recorder.Scope.open(gpa, dir, fixture_computer));
+        // No head names it, so it was never acknowledged: the writer's start ends the record before
+        // it.
+        var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
+        defer scope.close();
         const back = try readBack(dir);
         defer gpa.free(back);
-        try testing.expectEqualSlices(u8, bytes, back);
+        try testing.expectEqualSlices(u8, fixture, back);
     }
     // The same line with a real time is whole.
     var tmp = try support.TmpDir.make("record-time-ok");

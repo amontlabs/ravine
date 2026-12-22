@@ -230,7 +230,18 @@ enum RecordLineWords {
         switch line.kind {
         case .gap:
             if let missing = f["missing"]?.whole ?? f["dropped"]?.whole {
-                return "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines") missing from the record"
+                let lines: RecordPhrase = "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines")"
+                // Said by a start that found the record incomplete. Lines after the lost ones are
+                // counted too, whole or not, and so are those the same start then writes again.
+                func lost(_ why: RecordPhrase) -> RecordPhrase {
+                    lines + (missing == 1 ? " was" : " were") + " lost here because part of the record " + why
+                        + ". Ravine wrote again what it still knew."
+                }
+                switch f["cause"]?.stringValue {
+                case "not_on_disk": return lost("never reached the disk")
+                case "changed": return lost("was changed or taken away on the disk")
+                default: return lines + " missing from the record"
+                }
             }
             guard let after = f["after"]?.whole else { return nil }
             return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"

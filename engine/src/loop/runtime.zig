@@ -1108,6 +1108,52 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
 }
 
+test "once the record is caught up no record of it waits to be made durable" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    const main = try setupMain(&c);
+    failing.fail_index = failing.alloc_index;
+    _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("second"), .network_mode = .limited } } });
+    try testing.expect(c.rt.record_behind);
+    failing.fail_index = std.math.maxInt(usize);
+    // A line of the record of a computer the input was not of, written and not yet flushed.
+    const Nothing = struct {
+        pub fn writeFields(_: @This(), _: *io.json.Stringify) io.json.Error!void {}
+    };
+    const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+    try scope.append(1_800_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, Nothing{});
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    try testing.expect(!c.rt.record_behind and !scope.dirty);
+    const head = (try recorder.readHeadFileWithSys(testing.allocator, &c.ops, scope.dirZ())).?;
+    try testing.expectEqual(scope.head().?.seq, head.seq);
+}
+
+test "a record that has a line to make durable keeps its file open, however many are written after it" {
+    // An engine of fewer computers never has more files open than it may.
+    if (core.limits.computers < recording_mod.open_scopes_max + 2) return;
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    const main = try setupMain(&c);
+    const Nothing = struct {
+        pub fn writeFields(_: @This(), _: *io.json.Stringify) io.json.Error!void {}
+    };
+    const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+    try scope.append(1_800_000_000_000_000_000, "gap", .{ .outside_fact = .recorder }, Nothing{});
+    for (0..recording_mod.open_scopes_max + 1) |i| {
+        var name_buf: [16]u8 = undefined;
+        _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "other{d}", .{i})), .network_mode = .limited } } });
+        try c.drive();
+    }
+    try testing.expect(scope.dirty and scope.fd >= 0);
+    try scope.commit();
+    // Nothing waits: it is the one written longest ago.
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = c.rt.state().computers.constSlice()[1].id, .host = try api.Host.init("pypi.org") } } });
+    try testing.expect(scope.fd < 0);
+}
+
 test "lines written once memory came back are at the time of their input, and durable in every record it wrote" {
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
     var c: Caller = undefined;
@@ -1166,6 +1212,98 @@ test "a secret's value that cannot be looked for in the record refuses its call,
     }
     try testing.expect(allocations > 0);
     try testing.expectEqual(@as(usize, 1), c.rt.state().secrets.constSlice().len);
+}
+
+test "a start goes on without the lines a power cut took from a record, for the engine's own and a computer's, and finds a value in what it set aside" {
+    for ([_]bool{ true, false }) |engine_scope| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        defer c.close();
+        const main = try setupMain(c);
+        const Text = struct {
+            pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.write("/work/kept-aside-77");
+            }
+        };
+        const written = if (engine_scope) &c.rt.recording.engine_scope else c.rt.recording.existingScope(@backingInt(main)).?;
+        try written.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Text{});
+        try written.commit();
+        // The events of the lines lost leave the ring: only the record held them.
+        while (c.rt.state().ring.oldest() <= 8) try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}", .{written.dirZ()});
+        const computer = written.computer;
+        c.rt.close(.clean);
+
+        // The bytes of the engine's second line, or of the computer's first, never reached the disk;
+        // the whole of the record after them did.
+        var path_buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&path_buf, "{s}/000001.ravinerec", .{dir});
+        const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+        defer testing.allocator.free(bytes);
+        var frames: recorder.segment.Frames = .{ .bytes = bytes };
+        if (engine_scope) _ = frames.next();
+        @memset(@constCast(frames.next().line.bytes), 0);
+        c.sim.writeDurable(path, bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "kept-aside-77") != null);
+
+        // Once mended, and again: the record then ends in lines of events.
+        for (0..2) |_| {
+            try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+            const scope = if (engine_scope) &c.rt.recording.engine_scope else c.rt.recording.existingScope(@backingInt(main)).?;
+            try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            _ = try recorder.queryWithSys(testing.allocator, &c.ops, dir, computer, .{}, &out);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\"cause\":\"not_on_disk\""));
+            try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "kept-aside-77"));
+            if (engine_scope) try testing.expectEqual(c.rt.state().ring.last, scope.last_engine_event);
+            try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+            c.session = @backingInt(c.answered.?.registered);
+            c.number = 1;
+            // A value that is in the bytes set aside is in the record.
+            try c.expectRefused(try addSecret("late", &.{"api.example.com"}, "kept-aside-77"));
+            try testing.expect(try c.send(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } }) == .reply);
+            c.rt.close(.crash);
+        }
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    }
+}
+
+test "a history an older engine wrote has each of its records written again once, at a later start when the first could not" {
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    _ = try setupMain(&c);
+    var buf: sys.PathBuf = undefined;
+    const settled = try sys.pathZ(&buf, "{s}/settled", .{c.rt.recording.rootZ()});
+    try testing.expect(c.sim.exists(settled));
+    const Start = struct {
+        /// Starts the engine again; the files put in place of others by its start.
+        fn renames(caller: *Caller, fault: ?io.sim_sys.Fault) !u64 {
+            caller.rt.close(.clean);
+            const before = caller.sim.op_calls.get(.rename);
+            caller.sim.fault = fault;
+            if (caller.sim.fault) |*f| f.at += before;
+            try caller.rt.open(testing.allocator, &caller.ops, .{ .data = "/data", .keychain = &caller.kc_iface });
+            try testing.expect(caller.sim.fault == null);
+            for ([_]*const recorder.Scope{ &caller.rt.recording.engine_scope, caller.rt.recording.computers.values()[0] }) |scope| {
+                try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            }
+            return caller.sim.op_calls.get(.rename) - before;
+        }
+    };
+    const plain = try Start.renames(&c, null);
+    c.sim.removeDurable(settled);
+    // Two records, each its last segment and its head, and the file that says so. The first
+    // rename the start makes fails: what it was of is left as it was, and the file is not written.
+    try testing.expectEqual(plain + 4, try Start.renames(&c, .{ .at = plain + 1, .op = .rename, .effect = .fail }));
+    try testing.expect(!c.sim.exists(settled));
+    try testing.expectEqual(plain + 5, try Start.renames(&c, null));
+    try testing.expect(c.sim.exists(settled));
+    try testing.expectEqual(plain, try Start.renames(&c, null));
 }
 
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {

@@ -125,10 +125,19 @@ pub const Recording = struct {
         if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
         try recorder.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
+        // A history an engine wrote that took a failed flush as done has no such file: each of its
+        // scopes is written again once, at the first start after it.
+        var settled_buf: sys.PathBuf = undefined;
+        const distrust = found and if (ops.stat(try sys.pathZ(&settled_buf, "{s}/{s}", .{ self.rootZ(), settled_name }))) |_| false else |err| switch (err) {
+            error.NotFound => true,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        if (!found) self.noteSettled();
         self.scratch = try recorder.Scratch.init(gpa);
         errdefer self.scratch.deinit();
         var buf: sys.PathBuf = undefined;
-        self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
+        self.engine_scope = try recorder.Scope.openWithSysOptions(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0, .{ .distrust = distrust });
         self.engine_scope.segment_size_max = self.segment_size_max;
         self.engine_scope.scratch = self.scratch;
         errdefer self.closeScopes();
@@ -142,16 +151,29 @@ pub const Recording = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer sys.freeNames(gpa, names);
+        var doubted = self.engine_scope.doubted;
         for (names) |name| {
             const id = computerOfScope(name) orelse continue;
             // `engine_scope` already flushed `record/h<history>` above, covering every existing
             // computer scope directory listed here: skip redundant per-scope parent fsyncs.
-            const scope = try self.openComputerScope(id, false);
+            const scope = try self.openComputerScope(id, .{ .flush_parent = false, .distrust = distrust });
+            doubted = doubted or scope.doubted;
             // Scopes are opened to learn where they stop; their files are opened again when
             // they are written.
             scope.closeFd();
         }
+        if (distrust and !doubted) self.noteSettled();
         return self;
+    }
+
+    /// The file that says no scope of the history holds lines a failed flush was forgotten for.
+    const settled_name = "settled";
+
+    /// Writes that file. One that cannot be written costs the next start the same work again.
+    fn noteSettled(self: *const Recording) void {
+        self.dir.ops.writeFileAtomic(self.rootZ(), settled_name, "1\n") catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => {},
+        };
     }
 
     pub fn close(self: *Recording) void {
@@ -180,7 +202,8 @@ pub const Recording = struct {
     /// one checked block at a time and the visitor keeps only one parsed line. A line that does
     /// not read as a record line, and a scope whose lines do not read in order (damage, or lines
     /// of a newer version), are searched as they are stored, every form of the value in their
-    /// bytes: one bad line never stops a value from being added, and never lets one through.
+    /// bytes: one bad line never stops a value from being added, and never lets one through. So are
+    /// the files of a scope set aside when it was mended.
     pub fn holdsValue(self: *const Recording, value: []const u8) recorder.QueryError!bool {
         var forms: secret_vault.Forms = undefined;
         forms.fill(value);
@@ -196,16 +219,16 @@ pub const Recording = struct {
 
     fn scopeHolds(gpa: std.mem.Allocator, scope: *const recorder.Scope, scan: *ValueScan) recorder.QueryError!bool {
         scope.walk(gpa, 1, .{}, scan, ValueScan.visit) catch |err| switch (err) {
-            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms),
+            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms, .every_file),
             error.OutOfMemory, error.ReadFailed, error.NameTooLong => |e| return e,
         };
-        return scan.found;
+        return scan.found or try rawHolds(scope, scan.forms, .set_aside);
     }
 
     /// Whether any form of the value is in the bytes of the files of `scope`, read as they are,
     /// a part at a time, each part overlapping the last by the longest form: as text, in a name
     /// that is escaped, or in the list of a name's bytes (`recorder.named`).
-    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms) recorder.QueryError!bool {
+    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms, which: Which) recorder.QueryError!bool {
         const ops = scope.ops;
         const dir = scope.dirZ();
         const names = ops.listDir(scope.gpa, dir) catch |err| switch (err) {
@@ -213,6 +236,9 @@ pub const Recording = struct {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
         };
         defer sys.freeNames(scope.gpa, names);
+        for (names) |name| {
+            if (which.takes(name)) break;
+        } else return false;
         var longest: usize = 0;
         for (forms.slices()) |f| longest = @max(longest, f.len);
         // A list takes four bytes for one: three digits and a comma.
@@ -235,6 +261,7 @@ pub const Recording = struct {
             scope.gpa.free(list_buf);
         }
         for (names) |name| {
+            if (!which.takes(name)) continue;
             var pbuf: sys.PathBuf = undefined;
             const path = try sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name });
             const fd = ops.open(path, .read) catch |err| switch (err) {
@@ -259,6 +286,20 @@ pub const Recording = struct {
         }
         return false;
     }
+
+    /// The files of a scope that are searched.
+    const Which = enum {
+        every_file,
+        /// Those set aside when it was mended (`recorder.Scope`).
+        set_aside,
+
+        fn takes(w: Which, name: []const u8) bool {
+            return switch (w) {
+                .every_file => true,
+                .set_aside => std.mem.indexOf(u8, name, recorder.kept_infix) != null,
+            };
+        }
+    };
 
     /// Whether any form of a value is in `bytes`, lines as they are stored: as text, in a name's
     /// text, which holds the value as `escaped`, or in the list of a name's bytes. `list_buf` is as
@@ -340,16 +381,16 @@ pub const Recording = struct {
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
-        return self.openComputerScope(computer, true);
+        return self.openComputerScope(computer, .{});
     }
 
-    fn openComputerScope(self: *Recording, computer: u64, flush_parent: bool) OpenError!*recorder.Scope {
+    fn openComputerScope(self: *Recording, computer: u64, opts: recorder.OpenOptions) OpenError!*recorder.Scope {
         if (self.computers.get(computer)) |s| return s;
         var buf: sys.PathBuf = undefined;
         const p = try sys.pathZ(&buf, "{s}/c{d}", .{ self.rootZ(), computer });
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
-        scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, .{ .flush_parent = flush_parent });
+        scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, opts);
         scope.segment_size_max = self.segment_size_max;
         scope.scratch = self.scratch;
         errdefer scope.close();
@@ -394,12 +435,14 @@ pub const Recording = struct {
         if (state.ring.last == 0) return;
         // The engine's scope holds every event, each written before the next input was taken:
         // only the last input's lines can be missing, and the ring holds two inputs' events.
-        if (self.engine_scope.last_engine_event + 1 < state.ring.oldest()) return error.RecordLinesLost;
+        // A record that says itself that lines are missing after its last event (`mended_last`) is
+        // no record whose files were taken: it goes on from the events the ring holds.
+        if (!self.engine_scope.mended_last and self.engine_scope.last_engine_event + 1 < state.ring.oldest()) return error.RecordLinesLost;
         // A computer's scope holds its first event, `computer_added`: once that left the ring, a
         // scope with no line of an event is one whose lines were taken.
         for (state.computers.constSlice()) |*c| {
             const scope = self.computers.get(@backingInt(c.id));
-            const holds_lines = if (scope) |s| s.last_engine_event != 0 else false;
+            const holds_lines = if (scope) |s| s.last_engine_event != 0 or s.mended_last else false;
             if (!holds_lines and !ringHoldsAdded(state, c.id)) return error.RecordLinesLost;
         }
         var seq = state.ring.oldest();
@@ -412,6 +455,12 @@ pub const Recording = struct {
             }
             try self.recordInput(state, .{ .first = seq, .last = end }, true, wall_ns);
             seq = end + 1;
+        }
+        // A line written before the memory ran out is in no input's hands any more. A record the
+        // start could not write again waits for its next line instead: a full disk stops no start.
+        if (self.engine_scope.dirty and !self.engine_scope.doubted) try written(self.engine_scope.commit());
+        for (self.computers.values()) |s| {
+            if (s.dirty and !s.doubted) try written(s.commit());
         }
     }
 
@@ -497,7 +546,9 @@ pub const Recording = struct {
         self.boundOpenFiles();
     }
 
-    /// Closes the files of the scopes written longest ago, past `open_scopes_max`.
+    /// Closes the files of the scopes written longest ago, past `open_scopes_max`. One that still
+    /// has a line to make durable keeps its file: the flush is made on what wrote the line, which
+    /// hears of a write that failed since.
     fn boundOpenFiles(self: *Recording) void {
         var open_files: usize = 0;
         for (self.computers.values()) |s| open_files += @intFromBool(s.fd >= 0);
@@ -505,7 +556,7 @@ pub const Recording = struct {
             var oldest: ?*recorder.Scope = null;
             var oldest_tick: u64 = std.math.maxInt(u64);
             for (self.computers.keys(), self.computers.values()) |c, s| {
-                if (s.fd < 0) continue;
+                if (s.fd < 0 or s.dirty) continue;
                 const t = self.used.get(c) orelse 0;
                 if (t < oldest_tick) {
                     oldest_tick = t;
