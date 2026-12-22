@@ -39,6 +39,7 @@ const io = @import("io");
 const tar = @import("tar.zig");
 const ignore = @import("ignore.zig");
 const remotes = @import("remotes.zig");
+const nfc = @import("nfc.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -495,7 +496,7 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             if (prefix.items.len > 0) try prefix.append(gpa, '/');
-            try prefix.appendSlice(gpa, levels.items[i].name);
+            try appendMatched(gpa, &prefix, levels.items[i].name);
         }
         var files: std.ArrayList(PatternFile) = .empty;
         errdefer {
@@ -521,13 +522,19 @@ pub const Root = struct {
                 try files.append(gpa, .{ .base = try gpa.dupe(u8, prefix.items[0..base_len]), .bytes = bytes });
             }
             // The next folder down is named by this level's child.
-            const child = levels.items[i].name;
-            base_len = if (base_len == 0) child.len else base_len + 1 + child.len;
+            const from = if (base_len == 0) 0 else base_len + 1;
+            base_len = std.mem.indexOfScalarPos(u8, prefix.items, from, '/') orelse prefix.items.len;
         }
         r.prefix = try prefix.toOwnedSlice(gpa);
         r.above = try files.toOwnedSlice(gpa);
     }
 };
+
+/// Appends a name of a folder as Git matches patterns against it: composed on a Mac (`nfc`).
+fn appendMatched(gpa: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) error{OutOfMemory}!void {
+    if (is_darwin) return nfc.append(gpa, out, name);
+    return out.appendSlice(gpa, name);
+}
 
 /// The name under which `parent` holds the file `child` is, found by device and inode.
 fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutOfMemory, NotThere }![]u8 {
@@ -1136,7 +1143,8 @@ const Walker = struct {
     progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
     path: std.ArrayList(u8) = .empty,
-    /// The root's prefix then the path below the root: the path from the outermost top.
+    /// The root's prefix then the path below the root: the path from the outermost top, each name
+    /// as patterns are matched against it.
     full: std.ArrayList(u8) = .empty,
     set: ignore.Set,
     /// Where the paths of the repository in force start in `full`, and its first pattern.
@@ -1304,7 +1312,7 @@ const Walker = struct {
         try w.path.append(w.gpa, '/');
         try w.path.appendSlice(w.gpa, name);
         if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
-        try w.full.appendSlice(w.gpa, name);
+        try appendMatched(w.gpa, &w.full, name);
         if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
             if (w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
@@ -1505,6 +1513,7 @@ const fixture = @import("fixture_test.zig");
 
 test {
     _ = @import("walk_git_test.zig");
+    _ = nfc;
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;

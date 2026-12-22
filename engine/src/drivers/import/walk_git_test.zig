@@ -425,3 +425,27 @@ test "a folder whose .git is no repository is under the patterns of the one that
         try testing.expectEqual(std.mem.eql(u8, name, "half"), !walked.holds("DEEP-half") and !walked.holds("DEEP-e"));
     }
 }
+
+test "a name a Mac holds decomposed is matched composed, as Git has it" {
+    if (!@import("io").sys.is_darwin) return;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    // `été/`, `clé*.txt` and `한글`, each composed, as a keyboard writes them.
+    _ = try tmp.writeFile("repo/.gitignore", "\u{e9}t\u{e9}/\ncl\u{e9}*.txt\n\u{d55c}\u{ae00}\n");
+    // The same names as Finder writes them.
+    _ = try tmp.mkdir("repo/e\u{301}te\u{301}");
+    _ = try tmp.writeFile("repo/e\u{301}te\u{301}/x", "IN-ETE");
+    _ = try tmp.writeFile("repo/cle\u{301}-1.txt", "CLE-ONE");
+    _ = try tmp.writeFile("repo/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}", "HANGUL");
+    _ = try tmp.writeFile("repo/e\u{301}tage", "KEPT");
+    for ([_][]const u8{ "e\u{301}te\u{301}/x", "cle\u{301}-1.txt", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}" }) |name| {
+        try fixture.expectRun(&.{ "git", "-C", repo, "check-ignore", "-q", name });
+    }
+    var walked = try walkTo(repo, &.{});
+    defer walked.deinit();
+    for ([_][]const u8{ "IN-ETE", "CLE-ONE", "HANGUL" }) |held| try testing.expect(!walked.holds(held));
+    try testing.expect(walked.holds("KEPT"));
+    try testing.expectEqual(@as(u32, 3), walked.summary.skipped_ignored);
+}
