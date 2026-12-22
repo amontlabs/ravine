@@ -39,7 +39,6 @@ const io = @import("io");
 const tar = @import("tar.zig");
 const ignore = @import("ignore.zig");
 const remotes = @import("remotes.zig");
-const nfc = @import("nfc.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -407,7 +406,7 @@ pub const Root = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             // Inside a `.git` folder no pattern applies: none is read from above.
-            if (!root.place.dot_git and !try isRepositoryTop(gpa, fd, opts.limits.ignore_file)) try root.findRepository(opts);
+            if (!root.place.dot_git and !hasEntry(fd, ".git")) try root.findRepository(opts);
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -480,7 +479,7 @@ pub const Root = struct {
                 gpa.free(name);
                 return err;
             };
-            if (try isRepositoryTop(gpa, parent, opts.limits.ignore_file)) {
+            if (hasEntry(parent, ".git")) {
                 found = true;
                 break;
             }
@@ -496,7 +495,7 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             if (prefix.items.len > 0) try prefix.append(gpa, '/');
-            try appendMatched(gpa, &prefix, levels.items[i].name);
+            try prefix.appendSlice(gpa, levels.items[i].name);
         }
         var files: std.ArrayList(PatternFile) = .empty;
         errdefer {
@@ -522,19 +521,13 @@ pub const Root = struct {
                 try files.append(gpa, .{ .base = try gpa.dupe(u8, prefix.items[0..base_len]), .bytes = bytes });
             }
             // The next folder down is named by this level's child.
-            const from = if (base_len == 0) 0 else base_len + 1;
-            base_len = std.mem.indexOfScalarPos(u8, prefix.items, from, '/') orelse prefix.items.len;
+            const child = levels.items[i].name;
+            base_len = if (base_len == 0) child.len else base_len + 1 + child.len;
         }
         r.prefix = try prefix.toOwnedSlice(gpa);
         r.above = try files.toOwnedSlice(gpa);
     }
 };
-
-/// Appends a name of a folder as Git matches patterns against it: composed on a Mac (`nfc`).
-fn appendMatched(gpa: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) error{OutOfMemory}!void {
-    if (is_darwin) return nfc.append(gpa, out, name);
-    return out.appendSlice(gpa, name);
-}
 
 /// The name under which `parent` holds the file `child` is, found by device and inode.
 fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutOfMemory, NotThere }![]u8 {
@@ -550,6 +543,12 @@ fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutO
         if (m.dev == child.dev and m.ino == child.ino) return gpa.dupe(u8, z);
     }
     return error.NotThere;
+}
+
+/// Whether `dir` holds an entry `name`, of any kind.
+fn hasEntry(dir: Fd, name: [*:0]const u8) bool {
+    _ = statAt(dir, name) catch return false;
+    return true;
 }
 
 /// The bytes of the regular file `name` under `dir`, read whole; null when there is none, or
@@ -594,9 +593,8 @@ fn readInfoExclude(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?[]u8 {
     return readPatternFile(gpa, info, "exclude", max);
 }
 
-/// The Git directory of the repository whose top is `top`: its `.git` folder, the folder its
-/// `.git` links to, or the one its `.git` file names (`gitdir: <path>`, read from `top` when
-/// relative); null when there is none.
+/// The Git directory of the repository whose top is `top`: its `.git` folder, or the folder its
+/// `.git` file names (`gitdir: <path>`, read from `top` when relative); null when there is none.
 fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
     const m = statAt(top, ".git") catch |err| switch (err) {
         error.NotFound => return null,
@@ -608,8 +606,7 @@ fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
             error.AccessDenied, error.Failed => error.SourceUnreadable,
         },
         .file => {},
-        .symlink => return openDirFollowing(top, ".git"),
-        .other => return null,
+        .symlink, .other => return null,
     }
     const bytes = (try readPatternFile(gpa, top, ".git", max)) orelse return null;
     defer gpa.free(bytes);
@@ -617,15 +614,6 @@ fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
     return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], &std.ascii.whitespace));
-}
-
-/// Whether the folder open on `dir` is the top of a repository: its `.git` is a Git directory, or
-/// a file or a link that leads to one. Git passes over any other `.git`, as an empty folder a tool
-/// left, and the folder is then an ordinary one of the repository that holds it.
-fn isRepositoryTop(gpa: std.mem.Allocator, dir: Fd, max: u32) Error!bool {
-    const gitdir = (try openGitDir(gpa, dir, max)) orelse return false;
-    defer sys.close(gitdir);
-    return isGitDir(gitdir);
 }
 
 /// The common directory that the `commondir` of the Git directory `gitdir` names (a linked
@@ -1143,8 +1131,7 @@ const Walker = struct {
     progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
     path: std.ArrayList(u8) = .empty,
-    /// The root's prefix then the path below the root: the path from the outermost top, each name
-    /// as patterns are matched against it.
+    /// The root's prefix then the path below the root: the path from the outermost top.
     full: std.ArrayList(u8) = .empty,
     set: ignore.Set,
     /// Where the paths of the repository in force start in `full`, and its first pattern.
@@ -1250,7 +1237,7 @@ const Walker = struct {
         }
         if (!dir_place.dot_git) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
-            if (listed.has.dot_git and try isRepositoryTop(w.gpa, fd, w.opts.limits.ignore_file)) {
+            if (listed.has.dot_git) {
                 w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
                 w.scope_first = w.set.patterns.items.len;
                 if (try readInfoExclude(w.gpa, fd, w.opts.limits.ignore_file)) |bytes| {
@@ -1312,7 +1299,7 @@ const Walker = struct {
         try w.path.append(w.gpa, '/');
         try w.path.appendSlice(w.gpa, name);
         if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
-        try appendMatched(w.gpa, &w.full, name);
+        try w.full.appendSlice(w.gpa, name);
         if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
             if (w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
@@ -1513,7 +1500,6 @@ const fixture = @import("fixture_test.zig");
 
 test {
     _ = @import("walk_git_test.zig");
-    _ = nfc;
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
@@ -1967,8 +1953,7 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             defer tmp.remove();
             _ = try tmp.mkdir("repo");
             _ = try tmp.mkdir("repo/.git");
-            _ = try tmp.writeFile("repo/.git/HEAD", "ref: refs/heads/main\n");
-            for ([_][]const u8{ "repo/.git/objects", "repo/.git/refs", "repo/.git/info" }) |dir| _ = try tmp.mkdir(dir);
+            _ = try tmp.mkdir("repo/.git/info");
             _ = try tmp.writeFile("repo/.git/info/exclude", "*.tmp\n");
             _ = try tmp.writeFile("repo/.gitignore", "app/build/\n");
             _ = try tmp.mkdir("repo/app");
@@ -1983,8 +1968,7 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             _ = try tmp.writeFile("home/my-ignore", "*.bak\n");
             // A nested repository starts its own scope: the outer patterns do not reach into it.
             _ = try tmp.mkdir("repo/app/vendor");
-            for ([_][]const u8{ "repo/app/vendor/.git", "repo/app/vendor/.git/objects", "repo/app/vendor/.git/refs" }) |dir| _ = try tmp.mkdir(dir);
-            _ = try tmp.writeFile("repo/app/vendor/.git/HEAD", "ref: refs/heads/main\n");
+            _ = try tmp.mkdir("repo/app/vendor/.git");
             _ = try tmp.writeFile("repo/app/vendor/y.tmp", "kept");
             var left = try walkTo(try tmp.path("repo/app"), &.{ .home = home });
             defer left.deinit();
