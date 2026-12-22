@@ -211,7 +211,7 @@ struct MachinedMenuPicker<Value: Hashable>: View {
         .accessibilityValue(chosen?.title ?? placeholder)
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             MachinedMenuList(
-                items: items.map { MachinedMenuList<Value>.Row(value: $0.value, title: $0.title, detail: $0.detail) },
+                items: items,
                 selection: selection,
                 onPick: { value in
                     selection = value
@@ -224,15 +224,8 @@ struct MachinedMenuPicker<Value: Hashable>: View {
 }
 
 /// The opaque list a `MachinedMenuPicker` opens.
-struct MachinedMenuList<Value: Hashable>: View {
-    struct Row: Identifiable {
-        let value: Value
-        let title: String
-        var detail: String?
-        var id: Value { value }
-    }
-
-    let items: [Row]
+private struct MachinedMenuList<Value: Hashable>: View {
+    let items: [MachinedMenuPicker<Value>.Item]
     let selection: Value?
     let onPick: (Value) -> Void
     let onClose: () -> Void
@@ -275,7 +268,7 @@ struct MachinedMenuList<Value: Hashable>: View {
         }
     }
 
-    private func row(_ item: Row, index: Int) -> some View {
+    private func row(_ item: MachinedMenuPicker<Value>.Item, index: Int) -> some View {
         Button {
             onPick(item.value)
         } label: {
@@ -517,6 +510,34 @@ typealias KeyCap = Keycap
 
 // MARK: - Smooth motion containers & workbench chrome primitives
 
+/// Holds `keepMounted` from the moment something opens until `margin` after its closing slide has
+/// ended, so its content is there to the last frame. Under Reduce Motion nothing slides, and the
+/// content goes at once.
+private struct MountedWhileClosing: ViewModifier {
+    let isOpen: Bool
+    @Binding var keepMounted: Bool
+    let margin: Duration
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isOpen, initial: true) { _, open in
+                if open {
+                    keepMounted = true
+                } else if reduceMotion {
+                    keepMounted = false
+                }
+            }
+            .task(id: isOpen) {
+                guard !isOpen, !reduceMotion else { return }
+                try? await Task.sleep(for: .milliseconds(Int(Metrics.dockDuration * 1000)) + margin)
+                guard !Task.isCancelled else { return }
+                keepMounted = false
+            }
+    }
+}
+
 /// A strip under the titlebar that slides smoothly from 0 to its intrinsic height on `Motion.dock`,
 /// keeping its content mounted while folding shut so nothing ever blanks mid-transition.
 struct CollapsibleStrip<Content: View>: View {
@@ -525,7 +546,6 @@ struct CollapsibleStrip<Content: View>: View {
 
     @State private var measuredHeight: CGFloat = 0
     @State private var keepMounted = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -547,19 +567,7 @@ struct CollapsibleStrip<Content: View>: View {
         .allowsHitTesting(isOpen)
         .accessibilityHidden(!isOpen)
         .ravineAnimation(Motion.dock, value: isOpen)
-        .onChange(of: isOpen, initial: true) { _, open in
-            if open {
-                keepMounted = true
-            } else if reduceMotion {
-                keepMounted = false
-            }
-        }
-        .task(id: isOpen) {
-            guard !isOpen, !reduceMotion else { return }
-            try? await Task.sleep(for: .milliseconds(Int(Metrics.dockDuration * 1000) + 30))
-            guard !Task.isCancelled else { return }
-            if !isOpen { keepMounted = false }
-        }
+        .modifier(MountedWhileClosing(isOpen: isOpen, keepMounted: $keepMounted, margin: .milliseconds(30)))
     }
 }
 
@@ -573,7 +581,6 @@ struct SlidingSidePanel<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     @State private var keepMounted = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -592,19 +599,7 @@ struct SlidingSidePanel<Content: View>: View {
         .allowsHitTesting(isOpen)
         .accessibilityHidden(!isOpen)
         .ravineAnimation(animation, value: isOpen)
-        .onChange(of: isOpen, initial: true) { _, open in
-            if open {
-                keepMounted = true
-            } else if reduceMotion {
-                keepMounted = false
-            }
-        }
-        .task(id: isOpen) {
-            guard !isOpen, !reduceMotion else { return }
-            try? await Task.sleep(for: .milliseconds(Int(Metrics.dockDuration * 1000) + 40))
-            guard !Task.isCancelled else { return }
-            if !isOpen { keepMounted = false }
-        }
+        .modifier(MountedWhileClosing(isOpen: isOpen, keepMounted: $keepMounted, margin: .milliseconds(40)))
     }
 }
 
@@ -633,6 +628,22 @@ struct ScrollBottomFadeModifier: ViewModifier {
 extension View {
     func scrollBottomFade(_ active: Bool) -> some View {
         modifier(ScrollBottomFadeModifier(active: active))
+    }
+}
+
+extension View {
+    /// Keeps `width` at the view's own, except while `held`: a label that changes for a moment
+    /// keeps the width it had.
+    fileprivate func measuresWidth(into width: Binding<CGFloat?>, unless held: Bool) -> some View {
+        background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { if !held, geo.size.width > 0 { width.wrappedValue = geo.size.width } }
+                    .onChange(of: geo.size.width) { _, w in
+                        if !held, w > 0 { width.wrappedValue = w }
+                    }
+            }
+        }
     }
 }
 
@@ -688,15 +699,7 @@ struct WidthLockedCopyButton<IdleContent: View>: View {
                     )
                 }
             }
-            .background {
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { if !copied, geo.size.width > 0 { lockedWidth = geo.size.width } }
-                        .onChange(of: geo.size.width) { _, w in
-                            if !copied, w > 0 { lockedWidth = w }
-                        }
-                }
-            }
+            .measuresWidth(into: $lockedWidth, unless: copied)
             .contentShape(RoundedRectangle(cornerRadius: style == .recessedPlaceholder ? Metrics.Radius.badge : Metrics.Radius.control, style: .continuous))
             .opacity(isDisabled ? Metrics.disabledOpacity : 1)
         }
@@ -744,15 +747,7 @@ struct MachinedSplitButton<LeadingContent: View>: View {
                 .frame(minWidth: lockedLeftWidth)
                 .frame(height: 26)
                 .background(hoverLeft ? palette.e4 : .clear)
-                .background {
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { if !copied, geo.size.width > 0 { lockedLeftWidth = geo.size.width } }
-                            .onChange(of: geo.size.width) { _, w in
-                                if !copied, w > 0 { lockedLeftWidth = w }
-                            }
-                    }
-                }
+                .measuresWidth(into: $lockedLeftWidth, unless: copied)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
