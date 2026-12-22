@@ -20,7 +20,7 @@ struct TrafficLensView: View {
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
     var onOpenInspector: (@MainActor () -> Void)? = nil
     var onCloseInspector: (@MainActor () -> Void)? = nil
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectionId: String?
@@ -673,7 +673,7 @@ private struct TrafficRequestInspector: View {
     let request: TrafficRequestEntry?
     let isTampered: (PresentedRecordLine) -> Bool
     let onClose: @MainActor () -> Void
-    var onJumpToLine: (@MainActor (UInt64) -> Void)?
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)?
 
     @State private var rawOpen = false
     @Environment(\.palette) private var palette
@@ -713,7 +713,7 @@ private struct TrafficRequestInspector: View {
             if let rq = request.reqLine {
                 let f = rq.line.fields
                 VStack(alignment: .leading, spacing: 5) {
-                    seqLinkRow("seq", seq: rq.line.seq)
+                    seqLinkRow("seq", line: rq.line)
                     WorkbenchKeyValueGrid(items: [
                         .init(key: "provider", value: request.provider ?? f["provider"]?.stringValue ?? "—"),
                         .init(key: "model", value: request.model ?? f["model"]?.stringValue ?? "—"),
@@ -733,7 +733,7 @@ private struct TrafficRequestInspector: View {
             if let rp = request.repLine {
                 let f = rp.line.fields
                 VStack(alignment: .leading, spacing: 5) {
-                    seqLinkRow("seq", seq: rp.line.seq)
+                    seqLinkRow("seq", line: rp.line)
                     WorkbenchKeyValueGrid(items: [
                         .init(key: "status", value: request.status ?? "—"),
                         .init(key: "tokens in", value: (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
@@ -786,7 +786,7 @@ private struct TrafficRequestInspector: View {
                             seq: other.line.seq,
                             text: detail,
                             trailing: trailing,
-                            action: { onJumpToLine?(other.line.seq) }
+                            action: { onJumpToLine?(other.line.lineID) }
                         ) {
                             EpistemicRail(kind: other.kind, alert: alert, tampered: isTampered(other))
                         }
@@ -829,9 +829,9 @@ private struct TrafficRequestInspector: View {
         }
     }
 
-    private func seqLinkRow(_ key: String, seq: UInt64) -> some View {
+    private func seqLinkRow(_ key: String, line: RecordLine) -> some View {
         WorkbenchKeyValueRow(key: key) {
-            SeqJumpButton(seq: seq) { onJumpToLine?(seq) }
+            SeqJumpButton(seq: line.seq) { onJumpToLine?(line.lineID) }
         }
     }
 }

@@ -1,0 +1,54 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// Moving through the Record lens: a jump lands on the line asked for or on none, a step on a
+/// line, and a header says what lies under it.
+@Suite struct RecorderNavigationTests {
+    static func line(_ seq: UInt64, computer: UInt64 = 1, kind: String = "host_reached", _ fields: [String: Any] = ["host": "a.example"]) -> RecordLine {
+        Wire.recordLine(
+            seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq) * 1_000_000_000,
+            kind: kind, fields: fields, outside: "boundary")
+    }
+
+    static func model(_ lines: [RecordLine], only kinds: Set<RecordKindFilter>? = nil) async throws -> RecorderModel {
+        let key = RecorderKey(
+            count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
+            versions: [1], epoch: 1, window: .live, pill: .all, search: "", allowedKinds: kinds)
+        return try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
+    }
+
+    // MARK: Jumps
+
+    /// #3 is hidden by the filter and lies between lines folded as one: it is not among them.
+    @Test func aHiddenLineIsNotFoundInARunAroundIt() async throws {
+        let lines = [Self.line(1), Self.line(2), Self.line(3, kind: "file_change", ["op": "write", "path": "a"]), Self.line(4)]
+        let model = try await Self.model(lines, only: [.hostReached])
+        #expect(model.entries.count == 1)
+        let wanted = RecorderModel.wanted(3, of: nil, own: 1, in: lines)
+        #expect(wanted == RecordLineID(scope: .computer(1), seq: 3))
+        #expect(model.entryIndex(for: wanted) == nil)
+    }
+
+    /// A line of this computer hidden by the filter is not the line of the same number of the
+    /// computer it was forked from.
+    @Test func aHiddenLineIsNotTheOneOfAnotherComputer() async throws {
+        let lines = [Self.line(2, computer: 9), Self.line(1), Self.line(2, kind: "file_change", ["op": "write", "path": "a"])]
+        let model = try await Self.model(lines, only: [.hostReached])
+        #expect(model.entryIndex(for: RecorderModel.wanted(2, of: nil, own: 1, in: lines)) == nil)
+    }
+
+    /// Two computers of one receipt number their lines alike: a jump from a line of the other lens
+    /// says whose, and one that does not goes to the computer it was forked from only when this one
+    /// has no such line.
+    @Test func aJumpGoesToTheComputerItNames() {
+        let lines = [Self.line(2, computer: 9), Self.line(3, computer: 9), Self.line(1), Self.line(2)]
+        #expect(RecorderModel.wanted(2, of: 9, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 2))
+        #expect(RecorderModel.wanted(2, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 2))
+        #expect(RecorderModel.wanted(3, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 3))
+        #expect(RecorderModel.wanted(8, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 8))
+    }
+}

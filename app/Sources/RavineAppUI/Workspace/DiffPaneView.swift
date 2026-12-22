@@ -20,7 +20,7 @@ struct DiffPaneView: View {
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
     var onOpenInspector: (@MainActor () -> Void)? = nil
     var onCloseInspector: (@MainActor () -> Void)? = nil
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     enum Selection: Equatable {
@@ -172,8 +172,8 @@ struct DiffPaneView: View {
     private func computeSelectionSpan(
         selectedRow: DiffRow?, selectedGap: DiffGapItem?, facts: RecordedFacts
     ) -> SelectedRecordTimeSpan? {
-        if let selectedGap, let seq = selectedGap.seq,
-           let line = facts.span?.receiptLines.first(where: { $0.seq == seq }) {
+        if let selectedGap, let id = selectedGap.line,
+           let line = facts.span?.receiptLines.first(where: { $0.lineID == id }) {
             let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
             return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
         }
@@ -459,7 +459,9 @@ struct DiffGapItem: Identifiable, Equatable {
     let id: String
     let text: String
     let time: String?
-    let seq: UInt64?
+    /// The record's gap line; nil for a gap only the receipt names.
+    let line: RecordLineID?
+    var seq: UInt64? { line?.seq }
     var count: UInt64? = nil
     var source: String? = nil
     var why: String? = nil
@@ -473,14 +475,14 @@ struct DiffGapItem: Identifiable, Equatable {
                 id: "line:\(line.computer):\(line.seq)",
                 text: WorkspaceRecordText.summary(line),
                 time: WorkbenchFormat.clock(ns: line.timeNs),
-                seq: line.seq,
+                line: line.lineID,
                 count: line.fields["count"]?.uint64Value,
                 source: line.fields["source"]?.stringValue,
                 why: line.fields["why"]?.stringValue,
                 tampered: LensVerifyMark.isTampered(line, computer: computer, pin: pin))
         }
         let named = receiptGaps.enumerated().map { index, fact in
-            DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, seq: nil)
+            DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil)
         }
         return Array(recorded) + named
     }
@@ -705,7 +707,7 @@ private struct DiffInspector: View {
     let linesByPath: [String: [PresentedRecordLine]]
     let span: WorkspaceSpan?
     let onClose: @MainActor () -> Void
-    var onJumpToLine: (@MainActor (UInt64) -> Void)?
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)?
 
     @Environment(\.palette) private var palette
 
@@ -753,12 +755,12 @@ private struct DiffInspector: View {
             return out
         }()
         WorkbenchKeyValueGrid(items: items)
-        if let seq = gap.seq {
+        if let line = gap.line {
             WorkbenchInspectorLinkRow(
-                seq: seq,
+                seq: line.seq,
                 text: "record gap · \(gap.source ?? "disk")",
                 trailing: gap.time ?? "",
-                action: { onJumpToLine?(seq) })
+                action: { onJumpToLine?(line) })
         }
     }
 
@@ -801,7 +803,7 @@ private struct DiffInspector: View {
                             seq: presented.line.seq,
                             text: "\(op) · \(sizeText)",
                             trailing: WorkbenchFormat.clock(ns: presented.line.timeNs),
-                            action: { onJumpToLine?(presented.line.seq) })
+                            action: { onJumpToLine?(presented.line.lineID) })
                     }
                 }
             }

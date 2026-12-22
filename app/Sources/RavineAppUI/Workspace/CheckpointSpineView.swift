@@ -17,8 +17,9 @@ struct CheckpointSpineView: View {
     var boundaryOpen: Bool = false
     /// Toggles the Boundary dock (`B`).
     var onToggleBoundary: (@MainActor () -> Void)? = nil
-    /// Opens a line of the record, from the aperture chamber, a stratum click, or Verify Show.
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    /// Opens a line of the record by its number, and of the computer named when the click says which:
+    /// from the aperture chamber, a stratum click, or Verify Show.
+    var onJumpToLine: (@MainActor (UInt64, UInt64?) -> Void)? = nil
     /// Narrows the record to a kind, from the aperture chamber.
     var onFilterKind: (@MainActor (ApertureParticleKind) -> Void)? = nil
     /// Takes a checkpoint immediately from the keyboard (`T`).
@@ -320,7 +321,7 @@ struct CheckpointSpineView: View {
             }
             store.openReceipt(computer: computer.id, span: ReceiptSpan(from: start, to: firstOwn.id))
         }
-        onJumpToLine(found.line.seq)
+        onJumpToLine(found.line.seq, found.computerId)
     }
 
     // MARK: Right Cap
@@ -673,7 +674,7 @@ struct CheckpointSpineView: View {
                 onShowVerifyFailure: { seq in
                     showsMore = false
                     if !scope.isLive { store.returnToLive(computer: computer.id) }
-                    onJumpToLine?(seq)
+                    onJumpToLine?(seq, computer.id)
                 },
                 onToggleBoundary: {
                     showsMore = false
@@ -886,7 +887,7 @@ private struct SpineLeftCap: View {
     let readoutBox: SpineReadoutBox
     @Binding var showsEndpoints: Bool
     let spineModel: OpticalSpineModel
-    let onJumpToLine: (@MainActor (UInt64) -> Void)?
+    let onJumpToLine: (@MainActor (UInt64, UInt64?) -> Void)?
     let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
 
     @State private var hoveringAperture = false
@@ -899,7 +900,7 @@ private struct SpineLeftCap: View {
                     .fill(hoveringAperture ? palette.e3 : .clear)
                 SpineApertureCapView(
                     store: store, computer: computer, scope: scope,
-                    onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
+                    onJumpToLine: onJumpToLine.map { jump in { jump($0, nil) } }, onFilterKind: onFilterKind)
             }
             .frame(width: 38, height: 38)
             .onHover { hoveringAperture = $0 }

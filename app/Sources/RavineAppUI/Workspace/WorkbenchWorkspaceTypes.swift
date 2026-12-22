@@ -292,6 +292,11 @@ private extension JSONValue {
     }
 }
 
+extension RecordLine {
+    /// The line among those of every computer: a number counts within one record.
+    var lineID: RecordLineID { RecordLineID(scope: computer, seq: seq) }
+}
+
 extension RavineStore {
     /// The name a line's record goes by in the lenses.
     func recordName(_ scope: RecordScope) -> String {

@@ -121,7 +121,7 @@ struct ComputerWorkspaceView: View {
                 selectedLineSpan: activeSelectedSpan,
                 boundaryOpen: dock == .boundary,
                 onToggleBoundary: { shell?.toggleBoundary(for: computerId) },
-                onJumpToLine: { navigateRecord(.jump($0)) },
+                onJumpToLine: { navigateRecord(.jump($0, of: $1)) },
                 onFilterKind: { kind in
                     selectedKinds = [RecordKindFilter(particle: kind)]
                     store.selectLens(.record, computer: computerId)
@@ -198,7 +198,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .diff { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .diff, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         case .network:
@@ -215,7 +215,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .network { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .network, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         case .traffic:
@@ -232,7 +232,7 @@ struct ComputerWorkspaceView: View {
                                 onSelectionSpanChange: { if lens == .traffic { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
                                 onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
-                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onJumpToLine: { navigateRecord(to: $0) },
                                 onClearFilter: { filterText = "" }
                             )
                         }
@@ -382,6 +382,11 @@ struct ComputerWorkspaceView: View {
     private func navigateRecord(_ action: RecorderNavigation.Action) {
         store.selectLens(.record, computer: computerId)
         navigation = RecorderNavigation(action: action)
+    }
+
+    private func navigateRecord(to line: RecordLineID) {
+        let computer: UInt64? = if case .computer(let id) = line.scope { id } else { nil }
+        navigateRecord(.jump(line.seq, of: computer))
     }
 
     private func perform(_ shortcut: WorkspaceShortcut, narrowDock: Bool) -> Bool {

@@ -752,7 +752,8 @@ enum WorkbenchRecordFormatter {
 /// A computer's record, scoped to live or to the receipt open: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way come first, each named by the record it is of.
 struct RecorderNavigation: Equatable {
     enum Action: Equatable {
-        case jump(UInt64)
+        /// The line `seq` of computer `of`, this one unless its record has no such line in the span.
+        case jump(UInt64, of: UInt64? = nil)
         case filter(ApertureParticleKind)
         case newest
         case step(Int)
@@ -963,36 +964,11 @@ struct FlightRecorderView: View {
 
     private func segmentMetadata(for window: WorkspaceWindow) -> [RecorderSegmentMeta] {
         guard !window.ancestors.isEmpty else { return [] }
-        var segments: [RecorderSegmentMeta] = []
-        let allSegments = window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)]
-        for (idx, seg) in allSegments.enumerated() {
-            let name = store.recordName(.computer(seg.computer))
-            let log = store.recordsByComputer[seg.computer]?.value
-            let startText: String = {
-                if let afterSeq = seg.afterSeq, let cp = checkpointId(atSeq: afterSeq, in: log) {
-                    return "after #\(cp)"
-                }
-                if let parentCp = store.projection?.computer(seg.computer)?.parentCheckpoint {
-                    return "from fork at #\(parentCp)"
-                }
-                return "from start"
-            }()
-            let endText: String = {
-                if let cp = checkpointId(atSeq: seg.throughSeq, in: log) {
-                    return "#\(cp)"
-                }
-                if seg.throughSeq > 0 {
-                    return "seq \(WorkbenchFormat.number(seg.throughSeq))"
-                }
-                return "now"
-            }()
-            var detail = "\(startText) → \(endText)"
-            if idx + 1 < allSegments.count {
-                detail += " · forked to \(store.recordName(.computer(allSegments[idx + 1].computer)))"
-            }
-            segments.append(RecorderSegmentMeta(scope: .computer(seg.computer), computerName: name, spanDetail: detail))
-        }
-        return segments
+        return RecorderSegmentMeta.of(
+            window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)],
+            name: { store.recordName(.computer($0)) },
+            checkpoint: { checkpointId(atSeq: $1, in: store.recordsByComputer[$0]?.value) },
+            forkedAt: { store.projection?.computer($0)?.parentCheckpoint })
     }
 
     private func checkpointId(atSeq seq: UInt64, in log: RecordLog?) -> UInt64? {
@@ -1059,23 +1035,21 @@ struct FlightRecorderView: View {
 
     private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
         switch request.action {
-        case .jump(let seq):
-            if let idx = model.entryIndex(seq: seq, preferredScope: .computer(computerId)) {
-                let entry = model.entries[idx]
+        case .jump(let seq, let computer):
+            let wanted = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
                 }
-                let targetId = model.lineID(seq: seq, preferredScope: .computer(computerId)) ?? entry.primaryLineID
                 pendingNavigation = nil
-                guard let targetId else { return }
-                selection = targetId
+                selection = wanted
                 reveal = request.id
                 return
             } else if pill != .all || !effectiveSearch.isEmpty || effectiveAllowedKinds != nil {
                 pill = .all
                 onClearFilters?()
                 return
-            } else if let line = span.unreadable.first(where: { $0.line.seq == seq }) {
+            } else if let line = span.unreadable.first(where: { $0.line.seq == seq && (computer == nil || $0.scope == wanted.scope) }) {
                 unreadableReveal = RecordLineID(scope: line.scope, seq: seq)
                 selection = nil
                 pendingNavigation = nil
@@ -1093,13 +1067,7 @@ struct FlightRecorderView: View {
             }
         case .step(let direction):
             pendingNavigation = nil
-            guard !model.entries.isEmpty else { return }
-            let start = selection.flatMap { model.entryIndex(for: $0) } ?? (direction > 0 ? -1 : model.entries.count)
-            var idx = start + direction
-            while model.entries.indices.contains(idx), model.entries[idx].isSegment {
-                idx += direction
-            }
-            guard model.entries.indices.contains(idx), let nextId = model.entries[idx].primaryLineID else { return }
+            guard let nextId = model.line(from: selection, by: direction) else { return }
             selection = nextId
             reveal = request.id
         case .filter:
@@ -1184,6 +1152,27 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     let scope: RecordScope
     let computerName: String
     let spanDetail: String
+
+    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `checkpoint` is the
+    /// checkpoint a line of a computer says was taken or restored.
+    static func of(
+        _ cut: [ReceiptCut.Segment], name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
+    ) -> [RecorderSegmentMeta] {
+        cut.enumerated().map { at, segment in
+            let start = if let after = segment.afterSeq, let cp = checkpoint(segment.computer, after) {
+                "after #\(cp)"
+            } else if let fork = forkedAt(segment.computer) {
+                "from fork at #\(fork)"
+            } else {
+                "from start"
+            }
+            let end = checkpoint(segment.computer, segment.throughSeq).map { "#\($0)" }
+                ?? (segment.throughSeq > 0 ? "seq \(WorkbenchFormat.number(segment.throughSeq))" : "now")
+            let next = at + 1 < cut.count ? " · forked to \(name(cut[at + 1].computer))" : ""
+            return RecorderSegmentMeta(
+                scope: .computer(segment.computer), computerName: name(segment.computer), spanDetail: "\(start) → \(end)\(next)")
+        }
+    }
 }
 
 /// What the rows on show were worked out from.
@@ -1394,23 +1383,26 @@ struct RecorderModel: Sendable {
         index.displayRow(seq: seq, preferredScope: preferredScope, in: rows.lazy.map(\.line))
     }
 
-    func lineID(seq: UInt64, preferredScope: RecordScope) -> RecordLineID? {
-        displayRow(seq: seq, preferredScope: preferredScope).map { row(atDisplay: $0).id }
-    }
-
     func entryIndex(for id: RecordLineID) -> Int? {
         entryIndexByID[id]
     }
 
-    func entryIndex(seq: UInt64, preferredScope: RecordScope) -> Int? {
-        if let idx = entryIndex(for: RecordLineID(scope: preferredScope, seq: seq)) { return idx }
-        return entries.firstIndex { entry in
-            switch entry {
-            case .segment: false
-            case .folded(let run): seq >= run.oldest.id.seq && seq <= run.newest.id.seq
-            case .line(let row, _, _, _): row.id.seq == seq
-            }
-        }
+    /// The line a jump to `seq` means: that of `computer` when it is named, else this computer's,
+    /// else, when `lines` hold no such line of it, that of the nearest computer it was forked from.
+    static func wanted(_ seq: UInt64, of computer: UInt64?, own: UInt64, in lines: [RecordLine]) -> RecordLineID {
+        let mine = RecordLineID(scope: .computer(computer ?? own), seq: seq)
+        guard computer == nil, !lines.contains(where: { $0.seq == seq && $0.computer == mine.scope }),
+              let other = lines.last(where: { $0.seq == seq })
+        else { return mine }
+        return RecordLineID(scope: other.computer, seq: seq)
+    }
+
+    /// The line `step` rows down from `id`, or up from it, past the headers.
+    func line(from id: RecordLineID?, by step: Int) -> RecordLineID? {
+        let start = id.flatMap { entryIndex(for: $0) } ?? (step > 0 ? -1 : entries.count)
+        var at = start + step
+        while entries.indices.contains(at), entries[at].isSegment { at += step }
+        return entries.indices.contains(at) ? entries[at].primaryLineID : nil
     }
 
     func entry(for id: RecordLineID) -> DisplayEntry? {

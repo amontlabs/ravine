@@ -19,7 +19,7 @@ struct NetworkLensView: View {
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
     var onOpenInspector: (@MainActor () -> Void)? = nil
     var onCloseInspector: (@MainActor () -> Void)? = nil
-    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
@@ -368,7 +368,7 @@ private struct NetworkHostInspector: View {
     let whole: SpanWholeness
     let onOpenBoundary: @MainActor (String) -> Void
     let onClose: @MainActor () -> Void
-    var onJumpToLine: (@MainActor (UInt64) -> Void)?
+    var onJumpToLine: (@MainActor (RecordLineID) -> Void)?
 
     @Environment(\.palette) private var palette
 
@@ -443,7 +443,7 @@ private struct NetworkHostInspector: View {
                         text: refused ? "refused" : "reached",
                         textColor: refused ? palette.carmine : palette.ink,
                         trailing: trailing,
-                        action: { onJumpToLine?(line.seq) })
+                        action: { onJumpToLine?(line.lineID) })
                 }
             }
         }
