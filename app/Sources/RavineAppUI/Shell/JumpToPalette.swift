@@ -625,14 +625,14 @@ struct JumpToPalette: View {
                 detail: nil,
                 route: .thisMac),
         ]
-        if !fleet.localSshInclude.isEnabled {
+        if !fleet.isCheckingLocalSsh, !fleet.localSshInclude.isEnabled {
             specs.append(ServerGoToSpec(
                 id: "servers-enable-ssh",
                 title: DesignCopy.Onboarding.enableSsh,
                 detail: DesignCopy.Onboarding.thisMac,
                 route: .thisMac))
         }
-        if fleet.cliLinkState.status != .linked {
+        if !fleet.isCheckingCliLink, fleet.cliLinkState.status != .linked {
             specs.append(ServerGoToSpec(
                 id: "servers-install-cli",
                 title: DesignCopy.Onboarding.installCli,

@@ -2205,6 +2205,66 @@ final class FleetHarness {
         #expect(!fleet.localSshInclude.isEnabled && order.withLock { $0 } == ["on", "off"])
     }
 
+    /// Until this Mac's setup is read for the first time, however long that takes, nothing is said to
+    /// be off or missing: it is being checked, and nothing is offered.
+    @Test func thisMacsSetupIsSaidToBeCheckedUntilItIsRead() async throws {
+        let ssh = Setup(), cli = Setup()
+        ssh.state.withLock { $0.holdNext = true }
+        cli.state.withLock { $0.holdNext = true }
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: FakeEngine()), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            sshIncludeReader: { ssh.read() ? .installed(dataDirectory: "/d") : .absent(dataDirectory: "/d") },
+            cliLinkReader: {
+                LocalCliLinkState(status: cli.read() ? .linked : .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
+            })
+        let offers = { JumpToPalette.serverGoToSpecs(fleet: fleet).map(\.id).filter { $0.contains("ssh") || $0.contains("cli") } }
+        #expect(fleet.isCheckingLocalSsh && fleet.isCheckingCliLink && offers().isEmpty)
+        #expect(OnboardingCopy.checkingThisMac == "Checking this Mac…")
+        ssh.release.signal()
+        cli.release.signal()
+        await fleet.firstLocalSetupRead.value
+        #expect(!fleet.isCheckingLocalSsh && !fleet.isCheckingCliLink && offers().isEmpty)
+        #expect(fleet.localSshInclude.isEnabled && fleet.cliLinkState.status == .linked)
+    }
+
+    /// The quit waits for a change of this Mac's setup that is being made, and does not begin the
+    /// one asked for after it.
+    @Test func aQuitWaitsForAChangeOfThisMacsSetupUnderWay() async throws {
+        let removing = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let done = Mutex<[String]>([])
+        let absent = LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: true)
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: FakeEngine()), registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            sshIncludeInstaller: {
+                done.withLock { $0.append("ssh") }
+                return .installed(dataDirectory: "/d")
+            },
+            cliLinkReader: { absent },
+            cliLinkRemover: {
+                removing.signal()
+                release.wait()
+                done.withLock { $0.append("cli") }
+                return absent
+            })
+        fleet.removeCliLink()
+        try await waitUntil("the link is being removed") { removing.wait(timeout: .now()) == .success }
+        let next = fleet.enableLocalSsh()
+        let quit = Mutex(false)
+        let quitting = Task {
+            await QuitWork.leaveEngine(store: fleet.local, fleet: fleet)
+            quit.withLock { $0 = true }
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(!quit.withLock { $0 })
+        release.signal()
+        await quitting.value
+        #expect(done.withLock { $0 } == ["cli"])
+        _ = await next.value
+        #expect(done.withLock { $0 } == ["cli"])
+    }
+
     /// Of two reads that overlap, the one asked for last is what the state keeps, whichever ends last.
     @Test func aReadThatEndsLateNeverReplacesALaterOne() async throws {
         let ssh = Setup()

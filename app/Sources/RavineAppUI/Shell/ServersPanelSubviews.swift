@@ -5,6 +5,9 @@ import SwiftUI
 // MARK: - Formatting & shared onboarding helpers
 
 enum OnboardingCopy {
+    /// Said of a part of this Mac's setup that was not read yet.
+    static let checkingThisMac = CopyTemplate.fill(DesignCopy.Onboarding.checkingHost, ["target": "this Mac"])
+
     static func cliText(_ template: String, linkPath: String) -> String {
         template.replacingOccurrences(of: "/opt/homebrew/bin/ravine", with: linkPath)
     }
@@ -331,7 +334,9 @@ struct SshEnableSection: View {
     var body: some View {
         let include = fleet.localSshInclude
         VStack(alignment: .leading, spacing: 8) {
-            if include.isEnabled {
+            if fleet.isCheckingLocalSsh {
+                OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
+            } else if include.isEnabled {
                 if showsTurnOffWhenEnabled && !include.isSymlink {
                     OnboardingStateRow(tone: .ok, text: DesignCopy.Onboarding.sshEnabled) {
                         ActionButton(title: DesignCopy.Onboarding.sshTurnOff, role: .ghost, size: .compact) {
@@ -379,7 +384,7 @@ struct SshEnableSection: View {
                 OnboardingNoteBox(tone: .amber, text: setupError)
             }
 
-            if !include.isEnabled, let fallbackCommand {
+            if !include.isEnabled, !fleet.isCheckingLocalSsh, let fallbackCommand {
                 OnboardingDisclosure(title: DesignCopy.Onboarding.sshFallback, isOpen: $fallbackOpen) {
                     OnboardingCmdBox(command: fallbackCommand, wrap: true)
                 }
@@ -1623,6 +1628,8 @@ struct ThisMacView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeader(DesignCopy.Onboarding.cliTitle)
                         switch cli.status {
+                        case _ where fleet.isCheckingCliLink:
+                            OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
                         case .absent, .fileInWay:
                             let inWay = cli.status == .fileInWay
                             OnboardingStateRow(tone: inWay ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {

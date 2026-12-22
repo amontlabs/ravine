@@ -219,6 +219,10 @@ public final class FleetStore {
     public private(set) var localSshInclude: LocalSshIncludeState
     /// Where the `ravine` command symlink stands on this Mac's `PATH`.
     public private(set) var cliLinkState: LocalCliLinkState
+    /// Whether `localSshInclude` and `cliLinkState` were not read yet: what they hold says nothing of
+    /// this Mac until then.
+    public private(set) var isCheckingLocalSsh: Bool
+    public private(set) var isCheckingCliLink = true
     /// Last failure when reading or changing the local SSH include or CLI link state on this Mac,
     /// until a change succeeds.
     public private(set) var localSetupError: String?
@@ -264,7 +268,8 @@ public final class FleetStore {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
     /// Holds each add until `hosts.json` holds it, each removal until the host's SSH entries are
-    /// gone too, and when each host was last seen until it is written.
+    /// gone too, when each host was last seen until it is written, and each change of this Mac's SSH
+    /// include or CLI link until it is made.
     @ObservationIgnored private let hostChanges = DispatchGroup()
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
     /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
@@ -428,6 +433,8 @@ public final class FleetStore {
         }
         self.sshIncludeReaderOp = sshReaderOp
 
+        // With no data directory there is no include to read.
+        self.isCheckingLocalSsh = sshIncludeReader != nil || dataDirectory != nil
         self.localSshInclude = sshIncludeReader == nil && dataDirectory == nil
             ? .installed(dataDirectory: fallbackData) : .absent(dataDirectory: fallbackData)
 
@@ -1257,16 +1264,27 @@ public final class FleetStore {
         }
     }
 
+    /// `path` was read or changed: it says how this Mac stands.
+    private func noteChecked(_ path: PartialKeyPath<FleetStore>) {
+        if path == \FleetStore.localSshInclude, isCheckingLocalSsh { isCheckingLocalSsh = false }
+        if path == \FleetStore.cliLinkState, isCheckingCliLink { isCheckingCliLink = false }
+    }
+
     /// Changes a part of this Mac's setup off the main actor, after the changes asked for before
-    /// it. The task ends once the state shows how it went, and gives that state.
+    /// it. The task ends once the state shows how it went, and gives that state. The quit waits for
+    /// one under way, and begins none.
     private func changeLocalSetup<T: Sendable>(
         _ change: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) -> Task<T, Never> {
         let before = lastLocalSetupChange
         let task = Task {
             await before?.value
+            guard !remoteHostsStopped else { return self[keyPath: path] }
+            hostChanges.enter()
             let outcome = await Self.runBlockingIO(change)
+            hostChanges.leave()
             localSetupChanges += 1
+            noteChecked(path)
             switch outcome {
             case .success(let next):
                 self[keyPath: path] = next
@@ -1298,6 +1316,7 @@ public final class FleetStore {
         } while changes != localSetupChanges
         guard number > localSetupReadShown[path, default: 0] else { return }
         localSetupReadShown[path] = number
+        noteChecked(path)
         switch found {
         case .success(let next):
             self[keyPath: path] = next
@@ -1414,7 +1433,8 @@ public final class FleetStore {
     }
 
     /// Stops following the remote hosts and ends their relays, then waits for the adds and removals
-    /// already asked for to end and for when each host was last seen to be written. Another process can hold the lock of `hosts.json` for as long as it
+    /// already asked for to end, for when each host was last seen to be written, and for a change of
+    /// this Mac's setup under way. Another process can hold the lock of `hosts.json` for as long as it
     /// likes, so the caller bounds the wait. This Mac's store is left to its owner, which
     /// stops it with its own engine.
     public func stopRemoteHosts() async {
