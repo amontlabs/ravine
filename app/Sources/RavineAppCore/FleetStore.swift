@@ -612,7 +612,11 @@ public final class FleetStore {
         hostChanges.enter()
         defer { hostChanges.leave() }
         if let registry {
-            _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+            do throws(HostRegistryError) {
+                _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+            } catch .unknown {
+                // `ravine` took it out of the file while the app followed it.
+            }
         }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
         registryError = nil

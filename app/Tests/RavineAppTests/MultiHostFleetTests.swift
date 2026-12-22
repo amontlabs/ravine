@@ -523,6 +523,17 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A host `ravine server remove` took out of `hosts.json` while the app runs is removed from the
+    /// app as any other.
+    @Test func aHostTheCommandRemovedCanStillBeRemovedFromTheApp() async throws {
+        let h = try FleetHarness()
+        try h.registry.remove(name: "devbox")
+        try await h.fleet.removeHost("devbox")
+        #expect(h.fleet.hosts == [.local] && h.transport("devbox")?.shutDownCount == 1)
+        await #expect(throws: HostRegistryError.unknown("devbox")) { try await h.fleet.removeHost("devbox") }
+        await h.cleanUp()
+    }
+
     /// Quitting ends the relays, then waits for the add and the removal already asked for: both
     /// reach `hosts.json`, and the server added then is not followed.
     @Test func stoppingTheRemoteHostsWaitsForChangesOfHostsJsonAndFollowsNoNewHost() async throws {
