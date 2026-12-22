@@ -460,41 +460,47 @@ swift_tests() {
         "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing "$@"
       }
 
+      # plan_e2e_shards IDS: fills the caller's shard_exps and shard_pats from newline-delimited
+      # RavineE2ETests IDs. Fails when the target is to run unsharded.
+      plan_e2e_shards() {
+        local e2e_shards e2e_spec s_exp s_pat
+        [ "$cpus" -ge 6 ] && e2e_shards=4 || e2e_shards=2
+        if ! e2e_spec=$(printf '%s\n' "$1" | swift_test_shard_filters RavineE2ETests "$e2e_shards" 2>/dev/null); then
+          echo "swift test: note: RavineE2ETests sharding unavailable; running unsharded" >&2
+          return 1
+        fi
+        while IFS=$'\t' read -r s_exp s_pat; do
+          if [ -n "$s_exp" ] && [ -n "$s_pat" ]; then
+            shard_exps+=("$s_exp")
+            shard_pats+=("$s_pat")
+          fi
+        done <<< "$e2e_spec"
+        [ "${#shard_exps[@]}" -ge 2 ] || return 1
+        e2e_sharded=1
+        e2e_expected_total=0
+        for s_exp in "${shard_exps[@]}"; do
+          e2e_expected_total=$((e2e_expected_total + s_exp))
+        done
+      }
+
       launch_per_target_job() {
         local tgt=$1 bundle="$bin_dir/$1.xctest" exe="$bin_dir/$1.xctest/Contents/MacOS/$1"
-        local e2e_shards e2e_ids e2e_spec shard_exps=() shard_pats=() s_exp s_pat shard_n s run_xc xc_cf xc_log
+        local e2e_ids shard_exps=() shard_pats=() shard_n s run_xc xc_cf xc_log
         if [ "$tgt" = "RavineE2ETests" ]; then
-          [ "$cpus" -ge 6 ] && e2e_shards=4 || e2e_shards=2
-          if e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) \
-            && [ -n "$e2e_ids" ] \
-            && e2e_spec=$(printf '%s\n' "$e2e_ids" | swift_test_shard_filters "$tgt" "$e2e_shards" 2>/dev/null); then
-            while IFS=$'\t' read -r s_exp s_pat; do
-              if [ -n "$s_exp" ] && [ -n "$s_pat" ]; then
-                shard_exps+=("$s_exp")
-                shard_pats+=("$s_pat")
-              fi
-            done <<< "$e2e_spec"
+          e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) || e2e_ids=""
+          if plan_e2e_shards "$e2e_ids"; then
             shard_n=${#shard_exps[@]}
-            if [ "$shard_n" -ge 2 ]; then
-              e2e_sharded=1
-              e2e_expected_total=0
-              s=0
-              while [ "$s" -lt "$shard_n" ]; do
-                s_exp=${shard_exps[$s]}
-                s_pat=${shard_pats[$s]}
-                e2e_expected_total=$((e2e_expected_total + s_exp))
-                run_xc=0; xc_cf=""; xc_log=""
-                if [ "$s" -eq $((shard_n - 1)) ]; then
-                  run_xc=1; xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
-                fi
-                start_swift_bg "$tgt[$((s + 1))/$shard_n]" "$s_exp" "swift-testing" 1 "$xc_cf" "$xc_log" \
-                  run_bundle_with_optional_xc "$run_xc" "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe" --filter "$s_pat"
-                s=$((s + 1))
-              done
-              return 0
-            fi
-          else
-            echo "swift test: note: $tgt sharding unavailable; running unsharded" >&2
+            s=0
+            while [ "$s" -lt "$shard_n" ]; do
+              run_xc=0; xc_cf=""; xc_log=""
+              if [ "$s" -eq $((shard_n - 1)) ]; then
+                run_xc=1; xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
+              fi
+              start_swift_bg "$tgt[$((s + 1))/$shard_n]" "${shard_exps[$s]}" "swift-testing" 1 "$xc_cf" "$xc_log" \
+                run_bundle_with_optional_xc "$run_xc" "$bundle" "$swift_test_dir/$job_seq.xc.json" "$xc_cf" "$xc_log" "$exe" --filter "${shard_pats[$s]}"
+              s=$((s + 1))
+            done
+            return 0
           fi
         fi
         xc_cf="$swift_test_dir/$job_seq.xc.count"; xc_log="$swift_test_dir/$job_seq.xc.log"
@@ -509,37 +515,19 @@ swift_tests() {
       }
 
       launch_unified_target_job() {
-        local tgt=$1 tgt_cnt=0 _line e2e_shards e2e_spec shard_exps=() shard_pats=() s_exp s_pat shard_n s escaped_tgt
+        local tgt=$1 tgt_cnt=0 _line shard_exps=() shard_pats=() shard_n s escaped_tgt
         while IFS= read -r _line || [ -n "$_line" ]; do
           [ -n "$_line" ] && tgt_cnt=$((tgt_cnt + 1))
         done < "$swift_test_dir/ids.$tgt"
-        if [ "$tgt" = "RavineE2ETests" ]; then
-          [ "$cpus" -ge 6 ] && e2e_shards=4 || e2e_shards=2
-          if e2e_spec=$(swift_test_shard_filters "$tgt" "$e2e_shards" < "$swift_test_dir/ids.$tgt" 2>/dev/null); then
-            while IFS=$'\t' read -r s_exp s_pat; do
-              if [ -n "$s_exp" ] && [ -n "$s_pat" ]; then
-                shard_exps+=("$s_exp")
-                shard_pats+=("$s_pat")
-              fi
-            done <<< "$e2e_spec"
-            shard_n=${#shard_exps[@]}
-            if [ "$shard_n" -ge 2 ]; then
-              e2e_sharded=1
-              e2e_expected_total=0
-              s=0
-              while [ "$s" -lt "$shard_n" ]; do
-                s_exp=${shard_exps[$s]}
-                s_pat=${shard_pats[$s]}
-                e2e_expected_total=$((e2e_expected_total + s_exp))
-                start_swift_bg "$tgt[$((s + 1))/$shard_n]" "$s_exp" "swift-testing" 1 "" "" \
-                  "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "$s_pat"
-                s=$((s + 1))
-              done
-              return 0
-            fi
-          else
-            echo "swift test: note: $tgt sharding unavailable; running unsharded" >&2
-          fi
+        if [ "$tgt" = "RavineE2ETests" ] && plan_e2e_shards "$(cat "$swift_test_dir/ids.$tgt")"; then
+          shard_n=${#shard_exps[@]}
+          s=0
+          while [ "$s" -lt "$shard_n" ]; do
+            start_swift_bg "$tgt[$((s + 1))/$shard_n]" "${shard_exps[$s]}" "swift-testing" 1 "" "" \
+              "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "${shard_pats[$s]}"
+            s=$((s + 1))
+          done
+          return 0
         fi
         escaped_tgt=$(swift_regex_escape "$tgt")
         start_swift_bg "$tgt" "$tgt_cnt" "swift-testing" 0 "" "" \
@@ -644,24 +632,25 @@ swift_tests() {
         job_xc_logs=()
       }
 
-      if [ "$layout" = "per-target" ]; then
+      # run_swift_waves LAUNCH_TARGET [LAUNCH_LAST]: runs every target through LAUNCH_TARGET, then
+      # LAUNCH_LAST beside them. On low-core hosts RavineAppTests first runs alone and fails fast.
+      run_swift_waves() {
+        local launch_target=$1 launch_last=${2:-} tgt
         if [ "$two_wave" -eq 1 ]; then
-          # Wave 1 (uncontended on low-core hosts): run RavineAppTests alone first and fail fast.
-          launch_per_target_job "RavineAppTests"
+          "$launch_target" "RavineAppTests"
           wait_swift_wave
           [ "$status" -eq 0 ] || exit "$status"
-          # Wave 2: remaining targets + sharded E2E concurrently.
-          for tgt in "${targets[@]}"; do
-            if [ "$tgt" = "RavineAppTests" ]; then continue; fi
-            launch_per_target_job "$tgt"
-          done
-          wait_swift_wave
-        else
-          for tgt in "${targets[@]}"; do
-            launch_per_target_job "$tgt"
-          done
-          wait_swift_wave
         fi
+        for tgt in "${targets[@]}"; do
+          if [ "$two_wave" -eq 1 ] && [ "$tgt" = "RavineAppTests" ]; then continue; fi
+          "$launch_target" "$tgt"
+        done
+        [ -z "$launch_last" ] || "$launch_last"
+        wait_swift_wave
+      }
+
+      if [ "$layout" = "per-target" ]; then
+        run_swift_waves launch_per_target_job
       else
         # Layout B: unified `<PkgName>PackageTests.xctest` bundle.
         list_err="$swift_test_dir/list.err"
@@ -681,27 +670,8 @@ swift_tests() {
           echo "swift test: unified bundle $unified_exe discovered zero tests" >&2
           exit 1
         fi
-
-        if [ "$two_wave" -eq 1 ]; then
-          # Wave 1 (uncontended on low-core hosts): run RavineAppTests alone first and fail fast.
-          launch_unified_target_job "RavineAppTests"
-          wait_swift_wave
-          [ "$status" -eq 0 ] || exit "$status"
-          # Wave 2: remaining targets + sharded E2E + unified XCTest concurrently.
-          for tgt in "${targets[@]}"; do
-            if [ "$tgt" = "RavineAppTests" ]; then continue; fi
-            launch_unified_target_job "$tgt"
-          done
-          launch_unified_xctest_job
-          wait_swift_wave
-        else
-          # Run XCTest discovery + execution once on the unified bundle concurrently with Swift Testing.
-          for tgt in "${targets[@]}"; do
-            launch_unified_target_job "$tgt"
-          done
-          launch_unified_xctest_job
-          wait_swift_wave
-        fi
+        # XCTest discovery and execution run once, on the unified bundle.
+        run_swift_waves launch_unified_target_job launch_unified_xctest_job
       fi
       if [ "$status" -eq 0 ] && [ "$e2e_sharded" -eq 1 ] && [ "$e2e_ran_total" -ne "$e2e_expected_total" ]; then
         echo "swift test shard total mismatch (RavineE2ETests): ran $e2e_ran_total tests, discovered $e2e_expected_total" >&2
