@@ -102,4 +102,17 @@ import Testing
         let cut: [ReceiptCut.Segment] = [.init(computer: 1, afterSeq: 8, throughSeq: 12)]
         #expect(Self.headers(cut, checkpoints: [1: [9: 4, 12: 6]], forkedAt: [1: 2]).map(\.spanDetail) == ["after #4 → #6"])
     }
+
+    // MARK: Hosts
+
+    /// A connection refused before its host is known has only an address: it is named by it.
+    @Test func aConnectionWithoutAHostIsNamedByItsAddress() {
+        let entries = NetworkHostTally.of([
+            Self.line(1, ["id": 1, "host": "", "address": "10.0.0.5:22", "way": "refused", "why": "destination-is-a-private-address", "denied": true]),
+        ])
+        #expect(entries.map(\.host) == ["10.0.0.5:22"])
+        #expect(entries.first?.refused == 1)
+        let line = PresentedRecordLine(Self.line(1, ["id": 1, "host": "", "address": "10.0.0.5:22", "way": "refused", "why": "no-route", "denied": true]))
+        #expect(WorkbenchRecordFormatter.plainText(line).contains("10.0.0.5:22"))
+    }
 }

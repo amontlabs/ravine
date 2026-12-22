@@ -171,7 +171,7 @@ enum NetworkHostTally {
         var endedIds: [String: Set<UInt64>] = [:]
         var endedNoId: [String: Int] = [:]
         for line in lines where line.kind == .hostReached && line.is == .fact {
-            guard let host = line.fields["host"]?.stringValue else { continue }
+            guard let host = line.reachedHost else { continue }
             var entry = byHost[host] ?? Entry(host: host)
             if line.fields["denied"]?.boolValue == true {
                 entry.refused += 1

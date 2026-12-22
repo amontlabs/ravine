@@ -262,7 +262,7 @@ enum WorkbenchFormat {
         let f = line.fields
         switch line.kind {
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
+            let host = line.reachedHost ?? ""
             let denied = f["denied"]?.boolValue == true
             return host.isEmpty ? nil : "h|\(host)|\(denied)"
         case .toolCall:
@@ -295,6 +295,13 @@ private extension JSONValue {
 extension RecordLine {
     /// The line among those of every computer: a number counts within one record.
     var lineID: RecordLineID { RecordLineID(scope: computer, seq: seq) }
+
+    /// The host a `host_reached` line is about, or its address when the connection was refused before
+    /// it named one.
+    var reachedHost: String? {
+        let named = [fields["host"], fields["address"]].compactMap { $0?.stringValue }
+        return named.first { !$0.isEmpty } ?? named.first
+    }
 }
 
 extension RavineStore {

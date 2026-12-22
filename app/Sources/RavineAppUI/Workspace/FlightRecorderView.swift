@@ -404,7 +404,7 @@ enum WorkbenchRecordFormatter {
             let path = f["path"]?.stringValue ?? ""
             return "\(op) \(old.map { "\($0) " } ?? "")\(path)"
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
+            let host = line.reachedHost ?? ""
             let denied = f["denied"]?.boolValue == true
             return "\(host) \(denied ? "refused" : "reached")"
         // Lines of these kinds read as the record holds them, by their fields.
@@ -533,7 +533,7 @@ enum WorkbenchRecordFormatter {
                 append(path, font: mono, color: ink)
             }
         case .hostReached:
-            let host = f["host"]?.stringValue ?? ""
+            let host = line.reachedHost ?? ""
             let denied = f["denied"]?.boolValue == true
             append(host, font: mono, color: ink)
             if denied {
@@ -541,6 +541,8 @@ enum WorkbenchRecordFormatter {
                 append("refused", font: sansMedium, color: carmine)
                 if let rule = f["rule"]?.stringValue, !rule.isEmpty {
                     append(" · \(rule)", font: sans, color: ink3)
+                } else if let why = f["why"]?.stringValue, !why.isEmpty {
+                    append(" · \(RecordLineWords.plain(why))", font: sans, color: ink3)
                 }
             } else {
                 append(" reached", font: sans, color: ink3)
@@ -609,12 +611,13 @@ enum WorkbenchRecordFormatter {
             return items
         case .hostReached:
             var items: [InspectorField] = []
-            if let host = f["host"]?.stringValue { items.append(InspectorField(key: "host", value: host)) }
+            if let host = line.reachedHost { items.append(InspectorField(key: "host", value: host)) }
             if let way = f["way"]?.stringValue { items.append(InspectorField(key: "way", value: way)) }
             if let out = f["bytes_out"]?.uint64Value { items.append(InspectorField(key: "↑ out", value: WorkbenchFormat.bytes(out))) }
             if let inc = f["bytes_in"]?.uint64Value { items.append(InspectorField(key: "↓ in", value: WorkbenchFormat.bytes(inc))) }
             if f["denied"]?.boolValue == true {
-                let rule = f["rule"]?.stringValue ?? ""
+                let named = f["rule"]?.stringValue ?? ""
+                let rule = named.isEmpty ? RecordLineWords.plain(f["why"]?.stringValue ?? "") : named
                 items.append(InspectorField(key: "refused", value: rule.isEmpty ? "yes" : "yes · \(rule)", isAlert: true))
             }
             return items
@@ -1983,7 +1986,7 @@ private struct RecordInspector: View {
     private func jumpButtons(item: RecorderModel.DisplayRow, foldKey: String?, foldCount: Int?) -> some View {
         let line = item.line
         let diffPath = line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
-        let netHost = line.kind == .hostReached ? line.fields["host"]?.stringValue : nil
+        let netHost = line.kind == .hostReached ? line.reachedHost : nil
         let isCall = line.is == .fact && (line.kind == .modelCall || line.kind == .toolCall)
         let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)
 

@@ -587,7 +587,7 @@ final class WorkspaceLensCountCache {
                     paths.insert(path)
                 }
             case .hostReached:
-                if let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                if let host = line.reachedHost {
                     hosts.insert(host)
                 }
             case .modelCall, .toolCall:
