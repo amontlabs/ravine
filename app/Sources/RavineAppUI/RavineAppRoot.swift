@@ -391,28 +391,24 @@ public struct RavineAppScenes: Scene {
         MenuBarExtra {
             MenuBarDeck(store: store, fleet: fleet, shell: shell)
         } label: {
-            MenuBarLabel(store: store, fleet: fleet, icon: appDelegate.menuBarIcon)
+            MenuBarLabel(fleet: fleet, icon: appDelegate.menuBarIcon)
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-/// The menu bar item: the mark, and the count of browser links that wait for the owner while
-/// one waits.
+/// The menu bar item: the mark, and the count of held requests that wait for the owner on every
+/// server while one waits.
 private struct MenuBarLabel: View {
-    let store: RavineStore
-    var fleet: FleetStore? = nil
+    let fleet: FleetStore
     let icon: NSImage
 
     private var previewKeeps: [PreviewKeep] {
-        if let fleet {
-            return fleet.hosts.map { PreviewKeep(host: $0, projection: fleet.store(for: $0)?.projection) }
-        }
-        return [PreviewKeep(host: .local, projection: store.projection)]
+        fleet.hosts.map { PreviewKeep(host: $0, projection: fleet.store(for: $0)?.projection) }
     }
 
     var body: some View {
-        let waiting = fleet?.pendingAsks.count ?? store.fleetSummary.totalWaitingLinks
+        let waiting = fleet.pendingAsks.count
         HStack(spacing: 4) {
             Image(nsImage: icon)
             if waiting > 0 {
@@ -422,11 +418,7 @@ private struct MenuBarLabel: View {
         .accessibilityLabel(waiting > 0 ? "Ravine, \(waiting) waiting" : "Ravine")
         // The menu bar item lives as long as the app: previews follow every host's state from here.
         .onChange(of: previewKeeps, initial: true) {
-            if let fleet {
-                PreviewWindows.shared.sync(fleet: fleet)
-            } else {
-                PreviewWindows.shared.sync(stores: [store])
-            }
+            PreviewWindows.shared.sync(fleet: fleet)
         }
     }
 }

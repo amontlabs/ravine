@@ -51,10 +51,7 @@ final class PreviewWindows {
     /// proxy is gone closes; one still open loads only the forwards open now; the web data of
     /// every computer no host in `fleet` still holds is removed.
     func sync(fleet: FleetStore) {
-        sync(stores: fleet.hosts.compactMap { fleet.store(for: $0) })
-    }
-
-    func sync(stores: [RavineStore]) {
+        let stores = fleet.hosts.compactMap { fleet.store(for: $0) }
         let byStore = Dictionary(uniqueKeysWithValues: stores.map { (ObjectIdentifier($0), $0) })
         for (key, controller) in open {
             guard let store = byStore[key.storeId], let p = store.projection else {
