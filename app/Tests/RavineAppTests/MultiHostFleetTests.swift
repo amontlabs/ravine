@@ -2314,9 +2314,14 @@ final class FleetHarness {
         let offers = { JumpToPalette.serverGoToSpecs(fleet: fleet).map(\.id).filter { $0.contains("ssh") || $0.contains("cli") } }
         #expect(fleet.isCheckingLocalSsh && fleet.isCheckingCliLink && offers().isEmpty)
         #expect(OnboardingCopy.checkingThisMac == "Checking this Mac…")
+        func config() -> String {
+            fleet.sshDetails(FleetComputerRef(host: .local, computer: 1), computerName: "api", sshInfo: nil).configText
+        }
+        #expect(config() == "checking this Mac…")
         ssh.release.signal()
         cli.release.signal()
         await fleet.firstLocalSetupRead.value
+        #expect(config() == "installed in ~/.ssh/config")
         #expect(!fleet.isCheckingLocalSsh && !fleet.isCheckingCliLink && offers().isEmpty)
         #expect(fleet.localSshInclude.isEnabled && fleet.cliLinkState.status == .linked)
     }

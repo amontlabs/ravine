@@ -1629,7 +1629,8 @@ public final class FleetStore {
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.
     public func sshDetails(_ ref: FleetComputerRef, computerName: String, sshInfo: SshInfo?) -> FleetSshDetails {
         let bareAlias = sshInfo?.sshAlias ?? computerName, installed = localSshInclude.isEnabled
-        let configText: String = if installed { "installed in ~/.ssh/config" }
+        let configText: String = if isCheckingLocalSsh { "checking this Mac…" }
+        else if installed { "installed in ~/.ssh/config" }
         else if let err = localSshInclude.error {
             switch err {
             case "not_regular", "symlink": "~/.ssh/config is a symlink"
