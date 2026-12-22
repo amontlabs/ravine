@@ -131,7 +131,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .clients_catch_up = .{ .kind = .liveness, .says = "A connected client that keeps reading holds the engine's last event within `bounds.follow_reads` reads." },
     .narrowing_not_rolled_back = .{ .kind = .safety, .says = "A computer's mode widens, a host is allowed or a secret attached only when its driver applied that change: a narrowing in force is never undone by anything else." },
     .stale_answer_ignored = .{ .kind = .safety, .says = "A link asked for or an exit told by a helper of another generation than the computer's current one changes nothing." },
-    .ask_lines_follow_the_helper = .{ .kind = .safety, .says = "A request the current helper of a computer that listens holds opens one line of its ask, or joins the open line of its fingerprint; a yes spent closes the line of its number; a hold that ends at Ravine's limit, by its program or by a stop leaves its held line not answered; each change takes the computer's next ask revision, and nothing else changes." },
+    .ask_lines_follow_the_helper = .{ .kind = .safety, .says = "A request the current helper of a computer that listens holds opens one line of its ask, or joins the open line of its fingerprint, which until it is answered shows the rule and tool that hold it now; a yes spent closes the line of its number; a hold that ends at Ravine's limit, by its program or by a stop leaves its held line not answered; each change takes the computer's next ask revision, and nothing else changes." },
     .dead_helper_never_shown_alive = .{ .kind = .safety, .says = "Once the current helper of a computer is seen gone, the computer is stopped at once, or, held by an operation, once that operation ends: never running, paused or not observed." },
     .delete_converges = .{ .kind = .safety, .says = "A deletion asks every computer that may hold the secret to wipe it; while it is under way the secret is attached nowhere and held only where it wipes it; and it ends done only with no holder and no attachment of it left." },
     .restore_swaps_only_after_its_save = .{ .kind = .safety, .says = "A restore's swap is asked of a driver only once its save is taken." },
@@ -4693,16 +4693,26 @@ fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
                     m.times.items[at].last_ns = now;
                     const more = h.copies > l.copies;
                     if (more) l.copies = h.copies;
-                    switch (l.status) {
-                        .not_answered => {
-                            l.status = .held;
-                            if (m.times.items[at].shown) m.tell(.{ .ask_line = l.* });
-                            return;
-                        },
-                        .held, .answered => {},
+                    const unanswered = switch (l.status) {
+                        .held, .not_answered => true,
+                        .answered => false,
+                    };
+                    const other = unanswered and !(l.rule.eql(&h.rule) and l.tool.eql(&h.tool));
+                    if (other) {
+                        l.rule = h.rule;
+                        l.tool = h.tool;
+                        l.rule_version = @max(l.rule_version, h.rule_version);
                     }
-                    // More copies are told on the revision the ask has.
-                    if (more and m.times.items[at].shown) m.tell(.{ .ask_line = l.* });
+                    const held_again = switch (l.status) {
+                        .not_answered => true,
+                        .held, .answered => false,
+                    };
+                    if (held_again) l.status = .held;
+                    // What it is answered on changed: a new revision. A copy held, or one more, is
+                    // told on the revision the ask has.
+                    if (other) {
+                        m.told_line(at);
+                    } else if ((held_again or more) and m.times.items[at].shown) m.tell(.{ .ask_line = l.* });
                     return;
                 },
                 .stale => m.close(at),
