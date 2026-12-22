@@ -341,6 +341,20 @@ const Known = struct {
         self.dropFile(fi);
     }
 
+    /// Forgets each file that has some of its blocks listed in one of the blocks of `r`.
+    fn forgetListed(self: *Known, r: ext4.Range) void {
+        var from = r.start;
+        for (0..self.runs.len) |_| {
+            var i = self.floor(from) orelse 0;
+            if (i < self.count and self.runs[self.order[i]].start < from) i += 1;
+            if (i == self.count) return;
+            const run = self.runs[self.order[i]];
+            if (run.start >= r.start +| r.len) return;
+            from = run.start + 1;
+            if (run.lists) self.forget(self.files[run.file].ino);
+        }
+    }
+
     /// Forgets one run, and its file when it was its last.
     fn dropRun(self: *Known, ri: u32) void {
         self.removeOrder(ri);
@@ -973,6 +987,7 @@ pub const Observer = struct {
         while (it.next()) |e| {
             if (within(range, e.key_ptr.*)) e.value_ptr.at.crossed = true;
         }
+        self.owners.forgetListed(range);
         for (self.jruns) |r| {
             if (!overlap(range, r.pblk, r.len)) continue;
             switch (self.following) {
@@ -4951,28 +4966,34 @@ test "a table of blocks known by the log that is full is one gap, and the log is
 }
 
 test "the block that lists a file's, written outside the journal, is a gap, and no block is the file's then" {
-    const r = try Rig.init(64, true);
-    defer r.deinit();
-    var obs = try r.observer(.{});
-    defer obs.deinit();
-    const runs = [_]image.Run{ .{ .start = 50, .len = 1 }, .{ .start = 52, .len = 1 }, .{ .start = 54, .len = 2 }, .{ .start = 57, .len = 1 }, .{ .start = 59, .len = 1 } };
-    image.writeInodeTree(r.logical, 11, 0x81A4, 6 * block_size, 1, 40, &runs, 3);
-    try image.addEntry(r.logical, image.root_block, 11, "big", 1);
-    var j: image.Journal = .{};
-    const blocks = [_]u64{ image.inodeBlock(11), 40, image.root_block };
-    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
-    r.feed(&obs, &.{});
-    try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
-    r.feed(&obs, &.{});
-    const data: Block = @splat(1);
-    r.write(&obs, 59, &data);
-    try testing.expectEqual(@as(usize, 1), r.facts(.write));
-    // Root writes a list of its own there: which blocks are the file's is not known any more.
-    r.disk[40 * block_size + 12 + 8] ^= 1;
-    r.land(&obs, 40);
-    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
-    r.write(&obs, 59, &data);
-    try testing.expectEqual(@as(usize, 1), r.facts(.write));
+    for ([_]bool{ true, false }) |whole| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        const runs = [_]image.Run{ .{ .start = 50, .len = 1 }, .{ .start = 52, .len = 1 }, .{ .start = 54, .len = 2 }, .{ .start = 57, .len = 1 }, .{ .start = 59, .len = 1 } };
+        image.writeInodeTree(r.logical, 11, 0x81A4, 6 * block_size, 1, 40, &runs, 3);
+        try image.addEntry(r.logical, image.root_block, 11, "big", 1);
+        var j: image.Journal = .{};
+        const blocks = [_]u64{ image.inodeBlock(11), 40, image.root_block };
+        try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        const data: Block = @splat(1);
+        r.write(&obs, 59, &data);
+        try testing.expectEqual(@as(usize, 1), r.facts(.write));
+        // Root writes a list of its own there: which blocks are the file's is not known any more.
+        r.disk[40 * block_size + 12 + 8] ^= 1;
+        if (whole) r.land(&obs, 40) else {
+            // Its first sector alone.
+            r.seen[40 * block_size ..][0..block_size].* = r.disk[40 * block_size ..][0..block_size].*;
+            obs.written(40, r.seen[40 * block_size ..][0..512]);
+        }
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(if (whole) .metadata_outside_journal else .partial_block));
+        r.write(&obs, 59, &data);
+        try testing.expectEqual(@as(usize, 1), r.facts(.write));
+    }
 }
 
 test "a kernel's write over what root wrote in a block's place is said" {
