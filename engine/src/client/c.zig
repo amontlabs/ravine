@@ -2499,7 +2499,7 @@ const InstallProgressBridge = struct {
 /// Wire string for server setup outcomes (`unreachable_host` -> `"unreachable"`, others `@tagName`).
 fn serverOutcomeStr(o: anytype) []const u8 {
     const tag = @tagName(o);
-    // The answer has no word for an install not known to have ended: its detail says so.
+    // The answer has no word for an install not known to have ended: its reason says so.
     if (std.mem.eql(u8, tag, "unfinished")) return "failed";
     return if (std.mem.eql(u8, tag, "unreachable_host")) "unreachable" else tag;
 }
@@ -2566,6 +2566,8 @@ pub export fn ravine_server_check(ssh_target: RavineStr, remote_data_dir: Ravine
         .service_active = res.service_active,
         .lib_dir_exists = res.lib_dir_exists,
         .root_command = res.root_command,
+        .tells_running_engine = res.tells_running_engine,
+        .relation = if (res.relation) |relation| @tagName(relation) else null,
         .install_paths = .{
             .lib_dir = res.install_paths.lib_dir,
             .bin_link = res.install_paths.bin_link,
@@ -2598,6 +2600,8 @@ pub export fn ravine_server_install(ssh_target: RavineStr, remote_data_dir: Ravi
         .ssh_target = target,
         .remote_data_dir = if (raw_data.len > 0) raw_data else null,
         .version = if (raw_ver.len > 0) raw_ver else build_info.version,
+        .local_protocol = api.version,
+        .min_protocol = minProtocolVersion(),
         .bundle_dir = bundle,
         .ssh_path = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path,
         .progress_fn = progress_fn,
@@ -2613,6 +2617,8 @@ pub export fn ravine_server_install(ssh_target: RavineStr, remote_data_dir: Ravi
         .failed_file = res.failed_file,
         .journal_command = res.journal_command,
         .detail = res.detail,
+        .reason = if (res.reason) |reason| @tagName(reason) else null,
+        .found_version = res.found_version,
     });
 }
 

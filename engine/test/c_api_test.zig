@@ -4390,8 +4390,8 @@ test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work w
 fn makeServerFakeBundle(root: [:0]const u8, buf: *sys.PathBuf) ![:0]const u8 {
     const bundle = try sys.pathZ(buf, "{s}/server-bundle", .{root});
     try sys.mkdirPrivate(bundle);
-    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
-    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
+    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\nif [ \"$1\" != --version ]; then exec ask-engine; fi\necho 'ravine 0.2.0, protocol 9'\n");
+    try sys.writeFileAtomic(bundle, "ravine-engine", "\x7fELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
     try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_RAVINE_HELPER_BINARY_PAYLOAD_ABCDEFGHIJ");
     try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_SHARED_OBJECT_PAYLOAD_KLMNOPQRST");
     try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_BINARY_PAYLOAD_UVWXYZ0123456789");
@@ -4760,8 +4760,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     }
 
     // 3. Install with progress callback succeeds, then uninstall leaves kept_data_dir untouched.
-    var sc_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n", &sc_path_buf);
+    try io.server_setup.writeFakeSystemd(fake_bin, root);
     // A Mac has none, and nothing holds a lock here.
     var fl_path_buf: sys.PathBuf = undefined;
     _ = try writeExecutableFile(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n", &fl_path_buf);
@@ -4817,8 +4816,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     var tamper_bin_buf: sys.PathBuf = undefined;
     const tamper_bin = try sys.pathZ(&tamper_bin_buf, "{s}/tamper-bin", .{root});
     try sys.mkdirPrivate(tamper_bin);
-    var tamper_sc_buf: sys.PathBuf = undefined;
-    _ = try writeExecutableFile(tamper_bin, "systemctl", "#!/bin/sh\nexit 0\n", &tamper_sc_buf);
+    try io.server_setup.writeFakeSystemd(tamper_bin, root);
     var tamper_tar_buf: sys.PathBuf = undefined;
     _ = try writeExecutableFile(tamper_bin, "tar",
         \\#!/bin/sh
@@ -4844,6 +4842,34 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         defer _ = ravine.ravine_buf_free(&out);
         try expectHolds(bufText(&out), "\"outcome\":\"hash_mismatch\"");
         try expectHolds(bufText(&out), "\"failed_file\":\"ravine-helper\"");
+    }
+
+    // An install that does not do what it is asked names its reason.
+    for ([_]struct { seen: []const u8, reason: ?[]const u8, found: ?[]const u8 = null }{
+        .{ .seen = "yes|yes|ravine 9.9.9, protocol 9|", .reason = "newer_installed", .found = "9.9.9" },
+        .{ .seen = "yes|no||ravine 0.1.0, protocol 9", .reason = "engine_unknown" },
+        .{ .seen = "yes|yes|ravine 0.2.0, protocol 9|", .reason = null },
+    }) |row| {
+        var body_buf: [512]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "printf 'DATA=/d\\nRAVINE_AT /home/me/.local/bin/ravine\\nRAVINE_SEEN {s}\\nRAVINE_READY\\n'\ncat >/dev/null", .{row.seen});
+        var seen_buf: sys.PathBuf = undefined;
+        const seen_ssh = try io.remote.writeFakeSsh(root, "ssh-seen", body, &seen_buf);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_install(str("me@gpu-box"), no_str, str("0.2.0"), str(bundle), str(seen_ssh), null, null, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (row.reason) |reason| {
+            try testing.expectEqualStrings("failed", obj.get("outcome").?.string);
+            try testing.expectEqualStrings(reason, obj.get("reason").?.string);
+            try testing.expect(obj.get("detail").?.string.len > 0);
+        } else {
+            try testing.expectEqualStrings("ok", obj.get("outcome").?.string);
+            try testing.expect(obj.get("reason").? == .null);
+            try testing.expectEqualStrings("/home/me/.local/bin/ravine", obj.get("remote_ravine_path").?.string);
+        }
+        if (row.found) |found| try testing.expectEqualStrings(found, obj.get("found_version").?.string) else try testing.expect(obj.get("found_version").? == .null);
     }
     try expectNoLooseBuffers();
 }

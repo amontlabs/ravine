@@ -324,6 +324,12 @@ pub const InstallOptions = struct {
     remote_data_dir: ?[]const u8 = null,
     version: []const u8,
     bundle_dir: []const u8,
+    /// The wire protocols this machine speaks: they and `version` judge what the server has.
+    local_protocol: u16,
+    min_protocol: u16 = 8,
+    /// Whether the files are put there again when the server runs this release already: a build from
+    /// source keeps its version.
+    replace_same: bool = false,
     ssh_path: []const u8 = remote.ssh_default,
     connect_timeout_s: u16 = 10,
     progress_fn: ?ProgressFn = null,
@@ -349,6 +355,9 @@ pub const timed_out_detail = "the server stopped answering";
 /// The detail of one whose server had all the files, and did not say how it ended.
 pub const unfinished_detail = "the server stopped answering before it said how the install ended: it may still be finishing there, and running this again is safe";
 
+/// The detail of one refused over an engine that does not tell its release.
+const engine_unknown_detail = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed. If it is older than {s}, stop it there with systemctl --user stop ravine-engine.service, then run this again.";
+
 pub const InstallOutcome = enum {
     ok,
     hash_mismatch,
@@ -358,6 +367,20 @@ pub const InstallOutcome = enum {
     /// done.
     unfinished,
     failed,
+};
+
+/// Why an install did not do what it was asked, by a name a caller can tell it by. `detail` says it
+/// in a sentence.
+pub const Reason = enum {
+    /// The server has a newer release than this one: nothing was installed.
+    newer_installed,
+    /// An engine runs there and does not tell its release: nothing was installed.
+    engine_unknown,
+    /// The server has another release than the one seen before the files were sent: nothing was
+    /// installed.
+    changed_meanwhile,
+    /// See `InstallOutcome.unfinished`.
+    unfinished,
 };
 
 pub const InstallError = error{
@@ -378,8 +401,12 @@ pub const InstallResult = struct {
     failed_file: ?[]u8 = null,
     journal_command: ?[]u8 = null,
     detail: ?[]u8 = null,
+    reason: ?Reason = null,
+    /// The release the server has instead, when the reason is about one.
+    found_version: ?[]u8 = null,
 
     pub fn deinit(self: *InstallResult, gpa: std.mem.Allocator) void {
+        if (self.found_version) |s| gpa.free(s);
         if (self.remote_ravine_path) |s| gpa.free(s);
         if (self.remote_data_dir) |s| gpa.free(s);
         if (self.failed_file) |s| gpa.free(s);
@@ -742,6 +769,11 @@ const script_head: []const u8 =
     \\  }
     \\  # What it starts does not keep the lock.
     \\  service() { systemctl --user "$@" 9>&-; }
+    \\  # Stops for the reason named $1, which the sentence $2 says.
+    \\  refuse() {
+    \\    printf 'RAVINE_WHY %s\n' "$1"
+    \\    stop "$2"
+    \\  }
     \\  # Whether the link $1 leads into the programs' directory, with no `..` that leaves it.
     \\  leads_in() {
     \\    squeeze "$(readlink "$1" 2>/dev/null || true)"
@@ -866,7 +898,36 @@ const script_head: []const u8 =
     \\
 ;
 
-pub const install_script: []const u8 = script_head ++
+pub const install_script: []const u8 = script_head ++ release_lib ++
+    \\  # Says $1. Once nobody reads it, nothing is said any more: bash keeps what it could not write,
+    \\  # and would write it into the output of a later command that this script reads.
+    \\  say() { printf '%s\n' "$1" 2>/dev/null || { exec >/dev/null; printf '\n'; }; }
+    \\  step() { say RAVINE_STEP; }
+    \\  # The data directory of the engine the service starts, in ITS_DATA.
+    \\  see_data() {
+    \\    ITS_DATA=$(service show -p ExecStart --value ravine-engine.service 2>/dev/null)
+    \\    case "$ITS_DATA" in
+    \\      *" --data "*) ITS_DATA=${ITS_DATA#*" --data "}; ITS_DATA=${ITS_DATA%%[ \;]*} ;;
+    \\      *) ITS_DATA="$HOME_CLEAN/.local/share/ravine" ;;
+    \\    esac
+    \\  }
+    \\  # Whether the engine with the data in $2 does what the `ravine` at $1 asks of it.
+    \\  answers() { limited "$1" --host local --data "$2" computers list >/dev/null 2>&1 9>&-; }
+    \\  # Looks at the releases this server has and says them. The Mac judges them, as no version is
+    \\  # compared here but for being the same text.
+    \\  see() {
+    \\    ACTIVE=no
+    \\    if service is-active --quiet ravine-engine.service 2>/dev/null; then ACTIVE=yes; fi
+    \\    see_served 9>&-
+    \\    see_found 9>&-
+    \\    ANSWERS=no
+    \\    if [ "$ACTIVE" = yes ] && [ -n "$SERVED" ]; then
+    \\      see_data
+    \\      if answers "$SERVED_PATH" "$ITS_DATA"; then ANSWERS=yes; fi
+    \\    fi
+    \\    say "RAVINE_AT ${FOUND_PATH:-$SERVED_PATH}"
+    \\    say "RAVINE_SEEN $ACTIVE|$ANSWERS|$SERVED|$FOUND"
+    \\  }
     \\  VER="$1"
     \\  DATA_ARG="${2:-}"
     \\  if [ -z "$VER" ]; then stop missing_args; fi
@@ -913,6 +974,10 @@ pub const install_script: []const u8 = script_head ++
     \\    if passes "$UNIT_REAL"; then stop "the way to the data directory goes through $UNIT, which an install replaces"; fi
     \\  }
     \\  check_data
+    \\  printf 'HOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
+    \\  see
+    \\  WAS="$SERVED|$FOUND"
+    \\  WAS_ACTIVE="$ACTIVE"
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
     \\  if ! true 2>/dev/null >"$MANIFEST"; then stop "$TAKEN"; fi
@@ -936,10 +1001,6 @@ pub const install_script: []const u8 = script_head ++
     \\  fi
     \\  # Once it has the files, the install goes on to its end though nobody listens any more.
     \\  trap '' HUP PIPE
-    \\  # Says $1. Once nobody reads it, nothing is said any more: bash keeps what it could not write,
-    \\  # and would write it into the output of a later command that this script reads.
-    \\  say() { printf '%s\n' "$1" 2>/dev/null || { exec >/dev/null; printf '\n'; }; }
-    \\  step() { say RAVINE_STEP; }
     \\  printf 'RAVINE_STREAM\n'
     \\  if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
     \\  if ! tar -xf - -C "$STAGE"; then
@@ -988,6 +1049,15 @@ pub const install_script: []const u8 = script_head ++
     \\    if [ "$HELD" -eq 1 ]; then stop "another install or uninstall is still finishing on this server"; fi
     \\    step
     \\  fi
+    \\  # The files took their time: what the Mac judged is there still, or nothing is installed. A
+    \\  # service that tells no release and was stopped then may run now.
+    \\  see
+    \\  if [ "$SERVED|$FOUND" != "$WAS" ] || { [ -z "$SERVED" ] && [ "$ACTIVE" = yes ] && [ "$WAS_ACTIVE" = no ]; }; then
+    \\    # An uninstall may have left the programs' directory to this install alone.
+    \\    LIB_EXISTED=0
+    \\    refuse changed_meanwhile "Another Mac changed Ravine on this server while the files were sent, so nothing was installed. Run this again."
+    \\  fi
+    \\  step
     \\  check_bin_target
     \\  check_data
     \\  DEST="$LIB/$VER"
@@ -1544,13 +1614,19 @@ const Push = struct {
     sent_all: bool = false,
     said_ok: bool = false,
     said_service_failed: bool = false,
+    /// The server runs this release already, by an engine that answers: nothing was installed.
+    there: bool = false,
+    reason: ?Reason = null,
     mismatch: ?[]u8 = null,
     home: ?[]u8 = null,
     data: ?[]u8 = null,
     detail: ?[]u8 = null,
+    /// What the script saw last of the releases there, and where the `ravine` of one is.
+    seen: ?[]u8 = null,
+    at: ?[]u8 = null,
 
     fn deinit(self: *Push) void {
-        for ([_]?[]u8{ self.mismatch, self.home, self.data, self.detail }) |text| {
+        for ([_]?[]u8{ self.mismatch, self.home, self.data, self.detail, self.seen, self.at }) |text| {
             if (text) |s| self.gpa.free(s);
         }
     }
@@ -1566,6 +1642,11 @@ const Push = struct {
         self.within(limits.ready_ms orelse (@as(u32, self.opts.connect_timeout_s) + 20) * 1000);
         self.send(install_script);
         if (try self.reaches("RAVINE_READY")) {
+            if (self.settledBySight(self.opts.replace_same)) {
+                // The script ends as nothing comes, and what it says of that is of no use.
+                _ = c.shutdown(self.fd, c.SHUT.WR);
+                return self.within(@min(limits.finish_ms, end_ms));
+            }
             self.within(limits.stall_ms);
             try self.sendManifest();
             if (try self.reaches("RAVINE_STREAM")) {
@@ -1588,6 +1669,39 @@ const Push = struct {
             // Its last word: only the session's own end is left, and nothing hangs on that.
             if (self.said_ok) return self.within(@min(limits.finish_ms, end_ms));
         }
+    }
+
+    /// Judges what the script saw. True when that ends the install: the server has a release that is
+    /// not replaced, or runs this one already.
+    fn settledBySight(self: *Push, replace_same: bool) bool {
+        const seen = self.lastSeen() orelse return false;
+        switch (judge(seen.releases, self.mine())) {
+            .newer => self.reason = .newer_installed,
+            .hidden => self.reason = .engine_unknown,
+            .same => {
+                if (replace_same or !seen.answers) return false;
+                self.there = true;
+            },
+            .none, .older => return false,
+        }
+        return true;
+    }
+
+    fn mine(self: *const Push) Release {
+        return .{ .version = self.opts.version, .protocol = self.opts.local_protocol, .min_protocol = self.opts.min_protocol };
+    }
+
+    /// The last line `RAVINE_SEEN <service runs>|<its engine answers>|<its release>|<the path's>`.
+    fn lastSeen(self: *const Push) ?struct { releases: Seen, answers: bool } {
+        var parts = std.mem.splitScalar(u8, self.seen orelse return null, '|');
+        const active = parts.first();
+        const answers = parts.next() orelse return null;
+        const served = parts.next() orelse return null;
+        const found = parts.next() orelse return null;
+        return .{
+            .releases = .{ .active = std.mem.eql(u8, active, "yes"), .served = parseServed(served), .found = parseVersionLine(found) },
+            .answers = std.mem.eql(u8, answers, "yes"),
+        };
     }
 
     /// How long the session of an install that is done is waited for.
@@ -1629,10 +1743,8 @@ const Push = struct {
         if (self.send_failed) return false;
         while (self.reader.nextLine(self.fd, self.deadline)) |line| {
             if (std.mem.eql(u8, line, marker)) return true;
-            if (std.mem.startsWith(u8, line, error_prefix)) {
-                try self.take(line);
-                return false;
-            }
+            try self.take(line);
+            if (std.mem.startsWith(u8, line, error_prefix)) return false;
         }
         return false;
     }
@@ -1644,12 +1756,22 @@ const Push = struct {
         if (std.mem.eql(u8, line, "RAVINE_PHASE service")) return self.report(.service, 0, 1);
         if (std.mem.eql(u8, line, "RAVINE_SERVICE_FAILED")) self.said_service_failed = true;
         if (std.mem.eql(u8, line, "RAVINE_OK")) self.said_ok = true;
+        const why_prefix = "RAVINE_WHY ";
+        if (std.mem.startsWith(u8, line, why_prefix)) {
+            if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
+                .changed_meanwhile => self.reason = reason,
+                // This machine finds these, and not the script.
+                .newer_installed, .engine_unknown, .unfinished => {},
+            };
+        }
         const mismatch_prefix = "RAVINE_HASH_MISMATCH ";
         for ([_]struct { []const u8, *?[]u8 }{
             .{ mismatch_prefix, &self.mismatch },
             .{ "HOME=", &self.home },
             .{ "DATA=", &self.data },
             .{ error_prefix, &self.detail },
+            .{ "RAVINE_SEEN ", &self.seen },
+            .{ "RAVINE_AT ", &self.at },
         }) |named| {
             const prefix, const slot = named;
             if (!std.mem.startsWith(u8, line, prefix)) continue;
@@ -1705,7 +1827,16 @@ const Push = struct {
             .exited => |code| code,
             .signalled, .gone => null,
         };
-        var res: InstallResult = .{ .outcome = if (self.mismatch != null)
+        // Another Mac was faster. What it put there is judged as what was there before.
+        if (self.reason == .changed_meanwhile) {
+            _ = self.settledBySight(false);
+            if (self.there) self.reason = null;
+        }
+        var res: InstallResult = .{ .outcome = if (self.there)
+            .ok
+        else if (self.reason != null)
+            .failed
+        else if (self.mismatch != null)
             .hash_mismatch
         else if (self.said_service_failed)
             .service_start_failed
@@ -1724,13 +1855,36 @@ const Push = struct {
                 return res;
             },
             .service_start_failed => res.journal_command = try std.fmt.allocPrint(self.gpa, "ssh {s} journalctl --user -u ravine-engine -n 40", .{self.opts.ssh_target}),
-            .ok => self.report(.service, 1, 1),
+            .ok => {
+                self.report(.service, 1, 1);
+                if (self.there) {
+                    res.remote_ravine_path = handOver(&self.at);
+                    res.remote_data_dir = handOver(&self.data);
+                    return res;
+                }
+            },
             .unreachable_host, .failed => {
+                res.reason = self.reason;
+                if (self.reason) |reason| switch (reason) {
+                    .newer_installed => {
+                        const seen = self.lastSeen().?.releases;
+                        const found = seen.shown(.newer).?.version;
+                        res.found_version = try self.gpa.dupe(u8, found);
+                        res.detail = try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version });
+                        return res;
+                    },
+                    .engine_unknown => {
+                        res.detail = try std.fmt.allocPrint(self.gpa, engine_unknown_detail, .{self.opts.version});
+                        return res;
+                    },
+                    .changed_meanwhile, .unfinished => {},
+                };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
                 return res;
             },
             .unfinished => {
+                res.reason = .unfinished;
                 res.detail = try self.gpa.dupe(u8, unfinished_detail);
                 return res;
             },
@@ -2374,9 +2528,67 @@ fn runUserSystemctl(args: []const [:0]const u8, out: []u8) ?[]const u8 {
 const testing = std.testing;
 const testdir = @import("testdir.zig");
 
+/// The first bytes of a program that is no script.
+const elf = "\x7fELF";
+
+/// A systemd of one service, whose state is in files of the directory it is given: `loaded`, the unit as it was
+/// last read; `sub`, the service's state; `main`, the process it runs, which ends with the file
+/// `up` it was started with. An engine whose file holds ENDS ends as soon as it runs.
+const fake_systemd =
+    \\T='{s}'
+    \\echo "$*" >> "$T/systemctl.log"
+    \\if [ -f "$T/systemctl.rc" ]; then . "$T/systemctl.rc"; fi
+    \\UNIT="$HOME/.config/systemd/user/ravine-engine.service"
+    \\if [ ! -f "$T/loaded" ] && [ -f "$UNIT" ]; then cat "$UNIT" > "$T/loaded"; fi
+    \\RUNS=$(sed -n 's/^ExecStart=//p' "$T/loaded" 2>/dev/null | sed "s|%h|$HOME|g")
+    \\stops() {{ rm -f "$T"/up.* "$T/main"; echo "$1" > "$T/sub"; }}
+    \\case "$2" in
+    \\  daemon-reload) if [ -f "$UNIT" ]; then cat "$UNIT" > "$T/loaded"; else rm -f "$T/loaded"; fi ;;
+    \\  restart)
+    \\    stops failed
+    \\    ENGINE=${{RUNS%% *}}
+    \\    if [ ! -x "$ENGINE" ]; then exit 1; fi
+    \\    if grep -q ENDS "$ENGINE"; then echo auto-restart > "$T/sub"; exit 0; fi
+    \\    : > "$T/up.$$"
+    \\    bash -c 'exec -a "$1" /bin/sh -c "while [ -e \"$2\" ]; do /bin/sleep 0.2; done"' x "$ENGINE" "$T/up.$$" </dev/null >/dev/null 2>&1 3>&- &
+    \\    echo $! > "$T/main"
+    \\    echo running > "$T/sub"
+    \\    ;;
+    \\  stop|disable) if [ "$2" = stop ] || [ "$3" = --now ]; then stops dead; fi ;;
+    \\  is-active) [ "$(cat "$T/sub" 2>/dev/null)" = running ] || exit 3 ;;
+    \\  show)
+    \\    SUB=$(cat "$T/sub" 2>/dev/null || echo dead)
+    \\    case "$SUB" in running) IS=active ;; auto-restart) IS=activating ;; failed) IS=failed ;; *) IS=inactive ;; esac
+    \\    for asked in "$@"; do
+    \\      case "$asked" in
+    \\        LoadState) echo LoadState=loaded ;;
+    \\        ActiveState) echo "ActiveState=$IS" ;;
+    \\        SubState) echo "SubState=$SUB" ;;
+    \\        MainPID) echo "MainPID=$(cat "$T/main" 2>/dev/null || echo 0)" ;;
+    \\        ExecStart) if [ -n "$RUNS" ]; then echo "{{ path=${{RUNS%% *}} ; argv[]=$RUNS ; ignore_errors=no ; start_time=[n/a] ; pid=0 }}"; fi ;;
+    \\      esac
+    \\    done
+    \\    ;;
+    \\esac
+    \\
+;
+
+/// Writes into `bin`, which is ahead in a server's path, the programs of a server where a service can
+/// be started: `systemctl`, which keeps its state in `state`; `ask-engine`, for a `ravine` to run when
+/// it is asked anything but its release, and which the file `slow` of `state` leaves without an
+/// answer; and a `sleep` that is short where an install waits for an engine.
+pub fn writeFakeSystemd(bin: [:0]const u8, state: []const u8) !void {
+    var body_buf: [8192]u8 = undefined;
+    var path_buf: sys.PathBuf = undefined;
+    _ = try remote.writeTestExecutable(bin, "systemctl", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\n" ++ fake_systemd, .{state}), 0o755, &path_buf);
+    _ = try remote.writeTestExecutable(bin, "ask-engine", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\n[ \"$(cat '{0s}/sub')\" = running ] && [ ! -e '{0s}/slow' ]\n", .{state}), 0o755, &path_buf);
+    _ = try remote.writeTestExecutable(bin, "sleep", "#!/bin/sh\nif [ \"$1\" = 1 ]; then set -- 0.01; fi\nexec /bin/sleep \"$@\"\n", 0o755, &path_buf);
+}
+
 /// A server that is this machine: an ssh that runs the command here, in a home of the test's own
 /// and with the programs of `bin` ahead of the system's. `systemctl` and `sudo` are always such
-/// programs: the first writes down how it was run, the second that nothing may run it.
+/// programs: the first is a systemd that starts what the unit names, the second writes down that
+/// nothing may run it.
 const Rig = struct {
     td: testdir.TestDir,
     home_buf: sys.PathBuf = undefined,
@@ -2396,12 +2608,12 @@ const Rig = struct {
         rig.bin = try sys.pathZ(&rig.bin_buf, "{s}/bin", .{rig.td.path()});
         rig.bundle = try sys.pathZ(&rig.bundle_buf, "{s}/bundle", .{rig.td.path()});
         for ([_][:0]const u8{ rig.home, rig.bin, rig.bundle }) |dir| try sys.mkdirPrivate(dir);
-        try testdir.writeFile(rig.bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
         for (payload_files[1..]) |payload| {
             var buf: [64]u8 = undefined;
-            try testdir.writeFile(rig.bundle, payload.name, try std.fmt.bufPrint(&buf, "FAKE_PAYLOAD_OF_{s}_0123456789", .{payload.name}));
+            try testdir.writeFile(rig.bundle, payload.name, try std.fmt.bufPrint(&buf, "{s}FAKE_PAYLOAD_OF_{s}_0123456789", .{ if (std.mem.eql(u8, payload.name, "ravine-engine")) elf else "", payload.name }));
         }
-        try rig.program("systemctl", "echo \"$*\" >> '{s}/systemctl.log'\ncase \"$*\" in *\" show \"*) printf 'LoadState=loaded\\nActiveState=inactive\\n' ;; esac\n", .{rig.td.path()});
+        try rig.bundleOf("0.2.0");
+        try writeFakeSystemd(rig.bin, rig.td.path());
         // The real one, and its use written down. A Mac has none.
         const flock = if (sys.is_darwin) "exec /usr/bin/perl -e '" ++ mac_flock ++ "' -- \"$@\"" else "exec /usr/bin/flock \"$@\"";
         try rig.program("flock", "echo \"$*\" >> '{s}/flock.log'\n{s}\n", .{ rig.td.path(), flock });
@@ -2413,6 +2625,18 @@ const Rig = struct {
 
     fn remove(rig: *Rig) void {
         rig.td.remove();
+    }
+
+    /// The bundle becomes the one of the release `version`.
+    fn bundleOf(rig: *const Rig, version: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        try testdir.writeFile(rig.bundle, "ravine", try std.fmt.bufPrint(&buf, "#!/bin/sh\nif [ \"$1\" != --version ]; then exec ask-engine; fi\necho 'ravine {s}, protocol 9'\n", .{version}));
+    }
+
+    /// Has the systemd of `rig` run `lines` before it does what it is asked, `$T` being the directory
+    /// the home is in; nothing for no lines. `$2` is what it is asked.
+    fn onSystemctl(rig: *const Rig, lines: []const u8) !void {
+        try testdir.writeFile(rig.td.path(), "systemctl.rc", lines);
     }
 
     /// `flock` of util-linux, as far as the scripts use it.
@@ -2453,7 +2677,12 @@ const Rig = struct {
     }
 
     fn install(rig: *const Rig, gpa: std.mem.Allocator) !InstallResult {
-        return installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
+        return installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
+    }
+
+    /// As `install`, and the same release is put there again, as `ravine server update` does.
+    fn reinstall(rig: *const Rig, gpa: std.mem.Allocator) !InstallResult {
+        return installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .replace_same = true });
     }
 
     fn check(rig: *const Rig, gpa: std.mem.Allocator) !CheckResult {
@@ -2476,6 +2705,43 @@ const Rig = struct {
         const got = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }), 4096);
         defer testing.allocator.free(got);
         try testing.expectEqualStrings(want, got);
+    }
+
+    /// The directory `path` of the home holds the bundle's files.
+    fn expectBundled(rig: *const Rig, path: []const u8) !void {
+        for (payload_files) |payload| {
+            var buf: sys.PathBuf = undefined;
+            const want = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/{s}", .{ rig.bundle, payload.name }), 4096);
+            defer testing.allocator.free(want);
+            var name_buf: [128]u8 = undefined;
+            try rig.expectFile(try std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ path, payload.name }), want);
+        }
+    }
+
+    /// Puts the release `version` in the programs' directory of the home, with a service that starts
+    /// it, and starts it unless `stopped`. A server says one line of itself: `line`.
+    fn serveRelease(rig: *const Rig, version: []const u8, stopped: bool) !void {
+        var dir_buf: [128]u8 = undefined;
+        var line_buf: [128]u8 = undefined;
+        try writeRelease(rig, try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{version}), try std.fmt.bufPrint(&line_buf, "ravine {s}, protocol 9", .{version}));
+        var unit_buf: [256]u8 = undefined;
+        try rig.write(".config/systemd/user", "ravine-engine.service", try std.fmt.bufPrint(&unit_buf, unit_of, .{version}));
+        if (!stopped) try rig.shell("systemctl --user daemon-reload; systemctl --user restart ravine-engine.service", .{});
+    }
+
+    /// The unit of a release, as far as the tests read it.
+    const unit_of = "[Service]\nExecStart=%h/" ++ lib_path ++ "/{s}/ravine-engine --driver helper\n";
+
+    /// Runs `line` on the server.
+    fn shell(rig: *const Rig, comptime line: []const u8, args: anytype) !void {
+        var line_buf: [1024]u8 = undefined;
+        const ran = (try remote.runBounded(testing.allocator, rig.ssh, "me@gpu-box", &.{ "sh", "-s" }, .{
+            .connect_timeout_s = 10,
+            .input = try std.fmt.bufPrint(&line_buf, "{{\n" ++ line ++ "\nexit\n}}\n", args),
+            .stdout_max = output_max,
+        })).?;
+        defer ran.deinit(testing.allocator);
+        try testing.expectEqual(remote.Ended{ .exited = 0 }, ran.ended);
     }
 
     /// `got` is the path `path` of the home.
@@ -2616,6 +2882,7 @@ test "invalid ssh_target, remote_data_dir, or version are rejected before runnin
     try testing.expectError(error.InvalidVersion, installServer(gpa, .{
         .ssh_target = "me@gpu-box",
         .version = "0.2.0;id",
+        .local_protocol = 9,
         .bundle_dir = root,
         .ssh_path = fake_ssh,
     }));
@@ -2764,16 +3031,16 @@ test "checkServer: installed, older_installed, newer_installed, Darwin, and unre
     }.run);
 }
 
-/// The first bytes of a program that is no script.
-const elf = "\x7fELF";
-
-/// A release in the directory `dir` of the home: a `ravine` that says `line`, and an engine.
+/// A release in the directory `dir` of the home: a `ravine` that says `line` of itself and asks the
+/// engine what else it is told, and an engine.
 fn writeRelease(rig: *const Rig, dir: []const u8, line: []const u8) !void {
     try rig.write(dir, "ravine-engine", elf);
     var buf: [256]u8 = undefined;
-    try rig.write(dir, "ravine", try std.fmt.bufPrint(&buf, "#!/bin/sh\necho '{s}'\n", .{line}));
-    var path_buf: sys.PathBuf = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.chmod(try sys.pathZ(&path_buf, "{s}/{s}/ravine", .{ rig.home, dir }), 0o755));
+    try rig.write(dir, "ravine", try std.fmt.bufPrint(&buf, "#!/bin/sh\nif [ \"$1\" != --version ]; then exec ask-engine; fi\necho '{s}'\n", .{line}));
+    for ([_][]const u8{ "ravine", "ravine-engine" }) |name| {
+        var path_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.chmod(try sys.pathZ(&path_buf, "{s}/{s}/{s}", .{ rig.home, dir, name }), 0o755));
+    }
 }
 
 /// Has the service of `rig` start `commands`, `@` in each standing for the home; and be up or not.
@@ -2997,6 +3264,7 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
     var res = try installServer(gpa, .{
         .ssh_target = "me@gpu-box",
         .version = "0.2.0",
+        .local_protocol = 9,
         .bundle_dir = rig.bundle,
         .ssh_path = rig.ssh,
         .progress_fn = ProgressLog.callback,
@@ -3065,6 +3333,7 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
         .ssh_target = "me@gpu-box",
         .remote_data_dir = "/srv/ravine",
         .version = "0.3.0",
+        .local_protocol = 9,
         .bundle_dir = rig.bundle,
         .ssh_path = rig.ssh,
     });
@@ -3077,6 +3346,80 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
     defer gpa.free(updated_unit);
     for ([_][]const u8{ "--data /srv/ravine", "--base-disk /srv/ravine/base/disk.raw", "%h/.local/lib/ravine/0.3.0/ravine-engine" }) |want| {
         try testing.expect(std.mem.indexOf(u8, updated_unit, want) != null);
+    }
+}
+
+test "an install never sets a server back, whichever tells its release" {
+    const gpa = testing.allocator;
+    for ([_]enum { runs, stopped, in_path }{ .runs, .stopped, .in_path }) |tells| for ([_]bool{ false, true }) |replace_same| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        switch (tells) {
+            .runs, .stopped => try rig.serveRelease("0.3.0", tells == .stopped),
+            // The service starts an older one than the first `ravine` in the path.
+            .in_path => {
+                try rig.serveRelease("0.1.4", false);
+                try writeRelease(&rig, lib_path ++ "/0.3.0", "ravine 0.3.0, protocol 9");
+                try rig.mkdirs(".local/bin");
+                try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/0.3.0/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
+            },
+        }
+        try rig.shell("cat \"$HOME/{s}\" > \"$HOME/unit-before\"; rm -f '{s}/systemctl.log'", .{ unit_path, rig.td.path() });
+        try rig.program("tar", "echo sent >> '{s}/tar.log'\nexit 1\n", .{rig.td.path()});
+        var res = if (replace_same) try rig.reinstall(gpa) else try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(Reason.newer_installed, res.reason.?);
+        try testing.expectEqualStrings("0.3.0", res.found_version.?);
+        try testing.expectEqualStrings("the server runs a newer Ravine (0.3.0) than this machine (0.2.0): update Ravine on this Mac. Servers are never downgraded.", res.detail.?);
+        // Nothing was sent, and nothing changed.
+        try testing.expectError(error.NotFound, rig.log("tar.log"));
+        try rig.expectNone(lib_path ++ "/0.2.0");
+        try rig.shell("cmp \"$HOME/{s}\" \"$HOME/unit-before\"; [ -z \"$(ls -A \"$HOME/{s}\" | grep '^[.]')\" ] || exit 1", .{ unit_path, lib_path });
+        const systemctl = try rig.log("systemctl.log");
+        defer gpa.free(systemctl);
+        for ([_][]const u8{ "daemon-reload", "enable", "restart" }) |word| try testing.expect(std.mem.indexOf(u8, systemctl, word) == null);
+    };
+}
+
+test "an install another Mac overtook while its files were sent changes nothing" {
+    const gpa = testing.allocator;
+    for ([_]struct { put: []const u8, outcome: InstallOutcome, reason: ?Reason }{
+        .{ .put = "0.3.0", .outcome = .failed, .reason = .newer_installed },
+        .{ .put = "0.2.0", .outcome = .ok, .reason = null },
+        .{ .put = "0.1.9", .outcome = .failed, .reason = .changed_meanwhile },
+    }) |row| {
+        errdefer std.debug.print("put there meanwhile: {s}\n", .{row.put});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // The other Mac's install is whole by the time the first file is hashed.
+        try rig.serveRelease(row.put, false);
+        try rig.serveRelease("0.1.4", false);
+        var unit_buf: [256]u8 = undefined;
+        const unit = try std.fmt.bufPrint(&unit_buf, Rig.unit_of, .{row.put});
+        try testdir.writeFile(rig.td.path(), "their-unit", unit);
+        try rig.program("sha256sum",
+            \\if [ ! -e '{0s}/came' ]; then
+            \\  cat '{0s}/their-unit' > "$HOME/{1s}"
+            \\  systemctl --user daemon-reload && systemctl --user restart ravine-engine.service
+            \\  rm -f '{0s}/systemctl.log'
+            \\  : > '{0s}/came'
+            \\fi
+            \\if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum "$@"; fi
+            \\exec /usr/bin/shasum -a 256 "$@"
+            \\
+        , .{ rig.td.path(), unit_path });
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(row.outcome, res.outcome);
+        try testing.expectEqual(row.reason, res.reason);
+        if (row.reason == .changed_meanwhile) try testing.expectEqualStrings("Another Mac changed Ravine on this server while the files were sent, so nothing was installed. Run this again.", res.detail.?);
+        try rig.expectFile(unit_path, unit);
+        const systemctl = try rig.log("systemctl.log");
+        defer gpa.free(systemctl);
+        try testing.expect(std.mem.indexOf(u8, systemctl, "restart") == null);
     }
 }
 
@@ -3112,7 +3455,9 @@ test "installServer: tampered transfer corrupting 1 byte of ravine-helper fails 
     const audit = try rig.log("audit.log");
     defer gpa.free(audit);
     try testing.expect(std.mem.indexOf(u8, audit, "CHMOD") == null);
-    try testing.expectError(error.NotFound, rig.log("systemctl.log"));
+    const systemctl = try rig.log("systemctl.log");
+    defer gpa.free(systemctl);
+    for ([_][]const u8{ "daemon-reload", "enable", "restart" }) |word| try testing.expect(std.mem.indexOf(u8, systemctl, word) == null);
     for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
 }
 
@@ -3185,7 +3530,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         const data_dir = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, data });
 
         if (over_ssh) {
-            var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data_dir });
+            var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data_dir });
             defer ran.deinit(testing.allocator);
             const replaced = std.mem.indexOf(u8, data, "0.2.0") != null;
             try testing.expectEqual(if (replaced) InstallOutcome.failed else InstallOutcome.ok, ran.outcome);
@@ -3235,7 +3580,7 @@ test "a data directory reached through the programs' directory keeps the link an
         var buf: sys.PathBuf = undefined;
         const data = try sys.pathZ(&buf, "{s}/short", .{rig.home});
 
-        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
         defer ran.deinit(testing.allocator);
         try testing.expectEqual(InstallOutcome.failed, ran.outcome);
         try rig.expectFile("short/record", "kept");
@@ -3259,13 +3604,13 @@ test "an install under way holds no lock of an engine's, and gives its own to no
     const engine = try sys.openDir(data);
     defer sys.close(engine);
     // The restart ends that engine, and starts one that takes the lock as an engine does.
-    try rig.program("systemctl",
-        \\if (: >&9) 2>/dev/null; then echo inherited >> '{0s}/systemctl.log'; fi
-        \\case "$*" in *restart*) flock -n '{1s}' true || {{ echo locked >> '{0s}/systemctl.log'; exit 1; }} ;; esac
-        \\echo ran >> '{0s}/systemctl.log'
+    try rig.onSystemctl(
+        \\if (: >&9) 2>/dev/null; then echo inherited >> "$T/systemctl.log"; fi
+        \\if [ "$2" = restart ]; then flock -n "$HOME/.local/lib/ravine" true || { echo locked >> "$T/systemctl.log"; exit 1; }; fi
+        \\echo ran >> "$T/systemctl.log"
         \\
-    , .{ rig.td.path(), data });
-    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+    );
+    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
     defer res.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
     const log = try rig.log("systemctl.log");
@@ -3275,8 +3620,8 @@ test "an install under way holds no lock of an engine's, and gives its own to no
 
     // While the first engine runs, the install waits for nothing: it is the service that is restarted.
     try sys.lockExclusive(engine);
-    try rig.program("systemctl", "", .{});
-    var again = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data, .limits = .{ .finish_ms = 5000 } });
+    try rig.onSystemctl("");
+    var again = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data, .replace_same = true, .limits = .{ .finish_ms = 5000 } });
     defer again.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, again.outcome);
     try rig.expectFile(lib_path ++ "/record", "kept");
@@ -3656,7 +4001,7 @@ test "a data directory reached through Ravine's own link or unit keeps them" {
         var buf: sys.PathBuf = undefined;
         const data = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, at });
 
-        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
         defer ran.deinit(testing.allocator);
         try testing.expectEqual(InstallOutcome.failed, ran.outcome);
         try testing.expectEqualStrings("kept", blk: {
@@ -3764,7 +4109,7 @@ test "a data directory named as an install names what it leaves is kept" {
         for ([_]bool{ false, true }) |used| {
             if (used) try rig.write(at, "record", "kept");
             if (how == 0) {
-                var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+                var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
                 defer res.deinit(testing.allocator);
                 try testing.expectEqual(InstallOutcome.ok, res.outcome);
             } else {
@@ -3822,8 +4167,8 @@ test "the version an install moved away and never replaced is put back, and kept
     var again = try rig.install(testing.allocator);
     again.deinit(testing.allocator);
     try testdir.writeFile(rig.bundle, "vmlinux", "newer");
-    try rig.program("systemctl", "for arg in \"$@\"; do if [ \"$arg\" = is-active ]; then exit 3; fi; done\n", .{});
-    var failed = try rig.install(testing.allocator);
+    try rig.onSystemctl("if [ \"$2\" = is-active ]; then exit 3; fi\n");
+    var failed = try rig.reinstall(testing.allocator);
     defer failed.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.service_start_failed, failed.outcome);
     try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "newer");
@@ -3837,8 +4182,8 @@ test "the version an install moved away and never replaced is put back, and kept
     const kept_file = try std.fmt.bufPrint(&file_buf, lib_path ++ "/{s}/vmlinux", .{kept_old});
     try rig.expectFile(kept_file, "FAKE_PAYLOAD_OF_vmlinux_0123456789");
     // Once one runs, it goes.
-    try rig.program("systemctl", "", .{});
-    var ran = try rig.install(testing.allocator);
+    try rig.onSystemctl("");
+    var ran = try rig.reinstall(testing.allocator);
     defer ran.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, ran.outcome);
     try rig.expectNone(kept_file[0 .. kept_file.len - "/vmlinux".len]);
@@ -3866,7 +4211,7 @@ test "an uninstall is refused while an install that was cut off still finishes, 
         var lock_buf: sys.PathBuf = undefined;
         if (at_lock) held = try sys.FileLock.acquire(try sys.pathZ(&lock_buf, "{s}/" ++ lock_path, .{rig.home}), false) else try holdHashing(&rig);
 
-        var cut = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1000 } });
+        var cut = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1000 } });
         defer cut.deinit(testing.allocator);
         try testing.expectEqual(InstallOutcome.unfinished, cut.outcome);
         if (at_lock) try waitForLog(&rig, "flock.log", "-w", 1);
@@ -3882,15 +4227,11 @@ test "an uninstall is refused while an install that was cut off still finishes, 
         if (held) |*lock| lock.release();
         held = null;
         try testdir.writeFile(rig.td.path(), "go", "");
-        try waitForLog(&rig, "systemctl.log", "is-active", 1);
+        try waitForLog(&rig, "systemctl.log", "restart", 1);
         // It ends once it lets go of the lock.
         var turn = try sys.FileLock.acquire(try sys.pathZ(&lock_buf, "{s}/" ++ lock_path, .{rig.home}), true);
         turn.release();
-        for (payload_files[1..]) |payload| {
-            var name_buf: [64]u8 = undefined;
-            var want_buf: [64]u8 = undefined;
-            try rig.expectFile(try std.fmt.bufPrint(&name_buf, lib_path ++ "/0.2.0/{s}", .{payload.name}), try std.fmt.bufPrint(&want_buf, "FAKE_PAYLOAD_OF_{s}_0123456789", .{payload.name}));
-        }
+        try rig.expectBundled(lib_path ++ "/0.2.0");
         var unit_buf: sys.PathBuf = undefined;
         _ = try sys.stat(try sys.pathZ(&unit_buf, "{s}/{s}", .{ rig.home, unit_path }));
 
@@ -3966,27 +4307,27 @@ test "a link an uninstall takes while an install looks at it is no file in its w
     _ = try sys.stat(try sys.pathZ(&went_buf, "{s}/went", .{rig.td.path()}));
 }
 
-test "an install that comes during an uninstall waits for its end, and is whole" {
+test "an install that comes during an uninstall waits for its end, and puts back nothing it took" {
     var rig: Rig = undefined;
     try rig.make();
     defer rig.remove();
     var first = try rig.install(testing.allocator);
     first.deinit(testing.allocator);
-    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *disable*) while [ ! -e '{0s}/go' ]; do sleep 0.05; done; echo stopped >> '{0s}/systemctl.log' ;; *\" show \"*) echo ActiveState=inactive ;; esac\n", .{rig.td.path()});
+    try rig.onSystemctl("if [ \"$2\" = disable ]; then while [ ! -e \"$T/go\" ]; do sleep 0.05; done; fi\n");
     const Side = struct {
         fn uninstall(r: *const Rig, outcome: *?UninstallOutcome) void {
             var res = r.uninstall(testing.allocator) catch return;
             outcome.* = res.outcome;
             res.deinit(testing.allocator);
         }
-        fn install(r: *const Rig, outcome: *?InstallOutcome) void {
-            var res = r.install(testing.allocator) catch return;
-            outcome.* = res.outcome;
+        fn install(r: *const Rig, reason: *?Reason) void {
+            var res = r.reinstall(testing.allocator) catch return;
+            reason.* = res.reason;
             res.deinit(testing.allocator);
         }
     };
     var uninstalled: ?UninstallOutcome = null;
-    var installed: ?InstallOutcome = null;
+    var installed: ?Reason = null;
     const leaving = try std.Thread.spawn(.{}, Side.uninstall, .{ &rig, &uninstalled });
     try waitForLog(&rig, "systemctl.log", "disable", 1);
     const coming = try std.Thread.spawn(.{}, Side.install, .{ &rig, &installed });
@@ -3995,8 +4336,13 @@ test "an install that comes during an uninstall waits for its end, and is whole"
     leaving.join();
     coming.join();
     try testing.expectEqual(UninstallOutcome.ok, uninstalled.?);
-    try testing.expectEqual(InstallOutcome.ok, installed.?);
-    try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "FAKE_PAYLOAD_OF_vmlinux_0123456789");
+    try testing.expectEqual(Reason.changed_meanwhile, installed.?);
+    for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
+    // Asked again, it finds a server with none, and is whole.
+    var after = try rig.install(testing.allocator);
+    defer after.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, after.outcome);
+    try rig.expectBundled(lib_path ++ "/0.2.0");
     var buf: sys.PathBuf = undefined;
     for ([_][]const u8{ bin_path, unit_path }) |path| _ = try sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }));
 }
@@ -4079,8 +4425,8 @@ test "reinstalls whose service does not start keep the last copy that ran, and n
     var rig: Rig = undefined;
     try rig.make();
     defer rig.remove();
-    // The service is up while the file `up` is there, and a restart brings it up when `starts` is.
-    try rig.program("systemctl", "cd '{s}' || exit 1\ncase \"$*\" in *restart*) rm -f up; if [ -e starts ]; then : > up; fi ;; *is-active*) [ -e up ] ;; esac\n", .{rig.td.path()});
+    // A restart brings the service up when the file `starts` is there.
+    try rig.onSystemctl("if [ \"$2\" = restart ] && [ ! -e \"$T/starts\" ]; then rm -f \"$T\"/up.*; echo failed > \"$T/sub\"; exit 0; fi\n");
     var starts_buf: sys.PathBuf = undefined;
     const starts = try sys.pathZ(&starts_buf, "{s}/starts", .{rig.td.path()});
     const Step = struct { file: []const u8, starts: bool = false, recovers: bool = false, kept: []const u8 };
@@ -4096,24 +4442,24 @@ test "reinstalls whose service does not start keep the last copy that ran, and n
     }) |step| {
         try testdir.writeFile(rig.bundle, "vmlinux", step.file);
         if (step.starts) try testdir.writeFile(rig.td.path(), "starts", "") else try sys.unlink(starts);
-        var res = try rig.install(testing.allocator);
+        var res = try rig.reinstall(testing.allocator);
         defer res.deinit(testing.allocator);
         try testing.expectEqual(if (step.starts) InstallOutcome.ok else .service_start_failed, res.outcome);
         try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", step.file);
         var out: [256]u8 = undefined;
         try testing.expectEqualStrings(step.kept, try keptCopies(&rig, &out));
-        if (step.recovers) try testdir.writeFile(rig.td.path(), "up", "");
+        if (step.recovers) try testdir.writeFile(rig.td.path(), "sub", "running\n");
     }
 }
 
-test "of two installs that end together, the second waits, and each file is there once" {
+test "of two installs of one release that end together, the second waits and finds it there" {
     var rig: Rig = undefined;
     try rig.make();
     defer rig.remove();
     var body_buf: [1024]u8 = undefined;
     rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-detached", try std.fmt.bufPrint(&body_buf, detached_ssh, .{ rig.home, rig.bin }), &rig.ssh_buf);
-    // The first is held as it starts its service, until the second asks for the files' turn.
-    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *daemon-reload*) echo in >> '{0s}/turns'; while [ ! -e '{0s}/go' ]; do sleep 0.05; done; echo out >> '{0s}/turns' ;; esac\n", .{rig.td.path()});
+    // Both have their files before the first of them is put in place.
+    try rig.program("sha256sum", "echo hash >> '{0s}/hashed'\nwhile [ ! -e '{0s}/go' ]; do sleep 0.05; done\nif [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum \"$@\"; fi\nexec /usr/bin/shasum -a 256 \"$@\"\n", .{rig.td.path()});
     const Second = struct {
         fn run(r: *const Rig, outcome: *?InstallOutcome) void {
             var res = r.install(testing.allocator) catch return;
@@ -4123,16 +4469,16 @@ test "of two installs that end together, the second waits, and each file is ther
     };
     var outcomes: [2]?InstallOutcome = .{ null, null };
     const first = try std.Thread.spawn(.{}, Second.run, .{ &rig, &outcomes[0] });
-    try waitForLog(&rig, "turns", "in", 1);
     const second = try std.Thread.spawn(.{}, Second.run, .{ &rig, &outcomes[1] });
-    try waitForLog(&rig, "flock.log", "-w", 2);
+    try waitForLog(&rig, "hashed", "hash", 2);
     try testdir.writeFile(rig.td.path(), "go", "");
     first.join();
     second.join();
     for (outcomes) |outcome| try testing.expectEqual(InstallOutcome.ok, outcome.?);
-    const turns = try rig.log("turns");
-    defer testing.allocator.free(turns);
-    try testing.expectEqualStrings("in\nout\nin\nout\n", turns);
+    // The second finds this release there, by an engine that answers, and does not start it again.
+    const systemctl = try rig.log("systemctl.log");
+    defer testing.allocator.free(systemctl);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, systemctl, "restart"));
     var lib_buf: sys.PathBuf = undefined;
     const left = try sys.listDir(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path, .{rig.home}));
     defer sys.freeNames(testing.allocator, left);
@@ -4247,6 +4593,25 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
     }.run);
 }
 
+test "what a server says of releases that no script says is no reason and no crash" {
+    for ([_][]const u8{
+        "RAVINE_WHY newer_installed\\nRAVINE_ERR no",    "RAVINE_WHY changed_meanwhile\\nRAVINE_ERR no",
+        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
+        "RAVINE_WHY \\nRAVINE_WHY gone\\nRAVINE_ERR no",
+    }) |lines| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        var body_buf: [512]u8 = undefined;
+        rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-odd", try std.fmt.bufPrint(&body_buf, "printf '{s}\\n'\ncat >/dev/null\nexit 1", .{lines}), &rig.ssh_buf);
+        var res = try rig.install(testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(null, res.found_version);
+        try testing.expectEqualStrings("no", res.detail.?);
+    }
+}
+
 test "installServer: a server that stays connected and silent, or only noisy, is left once its time passed" {
     const Case = struct { body: []const u8, limits: InstallLimits, outcome: InstallOutcome = .failed };
     const long = 60_000;
@@ -4277,7 +4642,7 @@ test "installServer: a server that stays connected and silent, or only noisy, is
             // More than a session's socket holds.
             if (idx == 3) try testdir.writeFile(rig.bundle, "ravine-engine", &@as([2 * 1024 * 1024]u8, @splat('e')));
             const deadline = try socket.Deadline.afterMs(30_000);
-            var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = cases[idx].limits });
+            var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = cases[idx].limits });
             defer res.deinit(gpa);
             try testing.expect(!deadline.expired());
             try testing.expectEqual(cases[idx].outcome, res.outcome);
@@ -4318,7 +4683,7 @@ const PushRig = struct {
             entry.* = .{ .fd = if (payload.phase == .programs) file else -1, .size = file_size, .sha256_hex = @splat('0') };
             rig.bundle.totals.getPtr(payload.phase).* += file_size;
         }
-        rig.opts = .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = "", .progress_fn = progress, .progress_ctx = rig };
+        rig.opts = .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = "", .progress_fn = progress, .progress_ctx = rig };
     }
 
     fn remove(rig: *PushRig) void {
@@ -4389,8 +4754,8 @@ test "every step an install takes on the server after the files is said, and one
     try rig.make();
     defer rig.remove();
     // Each part of the service's start takes most of the limit, and all of them more than it.
-    try rig.program("systemctl", "sleep 0.6\n", .{});
-    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 2000 } });
+    try rig.onSystemctl("case \"$2\" in daemon-reload|enable|restart) sleep 0.8 ;; esac\n");
+    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 2000 } });
     defer res.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
 }
@@ -4437,14 +4802,13 @@ test "an install its server went silent in still finishes there, and one run aga
     var body_buf: [1024]u8 = undefined;
     rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-detached", try std.fmt.bufPrint(&body_buf, detached_ssh, .{ rig.home, rig.bin }), &rig.ssh_buf);
     // The service's restart is held until the test lets it go.
-    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *restart*) while [ ! -e '{0s}/go' ]; do sleep 0.05; done ;; esac\n", .{rig.td.path()});
-    var first = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1500 } });
+    try rig.onSystemctl("if [ \"$2\" = restart ]; then while [ ! -e \"$T/go\" ]; do sleep 0.05; done; fi\n");
+    var first = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 1500 } });
     defer first.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.unfinished, first.outcome);
     try testing.expectEqualStrings(unfinished_detail, first.detail.?);
     try waitForLog(&rig, "systemctl.log", "restart", 1);
     try testdir.writeFile(rig.td.path(), "go", "");
-    try waitForLog(&rig, "systemctl.log", "is-active", 1);
     var second = try rig.install(testing.allocator);
     defer second.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, second.outcome);

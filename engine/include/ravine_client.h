@@ -618,7 +618,20 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
 
 /* server setup. Probes, installs/updates, or uninstalls Ravine on a remote Linux server over SSH.
  * Needs no engine, no handle and no ravine_client_init. Empty optional strings ({ NULL, 0 }) use
- * built-in defaults (build version, default data dir, /usr/bin/ssh). */
+ * built-in defaults (build version, default data dir, /usr/bin/ssh).
+ *
+ * ravine_server_check: "installed_version" is the release of the engine that the server's
+ * ravine-engine.service starts, or of the first ravine in its path when that one is newer or the
+ * service tells none; "tells_running_engine" is false in that last case, and what is installed is
+ * then no ground to update the server. "relation" is "older", "same" or "newer" than this library,
+ * or null when nothing is installed or the engine that runs tells no release.
+ *
+ * ravine_server_install installs nothing over a newer release, judged before the files are sent and
+ * once more before they are put in place. "outcome" is "ok" also when the server runs this release
+ * already. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
+ * it: "newer_installed" ("found_version" is that release), "engine_unknown" (an engine runs and tells
+ * no release), "changed_meanwhile" (the server has another release than before the files were sent),
+ * "unfinished" (the install may still be going on there; "outcome" is "failed"). */
 typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
 RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);
 RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr version, RavineStr bundle_dir,

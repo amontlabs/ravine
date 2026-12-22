@@ -470,6 +470,7 @@ fn runInstall(
     remote_data: ?[]const u8,
     bundle: []const u8,
     ssh_path: []const u8,
+    replace_same: bool,
 ) error{OutOfMemory}!union(enum) {
     ok: server_setup.InstallResult,
     failed: u8,
@@ -478,6 +479,8 @@ fn runInstall(
         .ssh_target = ssh_target,
         .remote_data_dir = remote_data,
         .version = build_info.version,
+        .local_protocol = api.version,
+        .replace_same = replace_same,
         .bundle_dir = bundle,
         .ssh_path = ssh_path,
         .connect_timeout_s = world.client.ssh_connect_timeout_s,
@@ -515,27 +518,32 @@ fn runInstall(
             res.deinit(world.gpa);
             return .{ .failed = @backingInt(Exit.failed) };
         },
-        .unfinished => {
+        .unfinished, .failed => {
+            defer res.deinit(world.gpa);
             say: {
-                world.err.print("ravine host: {s}.\n", .{server_setup.unfinished_detail}) catch break :say;
-                world.err.flush() catch break :say;
-            }
-            res.deinit(world.gpa);
-            return .{ .failed = @backingInt(Exit.failed) };
-        },
-        .failed => {
-            say: {
-                if (res.detail) |d| {
-                    world.err.print("ravine host: server install failed ({f}).\n", .{safeText(d)}) catch break :say;
+                const w = world.err;
+                w.writeAll("ravine host: ") catch break :say;
+                if (res.reason != null and res.detail != null) {
+                    w.print("{f}{s}\n", .{ safeText(res.detail.?), if (std.mem.endsWith(u8, res.detail.?, ".")) "" else "." }) catch break :say;
+                } else if (res.detail) |d| {
+                    w.print("server install failed ({f}).\n", .{safeText(d)}) catch break :say;
                 } else {
-                    world.err.writeAll("ravine host: server install failed.\n") catch break :say;
+                    w.writeAll("server install failed.\n") catch break :say;
                 }
-                world.err.flush() catch break :say;
+                w.flush() catch break :say;
             }
-            res.deinit(world.gpa);
-            return .{ .failed = @backingInt(Exit.failed) };
+            return .{ .failed = @backingInt(exitOf(res.reason)) };
         },
     }
+}
+
+/// A server that has a release this machine must not replace is refused; what may do better when it is
+/// run again failed.
+fn exitOf(reason: ?server_setup.Reason) Exit {
+    return switch (reason orelse return .failed) {
+        .newer_installed, .engine_unknown => .refused,
+        .changed_meanwhile, .unfinished => .failed,
+    };
 }
 
 fn setupServer(
@@ -594,7 +602,7 @@ fn setupServer(
             return @backingInt(Exit.refused);
         },
         .ready, .older_installed => {
-            install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path)) {
+            install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path, false)) {
                 .ok => |ir| ir,
                 .failed => |code| return code,
             };
@@ -679,7 +687,7 @@ fn updateServer(
     var ssh_buf: sys.PathBuf = undefined;
     const sync_world = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
 
-    var install_res = switch (try runInstall(world, h.ssh_target, h.remote_data_dir, bundle, sync_world.client.ssh_path)) {
+    var install_res = switch (try runInstall(world, h.ssh_target, h.remote_data_dir, bundle, sync_world.client.ssh_path, true)) {
         .ok => |ir| ir,
         .failed => |code| return code,
     };

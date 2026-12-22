@@ -6142,6 +6142,34 @@ test "ravine server check reports ready, root_needed with exact root command, an
     try expectHolds(newer.out, "update Ravine on this Mac");
 }
 
+test "ravine server update never sets a server back, and says why it installs nothing" {
+    var tmp = try support.TmpDir.make("cmd-srv-back");
+    defer tmp.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try tmp.sub(&data_buf, "data");
+    try sys.mkdirPrivate(data);
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for (io.server_setup.payload_files) |payload| try sys.writeFileAtomic(bundle, payload.name, "x");
+    const add = try runProgram(&.{ "host", "add", "devbox", "me@gpu-box", "--data", data }, null);
+    defer add.deinit();
+    try add.expectCode(0);
+    for ([_]struct { seen: []const u8, code: u8, says: []const u8 }{
+        .{ .seen = "yes|yes|ravine 99.0.0, protocol 9|", .code = 1, .says = "ravine host: the server runs a newer Ravine (99.0.0) than this machine (" },
+        .{ .seen = "yes|no||", .code = 1, .says = "ravine host: ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed." },
+    }) |row| {
+        var body_buf: [512]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-seen", try std.fmt.bufPrint(&body_buf, "printf 'RAVINE_SEEN {s}\\nRAVINE_READY\\n'\ncat >/dev/null", .{row.seen}), &ssh_buf);
+        const update = try runProgram(&.{ "server", "update", "devbox", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
+        defer update.deinit();
+        try update.expectCode(row.code);
+        try expectHolds(update.err, row.says);
+        try testing.expectEqualStrings("", update.out);
+    }
+}
+
 test "ravine server setup, update, and uninstall end-to-end with verified push, CA signing, and untouched data dir" {
     var tmp = try support.TmpDir.make("cmd-srv-e2e");
     defer tmp.remove();
@@ -6169,18 +6197,18 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     try sys.mkdirPrivate(bundle);
 
     // Bundle payloads: `ravine` invokes the real ravine binary so check/sign-key work end-to-end.
-    const wrapper_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\nexec '{s}' \"$@\"\n", .{ravine_bin.path});
+    // No engine runs behind it: what an install asks one is answered by the server's fake systemd.
+    const wrapper_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\nif [ \"$1\" = --host ]; then exec ask-engine; fi\nexec '{s}' \"$@\"\n", .{ravine_bin.path});
     defer gpa.free(wrapper_body);
     try sys.writeFileAtomic(bundle, "ravine", wrapper_body);
-    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_ENGINE_PAYLOAD");
+    try sys.writeFileAtomic(bundle, "ravine-engine", "\x7fELF_FAKE_ENGINE_PAYLOAD");
     try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_HELPER_PAYLOAD");
     try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_PAYLOAD");
     try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_PAYLOAD");
     try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_PAYLOAD");
 
     // Fake tools on server PATH: systemctl, uname (Linux x86_64), stat (btrfs CoW), loginctl, sha256sum.
-    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nif [ \"$2\" = show ]; then echo ActiveState=inactive; fi\n");
-    defer gpa.free(sc);
+    try io.server_setup.writeFakeSystemd(fake_bin, tmp.path());
     // A Mac has none, and nothing holds a lock here.
     const fl = try writeExe(fake_bin, "flock", "#!/bin/sh\nif [ -x /usr/bin/flock ]; then exec /usr/bin/flock \"$@\"; fi\n");
     defer gpa.free(fl);
