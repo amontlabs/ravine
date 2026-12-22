@@ -512,12 +512,11 @@ struct JumpToPalette: View {
         let limit = searching ? allCheckpoints.count : 6
         for entry in allCheckpoints.prefix(limit) {
             let named = entry.row.label.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
-            let time = WorkbenchFormat.hourMinute(ns: entry.row.createdAtNs)
             out.append(JumpItem(
                 id: "checkpoint-\(entry.computer.id)-\(entry.row.id)",
                 title: "#\(entry.row.id)\(named)",
                 section: .checkpoints,
-                detail: "\(entry.computer.name) · \(time)"
+                detail: Self.checkpointDetail(entry.row, of: entry.computer.name)
             ) {
                 shell.close(.jumpTo)
                 _ = store.openReceipt(computer: entry.computer.id, span: ReceiptSpan(endingAt: entry.row.id))
@@ -559,6 +558,11 @@ struct JumpToPalette: View {
             })
         }
         return out
+    }
+
+    /// `web · 14:02`, with the day before the time of one taken on another.
+    static func checkpointDetail(_ row: CheckpointRow, of computer: String, nowNs: Int64 = GrainBenchClock.nowNs()) -> String {
+        "\(computer) · \(WorkbenchFormat.moment(ns: row.createdAtNs, nowNs: nowNs, seconds: false))"
     }
 
     struct ServerGoToSpec: Equatable {

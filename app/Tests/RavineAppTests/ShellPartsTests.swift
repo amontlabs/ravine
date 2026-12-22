@@ -89,6 +89,15 @@ import Testing
         await h.stop()
     }
 
+    /// A checkpoint of last week and one of today both read `14:02` without their day.
+    @Test func jumpToSaysTheDayOfACheckpoint() {
+        let row = ReceiptWayTests.rows([1: nil])[0]
+        let days: Int64 = 86_400_000_000_000
+        #expect(JumpToPalette.checkpointDetail(row, of: "web", nowNs: row.createdAtNs) == "web · \(WorkbenchFormat.hourMinute(ns: row.createdAtNs))")
+        #expect(JumpToPalette.checkpointDetail(row, of: "web", nowNs: row.createdAtNs + 7 * days)
+            == "web · \(WorkbenchFormat.date(ns: row.createdAtNs, nowNs: row.createdAtNs)) \(WorkbenchFormat.hourMinute(ns: row.createdAtNs))")
+    }
+
     /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
     /// computer it lost sight of.
     @Test func aCheckpointIsOfferedOnlyWhereOneCanBeTaken() {
