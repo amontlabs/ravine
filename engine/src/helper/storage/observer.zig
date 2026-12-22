@@ -97,6 +97,9 @@ pub const GapReason = enum {
     table_full,
     /// The log was followed again from a later transaction.
     resync,
+    /// Something of a transaction was compared with a copy that may be older than what one missed
+    /// before it gave: what is said of it is true, and more may have changed.
+    older_copy,
     /// The kernel wrote back the log it found at its start, up to transaction `Gap.commit`. All of it
     /// was read before the guest ran, and seen written in place: nothing of it is missing.
     written_back,
@@ -1587,7 +1590,7 @@ pub const Observer = struct {
     /// Says that block `b` was compared with a copy that may be older than a transaction missed:
     /// what is told of it is true, and more may have changed.
     fn compared(self: *Observer, seq: u32, b: u64) void {
-        if (!self.newest(b).sure) self.gap(.{ .reason = .resync, .block = b, .commit = seq });
+        if (!self.newest(b).sure) self.gap(.{ .reason = .older_copy, .block = b, .commit = seq });
     }
 
     /// As `readLayered`, for the blocks of extent trees, as many as one call may read.
@@ -1924,7 +1927,7 @@ pub const Observer = struct {
         };
         // The blocks that list its own may be older than what a transaction missed gave them.
         if (self.unsure) {
-            self.gap(.{ .reason = .resync, .commit = seq, .ino = ino });
+            self.gap(.{ .reason = .older_copy, .commit = seq, .ino = ino });
             return null;
         }
         const exts = self.exts[0..got.extents];
@@ -2174,7 +2177,7 @@ pub const Observer = struct {
         self.unsure = false;
         const n = self.inode(e.ino) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
         // Which file it is may have changed in a transaction missed.
-        if (self.unsure) return self.gap(.{ .reason = .resync, .block = b, .commit = seq, .ino = e.ino });
+        if (self.unsure) return self.gap(.{ .reason = .older_copy, .block = b, .commit = seq, .ino = e.ino });
         const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
         var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
         if (from) |o| {
