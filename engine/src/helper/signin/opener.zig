@@ -81,6 +81,12 @@ extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const
 pub const Exec = struct {
     /// How long the program may take before it is killed.
     timeout_ms: u32 = 10_000,
+    /// `waitpid` without waiting; a test's own holds back a program that ended.
+    reap: *const fn (pid: c.pid_t, status: *c_int) c.pid_t = reapNow,
+
+    fn reapNow(pid: c.pid_t, status: *c_int) c.pid_t {
+        return c.waitpid(pid, status, c.W.NOHANG);
+    }
 
     pub fn runner(self: *Exec) Runner {
         return .{ .ctx = self, .run = run };
@@ -220,9 +226,12 @@ pub const Exec = struct {
         defer if (is_darwin and kq >= 0) {
             _ = c.close(kq);
         };
+        // The kernel tells the end once, and may tell it before the program can be waited for: from
+        // then on the wait is short looks, since no second word of it comes.
+        var told = false;
         while (true) {
             var status: c_int = 0;
-            const rc = c.waitpid(pid, &status, c.W.NOHANG);
+            const rc = self.reap(pid, &status);
             if (rc == pid) {
                 const s: u32 = @bitCast(status);
                 return if (c.W.IFEXITED(s) and c.W.EXITSTATUS(s) == 0) {} else error.Failed;
@@ -234,10 +243,10 @@ pub const Exec = struct {
             const now = listener.nowNs() catch return reapTimedOut(pid);
             if (now >= deadline) return reapTimedOut(pid);
             const left_ns = deadline - now;
-            if (is_darwin and kq >= 0) {
+            if (is_darwin and kq >= 0 and !told) {
                 var out: [1]c.Kevent = undefined;
                 const ts: c.timespec = .{ .sec = @intCast(left_ns / std.time.ns_per_s), .nsec = @intCast(left_ns % std.time.ns_per_s) };
-                _ = c.kevent(kq, &.{}, 0, &out, 1, &ts);
+                told = c.kevent(kq, &.{}, 0, &out, 1, &ts) > 0;
             } else {
                 const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(@min(left_ns, 5 * std.time.ns_per_ms)) };
                 _ = c.nanosleep(&ts, null);
