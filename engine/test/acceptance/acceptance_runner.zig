@@ -247,6 +247,11 @@ fn queryAllFacts(
     return try all.toOwnedSlice(gpa);
 }
 
+/// The requests to the allowed echo host in which the boundary put the secret, among `facts`.
+fn swapsIn(facts: []const u8) usize {
+    return countLines(facts, &.{ "\"kind\":\"request\"", "\"host\":\"" ++ allowed_echo_host ++ "\"", "\"swaps\":1" });
+}
+
 fn hasDeniedRecordLine(record_jsonl: []const u8, host_or_addr: []const u8) bool {
     var it = std.mem.splitScalar(u8, record_jsonl, '\n');
     while (it.next()) |line| {
@@ -1408,14 +1413,15 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         defer r.deinit(gpa);
         const secret_absent_in_guest = std.mem.indexOf(u8, r.stdout, synthetic_secret) == null and
             std.mem.indexOf(u8, r.stderr, synthetic_secret) == null;
-        const placeholder_not_echoed = std.mem.indexOf(u8, r.stdout, "Bearer " ++ expected_placeholder) == null;
+        // A request that never came back holds neither value: only an answer shows the swap.
+        const answered = r.code == 0 and curlStatus(r.stdout) == 200;
+        const placeholder_not_echoed = answered and std.mem.indexOf(u8, r.stdout, "Bearer " ++ expected_placeholder) == null;
 
         // Wait briefly for boundary record lines to land in recorder.
         sys.sleepMs(500);
         const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
         defer gpa.free(facts_jsonl);
-        const swap_recorded = std.mem.indexOf(u8, facts_jsonl, "\"kind\":\"secret_swapped\"") != null or
-            std.mem.indexOf(u8, facts_jsonl, "\"swaps\":1") != null;
+        const swap_recorded = swapsIn(facts_jsonl) > 0;
         const secret_absent_in_record = std.mem.indexOf(u8, facts_jsonl, synthetic_secret) == null;
         const ok = secret_absent_in_guest and placeholder_not_echoed and swap_recorded and secret_absent_in_record;
         if (!ok) {
@@ -1640,8 +1646,12 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     }
 
     // Non-vacuous contrast: same computer sends the same placeholder to the allowed secret host
-    // and the boundary swaps in the real secret value.
+    // and the boundary swaps in the real secret value, in this request and not only in the first
+    // scenario's.
     {
+        const facts_before = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
+        defer gpa.free(facts_before);
+        const swaps_before = swapsIn(facts_before);
         var contrast_res = try runSsh(
             gpa,
             tio,
@@ -1651,16 +1661,17 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         );
         defer contrast_res.deinit(gpa);
         const secret_protected = std.mem.indexOf(u8, contrast_res.stdout, synthetic_secret) == null;
-        const placeholder_was_swapped = std.mem.indexOf(u8, contrast_res.stdout, "Bearer " ++ expected_placeholder) == null;
+        // A request that never came back holds neither value: only an answer shows the swap.
+        const answered = contrast_res.code == 0 and curlStatus(contrast_res.stdout) == 200;
+        const placeholder_was_swapped = answered and std.mem.indexOf(u8, contrast_res.stdout, "Bearer " ++ expected_placeholder) == null;
         sys.sleepMs(400);
         const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
         defer gpa.free(facts_jsonl);
-        const swap_count_ok = std.mem.indexOf(u8, facts_jsonl, "\"kind\":\"secret_swapped\"") != null or
-            std.mem.indexOf(u8, facts_jsonl, "\"swaps\":1") != null;
+        const swap_count_ok = swapsIn(facts_jsonl) > swaps_before;
         const contrast_ok = secret_protected and placeholder_was_swapped and swap_count_ok;
         run2.recordContrast(contrast_ok);
         if (!contrast_ok) {
-            std.debug.print("acceptance: contrast failed: protected={} swapped={} rec={}\n", .{ secret_protected, placeholder_was_swapped, swap_count_ok });
+            std.debug.print("acceptance: contrast failed: protected={} answered={} swapped={} rec={}\nstdout: {s}\nstderr: {s}\n", .{ secret_protected, answered, placeholder_was_swapped, swap_count_ok, contrast_res.stdout, contrast_res.stderr });
             return error.ContrastFailed;
         }
         std.debug.print("acceptance: [ok] contrast verified (allowed host swaps real secret)\n", .{});
