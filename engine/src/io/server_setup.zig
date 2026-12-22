@@ -604,8 +604,25 @@ const script_head: []const u8 =
     \\    exit 1
     \\  }
     \\  case "$HOME" in ''|*"$NL"*) stop missing_args ;; esac
-    \\  HOME_CLEAN=${HOME%/}
+    \\  # Leaves in OUT the path $1 with one slash wherever it has several.
+    \\  squeeze() {
+    \\    OUT="$1"
+    \\    while :; do
+    \\      case "$OUT" in *//*) OUT="${OUT%%//*}/${OUT#*//}" ;; *) return ;; esac
+    \\    done
+    \\  }
+    \\  squeeze "$HOME"
+    \\  HOME_CLEAN=${OUT%/}
     \\  LIB="$HOME_CLEAN/.local/lib/ravine"
+    \\  # Whether the link $1 leads into the programs' directory, with no `..` that leaves it.
+    \\  leads_in() {
+    \\    squeeze "$(readlink "$1" 2>/dev/null || true)"
+    \\    case "$OUT" in
+    \\      *"/.."|*"/../"*) return 1 ;;
+    \\      "$LIB/"*) return 0 ;;
+    \\    esac
+    \\    return 1
+    \\  }
     \\  # Goes along the path $1 as the system does, each link on the way followed: adds each place it
     \\  # passes to ROUTE, one a line, and leaves in AT the one it ends at. Where nothing is, the path
     \\  # goes on as it is given. Stops when what is at a place cannot be told.
@@ -730,19 +747,7 @@ pub const install_script: []const u8 = script_head ++
     \\  BIN="$HOME_CLEAN/.local/bin/ravine"
     \\  check_bin_target() {
     \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then
-    \\      BIN_OK=0
-    \\      if [ -L "$BIN" ]; then
-    \\        BIN_TARGET=$(readlink "$BIN" 2>/dev/null || true)
-    \\        case "$BIN_TARGET" in
-    \\          ".."|*"/.."|*"/../"*|"../"*) ;;
-    \\          "$HOME_CLEAN/.local/lib/ravine/"*) BIN_OK=1 ;;
-    \\        esac
-    \\      fi
-    \\      if [ "$BIN_OK" -ne 1 ]; then
-    \\        cleanup_stage
-    \\        printf 'RAVINE_ERR file_in_way\n'
-    \\        exit 1
-    \\      fi
+    \\      if [ ! -L "$BIN" ] || ! leads_in "$BIN"; then stop file_in_way; fi
     \\    fi
     \\  }
     \\  check_bin_target
@@ -910,15 +915,9 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    systemctl --user daemon-reload >/dev/null 2>&1 || true
     \\  fi
     \\  BIN="$HOME_CLEAN/.local/bin/ravine"
-    \\  if [ -L "$BIN" ]; then
-    \\    TARGET=$(readlink "$BIN" 2>/dev/null || true)
-    \\    case "$TARGET" in
-    \\      *"/.."|*"/../"*|"../"*) ;;
-    \\      "$HOME_CLEAN/.local/lib/ravine/"*)
-    \\        rm -f "$BIN" || stop "$BIN could not be removed"
-    \\        REMOVED_BIN=1
-    \\        ;;
-    \\    esac
+    \\  if [ -L "$BIN" ] && leads_in "$BIN"; then
+    \\    rm -f "$BIN" || stop "$BIN could not be removed"
+    \\    REMOVED_BIN=1
     \\  fi
     \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ]; then
     \\    clear_left .staging-
@@ -1800,10 +1799,16 @@ fn kindAt(path: [:0]const u8) error{ NameTooLong, WriteFailed }!?sys.Info.Kind {
     return info.kind;
 }
 
-/// Whether the link target `target` is under the directory `dir`, with no `..` that leaves it.
+/// Whether the absolute link target `target` is under the directory `dir`, with no `..` that leaves
+/// it, however many slashes either has where one is meant.
 fn pointsInto(target: []const u8, dir: []const u8) bool {
-    if (!std.mem.startsWith(u8, target, dir) or target.len <= dir.len or target[dir.len] != '/') return false;
-    var parts = std.mem.splitScalar(u8, target, '/');
+    if (target.len == 0 or target[0] != '/') return false;
+    var parts = std.mem.tokenizeScalar(u8, target, '/');
+    var wanted = std.mem.tokenizeScalar(u8, dir, '/');
+    while (wanted.next()) |want| {
+        if (!std.mem.eql(u8, parts.next() orelse return false, want)) return false;
+    }
+    if (parts.peek() == null) return false;
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return false;
     }
@@ -2770,6 +2775,32 @@ test "an uninstall goes on only when the engine is known to be stopped, and says
             try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
         }
     };
+}
+
+test "a link to the programs written with more slashes is Ravine's own all the same" {
+    // As an install wrote it for a server whose home is `/`.
+    for (0..2) |how| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
+        try rig.mkdirs(".local/bin");
+        var buf: sys.PathBuf = undefined;
+        try rig.link(try sys.pathZ(&buf, "{s}///.local/lib//ravine/0.1.0/ravine", .{rig.home}), bin_path);
+        if (how == 0) {
+            var res = try rig.install(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            var link_buf: [sys.path_max]u8 = undefined;
+            try rig.expectPath(lib_path ++ "/0.2.0/ravine", try rig.linkAt(bin_path, &link_buf));
+            try testing.expectEqual(@as(c_int, 0), c.unlink(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, bin_path })));
+            try rig.link(try sys.pathZ(&buf, "{s}//.local/lib/ravine/0.2.0/ravine", .{rig.home}), bin_path);
+        }
+        var res = if (how == 0) try rig.uninstall(testing.allocator) else try uninstallHere(testing.allocator, rig.home, null);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.removed_bin);
+        try rig.expectNone(bin_path);
+    }
 }
 
 /// A process that has ended, for the name of what an install left.
