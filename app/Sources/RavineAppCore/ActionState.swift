@@ -165,6 +165,16 @@ public struct ActionEnded: Equatable, Sendable, Identifiable {
     public let key: ActionKey
     public let kind: UserAction.Kind
     public let end: ActionEnd
+
+    /// What the person reads of the end: nil for `done`.
+    public var text: String? {
+        // The engine has one code for a link that waited too long and for an answer given on an ask
+        // that changed since it was read.
+        if case .refused(let error) = end, error.code == .expired, kind == .answerAsk || kind == .dismissAsk {
+            return UserText.askChanged
+        }
+        return end.text
+    }
 }
 
 public enum ActionState: Equatable, Sendable {

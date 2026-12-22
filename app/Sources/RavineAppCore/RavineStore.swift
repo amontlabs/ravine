@@ -1158,7 +1158,7 @@ public final class RavineStore {
             }
         case .refused(let error):
             let notSent = error.code == .handleClosed || error.code == .historyChanged
-            toasts.push(notSent ? .warning : .error, host.placed(ended.end.text ?? error.userMessage))
+            toasts.push(notSent ? .warning : .error, host.placed(ended.text ?? error.userMessage))
         case .failed(let code):
             let fallback = host.placed(ended.end.text ?? UserText.operationFailed(code))
             if let began = setupBegan, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {

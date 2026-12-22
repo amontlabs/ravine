@@ -1216,7 +1216,7 @@ private struct HeldRequestRow: View {
         // The ask as it is drawn: an answer is given on what you saw, and refused as expired
         // when the ask moved on before the tap.
         let shownRevision = computer?.askRevision ?? row.revision
-        let problem = Self.problem(store, key)
+        let problem = store.lastProblem(key)
         let name = computer?.name ?? "Computer #\(row.computer)"
         let history = store.projection?.history
         // A call to a service on this Mac names its port and the label you gave it, and no host.
@@ -1321,15 +1321,6 @@ private struct HeldRequestRow: View {
                 RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
                     .strokeBorder(palette.amberText, lineWidth: 1)
             }
-    }
-
-    /// Why the last answer on this line was not taken. The engine refuses with `expired` an
-    /// answer given on an ask that changed since it was shown, and says so in the ask's words.
-    @MainActor
-    static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
-        guard store.actions[key] == nil, let end = store.actions.lastEnd(key)?.end else { return nil }
-        if case .refused(let error) = end, error.code == .expired { return DesignCopy.Asks.expired }
-        return end.text
     }
 
 }

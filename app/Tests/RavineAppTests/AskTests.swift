@@ -107,9 +107,29 @@ import Testing
             return
         }
         #expect(error.code == .expired)
+        // The engine has the same code for a link that expired: the notice and the row speak of the ask.
+        #expect(h.store.toasts.items.last?.message == DesignCopy.Asks.expired)
+        #expect(h.store.lastProblem(key) == DesignCopy.Asks.expired)
         let still = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
         #expect(still.status == .held && still.copies == 2 && still.awaitsAnswer)
         #expect(h.engine.runningOps.isEmpty)
+        await h.stop()
+    }
+
+    /// What cannot be done names the server its computer is on, in the row as in the notice.
+    @Test func whyAnAnswerWasNotTakenNamesTheServer() async throws {
+        let s = try await setup()
+        let h = s.h
+        h.store.host = .remote("devbox")
+        let line = try #require(h.engine.holdRequest(s.computer, host: "", method: "GET", path: "/a", service: 11434))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
+        await h.store.submitAnswered(
+            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: .alwaysDeny, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        let key = ActionKey.askLine(computer: s.computer, line: line)
+        try await h.eventually("refused") { h.store.actions.lastEnd(key) != nil }
+        #expect(h.store.lastProblem(key)?.hasPrefix("A call to a service on devbox is answered once") == true)
         await h.stop()
     }
 
