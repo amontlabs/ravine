@@ -1819,6 +1819,81 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
 
+/// A callback in the middle of its exchange: the browser asked, and the guest was sent the request
+/// and says nothing yet.
+const Exchange = struct {
+    dir: daemon.lock.TestDir,
+    server: serve.Server,
+    ports: signin_mod.Ports,
+    listen: sys.Fd,
+    browser: sys.Fd,
+    guest: sys.Fd,
+
+    fn start(e: *Exchange) !void {
+        e.dir = try daemon.lock.TestDir.make();
+        errdefer removeTree(e.dir.path());
+        e.server = .{ .gpa = gpa, .listener = undefined, .target = undefined, .uid = sys.geteuid() };
+        var b: sys.PathBuf = undefined;
+        e.listen = try io.socket.listen(try sys.pathZ(&b, "{s}/callback.sock", .{e.dir.path()}));
+        errdefer sys.close(e.listen);
+        try e.ports.init(gpa, &e.server, e.dir.path());
+        errdefer e.ports.closeAll();
+        const port = try freeLoopbackPort();
+        var link: [256]u8 = undefined;
+        try e.ports.open(3, try std.fmt.bufPrint(&link, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port}));
+        e.browser = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        errdefer sys.close(e.browser);
+        io.socket.setTimeouts(e.browser, 5000);
+        var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        try testing.expectEqual(@as(c_int, 0), c.connect(e.browser, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        var request: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&request, "GET /callback?code=1&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        try io.socket.sendAll(e.browser, text);
+        try testing.expect(try io.socket.pollReadable(e.listen, 5000));
+        e.guest = (try io.socket.acceptNext(e.listen)) orelse return error.TestUnexpectedResult;
+        errdefer sys.close(e.guest);
+        io.socket.setTimeouts(e.guest, 5000);
+        var got: [512]u8 = undefined;
+        const n = try io.socket.recvFull(e.guest, &got);
+        try testing.expectEqualStrings("SILC", got[0..4]);
+        try testing.expectEqual(port, std.mem.readInt(u16, got[4..6], .big));
+        try testing.expectEqualStrings(text, got[6..n]);
+    }
+
+    fn end(e: *Exchange) void {
+        e.ports.closeAll();
+        sys.close(e.guest);
+        sys.close(e.browser);
+        sys.close(e.listen);
+        removeTree(e.dir.path());
+    }
+};
+
+test "a callback port closes at once while the computer has not answered" {
+    var e: Exchange = undefined;
+    try e.start();
+    defer e.end();
+    const start = try sys.tryAwakeNs();
+    e.ports.close(3);
+    try testing.expect(elapsedMs(start) < 2000);
+    var page: [2048]u8 = undefined;
+    const n = try io.socket.recvFull(e.browser, &page);
+    try testing.expectEqualStrings(signin.answer.unclear_page, page[0..n]);
+}
+
+test "a program that answers and keeps its connection is a sign-in that arrived" {
+    var e: Exchange = undefined;
+    try e.start();
+    defer e.end();
+    try io.socket.sendAll(e.guest, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n<script>");
+    var page: [2048]u8 = undefined;
+    const n = try io.socket.recvFull(e.browser, &page);
+    try testing.expectEqualStrings(signin.answer.received_page, page[0..n]);
+    const start = try sys.tryAwakeNs();
+    e.ports.close(3);
+    try testing.expect(elapsedMs(start) < 2000);
+}
+
 fn caseAuthorityServedOnCaSock(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, try limited(1, &.{"example.com"}));

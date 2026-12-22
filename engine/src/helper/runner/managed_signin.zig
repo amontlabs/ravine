@@ -32,8 +32,6 @@ pub const browser_port: u32 = 2201;
 pub const callback_port: u32 = 2202;
 /// The callback ports open at once.
 pub const ports_max = 4;
-/// What a forward's exchange waits for each read or write of the guest.
-const exchange_timeout_ms = 10_000;
 /// What a forward's exchange takes in all: a guest that sends its reply a byte at a time never
 /// holds the port's one thread longer.
 const exchange_total_ms = 15_000;
@@ -148,33 +146,42 @@ pub const Port = struct {
     fn exchange(ctx: *anyopaque, request: []const u8, reply: listener.Reply) listener.ExchangeError!void {
         const p: *Port = @ptrCast(@alignCast(ctx));
         const start_ns = sys.tryAwakeNs() catch return error.UpstreamFailed;
-        const deadline_ns = start_ns + exchange_total_ms * std.time.ns_per_ms;
+        const until = start_ns + exchange_total_ms * std.time.ns_per_ms;
         const fd = io.socket.connect(p.ports.callbackPath()) catch return error.UpstreamFailed;
         defer sys.close(fd);
-        io.socket.setTimeouts(fd, exchange_timeout_ms);
+        io.socket.setNonBlocking(fd) catch return error.UpstreamFailed;
         var head: [6]u8 = undefined;
         @memcpy(head[0..4], "SILC");
         std.mem.writeInt(u16, head[4..6], p.port.port, .big);
-        io.socket.sendAll(fd, &head) catch return error.UpstreamFailed;
-        io.socket.sendAll(fd, request) catch return error.UpstreamFailed;
+        try p.send(fd, &head, until);
+        try p.send(fd, request, until);
         _ = c.shutdown(fd, 1);
         var buf: [16 * 1024]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
-        var any = false;
         while (true) {
-            const now = sys.tryAwakeNs() catch return error.UpstreamFailed;
-            if (now >= deadline_ns) return error.UpstreamFailed;
-            const rem_ns = deadline_ns - now;
-            if (rem_ns < exchange_timeout_ms * std.time.ns_per_ms) {
-                if (!(io.socket.pollReadable(fd, @intCast(rem_ns / std.time.ns_per_ms + 1)) catch false)) return error.UpstreamFailed;
-            }
+            try p.wait(fd, io.socket.poll_in, until);
             const n = io.socket.recvSome(fd, &buf) catch return error.UpstreamFailed;
-            const got = n orelse return error.UpstreamFailed;
-            if (got == 0) break;
-            any = true;
+            const got = n orelse continue;
+            if (got == 0) return;
             reply.write(buf[0..got]) catch return error.UpstreamFailed;
         }
-        if (!any) return error.UpstreamFailed;
+    }
+
+    fn send(p: *Port, fd: Fd, bytes: []const u8, until: u64) listener.ExchangeError!void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            try p.wait(fd, io.socket.poll_out, until);
+            done += io.socket.sendSome(fd, bytes[done..]) catch return error.UpstreamFailed;
+        }
+    }
+
+    /// Waits for the guest until `until`. The port's close ends the wait: a guest that does not
+    /// answer never holds up the close, nor the computer's stop.
+    fn wait(p: *Port, fd: Fd, events: i16, until: u64) listener.ExchangeError!void {
+        return switch (serve.waitReady(fd, events, &p.wake, &p.closing, until)) {
+            .ready => {},
+            .stopping, .timed_out => error.UpstreamFailed,
+        };
     }
 };
 
