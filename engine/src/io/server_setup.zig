@@ -862,7 +862,7 @@ pub const install_script: []const u8 = script_head ++
     \\  # The new version runs: what it replaced goes, and what installs before it kept.
     \\  if [ -d "$OLD" ] && [ ! -L "$OLD" ] && only_files "$OLD"; then take_files "$OLD" || true; fi
     \\  clear_left .old-
-    \\  printf 'RAVINE_OK\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
+    \\  printf 'HOME=%s\nDATA=%s\nRAVINE_OK\n' "$HOME_CLEAN" "$DATA_DIR"
     \\  exit 0
     \\}
     \\
@@ -1285,8 +1285,13 @@ const Push = struct {
                 self.within(limits.finish_ms);
             }
             try self.take(line);
+            // Its last word: only the session's own end is left, and nothing hangs on that.
+            if (self.said_ok) return self.within(@min(limits.finish_ms, end_ms));
         }
     }
+
+    /// How long the session of an install that is done is waited for.
+    const end_ms = 2000;
 
     /// The most steps that renew the wait for the end: `install_script` says fewer.
     const steps_max = 24;
@@ -1404,9 +1409,9 @@ const Push = struct {
             .hash_mismatch
         else if (self.said_service_failed)
             .service_start_failed
-        else if (self.said_ok and code == 0 and !self.send_failed)
+        else if (self.said_ok)
             .ok
-        else if (self.sent_all and self.detail == null and !self.said_ok and (code == null or code == 255))
+        else if (self.sent_all and self.detail == null and (code == null or code == 255))
             .unfinished
         else if (code == 255)
             .unreachable_host
@@ -3217,6 +3222,27 @@ test "every step an install takes on the server after the files is said, and one
     var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 2000 } });
     defer res.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
+}
+
+test "an install whose script said it is done is done, however its connection ends" {
+    const talk = "printf 'RAVINE_READY\\n'\nwhile IFS= read -r line; do if [ \"$line\" = END ]; then break; fi; done\nprintf 'RAVINE_STREAM\\n'\ncat >/dev/null\nprintf 'HOME=/home/me\\nDATA=/home/me/data\\nRAVINE_OK\\n'\n";
+    for ([_][]const u8{ "exit 0", "exit 255", "kill -9 $$", "exec sleep 60", "exec </dev/null >/dev/null; exec sleep 60" }) |end| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        var body_buf: [512]u8 = undefined;
+        rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-done", try std.fmt.bufPrint(&body_buf, "{s}{s}", .{ talk, end }), &rig.ssh_buf);
+        const deadline = try socket.Deadline.afterMs(30_000);
+        var res = try rig.install(testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expect(!deadline.expired());
+        try testing.expectEqual(InstallOutcome.ok, res.outcome);
+        try testing.expectEqualStrings("/home/me/.local/bin/ravine", res.remote_ravine_path.?);
+        try testing.expectEqualStrings("/home/me/data", res.remote_data_dir.?);
+    }
+    // The script says it last.
+    const said = std.mem.lastIndexOf(u8, install_script, "RAVINE_OK\\n'").?;
+    try testing.expectEqualStrings("RAVINE_OK\\n' \"$HOME_CLEAN\" \"$DATA_DIR\"\n  exit 0\n}\n", install_script[said..]);
 }
 
 /// An ssh whose command goes on when the ssh itself is ended, as on a server.
