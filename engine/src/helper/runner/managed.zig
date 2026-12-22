@@ -582,6 +582,9 @@ pub const Runner = struct {
     /// `bridge_mutex`.
     fn takeConnections(r: *Runner) void {
         const l = r.link orelse return;
+        if (l.connectionsWaiting() == 0) return;
+        // Their own reports came first, and may still be in the rings.
+        r.drainRingsLocked();
         var heard = false;
         while (l.nextConnection()) |ev| {
             const m = r.matcher orelse continue;

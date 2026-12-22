@@ -2293,15 +2293,24 @@ const Rings = struct {
 
     /// A write of file `ino` on device `dev` in transaction `tid`, on the file ring, committed.
     fn write(self: *Rings, ino: u64, dev: u32, tid: u32) void {
+        self.put(.write, ino, 1, tid, dev);
+    }
+
+    /// The SYN of a connection to `ip`:`port`, with its initial sequence number.
+    fn syn(self: *Rings, ip: [4]u8, port: u16, isn: u32) void {
+        self.put(.tcp_syn, @as(u64, std.mem.readInt(u32, &ip, .little)) << 32, 40000 | @as(u32, port) << 16, isn, 0);
+    }
+
+    fn put(self: *Rings, kind: daemon.ring_drain.Kind, ino: u64, gen: u32, tid: u32, dev: u32) void {
         const ring_drain = daemon.ring_drain;
         const ring = 1;
         const seq = self.seq[ring];
         var rec: [ring_drain.rec_size]u8 = @splat(0);
         std.mem.writeInt(u64, rec[0..8], @as(u64, seq) + 1, .little);
-        std.mem.writeInt(u16, rec[8..10], @backingInt(ring_drain.Kind.write), .little);
+        std.mem.writeInt(u16, rec[8..10], @backingInt(kind), .little);
         std.mem.writeInt(u32, rec[28..32], 1, .little);
         std.mem.writeInt(u64, rec[32..40], ino, .little);
-        std.mem.writeInt(u32, rec[40..44], 1, .little);
+        std.mem.writeInt(u32, rec[40..44], gen, .little);
         std.mem.writeInt(u32, rec[44..48], tid, .little);
         std.mem.writeInt(u32, rec[48..52], dev, .little);
         const data = std.mem.readInt(u64, self.buf[56 + 8 * ring ..][0..8], .little);
@@ -2459,6 +2468,34 @@ fn caseOpinionsNameTheirLines(slot: usize) !void {
     try testing.expectEqual(@as(usize, 1), matched);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"boundary\"") != null);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"disk_tap\"") != null);
+    try run.stop();
+}
+
+/// A connection's line is held against the reports made before it, those still in the ring too;
+/// one that names no key is held against none.
+fn caseConnectionReadsItsReport(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    rings.syn(.{ 93, 184, 216, 34 }, 443, 77);
+    run.r.region = rings.buf;
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    const start = "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":";
+    const rest = ",\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20";
+    hook.line_fn(hook.ctx, start ++ "1" ++ rest ++ ",\"isn\":77}\n");
+    hook.line_fn(hook.ctx, start ++ "2" ++ rest ++ "}\n");
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    // The process that made it is of no run, which only its report says.
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":1,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
     try run.stop();
 }
 
@@ -2996,6 +3033,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseSecretAttachDetachWipe,
         caseBurstOfRingRecords,
         caseOpinionsNameTheirLines,
+        caseConnectionReadsItsReport,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,
