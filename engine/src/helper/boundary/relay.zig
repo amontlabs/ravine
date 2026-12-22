@@ -1410,7 +1410,7 @@ const Connection = struct {
         };
         switch (outcome) {
             .go => |y| {
-                if (!self.registry().release(&self.entry)) {
+                if (!self.registry().release(&self.entry, y != null)) {
                     self.giveBack(y);
                     self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
                     return null;
