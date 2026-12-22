@@ -63,6 +63,8 @@ public enum ServerVersionState: Equatable, Sendable {
     case same
     case updating(from: String?, to: String)
     case newer(remoteVersion: String?)
+    /// The server is older, and is updated once it answers.
+    case older(remoteVersion: String?)
     /// The server is older, and its last update did not succeed.
     case updateFailed(from: String?, to: String)
 }
@@ -546,6 +548,8 @@ public final class FleetStore {
             if case .updateFailed(let from, let to) = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) {
                 return .updateFailed(from: from, to: to)
             }
+            // It is this Mac that is newer: the server is updated at a later try.
+            if case .older = serverUpdateState[host], let error, Self.isVersionUnsupportedError(error) { return .connecting }
             if let error, Self.isVersionUnsupportedError(error) {
                 let remote = remoteVersions[host].flatMap { $0 != localVersion ? $0 : nil }
                 return .updateMacApp(localVersion: localVersion, remoteVersion: remote)
@@ -745,23 +749,24 @@ public final class FleetStore {
             }
             let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
             if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
-                let known = switch self.serverUpdateState[host] {
-                case .newer(let probed?): probed != self.localVersion
-                case .updateFailed: true
-                case .newer(nil), .same, .updating, nil: false
-                }
-                if !known {
+                let asks: Bool
+                switch self.serverUpdateState[host] {
+                case .newer(let probed?) where probed != self.localVersion: asks = false
+                case .updateFailed: asks = false
+                case .older: asks = true
+                case .newer, .same, .updating, nil:
                     self.remoteVersions[host] = nil
                     self.serverUpdateState[host] = .newer(remoteVersion: nil)
-                    if case .remote(let name) = host { self.scheduleNewerVersionProbeIfNeeded(for: name) }
+                    asks = true
                 }
+                if asks, case .remote(let name) = host { self.scheduleNewerVersionProbeIfNeeded(for: name) }
             }
             if state.isLive, !wasLive, case .remote(let name) = host {
                 self.timesReached[name, default: 0] += 1
                 self.probedNewerVersionHosts.remove(name)
                 self.versionProbeTasks.removeValue(forKey: name)?.cancel()
                 switch self.serverUpdateState[host] {
-                case .newer, .updateFailed: self.serverUpdateState[host] = .same
+                case .newer, .older, .updateFailed: self.serverUpdateState[host] = .same
                 case .same, .updating, nil: break
                 }
                 if let p = store?.projection {
@@ -1167,8 +1172,12 @@ public final class FleetStore {
             defer { if !Task.isCancelled { self?.versionProbeTasks.removeValue(forKey: hostName) } }
             let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
             // Without an answer nothing was learned: the next try to connect asks again.
-            guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil, case .newer = self.serverUpdateState[host],
+            guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil,
                   let check, check.outcome != .unreachable else { return }
+            switch self.serverUpdateState[host] {
+            case .newer, .older: break
+            case .same, .updating, .updateFailed, nil: return
+            }
             self.probedNewerVersionHosts.insert(hostName)
             if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
                self.hasCustomServerInstaller || self.bundleDirectoryProvider() != nil {
@@ -1227,21 +1236,33 @@ public final class FleetStore {
         if !task.isCancelled { updateTasks.removeValue(forKey: name) }
     }
 
+    /// An update began and the server did not answer: nothing was learned, and it is asked again at its
+    /// next connection, or try at one. `before` is what was known of it.
+    private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?) {
+        let host = HostID.remote(hostName)
+        attemptedAutoUpdateVersions[hostName] = nil
+        probedNewerVersionHosts.remove(hostName)
+        if remoteStores[hostName]?.connectionState.isLive == true {
+            serverUpdateState[host] = .same
+        } else if case .newer(.some) = before {
+            serverUpdateState[host] = before
+        } else {
+            serverUpdateState[host] = fromVersion.map { .older(remoteVersion: $0) } ?? .same
+        }
+    }
+
     private func performInPlaceUpdate(hostName: String, entry hostEntry: HostEntry, fromVersion: String?) async {
         guard !Task.isCancelled else { return }
         let bundleURL = bundleDirectoryProvider()
         guard bundleURL != nil || hasCustomServerInstaller else { return }
-        let host = HostID.remote(hostName), targetVersion = localVersion
+        let host = HostID.remote(hostName), targetVersion = localVersion, before = serverUpdateState[host]
         serverUpdateState[host] = .updating(from: fromVersion, to: targetVersion)
         // Another Mac can have updated it since it was last asked.
         let checker = serverChecker
         let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
         guard let check, check.outcome != .unreachable else {
-            // Nothing was learned: the server is asked again at its next connection, or try at one.
-            attemptedAutoUpdateVersions[hostName] = nil
-            probedNewerVersionHosts.remove(hostName)
-            serverUpdateState[host] = .same
+            updateUnanswered(hostName, fromVersion: fromVersion, before: before)
             return
         }
         guard Self.isUpdatable(check) else {

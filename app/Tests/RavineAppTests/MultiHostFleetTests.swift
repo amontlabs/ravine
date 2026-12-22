@@ -1826,6 +1826,17 @@ final class FleetHarness {
             try await waitUntil("devbox updated and live") { installs() == 1 && fleet.reachability(of: devbox) == .live }
             #expect(checks() >= 6)
         }
+        // Once it is known to be older, no silence makes it one that asks for this Mac to be updated.
+        try await updating([older, silence], unsupported: true) { fleet, _, checks, installs in
+            try await waitUntil("devbox is known older, and silent") { checks() >= 3 }
+            let asked = checks()
+            var shown: Set<String> = []
+            while checks() < asked + 3 {
+                shown.insert(fleet.reachability(of: devbox).badge())
+                await Task.yield()
+            }
+            #expect(shown == ["Connecting"] && fleet.remoteVersions[devbox] == "0.1.0" && installs() == 0)
+        }
     }
 
     /// An older server that could not be updated says that, at every later try too: updating this
