@@ -205,7 +205,8 @@ pub const Files = struct {
 
 /// The files and directories whose blocks the disk source forgot, by inode. What is said of one, or
 /// of a name in one, is in doubt up to the commit its inode next changed in, when the disk source
-/// reads it again. Inodes that share their low 22 bits share their doubt.
+/// reads it again. An inode has a bit of its own up to the 4,194,304 of the largest disk there is; those
+/// of a filesystem made with more are kept one by one, as many as there is room for.
 pub const Blind = struct {
     now: [words]u64,
     /// Those ever forgotten: no other is in doubt.
@@ -217,7 +218,12 @@ pub const Blind = struct {
     /// How many are forgotten now, and the last commit one was read again in.
     len: u32,
     learned_to: Tid,
+    /// The inodes past the bits. One whose place another took is in doubt up to `high_lost`, and so is
+    /// every one of them.
+    high: [512]High,
+    high_lost: ?Tid,
 
+    const High = struct { ino: u64 = 0, now: bool = false, turn: Turn = .{} };
     const inodes = 1 << 22;
     const words = inodes / 64;
     const Turn = struct { bit: u32 = none, forgot: Tid = 0, learned: Tid = 0 };
@@ -230,10 +236,8 @@ pub const Blind = struct {
         self.lost = .{};
         self.len = 0;
         self.learned_to = 0;
-    }
-
-    fn bitOf(ino: u64) u32 {
-        return @intCast(ino & (inodes - 1));
+        @memset(&self.high, .{});
+        self.high_lost = null;
     }
 
     fn has(set: *const [words]u64, bit: u32) bool {
@@ -257,7 +261,18 @@ pub const Blind = struct {
 
     /// The disk source forgot inode `ino` while it read commit `commit`.
     pub fn forget(self: *Blind, ino: u64, commit: Tid) void {
-        const bit = bitOf(ino);
+        if (ino >= inodes) {
+            const h = &self.high[@intCast(ino % self.high.len)];
+            if (h.ino != ino) {
+                if (h.ino != 0) self.high_lost = @max(self.high_lost orelse 0, if (h.now) std.math.maxInt(Tid) else h.turn.learned);
+                h.* = .{ .ino = ino };
+            }
+            if (!h.now) self.len += 1;
+            h.now = true;
+            h.turn.forgot = @max(h.turn.forgot, commit);
+            return;
+        }
+        const bit: u32 = @intCast(ino);
         const word = @as(u64, 1) << @intCast(bit % 64);
         if (!has(&self.now, bit)) self.len += 1;
         self.now[bit / 64] |= word;
@@ -269,7 +284,16 @@ pub const Blind = struct {
     /// The inode changed in commit `commit`, and the disk source read it again; not when it forgot
     /// it in that commit, which could be because it found no room for it.
     pub fn changed(self: *Blind, ino: u64, commit: Tid) void {
-        const bit = bitOf(ino);
+        if (ino >= inodes) {
+            const h = &self.high[@intCast(ino % self.high.len)];
+            if (h.ino != ino or !h.now or h.turn.forgot >= commit) return;
+            h.now = false;
+            h.turn.learned = @max(h.turn.learned, commit);
+            self.len -= 1;
+            self.learned_to = @max(self.learned_to, commit);
+            return;
+        }
+        const bit: u32 = @intCast(ino);
         if (!has(&self.now, bit) or self.turnOf(bit).forgot >= commit) return;
         self.now[bit / 64] &= ~(@as(u64, 1) << @intCast(bit % 64));
         self.len -= 1;
@@ -280,7 +304,12 @@ pub const Blind = struct {
 
     /// Whether what the disk showed of the inode in commit `commit` is not all said.
     pub fn is(self: *const Blind, ino: u64, commit: Tid) bool {
-        const bit = bitOf(ino);
+        if (ino >= inodes) {
+            if (self.high_lost) |t| if (commit <= t) return true;
+            const h = &self.high[@intCast(ino % self.high.len)];
+            return h.ino == ino and (h.now or commit <= h.turn.learned);
+        }
+        const bit: u32 = @intCast(ino);
         if (has(&self.now, bit)) return true;
         return has(&self.ever, bit) and commit <= self.turnOf(bit).learned;
     }
@@ -308,6 +337,28 @@ test "a forgotten inode is in doubt up to the commit it changed in, and no other
     b.forget(5 + 4096, 20);
     b.changed(5 + 4096, 21);
     try testing.expect(b.is(5, 12) and !b.is(5, 22) and !b.is(6, 1));
+}
+
+test "a forgotten inode is in doubt until it changes itself, whatever others share of its number" {
+    const b = try testing.allocator.create(Blind);
+    defer testing.allocator.destroy(b);
+    b.clear();
+    const far = 1 << 22;
+    b.forget(1000, 10);
+    b.changed(1000 + far, 11);
+    b.changed(1000 + 3 * far, 11);
+    try testing.expect(b.is(1000, 12) and !b.is(1000 + far, 12) and !b.is(1000 + 3 * far, 12));
+    b.forget(1000 + far, 12);
+    b.changed(1000, 13);
+    b.changed(1000 + 2 * far, 13);
+    try testing.expect(!b.is(1000, 14) and b.is(1000 + far, 14) and !b.is(1000 + 2 * far, 14));
+    b.changed(1000 + far, 14);
+    try testing.expect(b.is(1000 + far, 14) and !b.is(1000 + far, 15) and !b.any(15));
+    // More of them than are kept one by one: in doubt for good, and those below are not.
+    for (0..5000) |i| b.forget(far + i * 7, 15);
+    for (0..5000) |i| try testing.expect(b.is(far + i * 7, 16) and !b.is(2000 + i, 16));
+    for (0..5000) |i| b.changed(far + i * 7, 16);
+    try testing.expect(b.is(far, 17) and b.any(17));
 }
 
 test "names made and removed come to the same in any order, and to another when one differs" {
