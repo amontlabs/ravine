@@ -264,6 +264,13 @@ pub const Bridge = struct {
         return .{ .m = m, .count = c, .next = start, .start = start, .next_line = first_line, .disk = disk };
     }
 
+    /// What the matcher holds of the bridge's count; null when it does not know it.
+    fn countInfo(self: *const Bridge) ?matcher.counts.CountInfo {
+        return self.m.counts.infoConst(self.count) catch |err| switch (err) {
+            error.UnknownCount, error.TooMany, error.AlreadyDecided, error.TooLong => null,
+        };
+    }
+
     fn onRootDisk(self: *const Bridge, dev: u32) bool {
         for (self.disk.devs) |d| {
             if (d == dev) return true;
@@ -366,6 +373,9 @@ pub const Bridge = struct {
     /// not hold.
     fn settle(self: *Bridge) void {
         const through = if (self.held) |h| @min(h, self.next) else self.next;
+        // The matcher looks at every open report again once it is told: a drain that read nothing
+        // tells it nothing.
+        if (self.countInfo()) |info| if (info.drained >= through) return;
         self.m.drained(self.count, through) catch |err| switch (err) {
             error.UnknownCount, error.TooMany, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
@@ -582,9 +592,7 @@ pub const Bridge = struct {
     /// on the disk.
     fn nextCommit(self: *const Bridge) Tid {
         if (self.last_commit) |t| return t +% 1;
-        const info = self.m.counts.infoConst(self.count) catch |err| switch (err) {
-            error.UnknownCount, error.TooMany, error.AlreadyDecided, error.TooLong => return 1,
-        };
+        const info = self.countInfo() orelse return 1;
         return info.commit +% 1;
     }
 
@@ -727,6 +735,8 @@ pub const Bridge = struct {
         self.batch_len -= done;
         const seen: Tid = if (newest) |t| (if (self.gap_through) |g| @max(t, g) else t) else self.gap_through orelse return;
         const through = if (self.deliver_hold) |h| (if (h == 0) return else @min(seen, h - 1)) else seen;
+        // Told once: a lost commit keeps `seen` as it is on every later flush.
+        if (self.countInfo()) |info| if (info.delivered >= through) return;
         self.m.delivered(self.count, through) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };

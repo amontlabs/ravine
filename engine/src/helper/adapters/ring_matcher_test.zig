@@ -1038,3 +1038,29 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
     try testing.expect(opinion.eql(.{ .matched = 1 }));
 }
+
+test "a drain and a flush with nothing new never make the matcher look at its open reports again" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    // A commit lost and applied: every later flush has it as the newest delivered.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .transaction, .block = 0, .commit = 4 } });
+    r.drain();
+    r.b.flushFacts();
+    try testing.expect(r.m.unsettled);
+    _ = try r.m.decide();
+    try testing.expectEqual(@as(types.Tid, 4), (try r.m.counts.infoConst(0)).delivered);
+    r.drain();
+    r.b.flushFacts();
+    try testing.expect(!r.m.unsettled);
+    // A record read, or a commit applied, does.
+    r.k.emit(proc, .{ .kind = kind(.cgroup), .pser = 100 });
+    r.drain();
+    try testing.expect(r.m.unsettled);
+    _ = try r.m.decide();
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.b.flushFacts();
+    try testing.expect(r.m.unsettled);
+    try testing.expectEqual(@as(types.Tid, 5), (try r.m.counts.infoConst(0)).delivered);
+}
