@@ -155,8 +155,10 @@ pub const Config = struct {
     tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
-    /// Worker threads, from 1 to `workers_max`.
-    workers: u8 = 4,
+    /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
+    /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
+    /// hang, for up to minutes, leave one to the stop or the narrowing of another.
+    workers: u8 = 5,
     /// Import worker threads, from 1 to `import_threads`.
     import_workers: usize = import_threads,
     /// Where an import's scripts run in place of the computer's SSH: a test gives a local guest.

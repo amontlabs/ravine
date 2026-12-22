@@ -364,6 +364,10 @@ const Fake = struct {
     lines_given: usize = 0,
     lines_ended: usize = 0,
 
+    /// The commands it leaves unanswered until the test lets go of them (`letGo`), and how many of
+    /// each it was sent.
+    kept: std.EnumArray(CommandTag, std.atomic.Value(bool)) = .initFill(.init(false)),
+    came: std.EnumArray(CommandTag, std.atomic.Value(usize)) = .initFill(.init(0)),
     /// How long it takes to apply a policy, to take an answer, and to hand over its lifeline or
     /// refuse it.
     delay_apply_ms: u32 = 0,
@@ -552,6 +556,24 @@ const Fake = struct {
         return holds(text, want);
     }
 
+    /// Leaves every `tag` unanswered from now on.
+    fn keep(f: *Fake, tag: CommandTag) void {
+        f.kept.getPtr(tag).store(true, .release);
+    }
+
+    fn letGo(f: *Fake, tag: CommandTag) void {
+        f.kept.getPtr(tag).store(false, .release);
+    }
+
+    /// Waits until it was sent `n` of `tag`.
+    fn waitSent(f: *Fake, tag: CommandTag, n: usize) !void {
+        const begun = try sys.tryAwakeNs();
+        while (f.came.getPtr(tag).load(.acquire) < n) {
+            if (try msSince(begun) > patience_ms) return error.TimedOut;
+            sleepUs(500);
+        }
+    }
+
     fn serveAt(f: *Fake, fd: sys.Fd, i: usize) void {
         defer f.ended[i].store(true, .release);
         f.serve(fd);
@@ -590,6 +612,8 @@ const Fake = struct {
             len += n;
             while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
+                _ = f.came.getPtr(cmd).fetchAdd(1, .acq_rel);
+                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) sleepUs(500);
                 switch (cmd) {
                     // Answered with a descriptor, which ends the connection.
                     .lifeline => {
@@ -3918,6 +3942,33 @@ fn isReachedAt(comptime id: u64) fn (*const Seen) bool {
     }.reached;
 }
 
+/// As many workers as the engine has.
+const engine_workers = (helper.Config{ .data_dir = "", .helper_bin = "", .base_disk_path = "" }).workers;
+
+/// How long a test waits for what must come: long, for a busy disk can hold a flush for seconds.
+const patience_ms = 20_000;
+
+fn narrowingOf(id: u64, epoch: u64) core.Effect {
+    return .{ .update_network_mode = .{ .change = .{ .computer = cid(id), .mode = .limited }, .epoch = epoch, .narrowing = true } };
+}
+
+/// Computer `id`, the next that is set up, with the fake helper `f`, which keeps its start waiting for
+/// its status: that start.
+fn keptStart(b: *Bench, f: *Fake, id: u64, name: []const u8) !core.Effect {
+    const at = b.world.state.computers.len;
+    try b.setUp(id, name, .open);
+    try b.fake(f, id);
+    b.computerRow(at).state = .starting;
+    f.keep(.status);
+    return .{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } };
+}
+
+/// The fork of computer `source` into `fork`, whose row it adds.
+fn forkOf(b: *Bench, source: u64, fork: u64) !core.Effect {
+    try b.world.computer(fork, "fork", .setting_up, .open, 0);
+    return .{ .fork_computer = .{ .source = cid(source), .checkpoint = @fromBackingInt(7), .fork = cid(fork), .name = try api.ComputerName.init("fork") } };
+}
+
 /// Issues `effect` and waits for nothing.
 fn issue(b: *Bench, effect: core.Effect) void {
     const row = rowOf(effect);
@@ -3940,18 +3991,69 @@ fn deletionOf(secret: u64, holders: []const u64) !core.Effect {
 
 test "an answer for a computer two of whose changes are under way is handed over at once" {
     var b: Bench = undefined;
-    try b.make(.{ .cmd_timeout_ms = 5_000, .workers = 4 });
+    try b.make(.{ .cmd_timeout_ms = 5_000, .workers = engine_workers });
     defer b.deinit();
     var f: Fake = undefined;
     try runFake(&b, &f, 1, "main");
     defer f.stop();
     b.sink.setLive(&.{cid(1)});
     f.delay_apply_ms = 1_500;
-    for (2..4) |epoch| issue(&b, .{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .limited }, .epoch = epoch, .narrowing = true } });
+    for (2..4) |epoch| issue(&b, narrowingOf(1, epoch));
     sys.sleepMs(100);
     const begun = try sys.tryAwakeNs();
     try testing.expectEqual(ok, try b.run(answerOf(1)));
     try testing.expect(try msSince(begun) < 700);
+}
+
+test "what three computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+    const Case = enum {
+        /// Two start, and one forks.
+        starts_and_fork,
+        /// Two have two answers each under way.
+        answers,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = 60_000, .start_timeout_ms = 60_000, .workers = engine_workers });
+        defer b.deinit();
+        var one: Fake = undefined;
+        try runFake(&b, &one, 1, "main");
+        defer one.stop();
+        var two: Fake = undefined;
+        try runFake(&b, &two, 2, "second");
+        defer two.stop();
+        var other: Fake = undefined;
+        try runFake(&b, &other, 65, "other");
+        defer other.stop();
+        var ten: Fake = undefined;
+        const start_ten = try keptStart(&b, &ten, 10, "ten");
+        defer ten.stop();
+        var eleven: Fake = undefined;
+        const start_eleven = try keptStart(&b, &eleven, 11, "eleven");
+        defer eleven.stop();
+        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(20) });
+        switch (case) {
+            .starts_and_fork => {
+                one.keep(.fork);
+                issue(&b, start_ten);
+                issue(&b, start_eleven);
+                issue(&b, try forkOf(&b, 1, 20));
+                try ten.waitSent(.status, 1);
+                try eleven.waitSent(.status, 1);
+                try one.waitSent(.fork, 1);
+            },
+            .answers => for ([_]*Fake{ &one, &two }) |f| {
+                f.keep(.answer);
+                for (0..2) |_| issue(&b, answerOf(f.id));
+                try f.waitSent(.answer, 2);
+            },
+        }
+        // Each ends while those still wait.
+        try testing.expectEqual(ok, try b.run(answerOf(65)));
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
+    }
 }
 
 test "computers whose helpers hang leave a worker to the others, whatever is asked of them" {
@@ -3971,7 +4073,7 @@ test "computers whose helpers hang leave a worker to the others, whatever is ask
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = @as(u32, if (case == .two_silent) 1_500 else 3_000), .lifeline_retry_ms = 20, .workers = 4 });
+        try b.make(.{ .cmd_timeout_ms = @as(u32, if (case == .two_silent) 1_500 else 3_000), .lifeline_retry_ms = 20, .workers = engine_workers });
         defer b.deinit();
         const h = try takeBack(&b);
         defer h.end();
@@ -4007,7 +4109,7 @@ test "computers whose helpers hang leave a worker to the others, whatever is ask
         }
         sys.sleepMs(100);
         const begun = try sys.tryAwakeNs();
-        try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(65), .mode = .limited }, .epoch = 2, .narrowing = true } }));
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
         const took = try msSince(begun);
         errdefer std.debug.print("took {d} ms\n", .{took});
         try testing.expect(took < 700);
@@ -4027,7 +4129,7 @@ test "a helper that hangs holds up no other computer, whatever is asked of its o
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = 3_000, .lifeline_retry_ms = 20, .workers = 4 });
+        try b.make(.{ .cmd_timeout_ms = 3_000, .lifeline_retry_ms = 20, .workers = engine_workers });
         defer b.deinit();
         const h = try takeBack(&b);
         defer h.end();
