@@ -626,7 +626,7 @@ struct ExtensionGrantsView: View {
     /// What a rule decides: the call of a service (method, path, field of the body) or the tools of
     /// a model call to a host.
     nonisolated static func ruleWhat(_ rule: ExtensionRuleGrant) -> String {
-        rule.service != 0 ? ServiceCopy.phrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
+        rule.service != 0 ? ServiceRuleText.callsPhrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
     }
 
     /// Where it decides it: a port of your Mac, or a host.

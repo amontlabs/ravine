@@ -216,11 +216,6 @@ public enum HistoryBuilder {
         var states: [UInt64: ComputerState] = [:]
         var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
 
-        /// `port 3000` or `ports 5170–5180`.
-        static func portsText(_ r: PortRange) -> String {
-            r.first == r.last ? "port \(r.first)" : "ports \(r.first)–\(r.last)"
-        }
-
         init(projection: RavineProjection?, names: [UInt64: String], host: HostID) {
             self.projection = projection
             self.host = host
@@ -353,19 +348,14 @@ public enum HistoryBuilder {
                     still ? revert(.revokeService(computer: c, port: grant.port)) : nil)
             case .serviceRevoked(let c, let port):
                 return make(.boundary, c, "Took back port \(port) of \(host.placed("this Mac")) from \(name(c))")
-            case .ruleAdded(let row) where row.rule.isServiceRule:
-                let r = row.rule
-                let what = ServiceRuleText.callsPhrase(r)
-                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(what) of port \(r.service) on \(host.placed("this Mac")) for \(name(row.computer))")
             case .portGranted(let range):
-                return make(.boundary, range.computer, "Pre-granted \(Self.portsText(range)) of \(name(range.computer))")
+                return make(.boundary, range.computer, "Pre-granted \(range.text) of \(name(range.computer))")
             case .portRevoked(let range):
-                return make(.boundary, range.computer, "Removed the pre-grant of \(Self.portsText(range)) of \(name(range.computer))")
+                return make(.boundary, range.computer, "Removed the pre-grant of \(range.text) of \(name(range.computer))")
             case .ruleAdded(let row):
-                let r = row.rule
-                let what = [r.method, r.path].filter { !$0.isEmpty }.joined(separator: " ")
-                let named = what.isEmpty ? r.host : "\(what) on \(r.host)"
-                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(named) on \(name(row.computer))")
+                // The port is not on the computer, but on its host.
+                let of = row.rule.isServiceRule ? "for" : "on"
+                return make(.boundary, row.computer, "Added a rule that \(row.rule.action.verb) \(row.rule.matched(on: host)) \(of) \(name(row.computer))")
             case .ruleRemoved(let c, let id):
                 return make(.boundary, c, "Removed rule \(id) of \(name(c))")
             case .askUnlisted(let c, let on):

@@ -211,23 +211,6 @@ enum ServiceCopy {
         case .suffix: DesignCopy.Hosts.serviceOpSuffix
         }
     }
-
-    /// What a rule names, as a person reads it: `GET /api/tags`, or `POST /api/chat when model
-    /// starts with llama3:`.
-    static func phrase(_ rule: Rule) -> String {
-        phrase(method: rule.method, path: rule.path, field: rule.field)
-    }
-
-    /// The same for the parts of a rule, as a manifest's rule has them.
-    static func phrase(method: String, path: String, field: FieldMatch?) -> String {
-        if method.isEmpty, path.isEmpty, field == nil { return DesignCopy.Hosts.serviceAllCalls.lowercased() }
-        let target = [method, path].filter { !$0.isEmpty }.joined(separator: " ")
-        var out = target.isEmpty ? "calls" : target
-        if let field {
-            out += " when \(field.key) \(opWord(field.op)) \(field.values.joined(separator: " or "))"
-        }
-        return out
-    }
 }
 
 // MARK: - One service
@@ -419,7 +402,7 @@ private struct ServiceDetail: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 RuleActionTag(action: rule.action)
-                Text(ServiceCopy.phrase(rule))
+                Text(ServiceRuleText.callsPhrase(rule))
                     .font(RavineFonts.monoFont(size: 12))
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -428,7 +411,7 @@ private struct ServiceDetail: View {
                 if underWay != nil {
                     BusySpinner(size: 11, color: palette.ink3).frame(width: 22, height: 22)
                 } else {
-                    BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(ServiceCopy.phrase(rule))") {
+                    BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(ServiceRuleText.callsPhrase(rule))") {
                         store.submit(
                             .removeServiceRule(computer: computer.id, id: rule.id), history: history)
                     }

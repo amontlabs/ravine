@@ -112,13 +112,12 @@ import Testing
     }
 
     @Test func aRuleReadsAsTheCallsItNames() throws {
-        #expect(ServiceCopy.phrase(ServiceRuleText.allCallsRule(port: 1)) == "all calls")
-        #expect(ServiceCopy.phrase(Rule(id: "a", action: .allow, host: "", method: "GET", path: "/api/tags", service: 1)) == "GET /api/tags")
+        #expect(ServiceRuleText.callsPhrase(ServiceRuleText.allCallsRule(port: 1)) == "all calls")
+        #expect(ServiceRuleText.callsPhrase(Rule(id: "a", action: .allow, host: "", method: "GET", path: "/api/tags", service: 1)) == "GET /api/tags")
         let withField = Rule(
             id: "b", action: .allow, host: "", method: "POST", path: "/api/chat", service: 1,
             field: FieldMatch(key: "model", op: .prefix, values: ["llama3:", "qwen3:"]))
-        #expect(ServiceCopy.phrase(withField) == "POST /api/chat when model starts with llama3: or qwen3:")
-        #expect(ServiceRuleText.callsPhrase(withField) == ServiceCopy.phrase(withField))
+        #expect(ServiceRuleText.callsPhrase(withField) == "POST /api/chat when model starts with llama3: or qwen3:")
     }
 }
 

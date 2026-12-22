@@ -131,7 +131,7 @@ enum RecordLineWords {
         ", \(what) cut\(whole.map { " (\(WorkbenchFormat.bytes($0)) in all)" } ?? "")"
     }
 
-    private static func place(of host: HostID) -> String { host.isRemote ? host.displayName : "this Mac" }
+    private static func place(of host: HostID) -> String { host.placed("this Mac") }
 
     // MARK: The engine
 
@@ -180,9 +180,9 @@ enum RecordLineWords {
     private static func decoded(_ event: RavineEvent, on host: HostID) -> RecordPhrase? {
         let place = place(of: host)
         switch event {
-        case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(named(row.rule, on: host))"
-        case .portGranted(let range): return "Pre-granted \(ports(range))"
-        case .portRevoked(let range): return "Removed the pre-grant of \(ports(range))"
+        case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(row.rule.matched(on: host))"
+        case .portGranted(let range): return "Pre-granted \(range.text)"
+        case .portRevoked(let range): return "Removed the pre-grant of \(range.text)"
         case .askLine(let row):
             func what(_ article: String) -> RecordPhrase {
                 row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.host)"
@@ -195,30 +195,12 @@ enum RecordLineWords {
         case .filesImported(let e):
             let dest = "~/\(e.spec.dest)"
             switch e.outcome {
-            case .done: return "Copied from \(host.isRemote ? place : "your Mac") to \(dest)"
+            case .done: return "Copied from \(host.placed("your Mac")) to \(dest)"
             case .failed(.outcomeUnknown): return "Copy to \(dest) not known to be in place"
             case .failed: return "Copy to \(dest) placed nothing"
             }
         default: return nil
         }
-    }
-
-    /// What a rule matches: `GET /v1 on api.example.com`, the tools of a model call, or the calls
-    /// to a port of the Mac.
-    private static func named(_ rule: Rule, on host: HostID) -> String {
-        if rule.isServiceRule { return "\(ServiceRuleText.callsPhrase(rule)) of port \(rule.service) on \(place(of: host))" }
-        switch rule.tool {
-        case .none:
-            let what = [rule.method, rule.path].filter { !$0.isEmpty }.joined(separator: " ")
-            return what.isEmpty ? rule.host : "\(what) on \(rule.host)"
-        case .any: return "every tool \(rule.host) runs itself"
-        case .equals(let kind): return "the tool \(kind) \(rule.host) runs itself"
-        case .versionedPrefix(let prefix): return "the tool \(prefix)… \(rule.host) runs itself"
-        }
-    }
-
-    private static func ports(_ r: PortRange) -> String {
-        r.first == r.last ? "port \(r.first)" : "ports \(r.first)–\(r.last)"
     }
 
     // MARK: The recorder and the disk tap

@@ -57,12 +57,14 @@ public enum ServiceRuleText {
     /// The calls a rule names, as a phrase: `all calls`, `GET /api/tags`, or
     /// `POST /api/chat when model starts with llama3:`.
     public static func callsPhrase(_ rule: Rule) -> String {
-        if rule.method.isEmpty, rule.path.isEmpty, rule.field == nil { return "all calls" }
-        var parts: [String] = []
-        let target = [rule.method, rule.path].filter { !$0.isEmpty }.joined(separator: " ")
-        parts.append(target.isEmpty ? "calls" : target)
-        if let field = rule.field { parts.append("when \(field.phrase)") }
-        return parts.joined(separator: " ")
+        callsPhrase(method: rule.method, path: rule.path, field: rule.field)
+    }
+
+    /// The same for the parts of a rule, as an extension's manifest has them.
+    public static func callsPhrase(method: String, path: String, field: FieldMatch?) -> String {
+        if method.isEmpty, path.isEmpty, field == nil { return "all calls" }
+        let target = [method, path].filter { !$0.isEmpty }.joined(separator: " ")
+        return (target.isEmpty ? "calls" : target) + (field.map { " when \($0.phrase)" } ?? "")
     }
 
     /// The rules of `computer` that decide calls to `port`, in the order they were added.
@@ -79,6 +81,27 @@ public enum ServiceRuleText {
             id: allCallsId(port: port), action: .allow, host: "",
             reason: "You let every call to this service through.", service: port)
     }
+}
+
+extension Rule {
+    /// What it matches, on a computer of `host`: `GET /v1 on api.example.com`, the tools of a model
+    /// call that the provider runs, or the calls to a port of the host.
+    public func matched(on host: HostID) -> String {
+        if isServiceRule { return "\(ServiceRuleText.callsPhrase(self)) of port \(service) on \(host.placed("this Mac"))" }
+        switch tool {
+        case .none:
+            let what = [method, path].filter { !$0.isEmpty }.joined(separator: " ")
+            return what.isEmpty ? self.host : "\(what) on \(self.host)"
+        case .any: return "every tool \(self.host) runs itself"
+        case .equals(let kind): return "the tool \(kind) \(self.host) runs itself"
+        case .versionedPrefix(let prefix): return "the tool \(prefix)… \(self.host) runs itself"
+        }
+    }
+}
+
+extension PortRange {
+    /// `port 3000` or `ports 5170–5180`.
+    public var text: String { first == last ? "port \(first)" : "ports \(first)–\(last)" }
 }
 
 /// A rule of a service as a person writes it: a method and a path of the call and a field of its
