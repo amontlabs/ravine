@@ -679,7 +679,7 @@ const Fake = struct {
                 r = f.apply_reply;
                 switch (r) {
                     .ok => f.policy = a.policy(),
-                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners, .preview_opened => {},
                 }
             },
             .attach_secret => |a| {
@@ -722,6 +722,8 @@ const Fake = struct {
                 f.port = o.port_id;
                 f.forward = .{ 0, o.host_port, o.helper_gen };
             },
+            // The helper of before keyed previews.
+            .open_keyed_preview => r = .{ .err = .{ .code = .bad_command } },
             .close_port => |k| f.port = k.port_id,
             .fork => |k| {
                 r = f.fork_reply;
@@ -747,7 +749,7 @@ const Fake = struct {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
             .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
-            .open_forward, .open_preview => false,
+            .open_forward, .open_preview, .open_keyed_preview => false,
         };
     }
 

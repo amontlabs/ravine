@@ -15,11 +15,20 @@
 //!   is reached as one that listens on every address. A client's HTTP is held to `Guard`, every
 //!   request of it: a forward answers only its own name, from pages of its own computer
 //!   (`Forward.serveForward`).
-//! - **Preview.** `open_preview` binds a loopback proxy for the computer's isolated preview
-//!   browser. A request for `<port>.c<computer>.localhost` is bridged to that guest port when one
-//!   of the computer's forwards is open on it; a `CONNECT` to any other host goes through the
-//!   computer's boundary (`Boundary.connect_fn`), decided, held and recorded as the computer's own
-//!   traffic; a plain request to any other host is refused and recorded.
+//! - **Preview.** `open_keyed_preview` binds a loopback proxy for the computer's isolated preview
+//!   browser. A `CONNECT` to `<port>.c<computer>.localhost`, which is how WebKit asks for every
+//!   page, is served as a connection to the forward open on that guest port, at that forward's
+//!   Mac port and held to its `Guard`; a request that names such an address by its whole URL is
+//!   held to the same guard. A `CONNECT` to any other host goes through the computer's boundary
+//!   (`Boundary.connect_fn`), decided, held and recorded as the computer's own traffic; a plain
+//!   request to any other host is refused and recorded.
+//! - **The preview's key.** Any program of the Mac can find the proxy's port. A keyed preview
+//!   serves only who gives the key of this opening (`carriesKey`), checked before anything is
+//!   recorded, dialled or handed to the boundary: anyone else is answered `407`, and nothing else
+//!   happens. The key is made when the proxy binds and ends with it, and no byte of it goes on to
+//!   the guest. `open_preview` binds one with no key, which serves whoever asks: it is what an
+//!   engine that does not know of keys asks for. A forward asks for none: it is for any browser of
+//!   the Mac.
 //! - **Pause.** While the computer is paused, every bridge is ended and every new connection is
 //!   closed as soon as it is taken; the bound ports stay, so the addresses stay the computer's.
 
@@ -87,6 +96,10 @@ const so_rcvlowat: c_int = if (is_darwin) 0x1004 else 18;
 
 pub const Kind = enum { forward, preview };
 
+/// What a keyed preview asks for: 32 random bytes in lowercase hex, the password of `key_user`.
+pub const Key = [64]u8;
+const key_user = "ravine";
+
 /// One listener, as the agent reports it.
 pub const Listener = struct { port: u16, loopback_only: bool };
 
@@ -128,7 +141,8 @@ pub fn parseListing(bytes: []const u8, out: *[listeners_max]Listener) error{Malf
 pub const Boundary = struct {
     ctx: *anyopaque,
     /// Takes `fd`, whose `CONNECT` head is still unread, and serves it as the computer's own
-    /// connection; returns once it ended. `cancel` becomes readable when the preview closes.
+    /// connection; returns once it ended. `cancel` becomes readable when the preview closes or
+    /// the computer pauses, and stays so.
     connect_fn: *const fn (ctx: *anyopaque, fd: Fd, cancel: Fd) void,
     /// Records a request the preview proxy refused: its host and why.
     refuse_fn: *const fn (ctx: *anyopaque, host: []const u8, why: []const u8) void,
@@ -179,17 +193,33 @@ pub const Ports = struct {
         return p.agent_buf[0..p.agent_len];
     }
 
-    pub const OpenError = error{ BadPort, InUse, Full, BindFailed, OutOfMemory, ThreadFailed, Closed };
+    pub const OpenError = error{ BadPort, InUse, Full, BindFailed, OutOfMemory, ThreadFailed, NoRandomness, Closed };
 
-    /// Opens forward or preview `id` at Mac port `host_port`. Opening again the same id with the
-    /// same ports is done already. An id closed or refused before is refused, and so is every id
-    /// refused now, from then on.
+    /// Opens forward or preview `id` at Mac port `host_port`, a preview with no key. Opening again
+    /// the same id with the same ports is done already. An id closed or refused before is refused,
+    /// and so is every id refused now, from then on.
     pub fn open(p: *Ports, id: u64, kind: Kind, guest_port: u16, host_port: u16) OpenError!void {
+        return p.openOnce(id, kind, guest_port, host_port, null);
+    }
+
+    /// Opens preview `id` as `open` does, for who gives the key it returns: a new one for each
+    /// opening, and the same one while that opening lasts. A preview open with no key is not this
+    /// one, nor is a keyed one what `open` asks for.
+    pub fn openKeyedPreview(p: *Ports, id: u64, host_port: u16) OpenError!Key {
+        var key = makeKey() catch |err| {
+            p.refuse(id);
+            return err;
+        };
+        try p.openOnce(id, .preview, 0, host_port, &key);
+        return key;
+    }
+
+    fn openOnce(p: *Ports, id: u64, kind: Kind, guest_port: u16, host_port: u16, key: ?*Key) OpenError!void {
         p.mutex.lock();
         defer p.mutex.unlock();
         if (p.closed or p.forgot) return error.Closed;
         if (p.ended.contains(id)) return error.Closed;
-        p.openLocked(id, kind, guest_port, host_port) catch |err| {
+        p.openLocked(id, kind, guest_port, host_port, key) catch |err| {
             p.remember(id);
             return err;
         };
@@ -204,7 +234,9 @@ pub const Ports = struct {
         };
     }
 
-    fn openLocked(p: *Ports, id: u64, kind: Kind, guest_port: u16, host_port: u16) OpenError!void {
+    /// Binds `id`, or finds it bound as it is asked for. A keyed preview is bound with `key`, or
+    /// `key` becomes the one it is bound with.
+    fn openLocked(p: *Ports, id: u64, kind: Kind, guest_port: u16, host_port: u16, key: ?*Key) OpenError!void {
         if (host_port == 0) return error.BadPort;
         switch (kind) {
             .forward => if (guest_port == 0) return error.BadPort,
@@ -217,8 +249,10 @@ pub const Ports = struct {
                 continue;
             };
             if (s.id == id) {
-                if (s.kind == kind and s.guest_port == guest_port and s.host_port == host_port) return;
-                return error.InUse;
+                if (s.kind != kind or s.guest_port != guest_port or s.host_port != host_port) return error.InUse;
+                const asked = key orelse return if (s.key == null) {} else error.InUse;
+                asked.* = s.key orelse return error.InUse;
+                return;
             }
             if (s.host_port == host_port) return error.InUse;
             // One forward per guest port, and one preview.
@@ -236,7 +270,7 @@ pub const Ports = struct {
         const at = free orelse return error.Full;
         const f = try p.gpa.create(Forward);
         errdefer p.gpa.destroy(f);
-        f.* = .{ .ports = p, .id = id, .kind = kind, .guest_port = guest_port, .host_port = host_port };
+        f.* = .{ .ports = p, .id = id, .kind = kind, .guest_port = guest_port, .host_port = host_port, .key = if (key) |k| k.* else null };
         // A program of the Mac that listens on every address at this port would lose its
         // loopback clients to the guest: the port is refused.
         // A probe that fails for another reason refuses the open too: it could not tell.
@@ -253,10 +287,15 @@ pub const Ports = struct {
         errdefer if (f.listen6) |fd| sys.close(fd);
         f.wake = sys.Wake.init() catch return error.ThreadFailed;
         errdefer f.wake.deinit();
-        f.cancel = sys.Wake.init() catch return error.ThreadFailed;
-        errdefer f.cancel.deinit();
         f.thread = std.Thread.spawn(.{}, Forward.acceptLoop, .{f}) catch return error.ThreadFailed;
         p.slots[at] = f;
+    }
+
+    fn makeKey() error{NoRandomness}!Key {
+        var bytes: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &bytes);
+        sys.randomBytes(&bytes) catch return error.NoRandomness;
+        return std.fmt.bytesToHex(bytes, .lower);
     }
 
     /// Refuses `id` without looking at it: it is never bound from then on.
@@ -350,8 +389,7 @@ pub const Ports = struct {
         defer p.mutex.unlock();
         for (p.slots) |slot| {
             const s = slot orelse continue;
-            // Going on, a preview's connections through the boundary are no longer cancelled.
-            if (paused) s.endBridges() else s.cancel.drain();
+            if (paused) s.endBridges();
         }
     }
 
@@ -491,6 +529,10 @@ const Bridge = struct {
     done: std.atomic.Value(bool) = .init(false),
     mac: Fd = -1,
     guest: Fd = -1,
+    /// Readable once the bridge was ended, for a connection the boundary serves: its socket is the
+    /// boundary's. It is the connection's own, and stays readable: one that waits for nothing during
+    /// a short pause finds it after.
+    cancel: ?sys.Wake = null,
     thread: ?std.Thread = null,
 
     /// Shuts both sides, so the bridge's thread ends at once; under the forward's `mutex`.
@@ -499,6 +541,15 @@ const Bridge = struct {
         b.cut = true;
         if (b.mac >= 0) _ = c.shutdown(b.mac, c.SHUT.RDWR);
         if (b.guest >= 0) _ = c.shutdown(b.guest, c.SHUT.RDWR);
+        if (b.cancel) |*w| w.signal();
+    }
+
+    /// Closes what the bridge holds, its thread having ended, and frees its slot.
+    fn free(b: *Bridge) void {
+        closeIfOpen(&b.mac);
+        closeIfOpen(&b.guest);
+        if (b.cancel) |*w| w.deinit();
+        b.* = .{};
     }
 };
 
@@ -508,11 +559,11 @@ const Forward = struct {
     kind: Kind,
     guest_port: u16,
     host_port: u16,
+    /// What a request to a keyed preview must carry; null for a forward and a preview with no key.
+    key: ?Key = null,
     listen4: Fd = -1,
     listen6: ?Fd = null,
     wake: sys.Wake = undefined,
-    /// Readable once the forward closes: a connection the boundary serves ends with it.
-    cancel: sys.Wake = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
     mutex: sys.Mutex = .{},
@@ -571,7 +622,7 @@ const Forward = struct {
             f.wake.signal();
         }
         switch (f.kind) {
-            .forward => f.serveForward(b),
+            .forward => f.serveForward(b, .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port }),
             .preview => f.servePreview(b),
         }
     }
@@ -613,7 +664,8 @@ const Forward = struct {
         exchange,
     };
 
-    /// Serves a connection to a forward. The guest is dialled first, and nothing of the
+    /// Serves `b` as a connection to the forward `guard` names: one its client made to that
+    /// forward, or a preview's tunnel to it. The guest is dialled first, and nothing of the
     /// client's reaches the guest before its first bytes are decided (`classify`): bytes that
     /// are not HTTP pass as they are; an HTTP head is read whole, within `forward_head_max` and
     /// `head_timeout_ms` from the connection, and held to `refusal`. A head that passes asks for
@@ -621,9 +673,9 @@ const Forward = struct {
     /// one request: it reaches the guest saying `Connection: close`, its reply comes back saying
     /// so too, and the connection ends, so every request a browser sends on a connection to a
     /// forward is held to the guard. What the guest says before that is held as `Held` says.
-    fn serveForward(f: *Forward, b: *Bridge) void {
+    fn serveForward(f: *Forward, b: *Bridge, guard: Guard) void {
         var up: Lane = undefined;
-        switch (f.prepareForward(b, &up)) {
+        switch (f.prepareForward(b, guard, &up)) {
             .done => {},
             .pump => |guest| pump(b.mac, guest),
             .exchange => finishExchange(&up, f.ports.head_timeout_ms),
@@ -632,13 +684,13 @@ const Forward = struct {
 
     /// The connection up to the end of its head. A function of its own, never inlined: its buffers
     /// leave the stack before the connection, which may last for days, goes on.
-    noinline fn prepareForward(f: *Forward, b: *Bridge, up: *Lane) ForwardAction {
+    noinline fn prepareForward(f: *Forward, b: *Bridge, guard: Guard, up: *Lane) ForwardAction {
         // Both bounds count from the connection: a client that never speaks holds a bridge
         // `head_timeout_ms` at most.
         const accepted = nowMs();
         const deadline = accepted + f.ports.head_timeout_ms;
         const release_at = accepted + f.ports.greeting_grace_ms;
-        const guest = f.dialFor(b, f.guest_port) orelse return .done;
+        const guest = f.dialFor(b, guard.guest_port) orelse return .done;
         var head_buf: [forward_head_max]u8 = undefined;
         var got: usize = 0;
         var held: Held = .{};
@@ -697,15 +749,14 @@ const Forward = struct {
                     respond(b.mac, 0, "431 Request Header Fields Too Large");
                     return .done;
                 },
-                .head => |len| return f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke, up),
+                .head => |len| return f.forwardRequest(b, guard, guest, head_buf[0..len], head_buf[len..got], held.spoke, up),
             }
         }
     }
 
     /// Holds one request head to the guard, sends it on, and tells `serveForward` how to finish.
-    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool, up: *Lane) ForwardAction {
+    fn forwardRequest(f: *Forward, b: *Bridge, guard: Guard, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool, up: *Lane) ForwardAction {
         var pairs: [forwards_max]PortPair = undefined;
-        const guard: Guard = .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port };
         if (refusal(head, guard, f.ports.forwardPairs(&pairs))) |status| {
             respond(b.mac, 0, status);
             return .done;
@@ -784,19 +835,38 @@ const Forward = struct {
         if ((up.left orelse 0) > 0) drain(mac);
     }
 
+    /// The first head of a preview's connection that may be served: of a keyed preview, one that
+    /// carries the key. Null when none came, and what came was answered.
+    ///
+    /// WebKit gives a proxy its key only once asked, on each connection it makes, and sends the
+    /// `CONNECT` again on that same connection: it stays open for one more head. Any other request,
+    /// and a second `CONNECT` with no key, ends it. Both heads have `head_timeout_ms` in all.
+    fn admittedHead(f: *Forward, b: *Bridge, buf: []u8) ?PreviewHead {
+        const deadline = nowMs() + f.ports.head_timeout_ms;
+        const first = readPreviewHead(b.mac, buf, deadline) orelse return null;
+        const key = if (f.key) |*k| k else return first;
+        if (carriesKey(first.head, key)) return first;
+        // Only a `CONNECT` is left on the socket: taken off it, the next head is the one after.
+        if (first.unread == 0) {
+            respond(b.mac, 0, asks_key);
+            return null;
+        }
+        discard(b.mac, first.unread) catch return null;
+        sendAll(b.mac, "HTTP/1.1 " ++ asks_key ++ "\r\nContent-Length: 0\r\n\r\n") catch return null;
+        const second = readPreviewHead(b.mac, buf, deadline) orelse return null;
+        if (carriesKey(second.head, key)) return second;
+        respond(b.mac, second.unread, asks_key);
+        return null;
+    }
+
     fn servePreview(f: *Forward, b: *Bridge) void {
         var head_buf: [head_max]u8 = undefined;
-        const read = readPreviewHead(b.mac, &head_buf, f.ports.head_timeout_ms) orelse return;
+        const read = f.admittedHead(b, &head_buf) orelse return;
         const req = parseHead(read.head) orelse {
             respond(b.mac, read.unread, "400 Bad Request");
             return;
         };
         if (previewPort(req.host, f.ports.computer)) |port| {
-            // A tunnel to a preview port would carry requests past the guard (`B2`).
-            if (req.connect) {
-                respond(b.mac, read.unread, "403 Forbidden");
-                return;
-            }
             // Named first: a close of the port read from here on ends the bridge.
             if (!f.claim(b, port)) return;
             var pairs: [forwards_max]PortPair = undefined;
@@ -807,13 +877,24 @@ const Forward = struct {
                 respond(b.mac, read.unread, "404 Not Found");
                 return;
             };
-            if (read.unread > 0) discard(b.mac, read.unread) catch return;
+            const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
+            if (req.connect) {
+                // The tunnel is the forward's own address: that guest port at another port of the
+                // Mac is not it.
+                if (req.port != fwd_host_port) {
+                    respond(b.mac, read.unread, "404 Not Found");
+                    return;
+                }
+                discard(b.mac, read.unread) catch return;
+                sendAll(b.mac, "HTTP/1.1 200 Connection established\r\n\r\n") catch return;
+                f.serveForward(b, guard);
+                return;
+            }
             var out: [head_max + 32]u8 = undefined;
             const origin = originForm(&out, read.head, req) orelse {
                 respond(b.mac, 0, "400 Bad Request");
                 return;
             };
-            const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
             if (refusal(origin, guard, open_pairs)) |status| {
                 respond(b.mac, 0, status);
                 return;
@@ -834,12 +915,15 @@ const Forward = struct {
         }
         // The boundary reads the `CONNECT` itself and owns the socket from here.
         const fd = b.mac;
+        const cancel = sys.Wake.init() catch return;
         {
             f.mutex.lock();
             defer f.mutex.unlock();
+            b.cancel = cancel;
+            if (b.cut or f.stopping.load(.acquire) or f.ports.paused.load(.acquire)) return;
             b.mac = -1;
         }
-        boundary.connect_fn(boundary.ctx, fd, f.cancel.read_fd);
+        boundary.connect_fn(boundary.ctx, fd, cancel.read_fd);
     }
 
     /// Joins the bridges that ended and frees their slots.
@@ -850,9 +934,7 @@ const Forward = struct {
                 defer f.mutex.unlock();
                 if (!b.used or !b.done.load(.acquire)) continue;
                 const t = b.thread;
-                closeIfOpen(&b.mac);
-                closeIfOpen(&b.guest);
-                b.* = .{};
+                b.free();
                 break :blk t;
             };
             if (thread) |t| t.join();
@@ -873,7 +955,6 @@ const Forward = struct {
         f.mutex.lock();
         defer f.mutex.unlock();
         for (&f.bridges) |*b| b.end();
-        f.cancel.signal();
     }
 
     fn end(f: *Forward) void {
@@ -890,12 +971,10 @@ const Forward = struct {
                 break :blk b.thread;
             };
             if (t) |thread| thread.join();
-            closeIfOpen(&b.mac);
-            closeIfOpen(&b.guest);
-            b.* = .{};
+            b.free();
         }
         f.wake.deinit();
-        f.cancel.deinit();
+        if (f.key) |*key| std.crypto.secureZero(u8, key);
     }
 };
 
@@ -912,6 +991,8 @@ pub const Head = struct {
     connect: bool,
     /// The host the request names, without its port.
     host: []const u8,
+    /// The port a `CONNECT` names; null for any other request.
+    port: ?u16,
     /// Where the request line's target starts and ends in the head.
     target_start: usize,
     target_end: usize,
@@ -935,8 +1016,8 @@ pub fn parseHead(head: []const u8) ?Head {
         const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return null;
         const host = target[0..colon];
         if (!plainHost(host)) return null;
-        _ = http.parseHttpDecimal(u16, target[colon + 1 ..]) orelse return null;
-        return .{ .connect = true, .host = host, .target_start = sp1 + 1, .target_end = sp2, .path_start = sp2 };
+        const port = http.parseHttpDecimal(u16, target[colon + 1 ..]) orelse return null;
+        return .{ .connect = true, .host = host, .port = port, .target_start = sp1 + 1, .target_end = sp2, .path_start = sp2 };
     }
     const scheme = "http://";
     if (target.len <= scheme.len or !std.ascii.startsWithIgnoreCase(target, scheme)) return null;
@@ -951,6 +1032,7 @@ pub fn parseHead(head: []const u8) ?Head {
     return .{
         .connect = false,
         .host = host,
+        .port = null,
         .target_start = sp1 + 1,
         .target_end = sp2,
         .path_start = sp1 + 1 + scheme.len + slash,
@@ -974,9 +1056,55 @@ pub fn previewPort(host: []const u8, computer: u64) ?u16 {
     return named.guest_port;
 }
 
-/// `head` with its absolute-form target made origin-form and its `Connection` headers replaced
-/// by `Connection: close`: one request per connection, so a later request on it is never read
-/// as the guest's without its line rewritten.
+/// The status that asks for a preview's key, with the header that says how to give it.
+const asks_key = "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Ravine preview\"";
+
+/// Whether `head` carries `key` as a proxy's password: one `Proxy-Authorization` line, not folded,
+/// that says `Basic` and the base64 text of `ravine:<key>`. How long the answer takes says nothing
+/// of how much of a wrong key is right.
+fn carriesKey(head: []const u8, key: *const Key) bool {
+    const Encoder = std.base64.standard.Encoder;
+    const pair_len = key_user.len + 1 + key.len;
+    var pair: [pair_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pair);
+    @memcpy(pair[0 .. key_user.len + 1], key_user ++ ":");
+    @memcpy(pair[key_user.len + 1 ..], key);
+    var want: [Encoder.calcSize(pair_len)]u8 = undefined;
+    defer std.crypto.secureZero(u8, &want);
+    _ = Encoder.encode(&want, &pair);
+
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    var given: ?[]const u8 = null;
+    var after_given = false;
+    while (lines.next()) |line| {
+        const folded = line.len > 0 and (line[0] == ' ' or line[0] == '\t');
+        if (folded and after_given) return false;
+        after_given = false;
+        if (folded) continue;
+        const value = proxyAuthorization(line) orelse continue;
+        if (given != null) return false;
+        given = value;
+        after_given = true;
+    }
+    const value = given orelse return false;
+    const space = std.mem.indexOfScalar(u8, value, ' ') orelse return false;
+    if (!std.ascii.eqlIgnoreCase(value[0..space], "basic")) return false;
+    const text = std.mem.trimStart(u8, value[space..], " ");
+    if (text.len != want.len) return false;
+    return std.crypto.timing_safe.eql(@TypeOf(want), text[0..want.len].*, want);
+}
+
+/// What the header `line` gives a proxy as its key; null for any other header.
+fn proxyAuthorization(line: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "proxy-authorization")) return null;
+    return std.mem.trim(u8, line[colon + 1 ..], " \t");
+}
+
+/// `head` with its absolute-form target made origin-form, its `Connection` headers replaced by
+/// `Connection: close` and what it gave the proxy as its key left out: one request per connection,
+/// so a later request on it is never read as the guest's without its line rewritten.
 pub fn originForm(out: []u8, head: []const u8, req: Head) ?[]const u8 {
     var w: std.Io.Writer = .fixed(out);
     const path = head[req.path_start..req.target_end];
@@ -984,6 +1112,7 @@ pub fn originForm(out: []u8, head: []const u8, req: Head) ?[]const u8 {
     w.writeAll(if (path.len == 0) "/" else path) catch return null;
     // The rest of the request line, then the headers.
     var kept = KeptHead.of(head) orelse return null;
+    kept.to_proxy = true;
     const first = kept.next() orelse return null;
     w.writeAll(first[req.target_end..]) catch return null;
     while (kept.next()) |part| w.writeAll(part) catch return null;
@@ -1045,6 +1174,8 @@ const closing_end = "\r\nConnection: close\r\n\r\n";
 /// on nor the lines folded under them: each part is as long a run of the head as it can be.
 const KeptHead = struct {
     head: []const u8,
+    /// The head was sent to the preview's proxy: its key is the proxy's, and goes no further.
+    to_proxy: bool = false,
     /// Where the next part starts: the head's first line, or a line's `\r\n`.
     at: usize = 0,
 
@@ -1081,10 +1212,12 @@ const KeptHead = struct {
         return line.len > 0 and (line[0] == ' ' or line[0] == '\t');
     }
 
-    /// Whether the line after the `\r\n` at `at` is a header that says how the connection goes on.
+    /// Whether the line after the `\r\n` at `at` is a header that says how the connection goes on,
+    /// or the proxy's key.
     fn dropped(k: *const KeptHead, at: usize) bool {
         if (k.folded(at)) return false;
         const line = k.head[at + 2 .. k.lineEnd(at + 2)];
+        if (k.to_proxy and proxyAuthorization(line) != null) return true;
         const name = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, ':') orelse line.len], " \t");
         for ([_][]const u8{ "connection", "proxy-connection", "keep-alive" }) |n| {
             if (std.ascii.eqlIgnoreCase(name, n)) return true;
@@ -1123,10 +1256,9 @@ const PreviewHead = struct {
     unread: usize,
 };
 
-/// Reads the head of a preview's request into `buf`, within `timeout_ms`. A `CONNECT`'s is left
+/// Reads the head of a preview's request into `buf`, until `deadline`. A `CONNECT`'s is left
 /// unread on the socket: the boundary it may be handed to reads it itself.
-fn readPreviewHead(fd: Fd, buf: []u8, timeout_ms: u32) ?PreviewHead {
-    const deadline = nowMs() + timeout_ms;
+fn readPreviewHead(fd: Fd, buf: []u8, deadline: u64) ?PreviewHead {
     while (true) {
         const now = nowMs();
         if (now >= deadline) return null;
@@ -1224,7 +1356,7 @@ fn discard(fd: Fd, n: usize) error{RecvFailed}!void {
 /// lost with it.
 fn respond(fd: Fd, taken: usize, status: []const u8) void {
     discard(fd, taken) catch return;
-    var buf: [128]u8 = undefined;
+    var buf: [256]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{status}) catch return;
     sendAll(fd, text) catch |err| switch (err) {
         // A client gone before its answer needs none.
@@ -1907,6 +2039,8 @@ test "a proxied request's head reads, and is made origin-form with one request p
 /// loopback port it names, as the agent bridges to the guest's.
 const FakeAgent = struct {
     fd: Fd,
+    /// How often the guest was dialled.
+    dials: std.atomic.Value(u32) = .init(0),
     wake: sys.Wake = undefined,
     wake_ready: bool = false,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -1943,6 +2077,7 @@ const FakeAgent = struct {
             if (fds[1].revents != 0) a.wake.drain();
             if (ready == 0 or fds[0].revents == 0) continue;
             const conn = io.socket.acceptNext(a.fd) catch continue orelse continue;
+            _ = a.dials.fetchAdd(1, .monotonic);
             setBlocking(conn);
             var head: [6]u8 = undefined;
             const n = io.socket.recvFull(conn, &head) catch 0;
@@ -2052,11 +2187,36 @@ fn openFresh(p: *Ports, next_id: *u64, kind: Kind, guest_port: u16) Ports.OpenEr
         const port = try freePort();
         p.open(id, kind, guest_port, port) catch |err| switch (err) {
             error.BindFailed => continue,
-            error.BadPort, error.InUse, error.Full, error.OutOfMemory, error.ThreadFailed, error.Closed => return err,
+            error.BadPort, error.InUse, error.Full, error.OutOfMemory, error.ThreadFailed, error.NoRandomness, error.Closed => return err,
         };
         return .{ .id = id, .port = port };
     }
     return error.BindFailed;
+}
+
+const Keyed = struct { id: u64, port: u16, key: Key };
+
+/// `openFresh` for a preview that asks for a key.
+fn openFreshKeyed(p: *Ports, next_id: *u64) Ports.OpenError!Keyed {
+    for (0..32) |_| {
+        const id = nextId(next_id);
+        const port = try freePort();
+        const key = p.openKeyedPreview(id, port) catch |err| switch (err) {
+            error.BindFailed => continue,
+            error.BadPort, error.InUse, error.Full, error.OutOfMemory, error.ThreadFailed, error.NoRandomness, error.Closed => return err,
+        };
+        return .{ .id = id, .port = port, .key = key };
+    }
+    return error.BindFailed;
+}
+
+/// The `Proxy-Authorization` line of a client that gives `password` as `user`'s, base64 as
+/// `scheme`, with its line end.
+fn authorization(a: std.mem.Allocator, scheme: []const u8, user: []const u8, password: []const u8) ![]const u8 {
+    const Encoder = std.base64.standard.Encoder;
+    const pair = try std.fmt.allocPrint(a, "{s}:{s}", .{ user, password });
+    const text = Encoder.encode(try a.alloc(u8, Encoder.calcSize(pair.len)), pair);
+    return std.fmt.allocPrint(a, "Proxy-Authorization: {s} {s}\r\n", .{ scheme, text });
 }
 
 /// Serves one connection on `fd`: reads to its end and answers `echo:` and what it read.
@@ -2407,6 +2567,55 @@ const FakeBoundary = struct {
     }
 };
 
+/// A boundary in the middle of a step it does not wait in, such as a name's lookup: it looks at
+/// `cancel` only once it is let go on.
+const BusyBoundary = struct {
+    entered: sys.Wake,
+    go_on: sys.Wake,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    done: sys.Wake,
+
+    fn connect(ctx: *anyopaque, fd: Fd, cancel: Fd) void {
+        const b: *BusyBoundary = @ptrCast(@alignCast(ctx));
+        defer b.done.signal();
+        defer sys.close(fd);
+        b.entered.signal();
+        _ = io.socket.pollReadable(b.go_on.read_fd, 5000) catch return;
+        b.go_on.drain();
+        b.cancelled.store(io.socket.pollReadable(cancel, 0) catch false, .release);
+    }
+
+    fn refuse(_: *anyopaque, _: []const u8, _: []const u8) void {}
+
+    fn wait(w: *sys.Wake) !void {
+        try testing.expect(try io.socket.pollReadable(w.read_fd, 5000));
+        w.drain();
+    }
+};
+
+test "a preview's connection outside ends with a pause its boundary was busy through, and one made after it does not" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    var busy: BusyBoundary = .{ .entered = try .init(), .go_on = try .init(), .done = try .init() };
+    defer for ([_]*sys.Wake{ &busy.entered, &busy.go_on, &busy.done }) |w| w.deinit();
+    defer ports.closeAll();
+    ports.boundary = .{ .ctx = &busy, .connect_fn = BusyBoundary.connect, .refuse_fn = BusyBoundary.refuse };
+    var next_id: u64 = 1;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+    for ([_]bool{ true, false }) |paused_meanwhile| {
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        try sendAll(fd, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+        try BusyBoundary.wait(&busy.entered);
+        if (paused_meanwhile) for ([_]bool{ true, false }) |paused| ports.setPaused(paused);
+        busy.go_on.signal();
+        try BusyBoundary.wait(&busy.done);
+        try testing.expectEqual(paused_meanwhile, busy.cancelled.load(.acquire));
+    }
+}
+
 test "a head is sent to the guest as closingHead makes it, in as few writes as its kept runs" {
     const Case = struct { head: []const u8, writes: usize };
     const cases = [_]Case{
@@ -2450,7 +2659,7 @@ test "a preview client that ends its writing inside a CONNECT head is let go at 
         }
     }.send, .{ends[0]});
     var buf: [head_max]u8 = undefined;
-    const whole = readPreviewHead(ends[1], &buf, 5000);
+    const whole = readPreviewHead(ends[1], &buf, nowMs() + 5000);
     late.join();
     try testing.expectEqualStrings("CONNECT example.com:443 HTTP/1.1\r\n\r\n", (whole orelse return error.TestUnexpectedResult).head);
     try discard(ends[1], whole.?.unread);
@@ -2458,7 +2667,7 @@ test "a preview client that ends its writing inside a CONNECT head is let go at 
     try sendAll(ends[0], "CONNECT example.com:443 HT");
     try testing.expectEqual(@as(c_int, 0), c.shutdown(ends[0], c.SHUT.WR));
     const start = nowMs();
-    try testing.expect(readPreviewHead(ends[1], &buf, 2000) == null);
+    try testing.expect(readPreviewHead(ends[1], &buf, start + 2000) == null);
     try testing.expect(nowMs() - start < 1000);
 }
 
@@ -2515,11 +2724,6 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     try testing.expectEqualStrings("boundary", try exchange(proxy, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", &out));
     try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
     try testing.expect(std.mem.startsWith(u8, try exchange(proxy, "not a request\r\n\r\n", &out), "HTTP/1.1 400 "));
-
-    // B2: raw CONNECT to <port>.c<computer>.localhost is refused (never sends 200 or dials).
-    const conn_preview = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
-    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, conn_preview, &out), "HTTP/1.1 403 "));
-    try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
 
     // B2: cross-origin Origin, folded Origin, and Host mismatch on preview originForm are refused.
     const bad_origin = try std.fmt.bufPrint(&req_buf, "POST http://{d}.c7.localhost:{d}/api HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nOrigin: https://attacker.example\r\nContent-Length: 0\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
@@ -2625,11 +2829,23 @@ const Recorder = struct {
             got += @intCast(n);
             if (!answered and std.mem.indexOf(u8, buf[0..got], "\r\n\r\n") != null) {
                 answered = true;
+                if (asksUpgrade(buf[0..got])) return echoSocket(conn);
                 sendAll(conn, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok") catch return;
             }
         }
     }
 };
+
+/// Switches protocols on `conn`, then says back all it hears until the other side ends.
+fn echoSocket(conn: Fd) void {
+    sendAll(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n") catch return;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = c.recv(conn, &buf, buf.len, 0);
+        if (n <= 0) return;
+        sendAll(conn, buf[0..@intCast(n)]) catch return;
+    }
+}
 
 /// A forward of computer 7 to a `Recorder`, with its fake agent.
 const GuardRig = struct {
@@ -2780,6 +2996,259 @@ test "forward guard: a head that never ends within the bound is refused, and a l
     try testing.expect(std.mem.startsWith(u8, too_long, "HTTP/1.1 4"));
     try testing.expect(!rig.guest.saw("/ws-long-"));
     try testing.expect(!rig.guest.saw("/huge-"));
+}
+
+/// What the preview's proxy answers, request by request: the app's stand-in for it is held to the
+/// same cases (`app/Tests/RavineAppTests/PreviewWebKitTests.swift`).
+const preview_corpus = @embedFile("preview_corpus.json");
+
+const PreviewCorpus = struct {
+    about: []const u8,
+    cases: []const Case,
+
+    const Case = struct {
+        name: []const u8,
+        /// The heads a browser sends on one connection, each once the one before is answered.
+        /// `{guest}` and `{host}` stand for the ports of the computer's one open forward.
+        sent: []const []const u8,
+        /// The status of each answer.
+        want: []const u16,
+    };
+};
+
+/// `text` with the corpus's stand-ins for `rig`'s ports filled in.
+fn filled(a: std.mem.Allocator, text: []const u8, rig: *const GuardRig) ![]const u8 {
+    var port: [2][5]u8 = undefined;
+    const guest = try std.fmt.bufPrint(&port[0], "{d}", .{rig.guest_port});
+    const host = try std.fmt.bufPrint(&port[1], "{d}", .{rig.host_port});
+    return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, text, "{guest}", guest), "{host}", host);
+}
+
+/// The next reply's head on `fd`, up to its empty line and not past it.
+fn replyHead(fd: Fd, buf: []u8) ![]const u8 {
+    var got: usize = 0;
+    while (!std.mem.endsWith(u8, buf[0..got], "\r\n\r\n")) : (got += 1) {
+        if (got == buf.len) return error.TestUnexpectedResult;
+        if (try io.socket.recvFull(fd, buf[got..][0..1]) != 1) return error.EndedBeforeItsReply;
+    }
+    return buf[0..got];
+}
+
+fn statusOf(head: []const u8) !u16 {
+    if (head.len < 12 or !std.mem.startsWith(u8, head, "HTTP/1.1 ")) return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u16, head[9..12], 10);
+}
+
+test "a preview's tunnel to its computer's open port meets the forward's guard" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const forward_id = rig.next_id - 1;
+    const proxy = (try openFresh(&rig.ports, &rig.next_id, .preview, 0)).port;
+    const corpus = try std.json.parseFromSliceLeaky(PreviewCorpus, a, preview_corpus, .{});
+    var buf: [1024]u8 = undefined;
+    for (corpus.cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try testing.expectEqual(case.sent.len, case.want.len);
+        const fd = connectLoopback(proxy) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        for (case.sent, case.want) |text, want| {
+            try sendAll(fd, try filled(a, text, &rig));
+            try testing.expectEqual(want, try statusOf(try replyHead(fd, &buf)));
+        }
+    }
+    // What was refused never reached the guest, and what was not came as the page sent it.
+    try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
+    try testing.expect(!rig.guest.saw("/refused"));
+
+    // A WebSocket passes both ways, and a close of the forward ends it.
+    const socket = connectLoopback(proxy) orelse return error.Refused;
+    defer sys.close(socket);
+    io.socket.setTimeouts(socket, 5000);
+    const connect = try filled(a, "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n", &rig);
+    try sendAll(socket, connect);
+    try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(socket, &buf)));
+    try sendAll(socket, try filled(a, "GET /socket HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nOrigin: http://{guest}.c7.localhost:{host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", &rig));
+    try testing.expectEqual(@as(u16, 101), try statusOf(try replyHead(socket, &buf)));
+    for ([_][]const u8{ "ping", "again" }) |text| {
+        try sendAll(socket, text);
+        try testing.expectEqual(text.len, try io.socket.recvFull(socket, buf[0..text.len]));
+        try testing.expectEqualStrings(text, buf[0..text.len]);
+    }
+    rig.ports.close(forward_id);
+    try expectEnd(socket);
+    // The port is not open any more.
+    const late = connectLoopback(proxy) orelse return error.Refused;
+    defer sys.close(late);
+    io.socket.setTimeouts(late, 5000);
+    try sendAll(late, connect);
+    try testing.expectEqual(@as(u16, 404), try statusOf(try replyHead(late, &buf)));
+}
+
+test "a preview serves only who gives its key" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    var fake: FakeBoundary = .{};
+    rig.ports.boundary = .{ .ctx = &fake, .connect_fn = FakeBoundary.connect, .refuse_fn = FakeBoundary.refuse };
+    const before = try openFreshKeyed(&rig.ports, &rig.next_id);
+    rig.ports.close(before.id);
+    const preview = try openFreshKeyed(&rig.ports, &rig.next_id);
+    const good = try authorization(a, "Basic", "ravine", &preview.key);
+    const line_end = good.len - 2;
+    var wrong = preview.key;
+    wrong[wrong.len - 1] = if (wrong[wrong.len - 1] == '0') '1' else '0';
+    const strangers = [_][]const u8{
+        "",
+        try authorization(a, "Basic", "ravine", &wrong),
+        // Cut in the key, and in its base64 text; and with more after it.
+        try authorization(a, "Basic", "ravine", preview.key[0..63]),
+        try std.fmt.allocPrint(a, "{s}\r\n", .{good[0 .. line_end - 4]}),
+        try std.fmt.allocPrint(a, "{s}AAAA\r\n", .{good[0..line_end]}),
+        try authorization(a, "Basic", "ravine", ""),
+        try authorization(a, "Basic", "Ravine", &preview.key),
+        try authorization(a, "Bearer", "ravine", &preview.key),
+        try authorization(a, "Basic", "ravine", &before.key),
+        // Twice; folded; and as a header of another name.
+        try std.fmt.allocPrint(a, "{s}{s}", .{ good, good }),
+        try std.fmt.allocPrint(a, "{s}Proxy-Authorization : Basic x\r\n", .{good}),
+        try std.fmt.allocPrint(a, "{s}\r\n x\r\n", .{good[0..line_end]}),
+        try std.fmt.allocPrint(a, "Proxy-Authorization: Basic\r\n {s}", .{good["Proxy-Authorization: Basic ".len..]}),
+        good["Proxy-".len..],
+        try std.fmt.allocPrint(a, "X: 1\r\n {s}", .{good}),
+        "Proxy-Authorization:\r\n",
+    };
+    const asked = [_][]const u8{
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n",
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n",
+        "GET http://{guest}.c7.localhost:{host}/refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n",
+        "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n",
+        "GET /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n",
+    };
+    var buf: [1024]u8 = undefined;
+    for (asked) |text| for (strangers) |given| {
+        const head = try std.fmt.allocPrint(a, "{s}{s}\r\n", .{ try filled(a, text, &rig), given });
+        errdefer std.debug.print("served: {s}\n", .{head});
+        const fd = connectLoopback(preview.port) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        // A `CONNECT` may be sent once more on its connection, and no request a third time.
+        const tries: usize = if (std.mem.startsWith(u8, text, "CONNECT ")) 2 else 1;
+        for (0..tries) |i| {
+            try sendAll(fd, head);
+            const reply = try replyHead(fd, &buf);
+            try testing.expectEqual(@as(u16, 407), try statusOf(reply));
+            try testing.expect(std.mem.indexOf(u8, reply, "\r\nProxy-Authenticate: Basic realm=\"Ravine preview\"\r\nContent-Length: 0\r\n") != null);
+            try testing.expectEqual(i + 1 == tries, std.mem.indexOf(u8, reply, "\r\nConnection: close\r\n") != null);
+        }
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, buf[0..1]));
+    };
+    try testing.expectEqual(@as(u32, 0), fake.connects.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), fake.refused.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), rig.agent.dials.load(.monotonic));
+
+    // Who gives it is served each of them, however the scheme is written.
+    var out: [1024]u8 = undefined;
+    for (asked, [_][]const u8{ "boundary", "HTTP/1.1 200 ", "HTTP/1.1 200 ", "HTTP/1.1 403 ", "HTTP/1.1 400 " }) |text, want| {
+        const given = try authorization(a, "bAsIc", "ravine", &preview.key);
+        const got = try exchange(preview.port, try std.fmt.allocPrint(a, "{s}{s}\r\n", .{ try filled(a, text, &rig), given }), &out);
+        try testing.expect(std.mem.startsWith(u8, got, want));
+    }
+    try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), fake.refused.load(.monotonic));
+}
+
+test "a preview asks WebKit for its key on the connection its CONNECT came on, for as long as one head may take" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const preview = try openFreshKeyed(&rig.ports, &rig.next_id);
+    var buf: [1024]u8 = undefined;
+    // The two heads as WebKit sends them on macOS 27.2.
+    const line = "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n";
+    const first = try filled(a, line ++ "Proxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n", &rig);
+    const second = try std.fmt.allocPrint(a, "{s}Connection: keep-alive\r\n{s}Proxy-Connection: keep-alive\r\n\r\n", .{ try filled(a, line, &rig), try authorization(a, "Basic", "ravine", &preview.key) });
+    {
+        const fd = connectLoopback(preview.port) orelse return error.Refused;
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        for ([_][]const u8{ first, second, try filled(a, "GET /page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n", &rig) }, [_]u16{ 407, 200, 200 }) |text, want| {
+            try sendAll(fd, text);
+            try testing.expectEqual(want, try statusOf(try replyHead(fd, &buf)));
+        }
+        try testing.expect(rig.guest.saw("GET /page "));
+        // The key went no further than the proxy.
+        try testing.expect(!rig.guest.saw("Proxy-Authorization"));
+    }
+    // One that is asked and says nothing more is gone at the end of the time its first head had: what
+    // a head may take is far longer by the time the second is waited for.
+    rig.ports.head_timeout_ms = 2000;
+    const fd = connectLoopback(preview.port) orelse return error.Refused;
+    defer sys.close(fd);
+    io.socket.setTimeouts(fd, 20_000);
+    try sendAll(fd, first);
+    try testing.expectEqual(@as(u16, 407), try statusOf(try replyHead(fd, &buf)));
+    rig.ports.head_timeout_ms = 600_000;
+    try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, buf[0..1]));
+}
+
+test "a preview's key is one for each opening, and says so again while it lasts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const preview = try openFreshKeyed(&rig.ports, &rig.next_id);
+    for (preview.key) |ch| try testing.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+    try testing.expectEqualStrings(&preview.key, &try rig.ports.openKeyedPreview(preview.id, preview.port));
+    // Opened with a key, it is not the preview with none that the same id asks for: it stays as it
+    // is, and so does one opened with none.
+    try testing.expectError(error.InUse, rig.ports.open(preview.id, .preview, 0, preview.port));
+    var out: [1024]u8 = undefined;
+    const page = "GET http://{guest}.c7.localhost:{host}/page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n";
+    const keyless = try std.fmt.allocPrint(a, "{s}\r\n", .{try filled(a, page, &rig)});
+    const old = try std.fmt.allocPrint(a, "{s}{s}\r\n", .{ try filled(a, page, &rig), try authorization(a, "Basic", "ravine", &preview.key) });
+    try testing.expect(std.mem.startsWith(u8, try exchange(preview.port, keyless, &out), "HTTP/1.1 407 "));
+    try testing.expect(std.mem.startsWith(u8, try exchange(preview.port, old, &out), "HTTP/1.1 200 "));
+    rig.ports.close(preview.id);
+    // Whoever takes the port next asks for another key.
+    const next = nextId(&rig.next_id);
+    const other = try rig.ports.openKeyedPreview(next, preview.port);
+    try testing.expect(!std.mem.eql(u8, &preview.key, &other));
+    try testing.expect(std.mem.startsWith(u8, try exchange(preview.port, old, &out), "HTTP/1.1 407 "));
+    rig.ports.close(next);
+    const open = try openFresh(&rig.ports, &rig.next_id, .preview, 0);
+    try testing.expectError(error.InUse, rig.ports.openKeyedPreview(open.id, open.port));
+    try testing.expect(std.mem.startsWith(u8, try exchange(open.port, keyless, &out), "HTTP/1.1 200 "));
+}
+
+test "a request by its whole URL reaches the guest without the preview's key" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const preview = try openFreshKeyed(&rig.ports, &rig.next_id);
+    var out: [1024]u8 = undefined;
+    const given = try authorization(a, "Basic", "ravine", &preview.key);
+    const text = try std.fmt.allocPrint(a, "{s}{s}Accept: text/html\r\n\r\n", .{ try filled(a, "GET http://{guest}.c7.localhost:{host}/page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n", &rig), given });
+    try testing.expect(std.mem.startsWith(u8, try exchange(preview.port, text, &out), "HTTP/1.1 200 "));
+    try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
+    try testing.expect(rig.guest.saw("\r\nAccept: text/html\r\n"));
+    try testing.expect(!rig.guest.saw("Authorization"));
+    try testing.expect(!rig.guest.saw(given["Proxy-Authorization: Basic ".len .. given.len - 2]));
 }
 
 test "forward guard: a page of the same computer reaches another of its ports, and nothing else does" {

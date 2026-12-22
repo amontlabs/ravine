@@ -290,8 +290,13 @@ pub const Command = union(enum) {
     /// with the same ports, it is open already. A helper of another generation than
     /// `helper_gen` binds nothing, and no helper binds a port id it closed or refused.
     open_forward: struct { port_id: u64, guest_port: u16, host_port: u16, helper_gen: u64 },
-    /// Binds the computer's preview proxy at `host_port`, as `open_forward` binds a forward.
+    /// Binds the computer's preview proxy at `host_port`, as `open_forward` binds a forward. It
+    /// serves any program of the Mac: what an engine that does not know of keys asks.
     open_preview: struct { port_id: u64, host_port: u16, helper_gen: u64 },
+    /// Binds the preview proxy as `open_preview` does, for who gives the key it is answered with
+    /// (`preview_opened`), the same one for as long as it is open. A preview is one or the other
+    /// for its whole opening. A helper that does not know the command answers `bad_command`.
+    open_keyed_preview: struct { port_id: u64, host_port: u16, helper_gen: u64 },
     register_launch: RegisterLaunch,
     /// Your answer to the ask line of a held request (`held-requests-and-asks`): the helper writes
     /// it durably before it answers `ok`, and applies it once it holds rule version
@@ -323,6 +328,7 @@ pub const Command = union(enum) {
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
             .open_forward => |o| o.port_id != 0 and o.guest_port != 0 and o.host_port != 0,
             .open_preview => |o| o.port_id != 0 and o.host_port != 0,
+            .open_keyed_preview => |o| o.port_id != 0 and o.host_port != 0,
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .answer => |a| a.key() != null and a.line != 0,
             .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again => true,
@@ -396,6 +402,9 @@ pub const Reply = union(enum) {
     /// port, followed by `/loopback` when it listens on loopback only, separated by spaces.
     /// Pushed when the set changes, and again to each monitor that connects.
     listeners: struct { ports: []const u8 },
+    /// The answer to `open_keyed_preview`, and to nothing else: the preview is open, and `key` is
+    /// what its proxy asks for, 64 lowercase hex digits. Who is given it keeps it in memory only.
+    preview_opened: struct { key: []const u8 },
 };
 
 pub const Held = struct {
@@ -925,6 +934,7 @@ const Fake = struct {
             .detach_secret => |d| f.detached = d,
             .status => return .{ .status = .{ .generation = 7, .phase = .booted, .policy_epoch = if (f.policy) |p| p.epoch else 0 } },
             .checkpoint => return .{ .err = .{ .code = .failed } },
+            .open_keyed_preview => return .{ .preview_opened = .{ .key = &preview_key } },
             else => {},
         }
         return .ok;
@@ -938,6 +948,9 @@ const Fake = struct {
         return c.dup(fd);
     }
 };
+
+/// The key the fake opens a preview with.
+const preview_key: [64]u8 = std.fmt.bytesToHex(@as([32]u8, @splat(0x5e)), .lower);
 
 /// One served connection on a thread of its own, over a socket pair.
 const Served = struct {
@@ -1101,6 +1114,100 @@ test "a secret's value is wiped from every buffer that held its frame" {
     try testing.expectEqual(End.closed, served.join());
     try testing.expect(!holds(&test_session.in.buf, "SECRET") and !holds(&test_session.scratch, "SECRET"));
     try testing.expect(std.mem.allEqual(u8, &test_session.in.buf, 0));
+}
+
+test "a keyed preview is answered with its key, which stays in no buffer of the connection" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    const cl = clientOn(pair.fds[0]);
+    try cl.send(.{ .open_keyed_preview = .{ .port_id = 3, .host_port = 20001, .helper_gen = 2 } });
+    const reply = try cl.next();
+    try testing.expectEqualStrings(&preview_key, reply.preview_opened.key);
+    try testing.expectEqual(std.meta.Tag(Command).open_keyed_preview, fake.got[0]);
+    // The next reply takes the place of the last, on both ends.
+    try cl.send(.ping);
+    try testing.expectEqual(Reply.ok, try cl.next());
+    pair.closeOne(0);
+    try testing.expectEqual(End.closed, served.join());
+    try testing.expect(!holds(&test_session.out, preview_key[0..8]));
+    try testing.expect(!holds(&cl.in.buf, preview_key[0..8]) and !holds(&cl.scratch, preview_key[0..8]));
+}
+
+/// A frame of either side read as `T`: what reads is written back as a frame that reads as the
+/// same, and what does not leaves nothing of itself in the scratch. Whether it read.
+fn checkFrame(comptime T: type, line: []const u8) !bool {
+    const S = struct {
+        var scratch: [64 * 1024]u8 align(json.scratch_align) = @splat(0);
+        var out: [2][64 * 1024]u8 = undefined;
+    };
+    var used: json.Used = .{};
+    defer std.debug.assert(std.mem.allEqual(u8, &S.scratch, 0));
+    defer used.wipe(&S.scratch);
+    const v = json.parseTracked(T, line, &S.scratch, &used) catch return false;
+    if (T == Command) _ = v.valid();
+    const written = try json.writeLine(&S.out[0], v);
+    const again = try json.parseTracked(T, written[0 .. written.len - 1], &S.scratch, &used);
+    try testing.expectEqualStrings(written, try json.writeLine(&S.out[1], again));
+    return true;
+}
+
+fn fuzzFrame(_: void, smith: *testing.Smith) anyerror!void {
+    var buf: [4096]u8 = undefined;
+    const line = buf[0..smith.sliceWithHash(&buf, 0x5201)];
+    _ = try checkFrame(Command, line);
+    _ = try checkFrame(Reply, line);
+}
+
+const command_seeds = [_][]const u8{
+    "{\"apply_policy\":{\"epoch\":3,\"mode\":\"limited\",\"hosts\":[\"example.com\",\"api.example.com\"]}}",
+    "{\"attach_secret\":{\"id\":5,\"value\":\"sk-\\u0053E\\ud83d\\ude00\\n\",\"hosts\":[\"api.example.com\"],\"name\":\"KEY\"}}",
+    "{\"fork\":{\"target_id\":4,\"dest_dir\":\"/data/c/4\"}}",
+    "{\"open_port\":{\"port_id\":2,\"link_url\":\"https://example.com/login?x=1\"}}",
+    "{\"open_forward\":{\"port_id\":2,\"guest_port\":3000,\"host_port\":20000,\"helper_gen\":18446744073709551615}}",
+    "{\"open_preview\":{\"port_id\":3,\"host_port\":20001,\"helper_gen\":2}}",
+    "{\"open_keyed_preview\":{\"port_id\":3,\"host_port\":20001,\"helper_gen\":2}}",
+    "{ \"open_keyed_preview\" : { \"helper_gen\" : 0 , \"host_port\" : 0 , \"port_id\" : 0 } } ",
+    "{\"ping\":{}}",
+};
+const reply_seeds = [_][]const u8{
+    "{\"ok\":{}}",
+    "{\"err\":{\"code\":\"bad_command\"}}",
+    "{\"status\":{\"generation\":7,\"phase\":\"booted\",\"policy_epoch\":3}}",
+    "{\"listeners\":{\"ports\":\"3000 5173/loopback\"}}",
+    "{\"preview_opened\":{\"key\":\"" ++ preview_key ++ "\"}}",
+    "{\"preview_opened\":{\"key\":\"\"}}",
+};
+const refused_seeds = [_][]const u8{
+    "{\"preview_opened\":{}}",
+    "{\"preview_opened\":{\"key\":7}}",
+    "{\"preview_opened\":{\"key\":\"5e",
+    "{\"open_keyed_preview\":{\"port_id\":3,\"host_port\":20001}}",
+    "{\"open_keyed_preview\":{\"port_id\":3,\"host_port\":20001,\"helper_gen\":2,\"key\":\"5e\"}}",
+};
+
+test "fuzz: a frame of the control socket reads as what it says, or not at all" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (corpus.items) |e| testing.allocator.free(e);
+        corpus.deinit(testing.allocator);
+    }
+    for (command_seeds) |line| try testing.expect(try checkFrame(Command, line) and !try checkFrame(Reply, line));
+    for (reply_seeds) |line| try testing.expect(try checkFrame(Reply, line) and !try checkFrame(Command, line));
+    for (refused_seeds) |line| try testing.expect(!try checkFrame(Reply, line) and !try checkFrame(Command, line));
+    for (command_seeds ++ reply_seeds ++ refused_seeds) |line| {
+        // An entry as `fuzzFrame` reads it: the length of the line, then the line.
+        const entry = try testing.allocator.alloc(u8, 4 + line.len);
+        std.mem.writeInt(u32, entry[0..4], @intCast(line.len), .little);
+        @memcpy(entry[4..], line);
+        corpus.append(testing.allocator, entry) catch |err| {
+            testing.allocator.free(entry);
+            return err;
+        };
+    }
+    try testing.fuzz({}, fuzzFrame, .{ .corpus = corpus.items });
 }
 
 test "a peer that is not the helper's user, and a frame too long, are refused" {
@@ -1326,6 +1433,11 @@ test "fields of the wrong JSON type, zero ids, and malformed frames are refused"
         // A command the protocol does not have: the engine restores a disk itself.
         "{\"restore\":{\"checkpoint_id\":1}}\n",
         "{\"close_port\":{\"port_id\":0}}\n",
+        "{\"open_keyed_preview\":{\"port_id\":0,\"host_port\":20001,\"helper_gen\":1}}\n",
+        "{\"open_keyed_preview\":{\"port_id\":1,\"host_port\":0,\"helper_gen\":1}}\n",
+        "{\"open_keyed_preview\":{\"port_id\":1,\"host_port\":65536,\"helper_gen\":1}}\n",
+        // A preview opened with no key has no field for one, as an older helper reads it.
+        "{\"open_preview\":{\"port_id\":1,\"host_port\":20001,\"helper_gen\":1,\"keyed\":true}}\n",
         // Numbers that are not plain integers.
         "{\"checkpoint\":{\"id\":1.0}}\n",
         "{\"checkpoint\":{\"id\":-1}}\n",
