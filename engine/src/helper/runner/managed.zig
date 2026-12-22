@@ -38,6 +38,7 @@ const daemon = @import("helper_daemon");
 const adapters = @import("helper_adapters");
 const storage = @import("storage");
 const matcher_mod = @import("matcher");
+const owed = @import("owed.zig");
 const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
@@ -296,6 +297,10 @@ pub const Runner = struct {
     serving: bool = false,
     links: signin_mod.Links = undefined,
     links_running: bool = false,
+    /// What is said once, kept until the engine has it.
+    owed_numbers: owed.Numbers = .{},
+    owed_links: owed.Links,
+    owed_ends: owed.Ends,
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
@@ -323,6 +328,8 @@ pub const Runner = struct {
             .hex = undefined,
             .helper = .init(opts.computer, opts.generation),
             .attached = .{ .computer = opts.computer },
+            .owed_links = .{ .numbers = &r.owed_numbers },
+            .owed_ends = .{ .numbers = &r.owed_numbers },
             .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
@@ -763,6 +770,7 @@ pub const Runner = struct {
         var sb: sys.PathBuf = undefined;
         r.links = .{
             .server = &r.server,
+            .owed = &r.owed_links,
             .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
@@ -877,6 +885,7 @@ pub const Runner = struct {
         r.reached_ready = false;
         if (r.serving) r.server.stop();
         r.serving = false;
+        r.owed_links.end();
         for (&r.threads) |*t| {
             if (t.*) |th| th.join();
             t.* = null;
@@ -952,15 +961,15 @@ pub const Runner = struct {
         var reader = observer.NameReader.init(r.gpa, obs, r.hook.guard()) catch return;
         defer reader.deinit();
         // What it read for and has not rested for yet: a sleep is a millisecond at least.
-        var owed: u64 = 0;
+        var to_rest: u64 = 0;
         while (!r.stopping.load(.acquire)) {
             const began = sys.tryAwakeNs() catch return;
             const more = reader.step();
-            if (r.guest_runs.load(.acquire)) owed +|= ((sys.tryAwakeNs() catch return) -| began) *| rest;
-            const ms = owed / std.time.ns_per_ms;
+            if (r.guest_runs.load(.acquire)) to_rest +|= ((sys.tryAwakeNs() catch return) -| began) *| rest;
+            const ms = to_rest / std.time.ns_per_ms;
             if (ms > 0) {
                 r.sleepOrWake(std.math.cast(u32, @min(ms, std.math.maxInt(i32))) orelse return);
-                owed -= ms * std.time.ns_per_ms;
+                to_rest -= ms * std.time.ns_per_ms;
             }
             if (more) continue;
             r.names_read.store(true, .release);
@@ -975,11 +984,25 @@ pub const Runner = struct {
             r.sleepOrWake(r.opts.tick_ms);
             if (r.stopping.load(.acquire)) return;
             if (r.hook_ready) r.hook.nudge();
-            r.mutex.lock();
-            defer r.mutex.unlock();
-            r.restartGvproxy();
-            r.pauseOnFault();
+            r.tick();
+            // With no lock of the runner's: a monitor that does not read is waited for, briefly.
+            r.sayOwed();
         }
+    }
+
+    fn tick(r: *Runner) void {
+        r.mutex.lock();
+        defer r.mutex.unlock();
+        r.restartGvproxy();
+        r.pauseOnFault();
+    }
+
+    /// Says again what an engine that is there has not said it has (`owed`).
+    fn sayOwed(r: *Runner) void {
+        if (!r.serving) return;
+        const now = sys.tryAwakeNs() catch return;
+        r.owed_links.beatAt(&r.server, now, owed.beat_ns);
+        r.owed_ends.beatAt(&r.server, now, owed.beat_ns);
     }
 
     /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper
@@ -1183,6 +1206,7 @@ pub const Runner = struct {
         var key_hex: [64]u8 = undefined;
         var body_hex: [64]u8 = undefined;
         const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
+        owed.heldAgain(&r.owed_ends, fp.key);
         r.server.push(.{ .held = .{
             .fingerprint = hexOf(&key_hex, fp.key),
             .host = fp.host(),
@@ -1208,8 +1232,7 @@ pub const Runner = struct {
     fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        r.server.push(.{ .hold_ended = .{ .fingerprint = hexOf(&key_hex, key), .how = @tagName(why) } });
+        r.owed_ends.say(&r.server, &.init(key, why), sys.tryAwakeNs() catch 0);
     }
 
     fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
@@ -1222,6 +1245,13 @@ pub const Runner = struct {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
             .ping => return .ok,
+            // The connection's server keeps it (`serve.Conn.replied`).
+            .numbered => return .ok,
+            .taken => |t| {
+                r.owed_links.taken(t.n);
+                r.owed_ends.taken(t.n);
+                return .ok;
+            },
             // The ports keep their own lock: a slow callback never holds up another command.
             .open_port => |o| {
                 r.ports.open(o.port_id, o.link_url) catch return refused;
@@ -1268,7 +1298,12 @@ pub const Runner = struct {
                 return .ok;
             },
             .ask_again => {
+                // What no engine said it has. The ends come before the requests held now.
+                const now = sys.tryAwakeNs() catch 0;
+                r.owed_links.again(&r.server, now);
+                r.owed_ends.again(&r.server, now);
                 r.net.askAgain();
+                r.ports.finishedAgain();
                 // The engine came back: it learns the computer's listeners again too.
                 r.reached.pushLast();
                 return .ok;
@@ -1311,9 +1346,9 @@ pub const Runner = struct {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
             .apply_policy => |a| !a.narrowing,
             .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
-            .wipe_secret, .stop, .status, .ping => false,
+            .wipe_secret, .stop, .status, .status_why, .ping => false,
             // Decided before any lock.
-            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .connect, .lifeline => false,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .connect, .lifeline => false,
         };
     }
 
@@ -1338,6 +1373,7 @@ pub const Runner = struct {
         return switch (cmd.*) {
             .ping => .ok,
             .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch } },
+            .status_why => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch, .fault = r.pausedFor() } },
             .apply_policy => |a| r.applyPolicy(&a),
             .attach_secret => |a| r.attachSecret(&a),
             .detach_secret => |d| r.detachSecret(d.id),
@@ -1345,10 +1381,19 @@ pub const Runner = struct {
             .pause => r.pause(),
             .@"resume" => r.unpause(),
             // Taken before the lock, by `command`.
-            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .checkpoint, .fork => refused,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .checkpoint, .fork => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
+        };
+    }
+
+    /// The disk fault the computer is paused for, as `status_why` names it; empty when it is not
+    /// paused, or for none.
+    pub fn pausedFor(r: *const Runner) []const u8 {
+        return switch (r.phase) {
+            .paused => if (!r.hook_ready) "" else if (r.hook.faultWhy()) |why| @tagName(why) else "",
+            .waiting, .holding, .booted, .exited => "",
         };
     }
 

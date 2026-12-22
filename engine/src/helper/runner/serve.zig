@@ -4,7 +4,8 @@
 //! Each connection is served by `control.Session` on a thread of its own, at most `conns_max` at
 //! once; one past that is closed as soon as it is taken. A connection becomes a monitor once the
 //! answer to its `ping` is sent: every event the helper sends unasked (`link_requested`,
-//! `port_finished`) then goes to each monitor, never waiting on one that does not read. A reply
+//! `port_finished`) then goes to each monitor, never waiting on one that does not read. One that
+//! sent `numbered` before is told what the helper says once with its number (`tellOnce`). A reply
 //! and an event to one connection are written under its own lock, so neither cuts the other.
 //! Reads wait as long as the peer stays: a monitor sends nothing between events. `stop` ends every
 //! connection and returns once each thread has.
@@ -41,6 +42,8 @@ pub const Conn = struct {
     fd: Fd,
     /// The answer to its `ping` was sent: it gets every event sent unasked.
     monitor: std.atomic.Value(bool) = .init(false),
+    /// It sent `numbered`: it says `taken` of each event that has a number.
+    numbered: std.atomic.Value(bool) = .init(false),
     /// Held across every write to `fd`: the session's replies and the server's events.
     write_mutex: sys.Mutex = .{},
     /// The session's thread has returned: the connection can be joined and freed.
@@ -82,6 +85,7 @@ pub const Conn = struct {
                 _ = c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
                 conn.monitor.store(true, .release);
             },
+            .numbered => conn.numbered.store(true, .release),
             // The reply is written out by now.
             .open_keyed_preview => std.crypto.secureZero(u8, &conn.preview_key),
             else => {},
@@ -177,16 +181,38 @@ pub const Server = struct {
 
     /// Sends `r` to every monitor. One that cannot take it now is ended rather than waited on.
     pub fn push(s: *Server, r: control.Reply) void {
+        _ = s.send(.any, r);
+    }
+
+    /// Sends `r` as `push` does: with its number `n` to the monitors that say `taken` of it, and
+    /// without one to those that do not know of numbers.
+    pub fn tellOnce(s: *Server, r: control.Reply, n: u64) Told {
+        return .{ .plain = s.send(.plain, r), .numbered = s.send(.numbered, r.numbered(n)) };
+    }
+
+    /// How many monitors of each kind a line was written to, whole.
+    pub const Told = struct { plain: usize = 0, numbered: usize = 0 };
+
+    const Monitors = enum { any, plain, numbered };
+
+    /// Sends `r` to the monitors `to` names, and returns how many took all of it.
+    fn send(s: *Server, to: Monitors, r: control.Reply) usize {
+        var took: usize = 0;
         var buf: [control.frame_max]u8 = undefined;
         const line = json.writeLine(&buf, r) catch |err| switch (err) {
             // An event the helper makes always fits a frame and is plain text.
-            error.TooLong, error.BadText => return,
+            error.TooLong, error.BadText => return 0,
         };
         s.mutex.lock();
         defer s.mutex.unlock();
         for (s.slots) |slot| {
             const conn = slot orelse continue;
             if (!conn.monitor.load(.acquire) or conn.done.load(.acquire)) continue;
+            switch (to) {
+                .any => {},
+                .plain => if (conn.numbered.load(.acquire)) continue,
+                .numbered => if (!conn.numbered.load(.acquire)) continue,
+            }
             // A reply being written to the monitor is waited for, briefly: it is bounded by the
             // monitor's own send time. One that does not end in that time, or a monitor that does
             // not read, is ended rather than waited on: no event ever holds up the server.
@@ -195,8 +221,9 @@ pub const Server = struct {
                 continue;
             }
             defer conn.write_mutex.unlock();
-            if (!sendNow(conn.fd, line)) _ = c.shutdown(conn.fd, 2);
+            if (sendNow(conn.fd, line)) took += 1 else _ = c.shutdown(conn.fd, 2);
         }
+        return took;
     }
 
     /// How many connections are served now.

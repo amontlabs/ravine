@@ -66,12 +66,15 @@ pub const Budget = struct {
         last.* = if (level.* == cap) now else from + @as(u64, @intCast(@as(u128, more) * std.time.ns_per_s / per_s));
     }
 
-    /// What is missing was said in the file.
+    /// The first of the two counts that is not nothing was said in the file.
     fn told(b: *Budget) void {
-        b.out_lines = 0;
-        b.out_bytes = 0;
-        b.failed_lines = 0;
-        b.failed_bytes = 0;
+        if (b.out_lines > 0) {
+            b.out_lines = 0;
+            b.out_bytes = 0;
+        } else {
+            b.failed_lines = 0;
+            b.failed_bytes = 0;
+        }
     }
 
     /// Whether a write of `lines` and `bytes` is within the budget now, which it then takes.
@@ -299,7 +302,7 @@ pub const Record = struct {
                 return gap == null;
             }
             r.makeRoom(ms, left.len + out.len);
-            if (fits and left.len > 0 and r.writeAll(left)) b.told();
+            if (fits) r.writeLeft(left, b);
         }
         const whole = r.writeAll(out);
         if (!whole) if (r.budget) |*b| {
@@ -336,7 +339,18 @@ pub const Record = struct {
         if (left.len == 0) return;
         if (!b.take(1, left.len, r.clock()) and !end) return;
         r.makeRoom(wallMs(), left.len);
-        if (r.writeAll(left)) b.told();
+        r.writeLeft(left, b);
+    }
+
+    /// Writes the lines of `leftLine`. A count the file took is not said again when it has no room
+    /// for the other.
+    fn writeLeft(r: *Record, left: []const u8, b: *Budget) void {
+        var rest = left;
+        while (std.mem.findScalar(u8, rest, '\n')) |end| {
+            if (!r.writeAll(rest[0 .. end + 1])) return;
+            b.told();
+            rest = rest[end + 1 ..];
+        }
     }
 
     /// Begins a new file when the one in use has no room for `more` bytes: the lines written next
@@ -385,16 +399,16 @@ pub const Record = struct {
     /// What a line holds of `text`, a text the computer or a host chose: at most its first `max`
     /// bytes, as `esc` writes them in `buf`. The search of the line knows a value only whole, so a
     /// text that is cut is searched before, whole, and the line shows no part of a value the cut
-    /// goes through. With no memory to search it in, nothing of it is shown.
-    pub fn shown(r: *Record, buf: []u8, text: []const u8, max: usize) []const u8 {
+    /// goes through. Null with no memory to search it in: nothing of it may be shown.
+    pub fn shown(r: *Record, buf: []u8, text: []const u8, max: usize) ?[]const u8 {
         if (text.len <= max and escLen(text) <= buf.len) return esc(buf, text);
-        const whole = r.gpa.dupe(u8, text) catch return "";
+        const whole = r.gpa.dupe(u8, text) catch return null;
         defer {
             std.crypto.secureZero(u8, whole);
             r.gpa.free(whole);
         }
         _ = r.scrubAll(whole, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return "",
+            error.OutOfMemory => return null,
         };
         return esc(buf, whole[0..wholeUtf8(whole[0..@min(max, whole.len)])]);
     }
@@ -749,6 +763,31 @@ test "the lines a full disk did not take are counted once it does" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"kind\":\"gap\",\"why\":\"not-written\",\"lines\":3,"));
 }
 
+test "a count the file took is not said again when the disk was full for the other" {
+    var d: TestDir = .{};
+    try d.make();
+    defer _ = d.remove();
+    var r = try Record.open(std.testing.allocator, d.now, "00aa");
+    defer _ = c.close(r.fd);
+    r.budget.?.out_lines = 2;
+    r.budget.?.out_bytes = 80;
+    r.budget.?.failed_lines = 3;
+    r.budget.?.failed_bytes = 120;
+    {
+        // Room for the first count, and a part of the second.
+        var full: FullDisk = .{};
+        try full.at(@as(u64, @intCast(c.lseek(r.fd, 0, c.SEEK.END))) + 100);
+        defer full.end();
+        r.write("\"kind\":\"lookup\",\"n\":0", .{});
+    }
+    r.write("\"kind\":\"lookup\",\"n\":1", .{});
+    const text = try TestDir.read(d.now);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"why\":\"over-budget\",\"lines\":2,"));
+    // The line itself was not taken either.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"why\":\"not-written\",\"lines\":4,"));
+}
+
 test "lines several threads write at once are each in one file, whole, over a move" {
     var d: TestDir = .{};
     try d.make();
@@ -965,7 +1004,7 @@ test "a text cut to fit a line shows no part of a value the cut goes through, wh
         var text: [100]u8 = @splat('a');
         @memcpy(text[before..][0..value.len], value);
         for ([_]usize{ 40, 24, 5 }) |max| {
-            const got = r.shown(&buf, text[0 .. before + value.len + 30], max);
+            const got = r.shown(&buf, text[0 .. before + value.len + 30], max).?;
             const want = @min(max, before);
             try std.testing.expectEqualStrings(text[0..@min(want, 40)], got[0..@min(want, 40)]);
             // What follows is the value's place, and nothing of the value.
@@ -973,12 +1012,12 @@ test "a text cut to fit a line shows no part of a value the cut goes through, wh
         }
     }
     // One that fits whole is left to the search of its line.
-    try std.testing.expectEqualStrings("cut\\\"secret\\\\73", r.shown(&buf, value, 40));
+    try std.testing.expectEqualStrings("cut\\\"secret\\\\73", r.shown(&buf, value, 40).?);
     // Never cut inside a character, and nothing shown with no memory to search it in.
-    try std.testing.expectEqualStrings("ab", r.shown(&buf, "ab\u{e9}c", 3));
+    try std.testing.expectEqualStrings("ab", r.shown(&buf, "ab\u{e9}c", 3).?);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     r.gpa = failing.allocator();
-    try std.testing.expectEqualStrings("", r.shown(&buf, "ab" ++ value, 4));
+    try std.testing.expectEqual(null, r.shown(&buf, "ab" ++ value, 4));
 }
 
 test "a line reaches its hook only once the values of secrets are taken out" {

@@ -51,17 +51,14 @@ fn refuseToError(code: api.ErrorCode) Error {
 }
 
 fn decodeVersioned(comptime kind: api.Kind, version: u16, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
-    if (version == 8) {
-        if (!std.meta.eql(msg.header.kind, kind)) return error.ProtocolViolation;
-        const decoder = switch (kind) {
-            .reply => api.decodeReplyBodyV8,
-            .events => api.decodeEventsV8,
-            .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .resync, .error_msg, .stop_engine => @compileError("no v8 decoder"),
-        };
-        decoder(msg.body, out) catch |err| return mapDecodeError(err);
-        return;
-    }
-    try decode(kind, msg, out);
+    const decodeV8, const decodeV9 = switch (kind) {
+        .reply => .{ api.decodeReplyBodyV8, api.decodeReplyBodyV9 },
+        .events => .{ api.decodeEventsV8, api.decodeEventsV9 },
+        .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .resync, .error_msg, .stop_engine => @compileError("no decoder of an older version"),
+    };
+    if (version != 8 and version != 9) return decode(kind, msg, out);
+    if (!std.meta.eql(msg.header.kind, kind)) return error.ProtocolViolation;
+    (if (version == 8) decodeV8(msg.body, out) else decodeV9(msg.body, out)) catch |err| return mapDecodeError(err);
 }
 
 pub const Error = error{
@@ -1064,11 +1061,12 @@ fn snapshotFromBorrowed(gpa: std.mem.Allocator, version: u16, got: BorrowedAnswe
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
             errdefer gpa.destroy(out);
-            if (version == 8) {
-                core.codec.decodeProjectionV8(bytes, out) catch |err| return mapDecodeError(err);
-            } else {
-                api.decodeAll(Projection, bytes, out) catch |err| return mapDecodeError(err);
-            }
+            (if (version == 8)
+                core.codec.decodeProjectionV8(bytes, out)
+            else if (version == 9)
+                core.codec.decodeProjectionV9(bytes, out)
+            else
+                api.decodeAll(Projection, bytes, out)) catch |err| return mapDecodeError(err);
             // A state that does not hold together is not one the engine was ever in.
             if (!core.invariants.projectionHolds(out)) return error.ProtocolViolation;
             return .{ .ok = out };
@@ -3271,7 +3269,7 @@ const VersionListener = struct {
     dir: sys.PathBuf = undefined,
     dir_len: usize = 0,
     listen_fd: sys.Fd = -1,
-    reply_mode: enum { welcome_v8, future_header_v10, error_version_unsupported },
+    reply_mode: enum { welcome_v8, future_header_v11, error_version_unsupported },
     seen_header_version: u16 = 0,
     seen_versions: api.List(u16, 8) = .{},
 
@@ -3312,9 +3310,9 @@ const VersionListener = struct {
                         };
                         socket.sendMessageVersioned(fd, buf, 8, .welcome, 0, 0, &socket.no_nonce, &w) catch return;
                     },
-                    .future_header_v10 => {
+                    .future_header_v11 => {
                         const em: api.ErrorMsg = .{ .code = .version_unsupported };
-                        socket.sendMessageVersioned(fd, buf, 10, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
+                        socket.sendMessageVersioned(fd, buf, 11, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
                     },
                     .error_version_unsupported => {
                         const em: api.ErrorMsg = .{ .code = .version_unsupported };
@@ -3341,7 +3339,7 @@ const VersionListener = struct {
     }
 };
 
-test "client handshake offers versions_read by default, accepts negotiated v8 welcome, and maps breaking v10 header or version_unsupported to error.VersionUnsupported" {
+test "client handshake offers versions_read by default, accepts negotiated v8 welcome, and maps breaking v11 header or version_unsupported to error.VersionUnsupported" {
     // Negotiated v8 welcome succeeds and sets negotiatedVersion() == 8.
     {
         var listener: VersionListener = .{ .reply_mode = .welcome_v8 };
@@ -3353,13 +3351,13 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         });
         defer rc.close();
         thread.join();
-        try testing.expectEqual(@as(u16, 9), listener.seen_header_version);
+        try testing.expectEqual(api.version, listener.seen_header_version);
         try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
         try testing.expectEqual(@as(u16, 8), rc.negotiatedVersion());
     }
-    // Server replying with future header version 10 maps .refuse(.version_unsupported) to error.VersionUnsupported.
+    // Server replying with future header version 11 maps .refuse(.version_unsupported) to error.VersionUnsupported.
     {
-        var listener: VersionListener = .{ .reply_mode = .future_header_v10 };
+        var listener: VersionListener = .{ .reply_mode = .future_header_v11 };
         const thread = try listener.start();
         defer listener.stop();
         try testing.expectError(error.VersionUnsupported, ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{
@@ -3376,10 +3374,10 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         try testing.expectError(error.VersionUnsupported, ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{
             .retries = 0,
             .io_timeout_ms = 2000,
-            .offered_versions = &.{10},
+            .offered_versions = &.{11},
         }));
         thread.join();
-        try testing.expectEqual(@as(u16, 10), listener.seen_header_version);
+        try testing.expectEqual(@as(u16, 11), listener.seen_header_version);
     }
 }
 

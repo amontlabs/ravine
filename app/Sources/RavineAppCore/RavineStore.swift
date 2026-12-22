@@ -213,6 +213,9 @@ public final class RavineStore {
     // -----------------------------------------------------------------------------------------
 
     public private(set) var toasts = ToastQueue()
+    /// For each computer paused for its disk, the number of the last event of the state its notice was
+    /// given for.
+    @ObservationIgnored private var pauseToldAt: [UInt64: UInt64] = [:]
     /// Changed through `showOverview`, `openComputer` and `openReceipt`, which open only a
     /// computer the state shown holds.
     public internal(set) var activeView: ActiveView = .overview {
@@ -431,13 +434,63 @@ public final class RavineStore {
         return false
     }
 
-    private func show(_ p: RavineProjection) {
+    /// `events` are those between the state shown before and `p`; nil when they did not come one by
+    /// one.
+    private func show(_ p: RavineProjection, after events: [EventRecord]? = nil) {
+        tellPauses(from: projection, to: p, by: events)
         projection = p
         projectionObserver?(p)
         tracer?.record(category: .store, name: "store.projection", fields: [
             "history": String(p.history.prefix(8)), "seq": String(p.seq), "computers": String(p.computers.count),
             "secrets": String(p.secrets.count), "pending": String(self.actions.underWay.count),
         ])
+    }
+
+    /// Tells of each pause for a computer's disk, once: also of one from before the app opened, and
+    /// none again when the engine is reached again. A notice goes once its computer is no longer
+    /// paused for that, since what it asks is done.
+    ///
+    /// Paused so in both states, a computer is under the same pause, or under another after a resume
+    /// that went by in between: what the engine said of it since tells, in `events`, or in its record
+    /// once that is read again after a time the app was not connected (`tellPauseGoneBy`).
+    private func tellPauses(from previous: RavineProjection?, to next: RavineProjection, by events: [EventRecord]?) {
+        toasts.keep { about in
+            switch about {
+            case .paused(let c): next.computer(c)?.pauseCause != nil
+            }
+        }
+        let before = previous?.history == next.history ? previous : nil
+        pauseToldAt = before == nil ? [:] : pauseToldAt.filter { next.computer($0.key)?.pauseCause != nil }
+        for computer in next.computers where computer.pauseCause != nil {
+            let id = computer.id
+            if before?.computer(id)?.pauseCause == nil || events?.contains(where: { ranOn(id, $0.event, $0.seq, upTo: next) }) == true {
+                tellPause(computer, in: next)
+            }
+        }
+    }
+
+    /// The record of `computer` was read: tells of a pause for its disk that came after a resume the
+    /// app was not told of.
+    private func tellPauseGoneBy(_ computer: UInt64) {
+        guard let p = projection, let row = p.computer(computer), row.pauseCause != nil,
+              let items = recordItemsByComputer[computer],
+              items.contains(where: { $0.history == p.history && ranOn(computer, $0.event, $0.eventSeq, upTo: p) })
+        else { return }
+        tellPause(row, in: p)
+    }
+
+    /// Whether `event` says that `computer` left the pause it was last told for: whatever says it is
+    /// paused for its disk after that is another one.
+    private func ranOn(_ computer: UInt64, _ event: RavineEvent, _ seq: UInt64, upTo p: RavineProjection) -> Bool {
+        guard case .computerState(computer, _, nil) = event, let told = pauseToldAt[computer] else { return false }
+        return seq > told && seq <= p.seq
+    }
+
+    private func tellPause(_ computer: ComputerRow, in p: RavineProjection) {
+        guard let cause = computer.pauseCause else { return }
+        pauseToldAt[computer.id] = p.seq
+        toasts.push(
+            .warning, UserText.paused(computer.name, for: cause, on: host), about: .paused(computer: computer.id))
     }
 
     private func setPhase(_ p: SessionPhase) {
@@ -1323,7 +1376,7 @@ public final class RavineStore {
                 id: id, name: row.name, state: row.state, networkMode: row.networkMode,
                 sshAlias: sshInfoByComputer[id]?.value?.sshAlias, waitingLinkCount: waiting[id, default: 0],
                 recentRefusedCount: feed?.aperture.refusedCount ?? 0, hasRecentGap: feed?.aperture.hasRecentGap ?? false,
-                hasVerifyFailure: feed?.verifyFailure != nil)
+                hasVerifyFailure: feed?.verifyFailure != nil, pauseCause: row.pauseCause)
         }
         let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
         let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
@@ -1633,7 +1686,10 @@ public final class RavineStore {
                 case .success(let read):
                     if let computer {
                         if read.changed { self.recordLinesChanged(computer) }
-                        if let items = read.items { self.recordItemsByComputer[computer] = items }
+                        if let items = read.items {
+                            self.recordItemsByComputer[computer] = items
+                            self.tellPauseGoneBy(computer)
+                        }
                         if let update = read.feed {
                             let feed = self.feed(computer)
                             self.updateApertureAlerts(feed) { feed.settle(log: read.log, changed: read.changed, update: update, nowNs: read.apertureNowNs) }
@@ -2114,7 +2170,7 @@ extension RavineStore: EngineSessionDelegate {
             evictedLive = true
         }
         forgetLastEnds(changedFrom: p, to: snapshot)
-        show(snapshot)
+        show(snapshot, after: fresh)
         settleActions()
         refresh(after: fresh)
         projectionChanged(rebuildHistory: evictedLive || fresh.contains { $0.event.affectsHistory })

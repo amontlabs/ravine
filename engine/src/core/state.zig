@@ -723,6 +723,7 @@ pub const State = struct {
         self.realise_due = false;
         self.host_port_from = 0;
         self.ring.last = 0;
+        self.ring.clients_from = 0;
     }
 
     pub fn lastEvent(self: *const State) ids.EventSeq {

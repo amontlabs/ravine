@@ -43,6 +43,7 @@ struct FakeState: Hashable, Sendable {
         var askRevision: UInt64 = 0
         /// The ports of the Mac the computer is granted, in the order granted.
         var services: [Service] = []
+        var pauseCause: PauseCause? = nil
     }
 
     struct Service: Hashable, Sendable {
@@ -885,8 +886,35 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     private func setState(_ c: UInt64, _ s: ComputerState) -> (RavineEventKind, [String: Any]) {
-        if let i = index(c) { state.computers[i].state = s }
-        return (.computerState, ["computer": c, "state": s.rawValue])
+        var cause: PauseCause?
+        if let i = index(c) {
+            state.computers[i].state = s
+            // As the core: kept while an operation may put the pause back, and gone otherwise.
+            if ![.paused, .resuming, .stopping, .restoring].contains(s) { state.computers[i].pauseCause = nil }
+            cause = state.computers[i].pauseCause
+        }
+        return (.computerState, ["computer": c, "state": s.rawValue, "pause_cause": cause.map { $0.rawValue as Any } ?? NSNull()])
+    }
+
+    /// Another client resumed `c`, whether or not this app is connected, and its helper paused it
+    /// again before any client was told of either.
+    func resumedByAnother(_ c: UInt64, thenPaused cause: PauseCause) {
+        locked {
+            guard let i = index(c), state.computers[i].state == .paused, state.computers[i].op == nil else { return }
+            input([setState(c, .running)])
+            state.computers[i].pauseCause = cause
+            input([setState(c, .paused)])
+        }
+    }
+
+    /// The helper of computer `c` paused it for the disk under it, and nobody asked for that. As the
+    /// core, it takes it only of a computer that runs with no operation on it.
+    func pauseForDisk(_ c: UInt64, _ cause: PauseCause) {
+        locked {
+            guard let i = index(c), state.computers[i].state == .running, state.computers[i].op == nil else { return }
+            state.computers[i].pauseCause = cause
+            input([setState(c, .paused)])
+        }
     }
 
     private func tick() -> Int64 {

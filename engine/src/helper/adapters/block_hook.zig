@@ -101,7 +101,10 @@ const Fault = packed struct(u64) {
         /// A change came since: the fault before the resume is over, and any now is a new one.
         went_on,
     } = .no,
-    _: u28 = 0,
+    /// The disk had no room for the last one that counted, or for one met since. Says something
+    /// only while there is a fault.
+    full: bool = false,
+    _: u27 = 0,
 };
 
 pub const Hook = struct {
@@ -264,7 +267,8 @@ pub const Hook = struct {
         switch (err) {
             // The store takes no change while there is a fault, which was said as it came.
             error.OutOfRange, error.Paused => {},
-            else => self.fault(),
+            error.NoSpace => self.fault(true),
+            else => self.fault(false),
         }
         return .fail;
     }
@@ -461,7 +465,10 @@ pub const Hook = struct {
         self.enter();
         defer self.leave();
         const taken = self.store.flushDisk() catch |err| {
-            self.fault();
+            self.fault(switch (err) {
+                error.NoSpace => true,
+                else => false,
+            });
             return err;
         };
         @memcpy(out[0..taken.len], taken);
@@ -470,7 +477,14 @@ pub const Hook = struct {
 
     // --- Faults. None of these takes a lock.
 
-    const FaultEvent = enum { met, change_begins, resume_begins, resumed, refused };
+    const FaultEvent = union(enum) {
+        /// Whether the disk had no room.
+        met: bool,
+        change_begins,
+        resume_begins,
+        resumed,
+        refused,
+    };
 
     /// The word after `event`, and in its place.
     fn changeFault(self: *Hook, event: FaultEvent) Fault {
@@ -489,8 +503,10 @@ pub const Hook = struct {
             switch (event) {
                 // Met by a change that came before the resume under way, it is a new one all the
                 // same: the resume's answer does not end it.
-                .met => {
-                    if (!w.now or began) next.count +%= 1;
+                .met => |full| {
+                    const counts = !w.now or began;
+                    if (counts) next.count +%= 1;
+                    next.full = full or (!counts and w.full);
                     next.now = true;
                     if (began) next.resuming = .went_on;
                 },
@@ -517,9 +533,19 @@ pub const Hook = struct {
         }
     }
 
-    /// A copy or a flush failed: the helper pauses the computer.
-    pub fn fault(self: *Hook) void {
-        _ = self.changeFault(.met);
+    /// A copy or a flush failed, for want of room on the Mac's disk when `full`: the helper pauses
+    /// the computer.
+    pub fn fault(self: *Hook, full: bool) void {
+        _ = self.changeFault(.{ .met = full });
+    }
+
+    pub const Why = enum { no_space, failed };
+
+    /// What the computer is to be paused for, or null when `pausedByFault` is false.
+    pub fn faultWhy(self: *const Hook) ?Why {
+        const w: Fault = @bitCast(self.fault_word.load(.acquire));
+        if (!w.now) return null;
+        return if (w.full) .no_space else .failed;
     }
 
     /// Whether a copy or a flush failed and the computer is to be paused.

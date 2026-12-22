@@ -135,7 +135,7 @@ struct MenuBarDeck: View {
             .padding(12)
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(peers.prefix(Self.computerLimit), id: \.id) { computer in
+                ForEach(Self.ordered(peers, held: waiting.held).prefix(Self.computerLimit), id: \.id) { computer in
                     DeckComputerRow(
                         store: store, computer: computer, held: waiting.held[computer.id, default: 0],
                         links: waiting.links.count { $0.computer == computer.id }
@@ -158,6 +158,15 @@ struct MenuBarDeck: View {
             .padding(.trailing, 6)
             .padding(.vertical, 4)
         }
+    }
+
+    /// Those that need you first, each group in its own order: the panel lists only the first few,
+    /// and may be all that is open.
+    static func ordered(_ peers: [FleetComputerSummary], held: [UInt64: Int]) -> [FleetComputerSummary] {
+        func needsYou(_ c: FleetComputerSummary) -> Bool {
+            held[c.id, default: 0] > 0 || c.waitingLinkCount > 0 || c.pauseCause != nil
+        }
+        return peers.filter(needsYou) + peers.filter { !needsYou($0) }
     }
 
     private func openOverview(on host: HostID = .local) {
@@ -321,6 +330,12 @@ private struct DeckComputerRow: View {
                     .font(.ravine(.small))
                     .foregroundStyle(palette.crimsonText)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 4)
+            } else if computer.pauseCause != nil {
+                // Nobody asked for this pause, and the window that shows its notice may be closed.
+                Text(computer.stateWord)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
                     .padding(.bottom, 4)
             }
         }
