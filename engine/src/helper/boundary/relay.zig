@@ -1761,7 +1761,11 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
 
 /// Copies bytes both ways, unread. A side that ends is told to the other by a half-close, so a
 /// program that closes its writing side after its request still reads the reply, and the
-/// connection ends once both sides did.
+/// connection ends once both sides did. A side that is reset ends both at once.
+///
+/// A program that is gone and one that only finished sending look alike until something is
+/// written to it, so one that left keeps its connection until its host speaks, which shows it
+/// gone, or ends, or nothing moved for `idle_ms`.
 /// `first` was already taken from the program, and goes before the rest.
 fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, idle_ms: i32) void {
     var up_buf: [read_max]u8 = undefined;
@@ -1794,11 +1798,16 @@ const Flow = struct {
     state: enum {
         /// Reads and writes.
         open,
+        /// The side it reads takes nothing more: what that side already sent is read without
+        /// waiting for more, then it is `ending`.
+        draining,
         /// Nothing more is read: what is held is still written.
         ending,
         /// Nothing more goes this way.
         done,
     } = .open,
+    /// Which side is known to be gone, by a reset or because it takes nothing more.
+    lost: enum { none, from, to } = .none,
     /// The last try to read or to write waits for the other thing than its own, as TLS may.
     crossed: bool = false,
 
@@ -1825,7 +1834,7 @@ const Flow = struct {
         while (true) {
             const held = w.pending();
             if (held.len > 0) {
-                switch (w.to.tryWrite(held) catch return w.lost(moved)) {
+                switch (w.to.tryWrite(held) catch return w.lose(.to, moved)) {
                     .moved => |n| {
                         w.wrote(n);
                         moved = true;
@@ -1836,20 +1845,24 @@ const Flow = struct {
                         return moved;
                     },
                     .want_write => return moved,
-                    .ended => return w.lost(moved),
+                    .ended => return w.lose(.to, moved),
                 }
             }
             switch (w.state) {
-                .open => {
+                .open, .draining => {
                     // One piece at a time, so that neither way keeps the other waiting.
                     if (moved) return true;
-                    switch (w.from.tryRead(w.buf) catch return w.lost(moved)) {
+                    switch (w.from.tryRead(w.buf) catch return w.lose(.from, moved)) {
                         .moved => |n| {
                             try w.took(n);
                             moved = true;
                             if (w.pending().len == 0) return true;
                         },
-                        .want_read => return moved,
+                        .want_read => {
+                            if (w.isOpen()) return moved;
+                            w.lost = .from;
+                            w.state = .ending;
+                        },
                         .want_write => {
                             w.crossed = true;
                             return moved;
@@ -1871,8 +1884,8 @@ const Flow = struct {
         }
     }
 
-    /// The side it reads was reset, or the one it writes to takes nothing more.
-    fn lost(w: *Flow, moved: bool) bool {
+    fn lose(w: *Flow, side: @FieldType(Flow, "lost"), moved: bool) bool {
+        w.lost = side;
         w.state = .done;
         return moved;
     }
@@ -1880,14 +1893,14 @@ const Flow = struct {
     fn isDone(w: *const Flow) bool {
         return switch (w.state) {
             .done => true,
-            .open, .ending => false,
+            .open, .draining, .ending => false,
         };
     }
 
     fn isOpen(w: *const Flow) bool {
         return switch (w.state) {
             .open => true,
-            .ending, .done => false,
+            .draining, .ending, .done => false,
         };
     }
 };
@@ -1913,12 +1926,28 @@ const Tunnel = struct {
             for ([_]*Flow{ &t.up, &t.down }, [_]*Flow{ &t.down, &t.up }) |w, other| {
                 if (w.isDone()) continue;
                 if (w.step(t.half_close) catch |err| return err) moved = true;
-                if (!t.half_close and !w.isOpen() and other.isOpen()) other.state = .ending;
+                switch (w.lost) {
+                    .none => if (!t.half_close and !w.isOpen() and other.isOpen()) {
+                        other.state = .ending;
+                    },
+                    // Nothing can be written to the side that is gone.
+                    .from => other.state = .done,
+                    // It may have said why before it left.
+                    .to => if (other.isOpen()) {
+                        other.state = .draining;
+                    },
+                }
             }
             if (t.up.isDone() and t.down.isDone()) return null;
             if (moved) deadline = net.deadlineIn(t.idle_ms);
             t.wait(deadline) catch return null;
         }
+    }
+
+    /// Whether the host was reset, or left without saying so in TLS: what the program got may be
+    /// cut short.
+    fn wasCut(t: *const Tunnel) bool {
+        return t.down.lost == .from or t.down.from.cut_short;
     }
 
     /// Waits until one of the ways may go on.
@@ -4397,6 +4426,7 @@ const Exchange = struct {
         };
         self.clen = 0;
         if (t.run()) |err| return self.cutFrames(&frames, err);
+        self.cut_short = t.wasCut();
         self.noteRemovals(&frames.saved_removals, "websocket");
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
@@ -4548,12 +4578,47 @@ const FakeDecoders = struct {
     }
 };
 
+/// Two connected sockets: Ravine's end, which never waits, then the other side's. Over TCP when
+/// `tcp`, else of the Unix kind.
+fn connectedPair(tcp: bool) ![2]net.Fd {
+    var pair: [2]net.Fd = undefined;
+    if (tcp) {
+        const listener = try net.listenTcp(net.Address.loopback(0));
+        defer net.close(listener);
+        pair[1] = try net.connectLoopback(net.boundPort(listener), 5000, -1);
+        errdefer net.close(pair[1]);
+        try net.wait(listener, true, 5000);
+        pair[0] = net.accept(listener) orelse return error.NoSocket;
+        // The other side of a test waits for what it reads and writes.
+        const flags = c.fcntl(pair[1], c.F.GETFL);
+        const nonblocking: c_int = @bitCast(c.O{ .NONBLOCK = true });
+        _ = c.fcntl(pair[1], c.F.SETFL, flags & ~nonblocking);
+    } else if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return error.NoSocket;
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        for (pair) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    try net.setNonBlocking(pair[0]);
+    return pair;
+}
+
+/// Closes a TCP connection as a crash or something on its way does: the other side is told of a
+/// reset, not of an end.
+fn reset(p: *Peer) void {
+    const at_once: c.linger = .{ .onoff = 1, .linger = 0 };
+    _ = c.setsockopt(p.fd, c.SOL.SOCKET, c.SO.LINGER, &at_once, @sizeOf(c.linger));
+    net.close(p.fd);
+    p.fd = -1;
+}
+
 /// A boundary with no TLS: its connections are handed over already decided, as `run` does.
 pub const Harness = struct {
     record: rec.Record,
     log: [2]c.fd_t,
     shared: *Shared,
     text: std.ArrayList(u8) = .empty,
+    /// Its test connections are TCP connections, which can be reset.
+    tcp: bool = false,
 
     pub fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
         return createWith(try config.parse(testing.allocator, cfg_text), decoders);
@@ -4636,16 +4701,8 @@ const TestConn = struct {
     /// The connection decided, and not run yet.
     fn make(h: *Harness, host: []const u8) !*TestConn {
         const gpa = testing.allocator;
-        var a: [2]c.fd_t = undefined;
-        var b: [2]c.fd_t = undefined;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &a)) return error.NoSocket;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &b)) return error.NoSocket;
-        if (@hasDecl(c.SO, "NOSIGPIPE")) {
-            const one: c_int = 1;
-            for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-        }
-        try net.setNonBlocking(a[0]);
-        try net.setNonBlocking(b[0]);
+        const a = try connectedPair(h.tcp);
+        const b = try connectedPair(h.tcp);
         const t = try gpa.create(TestConn);
         t.* = .{
             .conn = .{ .shared = h.shared, .id = h.shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .asked = null, .named = null, .port = 443 },
@@ -7663,16 +7720,12 @@ const Passed = struct {
     thread: std.Thread = undefined,
 
     fn open(idle_ms: i32) !*Passed {
-        var a: [2]c.fd_t = undefined;
-        var b: [2]c.fd_t = undefined;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &a)) return error.NoSocket;
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &b)) return error.NoSocket;
-        if (@hasDecl(c.SO, "NOSIGPIPE")) {
-            const one: c_int = 1;
-            for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-        }
-        try net.setNonBlocking(a[0]);
-        try net.setNonBlocking(b[0]);
+        return openOver(false, idle_ms);
+    }
+
+    fn openOver(tcp: bool, idle_ms: i32) !*Passed {
+        const a = try connectedPair(tcp);
+        const b = try connectedPair(tcp);
         const p = try testing.allocator.create(Passed);
         p.* = .{ .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .program = .{ .fd = a[1] }, .host = .{ .fd = b[1] }, .idle_ms = idle_ms };
         p.thread = try std.Thread.spawn(.{}, run, .{p});
@@ -7717,6 +7770,68 @@ test "a program that closes its writing side after its request still reads the w
         n += k;
     }
     try testing.expectEqualStrings("noon", buf[0..n]);
+}
+
+test "a reset by either side of a connection passed unread is told to the other at once" {
+    const Case = struct { by_host: bool, program_done: bool = false, answers: []const u8 = "" };
+    for ([_]Case{
+        .{ .by_host = true },
+        .{ .by_host = false },
+        // A program that said it sends no more, and waits.
+        .{ .by_host = true, .program_done = true },
+        .{ .by_host = true, .answers = "sorry" },
+    }) |case| {
+        // Longer than the 5 s the other side waits here.
+        const p = try Passed.openOver(true, 60_000);
+        defer p.close();
+        try p.program.write("hello");
+        try expectNext(p.host, "hello");
+        if (case.program_done) {
+            try testing.expectEqual(@as(c_int, 0), c.shutdown(p.program.fd, c.SHUT.WR));
+            try testing.expect(try p.host.ended());
+        }
+        if (case.answers.len > 0) {
+            try p.host.write(case.answers);
+            try expectNext(p.program, case.answers);
+        }
+        reset(if (case.by_host) &p.host else &p.program);
+        try testing.expect(try (if (case.by_host) p.program else p.host).ended());
+    }
+}
+
+test "a program that is gone is known gone once its host sends, and both sides then end" {
+    const p = try Passed.open(60_000);
+    defer p.close();
+    try p.program.write("hello");
+    try expectNext(p.host, "hello");
+    _ = c.close(p.program.fd);
+    p.program.fd = -1;
+    try testing.expect(try p.host.ended());
+    try p.host.write("still there?");
+    // Its sending side, which only the end of both ways closes.
+    var pfd = [1]c.pollfd{.{ .fd = p.host.fd, .events = c.POLL.OUT, .revents = 0 }};
+    const until = net.deadlineIn(5000);
+    while (pfd[0].revents & c.POLL.HUP == 0) {
+        _ = try net.leftMs(until);
+        _ = c.poll(&pfd, 1, 10);
+    }
+}
+
+test "a host's last words reach a program that still sends when the host is gone" {
+    for ([_]bool{ false, true }) |tcp| {
+        const p = try Passed.openOver(tcp, 60_000);
+        defer p.close();
+        try p.program.write("a first piece");
+        try expectNext(p.host, "a first piece");
+        try p.host.write("no more, thank you");
+        _ = c.close(p.host.fd);
+        p.host.fd = -1;
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = p.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(p.program.fd, c.SHUT.RDWR);
+        try expectNext(p.program, "no more, thank you");
+        try testing.expect(try p.program.ended());
+    }
 }
 
 /// Sends `total` bytes of `x` from its own thread, whatever comes back meanwhile.
@@ -8056,6 +8171,33 @@ const TlsConn = struct {
         testing.allocator.destroy(self);
     }
 };
+
+test "a reset by either side of a WebSocket in TLS is told to the other at once, and is no goodbye" {
+    for ([_]bool{ true, false }) |by_host| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        h.tcp = true;
+        h.shared.timeouts.idle_ms = 60_000;
+        const b = try TlsConn.open(h, "api.example.com");
+        defer b.close();
+        var buf: [4096]u8 = undefined;
+        const ask = "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ "\r\n";
+        try b.program.writeAll(ask, 5000);
+        _ = try TlsConn.read(&b.host, &buf, ask.len);
+        const yes = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ "\r\n";
+        try b.host.writeAll(yes, 5000);
+        try testing.expectEqual(yes.len, (try TlsConn.read(&b.program, &buf, yes.len)).len);
+        const told = if (by_host) &b.program else &b.host;
+        reset(if (by_host) &b.t.host else &b.t.program);
+        const n = told.read(&buf, 5000) catch |err| switch (err) {
+            // Ravine may close on what it was sent and did not read.
+            error.Closed => 0,
+            error.TimedOut => return err,
+        };
+        try testing.expectEqual(@as(usize, 0), n);
+        if (by_host) try testing.expect(told.cut_short);
+    }
+}
 
 test "a host that sends a session ticket before the request's body came still gets the body" {
     const h = try Harness.create(reads_without_secret, null);
