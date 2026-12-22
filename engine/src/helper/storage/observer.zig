@@ -1088,8 +1088,9 @@ pub const Observer = struct {
         // A block with a committed copy is the checkpoint writing it, whatever table holds it:
         // the copy is let go once the disk holds the same bytes.
         if (self.shadow_at.get(b)) |s| {
-            // Bytes no commit holds: the committed copy stays, for every later read of the block.
             if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
+                if (self.logHeld(b, data)) return self.dropShadow(b);
+                // Bytes no commit holds: the committed copy stays, for every later read of the block.
                 if (!self.superWrite(b, data)) {
                     self.say(pending);
                     self.gap(.{ .reason = .metadata_outside_journal, .block = b });
@@ -1100,6 +1101,7 @@ pub const Observer = struct {
             self.dropShadow(b);
             return;
         }
+        if (self.logHeld(b, data)) return;
         if (self.isMetadata(b)) {
             if (!self.superWrite(b, data)) {
                 self.say(pending);
@@ -1157,6 +1159,22 @@ pub const Observer = struct {
         return true;
     }
 
+    /// Whether `data`, written in place at `b`, is what the log holds of it: what the kernel writes
+    /// back from the log it finds when it starts, and any committed block no copy is kept of.
+    fn logHeld(self: *Observer, b: u64, data: *const Block) bool {
+        const l = self.loggedOf(b) orelse return false;
+        var held: Block = undefined;
+        return self.readLogged(l, &held) and std.mem.eql(u8, &held, data);
+    }
+
+    /// Reads the bytes `l` says the log holds; false when it holds them no more.
+    fn readLogged(self: *Observer, l: Logged, out: *Block) bool {
+        const pos = l.copy(self.tail.seq) orelse return false;
+        self.reader.get(self.fsBlockOf(pos), out) catch return false;
+        if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
+        return true;
+    }
+
     fn isMetadata(self: *Observer, b: u64) bool {
         if (self.isStatic(b)) return true;
         return self.dirs.lookup(b) != null;
@@ -1175,11 +1193,9 @@ pub const Observer = struct {
             out.* = self.shadows[s].data;
             return true;
         }
-        if (self.loggedOf(b)) |l| if (l.at.applied) if (l.copy(self.tail.seq)) |pos| {
-            self.reader.get(self.fsBlockOf(pos), out) catch return false;
-            if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
-            return true;
-        };
+        if (self.loggedOf(b)) |l| {
+            if (l.at.applied and l.copy(self.tail.seq) != null) return self.readLogged(l, out);
+        }
         self.reader.get(b, out) catch return false;
         return true;
     }
@@ -2189,7 +2205,7 @@ pub const NameReader = struct {
         return self.obs.epoch == self.epoch and self.obs.tail.seq == self.tail.seq;
     }
 
-    /// Notes where the log holds each block the names may need. False when the log moved on.
+    /// Notes where the log holds each block. False when the log moved on.
     fn takeTags(self: *NameReader, t: *const jbd2.Txn) bool {
         const obs = self.obs;
         var left = t.tagSlice();
@@ -2201,11 +2217,14 @@ pub const NameReader = struct {
             for (some) |tag| {
                 if (!self.logHolds()) return false;
                 if (!obs.geo.within(tag.fs_block, 1)) continue;
-                if (obs.isStatic(tag.fs_block) and obs.firstInodeOf(tag.fs_block) == null) continue;
+                // The names need no block of the filesystem's own but the inodes: the others are
+                // noted for what is written in place of them, while there is room.
+                const needed = !obs.isStatic(tag.fs_block) or obs.firstInodeOf(tag.fs_block) != null;
                 if (obs.loggedOf(tag.fs_block)) |l| {
                     if (!Observer.seqBefore(l.seq, t.seq)) continue;
                 }
-                obs.note(tag.fs_block, .of(tag, t.seq, false));
+                const l: Logged = .of(tag, t.seq, false);
+                if (needed) obs.note(tag.fs_block, l) else _ = obs.logged.put(std.math.cast(u32, tag.fs_block) orelse continue, l);
             }
         }
         return true;
@@ -2986,6 +3005,46 @@ test "a directory removed with all it holds in one commit tells each name in it"
     for (r.unlinked.items) |p| try paths.print(testing.allocator, "{s}\n", .{p});
     try testing.expectEqualStrings("/d/sub\n/d/kept\n/d/sub/f\n/d\n", paths.items);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "what the kernel writes in place from the log it found is no gap, and no write of anything" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    // The computer was stopped with a file's making in the log, as a restore and a fork leave it.
+    try image.makeDir(r.logical, 12, 40, image.root_ino, image.root_block, "d");
+    try image.makeFile(r.logical, 11, 41, 40, "f", "x");
+    const blocks = [_]u64{ image.inodeBlock(11), image.root_block, 40, image.bbitmap_block, image.ibitmap_block };
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    j.seq += 1;
+    try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
+    try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
+    // Bytes the log does not hold are still one.
+    r.disk[image.ibitmap_block * block_size + 9] ^= 1;
+    obs.written(image.ibitmap_block, r.disk[image.ibitmap_block * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+}
+
+test "a block with no room for its copy is written in place with what the log holds, and no gap" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .shadows = 1 });
+    defer obs.deinit();
+    try r.makeFile(11, "a", 30);
+    const blocks = [_]u64{ image.inodeBlock(11), image.root_block, image.bbitmap_block };
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 2), r.gapsOf(.table_full));
+    try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
