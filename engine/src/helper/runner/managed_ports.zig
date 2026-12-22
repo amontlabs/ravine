@@ -3007,11 +3007,14 @@ const preview_corpus = @embedFile("preview_corpus.json");
 const PreviewCorpus = struct {
     about: []const u8,
     cases: []const Case,
+    /// Those of a preview behind a key.
+    keyed: []const Case,
 
     const Case = struct {
         name: []const u8,
         /// The heads a browser sends on one connection, each once the one before is answered.
-        /// `{guest}` and `{host}` stand for the ports of the computer's one open forward.
+        /// `{guest}` and `{host}` stand for the ports of the computer's one open forward, and in
+        /// `keyed` `{key}` for the line that gives the preview's key, `{wrong}` for another's.
         sent: []const []const u8,
         /// The status of each answer.
         want: []const u16,
@@ -3041,6 +3044,40 @@ fn statusOf(head: []const u8) !u16 {
     return std.fmt.parseInt(u16, head[9..12], 10);
 }
 
+/// Sends `case` to the preview at `proxy` on one connection, and holds each answer to it.
+fn expectCase(a: std.mem.Allocator, rig: *const GuardRig, proxy: u16, case: PreviewCorpus.Case, key: []const u8, wrong: []const u8) !void {
+    try testing.expectEqual(case.sent.len, case.want.len);
+    const fd = connectLoopback(proxy) orelse return error.Refused;
+    defer sys.close(fd);
+    io.socket.setTimeouts(fd, 5000);
+    var buf: [1024]u8 = undefined;
+    for (case.sent, case.want) |text, want| {
+        const given = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, try filled(a, text, rig), "{key}", key), "{wrong}", wrong);
+        try sendAll(fd, given);
+        try testing.expectEqual(want, try statusOf(try replyHead(fd, &buf)));
+    }
+}
+
+test "a preview behind a key answers each request of the corpus as the app's stand-in does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: GuardRig = undefined;
+    try rig.make(null);
+    defer rig.destroy();
+    const preview = try openFreshKeyed(&rig.ports, &rig.next_id);
+    const corpus = try std.json.parseFromSliceLeaky(PreviewCorpus, a, preview_corpus, .{});
+    try testing.expect(corpus.keyed.len >= 10);
+    const key = try authorization(a, "Basic", "ravine", &preview.key);
+    const wrong = try authorization(a, "Basic", "ravine", &@as([64]u8, @splat('0')));
+    for (corpus.keyed) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        try expectCase(a, &rig, preview.port, case, key, wrong);
+    }
+    try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
+    try testing.expect(!rig.guest.saw("/refused"));
+}
+
 test "a preview's tunnel to its computer's open port meets the forward's guard" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -3054,14 +3091,7 @@ test "a preview's tunnel to its computer's open port meets the forward's guard" 
     var buf: [1024]u8 = undefined;
     for (corpus.cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        try testing.expectEqual(case.sent.len, case.want.len);
-        const fd = connectLoopback(proxy) orelse return error.Refused;
-        defer sys.close(fd);
-        io.socket.setTimeouts(fd, 5000);
-        for (case.sent, case.want) |text, want| {
-            try sendAll(fd, try filled(a, text, &rig));
-            try testing.expectEqual(want, try statusOf(try replyHead(fd, &buf)));
-        }
+        try expectCase(a, &rig, proxy, case, "", "");
     }
     // What was refused never reached the guest, and what was not came as the page sent it.
     try testing.expect(rig.guest.saw("GET /page HTTP/1.1\r\n"));
