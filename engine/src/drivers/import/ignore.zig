@@ -518,41 +518,18 @@ fn randomPattern(r: std.Random, buf: []u8) []const u8 {
 }
 
 test "the matcher agrees with git check-ignore on random patterns and paths" {
-    const cases: usize = 12;
-    const workers_max = 12;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
     var git_tpl = try fixture.GitTemplate.init(testing.allocator);
     defer git_tpl.deinit();
-    var next_case: std.atomic.Value(usize) = .init(0);
-
-    const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
-        next: *std.atomic.Value(usize) = undefined,
-        git_tpl: *const fixture.GitTemplate = undefined,
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const w_gpa = self.dbg.allocator();
+    try fixture.eachCase(12, 12, @as(*const fixture.GitTemplate, &git_tpl), struct {
+        fn run(tpl: *const fixture.GitTemplate, w_gpa: std.mem.Allocator, case: usize) !void {
             const names = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d" };
-            while (true) {
-                const case = self.next.fetchAdd(1, .monotonic);
-                if (case >= cases) return;
-                self.runCase(w_gpa, &names, case) catch |err| {
-                    self.err = err;
-                    return;
-                };
-            }
-        }
-
-        fn runCase(self: *@This(), w_gpa: std.mem.Allocator, names: []const []const u8, case: usize) !void {
             var prng = std.Random.DefaultPrng.init(0x1A0E_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const r = prng.random();
             var tmp = try fixture.Tmp.makeWith(w_gpa);
             defer tmp.remove();
             const top = try tmp.mkdir("repo");
             const home = try tmp.mkdir("home");
-            try self.git_tpl.cloneInto(w_gpa, top);
+            try tpl.cloneInto(w_gpa, top);
             const fold = try fixture.caseInsensitive(top);
             // A tree of folders and files, every path kept with its kind.
             var paths: std.ArrayList([]const u8) = .empty;
@@ -627,35 +604,7 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
             }
             try testing.expectEqual(paths.items.len, seen);
         }
-    };
-
-    var workers: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    var deinited = false;
-    defer {
-        for (0..spawned) |i| threads[i].join();
-        if (!deinited) {
-            for (0..n_workers) |i| _ = workers[i].dbg.deinit();
-        }
-    }
-    for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case, .git_tpl = &git_tpl };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (0..spawned) |i| threads[i].join();
-    spawned = 0;
-
-    deinited = true;
-    var leaked = false;
-    for (0..n_workers) |i| {
-        if (workers[i].dbg.deinit() == .leak) leaked = true;
-    }
-    for (workers[0..n_workers]) |w| {
-        if (w.err) |err| return err;
-    }
-    if (leaked) return error.MemoryLeak;
+    }.run);
 }
 
 /// The walk's reading of `path`: ignored when a folder above it is, else what the lists in force

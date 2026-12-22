@@ -364,50 +364,12 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
         }
     };
 
-    const CaseFn = *const fn () anyerror!void;
-    const cases = [_]CaseFn{
+    try fixture.runCases(6, &.{
         Cases.worktreeAndSubmodule,
         Cases.gitConfigsWithoutCredentials,
         Cases.globalExcludes,
         Cases.linkClimbsOut,
         Cases.envLinkRoot,
         Cases.gitFileNotCounted,
-    };
-    const workers_max = 6;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 2))));
-    var next_case: std.atomic.Value(usize) = .init(0);
-    var stop_workers: std.atomic.Value(bool) = .init(false);
-    const Worker = struct {
-        next: *std.atomic.Value(usize),
-        stop: *std.atomic.Value(bool),
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
-                const idx = self.next.fetchAdd(1, .monotonic);
-                if (idx >= cases.len) return;
-                cases[idx]() catch |e| {
-                    self.err = e;
-                    self.stop.store(true, .release);
-                    return;
-                };
-            }
-        }
-    };
-    var workers: [workers_max]Worker = undefined;
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer {
-        stop_workers.store(true, .release);
-        for (threads[0..spawned]) |*t| t.join();
-    }
-    for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case, .stop = &stop_workers };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (threads[0..spawned]) |*t| t.join();
-    spawned = 0;
-    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
+    });
 }

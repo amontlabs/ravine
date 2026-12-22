@@ -289,6 +289,7 @@ test {
     _ = walk;
     _ = guest;
     _ = journal;
+    _ = fixture;
 }
 
 /// A Mac side for an import test: a source tree, a journal folder and a home for global excludes.
@@ -626,8 +627,7 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
         }
     };
 
-    const CaseFn = *const fn () anyerror!void;
-    const cases = [_]CaseFn{
+    try fixture.runCases(if (fixture.linuxHost() != null) 1 else 8, &.{
         Cases.chatterStageDeadline,
         Cases.guestAndMacRefusals,
         Cases.lostStageAndCommit,
@@ -639,42 +639,5 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
         Cases.stoppingMidStream,
         Cases.commitRefusedBeforeRename,
         Cases.journalUnreadable,
-    };
-    const workers_max = 8;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers: usize = if (fixture.linuxHost() != null) 1 else @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 1))));
-    var next_case: std.atomic.Value(usize) = .init(0);
-    var stop_workers: std.atomic.Value(bool) = .init(false);
-    const Worker = struct {
-        next: *std.atomic.Value(usize),
-        stop: *std.atomic.Value(bool),
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
-                const idx = self.next.fetchAdd(1, .monotonic);
-                if (idx >= cases.len) return;
-                cases[idx]() catch |e| {
-                    self.err = e;
-                    self.stop.store(true, .release);
-                    return;
-                };
-            }
-        }
-    };
-    var workers: [workers_max]Worker = undefined;
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer {
-        stop_workers.store(true, .release);
-        for (threads[0..spawned]) |*t| t.join();
-    }
-    for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case, .stop = &stop_workers };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (threads[0..spawned]) |*t| t.join();
-    spawned = 0;
-    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
+    });
 }

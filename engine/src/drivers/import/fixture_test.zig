@@ -277,6 +277,66 @@ pub const GitTemplate = struct {
     }
 };
 
+/// Runs `case` for each of `0..n`, side by side on up to `most` threads, each with memory of its
+/// own that a leak fails. The first case that fails is named, no other is begun after it, and its
+/// error is the test's.
+pub fn eachCase(most: usize, n: usize, ctx: anytype, comptime case: fn (@TypeOf(ctx), std.mem.Allocator, usize) anyerror!void) !void {
+    const Pool = struct {
+        ctx: @TypeOf(ctx),
+        n: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        mutex: sys.Mutex = .{},
+        err: ?anyerror = null,
+
+        fn work(p: *@This()) void {
+            var memory: std.heap.DebugAllocator(.{}) = .init;
+            while (!p.failed.load(.acquire)) {
+                const i = p.next.fetchAdd(1, .monotonic);
+                if (i >= p.n) break;
+                case(p.ctx, memory.allocator(), i) catch |err| {
+                    std.debug.print("case {d} failed: {s}\n", .{ i, @errorName(err) });
+                    p.fail(err);
+                };
+            }
+            switch (memory.deinit()) {
+                .ok => {},
+                .leak => p.fail(error.MemoryLeak),
+            }
+        }
+
+        fn fail(p: *@This(), err: anyerror) void {
+            p.mutex.lock();
+            defer p.mutex.unlock();
+            if (p.err == null) p.err = err;
+            p.failed.store(true, .release);
+        }
+    };
+    const workers_max = 16;
+    std.debug.assert(most <= workers_max);
+    const cpus = std.Thread.getCpuCount() catch 4;
+    var pool: Pool = .{ .ctx = ctx, .n = n };
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer for (threads[0..spawned]) |t| t.join();
+        errdefer pool.failed.store(true, .release);
+        while (spawned < @min(most, n, @max(cpus, 2))) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, Pool.work, .{&pool});
+        }
+    }
+    if (pool.err) |err| return err;
+}
+
+/// Runs each of `cases`, side by side on up to `most` threads (`eachCase`).
+pub fn runCases(most: usize, cases: []const *const fn () anyerror!void) !void {
+    return eachCase(most, cases.len, cases, struct {
+        fn run(all: []const *const fn () anyerror!void, _: std.mem.Allocator, i: usize) anyerror!void {
+            return all[i]();
+        }
+    }.run);
+}
+
 /// `s` written `n` times, known at compile time.
 pub fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
     const out = comptime blk: {
@@ -464,4 +524,20 @@ pub fn eachGuest(f: *const fn (*GuestBox) anyerror!void) !void {
     var b = try GuestBox.remote(host);
     defer b.deinit();
     try f(&b);
+}
+
+test "every case runs once, and one that fails fails the test with its own error" {
+    var ran: [40]std.atomic.Value(u32) = @splat(.init(0));
+    const Counts = *[ran.len]std.atomic.Value(u32);
+    try eachCase(8, ran.len, @as(Counts, &ran), struct {
+        fn run(counts: Counts, _: std.mem.Allocator, i: usize) anyerror!void {
+            _ = counts[i].fetchAdd(1, .monotonic);
+        }
+    }.run);
+    for (&ran) |*count| try testing.expectEqual(@as(u32, 1), count.load(.monotonic));
+    try testing.expectError(error.Planted, eachCase(8, ran.len, {}, struct {
+        fn run(_: void, _: std.mem.Allocator, i: usize) anyerror!void {
+            if (i == 7) return error.Planted;
+        }
+    }.run));
 }

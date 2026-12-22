@@ -14,6 +14,7 @@ const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const helper = @import("helper.zig");
 const base_image = @import("base_image.zig");
+const fixture = @import("import/fixture_test.zig");
 
 const core = engine.core;
 const api = engine.api;
@@ -3459,46 +3460,12 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
         .{ .name = "setup with auto_prepare_base_image reports offline status when unreachable", .func = Cases.case53 },
     };
 
-    const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 2))));
-    var next_case: std.atomic.Value(usize) = .init(0);
-    var stop_workers: std.atomic.Value(bool) = .init(false);
-    const Worker = struct {
-        next: *std.atomic.Value(usize),
-        stop: *std.atomic.Value(bool),
-        err: ?anyerror = null,
-        failed_name: []const u8 = "",
-
-        fn run(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
-                const idx = self.next.fetchAdd(1, .monotonic);
-                if (idx >= cases.len) return;
-                cases[idx].func() catch |e| {
-                    self.err = e;
-                    self.failed_name = cases[idx].name;
-                    self.stop.store(true, .release);
-                    return;
-                };
-            }
+    try fixture.eachCase(16, cases.len, @as([]const Case, &cases), struct {
+        fn run(all: []const Case, _: std.mem.Allocator, at: usize) anyerror!void {
+            all[at].func() catch |err| {
+                std.debug.print("{s}:\n", .{all[at].name});
+                return err;
+            };
         }
-    };
-    var workers: [workers_max]Worker = undefined;
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer {
-        stop_workers.store(true, .release);
-        for (threads[0..spawned]) |*t| t.join();
-    }
-    for (0..n_workers) |w| {
-        workers[w] = .{ .next = &next_case, .stop = &stop_workers };
-        threads[w] = try std.Thread.spawn(.{}, Worker.run, .{&workers[w]});
-        spawned += 1;
-    }
-    for (threads[0..spawned]) |*t| t.join();
-    spawned = 0;
-    for (workers[0..n_workers]) |w| if (w.err) |e| {
-        std.debug.print("helper_test parallel case failed: {s}\n", .{w.failed_name});
-        return e;
-    };
+    }.run);
 }

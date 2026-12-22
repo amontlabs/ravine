@@ -1700,33 +1700,10 @@ fn makeSocket(at: [:0]const u8) !void {
 }
 
 test "files imported: the walk sends exactly what a reference filter keeps, over random trees" {
-    const cases: usize = 30;
-    const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
     var git_tpl = try fixture.GitTemplate.init(testing.allocator);
     defer git_tpl.deinit();
-    var next_case: std.atomic.Value(usize) = .init(0);
-
-    const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
-        next: *std.atomic.Value(usize) = undefined,
-        git_tpl: *const fixture.GitTemplate = undefined,
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const w_gpa = self.dbg.allocator();
-            while (true) {
-                const case = self.next.fetchAdd(1, .monotonic);
-                if (case >= cases) return;
-                self.runCase(w_gpa, case) catch |err| {
-                    self.err = err;
-                    return;
-                };
-            }
-        }
-
-        fn runCase(self: *@This(), w_gpa: std.mem.Allocator, case: usize) !void {
+    try fixture.eachCase(16, 30, @as(*const fixture.GitTemplate, &git_tpl), struct {
+        fn run(tpl: *const fixture.GitTemplate, w_gpa: std.mem.Allocator, case: usize) !void {
             var prng = std.Random.DefaultPrng.init(0x00C0_FFEE_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const r = prng.random();
             const names = [_][]const u8{ "a", "b", "c.txt", "d.log", ".env", ".env.local", ".envrc", ".Env.prod", "sub", "x" };
@@ -1740,7 +1717,7 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
             _ = try tmp.mkdir("repo/root");
             _ = try tmp.mkdir("outside");
             _ = try tmp.writeFile("outside/secret", "THE-SECRET-OUTSIDE");
-            try self.git_tpl.cloneInto(w_gpa, repo);
+            try tpl.cloneInto(w_gpa, repo);
             const root_path = try tmp.path("repo/root");
             const fold = try fixture.caseInsensitive(root_path);
             var nodes: std.ArrayList(Node) = .empty;
@@ -1847,35 +1824,7 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
             }
             try testing.expectEqual(want_summary, walked.summary);
         }
-    };
-
-    var workers: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    var deinited = false;
-    defer {
-        for (0..spawned) |i| threads[i].join();
-        if (!deinited) {
-            for (0..n_workers) |i| _ = workers[i].dbg.deinit();
-        }
-    }
-    for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case, .git_tpl = &git_tpl };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (0..spawned) |i| threads[i].join();
-    spawned = 0;
-
-    deinited = true;
-    var leaked = false;
-    for (0..n_workers) |i| {
-        if (workers[i].dbg.deinit() == .leak) leaked = true;
-    }
-    for (workers[0..n_workers]) |w| {
-        if (w.err) |err| return err;
-    }
-    if (leaked) return error.MemoryLeak;
+    }.run);
 }
 
 test "files imported: a link to a file outside the folder is left behind, and the file's bytes never sent" {
@@ -2153,8 +2102,7 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
         }
     };
 
-    const CaseFn = *const fn () anyerror!void;
-    const cases = [_]CaseFn{
+    try fixture.runCases(8, &.{
         Cases.envFilesLeftBehind,
         Cases.countsGitRepositories,
         Cases.appleDoubleAndBounds,
@@ -2163,42 +2111,5 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
         Cases.fifoNeverBlocks,
         Cases.growingFileEndsWalk,
         Cases.gitConfigCredentials,
-    };
-    const workers_max = 8;
-    const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 2))));
-    var next_case: std.atomic.Value(usize) = .init(0);
-    var stop_workers: std.atomic.Value(bool) = .init(false);
-    const Worker = struct {
-        next: *std.atomic.Value(usize),
-        stop: *std.atomic.Value(bool),
-        err: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
-                const idx = self.next.fetchAdd(1, .monotonic);
-                if (idx >= cases.len) return;
-                cases[idx]() catch |e| {
-                    self.err = e;
-                    self.stop.store(true, .release);
-                    return;
-                };
-            }
-        }
-    };
-    var workers: [workers_max]Worker = undefined;
-    var threads: [workers_max]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer {
-        stop_workers.store(true, .release);
-        for (threads[0..spawned]) |*t| t.join();
-    }
-    for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case, .stop = &stop_workers };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (threads[0..spawned]) |*t| t.join();
-    spawned = 0;
-    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
+    });
 }
