@@ -643,7 +643,7 @@ pub const Bridge = struct {
                     .table_full => g.ino != 0,
                     .journal, .transaction, .replayed_transaction, .metadata_outside_journal, .structure, .name_too_long, .resync, .partial_block, .zeroes_unread, .left_out => false,
                 };
-                if (one_file) return self.m.forgetBlocks(g.ino);
+                if (one_file) return self.m.forgetBlocks(g.ino, g.commit);
                 // A gap of a transaction names it; one of a block written in place reaches the
                 // next commit, by which the disk holds it.
                 // A transaction the observer gave up, or passed over to follow the log again, will

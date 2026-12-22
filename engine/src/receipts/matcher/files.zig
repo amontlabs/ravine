@@ -170,7 +170,112 @@ pub const Files = struct {
     }
 };
 
+/// The files and directories whose blocks the disk source forgot, by inode. What is said of one, or
+/// of a name in one, is in doubt up to the commit its inode next changed in, when the disk source
+/// reads it again. Inodes that share their low 22 bits share their doubt.
+pub const Blind = struct {
+    now: [words]u64,
+    /// Those ever forgotten: no other is in doubt.
+    ever: [words]u64,
+    /// When each was last forgotten and read again; a newer one takes its place, and what is said
+    /// of it then is what is said of all those that lost theirs.
+    turns: [4096]Turn,
+    lost: Turn,
+    /// How many are forgotten now, and the last commit one was read again in.
+    len: u32,
+    learned_to: Tid,
+
+    const inodes = 1 << 22;
+    const words = inodes / 64;
+    const Turn = struct { bit: u32 = none, forgot: Tid = 0, learned: Tid = 0 };
+    const none = std.math.maxInt(u32);
+
+    pub fn clear(self: *Blind) void {
+        @memset(&self.now, 0);
+        @memset(&self.ever, 0);
+        @memset(&self.turns, .{});
+        self.lost = .{};
+        self.len = 0;
+        self.learned_to = 0;
+    }
+
+    fn bitOf(ino: u64) u32 {
+        return @intCast(ino & (inodes - 1));
+    }
+
+    fn has(set: *const [words]u64, bit: u32) bool {
+        return set[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+    }
+
+    fn turnOf(self: *const Blind, bit: u32) *const Turn {
+        const t = &self.turns[bit % self.turns.len];
+        return if (t.bit == bit) t else &self.lost;
+    }
+
+    fn turnFor(self: *Blind, bit: u32) *Turn {
+        const t = &self.turns[bit % self.turns.len];
+        if (t.bit != bit) {
+            self.lost.forgot = @max(self.lost.forgot, t.forgot);
+            self.lost.learned = @max(self.lost.learned, t.learned);
+            t.* = .{ .bit = bit };
+        }
+        return t;
+    }
+
+    /// The disk source forgot inode `ino` while it read commit `commit`.
+    pub fn forget(self: *Blind, ino: u64, commit: Tid) void {
+        const bit = bitOf(ino);
+        const word = @as(u64, 1) << @intCast(bit % 64);
+        if (!has(&self.now, bit)) self.len += 1;
+        self.now[bit / 64] |= word;
+        self.ever[bit / 64] |= word;
+        const t = self.turnFor(bit);
+        t.forgot = @max(t.forgot, commit);
+    }
+
+    /// The inode changed in commit `commit`, and the disk source read it again; not when it forgot
+    /// it in that commit, which could be because it found no room for it.
+    pub fn changed(self: *Blind, ino: u64, commit: Tid) void {
+        const bit = bitOf(ino);
+        if (!has(&self.now, bit) or self.turnOf(bit).forgot >= commit) return;
+        self.now[bit / 64] &= ~(@as(u64, 1) << @intCast(bit % 64));
+        self.len -= 1;
+        const t = self.turnFor(bit);
+        t.learned = @max(t.learned, commit);
+        self.learned_to = @max(self.learned_to, commit);
+    }
+
+    /// Whether what the disk showed of the inode in commit `commit` is not all said.
+    pub fn is(self: *const Blind, ino: u64, commit: Tid) bool {
+        const bit = bitOf(ino);
+        if (has(&self.now, bit)) return true;
+        return has(&self.ever, bit) and commit <= self.turnOf(bit).learned;
+    }
+
+    /// Whether data landed in commit `commit` in a block of no file could be a file's.
+    pub fn any(self: *const Blind, commit: Tid) bool {
+        return self.len > 0 or commit <= self.learned_to;
+    }
+};
+
 const testing = std.testing;
+
+test "a forgotten inode is in doubt up to the commit it changed in, and no other is" {
+    const b = try testing.allocator.create(Blind);
+    defer testing.allocator.destroy(b);
+    b.clear();
+    b.forget(5, 10);
+    try testing.expect(b.is(5, 9) and b.is(5, 99) and b.any(99) and !b.is(6, 9));
+    // Changed in the commit it was forgotten in: it may have found no room.
+    b.changed(5, 10);
+    try testing.expect(b.is(5, 11));
+    b.changed(5, 12);
+    try testing.expect(b.is(5, 12) and !b.is(5, 13) and b.any(12) and !b.any(13));
+    // Its place taken by newer ones, it keeps at least the doubt it had.
+    b.forget(5 + 4096, 20);
+    b.changed(5 + 4096, 21);
+    try testing.expect(b.is(5, 12) and !b.is(5, 22) and !b.is(6, 1));
+}
 
 test "names made and removed come to the same in any order, and to another when one differs" {
     const a = nameId(&.{ .parent = 2, .name = try .of("a") });

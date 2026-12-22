@@ -637,6 +637,34 @@ test "65 reports of one fact: the 65th, of another run, still makes it several r
     try w.expect(c10, .{ .unattributed = .several_runs });
 }
 
+test "a file the disk source forgot and read again is in doubt no longer" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    w.m.forgetBlocks(notes.ino, 19);
+    // A write that could have landed unseen meanwhile is in doubt.
+    try w.rep(100, write(notes, 20));
+    var lands: FileFact = .{ .op = .change, .file = notes, .what = .{ .blocks = true }, .mode = 0o644, .size = 9000 };
+    lands.ranges[0] = .{ .start = 5000, .len = 3 };
+    lands.range_count = 1;
+    const back = try w.commit(20, &.{ inodeChange(notes, .{ .size = true, .mtime = true }, 9000), lands });
+    try w.expect(back + 1, .{ .unattributed = .gap });
+    try w.take(&tally);
+    for (21..60) |t| _ = try w.commit(@intCast(t), &.{});
+    try w.take(&tally);
+    try w.rep(100, write(notes, 60));
+    const honest = try w.commit(60, &.{ inodeChange(notes, .{ .mtime = true }, 9000), wfact(notes, 5000) });
+    try w.expect(honest + 1, .{ .matched = run_a });
+    try w.take(&tally);
+    for (61..90) |t| _ = try w.commit(@intCast(t), &.{});
+    try w.expect(try w.commit(90, &.{wfact(notes, 5001)}), .{ .unattributed = .no_report });
+    // A block of no file is no longer one of a file forgotten.
+    var loose: FileFact = .{ .op = .unowned };
+    loose.ranges[0] = .{ .start = 7000, .len = 1 };
+    loose.range_count = 1;
+    try w.expect(try w.commit(91, &.{loose}), .{ .unattributed = .no_report });
+}
+
 test "with no commit times, a write's account ends past its commits: a first landing 65 commits later is no report" {
     var w = try W.init();
     defer w.deinit();
@@ -1641,7 +1669,7 @@ test "no value a guest can give stops the matcher, with its tables full or not" 
                     m.checkpoint(moment) catch {};
                     if (r.uintLessThan(u8, 6) == 0) _ = m.restore(moment, 0, 0) catch {};
                 },
-                22 => m.forgetBlocks(edge(r, u64)),
+                22 => m.forgetBlocks(edge(r, u64), edge(r, u32)),
                 else => {
                     if (r.uintLessThan(u8, 10) == 0) m.diskGap(c, edge(r, u32)) catch {};
                     _ = m.decide() catch {};

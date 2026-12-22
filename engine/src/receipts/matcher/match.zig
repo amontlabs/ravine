@@ -525,10 +525,6 @@ const report_buckets = 32768;
 const dir_buckets = 16384;
 const fact_buckets = 16384;
 
-/// The files whose blocks the disk source forgot, a bit for each inode of a disk of 64 GiB. On a
-/// larger one two inodes can share a bit, and a file is then in doubt with another.
-const blind_bits = 1 << 22;
-
 pub const Matcher = MatcherOf(.none);
 
 pub fn MatcherOf(comptime planted: Planted) type {
@@ -596,7 +592,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         settled: [limits.counts]Tid,
         forgotten: [limits.counts]Forgotten,
         /// The files whose blocks the disk source forgot in this count, once it forgot one.
-        blind_inos: [blind_bits / 64]u64,
+        blind: files_mod.Blind,
         /// The author of the report with the highest number, for the fault `smear_onto_latest_run`.
         latest: ?struct { count: Count, n: Number, author: Author },
         /// The folds one decision asked for, kept while nothing they read can change.
@@ -1007,26 +1003,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.unsettled = true;
         }
 
-        /// The disk source forgot which blocks the file or directory of inode `ino` holds: until the
-        /// inode changes again, data written to them in place is said of no file, and names made in
-        /// them are not said. What is said of such a file, or of a block of no file, is a gap; that a
-        /// report of it does not show on the disk makes it no lie.
-        pub fn forgetBlocks(self: *Self, ino: u64) void {
-            const b = blindBit(ino);
-            if (!self.forgotten[self.current].blocks) @memset(&self.blind_inos, 0);
+        /// The disk source forgot, as it read commit `tid`, which blocks the file or directory of
+        /// inode `ino` holds: until the inode changes again, data written to them in place is said of no
+        /// file, and names made in them are not said. What is said of such a file, or of a block of no
+        /// file, is a gap; that a report of it does not show on the disk makes it no lie.
+        pub fn forgetBlocks(self: *Self, ino: u64, tid: Tid) void {
+            if (!self.forgotten[self.current].blocks) self.blind.clear();
             self.forgotten[self.current].blocks = true;
             self.unsettled = true;
-            self.blind_inos[b / 64] |= @as(u64, 1) << @intCast(b % 64);
+            self.blind.forget(ino, tid);
         }
 
-        fn blindBit(ino: u64) usize {
-            return @intCast(ino & (blind_bits - 1));
-        }
-
-        fn isBlind(self: *const Self, c: Count, ino: u64) bool {
+        /// Whether the disk source could have shown something of inode `ino` in commit `tid` and not
+        /// said it, having forgotten its blocks.
+        fn isBlind(self: *const Self, c: Count, ino: u64, tid: Tid) bool {
             if (!self.forgotten[c].blocks or c != self.current) return self.forgotten[c].blocks;
-            const b = blindBit(ino);
-            return self.blind_inos[b / 64] & (@as(u64, 1) << @intCast(b % 64)) != 0;
+            return self.blind.is(ino, tid);
         }
 
         /// Every report numbered below `through` in count `c` has been drained or counted lost.
@@ -1052,6 +1044,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// It waits for `applied` and `flush`.
         pub fn fact(self: *Self, c: Count, tid: Tid, line: u64, f: *const FileFact) Error!void {
             if (c >= self.counts.len) return error.UnknownCount;
+            // The disk source reads an inode that changed again.
+            if (f.metadata and c == self.current and self.forgotten[c].blocks) if (f.file) |key| switch (f.op) {
+                .create, .change => self.blind.changed(key.ino, tid),
+                .write, .unowned, .link, .unlink, .rename => {},
+            };
             // The end of the table is kept for the rows of facts left out.
             if (self.fact_len + self.pending >= size.facts - size.skips) return self.leaveOut(c, line, tid, true);
             self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .body = .{ .file = .of(f) } };
@@ -1515,7 +1512,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .matched, .nothing => self.account(sum, j, says, covers),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
-                .mismatch => if (self.isNameHidden(r)) {
+                .mismatch => if (self.isNameHidden(j)) {
                     sum.gap = true;
                 },
                 .cancelled_out => {},
@@ -1546,7 +1543,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // not said.
                 if (h.is.own and !sum.any) sum.reason = .no_key;
                 // It may be a file's whose blocks the disk source forgot.
-                if (!h.is.own and !sum.any and self.forgotten[f.count].blocks) sum.gap = true;
+                if (!h.is.own and !sum.any and self.forgotten[f.count].blocks and (f.count != self.current or self.blind.any(c))) sum.gap = true;
                 return;
             };
             const alone = self.raw_len == 0;
@@ -1642,7 +1639,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// makes the fact's commit or a later one, brought past its minute, or one of a file whose
         /// blocks the disk source forgot.
         fn couldWait(self: *Self, f: *const KeptFact, key: FileKey) bool {
-            if (self.isBlind(f.count, key.ino)) return true;
+            if (self.isBlind(f.count, key.ino, f.commit)) return true;
             const some = if (self.files.find(f.count, key)) |x| x.waiting else self.files.forgotten_waiting;
             if (!some) return false;
             const syncs = self.syncsOf(f.count, key, f.mark);
@@ -1686,7 +1683,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
                     .matched, .cancelled_out, .nothing => self.account(sum, j, h.parts, .content),
                     .kernel_gap => sum.gap = true,
-                    .mismatch => if (self.isNameHidden(r)) {
+                    .mismatch => if (self.isNameHidden(j)) {
                         sum.gap = true;
                     },
                 }
@@ -1708,7 +1705,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (!says.meets(covers)) return;
             self.account(sum, j, says, covers);
             const w = &self.kept[j];
-            if (self.isBlind(w.count, w.body.write.file.ino)) sum.gap = true;
+            if (self.isBlind(w.count, w.body.write.file.ino, self.tids[j])) sum.gap = true;
             // A sync that bounded it may be gone.
             if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten_sync) sum.gap = true;
             const h = self.forgotten[self.kept[j].count].left_out orelse return;
@@ -2105,7 +2102,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (tid > ready) return if (closed) .{ .none = .kernel_gap } else null;
             return switch (try self.fold(r.count, r.body.file().?, tid, seen.mark)) {
                 .matched => .matched,
-                .mismatch => if (self.isNameHidden(r)) .{ .none = .disk_gap } else .mismatch,
+                .mismatch => if (self.isNameHidden(j)) .{ .none = .disk_gap } else .mismatch,
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
                 .nothing => .{ .none = .nothing_to_compare },
@@ -2114,9 +2111,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// Whether a name the report made or removed is in a directory whose blocks the disk source
         /// forgot.
-        fn isNameHidden(self: *const Self, r: *const Kept) bool {
+        fn isNameHidden(self: *const Self, j: u32) bool {
+            const r = &self.kept[j];
             return switch (r.body) {
-                .name => |*nm| self.isBlind(r.count, nm.parent) or self.isBlind(r.count, nm.old_parent),
+                .name => |*nm| self.isBlind(r.count, nm.parent, self.tids[j]) or self.isBlind(r.count, nm.old_parent, self.tids[j]),
                 .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => false,
             };
         }
@@ -2177,7 +2175,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Why the content of a file could have changed since transaction `from` with no fact that
         /// says so; null when it could not.
         fn notAllSeen(self: *const Self, c: Count, key: FileKey, from: Tid) ?types.Silence {
-            if (self.isBlind(c, key.ino)) return .disk_gap;
+            if (self.isBlind(c, key.ino, from)) return .disk_gap;
             // What the disk showed of it before is not remembered.
             const forgotten = self.files.forgotten_to;
             if (forgotten > 0 and from <= forgotten +| 1 and self.files.find(c, key) == null) return .nothing_to_compare;
@@ -2416,8 +2414,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (creates(r.body.name.op) and s -| tid < create_window and r.closed_at > s) continue;
                         },
                         .write => {
-                            if (tid > s or !(flags.ended or (all and (self.isOver(j) or (self.isBlind(r.count, r.body.write.file.ino) and self.isExpired(j, s, latest)))))) continue;
+                            if (tid > s) continue;
+                            const over = flags.ended or (all and self.isOver(j));
+                            if (!over and !(all and self.isBlind(r.count, r.body.write.file.ino, tid) and self.isExpired(j, s, latest))) continue;
                             if (self.hasOpenSync(j)) continue;
+                            // Its data may still come, once the disk source knows the file again.
+                            if (!over) self.files.get(r.count, r.body.write.file).waiting = true;
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
                                 x.accounted_below = @max(x.accounted_below, r.n +| 1);
