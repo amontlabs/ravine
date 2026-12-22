@@ -20,6 +20,8 @@ pub const KeyPair = Ecdsa.KeyPair;
 const Sha1 = std.crypto.hash.Sha1;
 
 const day = 24 * 60 * 60;
+/// The days from the first of 1600 to the first of 1970.
+const days_1600_to_1970 = 135_140;
 
 // Object identifiers, in DER.
 const oid_ecdsa_sha256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
@@ -107,23 +109,31 @@ const Der = struct {
         return d.tlv(Tag.octet_string, &.{bytes});
     }
 
-    /// A time, as X.509 writes it: two digits of year up to 2049, four after. One before 1970,
-    /// as the day before now is while the clock was never set, is 1970.
+    /// A time, as X.509 writes it: two digits of year from 1950 to 2049, four for any other. A
+    /// clock never set stands at 1970, and the day before is a day of 1969.
     fn time(d: Der, unix: i64) ![]u8 {
-        const secs: u64 = @intCast(@max(unix, 0));
-        const epoch: std.time.epoch.EpochSeconds = .{ .secs = secs };
-        const ymd = epoch.getEpochDay().calculateYearDay();
+        // The calendar repeats every 400 years: counted from 1600, every time a clock says is
+        // past the start.
+        const from_1600 = @max(unix + days_1600_to_1970 * day, 0);
+        const ds: std.time.epoch.DaySeconds = .{ .secs = @intCast(@mod(from_1600, day)) };
+        var year: u16 = 1600;
+        var left: u32 = @intCast(@divFloor(from_1600, day));
+        while (true) : (year += 1) {
+            const n = std.time.epoch.getDaysInYear(year);
+            if (left < n) break;
+            left -= n;
+        }
+        const ymd: std.time.epoch.YearAndDay = .{ .year = year, .day = @intCast(left) };
         const md = ymd.calculateMonthDay();
-        const ds = epoch.getDaySeconds();
         var buf: [16]u8 = undefined;
-        if (ymd.year < 2050) {
+        if (year >= 1950 and year < 2050) {
             const text = try std.fmt.bufPrint(&buf, "{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
-                ymd.year % 100, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+                year % 100, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
             });
             return d.tlv(Tag.utc_time, &.{text});
         }
         const text = try std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}Z", .{
-            ymd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+            year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
         });
         return d.tlv(Tag.generalized_time, &.{text});
     }
@@ -398,13 +408,40 @@ test "PEM and the private key's form" {
     try testing.expect(std.mem.endsWith(u8, text, "-----END PRIVATE KEY-----\n"));
 }
 
-test "an authority and its certificates are made while the Mac's clock is at 1970" {
+/// The seconds since 1970 a UTCTime of a certificate says, `YYMMDDhhmmssZ`.
+fn unixOf(text: []const u8) !i64 {
+    var f: [6]i64 = undefined;
+    for (&f, 0..) |*out, i| out.* = try std.fmt.parseInt(i64, text[2 * i ..][0..2], 10);
+    const year: i64 = if (f[0] < 50) 2000 + f[0] else 1900 + f[0];
+    // Whole days up to the year, then to the month, then to the day.
+    var days: i64 = 0;
+    var y: i64 = 1970;
+    while (y < year) : (y += 1) days += if (std.time.epoch.isLeapYear(@intCast(y))) 366 else 365;
+    while (y > year) : (y -= 1) days -= if (std.time.epoch.isLeapYear(@intCast(y - 1))) 366 else 365;
+    for (1..@intCast(f[1])) |m| days += std.time.epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(m)));
+    return (days + f[2] - 1) * day + f[3] * 3600 + f[4] * 60 + f[5];
+}
+
+test "an authority and its certificates are valid as they are made, whatever the Mac's clock says" {
     const gpa = std.testing.allocator;
-    for ([_]i64{ 0, 60, -60 }) |now| {
+    // 1970 to the second, just around it, a leap day, a clock set back to 1951, and today.
+    for ([_]i64{ 0, 60, -60, day, -day, -day - 1, -58_060_800, -599_616_000, 1_766_400_000 }) |now| {
         var authority = try Authority.create(gpa, @splat(7), "Ravine", now, 30);
         defer authority.deinit(gpa);
         const cert = try leafCertificate(gpa, &authority, authority.key.public_key, "a.example", @splat(1), now, 30);
         defer gpa.free(cert);
-        try std.testing.expect(std.mem.find(u8, cert, "700101000000Z") != null);
+        for ([_][]const u8{ authority.cert, cert }) |der| {
+            // The two times of the validity lie one after the other, 13 bytes each.
+            const at = std.mem.find(u8, der, &.{ Tag.utc_time, 13 }) orelse return error.TestUnexpectedResult;
+            const from = try unixOf(der[at + 2 ..][0..13]);
+            const until = try unixOf(der[at + 17 ..][0..13]);
+            try std.testing.expectEqual(now - day, from);
+            try std.testing.expectEqual(now + 30 * day, until);
+        }
+        if (now >= day) {
+            const leaf: Certificate = .{ .buffer = cert, .index = 0 };
+            const issuer: Certificate = .{ .buffer = authority.cert, .index = 0 };
+            try (try leaf.parse()).verify(try issuer.parse(), now);
+        }
     }
 }
