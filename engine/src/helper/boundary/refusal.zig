@@ -65,8 +65,9 @@ pub const Why = union(enum) {
 /// The words a hold ended without an answer comes back with (`hold-sentence`).
 pub const held_sentence = "held and not answered: the ask is still open in Ravine; send the request again after it is allowed";
 
-/// The longest refusal text.
-pub const text_max = 512;
+/// The longest refusal text: a rule's, with the longest id, reason and host, for a request that
+/// asks for another method and path.
+pub const text_max = 704;
 
 /// The sentence a refusal says, without the HTTP around it.
 pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
@@ -134,7 +135,7 @@ pub const Provider = enum {
 };
 
 /// The longest whole HTTP refusal.
-pub const reply_max = 1024;
+pub const reply_max = 2048;
 
 /// A refusal of a request Ravine reads, not to a model provider: the status 403 and the words
 /// as plain text. The connection closes after it.
@@ -213,6 +214,27 @@ test "a refusal by a rule names what it refused, with the status 403" {
     );
     // Its own words win, as any rule's do.
     try testing.expectEqualStrings("denied by a rule of this computer (no-fetch): no fetching", text(.{ .rule = .{ .id = "no-fetch", .host = "h", .reason = "no fetching", .tool = "web_fetch_1" } }, &t));
+}
+
+test "the longest refusal by a rule says all of it, in every format" {
+    const host: [253]u8 = @splat('h');
+    const id: [64]u8 = @splat('i');
+    const quotes: [200]u8 = @splat('"');
+    for ([_][]const u8{ &quotes, "" }) |reason| {
+        const why: Why = .{ .rule = .{ .id = &id, .host = &host, .reason = reason, .overridden = "method and path" } };
+        var t: [text_max]u8 = undefined;
+        try testing.expect(std.mem.endsWith(u8, text(why, &t), "h to take another method and path than it sends"));
+        var buf: [reply_max]u8 = undefined;
+        try testing.expect(std.mem.endsWith(u8, bodyOf(plain(why, &buf)), "than it sends\n"));
+        for ([_]Provider{ .anthropic, .openai, .google }) |p| {
+            const r = model(p, why, &buf);
+            try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 Bad Request\r\n"));
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bodyOf(r), .{});
+            defer parsed.deinit();
+            const message = parsed.value.object.get("error").?.object.get("message").?.string;
+            try testing.expect(std.mem.endsWith(u8, message, "than it sends"));
+        }
+    }
 }
 
 test "a hold that ended says held and not answered, and that the ask is still open" {

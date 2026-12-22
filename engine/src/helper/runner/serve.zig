@@ -48,6 +48,9 @@ pub const Conn = struct {
     end: control.End = .failed,
     thread: std.Thread = undefined,
     session: control.Session = .{},
+    /// A preview's key, for the reply that says it: a close of the preview by another connection
+    /// may free the preview's own copy before the reply is written.
+    preview_key: [64]u8 = @splat(0),
 
     fn handler(conn: *Conn) control.Handler {
         return .{
@@ -79,6 +82,8 @@ pub const Conn = struct {
                 _ = c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
                 conn.monitor.store(true, .release);
             },
+            // The reply is written out by now.
+            .open_keyed_preview => std.crypto.secureZero(u8, &conn.preview_key),
             else => {},
         }
     }

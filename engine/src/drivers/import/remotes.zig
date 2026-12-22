@@ -2,14 +2,16 @@
 //! Mac.
 //!
 //! - Credentials are always taken out, each one counted once:
-//!   - the userinfo of a URL of any scheme, in any value and in a section's name
-//!     (`[url "https://token@host/"]`): all of it, or in an SSH URL only its password, since
-//!     the user there names an account and is no secret;
+//!   - the userinfo of every URL of any scheme, wherever it stands in a value or in a section's
+//!     name (`[url "https://token@host/"]`), as after a transport (`gcrypt::https://...`) or inside
+//!     an alias: all of it, or in an SSH URL only its password, since the user there names an
+//!     account and is no secret;
 //!   - the userinfo of a proxy written with no scheme (`user:pass@proxy:port`) in `http.proxy`,
 //!     `https.proxy`, `http.<url>.proxy` and `remote.<name>.proxy`, which Git hands to curl as
 //!     an `http://` URL;
 //!   - every `http.*.extraheader` entry, every entry of a `credential` section, and the
-//!     passwords Git keeps in plain text for mail: `sendemail.*.smtpPass` and `imap.pass`.
+//!     passwords Git keeps in plain text for mail: `sendemail.*.smtpPass` and `imap.pass`. A
+//!     section is known by its older header too, `[section.subsection]`.
 //! - SSH remotes are counted: a `url` or `pushurl` that is scp-like (`[user@]host:path`) or an
 //!   `ssh://` URL. The computer has no key for them. When asked, each is rewritten to HTTPS:
 //!   `git@host:owner/repo.git` to `https://host/owner/repo.git`, `ssh://[user@]host/path` to
@@ -275,33 +277,22 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
                     continue;
                 };
                 scratch.clearRetainingCapacity();
-                var changed = false;
+                // The credentials go first: what a rewriting drops is counted all the same.
+                const cut = try withoutUserinfo(gpa, &scratch, v, isProxyEntry(section, e.key));
+                var changed = cut > 0;
+                result.credentials_removed +|= cut;
+                var current: []const u8 = scratch.items;
+                var https: ?[]u8 = null;
+                defer if (https) |h| gpa.free(h);
                 const is_url = std.ascii.eqlIgnoreCase(e.key, "url") or std.ascii.eqlIgnoreCase(e.key, "pushurl");
-                var current: []const u8 = v;
-                if (is_url) {
-                    if (sshKind(current)) |_| {
-                        result.ssh_remotes +|= 1;
-                        if (opts.https_remotes) {
-                            if (try httpsOf(gpa, current)) |https| {
-                                defer gpa.free(https);
-                                try scratch.appendSlice(gpa, https);
-                                current = scratch.items;
-                                changed = true;
-                                result.remotes_rewritten +|= 1;
-                            }
-                        }
+                if (is_url and sshKind(current) != null) {
+                    result.ssh_remotes +|= 1;
+                    if (opts.https_remotes) https = try httpsOf(gpa, current);
+                    if (https) |h| {
+                        current = h;
+                        changed = true;
+                        result.remotes_rewritten +|= 1;
                     }
-                }
-                if (userinfoSpan(current, isProxyEntry(section, e.key))) |span| {
-                    var stripped: std.ArrayList(u8) = .empty;
-                    defer stripped.deinit(gpa);
-                    try stripped.appendSlice(gpa, current[0..span[0]]);
-                    try stripped.appendSlice(gpa, current[span[1]..]);
-                    scratch.clearRetainingCapacity();
-                    try scratch.appendSlice(gpa, stripped.items);
-                    current = scratch.items;
-                    changed = true;
-                    result.credentials_removed +|= 1;
                 }
                 if (!changed) {
                     try out.appendSlice(gpa, whole);
@@ -324,16 +315,17 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
 fn writeHeaderLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, line: Line, h: Header, result: *Scanned, until: ?usize) error{OutOfMemory}!void {
     const end = until orelse line.end;
     const sub = h.sub orelse return out.appendSlice(gpa, text[line.start..end]);
-    const span = userinfoSpan(sub, false) orelse return out.appendSlice(gpa, text[line.start..end]);
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(gpa);
+    const cut = try withoutUserinfo(gpa, &clean, sub, false);
+    if (cut == 0) return out.appendSlice(gpa, text[line.start..end]);
     const q = h.sub_span.?;
-    result.credentials_removed +|= 1;
+    result.credentials_removed +|= cut;
     try out.appendSlice(gpa, text[line.start..q[0]]);
     try out.append(gpa, '"');
-    for ([_][]const u8{ sub[0..span[0]], sub[span[1]..] }) |part| {
-        for (part) |ch| {
-            if (ch == '"' or ch == '\\') try out.append(gpa, '\\');
-            try out.append(gpa, ch);
-        }
+    for (clean.items) |ch| {
+        if (ch == '"' or ch == '\\') try out.append(gpa, '\\');
+        try out.append(gpa, ch);
     }
     try out.append(gpa, '"');
     try out.appendSlice(gpa, text[q[1]..end]);
@@ -412,8 +404,16 @@ pub fn httpsOf(gpa: std.mem.Allocator, url: []const u8) error{OutOfMemory}!?[]u8
     return try std.fmt.allocPrint(gpa, "https://{s}/{s}", .{ host, path });
 }
 
-/// Whether the entry `key` of `section` is a credential as a whole: removed, never rewritten.
-fn isCredentialEntry(section: []const u8, key: []const u8) bool {
+/// The section a header's name is of: up to its first dot, what follows being its subsection in
+/// the older form Git still reads (`[sendemail.work]`).
+fn sectionOf(name: []const u8) []const u8 {
+    return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+}
+
+/// Whether the entry `key` under the header `name` is a credential as a whole: removed, never
+/// rewritten.
+fn isCredentialEntry(name: []const u8, key: []const u8) bool {
+    const section = sectionOf(name);
     if (std.ascii.eqlIgnoreCase(section, "credential")) return true;
     if (std.ascii.eqlIgnoreCase(section, "http")) return std.ascii.eqlIgnoreCase(key, "extraheader");
     if (std.ascii.eqlIgnoreCase(section, "sendemail")) return std.ascii.eqlIgnoreCase(key, "smtppass");
@@ -421,44 +421,69 @@ fn isCredentialEntry(section: []const u8, key: []const u8) bool {
     return false;
 }
 
-/// Whether the entry `key` of `section` names a proxy, which may be written with no scheme.
-fn isProxyEntry(section: []const u8, key: []const u8) bool {
+/// Whether the entry `key` under the header `name` names a proxy, which may be written with no
+/// scheme.
+fn isProxyEntry(name: []const u8, key: []const u8) bool {
     if (!std.ascii.eqlIgnoreCase(key, "proxy")) return false;
+    const section = sectionOf(name);
     return std.ascii.eqlIgnoreCase(section, "http") or std.ascii.eqlIgnoreCase(section, "https") or std.ascii.eqlIgnoreCase(section, "remote");
 }
 
-/// Whether `s` is a URL scheme: a letter, then letters, digits, `+`, `-` and `.`.
-fn isScheme(s: []const u8) bool {
-    if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return false;
-    for (s) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '-' and ch != '.') return false;
-    }
-    return true;
+fn isSchemeChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '-' or ch == '.';
 }
 
-/// Where the credentials of a URL sit, to be cut out: `user:pass@` whole for any scheme, but in
-/// an SSH URL only `:pass`, its user kept. A value with no scheme is read as an authority, as
-/// curl reads a proxy, only when `schemeless` is set.
-pub fn userinfoSpan(url: []const u8, schemeless: bool) ?[2]usize {
-    var start: usize = 0;
-    var keep_user = false;
-    if (std.mem.indexOf(u8, url, "://")) |sep| {
-        const scheme = url[0..sep];
-        if (isScheme(scheme)) {
-            start = sep + 3;
-            for (ssh_schemes) |s| {
-                if (std.ascii.eqlIgnoreCase(scheme, s[0 .. s.len - 3])) keep_user = true;
-            }
-        } else if (!schemeless) return null;
-    } else if (!schemeless) return null;
-    const rest = url[start..];
-    var end = rest.len;
-    for (rest, 0..) |ch, i| {
-        if (ch == '/' or ch == '?' or ch == '#') {
-            end = i;
-            break;
-        }
+/// Appends `value` to `out` with the userinfo of each of its URLs cut out, and gives how many
+/// were: `user:pass@` whole for any scheme, but in an SSH URL only `:pass`, its user kept. A value
+/// that starts with no URL is read as an authority, as curl reads a proxy, when `schemeless`.
+fn withoutUserinfo(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8, schemeless: bool) error{OutOfMemory}!u16 {
+    var cut: u16 = 0;
+    var kept: usize = 0;
+    var from: usize = 0;
+    if (schemeless) {
+        const first = std.mem.indexOf(u8, value, "://");
+        const has_scheme = if (first) |sep| schemeStart(value, sep) == 0 and sep > 0 else false;
+        if (!has_scheme) if (userinfoSpan(value, 0, true, false)) |span| {
+            kept = span[1];
+            from = span[1];
+            cut += 1;
+        };
     }
+    while (std.mem.indexOfPos(u8, value, from, "://")) |sep| {
+        from = sep + 3;
+        const scheme = value[schemeStart(value, sep)..sep];
+        // A value that is one URL, a transport before it or not, is read to its first `/`. One
+        // among other words ends with its word: an `@` further on is not its own.
+        const whole = std.mem.indexOfAny(u8, value[0..sep], &word_ends) == null;
+        const keep_user = for (ssh_schemes) |s| {
+            if (std.ascii.eqlIgnoreCase(scheme, s[0 .. s.len - 3])) break true;
+        } else false;
+        const span = userinfoSpan(value, from, whole, keep_user) orelse continue;
+        try out.appendSlice(gpa, value[kept..span[0]]);
+        kept = span[1];
+        from = span[1];
+        cut +|= 1;
+    }
+    try out.appendSlice(gpa, value[kept..]);
+    return cut;
+}
+
+/// Where the scheme that ends at `sep` starts: the letters, digits, `+`, `-` and `.` before it.
+fn schemeStart(value: []const u8, sep: usize) usize {
+    var i = sep;
+    while (i > 0 and isSchemeChar(value[i - 1])) i -= 1;
+    return i;
+}
+
+/// What ends a URL among other words: a space, or the quote that holds it.
+const word_ends = [_]u8{ ' ', '\t', '\n', '\'', '"', '`' };
+
+/// Where the credentials of the authority that starts at `start` sit, to be cut out; null when it
+/// has none. `whole`: nothing but the URL's own `/`, `?` or `#` ends it.
+fn userinfoSpan(value: []const u8, start: usize, whole: bool, keep_user: bool) ?[2]usize {
+    const rest = value[start..];
+    var end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    if (!whole) end = std.mem.indexOfAny(u8, rest[0..end], &word_ends) orelse end;
     const at = std.mem.lastIndexOfScalar(u8, rest[0..end], '@') orelse return null;
     if (keep_user) {
         const colon = std.mem.indexOfScalar(u8, rest[0..at], ':') orelse return null;
@@ -615,4 +640,47 @@ test "a config with nothing to change is sent byte for byte" {
     const s = try scan(gpa, text, .{ .https_remotes = true });
     defer gpa.free(s.text);
     try testing.expectEqualStrings(text, s.text);
+}
+
+test "a credential goes wherever a value holds a URL, and from the older header of a section and its subsection" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { in: []const u8, out: []const u8, removed: u16, https: bool = false }{
+        .{ .in = "[remote \"origin\"]\n\turl = gcrypt::https://alice:TOKEN@github.com/a/b.git\n", .out = "[remote \"origin\"]\n\turl = gcrypt::https://github.com/a/b.git\n", .removed = 1 },
+        .{ .in = "[remote \"hg\"]\n\turl = hg::https://alice:PASS@hg.example.com/repo\n", .out = "[remote \"hg\"]\n\turl = hg::https://hg.example.com/repo\n", .removed = 1 },
+        .{ .in = "[alias]\n\tdeploy = push https://x-access-token:TOKEN@github.com/a/b.git main\n", .out = "[alias]\n\tdeploy = push https://github.com/a/b.git main\n", .removed = 1 },
+        .{ .in = "[sendemail.work]\n\tsmtppass = PASS\n\tsmtpuser = me\n", .out = "[sendemail.work]\n\tsmtpuser = me\n", .removed = 1 },
+        // Every section whose credentials go, by its older header too.
+        .{ .in = "[credential.work]\n\thelper = store\n[remote.origin]\n\tproxy = u:PASS@proxy:3128\n", .out = "[credential.work]\n[remote.origin]\n\tproxy = proxy:3128\n", .removed = 2 },
+        // Each URL of a value, each counted, whatever quotes it.
+        .{ .in = "[alias]\n\tboth = \"!git push 'https://a:T1@h1/x' && git push \\\"https://b:T2@h2\\\" main\"\n", .out = "[alias]\n\tboth = \"!git push 'https://h1/x' && git push \\\"https://h2\\\" main\"\n", .removed = 2 },
+        .{ .in = "[url \"gcrypt::https://tok@h/\"]\n\tinsteadOf = x:\n", .out = "[url \"gcrypt::https://h/\"]\n\tinsteadOf = x:\n", .removed = 1 },
+        // An SSH URL keeps its user, which is no secret, and loses its password.
+        .{ .in = "[remote \"g\"]\n\turl = gcrypt::ssh://git:PASS@h/x\n", .out = "[remote \"g\"]\n\turl = gcrypt::ssh://git@h/x\n", .removed = 1 },
+        // A password that goes with the rewriting of its remote is a credential removed.
+        .{ .in = "[remote \"s\"]\n\turl = ssh://git:PASS@h/x\n", .out = "[remote \"s\"]\n\turl = https://h/x\n", .removed = 1, .https = true },
+    };
+    for (cases) |cs| {
+        errdefer std.debug.print("config: {s}\n", .{cs.in});
+        const s = try scan(gpa, cs.in, .{ .https_remotes = cs.https });
+        defer gpa.free(s.text);
+        try testing.expectEqualStrings(cs.out, s.text);
+        try testing.expectEqual(cs.removed, s.credentials_removed);
+    }
+    // What is no credential is sent as it was written, though it holds a URL and an `@`.
+    const kept =
+        "[alias]\n" ++
+        "\tup = push https://github.com main@{u}\n" ++
+        "\tsync = \"!git fetch 'https://h' \\\"$1@{0}\\\"\"\n" ++
+        "\tmail = !echo https://h/x me@example.com\n" ++
+        "[remote \"g\"]\n" ++
+        "\turl = gcrypt::ssh://git@h/x\n" ++
+        "\turl = gcrypt::git@h:x\n" ++
+        "[url \"https://h/a@b/\"]\n" ++
+        "\tinsteadOf = \"at://\"\n" ++
+        "[http.work]\n" ++
+        "\tproxy = proxy:3128\n";
+    const s = try scan(gpa, kept, .{ .https_remotes = false });
+    defer gpa.free(s.text);
+    try testing.expectEqualStrings(kept, s.text);
+    try testing.expectEqual(@as(u16, 0), s.credentials_removed);
 }

@@ -287,6 +287,12 @@ pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
     try sys.writeAll(fd, bytes);
 }
 
+/// Makes the file or folder at `path` last changed `seconds` ago.
+pub fn changedAgo(path: [:0]const u8, seconds: i64) !void {
+    const at: std.c.timespec = .{ .sec = @intCast(@divFloor(try sys.tryWallNs(), std.time.ns_per_s) - seconds), .nsec = 0 };
+    if (std.c.utimensat(std.c.AT.FDCWD, path.ptr, &.{ at, at }, 0) != 0) return error.TestUnexpectedResult;
+}
+
 /// The whole file at `path`, in memory the caller frees.
 pub fn readFile(path: [:0]const u8) ![]u8 {
     return sys.readFileAlloc(std.testing.allocator, path, 64 * 1024 * 1024);

@@ -17,10 +17,14 @@
 //!   reports it booted, a disk already cloned, a checkpoint already in the chain, a swap whose
 //!   effect the lease already holds.
 //! - **One computer at a time.** Jobs that write a computer's lease or touch its folder hold the
-//!   computer's stripe lock, so two workers never write one lease from two reads of it.
+//!   computer's lock, so two workers never write one lease from two reads of it.
 //! - **A helper is running while it holds its lock.** Whether a command can reach a helper is
 //!   asked of its socket; whether a helper is gone is asked of its lock, never of a socket that
 //!   refused or a process that ended.
+//! - **A helper is not always this engine's child.** One outlives the engine that started it,
+//!   whatever the launch mode. So its lifeline is asked of it whenever the driver holds none, and
+//!   one wanted gone that will not stop is killed as the process behind its own socket (`peer`),
+//!   never by a pid remembered.
 //! - **What a helper says unasked** (`link_requested`, `port_finished`) reaches the sink from
 //!   whichever connection it comes on. The monitor keeps one connection to each running helper,
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
@@ -30,7 +34,7 @@
 //!   minutes: imports run on the import threads, never on the workers that carry every
 //!   computer's stops, revokes and detaches. There is one import thread for each computer the
 //!   engine can hold, and the core runs one operation at a time on a computer, so the import of
-//!   one computer never waits for another's. An import takes no stripe lock: the core holds its
+//!   one computer never waits for another's. An import takes no such lock: the core holds its
 //!   computer, so nothing else touches the computer's folder while it runs, and its journal
 //!   (`{computer}/imports/`) is its own.
 //! - **An import not run gives up.** An import may be one the engine issued again after it
@@ -51,6 +55,7 @@ const signin = @import("signin");
 const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const base_image = @import("base_image.zig");
+const peer = @import("peer.zig");
 /// The copy of a file or folder of the Mac into a computer (`files-imported-from-your-mac`).
 pub const import = @import("import/import.zig");
 
@@ -76,8 +81,10 @@ const Lease = lease_mod.Lease;
 /// How a helper is started.
 pub const LaunchMode = enum {
     /// A child of the engine (`helper_daemon.spawn`), which holds the write end of the helper's
-    /// lifeline: for development and the tests, and for a Linux host whose systemd gives the
-    /// user no scope. A helper started so ends with the engine.
+    /// lifeline: a Mac's unless launchd is asked for, and a Linux host's whose systemd gives the
+    /// user no scope. On Linux the kernel ends the helper with the engine. On a Mac nothing does:
+    /// it runs on, and the engine started next takes it back as it does a launchd job, by its lock
+    /// and its control socket.
     direct,
     /// A launchd job of the user's GUI domain, from a plist in the computer's folder: a Mac's.
     launchd,
@@ -139,9 +146,13 @@ pub const Config = struct {
     /// How long a fork made by a running source's helper may take: a clone, its deltas laid
     /// over it and the login scrub of the whole disk.
     fork_timeout_ms: u32 = 120_000,
-    /// How often a helper the engine did not spawn (a launchd job, or one in a scope) whose
-    /// lifeline it does not hold is asked for one.
+    /// How often a helper whose lifeline the engine does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
+    /// How long `launchctl` or `systemctl` may take before it is ended: longer than systemd gives
+    /// a unit to stop.
+    tool_timeout_ms: u32 = 100_000,
+    /// How long one under way may still take once the driver is let go.
+    tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
     /// Worker threads, from 1 to `workers_max`.
@@ -177,8 +188,12 @@ comptime {
 }
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
 const watch_max = 2 * core.limits.computers;
-/// Stripes of the per-computer locks: two computers may share one, which only serializes them.
-const stripes_len = 64;
+/// Locks of one computer each, held at once: a worker holds two for a fork, a stop of a stale
+/// computer one, and the monitor one while it looks at a stale computer.
+const computer_locks_max = 2 * workers_max + core.limits.computers + 1;
+/// How long a lifeline whose claims time out is let be at most before it is asked for again.
+const claim_pause_max_ms = 60_000;
+const ping_line = "{\"ping\":{}}\n";
 /// The longest line the monitor reads from a helper: a sign-in link with its escapes.
 const line_max = 16 * 1024;
 const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.len;
@@ -361,6 +376,8 @@ const Snapshot = struct {
     port_computer: ?u64 = null,
     /// The engine's history: with the effect and the operation, it names an import's journal.
     history: u128 = 0,
+    /// The generation of the computer's helper as the engine had it, for an effect that ends it.
+    helper_gen: ?u32 = null,
 };
 
 const Job = struct {
@@ -368,12 +385,34 @@ const Job = struct {
     snap: Snapshot = .{},
     /// What an import sent and left behind, once it ran.
     summary: ?api.ImportSummary = null,
+    /// What it holds up while it runs.
+    holds: Holds = .{},
+    /// The worker at it; null for an import thread, and before one takes it.
+    at: ?usize = null,
 
     fn deinit(job: *Job, gpa: std.mem.Allocator) void {
         for (job.snap.secrets) |*s| std.crypto.secureZero(u8, &s.value);
         gpa.free(job.snap.secrets);
         if (job.snap.names) |n| gpa.free(n);
         gpa.destroy(job);
+    }
+};
+
+/// What a job may wait on, which is what the workers are shared out by (`mayTake`).
+const Holds = struct {
+    /// The computers whose locks it takes, and may wait for their helpers with. A deletion of a
+    /// secret has the one holder it is at: the others are not held up by that one's helper.
+    locks: [2]?u64 = @splat(null),
+    /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
+    /// pause, a resume, a port.
+    asks: ?u64 = null,
+
+    fn locking(h: *const Holds) bool {
+        return h.locks[0] != null;
+    }
+
+    fn locksOf(h: *const Holds, id: u64) bool {
+        return h.locks[0] == id or h.locks[1] == id;
     }
 };
 
@@ -385,13 +424,34 @@ const Watched = struct {
     /// The helper's process, when this driver spawned it and has not reaped it.
     pid: ?c.pid_t = null,
     /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`). The engine
-    /// makes it for a helper it spawns, and takes it from a launchd helper, or one in a scope,
-    /// over its socket.
+    /// makes the first one of a helper it spawns, and takes every other over the helper's socket.
     lifeline: ?sys.Fd = null,
     /// The awake time before which the monitor does not ask the helper for its lifeline again.
     /// A helper hands over a fresh one each time it starts gvproxy, after a line that ended, so
     /// one it refused while gvproxy started is asked again.
     lifeline_next_ns: u64 = 0,
+    /// The connection on which the lifeline was asked for and is not given yet, and until when it
+    /// is waited for: one at a time, so a helper that hangs has one request of its line waiting.
+    claim: ?sys.Fd = null,
+    claim_end_ns: u64 = 0,
+    /// How long the next claim that times out waits before another; 0 while none did.
+    claim_pause_ms: u32 = 0,
+    /// Cuts asked while the engine held no line, how many of them had been when the claim under
+    /// way was sent, and how many are done: a line that comes with one still to do is ended.
+    cuts: u32 = 0,
+    claim_cuts: u32 = 0,
+    cuts_done: u32 = 0,
+    /// The helper's process, as the kernel named it on the monitor's connection: what a kill
+    /// reaches (`peer`).
+    process: ?peer.Peer = null,
+    /// Lines sent on the monitor's connection that the helper has not answered yet.
+    unanswered: u32 = 0,
+    /// It let something asked of it time out, and has answered nothing since. It is asked nothing
+    /// more but to stop, so that what it does not answer never fills its queue of connections; one
+    /// ping on the connection that stands says when it is back.
+    silent: bool = false,
+    /// The awake time at which it was found silent; 0 when none was read.
+    silent_from_ns: u64 = 0,
     /// The monitor's connection, opened with `ping`, its on-demand line buffer, and what it read
     /// of a line so far.
     fd: ?sys.Fd = null,
@@ -431,6 +491,15 @@ const Lane = struct {
     head: usize = 0,
     len: usize = 0,
 
+    /// Takes the job `i` places behind the first out of the line; the others keep their order.
+    fn take(lane: *Lane, i: usize) *Job {
+        const job = lane.jobs[(lane.head + i) % queue_capacity];
+        var at = i;
+        while (at > 0) : (at -= 1) lane.jobs[(lane.head + at) % queue_capacity] = lane.jobs[(lane.head + at - 1) % queue_capacity];
+        lane.jobs[lane.head] = job;
+        return lane.pop().?;
+    }
+
     /// Takes `job`; the caller saw room for it.
     fn push(lane: *Lane, job: *Job) void {
         std.debug.assert(lane.len < queue_capacity);
@@ -447,6 +516,16 @@ const Lane = struct {
     }
 };
 
+/// The lock of one computer, while anyone holds it or waits for it (`lockComputer`).
+const ComputerLock = struct { computer: u64 = 0, users: u32 = 0, mutex: sys.Mutex = .{} };
+
+/// The thread that stops the helper of a stale computer (`stopStale`).
+const Stopper = struct {
+    computer: u64,
+    thread: std.Thread,
+    done: std.atomic.Value(bool) = .init(false),
+};
+
 pub const HelperDriver = struct {
     gpa: std.mem.Allocator,
     config: Config,
@@ -458,6 +537,11 @@ pub const HelperDriver = struct {
     imports: Lane = .{},
     /// The effects queued or under way: one per operation, and the import threads'.
     busy: [queue_capacity + workers_max + import_threads]?core.ids.EffectId = @splat(null),
+    /// What the job each worker is at holds up; null for a worker at none.
+    serving: [workers_max]?Holds = @splat(null),
+    /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
+    /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
+    doubted: [core.limits.computers]u64 = @splat(0),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
@@ -475,18 +559,22 @@ pub const HelperDriver = struct {
     view: ?EngineView = null,
     names_seq: u64 = 0,
 
+    // Every computer shares these locks: none is held over a wait for a helper, a program or the
+    // disk, and what waits holds the lock of its own computer alone (`lockComputer`). `mutex` may be
+    // taken while `watch_mutex` is held, never the other way.
     watch_mutex: sys.Mutex = .{},
-    /// Held while a lifeline is claimed; taken before `watch_mutex`, never after it.
-    lifeline_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
-    /// Computers whose lease and helper may be wider than asked (`Stale`). Held under
-    /// `lifeline_mutex`.
+    /// Guards `stale`; taken before `watch_mutex`, never after it.
+    stale_mutex: sys.Mutex = .{},
+    /// Computers whose lease and helper may be wider than asked (`Stale`).
     stale: [core.limits.computers]Stale = @splat(.{}),
-    /// The monitor's connection to helpers, through which it stops those of a stale computer.
-    monitor_client: ?*control.Client = null,
+    /// The threads that stop the helpers of stale computers, one each: the monitor's own.
+    stoppers: [core.limits.computers]?*Stopper = @splat(null),
     scratch: [4 * line_max]u8 align(control_json.scratch_align) = undefined,
 
-    stripes: [stripes_len]sys.Mutex = @splat(.{}),
+    /// Guards the places of `computer_locks`, not the locks in them.
+    computer_locks_mutex: sys.Mutex = .{},
+    computer_locks: [computer_locks_max]ComputerLock = @splat(.{}),
     ssh_mutex: sys.Mutex = .{},
     ssh_written: u64 = 0,
 
@@ -615,7 +703,7 @@ pub const HelperDriver = struct {
         return null;
     }
 
-    /// The mark of computer `id`; null when it is not stale. The caller holds `lifeline_mutex`.
+    /// The mark of computer `id`; null when it is not stale. The caller holds `stale_mutex`.
     fn staleOf(self: *HelperDriver, id: u64) ?*Stale {
         for (&self.stale) |*st| if (st.used and st.computer == id) return st;
         return null;
@@ -669,7 +757,7 @@ pub const HelperDriver = struct {
             };
             client.* = .{ .fd = -1 };
             self.clients[i] = client;
-            self.workers[i] = std.Thread.spawn(.{}, workerMain, .{ self, client }) catch |err| switch (err) {
+            self.workers[i] = std.Thread.spawn(.{}, workerMain, .{ self, client, i }) catch |err| switch (err) {
                 error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => {
                     self.gpa.destroy(client);
                     self.clients[i] = null;
@@ -684,14 +772,7 @@ pub const HelperDriver = struct {
         self.importers_spawned = 0;
         self.importers_idle = 0;
         self.mutex.unlock();
-        const mc = self.gpa.create(control.Client) catch |err| switch (err) {
-            // With no client, the monitor does not run: a stale computer's lifelines are still
-            // closed as they come, and its helper is stopped once a monitor runs again.
-            error.OutOfMemory => return,
-        };
-        mc.* = .{ .fd = -1 };
-        self.monitor_client = mc;
-        self.monitor = std.Thread.spawn(.{}, monitorMain, .{ self, mc }) catch |err| switch (err) {
+        self.monitor = std.Thread.spawn(.{}, monitorMain, .{self}) catch |err| switch (err) {
             error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
         };
     }
@@ -721,10 +802,11 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        // The monitor started them, and nobody else does. Each wakes the monitor as it ends: what
+        // wakes it is closed after the last one.
+        for (&self.stoppers) |*slot| self.joinStopper(slot);
         if (self.monitor_wake) |*w| w.deinit();
         self.monitor_wake = null;
-        if (self.monitor_client) |mc| self.gpa.destroy(mc);
-        self.monitor_client = null;
         for (&self.clients) |*cl| if (cl.*) |client| {
             self.gpa.destroy(client);
             cl.* = null;
@@ -736,12 +818,16 @@ pub const HelperDriver = struct {
         self.importers_spawned = 0;
         self.importers_idle = 0;
         self.busy = @splat(null);
+        self.doubted = @splat(0);
         self.sink = null;
         self.mutex.unlock();
         // The monitor's connections end with it; its helpers keep their places.
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| self.closeWatched(w);
+        for (&self.watched) |*w| {
+            self.closeWatched(w);
+            dropClaim(w);
+        }
     }
 
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
@@ -807,6 +893,7 @@ pub const HelperDriver = struct {
         const job = self.snapshot(row) catch |err| switch (err) {
             error.OutOfMemory, error.NoView => return self.notIssued(sink, row),
         };
+        job.holds = holdsOf(job);
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
         const lane = if (is_import) &self.imports else &self.queue;
@@ -838,8 +925,8 @@ pub const HelperDriver = struct {
     /// holds never lets happen, its helper is killed at once.
     fn markStale(self: *HelperDriver, n: Narrowing) void {
         const noted = noted: {
-            self.lifeline_mutex.lock();
-            defer self.lifeline_mutex.unlock();
+            self.stale_mutex.lock();
+            defer self.stale_mutex.unlock();
             const st = self.staleOf(n.computer) orelse for (&self.stale) |*free| {
                 if (free.used) continue;
                 free.* = .{ .used = true, .computer = n.computer };
@@ -852,19 +939,22 @@ pub const HelperDriver = struct {
             st.secrets[at] = secret;
             break :noted true;
         };
-        self.cutLifeline(n.computer);
+        // The engine's own thread comes here: it waits for no helper. What the monitor does not
+        // watch, the stop of the stale computer cuts, which the monitor starts: with nothing to
+        // watch it sleeps until it is woken.
+        _ = self.cutWatched(n.computer);
         self.wakeMonitor();
         if (!noted) {
             _ = self.stale_overflow.fetchAdd(1, .monotonic);
-            self.kill(n.computer, self.pidOf(n.computer));
+            self.killWatched(n.computer);
         }
     }
 
     /// A lease `l` was written for computer `id`: what of its mark the lease now holds is lifted,
     /// and the mark with it once nothing is left.
     fn leaseWritten(self: *HelperDriver, id: u64, l: *const Lease) void {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         const st = self.staleOf(id) orelse return;
         if (l.policy.epoch >= st.epoch) st.epoch = 0;
         for (&st.secrets) |*secret| if (secret.* != 0 and !l.attaches(secret.*)) {
@@ -877,8 +967,8 @@ pub const HelperDriver = struct {
     /// them again, so a lease that holds it is what is asked, not wider. Called before the lease
     /// that holds them is written, so that lease lifts the mark rather than keeping it forever.
     fn unmarkAttached(self: *HelperDriver, id: u64, secrets: []const SecretCopy) void {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         const st = self.staleOf(id) orelse return;
         for (&st.secrets) |*secret| for (secrets) |*s| {
             if (secret.* != 0 and secret.* == s.id) secret.* = 0;
@@ -908,8 +998,8 @@ pub const HelperDriver = struct {
 
     /// Lets go of the marks of computers `st` no longer holds.
     fn keepStaleOf(self: *HelperDriver, st: *const core.State) void {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         for (&self.stale) |*mark| if (mark.used and computerRow(st, @fromBackingInt(mark.computer)) == null) {
             mark.* = .{};
         };
@@ -917,15 +1007,15 @@ pub const HelperDriver = struct {
 
     /// Lets go of computer `id`'s mark: the computer is gone.
     fn forgetStale(self: *HelperDriver, id: u64) void {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         if (self.staleOf(id)) |st| st.* = .{};
     }
 
     /// Whether computer `id` is marked stale.
     pub fn leaseStale(self: *HelperDriver, id: u64) bool {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         return self.staleOf(id) != null;
     }
 
@@ -988,6 +1078,15 @@ pub const HelperDriver = struct {
         const job = try self.gpa.create(Job);
         job.* = .{ .row = row.* };
         errdefer job.deinit(self.gpa);
+        const ends: ?core.ids.ComputerId = switch (row.effect) {
+            .stop_computer => |e| e.computer,
+            .drop_computer => |e| e.computer,
+            .restore_checkpoint => |e| e.computer,
+            else => null,
+        };
+        if (ends) |id| if (self.view) |v| if (computerRow(v.state(), id)) |c_row| {
+            job.snap.helper_gen = c_row.helper_gen;
+        };
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
             else => {},
@@ -1074,19 +1173,123 @@ pub const HelperDriver = struct {
     // Workers
     // -----------------------------------------------------------------------------------------
 
-    fn workerMain(self: *HelperDriver, client: *control.Client) void {
-        while (self.next(&self.queue, null)) |job| self.serve(client, job);
+    fn workerMain(self: *HelperDriver, client: *control.Client, at: usize) void {
+        while (self.next(&self.queue, null, at)) |job| self.serve(client, job, at);
+    }
+
+    /// What `job` holds up from the start.
+    fn holdsOf(job: *const Job) Holds {
+        return switch (job.row.effect) {
+            inline .setup_computer, .start_computer, .stop_computer, .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
+            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.source), @backingInt(e.fork) } },
+            .delete_secret => |*e| .{ .locks = .{ if (e.holders.len > 0) @backingInt(e.holders.constSlice()[0]) else null, null } },
+            inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
+            .close_port => .{ .asks = job.snap.port_computer },
+            // An import takes no lock, asks no helper, and has its own threads.
+            .open_link, .import_files => .{},
+        };
+    }
+
+    /// Whether a worker may take `job` now, the other workers at what they are at, so that computers
+    /// whose helpers hang leave workers to the others. The caller holds `mutex`.
+    ///
+    /// - One job at a time takes a computer's lock: a second would only wait for it.
+    /// - Such jobs leave one worker, so that what asks a helper without a lock, an answer to a
+    ///   request held above all, never waits for them.
+    /// - Of these, a computer has at most half of the workers.
+    /// - A doubted computer (`doubted`) has one worker for all of its jobs.
+    fn mayTake(self: *const HelperDriver, job: *const Job) bool {
+        const workers: usize = @min(self.config.workers, workers_max);
+        if (job.holds.locking()) {
+            var locking: usize = 0;
+            for (&self.serving) |*one| if (one.*) |*h| {
+                locking += @intFromBool(h.locking());
+            };
+            if (locking >= @max(1, workers -| 1)) return false;
+        }
+        switch (job.row.effect) {
+            // It comes to each holder in turn.
+            .delete_secret => |*e| for (e.holders.constSlice()) |holder| {
+                if (!self.mayLock(@backingInt(holder))) return false;
+            },
+            else => for (job.holds.locks) |one| if (one) |id| {
+                if (!self.mayLock(id)) return false;
+            },
+        }
+        const id = job.holds.asks orelse return true;
+        const under_way = self.underWay(id);
+        if (self.isDoubted(id)) return under_way.locks + under_way.asks == 0;
+        return under_way.asks < @max(1, workers / 2);
+    }
+
+    /// Whether no worker is at a job that keeps one more from taking computer `id`'s lock.
+    fn mayLock(self: *const HelperDriver, id: u64) bool {
+        const under_way = self.underWay(id);
+        return under_way.locks == 0 and (under_way.asks == 0 or !self.isDoubted(id));
+    }
+
+    /// How many workers are at a job that takes computer `id`'s lock, and at one that asks its helper
+    /// without it.
+    fn underWay(self: *const HelperDriver, id: u64) struct { locks: usize, asks: usize } {
+        var locks: usize = 0;
+        var asks: usize = 0;
+        for (&self.serving) |*one| if (one.*) |*h| {
+            locks += @intFromBool(h.locksOf(id));
+            asks += @intFromBool(h.asks == id);
+        };
+        return .{ .locks = locks, .asks = asks };
+    }
+
+    fn isDoubted(self: *const HelperDriver, id: u64) bool {
+        return std.mem.indexOfScalar(u64, &self.doubted, id) != null;
+    }
+
+    /// Notes that computer `id`'s helper let something asked of it time out.
+    fn doubt(self: *HelperDriver, id: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.isDoubted(id)) return;
+        // Every computer has a place: one that goes gives its own back.
+        const free = std.mem.indexOfScalar(u64, &self.doubted, 0) orelse return;
+        self.doubted[free] = id;
+    }
+
+    /// Notes that computer `id`'s helper answered, or is gone.
+    fn trust(self: *HelperDriver, id: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const at = std.mem.indexOfScalar(u64, &self.doubted, id) orelse return;
+        self.doubted[at] = 0;
+        self.lookAgain();
+    }
+
+    /// Notes that `job` comes to the lock of computer `id`, and is done with the one before.
+    fn comesTo(self: *HelperDriver, job: *const Job, id: u64) void {
+        const at = job.at orelse return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.serving[at] = .{ .locks = .{ id, null } };
+        self.lookAgain();
+    }
+
+    /// Has the workers with nothing to do look at the queue again: a job they passed over may be
+    /// taken now. The caller holds `mutex`.
+    fn lookAgain(self: *HelperDriver) void {
+        if (self.queue.len > 0) _ = c.pthread_cond_broadcast(&self.queue.cond);
     }
 
     /// An import thread: one import at a time, so that a long copy never holds a worker.
     fn importerMain(self: *HelperDriver) void {
         // An import asks no helper anything: this client is never connected.
         var client: control.Client = .{ .fd = -1 };
-        while (self.next(&self.imports, &self.importers_idle)) |job| self.serve(&client, job);
+        while (self.next(&self.imports, &self.importers_idle, null)) |job| self.serve(&client, job, null);
     }
 
-    /// Runs `job` and hands its result to the sink, unless the driver is being let go.
-    fn serve(self: *HelperDriver, client: *control.Client, job: *Job) void {
+    /// Runs `job` and hands its result to the sink, unless the driver is being let go. `at` is the
+    /// worker's place; an import thread has none.
+    fn serve(self: *HelperDriver, client: *control.Client, job: *Job, at: ?usize) void {
+        job.at = at;
         const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
             error.Stopping => null,
         };
@@ -1108,17 +1311,29 @@ pub const HelperDriver = struct {
         }
         self.mutex.lock();
         self.unmarkBusy(job.row.id);
+        if (at) |i| {
+            self.serving[i] = null;
+            self.lookAgain();
+        }
         self.mutex.unlock();
         job.deinit(self.gpa);
     }
 
-    /// The next job of `lane`, or null once the driver is let go.
-    fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize) ?*Job {
+    /// The next job of `lane`, or null once the driver is let go: for the worker at place `at`, the
+    /// first in line that it may take (`mayTake`).
+    fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (self.stopping.load(.acquire)) return null;
-            if (lane.pop()) |job| return job;
+            if (at) |i| {
+                for (0..lane.len) |behind| {
+                    if (!self.mayTake(lane.jobs[(lane.head + behind) % queue_capacity])) continue;
+                    const job = lane.take(behind);
+                    self.serving[i] = job.holds;
+                    return job;
+                }
+            } else if (lane.pop()) |job| return job;
             if (idle) |c_idle| c_idle.* += 1;
             const rc = c.pthread_cond_wait(&lane.cond, &self.mutex.inner);
             if (idle) |c_idle| c_idle.* -= 1;
@@ -1143,7 +1358,7 @@ pub const HelperDriver = struct {
         return switch (row.effect) {
             .setup_computer => |*e| try self.setup(job, e),
             .start_computer => |e| self.startComputer(client, job, e),
-            .stop_computer => |e| self.stopComputer(client, @backingInt(e.computer), row.id),
+            .stop_computer => |e| self.stopComputer(client, job, @backingInt(e.computer)),
             .pause_computer => |e| self.simple(client, @backingInt(e.computer), .pause),
             .resume_computer => |e| self.simple(client, @backingInt(e.computer), .@"resume"),
             .drop_computer => |e| self.drop(client, job, @backingInt(e.computer)),
@@ -1151,7 +1366,7 @@ pub const HelperDriver = struct {
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
-            .delete_secret => |*e| self.deleteSecret(client, e),
+            .delete_secret => |*e| self.deleteSecret(client, job, e),
             .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
@@ -1360,17 +1575,94 @@ pub const HelperDriver = struct {
         }
     }
 
-    fn stripe(self: *HelperDriver, computer: u64) *sys.Mutex {
-        return &self.stripes[computer % stripes_len];
+    /// Takes the lock of `computer`, which no other computer shares: what holds it may wait for the
+    /// computer's helper. `unlockComputer` lets it go.
+    fn lockComputer(self: *HelperDriver, computer: u64) *ComputerLock {
+        const lock = place: {
+            self.computer_locks_mutex.lock();
+            defer self.computer_locks_mutex.unlock();
+            var free: ?*ComputerLock = null;
+            for (&self.computer_locks) |*l| {
+                if (l.users == 0) {
+                    if (free == null) free = l;
+                } else if (l.computer == computer) {
+                    l.users += 1;
+                    break :place l;
+                }
+            }
+            break :place placeLock(free, computer);
+        };
+        lock.mutex.lock();
+        return lock;
+    }
+
+    /// The lock of `computer` when nobody holds it or waits for it; null otherwise. `unlockComputer`
+    /// lets it go.
+    fn tryLockComputer(self: *HelperDriver, computer: u64) ?*ComputerLock {
+        self.computer_locks_mutex.lock();
+        defer self.computer_locks_mutex.unlock();
+        var free: ?*ComputerLock = null;
+        for (&self.computer_locks) |*l| {
+            if (l.users == 0) {
+                if (free == null) free = l;
+            } else if (l.computer == computer) return null;
+        }
+        const lock = placeLock(free, computer);
+        // Whoever let it go last did so before it gave its place back: nobody holds it.
+        lock.mutex.lock();
+        return lock;
+    }
+
+    /// Gives `computer` the place `free`, for its first user: there is one for each lock the
+    /// threads can hold at once. The caller holds `computer_locks_mutex`.
+    fn placeLock(free: ?*ComputerLock, computer: u64) *ComputerLock {
+        const l = free.?;
+        l.computer = computer;
+        l.users = 1;
+        return l;
+    }
+
+    fn unlockComputer(self: *HelperDriver, lock: *ComputerLock) void {
+        lock.mutex.unlock();
+        self.computer_locks_mutex.lock();
+        defer self.computer_locks_mutex.unlock();
+        lock.users -= 1;
     }
 
     // --- setup and drop
 
     fn setup(self: *HelperDriver, job: *Job, e: *const core.effects.SetupComputer) Stopping!Outcome {
         const id: u64 = @backingInt(e.computer);
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
+        const outcome = try self.setupLocked(job, e);
+        switch (outcome) {
+            .failed, .gave_up => self.removeUnmade(id, @backingInt(job.row.id)),
+            .ok => {},
+        }
+        return outcome;
+    }
+
+    /// Removes the folder of computer `id`, whose setup or fork `effect` failed: the core keeps no
+    /// computer of it, so no drop ever comes for its disk. Only one that effect made: a folder with
+    /// a lease of another, or one that does not read, is not its own.
+    fn removeUnmade(self: *HelperDriver, id: u64, effect: u64) void {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return;
+        if (readLease(dir)) |l| {
+            if (l.effect != effect or l.generation != 0) return;
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.Damaged, error.VersionNewer => return,
+        }
+        removeTree(self.gpa, dir, 4) catch |err| switch (err) {
+            // What cannot be removed stays: nothing runs from it.
+            error.Failed => {},
+        };
+    }
+
+    fn setupLocked(self: *HelperDriver, job: *Job, e: *const core.effects.SetupComputer) Stopping!Outcome {
+        const id: u64 = @backingInt(e.computer);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         self.makeDirs(dir) catch return failed;
@@ -1481,9 +1773,18 @@ pub const HelperDriver = struct {
     }
 
     fn drop(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
+        const ended = self.helperOf(id, job);
+        const outcome = try self.dropLocked(client, job, id);
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
+        return outcome;
+    }
+
+    fn dropLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -1508,9 +1809,8 @@ pub const HelperDriver = struct {
 
     fn startComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.StartComputer) Stopping!Outcome {
         const id: u64 = @backingInt(e.computer);
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch |err| switch (err) {
@@ -1561,16 +1861,19 @@ pub const HelperDriver = struct {
                 },
             }
         }
+        // One that an earlier engine started may have held the computer already, still booting: the
+        // helper launched here then ends by itself, and neither its process nor its lifeline is
+        // the booted one's. The monitor takes that one's line.
+        if (!self.isListening(id, pid)) {
+            abandonLaunch(pid, lifeline);
+            pid = null;
+            lifeline = null;
+        }
         // The helper booted: from here on it is watched, whatever comes of the rest.
         self.watch(id, gen, pid, lifeline);
-        // A helper the engine did not spawn hands its lifeline over before the start is done: a
-        // narrowing relies on the engine holding it. One that gives none is not started.
-        switch (self.config.launch_mode) {
-            .direct => {},
-            .launchd, .systemd_scope => if (!self.ensureLifeline(id, gen)) {
-                return self.stopOrGiveUp(client, dir, l, effect, pid);
-            },
-        }
+        // The engine holds the helper's lifeline before the start is done: a narrowing relies on
+        // it. A helper that gives none is not started.
+        if (!try self.waitLifeline(id, gen)) return self.stopOrGiveUp(client, dir, l, effect, pid);
         // Every secret attached is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
             if (s.missing) continue;
@@ -1587,6 +1890,16 @@ pub const HelperDriver = struct {
             },
         }
         return .ok;
+    }
+
+    /// Whether the child `pid` that this driver launched is the helper that listens on computer `id`'s
+    /// socket. A null one is not: it ended, or none was launched. One the kernel does not say
+    /// otherwise of is taken to be.
+    fn isListening(self: *const HelperDriver, id: u64, pid: ?c.pid_t) bool {
+        const mine = pid orelse return false;
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return true;
+        return mine == (peer.pidAt(path, sys.geteuid()) orelse return true);
     }
 
     /// Stops the helper of a start that cannot be finished, and gives the start up: one that would
@@ -1630,13 +1943,30 @@ pub const HelperDriver = struct {
         const how = lease_mod.giveUpStart(dir, l, effect, &fenced) catch return .gave_up;
         switch (how) {
             .failed => {
-                if (pid) |p| reapQuietly(p);
+                // One that did not come to the lock in its time would take it later, and exit once
+                // it read the lease; one that then hung would keep the computer from starting.
+                abandonLaunch(pid, null);
                 return failed;
             },
             .helper_may_live => {
-                self.kill(l.computer, pid);
+                self.kill(l.computer, pid, null);
                 return .gave_up;
             },
+        }
+    }
+
+    /// Whether the engine comes to hold the lifeline of helper `gen` of computer `id`, which the
+    /// monitor takes, within `cmd_timeout_ms`: a helper has none to give while its gvproxy starts
+    /// again, as it does once the engine that held the last one ended.
+    fn waitLifeline(self: *HelperDriver, id: u64, gen: u32) Stopping!bool {
+        const deadline = deadlineIn(self.config.cmd_timeout_ms);
+        while (true) {
+            const held = self.lifelineOf(id, gen) orelse return false;
+            if (held) return true;
+            if (self.stopped()) return error.Stopping;
+            if (passed(deadline) or self.leaseStale(id)) return false;
+            self.askLifelineNow(id);
+            sys.sleepMs(self.config.poll_ms);
         }
     }
 
@@ -1675,7 +2005,7 @@ pub const HelperDriver = struct {
                 // A helper that ended by itself may have left its job loaded, or something
                 // running in its scope.
                 self.bootout(id);
-                return .stopped;
+                return self.stoppedNow(id);
             },
             .alive, .unknown => {},
         }
@@ -1685,25 +2015,32 @@ pub const HelperDriver = struct {
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
-            return .stopped;
+            return self.stoppedNow(id);
         }
-        self.kill(id, if (w) |old| old.pid else null);
+        if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
-            return .stopped;
+            return self.stoppedNow(id);
         }
-        if (w) |old| {
-            self.watch(old.computer, old.generation, old.pid, old.lifeline);
-            self.setWatchedLeaseVersion(old.computer, old.helper_lease_version);
-        }
+        if (w) |old| self.watchAgain(&old);
         return .still_running;
+    }
+
+    /// The helper of computer `id` is gone: nothing is asked of it that could wait.
+    fn stoppedNow(self: *HelperDriver, id: u64) Stop {
+        self.trust(id);
+        return .stopped;
     }
 
     /// Lets go of what a helper that is gone left: its lifeline, and its process once reaped.
     fn forget(self: *HelperDriver, w: Watched) void {
         _ = self;
         if (w.lifeline) |fd| sys.close(fd);
+        if (w.process) |held| {
+            var process = held;
+            process.close();
+        }
         if (w.pid) |p| reapQuietly(p);
     }
 
@@ -1720,10 +2057,47 @@ pub const HelperDriver = struct {
         }
     }
 
-    fn stopComputer(self: *HelperDriver, client: *control.Client, id: u64, effect: core.ids.EffectId) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+    /// The generations the helper of computer `id` may have, read before an effect that ends it
+    /// changes anything: the one watched, or else the one its lease names; and the one the engine
+    /// has, for the effect may be one an earlier engine began, which wrote its own in the lease.
+    fn helperOf(self: *HelperDriver, id: u64, job: *const Job) [2]?u32 {
+        const engines = job.snap.helper_gen;
+        if (self.watching(id)) |gen| return .{ gen, engines };
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return .{ null, engines };
+        const l = readLease(dir) catch return .{ null, engines };
+        return .{ std.math.cast(u32, l.generation), engines };
+    }
+
+    /// Hands the sink the exit of the helper of computer `id`, whose generation is among `gens`:
+    /// the driver ended it, or found it gone, for an effect that then failed. The core puts the
+    /// computer back where it was before such an effect, running, and nothing watches the helper
+    /// any more to say otherwise. An exit of a generation the core does not have changes nothing.
+    fn sayStopped(self: *HelperDriver, id: u64, gens: [2]?u32) void {
+        const sink = self.sink orelse return;
+        for (gens, 0..) |one, i| {
+            const gen = one orelse continue;
+            if (i == 1 and gens[0] == gen) continue;
+            sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+                // An exit always has its place.
+                error.Full => self.dropEvent(),
+            };
+        }
+    }
+
+    fn stopComputer(self: *HelperDriver, client: *control.Client, job: *const Job, id: u64) Stopping!Outcome {
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
+        const ended = self.helperOf(id, job);
+        const outcome = try self.stopLocked(client, id, job.row.id);
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
+        return outcome;
+    }
+
+    fn stopLocked(self: *HelperDriver, client: *control.Client, id: u64, effect: core.ids.EffectId) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -1765,9 +2139,8 @@ pub const HelperDriver = struct {
     /// among them, was applied after it was asked. The computer's lock is held throughout, so no
     /// other policy reaches the lease while the helper is asked.
     fn applyPolicy(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return self.unleased(client, job, id, epoch, narrowing);
         var l = readLease(dir) catch |err| switch (err) {
@@ -1888,16 +2261,16 @@ pub const HelperDriver = struct {
     }
 
     fn attachSecret(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         const s = if (job.snap.secrets.len == 1) &job.snap.secrets[0] else return failed;
         if (s.missing) return failed;
         defer std.crypto.secureZero(u8, &s.value);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch return failed;
-        if (!l.attaches(s.id)) {
+        const held = l.attaches(s.id);
+        if (!held) {
             if (l.secret_count == lease_mod.secrets_max) return failed;
             l.secrets[l.secret_count] = s.id;
             l.secret_count += 1;
@@ -1905,7 +2278,17 @@ pub const HelperDriver = struct {
         l.effect = @max(l.effect, @backingInt(job.row.id));
         self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
-        return self.outcomeOrGone(id, try self.askSecret(client, id, s, epoch));
+        const outcome = self.outcomeOrGone(id, try self.askSecret(client, id, s, epoch));
+        switch (outcome) {
+            // Refused, it is attached to nothing: a lease that named it would have the engine
+            // started next stop the computer over it (`staleOnAdoption`).
+            .failed => if (!held) {
+                unleaseSecret(&l, s.id);
+                self.writeLease(id, dir, &l) catch return failed;
+            },
+            .ok, .gave_up => {},
+        }
+        return outcome;
     }
 
     fn askSecret(self: *HelperDriver, client: *control.Client, id: u64, s: *SecretCopy, epoch: u64) Stopping!Asked {
@@ -1928,9 +2311,8 @@ pub const HelperDriver = struct {
     /// lease is not written is still sent to the helper, and asked again until its lease is
     /// written; one that reaches neither marks the computer stale, which stops the helper.
     fn detachSecret(self: *HelperDriver, client: *control.Client, effect: core.ids.EffectId, id: u64, secret: u64, epoch: u64) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var dir_buf: sys.PathBuf = undefined;
         const written = written: {
             const dir = self.computerDir(&dir_buf, id) orelse break :written false;
@@ -1963,14 +2345,14 @@ pub const HelperDriver = struct {
 
     /// Wipes the secret from every holder: done only once each running holder confirmed, and a
     /// holder whose helper is gone holds nothing.
-    fn deleteSecret(self: *HelperDriver, client: *control.Client, e: *const core.effects.DeleteSecret) Stopping!Outcome {
+    fn deleteSecret(self: *HelperDriver, client: *control.Client, job: *const Job, e: *const core.effects.DeleteSecret) Stopping!Outcome {
         const secret: u64 = @backingInt(e.secret);
         var outcome: Outcome = .ok;
         for (e.holders.constSlice()) |holder| {
             const id: u64 = @backingInt(holder);
-            const m = self.stripe(id);
-            m.lock();
-            defer m.unlock();
+            self.comesTo(job, id);
+            const m = self.lockComputer(id);
+            defer self.unlockComputer(m);
             var dir_buf: sys.PathBuf = undefined;
             if (self.computerDir(&dir_buf, id)) |dir| {
                 if (readLease(dir)) |current| {
@@ -2000,9 +2382,8 @@ pub const HelperDriver = struct {
     // --- checkpoints, restores and forks
 
     fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64) Stopping!Outcome {
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
             .ok => return .ok,
             .err, .status => return failed,
@@ -2035,9 +2416,20 @@ pub const HelperDriver = struct {
 
     fn restoreCheckpoint(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.RestoreCheckpoint) Stopping!Outcome {
         const id: u64 = @backingInt(e.computer);
-        const m = self.stripe(id);
-        m.lock();
-        defer m.unlock();
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
+        const ended = self.helperOf(id, job);
+        const outcome = try self.restoreLocked(client, job, e);
+        // Its helper was stopped first, whatever failed after.
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
+        return outcome;
+    }
+
+    fn restoreLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.RestoreCheckpoint) Stopping!Outcome {
+        const id: u64 = @backingInt(e.computer);
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -2104,16 +2496,22 @@ pub const HelperDriver = struct {
     fn forkComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
-        const first = self.stripe(source);
-        const second = self.stripe(fork);
-        // Locked in the order of their stripes, and once when both share one.
-        const a = if (@intFromPtr(first) <= @intFromPtr(second)) first else second;
-        const b = if (a == first) second else first;
-        a.lock();
-        defer a.unlock();
-        if (a != b) b.lock();
-        defer if (a != b) b.unlock();
+        // Locked in the order of their ids, so that two forks never wait for each other.
+        const a = self.lockComputer(@min(source, fork));
+        defer self.unlockComputer(a);
+        const b = if (source == fork) null else self.lockComputer(@max(source, fork));
+        defer if (b) |l| self.unlockComputer(l);
+        const outcome = try self.forkLocked(client, job, e);
+        switch (outcome) {
+            .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
+            .ok => {},
+        }
+        return outcome;
+    }
 
+    fn forkLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
+        const source: u64 = @backingInt(e.source);
+        const fork: u64 = @backingInt(e.fork);
         var src_buf: sys.PathBuf = undefined;
         const src = self.computerDir(&src_buf, source) orelse return failed;
         var dst_buf: sys.PathBuf = undefined;
@@ -2264,28 +2662,117 @@ pub const HelperDriver = struct {
 
     /// As `ask`, with `timeout_ms` for the command in place of `cmd_timeout_ms`.
     fn askWithin(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command, timeout_ms: u32) Stopping!Asked {
-        if (self.stopped()) return error.Stopping;
-        var buf: [socket.path_len_max + 1]u8 = undefined;
-        const path = control.socketPath(&buf, self.config.data_dir, id) catch return .absent;
-        client.open(path, sys.geteuid(), timeout_ms) catch |err| return switch (err) {
-            error.Unreachable => .absent,
-            error.WrongPeer, error.SendFailed, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => .lost,
+        // A stop is asked all the same: what comes after it is the kill.
+        const is_stop = switch (cmd) {
+            .stop => true,
+            else => false,
         };
-        defer client.close();
-        client.send(cmd) catch return .lost;
+        if (!is_stop and self.isSilent(id)) return .lost;
         // A helper that says things unasked without end never holds the command past its time.
         const deadline = deadlineIn(timeout_ms);
+        const conn = switch (try self.connect(id, deadline)) {
+            .made => |fd| fd,
+            .absent => return .absent,
+            .lost => {
+                self.markSilent(id);
+                return .lost;
+            },
+        };
+        socket.setTimeouts(conn, timeout_ms);
+        client.fd = conn;
+        client.in.len = 0;
+        client.used = .{};
+        defer client.close();
+        client.send(cmd) catch |err| {
+            switch (err) {
+                error.SendFailed => self.markSilent(id),
+                error.Unreachable, error.WrongPeer, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => {},
+            }
+            return .lost;
+        };
         while (true) {
             if (self.stopped()) return error.Stopping;
             if (passed(deadline)) return .lost;
-            const r = client.next() catch return .lost;
+            const r = client.next() catch |err| {
+                switch (err) {
+                    // It left what was asked unanswered for all of its time.
+                    error.RecvFailed => self.markSilent(id),
+                    error.Unreachable, error.WrongPeer, error.SendFailed, error.TooLong, error.BadText, error.Closed, error.BadReply => {},
+                }
+                return .lost;
+            };
+            switch (r) {
+                .ok, .err, .status, .preview_opened => self.trust(id),
+                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
+            }
             switch (r) {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
                 .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.deliverUnasked(id, null, r),
+                // The answer to a command that is not asked here.
+                .preview_opened => return .lost,
             }
         }
+    }
+
+    const Connected = union(enum) { made: sys.Fd, absent, lost };
+
+    /// A connection to computer `id`'s helper, made by `deadline`: a helper that hangs leaves no
+    /// room for one on Linux, where a plain `connect` would wait for it without end.
+    fn connect(self: *HelperDriver, id: u64, deadline: ?socket.Deadline) Stopping!Connected {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return .absent;
+        while (true) {
+            if (self.stopped()) return error.Stopping;
+            const conn = socket.connectStarted(path) catch return .absent;
+            if (!conn.pending) {
+                if (socket.peerIs(conn.fd, sys.geteuid()) and control.blocking(conn.fd)) return .{ .made = conn.fd };
+                sys.close(conn.fd);
+                return .lost;
+            }
+            sys.close(conn.fd);
+            if (passed(deadline)) return .lost;
+            sys.sleepMs(self.config.poll_ms);
+        }
+    }
+
+    /// Whether the watched helper of computer `id` is silent (`Watched.silent`).
+    fn isSilent(self: *HelperDriver, id: u64) bool {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(id) orelse return false;
+        return w.silent;
+    }
+
+    /// Marks the watched helper of computer `id` silent, and has the monitor ask whether it is.
+    fn markSilent(self: *HelperDriver, id: u64) void {
+        self.doubt(id);
+        {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            const w = self.watchedOf(id) orelse return;
+            fallSilent(w, sys.tryAwakeNs() catch 0);
+        }
+        self.wakeMonitor();
+    }
+
+    /// `w` is silent from `now` on, unless it already is. The caller holds `watch_mutex`.
+    fn fallSilent(w: *Watched, now: u64) void {
+        if (w.silent) return;
+        w.silent = true;
+        w.silent_from_ns = now;
+    }
+
+    /// The silent helper `w` answered. The engine is told only of one that was away for longer than
+    /// a wait for it: it takes that for a new start, and sends each unconfirmed answer again with its
+    /// tries counted from zero, which for a helper slow at one thing alone would never end. The
+    /// caller holds `watch_mutex`.
+    fn speaksAgain(self: *HelperDriver, w: *Watched) void {
+        w.silent = false;
+        self.trust(w.computer);
+        const now = sys.tryAwakeNs() catch return self.sayListening(w);
+        if (now -| w.silent_from_ns > @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.sayListening(w);
     }
 
     /// Hands what a helper said unasked to the sink. When `locked_w` is non-null, the caller holds
@@ -2314,7 +2801,7 @@ pub const HelperDriver = struct {
                 if (locked_w) |w| w.listeners = seen else self.keepListeners(&seen);
                 break :blk .{ .listeners_seen = seen };
             },
-            .ok, .err, .status => return,
+            .ok, .err, .status, .preview_opened => return,
         };
         sink.observe(observation) catch |err| switch (err) {
             error.Full => self.dropEvent(),
@@ -2459,13 +2946,32 @@ pub const HelperDriver = struct {
         return env;
     }
 
-    fn runControlTool(argv: *const Argv, env: [*:null]const ?[*:0]const u8) ?u8 {
+    /// Runs `launchctl` or `systemctl` to its end: its exit code; null when it did not run, or was
+    /// ended for taking too long. What it was asked is then taken for not done, and a helper's lock
+    /// still says whether the helper is gone.
+    fn runControlTool(self: *const HelperDriver, argv: *const Argv, env: [*:null]const ?[*:0]const u8) ?u8 {
         const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = env }) catch return null;
-        const ended = spawn.wait(pid) catch return null;
-        return switch (ended) {
-            .code => |code| code,
-            .signal => null,
-        };
+        const deadline = deadlineIn(self.config.tool_timeout_ms);
+        var letting_go: ?socket.Deadline = null;
+        while (true) {
+            const ended = (spawn.reap(pid) catch return null) orelse {
+                if (letting_go == null and self.stopped()) letting_go = deadlineIn(self.config.tool_stop_ms);
+                const late = passed(deadline) or if (letting_go) |d| d.expired() else false;
+                if (!late) {
+                    sys.sleepMs(2);
+                    continue;
+                }
+                spawn.killChild(pid) catch |err| switch (err) {
+                    error.KillFailed => {},
+                };
+                _ = spawn.wait(pid) catch return null;
+                return null;
+            };
+            return switch (ended) {
+                .code => |code| code,
+                .signal => null,
+            };
+        }
     }
 
     /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
@@ -2478,7 +2984,7 @@ pub const HelperDriver = struct {
         for (list[1..]) |a| argv.add(a) catch return null;
         var env_buf: [sys.path_max + 32]u8 = undefined;
         const env = self.systemdEnv(&env_buf) orelse return null;
-        return runControlTool(&argv, &env);
+        return self.runControlTool(&argv, &env);
     }
 
     /// Runs `launchctl` for computer `id`: its exit code, or null when it did not run.
@@ -2489,7 +2995,7 @@ pub const HelperDriver = struct {
         var argv: Argv = .{};
         argv.add(self.config.launchctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
-        return runControlTool(&argv, &spawn.clean_env);
+        return self.runControlTool(&argv, &spawn.clean_env);
     }
 
     /// Lets go of what started a helper proved gone: its launchd job is unloaded, its scope
@@ -2502,44 +3008,55 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Kills a helper wanted gone: the child this driver spawned, or the launchd job by its
-    /// label or the scope by its unit, never a pid that may have been given to another process
-    /// since.
-    fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t) void {
+    /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned as
+    /// the process `held` that the monitor's connection reached, or the launchd job by its label or
+    /// the scope by its unit, never a pid that may have been given to another process since.
+    fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t, held: ?*const peer.Peer) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
                 spawn.killChild(p) catch |err| switch (err) {
                     error.KillFailed => {},
                 };
-            },
+            } else self.killListening(id, held),
             .launchd => _ = self.launchctl(.kill, id, ""),
             .systemd_scope => _ = self.systemctl(.kill, id),
         }
     }
 
-    /// Whether the engine holds the lifeline of helper `gen` of computer `id`, which it watches,
-    /// taking it from the helper when it does not yet. A helper gives its lifeline once, so
-    /// claims take turns: the start and the monitor never both ask.
-    fn ensureLifeline(self: *HelperDriver, id: u64, gen: u32) bool {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
-        // A stale computer's gvproxy may run wider than asked: its line is ended at once.
-        if (self.staleOf(id) != null) {
-            if (self.claimLifeline(id)) |line| sys.close(line);
-            return false;
+    /// Kills the watched helper of computer `id`.
+    fn killWatched(self: *HelperDriver, id: u64) void {
+        var pid: ?c.pid_t = null;
+        var held: ?peer.Peer = null;
+        {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            if (self.watchedOf(id)) |w| {
+                pid = w.pid;
+                if (w.process) |*p| held = p.copy();
+            }
         }
-        const held = self.lifelineOf(id, gen) orelse return false;
-        if (held) return true;
-        const line = self.claimLifeline(id) orelse return false;
-        self.watch_mutex.lock();
-        defer self.watch_mutex.unlock();
-        if (self.watchedOf(id)) |w| if (w.generation == gen and w.lifeline == null) {
-            w.lifeline = line;
-            return true;
+        defer if (held) |*p| p.close();
+        self.kill(id, pid, if (held) |*p| p else null);
+    }
+
+    /// Kills the helper that listens on computer `id`'s socket, while the computer's lock is held:
+    /// who it is is known first, and the lock read after, so a helper that let it go meanwhile is
+    /// not there to kill, and neither is one started since. It is `held`, or, without it or once
+    /// that one is gone, whoever a new connection reaches.
+    fn killListening(self: *HelperDriver, id: u64, held: ?*const peer.Peer) void {
+        if (held) |process| switch (self.life(id)) {
+            .alive => if (process.kill()) return,
+            .gone, .unknown => return,
         };
-        // Let go of meanwhile: the line goes with the helper it was of.
-        sys.close(line);
-        return false;
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return;
+        var listening = peer.Peer.at(path, sys.geteuid()) orelse return;
+        defer listening.close();
+        switch (self.life(id)) {
+            // One that ended since is not there to kill.
+            .alive => _ = listening.kill(),
+            .gone, .unknown => {},
+        }
     }
 
     /// Whether the watched helper `gen` of computer `id` has its lifeline held; null when no such
@@ -2551,48 +3068,138 @@ pub const HelperDriver = struct {
         return if (w.generation == gen) w.lifeline != null else null;
     }
 
-    /// Takes the write end of the lifeline from computer `id`'s helper; null when it gives none.
-    fn claimLifeline(self: *HelperDriver, id: u64) ?sys.Fd {
-        var buf: [socket.path_len_max + 1]u8 = undefined;
-        const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
-        const line = control.takeLifeline(path, sys.geteuid(), self.config.cmd_timeout_ms) catch |err| switch (err) {
-            error.Unreachable, error.WrongPeer, error.RecvFailed, error.Refused => return null,
-        };
-        // Held only by the engine: no program it starts later inherits it.
-        _ = c.fcntl(line, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        return line;
-    }
-
-    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), in either launch mode,
-    /// and never the helper.
-    fn cutLifeline(self: *HelperDriver, id: u64) void {
-        // Claims and cuts take turns: a line being claimed is cut once it is held.
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
-        var cut = false;
+    /// Has the monitor ask computer `id`'s helper for its lifeline now, when it is not asked
+    /// already: a start waits for it.
+    fn askLifelineNow(self: *HelperDriver, id: u64) void {
         {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
-            if (self.watchedOf(id)) |w| {
-                if (w.lifeline) |fd| {
-                    sys.close(fd);
-                    w.lifeline = null;
-                    cut = true;
-                }
-                // The fresh line of the gvproxy the helper starts again is claimed at once.
-                w.lifeline_next_ns = 0;
-            }
-        }
-        switch (self.config.launch_mode) {
-            .direct => {},
-            // The fresh line of a helper the engine did not spawn, not yet claimed, as while
-            // its gvproxy started again, is taken and closed now: no narrowing cut ever skips
-            // one.
-            .launchd, .systemd_scope => if (!cut) {
-                if (self.claimLifeline(id)) |line| sys.close(line);
-            },
+            const w = self.watchedOf(id) orelse return;
+            if (w.claim != null or w.lifeline != null or w.lifeline_next_ns == 0) return;
+            w.lifeline_next_ns = 0;
         }
         self.wakeMonitor();
+    }
+
+    /// Asks computer `id`'s helper for the write end of its lifeline, on a connection that never
+    /// waits: the line comes on it, or one byte that refuses. Null when it takes no connection.
+    fn startClaim(self: *HelperDriver, id: u64) ?sys.Fd {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
+        const conn = socket.connectStarted(path) catch return null;
+        const sent = !conn.pending and socket.peerIs(conn.fd, sys.geteuid()) and
+            (socket.sendSome(conn.fd, control.take_lifeline) catch 0) == control.take_lifeline.len;
+        if (sent) return conn.fd;
+        sys.close(conn.fd);
+        return null;
+    }
+
+    /// Takes what came on the claim `fd` of the helper at place `at` of `watched`. The line is
+    /// held, unless its gvproxy is to end: its computer is stale, or a cut was asked that found no
+    /// line held. A helper that has none is asked again a moment later.
+    fn endClaim(self: *HelperDriver, at: usize, fd: sys.Fd, now: ?u64) void {
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = &self.watched[at];
+        // Let go of while the monitor waited.
+        if (!w.used or w.claim != fd) return;
+        const line: ?sys.Fd = control.recvFd(fd) catch null;
+        sys.close(fd);
+        w.claim = null;
+        w.claim_pause_ms = 0;
+        w.lifeline_next_ns = (now orelse 0) +| @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
+        const taken = line orelse {
+            // Asked after the cut, it had no gvproxy of before it.
+            if (w.claim_cuts == w.cuts) w.cuts_done = w.cuts;
+            return;
+        };
+        // Held only by the engine: no program it starts later inherits it.
+        _ = c.fcntl(taken, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        const cut = w.cuts != w.cuts_done;
+        w.cuts_done = w.cuts;
+        // A start gave it one meanwhile: this one is of no use.
+        if (w.lifeline != null) return sys.close(taken);
+        if (cut or self.staleOf(w.computer) != null) {
+            sys.close(taken);
+            // The fresh line of the gvproxy the helper starts again is asked for at once.
+            if (cut) w.lifeline_next_ns = 0;
+            return;
+        }
+        w.lifeline = taken;
+    }
+
+    /// Lets go of a claim its helper did not answer in its time. The next waits longer each time,
+    /// and until the helper answered a ping.
+    fn claimLate(self: *HelperDriver, w: *Watched, now: u64) void {
+        sys.close(w.claim.?);
+        w.claim = null;
+        fallSilent(w, now);
+        self.doubt(w.computer);
+        w.claim_pause_ms = @min(@max(self.config.lifeline_retry_ms, w.claim_pause_ms *| 2), claim_pause_max_ms);
+        w.lifeline_next_ns = now +| @as(u64, w.claim_pause_ms) * std.time.ns_per_ms;
+    }
+
+    /// Takes the lifeline of a helper the monitor does not watch, waiting for it at most
+    /// `cmd_timeout_ms`; null when it gives none.
+    fn takeUnwatchedLine(self: *HelperDriver, id: u64) ?sys.Fd {
+        const conn = switch (self.connect(id, deadlineIn(self.config.cmd_timeout_ms)) catch return null) {
+            .made => |fd| fd,
+            .absent, .lost => return null,
+        };
+        defer sys.close(conn);
+        socket.setTimeouts(conn, self.config.cmd_timeout_ms);
+        socket.sendAll(conn, control.take_lifeline) catch return null;
+        return control.recvFd(conn) catch null;
+    }
+
+    /// Ends the watched helper's gvproxy, without waiting: its lifeline is closed, or, when the
+    /// engine holds none, as while gvproxy started again, the monitor closes the one it takes next.
+    /// No narrowing cut ever skips one.
+    fn cutWatched(self: *HelperDriver, id: u64) Cut {
+        const how: Cut = how: {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            const w = self.watchedOf(id) orelse return .unwatched;
+            // The fresh line of the gvproxy the helper starts again is asked for at once.
+            if (w.claim_pause_ms == 0) w.lifeline_next_ns = 0;
+            if (w.lifeline) |fd| {
+                sys.close(fd);
+                w.lifeline = null;
+                break :how .done;
+            }
+            w.cuts +%= 1;
+            break :how .asked;
+        };
+        self.wakeMonitor();
+        return how;
+    }
+
+    /// What `cutWatched` did: ended gvproxy, left it to the monitor to end, or found no helper.
+    const Cut = enum { done, asked, unwatched };
+
+    /// Whether the cuts asked of computer `id`'s watched helper are done, or are not to be waited
+    /// for: it answers nothing, and the monitor ends its gvproxy once it does.
+    fn cutSettled(self: *HelperDriver, id: u64) bool {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(id) orelse return true;
+        return w.cuts == w.cuts_done or w.silent;
+    }
+
+    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), and never the helper. The
+    /// caller has the computer's lock, and tells what it failed at only once this returns: the
+    /// helper is waited for, at most `cmd_timeout_ms`.
+    fn cutLifeline(self: *HelperDriver, id: u64) void {
+        switch (self.cutWatched(id)) {
+            .done => {},
+            .asked => {
+                const deadline = deadlineIn(self.config.cmd_timeout_ms);
+                while (!self.cutSettled(id) and !passed(deadline) and !self.stopped()) sys.sleepMs(self.config.poll_ms);
+            },
+            .unwatched => if (self.takeUnwatchedLine(id)) |line| sys.close(line),
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2621,13 +3228,8 @@ pub const HelperDriver = struct {
             const changed = w.generation < gen;
             if (changed) {
                 // The earlier helper's connection and lifeline are of a helper that is gone.
-                self.closeWatched(w);
-                w.listeners = null;
-                if (w.lifeline) |fd| sys.close(fd);
-                w.lifeline = null;
-                w.generation = gen;
-                w.lifeline_next_ns = 0;
-                w.helper_lease_version = lease_mod.version;
+                self.releaseWatched(w);
+                w.* = .{ .used = true, .computer = id, .generation = gen };
             }
             // The same helper watched again keeps its lifeline unless it is given a new one.
             if (lifeline) |new| {
@@ -2649,11 +3251,33 @@ pub const HelperDriver = struct {
         return true;
     }
 
+    /// Watches again a helper that would not stop, as it was held.
+    fn watchAgain(self: *HelperDriver, old: *const Watched) void {
+        self.watch(old.computer, old.generation, old.pid, old.lifeline);
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        if (self.watchedOf(old.computer)) |w| if (w.generation == old.generation) {
+            w.helper_lease_version = old.helper_lease_version;
+            w.silent = old.silent;
+            w.silent_from_ns = old.silent_from_ns;
+            w.cuts = old.cuts;
+            w.cuts_done = old.cuts_done;
+            if (w.process == null) {
+                w.process = old.process;
+                return;
+            }
+        };
+        if (old.process) |held| {
+            var process = held;
+            process.close();
+        }
+    }
+
     /// Forgets when the monitor asked computer `id`'s helper to stop: the helper it asked is
     /// no longer the one watched.
     fn restartStaleStop(self: *HelperDriver, id: u64) void {
-        self.lifeline_mutex.lock();
-        defer self.lifeline_mutex.unlock();
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
         if (self.staleOf(id)) |st| st.stop_asked_ns = null;
     }
 
@@ -2663,6 +3287,7 @@ pub const HelperDriver = struct {
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(id) orelse return null;
         self.closeWatched(w);
+        dropClaim(w);
         const held = w.*;
         w.* = .{};
         return held;
@@ -2670,7 +3295,7 @@ pub const HelperDriver = struct {
 
     /// Who a place of `watched` held when the monitor looked, to act on it with the lock let go
     /// and check, once it is taken again, that the place still holds that helper.
-    const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool, probe_life: bool };
+    const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool, cuts: u32, probe_life: bool };
 
     fn remainingMs(now_ns: u64, target_ns: u64) u32 {
         if (now_ns >= target_ns) return 1;
@@ -2679,10 +3304,13 @@ pub const HelperDriver = struct {
         return @intCast(@min(ms, 2000));
     }
 
-    fn monitorMain(self: *HelperDriver, client: *control.Client) void {
-        var fds: [watch_max + 1]socket.PollFd = undefined;
-        var at: [watch_max]usize = undefined;
+    /// The monitor's thread waits for the helpers' sockets alone, all at once, and for no helper: one
+    /// that hangs holds up nothing of the others.
+    fn monitorMain(self: *HelperDriver) void {
+        var fds: [2 * watch_max + 1]socket.PollFd = undefined;
+        var at: [2 * watch_max]usize = undefined;
         var places: [watch_max]Seen = undefined;
+        var claims: [watch_max]?sys.Fd = undefined;
         var connected: [watch_max]?sys.Fd = undefined;
         var lives: [watch_max]Life = undefined;
         // Connected helpers are probed on a coarse 2s interval (scaled down for small test
@@ -2696,19 +3324,22 @@ pub const HelperDriver = struct {
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                // A helper the engine did not spawn whose lifeline it does not hold, adopted
-                // after a restart or whose line a narrowing ended, is asked for a fresh one, at
-                // most once every `lifeline_retry_ms`.
-                const claim = switch (self.config.launch_mode) {
-                    .direct => false,
-                    .launchd, .systemd_scope => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
+                if (now) |t| if (w.claim != null and t >= w.claim_end_ns) self.claimLate(w, t);
+                // A helper that let something time out says on the connection that stands when it
+                // is back: one ping waits there, however long it takes.
+                if (w.silent and w.unanswered == 0) if (w.fd) |fd| {
+                    const sent = socket.sendSome(fd, ping_line) catch 0;
+                    if (sent == ping_line.len) w.unanswered = 1 else self.closeWatched(w);
                 };
-                if (claim) w.lifeline_next_ns = (now orelse w.lifeline_next_ns) + @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
+                // A helper whose lifeline the engine does not hold, adopted after a restart or
+                // whose line a narrowing ended, is asked for a fresh one, once it answers: at most
+                // once every `lifeline_retry_ms`.
+                const claim = if (now) |t| w.lifeline == null and w.claim == null and w.fd != null and w.unanswered == 0 and !w.silent and t >= w.lifeline_next_ns else false;
                 const probe_life = w.fd == null or if (now) |t| t >= w.next_life_ns else true;
                 if (probe_life) {
                     if (now) |t| w.next_life_ns = t + life_probe_ns;
                 }
-                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim, .probe_life = probe_life };
+                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim, .cuts = w.cuts, .probe_life = probe_life };
                 connected[m] = if (w.fd) |fd| fd else null;
                 m += 1;
             }
@@ -2726,28 +3357,44 @@ pub const HelperDriver = struct {
                     .alive, .unknown => {},
                 }
             }
-            for (places[0..m]) |p| if (p.claim) {
-                _ = self.ensureLifeline(p.computer, p.generation);
-            };
+            for (places[0..m], claims[0..m]) |p, *claim| claim.* = if (p.claim) self.startClaim(p.computer) else null;
 
-            const has_stale = self.stopStale(client, now) catch return;
+            const has_stale = self.stopStale();
 
             var n: usize = 0;
             var min_wait_ms: ?u32 = if (has_stale) self.config.poll_ms else null;
             const now_after: ?u64 = sys.tryAwakeNs() catch null;
             self.watch_mutex.lock();
+            for (places[0..m], claims[0..m]) |p, started| {
+                const w = &self.watched[p.at];
+                const same = w.used and w.computer == p.computer and w.generation == p.generation;
+                const claim = started orelse {
+                    // It took no connection: asked again a moment later.
+                    if (same and p.claim) w.lifeline_next_ns = (now_after orelse 0) +| @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
+                    continue;
+                };
+                if (!same or w.claim != null or w.lifeline != null) {
+                    sys.close(claim);
+                    continue;
+                }
+                w.claim = claim;
+                w.claim_cuts = p.cuts;
+                w.claim_end_ns = (now_after orelse 0) +| @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms;
+            }
             for (places[0..m], connected[0..m]) |p, conn| {
                 const fresh = conn orelse continue;
                 const w = &self.watched[p.at];
                 if (w.used and w.computer == p.computer and w.generation == p.generation and w.fd == null) {
                     w.fd = fresh;
                     w.len = 0;
+                    w.unanswered = hello_lines;
+                    // Who it is, while the connection stands.
+                    if (peer.Peer.of(fresh, sys.geteuid())) |process| {
+                        if (w.process) |*old| old.close();
+                        w.process = process;
+                    }
                     if (now_after) |t| w.next_life_ns = t + life_probe_ns;
-                    // The engine reaches the helper again: the answers it has not confirmed are
-                    // sent to it now.
-                    if (self.sink) |sink| sink.observe(.{ .helper_listening = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation } }) catch |err| switch (err) {
-                        error.Full => self.dropEvent(),
-                    };
+                    self.sayListening(w);
                 } else sys.close(fresh);
             }
 
@@ -2762,12 +3409,16 @@ pub const HelperDriver = struct {
                 } else {
                     min_wait_ms = @min(min_wait_ms orelse self.config.poll_ms, self.config.poll_ms);
                 }
-                switch (self.config.launch_mode) {
-                    .direct => {},
-                    .launchd, .systemd_scope => if (w.lifeline == null) {
-                        const rem = if (now_after) |t| remainingMs(t, w.lifeline_next_ns) else self.config.poll_ms;
-                        min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
-                    },
+                const claim_wait_ns: ?u64 = if (w.claim) |fd| claim: {
+                    fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
+                    at[n] = i;
+                    n += 1;
+                    break :claim w.claim_end_ns;
+                    // One that owes an answer is asked for its line once that came.
+                } else if (w.lifeline == null and w.fd != null and w.unanswered == 0) w.lifeline_next_ns else null;
+                if (claim_wait_ns) |until| {
+                    const rem = if (now_after) |t| remainingMs(t, until) else self.config.poll_ms;
+                    min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
                 }
             }
             self.watch_mutex.unlock();
@@ -2794,6 +3445,10 @@ pub const HelperDriver = struct {
                 _ = c.poll(&fds, @intCast(n), timeout);
             }
 
+            const now_read: ?u64 = sys.tryAwakeNs() catch null;
+            for (fds[0..sock_n], at[0..sock_n]) |p, i| {
+                if (p.revents != 0) self.endClaim(i, p.fd, now_read);
+            }
             self.watch_mutex.lock();
             for (fds[0..sock_n], at[0..sock_n]) |p, i| {
                 if (p.revents == 0) continue;
@@ -2815,57 +3470,106 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Stops the helper of each stale computer (`Stale`) that still runs: it is asked to stop,
-    /// and killed once `cmd_timeout_ms` passed since. Returns whether any computer was stale.
-    fn stopStale(self: *HelperDriver, client: *control.Client, now: ?u64) Stopping!bool {
-        const t = now orelse return false;
+    /// Has the helper of each stale computer (`Stale`) that still runs stopped, by a thread of its
+    /// own (`stopperMain`): it waits for that helper. Returns whether any computer was stale.
+    fn stopStale(self: *HelperDriver) bool {
+        for (&self.stoppers) |*slot| if (slot.*) |st| if (st.done.load(.acquire)) self.joinStopper(slot);
         var ids: [core.limits.computers]u64 = undefined;
         var n: usize = 0;
         {
-            self.lifeline_mutex.lock();
-            defer self.lifeline_mutex.unlock();
+            self.stale_mutex.lock();
+            defer self.stale_mutex.unlock();
             for (&self.stale) |*st| if (st.used) {
                 ids[n] = st.computer;
                 n += 1;
             };
         }
-        for (ids[0..n]) |id| {
-            const m = self.stripe(id);
-            if (!m.tryLock()) continue;
-            defer m.unlock();
-            switch (self.life(id)) {
+        next: for (ids[0..n]) |id| {
+            var free: ?*?*Stopper = null;
+            for (&self.stoppers) |*slot| {
+                const st = slot.* orelse {
+                    if (free == null) free = slot;
+                    continue;
+                };
+                if (st.computer == id) continue :next;
+            }
+            // What holds the computer's lock is starting, ending or removing it: looked at again
+            // at the next turn.
+            const lives = lives: {
+                const m = self.tryLockComputer(id) orelse continue;
+                defer self.unlockComputer(m);
+                break :lives self.life(id);
+            };
+            switch (lives) {
                 .gone => continue,
                 .alive, .unknown => {},
             }
-            const asked = asked: {
-                self.lifeline_mutex.lock();
-                defer self.lifeline_mutex.unlock();
-                // Lifted meanwhile.
-                const st = self.staleOf(id) orelse continue;
-                const was = st.stop_asked_ns;
-                if (was == null) st.stop_asked_ns = t;
-                break :asked was;
+            // One that cannot be started is started at the next turn.
+            const slot = free orelse break;
+            const st = self.gpa.create(Stopper) catch break;
+            st.* = .{ .computer = id, .thread = undefined };
+            st.thread = std.Thread.spawn(.{}, stopperMain, .{ self, st }) catch {
+                self.gpa.destroy(st);
+                break;
             };
-            if (asked) |since| {
-                if (t -| since >= @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.kill(id, self.pidOf(id));
-                continue;
-            }
-            self.cutLifeline(id);
-            switch (try self.ask(client, id, .stop)) {
-                .ok => {},
-                // Asked and not stopping: killed now.
-                .err, .status, .absent, .lost => self.kill(id, self.pidOf(id)),
-            }
+            slot.* = st;
         }
         return n > 0;
     }
 
-    /// The process of computer `id`'s helper, when this driver spawned it and watches it.
-    fn pidOf(self: *HelperDriver, id: u64) ?c.pid_t {
-        self.watch_mutex.lock();
-        defer self.watch_mutex.unlock();
-        const w = self.watchedOf(id) orelse return null;
-        return w.pid;
+    fn joinStopper(self: *HelperDriver, slot: *?*Stopper) void {
+        const st = slot.* orelse return;
+        st.thread.join();
+        self.gpa.destroy(st);
+        slot.* = null;
+    }
+
+    /// Stops the helper of stale computer `st.computer`: it is asked to stop, and killed once
+    /// `cmd_timeout_ms` passed since, or at once when it does not say it will. Ends once the helper
+    /// is gone or the mark is lifted.
+    fn stopperMain(self: *HelperDriver, st: *Stopper) void {
+        defer {
+            st.done.store(true, .release);
+            self.wakeMonitor();
+        }
+        const client = self.gpa.create(control.Client) catch return;
+        defer self.gpa.destroy(client);
+        client.* = .{ .fd = -1 };
+        while (!self.stopped()) {
+            if (!(self.stopStaleOnce(client, st.computer) catch return)) return;
+            sys.sleepMs(self.config.poll_ms);
+        }
+    }
+
+    /// One turn of `stopperMain`, with the computer's lock: whether there is more to do.
+    fn stopStaleOnce(self: *HelperDriver, client: *control.Client, id: u64) Stopping!bool {
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
+        switch (self.life(id)) {
+            .gone => return false,
+            .alive, .unknown => {},
+        }
+        const now = sys.tryAwakeNs() catch return true;
+        const asked = asked: {
+            self.stale_mutex.lock();
+            defer self.stale_mutex.unlock();
+            // Lifted meanwhile.
+            const st = self.staleOf(id) orelse return false;
+            const was = st.stop_asked_ns;
+            if (was == null) st.stop_asked_ns = now;
+            break :asked was;
+        };
+        if (asked) |since| {
+            if (now -| since >= @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.killWatched(id);
+            return true;
+        }
+        self.cutLifeline(id);
+        switch (try self.ask(client, id, .stop)) {
+            .ok => {},
+            // Asked and not stopping: killed now.
+            .err, .status, .absent, .lost => self.killWatched(id),
+        }
+        return true;
     }
 
     /// The monitor's connection to computer `id`'s helper, opened with `ping`: where what it
@@ -2873,23 +3577,27 @@ pub const HelperDriver = struct {
     fn connectTo(self: *HelperDriver, id: u64) ?sys.Fd {
         var buf: [socket.path_len_max + 1]u8 = undefined;
         const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
-        const fd = socket.connect(path) catch return null;
-        if (!socket.peerIs(fd, sys.geteuid())) {
-            sys.close(fd);
-            return null;
-        }
-        socket.setTimeouts(fd, self.config.cmd_timeout_ms);
+        const conn = socket.connectStarted(path) catch return null;
         // After `ping`, the helper tells again of every request it holds: asks are raised again
         // whenever the monitor comes back.
-        socket.sendAll(fd, "{\"ping\":{}}\n{\"ask_again\":{}}\n") catch {
-            sys.close(fd);
-            return null;
+        const hello = ping_line ++ "{\"ask_again\":{}}\n";
+        const sent = !conn.pending and socket.peerIs(conn.fd, sys.geteuid()) and
+            (socket.sendSome(conn.fd, hello) catch 0) == hello.len;
+        if (sent) return conn.fd;
+        sys.close(conn.fd);
+        return null;
+    }
+
+    /// The lines `connectTo` sends, each of which the helper answers.
+    const hello_lines = 2;
+
+    /// Tells the engine that it reaches the helper of `w`, on a new connection or after it was away:
+    /// the answers it has not confirmed are sent to it now.
+    fn sayListening(self: *HelperDriver, w: *const Watched) void {
+        const sink = self.sink orelse return;
+        sink.observe(.{ .helper_listening = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation } }) catch |err| switch (err) {
+            error.Full => self.dropEvent(),
         };
-        sys.setNonBlocking(fd) catch {
-            sys.close(fd);
-            return null;
-        };
-        return fd;
     }
 
     fn readWatched(self: *HelperDriver, w: *Watched) void {
@@ -2907,6 +3615,14 @@ pub const HelperDriver = struct {
             var used: control_json.Used = .{};
             defer used.wipe(&self.scratch);
             if (control_json.parseTracked(control.Reply, buf[0..nl], &self.scratch, &used)) |r| {
+                switch (r) {
+                    // What it was asked last is answered: it is there.
+                    .ok, .err, .status, .preview_opened => {
+                        w.unanswered -|= 1;
+                        if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
+                    },
+                    .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
+                }
                 self.deliverUnasked(w.computer, w, r);
             } else |err| switch (err) {
                 error.Invalid => self.dropEvent(),
@@ -2925,6 +3641,13 @@ pub const HelperDriver = struct {
         w.line_buf = null;
         w.len = 0;
         w.next_life_ns = 0;
+        w.unanswered = 0;
+    }
+
+    /// Lets go of the claim under way of a helper no longer watched.
+    fn dropClaim(w: *Watched) void {
+        if (w.claim) |fd| sys.close(fd);
+        w.claim = null;
     }
 
     /// A watched helper's lock is free: its exit reaches the sink, and its place is let go.
@@ -2933,12 +3656,15 @@ pub const HelperDriver = struct {
             // An exit always has its place.
             error.Full => self.dropEvent(),
         };
+        self.trust(w.computer);
         self.releaseWatched(w);
     }
 
     fn releaseWatched(self: *HelperDriver, w: *Watched) void {
         self.closeWatched(w);
+        dropClaim(w);
         if (w.lifeline) |fd| sys.close(fd);
+        if (w.process) |*held| held.close();
         if (w.pid) |p| reapQuietly(p);
         w.* = .{};
     }
@@ -3141,7 +3867,7 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
             .fingerprint = control.keyOf(e.fingerprint) orelse return null,
             .how = std.meta.stringToEnum(core.input.HoldEnd, e.how) orelse return null,
         } },
-        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault, .listeners => return null,
+        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault, .listeners, .preview_opened => return null,
     }
 }
 
@@ -3350,6 +4076,7 @@ const Argv = struct {
 test {
     _ = @import("helper_test.zig");
     _ = @import("import/import.zig");
+    _ = peer;
 }
 
 test "a stop asked of a stale computer's helper starts again when another helper is watched" {
@@ -3366,6 +4093,11 @@ test "a stop asked of a stale computer's helper starts again when another helper
     self.watch(7, 2, null, null);
     try std.testing.expectEqual(@as(?u64, null), self.stale[0].stop_asked_ns);
     try std.testing.expect(self.stale[0].used);
+    // The earlier helper's process is not the later one's: a kill of this one never goes to it.
+    self.watchedOf(7).?.pid = std.math.maxInt(c.pid_t);
+    self.watch(7, 3, null, null);
+    try std.testing.expectEqual(@as(?c.pid_t, null), self.watchedOf(7).?.pid);
+    self.watched = @splat(.{});
 }
 
 test "a held request reaches the engine with the rule that holds it and the tool, which an ask line shows" {

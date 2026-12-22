@@ -845,3 +845,71 @@ test "the runner hands its build computer to the real delivery: the helper is st
     child.killAndWait();
     try testing.expectEqual(@as(usize, 0), try setup.folders());
 }
+
+test "the folder and disk of a build whose process was killed are removed by the next build, and those of a build under way are not" {
+    if (!spawns_helpers) return;
+    var setup = try Setup.init(helper_hangs);
+    defer setup.deinit();
+    var delivered: Delivered = .{ .data_dir = setup.dataDir() };
+    const cfg: helper_build.Config = .{ .build_data_dir = setup.dataDir(), .helper_bin = setup.helper(), .deliver = delivered.deliver() };
+    // A build under way, as another `ravine`'s.
+    var other: helper_build.HelperBuildRunner = .{ .cfg = cfg };
+    const other_launch = setup.launch(&build_hosts);
+    const under_way = try other.runner().spawn(&other_launch);
+    defer under_way.killAndWait();
+    // What a killed one left, one whose helper runs on without it, and two an earlier version
+    // left with nothing to say whose they are: one two days ago, and one it may still work in,
+    // whose disk is written now.
+    var bufs: [5]sys.PathBuf = undefined;
+    const left = try sys.pathZ(&bufs[0], "{s}/computers/c-00000000000000aa", .{setup.dataDir()});
+    const runs_on = try sys.pathZ(&bufs[1], "{s}/computers/c-00000000000000bb", .{setup.dataDir()});
+    const old = try sys.pathZ(&bufs[3], "{s}/computers/c-00000000000000cc", .{setup.dataDir()});
+    const recent = try sys.pathZ(&bufs[4], "{s}/computers/c-00000000000000dd", .{setup.dataDir()});
+    for ([_][:0]const u8{ left, runs_on, old, recent }) |dir| {
+        try sys.mkdirPrivate(dir);
+        var buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&buf, "{s}/disk.raw", .{dir});
+        try fixtures.writeFile(disk, "gigabytes");
+        if (dir.ptr == left.ptr or dir.ptr == runs_on.ptr) {
+            var owner_buf: sys.PathBuf = undefined;
+            try fixtures.writeFile(try sys.pathZ(&owner_buf, "{s}/owner", .{dir}), "");
+        }
+        if (dir.ptr == old.ptr) try fixtures.changedAgo(disk, 2 * std.time.s_per_day);
+        if (dir.ptr == old.ptr or dir.ptr == recent.ptr) try fixtures.changedAgo(dir, 2 * std.time.s_per_day);
+    }
+    // A folder of a name no build gives, though it says that its owner is gone.
+    var other_buf: sys.PathBuf = undefined;
+    const not_a_build = try sys.pathZ(&other_buf, "{s}/computers/c-00000000000000aa-mine", .{setup.dataDir()});
+    try sys.mkdirPrivate(not_a_build);
+    {
+        var buf: sys.PathBuf = undefined;
+        try fixtures.writeFile(try sys.pathZ(&buf, "{s}/owner", .{not_a_build}), "");
+    }
+    // A link of such a name, to a folder that is not a build's.
+    var link_buf: sys.PathBuf = undefined;
+    var target_buf: sys.PathBuf = undefined;
+    var file_buf: sys.PathBuf = undefined;
+    const target = try sys.pathZ(&target_buf, "{s}/elsewhere", .{setup.dataDir()});
+    try sys.mkdirPrivate(target);
+    for ([_][]const u8{ "owner", "precious" }) |name| try fixtures.writeFile(try sys.pathZ(&file_buf, "{s}/{s}", .{ target, name }), "");
+    const link = try sys.pathZ(&link_buf, "{s}/computers/c-00000000000000ee", .{setup.dataDir()});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, link.ptr));
+    defer _ = std.c.unlink(link.ptr);
+    var held = (try helper_daemon.lock.tryTake(try sys.pathZ(&bufs[2], "{s}/{s}", .{ runs_on, helper_daemon.lock.file_name }))).?;
+    defer held.release();
+
+    var mine: helper_build.HelperBuildRunner = .{ .cfg = cfg };
+    try fixtures.writeFile(setup.disk(), "a disk");
+    const launch = setup.launch(&build_hosts);
+    const child = try mine.runner().spawn(&launch);
+    try testing.expect(!fixtures.exists(left));
+    try testing.expect(fixtures.exists(runs_on));
+    try testing.expect(!fixtures.exists(old));
+    try testing.expect(fixtures.exists(recent));
+    try testing.expect(fixtures.exists(not_a_build));
+    try testing.expect(fixtures.exists(try sys.pathZ(&file_buf, "{s}/precious", .{target})));
+    try testing.expectEqual(@as(usize, 6), try setup.folders());
+    try testing.expectEqual(builder.ChildStatus.running, under_way.poll());
+    child.killAndWait();
+    try testing.expectEqual(@as(usize, 5), try setup.folders());
+}

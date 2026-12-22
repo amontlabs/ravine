@@ -126,7 +126,8 @@ pub const Rule = struct {
     action: Action,
     /// Lowercase, without its last dot. Empty for a service rule, which names no host.
     host: []const u8,
-    /// When set, the request's method, exactly (`GET`, `POST`).
+    /// When set, the request's method (`GET`, `POST`): exactly for an allow, whatever its case
+    /// for a hold or a deny.
     method: ?[]const u8 = null,
     /// When set, the path the request's path is, or is under (`prefixMatch`).
     path_prefix: ?[]const u8 = null,
@@ -375,7 +376,10 @@ fn narrowMatchOf(r: *const Rule, f: *const Known) Match {
     var out: Match = .yes;
     if (r.method) |m| {
         if (f.method) |fm| {
-            if (!std.mem.eql(u8, m, fm)) return .no;
+            // Methods differ by case, but server frameworks read one in capitals whatever its
+            // case: `delete` may be a `DELETE`.
+            if (!std.ascii.eqlIgnoreCase(m, fm)) return .no;
+            if (!std.mem.eql(u8, m, fm)) out = .maybe;
         } else out = .maybe;
     }
     if (r.path_prefix) |p| {
@@ -1060,6 +1064,24 @@ test "on a connection Ravine does not read, a narrow refusal may match and a nar
     // Not known not to be /admin: denied.
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "y.com" }).denies());
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "y.com", .method = "GET", .path = "/ok" }).allows());
+}
+
+test "a method written in another case is refused or held as the method, and allowed as itself alone" {
+    const list = [_][]const u8{"x.com"};
+    const sent: Facts = .{ .host = "x.com", .method = "delete", .path = "/users/42" };
+    for ([_]Action{ .deny, .hold }) |a| {
+        const rules = [_]Rule{.{ .id = "m", .action = a, .host = "x.com", .method = "DELETE" }};
+        try testing.expectEqual(a, decide(.limited, &list, false, &rules, sent).action.?);
+        try testing.expectEqual(a, decide(.open, &.{}, false, &rules, sent).action.?);
+        const svc = [_]Rule{
+            .{ .id = "all", .action = .allow, .host = "", .service = 11434 },
+            .{ .id = "m", .action = a, .host = "", .service = 11434, .method = "DELETE", .path_prefix = "/users" },
+        };
+        try testing.expectEqual(a, decideService(&svc, 11434, .{ .method = "Delete", .path = "/users/42" }).action);
+        try testing.expectEqual(Action.allow, decideService(&svc, 11434, .{ .method = "GET", .path = "/users/42" }).action);
+    }
+    const allow = [_]Rule{.{ .id = "m", .action = .allow, .host = "x.com", .method = "DELETE" }};
+    try testing.expect(decide(.limited, &.{}, false, &allow, sent).denies());
 }
 
 test "a request that asks the server to take another method or path is matched as one whose method or path is not known" {

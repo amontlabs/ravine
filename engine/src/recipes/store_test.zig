@@ -494,3 +494,98 @@ test "a kept disk is published only with the file that says what it was built fr
     try testing.expectError(error.NameTooLong, store.Meta.init(key, pin, fixtures.repeat("b", store.base_id_max + 1), 1));
     try sim.expectNoLeaks();
 }
+
+/// The machine as another writer changes it in the middle of a call: `then` runs once, whole,
+/// right before the first opening of a file whose path ends with `at`.
+const Meanwhile = struct {
+    var inner: *const sys.Sys = undefined;
+    var vtable: sys.Sys.VTable = undefined;
+    var at: []const u8 = "";
+    var then: ?*const fn (*const store.Registry) anyerror!void = null;
+
+    fn over(s: *const sys.Sys, path_end: []const u8, run: *const fn (*const store.Registry) anyerror!void) sys.Sys {
+        inner = s;
+        vtable = s.vtable.*;
+        vtable.open = open;
+        at = path_end;
+        then = run;
+        return .{ .ctx = s.ctx, .vtable = &vtable };
+    }
+
+    fn open(_: *anyopaque, path: [:0]const u8, mode: sys.OpenMode) sys.OpenError!sys.Fd {
+        if (then) |run| if (std.mem.endsWith(u8, path, at)) {
+            then = null;
+            run(&.{ .s = inner, .data_dir = data_dir }) catch return error.OpenFailed;
+        };
+        return inner.open(path, mode);
+    }
+};
+
+test "a recipe read while another takes its place is one of the two, whole" {
+    var sim = newSim(1);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", v1, r1, &diag);
+    const Replaced = struct {
+        fn run(r: *const store.Registry) anyerror!void {
+            var d: toml.Diagnostic = .{};
+            _ = try r.register(gpa, "dev", v2, r2, &d);
+        }
+        fn removed(r: *const store.Registry) anyerror!void {
+            try r.remove(gpa, "dev");
+        }
+    };
+    const between = Meanwhile.over(&s, "/dev/lock.json", Replaced.run);
+    const reading: store.Registry = .{ .s = &between, .data_dir = data_dir };
+    var loaded = try reading.load(gpa, "dev");
+    defer loaded.deinit(gpa);
+    try testing.expectEqualStrings(v2, loaded.source);
+    try testing.expectEqualStrings(&(try hashOf(v2)), &loaded.content_hash);
+    // Removed in between: it is not there, and it is not damaged.
+    const gone = Meanwhile.over(&s, "/dev/lock.json", Replaced.removed);
+    try testing.expectError(error.NotFound, (store.Registry{ .s = &gone, .data_dir = data_dir }).load(gpa, "dev"));
+}
+
+test "a recipe removed by two at once is not there for the second" {
+    var sim = newSim(1);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", v1, r1, &diag);
+    const Other = struct {
+        fn run(r: *const store.Registry) anyerror!void {
+            try r.remove(gpa, "dev");
+        }
+    };
+    const between = Meanwhile.over(&s, "/definitions/.lock", Other.run);
+    try testing.expectError(error.NotFound, (store.Registry{ .s = &between, .data_dir = data_dir }).remove(gpa, "dev"));
+}
+
+test "what a lock cannot hold is refused when it is registered, never found damaged after" {
+    // The most packages, each with as much to lock as one may have.
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    try src.writer.writeAll(fixtures.bare ++ "[packages]\n");
+    const url = "https://example.com/" ++ fixtures.repeat("a", 200);
+    const downloads: [nix.pkg_downloads_max][]const u8 = @splat(url);
+    const unfree: [nix.pkg_unfree_names_max][]const u8 = @splat(fixtures.repeat("u", 128));
+    var names: [toml.limits.packages_max][4]u8 = undefined;
+    var pkgs: [toml.limits.packages_max]nix.ResolvedPackage = undefined;
+    for (&names, &pkgs, 0..) |*name, *pkg, i| {
+        _ = try std.fmt.bufPrint(name, "p{d:0>3}", .{i});
+        try src.writer.print("{s} = \"latest\"\n", .{name});
+        const arch: nix.NixpkgsArch = .{ .prebuilt = false, .downloads = &downloads };
+        pkg.* = .{ .name = name, .version = "1.0", .kind = .{ .nixpkgs = .{ .unfree = true, .unfree_names = &unfree, .arm64 = arch, .x86_64 = arch } } };
+    }
+    const resolved: nix.Resolved = .{ .nixpkgs = &.{fixtures.commit_a}, .packages = &pkgs };
+    var sim = newSim(1);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    try testing.expectError(error.BadLock, registry.register(gpa, "big", src.written(), &resolved, &diag));
+    try testing.expectError(error.NotFound, registry.load(gpa, "big"));
+}
