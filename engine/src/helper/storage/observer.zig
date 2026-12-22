@@ -80,7 +80,8 @@ pub const Limits = struct {
 };
 
 pub const GapReason = enum {
-    /// The journal's superblock or the journal inode cannot be read: nothing is followed.
+    /// The journal's superblock or the journal inode cannot be read, or nothing of the filesystem:
+    /// nothing is followed.
     journal,
     /// A transaction the reader refuses (a checksum, a block type, a count), or one whose blocks
     /// never all came.
@@ -679,7 +680,7 @@ pub const Observer = struct {
     /// Starts on the filesystem as `reader` reads it. `reader` reads the disk as the writes left
     /// it: a block written in place reads back as written, which is what lets a committed copy go
     /// once the checkpoint wrote it. A journal it cannot read is a gap, and the observer then
-    /// says only gaps and in-place data.
+    /// says only gaps and in-place data. One that does not start has said nothing.
     pub fn init(gpa: std.mem.Allocator, reader: ext4.Reader, sink: Sink, dev: u32, limits: Limits) Error!Observer {
         var b0: Block = undefined;
         try reader.get(0, &b0);
@@ -715,9 +716,10 @@ pub const Observer = struct {
         self.recovers = self.needsRecovery(&b0);
         try self.allocTables(limits);
         try self.layout();
+        var followed = true;
         self.openJournal() catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => self.gap(.{ .reason = .journal }),
+            else => followed = false,
         };
         self.logged = try Table(u32, Logged).init(gpa, limits.logged orelse loggedRoom(self.jslot.len));
         const room = @max(self.jslot.len, limits.journal_blocks);
@@ -731,6 +733,7 @@ pub const Observer = struct {
             self.following = if (sup.start == 0) .whole else .{ .found = .{ .at = self.tail } };
         }
         self.learnRoot();
+        if (!followed) self.gap(.{ .reason = .journal });
         return self;
     }
 
@@ -5773,6 +5776,33 @@ test "a log followed again from where the last commit ended is known, as it hold
         try testing.expectEqual(@as(usize, 0), r.rec.gaps());
         try testing.expectEqual(@as(usize, 1), r.facts(.create));
     }
+}
+
+test "an observer that does not start says nothing: whoever starts it says that the disk is not read" {
+    const gpa = testing.allocator;
+    const disk = try gpa.alloc(u8, 64 * block_size);
+    defer gpa.free(disk);
+    try image.format(disk, true);
+    // A journal nobody can read, which is said by an observer that starts.
+    @memset(disk[image.journal_block * block_size ..][0..block_size], 0);
+    var mr: MemReader = .{ .img = disk };
+    var rec: Recorder = .{ .gpa = gpa };
+    defer rec.events.deinit(gpa);
+    var failed: usize = 0;
+    while (true) : (failed += 1) {
+        rec.events.clearRetainingCapacity();
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = failed });
+        var obs = Observer.init(failing.allocator(), mr.reader(), rec.sink(), 7, .{}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), rec.events.items.len);
+            continue;
+        };
+        obs.deinit();
+        break;
+    }
+    try testing.expect(failed > 0);
+    try testing.expectEqual(@as(usize, 1), rec.gaps());
+    try testing.expectEqual(GapReason.journal, rec.events.items[0].gap.reason);
 }
 
 test "a journal superblock that moves the next sequence of a fresh log is a gap" {

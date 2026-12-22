@@ -519,7 +519,8 @@ pub const Runner = struct {
             l.mutex.unlock();
         }
         r.bridge_ready = true;
-        // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
+        // The observer reads ext4's journal. A disk it cannot start on, or no memory to, leaves the file
+        // facts out: one gap says it for the whole run.
         const obs = try r.gpa.create(observer.Observer);
         // The key of the names' tables is drawn here: a guest that knew it could make them slow.
         var key: [8]u8 = undefined;
@@ -528,8 +529,10 @@ pub const Runner = struct {
         if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
             obs.* = o;
             r.obs = obs;
-        } else |err| switch (err) {
-            else => r.gpa.destroy(obs),
+        } else |err| {
+            r.gpa.destroy(obs);
+            r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
+            onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
         r.hook_ready = true;

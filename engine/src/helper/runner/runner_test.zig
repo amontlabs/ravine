@@ -2908,6 +2908,37 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     try run.stop();
 }
 
+/// A run that reads none of its disk says so once, in the disk tap's first line.
+fn expectDiskUnread(run: *Running) !void {
+    try testing.expect(run.r.obs == null);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const tap = link.snapshot(.disk_tap);
+    try testing.expectEqual(@as(u64, 2), tap.next_n);
+    try testing.expect(std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null);
+    try testing.expectEqual(@as(u64, 1), run.r.bridge.stats.disk_gaps);
+    // The matcher takes no report of a file for one that the disk bore out or not.
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expect(m.counts.diskGapUpTo(run.r.bridge.count, 1));
+}
+
+fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var pb: sys.PathBuf = undefined;
+    {
+        // A guest's root wiped the superblock before the last power-off.
+        const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
+        defer sys.close(fd);
+        const nothing: [storage.ext4.block_size]u8 = @splat(0);
+        try sys.pwriteAll(fd, &nothing, 0);
+    }
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try expectDiskUnread(&run);
+    try run.stop();
+}
+
 test "managed helper scenarios run concurrently across isolated fake machines" {
     const CaseFn = *const fn (usize) anyerror!void;
     const cases = [_]CaseFn{
@@ -2938,6 +2969,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseAttachTimedOutDetach,
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
+        caseDiskNobodyCanReadIsOneGap,
         caseResumeAfterFault,
         caseResumeRefusedAfterFault,
         caseResumeLateAfterFault,
