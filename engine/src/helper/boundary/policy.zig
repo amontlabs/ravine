@@ -194,10 +194,8 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             const read = p.isRead(ask.host);
             const v = verdictOf(p, .{ .host = ask.host }, read);
             const action = v.action orelse return .{ .refuse = refusalOf(v) };
-            const unlisted = switch (v.by) {
-                .ask_unlisted => true,
-                .rule, .list, .open, .closed, .none => false,
-            };
+            // A rule that holds the host is named over the ask, and puts it on no list.
+            const unlisted = !rules.listed(p.allow, p.rules, ask.host);
             switch (action) {
                 .deny => return .{ .refuse = refusalOf(v) },
                 .allow, .hold => {},
@@ -1038,6 +1036,21 @@ test "a held connection your yes let go is cut when reading is turned on or off 
         try testing.expect(e.isCut());
         try testing.expect(!reg.check(&e));
     };
+}
+
+test "a read host not on the list is held as a whole when the computer asks, whatever rule holds its requests" {
+    // Taken for a host to read at once, it would be looked up and reached before your yes.
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"allow":["listed.example"],"read":["new.example","listed.example"],"roots":"r","rules":[
+        \\ {"id":"h","action":"hold","host":"new.example"},
+        \\ {"id":"l","action":"hold","host":"listed.example"}]}
+    );
+    defer p.deinit();
+    var text: RuleText = undefined;
+    try testing.expectEqual(Lookup.placeholder, lookupAndRule(&p, "new.example", &text).how);
+    try testing.expect(decide(&p, .{ .host = "new.example" }).same(.{ .hold = .read }));
+    // On the list, its requests are held one by one.
+    try testing.expect(decide(&p, .{ .host = "listed.example" }).same(.read));
 }
 
 test "an open computer passes addresses and reads its read hosts; a closed one refuses all" {
