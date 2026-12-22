@@ -48,6 +48,8 @@ const State = state_mod.State;
 pub const state_format_version: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12 };
 /// The format of a slot of the log this build writes, and the ones it reads.
+/// Version 8 has the layout of version 7: a fork of an open computer starts limited, and in a slot
+/// before it starts open, as its source (`forksOf`).
 /// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
 /// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
@@ -58,8 +60,8 @@ pub const state_formats_read = [_]u16{ 11, 12 };
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 7;
-pub const slot_formats_read = [_]u16{ 6, 7 };
+pub const slot_format_version: u16 = 8;
+pub const slot_formats_read = [_]u16{ 6, 7, 8 };
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -561,7 +563,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
         var outputs: core.Outputs = undefined;
-        try core.apply(out, &in, &outputs);
+        try core.applyLogged(forksOf(slot.format_version), out, &in, &outputs);
         // A slot holds only an input that changed the state; one that changes nothing now is not
         // the input that was written.
         if (!outputs.changed or out.last_input != slot.input) return error.LogDamaged;
@@ -570,6 +572,13 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
     for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
+}
+
+/// The mode a fork in a slot of `format` starts in. Formats 6 and 7 are read as the log of an
+/// engine whose fork of an open computer is open. The slots after it rest on that: whether a
+/// change of the fork's mode narrows or widens decides its events, and what is refused meanwhile.
+fn forksOf(format: u16) core.ForkMode {
+    return if (format < 8) .as_source else .never_open;
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot

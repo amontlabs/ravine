@@ -64,8 +64,18 @@ pub fn apply(state: *State, in: *const Input, out: *Outputs) Error!void {
 }
 
 pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *Outputs) Error!void {
+    return applyAs(p, .never_open, state, in, out);
+}
+
+/// Carries out an input of the log as the engine that wrote it did (`codec.replay`): the inputs
+/// after it in the log, and the record, follow from what that engine made of it.
+pub fn applyLogged(forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
+    return applyAs(.none, forks, state, in, out);
+}
+
+fn applyAs(comptime p: Planted, forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
     comptime if (@typeInfo(Outputs).@"struct".field_names.len != 5) {
-        @compileError("update applyPlanted header reset for Outputs fields");
+        @compileError("update applyAs header reset for Outputs fields");
     };
     out.changed = false;
     out.events = null;
@@ -76,6 +86,7 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
         .state = state,
         .out = out,
         .input_seq = try count(state.last_input),
+        .forks = forks,
     };
     const realises = switch (in.body) {
         .register => |r| blk: {
@@ -158,6 +169,8 @@ const Ctx = struct {
     state: *State,
     out: *Outputs,
     input_seq: u64,
+    /// The mode a fork made by this input starts in.
+    forks: ForkMode,
     /// While an operation's end is carried out: whether the helper of the computer it held
     /// exited meanwhile.
     exited: bool = false,
@@ -2270,13 +2283,24 @@ comptime {
     }
 }
 
-/// The network mode a fork of a computer in `source` mode starts in. The rules that deny or hold
-/// what an open computer reaches stay with it, so an open fork would reach what its source does
-/// not: it starts limited, with no host, and reaches nothing until you allow it. A closed
-/// computer's fork is closed.
-fn forkNetworkMode(source: api.NetworkMode) api.NetworkMode {
+/// The network mode a fork starts in, given its source's.
+pub const ForkMode = enum {
+    /// Every fork made now. The rules that deny or hold what an open computer reaches stay with
+    /// it, so an open fork would reach what its source does not: it starts limited, with no host,
+    /// and reaches nothing until you allow it. A closed computer's fork is closed.
+    never_open,
+    /// The source's own mode: a fork in a slot of the log before format 8
+    /// (`codec.slot_format_version`).
+    as_source,
+};
+
+fn forkNetworkMode(forks: ForkMode, source: api.NetworkMode) api.NetworkMode {
     return switch (source) {
-        .open, .limited => .limited,
+        .open => switch (forks) {
+            .never_open => .limited,
+            .as_source => .open,
+        },
+        .limited => .limited,
         .closed => .closed,
     };
 }
@@ -2332,7 +2356,7 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
         .id = id,
         .name = a.name,
         .state = .setting_up,
-        .network_mode = forkNetworkMode(state.computers.items[i].network_mode),
+        .network_mode = forkNetworkMode(ctx.forks, state.computers.items[i].network_mode),
         .parent_computer = a.computer,
         .parent_checkpoint = a.checkpoint,
     });

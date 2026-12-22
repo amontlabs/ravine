@@ -1011,16 +1011,16 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 8, with its checksum made: refused by name, never dropped as a tail.
+    // Format 9, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 8, .little);
+    std.mem.writeInt(u16, newer[32..34], 9, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 8 without its checksum: damage.
+    // Format 9 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 8, .little);
+    std.mem.writeInt(u16, newer[32..34], 9, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
     // Formats 1 to 5, the layouts before v6: refused by name, never read as damage.
     for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
@@ -1030,14 +1030,14 @@ test "a slot or a state of another format is refused by name, and damage is neve
         try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
     }
-    // Format 6 is accepted and replays cleanly (migrated == true) for v6-compatible inputs.
-    {
-        var v6_slot = log.slots[0];
-        std.mem.writeInt(u16, v6_slot[32..34], 6, .little);
-        codec.resealSlot(v6_slot[0..slot.len]);
-        const decoded_slot = try codec.decodeSlot(v6_slot[0..slot.len], &body);
-        try testing.expectEqual(@as(u16, 6), decoded_slot.format_version);
-        const rep = try codec.replay(.none, back, saved, &.{v6_slot[0..slot.len]});
+    // Formats 6 and 7 are accepted and replay cleanly (migrated == true), for inputs they hold.
+    for ([_]u16{ 6, 7 }) |older| {
+        var old_slot = log.slots[0];
+        std.mem.writeInt(u16, old_slot[32..34], older, .little);
+        codec.resealSlot(old_slot[0..slot.len]);
+        const decoded_slot = try codec.decodeSlot(old_slot[0..slot.len], &body);
+        try testing.expectEqual(older, decoded_slot.format_version);
+        const rep = try codec.replay(.none, back, saved, &.{old_slot[0..slot.len]});
         try testing.expect(rep.migrated);
         try testing.expectEqual(@as(usize, 1), rep.applied);
     }
@@ -1054,9 +1054,9 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 12, and a slot as format 7: each has its own version.
+    // A state is saved as format 12, and a slot as format 8: each has its own version.
     try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, log.slots[0][32..34], .little));
     // Format 13, without and then with its checksum made.
     std.mem.writeInt(u16, state_copy[8..10], 13, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1091,6 +1091,64 @@ test "a slot or a state of another format is refused by name, and damage is neve
     state_copy[12] = 0;
     state_copy[200] ^= 1;
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
+}
+
+test "a fork in the log starts in the mode the engine that wrote its slot gave it" {
+    const Case = struct { source: api.NetworkMode, format: u16, fork: api.NetworkMode };
+    const cases = [_]Case{
+        .{ .source = .open, .format = 6, .fork = .open },
+        .{ .source = .open, .format = 7, .fork = .open },
+        .{ .source = .open, .format = 8, .fork = .limited },
+        .{ .source = .limited, .format = 7, .fork = .limited },
+        .{ .source = .limited, .format = 8, .fork = .limited },
+        .{ .source = .closed, .format = 7, .fork = .closed },
+        .{ .source = .closed, .format = 8, .fork = .closed },
+    };
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    for (cases) |case| {
+        errdefer std.debug.print("a fork of a computer {t}, in a slot of format {d}\n", .{ case.source, case.format });
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        const calls = [_]api.MutationCall{
+            .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = case.source } } },
+            .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } },
+        };
+        for (calls, m.next..) |c, n| {
+            _ = try acceptedOf(try h.call(m.session, n, c));
+            try h.driverOk();
+        }
+        const saved = try codec.encodeState(h.state, 1, saved_buf);
+
+        const request: api.Request = .{ .history = h.state.history, .call = .{ .checkpoints = .{ .fork = .{
+            .computer = m.base,
+            .checkpoint = ids.make(ids.CheckpointId, 1),
+            .name = try api.ComputerName.init("fork"),
+        } } } };
+        const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
+        const head = header(.request, ids.raw(m.session), m.next + calls.len, body);
+        const scratch = try testing.allocator.create(api.Request);
+        defer testing.allocator.destroy(scratch);
+        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch, 0);
+        var log: Log = .{};
+        try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = head, .sealed = sealed.body } });
+        std.mem.writeInt(u16, log.used[0][32..34], case.format, .little);
+        codec.resealSlot(log.used[0]);
+
+        const r = try codec.replay(.none, back, saved, log.view());
+        try testing.expectEqual(@as(usize, 1), r.applied);
+        try testing.expectEqual(case.format < 8, r.migrated);
+        try back.check();
+        const fork = back.computers.constSlice()[back.computers.len - 1];
+        try testing.expectEqual(m.base, fork.parent_computer.?);
+        try testing.expectEqual(case.fork, fork.network_mode);
+        // The event that tells a client of the fork names the same mode.
+        const added = back.ring.get(h.out.events.?.first).?.event.computer_added;
+        try testing.expectEqual(case.fork, added.network_mode);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

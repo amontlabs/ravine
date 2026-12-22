@@ -647,6 +647,9 @@ const Caller = struct {
     session: u64 = 0,
     number: u64 = 1,
     answered: ?Answer = null,
+    /// Whether a fork starts in its source's network mode, as in an engine that writes format 7
+    /// of a slot (`forkAsItsSource`).
+    forks_as_source: bool = false,
     body: [api.body_size_max]u8 = undefined,
 
     fn open(c: *Caller) !void {
@@ -658,6 +661,7 @@ const Caller = struct {
         c.session = 0;
         c.number = 1;
         c.answered = null;
+        c.forks_as_source = false;
         c.sim = .init(testing.allocator, .{});
         c.ops = c.sim.ops();
         c.kc = .init(testing.allocator);
@@ -679,7 +683,9 @@ const Caller = struct {
 
     const Sink = struct {
         c: *Caller,
-        pub fn applied(_: Sink, _: *const core.State) void {}
+        pub fn applied(s: Sink, _: *const core.State) void {
+            if (s.c.forks_as_source) forkAsItsSource(&s.c.rt);
+        }
         pub fn answer(s: Sink, a: Answer) void {
             s.c.answered = a;
         }
@@ -1501,4 +1507,112 @@ test "an operation that ends while a checkpoint is being taken leaves the checkp
     // The host's operation ends first.
     try c.drive();
     try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+}
+
+/// When the last input made a fork, gives it its source's network mode, in its row and in its
+/// `computer_added` event: what an engine that writes format 7 of a slot made. Run between the
+/// core and the log, so that the log, the record and every later input are that engine's too.
+fn forkAsItsSource(rt: *Runtime) void {
+    const st = rt.state();
+    const events = rt.outputs.events orelse return;
+    const made = &st.ring.slots[@intCast(events.first % core.events.capacity)];
+    switch (made.event) {
+        .computer_added => |*added| {
+            const source = added.parent_computer orelse return;
+            for (st.computers.constSlice()) |*row| {
+                if (row.id == source) added.network_mode = row.network_mode;
+            }
+            for (st.computers.slice()) |*row| {
+                if (row.id == added.computer) row.network_mode = added.network_mode;
+            }
+        },
+        else => {},
+    }
+}
+
+/// Gives every slot of the log `format`, its checksum made again. Formats 7 and 8 hold the same
+/// bytes otherwise.
+fn stampLog(c: *Caller, format: u16) !void {
+    const log = try testing.allocator.dupe(u8, c.sim.contents("/data/engine/log").?);
+    defer testing.allocator.free(log);
+    var at: usize = 0;
+    while (at < log.len) : (at += core.limits.log_slot_size) {
+        const size = std.mem.readInt(u32, log[at + 36 ..][0..4], .little);
+        std.mem.writeInt(u16, log[at + 32 ..][0..2], format, .little);
+        core.codec.resealSlot(log[at..][0..size]);
+    }
+    c.sim.writeDurable("/data/engine/log", log);
+}
+
+test "a log of format 7 replays a fork of an open computer as it was made, and its record is caught up" {
+    // What follows the fork, and depends on the mode the fork starts in.
+    const After = enum {
+        /// The fork is limited: a narrowing, told at once.
+        narrowed,
+        /// The same while a host is being allowed, which only a narrowing does not wait for.
+        narrowed_during_a_widening,
+        /// The same, and the driver answers both.
+        narrowed_and_answered,
+    };
+    for (std.enums.values(After)) |after| {
+        errdefer std.debug.print("{t}\n", .{after});
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        var opened = true;
+        defer if (opened) c.close() else {
+            c.sim.deinit();
+            c.kc.deinit();
+        };
+        // The saved state: an open computer with a checkpoint.
+        const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .open } } })).computer.computer;
+        try c.drive();
+        _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        try c.drive();
+        try c.rt.store.saveNow();
+        const checkpoint = callerRow(c, main).last_checkpoint.?;
+
+        // The log and the record of an engine that writes format 7.
+        c.forks_as_source = true;
+        const fork = (try c.accepted(.{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("fork") } } })).computer.computer;
+        try testing.expectEqual(api.NetworkMode.open, callerRow(c, fork).network_mode);
+        try c.drive();
+        switch (after) {
+            .narrowed => {},
+            .narrowed_during_a_widening, .narrowed_and_answered => _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = fork, .host = try api.Host.init("pypi.org") } } }),
+        }
+        _ = try c.accepted(.{ .network = .{ .set_mode = .{ .computer = fork, .mode = .limited } } });
+        switch (after) {
+            .narrowed, .narrowed_during_a_widening => {},
+            .narrowed_and_answered => try c.drive(),
+        }
+        const digest = api.digest(core.State, c.rt.state());
+        const last_event = c.rt.state().ring.last;
+        const written = c.rt.store.slots;
+        try testing.expectEqual(last_event, c.rt.recording.engine_scope.last_engine_event);
+
+        // It stops before its next save, and this engine starts on what it left.
+        c.sim.crash();
+        c.rt.close(.crash);
+        opened = false;
+        c.sim.restart();
+        try stampLog(c, 7);
+        c.forks_as_source = false;
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+        opened = true;
+        try testing.expectEqual(written, c.rt.store.replayed);
+        try testing.expect(c.rt.store.migrated);
+        try testing.expectEqualSlices(u8, &digest, &api.digest(core.State, c.rt.state()));
+        try testing.expectEqual(last_event, c.rt.recording.engine_scope.last_engine_event);
+        try testing.expectEqual(recorder.Outcome.intact, (try c.rt.recording.engine_scope.verify()).outcome);
+        try testing.expectEqual(@as(usize, 1), try countLines(c, fork, "\"kind\":\"network_mode\""));
+
+        // A fork made from here on is never open, and its slot, of this engine's format, replays so.
+        const later = (try c.accepted(.{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("later") } } })).computer.computer;
+        try testing.expectEqual(api.NetworkMode.limited, callerRow(c, later).network_mode);
+        try restartAfterCrash(c);
+        try testing.expect(!c.rt.store.migrated);
+        try testing.expectEqual(@as(usize, 1), c.rt.store.replayed);
+        try testing.expectEqual(api.NetworkMode.limited, callerRow(c, later).network_mode);
+    }
 }
