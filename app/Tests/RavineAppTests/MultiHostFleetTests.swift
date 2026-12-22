@@ -1579,6 +1579,65 @@ final class FleetHarness {
         }
     }
 
+    /// A fleet of one server whose checks answer `checks` in turn, the last one again and again, and
+    /// whose connections fail with `unsupported` until an install.
+    private func updating(
+        _ checks: [ServerCheckResult?], unsupported: Bool = false,
+        _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
+    ) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux"), nowNs: 1)
+        let engine = FakeEngine()
+        let count = Mutex((checks: 0, installs: 0))
+        let fleet = FleetStore(
+            local: FleetHarness.store(of: FakeEngine()), registry: registry,
+            transportFactory: { entry in
+                FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
+                    if unsupported, count.withLock({ $0.installs == 0 }) {
+                        throw .failed(.versionUnsupported, message: "version_unsupported")
+                    }
+                    return try engine.connect()
+                }
+            },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
+            serverChecker: { _, _, _ throws(RavineError) in
+                let n = count.withLock { c in
+                    c.checks += 1
+                    return c.checks
+                }
+                guard let check = checks[min(n, checks.count) - 1] else { throw .failed(.engineUnreachable, message: "") }
+                return check
+            },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in
+                count.withLock { $0.installs += 1 }
+                return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        try await withFleet(fleet) {
+            try await body(fleet, engine, { count.withLock { $0.checks } }, { count.withLock { $0.installs } })
+        }
+    }
+
+    /// A server that could not be asked for its version as it connected is asked at its next
+    /// connection, and updated then.
+    @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])
+    func aVersionCheckThatDidNotReachTheServerIsMadeAgain(first: ServerCheckResult?) async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        try await updating([first, older]) { fleet, engine, checks, installs in
+            try await waitUntil("the first check failed") { checks() == 1 && fleet.reachability(of: devbox) == .live }
+            engine.crash()
+            try await waitUntil("devbox offline") { !fleet.reachability(of: devbox).isLive }
+            engine.restart()
+            try await waitUntil("devbox updated") { installs() == 1 && fleet.reachability(of: devbox) == .live }
+            #expect(checks() == 2)
+        }
+    }
+
     @Test func disconnectReconnectAfterAutoUpdateDoesNotTriggerSecondAutoUpdateLoop() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-autolatch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

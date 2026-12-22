@@ -260,6 +260,8 @@ public final class FleetStore {
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
+    /// How many times each remote host was reached.
+    @ObservationIgnored private var timesReached: [String: UInt64] = [:]
     @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
@@ -633,6 +635,7 @@ public final class FleetStore {
         syncDirty.remove(name)
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
+        timesReached.removeValue(forKey: name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         probedNewerVersionHosts.remove(name)
         sshSyncErrors[host] = nil
@@ -731,6 +734,7 @@ public final class FleetStore {
                 }
             }
             if state.isLive, !wasLive, case .remote(let name) = host {
+                self.timesReached[name, default: 0] += 1
                 self.probedNewerVersionHosts.remove(name)
                 self.versionProbeTasks.removeValue(forKey: name)?.cancel()
                 if case .newer = self.serverUpdateState[host] {
@@ -1063,8 +1067,19 @@ public final class FleetStore {
         updateTasks[hostName] = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             defer { if !Task.isCancelled { self?.updateTasks.removeValue(forKey: hostName) } }
-            let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
-            guard !Task.isCancelled, let self, let check, self.remoteStores[hostName] != nil else { return }
+            var answer: ServerCheckResult?
+            var askedAt: UInt64?
+            repeat {
+                // Nothing was learned: the next connection asks again, or this one when it is new.
+                if askedAt != nil, askedAt == self?.timesReached[hostName] {
+                    self?.attemptedAutoUpdateVersions.removeValue(forKey: hostName)
+                    return
+                }
+                askedAt = self?.timesReached[hostName]
+                answer = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
+                guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil else { return }
+            } while answer == nil || answer?.outcome == .unreachable
+            guard let self, let check = answer else { return }
             if let installed = check.installedVersion { self.remoteVersions[host] = installed }
             if check.outcome == .olderInstalled, check.platform == .linux {
                 await self.performInPlaceUpdate(hostName: hostName, entry: hostEntry, fromVersion: check.installedVersion)
