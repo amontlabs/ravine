@@ -447,6 +447,12 @@ pub const Runner = struct {
         var dir_buf: sys.PathBuf = undefined;
         const folder = try sys.pathZ(&dir_buf, "{s}/{s}", .{ r.opts.data, roots_folder });
         try sys.mkdirPrivate(folder);
+        // One helper writes there at a time: a new file found under the lock is one a helper that was
+        // killed left before its rename. While another writes, this run has its list in memory.
+        const dir_fd = try sys.openDir(folder);
+        defer sys.close(dir_fd);
+        try sys.lockExclusive(dir_fd);
+        try sys.real.removeNewFiles(r.gpa, folder);
         try sys.writeFileAtomic(folder, roots_name[roots_folder.len + 1 ..], pem);
     }
 

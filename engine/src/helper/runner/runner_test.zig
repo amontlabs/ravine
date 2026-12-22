@@ -3212,6 +3212,39 @@ test "a host is trusted by a root macOS ships, whatever OpenSSL's file holds, an
     }
 }
 
+test "a new file a killed helper left beside the roots goes with the next list written, and never one being written" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var root = try TestRoot.make(gpa, 0x31);
+    defer root.deinit(gpa);
+    var fb: sys.PathBuf = undefined;
+    const folder = try sys.pathZ(&fb, "{s}/roots", .{w.data()});
+    try sys.mkdirPrivate(folder);
+    const left = ".new-00000000000000aa";
+    var lb: sys.PathBuf = undefined;
+    const left_path = try sys.pathZ(&lb, "{s}/{s}", .{ folder, left });
+    for ([_]bool{ true, false }, 1..) |being_written, generation| {
+        try sys.writeFileAtomic(folder, left, "part of a list");
+        // Another helper writes the list now, or none does.
+        const other: ?sys.Fd = if (being_written) try sys.openDir(folder) else null;
+        defer if (other) |fd| sys.close(fd);
+        if (other) |fd| try sys.lockExclusive(fd);
+        try w.setLease(generation, try limited(1, &.{"example.com"}));
+        var run: Running = undefined;
+        var opts = options(&w, generation);
+        opts.shipped_roots = TestRoot.shipped;
+        try run.startWith(&w, opts);
+        defer run.end();
+        // Either way the run has the roots it read.
+        try testing.expectEqual(@as(?[]const u8, null), try TestRoot.whyRefused(run.r, &root, "example.com", "example.com"));
+        try testing.expectEqual(being_written, if (sys.stat(left_path)) |_| true else |_| false);
+        var pb: sys.PathBuf = undefined;
+        const list = try sys.pathZ(&pb, "{s}/{s}", .{ w.data(), managed.roots_name });
+        try testing.expectEqual(!being_written, if (sys.stat(list)) |_| true else |_| false);
+        try run.stop();
+    }
+}
+
 test "the roots macOS ships here load whole in the boundary's own TLS context" {
     if (!is_darwin) return testing.expectError(error.Unavailable, managed.mac_roots.read(gpa));
     const tls = @import("boundary").tls;
