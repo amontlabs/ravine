@@ -7,15 +7,32 @@ import SwiftUI
 /// it as the names of files are set, and none reads as Ravine's own.
 struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
     struct Piece: Equatable, Sendable {
-        let text: String
+        /// The text as it is, as a person types it.
+        let typed: String
         let isName: Bool
+        /// The text as a row has it: in a name, what cannot be seen is shown.
+        var text: String { isName ? ShownText.inRow(typed) : typed }
     }
 
     private(set) var pieces: [Piece]
 
     var text: String { pieces.map(\.text).joined() }
+    /// What a search looks in: a name is found as it is, not as its row has it.
+    var typed: String { pieces.map(\.typed).joined() }
 
-    init(stringLiteral value: String) { pieces = value.isEmpty ? [] : [Piece(text: value, isName: false)] }
+    /// The first `limit` characters, and `…` when there are more.
+    func clipped(to limit: Int) -> RecordPhrase {
+        var out = self, left = limit
+        out.pieces = []
+        for piece in pieces {
+            guard piece.typed.count > left else { left -= piece.typed.count; out.pieces.append(piece); continue }
+            out.pieces.append(Piece(typed: String(piece.typed.prefix(left)), isName: piece.isName))
+            return out + "…"
+        }
+        return out
+    }
+
+    init(stringLiteral value: String) { pieces = value.isEmpty ? [] : [Piece(typed: value, isName: false)] }
     init(stringInterpolation: StringInterpolation) { pieces = stringInterpolation.pieces }
 
     /// The phrase for a `Text`, each part in its font.
@@ -39,7 +56,7 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
         init(literalCapacity: Int, interpolationCount: Int) {}
 
         private mutating func add(_ text: String, isName: Bool) {
-            if !text.isEmpty { pieces.append(Piece(text: text, isName: isName)) }
+            if !text.isEmpty { pieces.append(Piece(typed: text, isName: isName)) }
         }
 
         mutating func appendLiteral(_ literal: String) { add(literal, isName: false) }
@@ -47,8 +64,8 @@ struct RecordPhrase: ExpressibleByStringInterpolation, Equatable, Sendable {
         mutating func appendInterpolation(_ words: String) { add(words, isName: false) }
         mutating func appendInterpolation(_ number: UInt64) { add(String(number), isName: false) }
         mutating func appendInterpolation(_ phrase: RecordPhrase) { pieces += phrase.pieces }
-        /// A text Ravine did not choose, with what cannot be seen in it shown.
-        mutating func appendInterpolation(name: String) { add(ShownText.inRow(name), isName: true) }
+        /// A text Ravine did not choose.
+        mutating func appendInterpolation(name: String) { add(name, isName: true) }
     }
 }
 

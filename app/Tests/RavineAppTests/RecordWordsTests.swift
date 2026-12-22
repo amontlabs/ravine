@@ -123,7 +123,7 @@ import Testing
     @Test func aMissingStretchIsCounted() {
         let gap = PresentedRecordLine(Self.line("gap", ["count": ["id": 5], "first": 3, "missing": 12], outside: "recorder"))
         #expect(WorkspaceRecordText.summary(gap.line) == "12 lines missing from the record")
-        #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what the search reads")
+        #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what VoiceOver reads")
     }
 
     // MARK: Files

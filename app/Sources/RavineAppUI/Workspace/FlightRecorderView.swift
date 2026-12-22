@@ -106,20 +106,24 @@ enum WorkspaceRecordText {
 
     /// The line in words, or its fields for a kind that has none.
     static func summary(_ line: RecordLine, on host: HostID = .local) -> String {
-        RecordLineWords.text(of: line, on: host) ?? fieldText(line)
+        phrase(line, on: host).text
     }
 
-    private static func fieldText(_ line: RecordLine) -> String {
-        var parts: [String] = []
+    static func phrase(_ line: RecordLine, on host: HostID = .local) -> RecordPhrase {
+        RecordLineWords.phrase(of: line, on: host) ?? fieldPhrase(line)
+    }
+
+    private static func fieldPhrase(_ line: RecordLine) -> RecordPhrase {
+        var parts: [RecordPhrase] = []
         switch line.kind {
-        case .event(let e): parts.append(e.rawValue.replacingOccurrences(of: "_", with: " "))
+        case .event(let e): parts.append("\(e.rawValue.replacingOccurrences(of: "_", with: " "))")
         case .other(let name):
-            parts.append(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)
+            parts.append("\(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)")
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            parts.append(line.kind.rawValue)
+            parts.append("\(line.kind.rawValue)")
         default: break
         }
         let keys = line.fields.keys.filter { $0 != "computer_id" }.sorted { a, b in
@@ -129,7 +133,7 @@ enum WorkspaceRecordText {
         }
         for (index, key) in keys.enumerated() {
             guard let value = line.fields[key] else { continue }
-            let text = ShownText.inRow(clip(scalar(value), 200))
+            let text: RecordPhrase = "\(name: clip(scalar(value), 200))"
             if index == 0, leadKeys.contains(key) {
                 parts.append(text)
             } else {
@@ -138,9 +142,8 @@ enum WorkspaceRecordText {
         }
         // Ravine's own words, for the recorder's gap only: never beside what a program inside said.
         if parts.isEmpty, EpistemicClassifier.classify(recordLine: line) == .gap { parts.append("Lines missing from the record") }
-        let text = clip(parts.joined(separator: "  "), 600)
-        // A name set apart whose end is cut off is closed here, for what the row says after it.
-        return text.lastIndex(of: "\u{2068}").map { !text[$0...].contains("\u{2069}") } ?? false ? text + "\u{2069}" : text
+        guard let first = parts.first else { return "" }
+        return parts.dropFirst().reduce(first) { $0 + "  " + $1 }.clipped(to: 600)
     }
 
     static func scalar(_ value: JSONValue) -> String {
@@ -375,57 +378,56 @@ enum WorkbenchRecordFormatter {
         return WorkspaceRecordText.summary(line, on: host)
     }
 
+    /// The words of a row, as VoiceOver reads them.
     static func plainText(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
+        phrase(row, on: host, port: port).text
+    }
+
+    /// The words of a row, as the filter looks in them.
+    static func typedText(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
+        phrase(row, on: host, port: port).typed
+    }
+
+    private static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
         let line = row.line
         let f = line.fields
+        let words = WorkspaceRecordText.phrase(line, on: host)
+        /// ` request 2`, for a line of a model call that says which.
+        let request: RecordPhrase = f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? ""
         switch row.kind {
-        case .report:
-            let text = reportText(line, on: host)
-            return "\(text) unverified report"
-        case .gap:
-            return "record gap \(WorkspaceRecordText.summary(line, on: host))"
-        case .unreadable:
-            return "unreadable \(ShownText.inRow(f["bytes"]?.stringValue ?? line.raw))"
-        case .fact, .opinion:
-            break
+        case .report: return reportPhrase(line, on: host) + " unverified report"
+        case .gap: return "record gap \(words)"
+        case .unreadable: return "unreadable \(name: f["bytes"]?.stringValue ?? line.raw)"
+        case .fact, .opinion: break
         }
         switch line.kind {
-        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
-            return WorkspaceRecordText.summary(line, on: host)
+        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil: return words
         case .modelCall where RecordLineWords.phrase(of: line, on: host) != nil, .toolCall where f["fact"] != nil:
-            return WorkspaceRecordText.summary(line, on: host) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
+            return words + request
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
-            let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["model"] != nil) {
-                let model = ShownText.inRow(f["model"]?.stringValue ?? "model")
-                return req.map { "\(model) request \($0)" } ?? model
+                return "\(name: f["model"]?.stringValue ?? "model")" + request
             }
-            let status = f["status"].map(WorkspaceRecordText.scalar) ?? ""
-            return req.map { "reply \(status) request \($0)" } ?? "reply \(status)"
+            return "reply \(f["status"].map(WorkspaceRecordText.scalar) ?? "")" + request
         case .toolCall:
-            let tool = ShownText.inRow(f["tool"]?.stringValue ?? "tool")
-            let target = ShownText.inRow(f["command"]?.stringValue ?? f["path"]?.stringValue ?? "")
-            return target.isEmpty ? tool : "\(tool) \(target)"
+            let tool: RecordPhrase = "\(name: f["tool"]?.stringValue ?? "tool")"
+            let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
+            return target.isEmpty ? tool : tool + " \(name: target)"
         case .fileChange:
-            let op = f["op"]?.stringValue ?? "change"
-            let old = (f["old_path"]?.stringValue).map(ShownText.inRow)
-            let path = ShownText.inRow(f["path"]?.stringValue ?? "")
-            return "\(op) \(old.map { "\($0) " } ?? "")\(path)"
+            let old: RecordPhrase = (f["old_path"]?.stringValue).map { "\(name: $0) " } ?? ""
+            return "\(f["op"]?.stringValue ?? "change") \(old)\(name: f["path"]?.stringValue ?? "")"
         case .hostReached:
-            let host = line.reachedHost ?? ""
-            let denied = f["denied"]?.boolValue == true
-            return "\(host) \(denied ? "refused" : "reached")"
+            return "\(name: line.reachedHost ?? "") \(f["denied"]?.boolValue == true ? "refused" : "reached")"
         // Lines of these kinds read as the record holds them, by their fields.
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            return controlText(line, on: host, port: port)
-        case .report:
-            return reportText(line, on: host) + " unverified report"
-        case .gap:
-            return "record gap \(WorkspaceRecordText.summary(line, on: host))"
+            let text = controlText(line, on: host, port: port)
+            return text == words.text ? words : "\(text)"
+        case .report: return reportPhrase(line, on: host) + " unverified report"
+        case .gap: return "record gap \(words)"
         }
     }
 
@@ -585,9 +587,11 @@ enum WorkbenchRecordFormatter {
     }
 
     /// What a program inside says in a report, or its report in words.
-    private static func reportText(_ line: RecordLine, on host: HostID) -> String {
-        (line.fields["text"]?.stringValue).map(ShownText.inRow) ?? WorkspaceRecordText.summary(line, on: host)
+    private static func reportPhrase(_ line: RecordLine, on host: HostID) -> RecordPhrase {
+        (line.fields["text"]?.stringValue).map { "\(name: $0)" } ?? WorkspaceRecordText.phrase(line, on: host)
     }
+
+    private static func reportText(_ line: RecordLine, on host: HostID) -> String { reportPhrase(line, on: host).text }
 
     static func inspectorFields(_ row: PresentedRecordLine) -> [InspectorField] {
         fields(of: row).map {
@@ -1338,8 +1342,11 @@ struct RecorderModel: Sendable {
         var tag: String { RecordLineTag.of(line) }
         var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
-        /// Its words, as the search and VoiceOver read them.
+        /// Its words, as VoiceOver reads them.
         var plainText: String { WorkbenchRecordFormatter.plainText(row, on: host, port: port) }
+
+        /// Its words, as the filter looks in them.
+        var typedText: String { WorkbenchRecordFormatter.typedText(row, on: host, port: port) }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
@@ -1730,7 +1737,7 @@ struct RecorderModel: Sendable {
             let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
-                if !rawMatches && !display.plainText.localizedStandardContains(query) {
+                if !rawMatches && !display.typedText.localizedStandardContains(query) {
                     if let kept { built[id] = kept }
                     continue
                 }

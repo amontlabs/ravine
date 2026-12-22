@@ -97,6 +97,27 @@ import Testing
         #expect(try await words([lines[2]], held: [opening(1, 4, port: 8080, computer: 2)]) == ["Closed the port opened as #4"], "another computer's")
     }
 
+    // MARK: The filter
+
+    /// The filter finds a name as a person types it, though its row shows what cannot be seen in it.
+    /// The engine stores such a character escaped, so the stored line does not have it either.
+    @Test(arguments: ["نمی\u{200C}دانم.txt", "ශ්\u{200D}රී.txt", "👨\u{200D}👩\u{200D}👧.png", "❤\u{FE0F}.txt", "שלום.txt"])
+    func theFilterFindsANameAsItIsTyped(_ name: String) async throws {
+        let stored = ShownText.json(#"{"op":"write","path":"\#(name)","size":1}"#).dropFirst()
+        let raw = #"{"v":1,"seq":1,"prev":"\#(String(repeating: "0", count: 64))","time":"2026-12-22T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","# + stored
+        let lines = [try RecordLine.decode(line: raw)]
+        #expect(lines[0].fields["path"]?.stringValue == name)
+        for query in [name, "write \(name)"] {
+            let key = RecorderKey(
+                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], epoch: 1, window: .live, pill: .all, search: query)
+            #expect(try #require(await RecorderModel.build(lines: lines, key: key, version: 1)).rows.count == 1, "\(query)")
+        }
+        let report = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "odd", is: "report",
+            fields: ["what": name], outside: "agent")
+        #expect(RecorderModel.DisplayRow(PresentedRecordLine(report)).typedText == "odd  what=\(name) unverified report")
+    }
+
     // MARK: Runs
 
     /// The boundary writes no bytes when a connection begins: a run of those has none to add up.
