@@ -251,7 +251,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const setBuffering = (next: boolean) => {
-    if (buffering === next) return;
+    // While a Play waits for the film's code, the sign stays whatever the sound reports: releaseHold() ends it.
+    if (buffering === next || (!next && startHeld)) return;
     buffering = next;
     stage.classList.toggle('is-buffering', next);
   };
@@ -811,7 +812,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const shouldMorph =
       animate && !reducedMotion && engine.hasCanvasStage() && (fromIdleOrEnded || Math.abs(target - visualTime) >= 0.08);
     startingFromIdle = false;
-    if (!startHeld) setBuffering(false);
+    setBuffering(false);
     engine.clearLaunchContinuity();
     if (fromIdleOrEnded) {
       lastAmbientPerf = performance.now();
@@ -1251,7 +1252,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   audio.addEventListener('canplay', () => {
     if (fallbackClock) return;
     flushDeferredAudioSeek();
-    if (deferredAudioSeek === null && !audio.seeking && !startHeld) setBuffering(false);
+    if (deferredAudioSeek === null && !audio.seeking) setBuffering(false);
   });
 
   audio.addEventListener('waiting', () => {

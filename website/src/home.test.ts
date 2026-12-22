@@ -1038,6 +1038,22 @@ describe('a walkthrough whose drawing code has not arrived', () => {
     t.controller.destroy();
   });
 
+  it('keeps showing that it waits, whatever the sound reports meanwhile', async () => {
+    const t = await open('?watch=architecture');
+    // The sound's details are there, so putting it at the start is answered by `seeked`.
+    Object.defineProperty(t.audio, 'readyState', { configurable: true, get: () => 4 });
+    t.q('[data-video-play]').click();
+    t.deliver();
+    for (const event of ['loadedmetadata', 'loadeddata', 'seeked', 'canplay', 'playing', 'play', 'pause', 'waiting', 'stalled', 'ended', 'error']) {
+      t.audio.dispatchEvent(new Event(event));
+      expect(t.stage.classList.contains('is-buffering'), event).toBe(true);
+    }
+    // Pause ends the wait, and its sign with it.
+    t.q('[data-stage-toggle]').click();
+    expect(t.stage.classList.contains('is-buffering')).toBe(false);
+    t.controller.destroy();
+  });
+
   it('waits the same way when the end card moves on to the Technical overview', async () => {
     const t = await open();
     t.q('[data-video-play]').click();
@@ -1158,6 +1174,9 @@ describe('a walkthrough whose drawing code has not arrived', () => {
         return state % n;
       };
       const t = await open(random(2) ? '?watch=architecture' : '');
+      // Sound whose details are there answers a change of place with `seeked`; without them the change is kept back.
+      const readyState = random(2) ? 4 : 0;
+      Object.defineProperty(t.audio, 'readyState', { configurable: true, get: () => readyState });
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       let answer: 'none' | 'arrived' | 'failed' = 'none';
       // Whether the chosen film may show its scenes in words: its code failed, or Play waited out its deadline.
@@ -1176,6 +1195,9 @@ describe('a walkthrough whose drawing code has not arrived', () => {
           ['play', () => t.controller.play()],
           ['pause', () => t.controller.pause()],
           ['seek', () => t.controller.seek(random(300))],
+          ['the sound reports', () => {
+            for (const report of ['loadeddata', 'canplay', 'seeked', 'stalled']) t.audio.dispatchEvent(new Event(report));
+          }],
           ['chapter', () => {
             const items = document.querySelectorAll<HTMLButtonElement>('.stage-chapter-item');
             items[random(items.length)].click();
@@ -1226,6 +1248,7 @@ describe('a walkthrough whose drawing code has not arrived', () => {
           expect(t.drawn(), where).toBeNull();
           expect(t.shown(), where).toEqual(['poster']);
           expect(t.sound.paused, where).toBe(true);
+          if (is('playing')) expect(is('buffering'), where).toBe(true);
         } else {
           expect(t.sound.paused, where).toBe(!is('playing'));
         }
