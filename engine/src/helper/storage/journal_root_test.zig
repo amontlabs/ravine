@@ -70,7 +70,7 @@ const Disk = struct {
         var t: jbd2.Txn = .{};
         var end: u32 = 0;
         // The newest transaction that revokes a block, then every copy newer than it.
-        var freed: [blocks]u32 = @splat(0);
+        var freed: [blocks]?u32 = @splat(null);
         for ([_]bool{ false, true }) |write| {
             var pos = sup.start;
             var seq = sup.sequence;
@@ -84,7 +84,8 @@ const Disk = struct {
                     freed[@intCast(b)] = seq;
                 };
                 if (write) for (t.tagSlice()) |tag| {
-                    if (tag.fs_block >= blocks or freed[@intCast(tag.fs_block)] >= seq) continue;
+                    if (tag.fs_block >= blocks) continue;
+                    if (freed[@intCast(tag.fs_block)]) |f| if (f >= seq) continue;
                     jbd2.Txn.dataOf(tag, get(d, tag.pos) orelse continue, out.of(tag.fs_block));
                 };
                 pos = t.end;
@@ -242,7 +243,9 @@ const World = struct {
             // write in place.
             const placed = x.b < journal or x.b >= journal + journal_len;
             const from = if (placed) w.was[b] else w.before[b];
-            const needs = from != w.is[b] or (b == x.b and now != w.is[b]);
+            // Bytes written in place that are what the log gave before the part still owed are its own.
+            const own = w.owed[b] and now == w.before[b];
+            const needs = from != w.is[b] or (b == x.b and now != w.is[b] and !(placed and own));
             const gap = w.gap or (!placed and needs and w.excused[b]);
             if (!placed) {
                 w.owed[b] = false;
