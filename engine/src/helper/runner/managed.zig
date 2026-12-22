@@ -1329,8 +1329,8 @@ pub const Runner = struct {
 
     /// Forks checkpoint `target_id` into `dest_dir`: its disk, scrubbed of logins, and the
     /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
-    /// so a disk in `dest_dir` never boots as its parent; anything that fails leaves `dest_dir`
-    /// as it found it.
+    /// so a disk in `dest_dir` never boots as its parent; anything that fails takes back what it
+    /// put there, and `dest_dir` itself once empty.
     fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) error{ Refused, Failed }!void {
         if (!r.hook_ready) return error.Failed;
         var db: sys.PathBuf = undefined;
@@ -1345,8 +1345,9 @@ pub const Runner = struct {
             error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Failed,
         }
         var made_dir = true;
-        sys.mkdirExclusive(dest) catch |err| switch (err) {
-            // There already, with no disk in it: it stays as it is.
+        // The engine makes the folder before it asks for the fork: one already there counts as
+        // made here, so that a fork that fails leaves no empty folder behind.
+        sys.mkdirPrivate(dest) catch |err| switch (err) {
             error.WriteFailed => made_dir = false,
         };
         errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
