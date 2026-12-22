@@ -16,7 +16,7 @@
 //!
 //! Where a host ends what a program acts on, a message or an event, what waits goes on after
 //! `end_wait_ms` when nothing follows it (`Redactor.endMessage`): a program that answers before
-//! its host says more would else wait for ever.
+//! its host says more would else wait for ever. Every piece of a compressed reply does (`guard.zig`).
 //!
 //! The `Detector` is the same search over bytes that are not forwarded themselves: the decoded
 //! copy of a compressed reply, or the body of a request, where placeholders are looked for.
@@ -133,7 +133,8 @@ const Extent = struct {
     };
 };
 
-/// How long the end of a message or of an event waits for what its host sends next. It is the same
+/// How long the end of a message or of an event, and a piece of a compressed reply, wait for what
+/// their host sends next. It is the same
 /// for every text, and is counted from when the end came, so it tells nothing of a value. A host
 /// that sends a real value and stops for longer in the middle of it, where a message ends, gives
 /// up to 11 characters of it, as a body that ends there does.

@@ -4154,8 +4154,7 @@ const Exchange = struct {
             .none, .chunked, .until_close => {},
         }
         try self.sendProgram(head);
-        const content_type = if (response.fields.content_type) |s| s.of(head) else "";
-        try self.relayCompressed(hs, kind, isEventStream(content_type), coding, &rest, reader);
+        try self.relayCompressed(hs, kind, coding, &rest, reader);
         return keep;
     }
 
@@ -4319,11 +4318,10 @@ const Exchange = struct {
     }
 
     /// Forwards the body of a compressed reply that streams: its bytes go on as they came, behind
-    /// a decoded copy that is searched. A value found cuts it.
-    fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, events: bool, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+    /// a decoded copy that is searched, `redact.end_wait_ms` late at most. A value found cuts it.
+    fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
-        relay.g.events = events;
         var share: Share = .{ .shared = self.conn.shared };
         defer share.drop();
         var red_body: RedactedBody = .of(self.readerRedactor(), reader);
@@ -4340,7 +4338,7 @@ const Exchange = struct {
             if (!body.done()) switch (try self.moreOfReplyBy(kind, rest, relay.g.due())) {
                 .more => {},
                 .ended => ended = true,
-                .not_in_time => relay.g.letGo(net.monotonicMs()),
+                .not_in_time => {},
             };
             const now = net.monotonicMs();
             // One piece as it came from the host, framing and content.
@@ -4357,6 +4355,8 @@ const Exchange = struct {
                 }
                 rest.* = rest.*[seg.len..];
             }
+            // After what came was read: what waits is searched with it first.
+            relay.g.letGo(now);
             ended = ended or body.done();
             if (ended and relay.content_total == 0) {
                 // A body of no bytes at all: no coding begins in it, and there is nothing to
@@ -8168,7 +8168,6 @@ fn heldCuts(red: *redact.Redactor, set: *const match.Set, kind: CutKind, texts: 
     if (kind.isCoded()) {
         var g = try guard.Guard.init(gpa, set, .deflate, 1 << 20);
         defer g.deinit(gpa);
-        g.events = kind.endsText();
         var sink: struct {
             pub fn plain(_: *@This(), _: []const u8) void {}
         } = .{};
@@ -8857,8 +8856,8 @@ const CutKind = enum {
     /// Whether the program is given the whole of `text` before its host sends more.
     fn endsText(kind: CutKind) bool {
         return switch (kind) {
-            .events, .gzip_events, .messages, .compressed_messages => true,
-            .length, .chunks, .gzip, .fragments => false,
+            .events, .gzip, .gzip_events, .messages, .compressed_messages => true,
+            .length, .chunks, .fragments => false,
         };
     }
 };
@@ -8888,7 +8887,7 @@ fn cutsOf(h: *Harness, kind: CutKind, text: []const u8) !Cuts {
         .events => try out.print(gpa, "{x}\r\n{s}\n\n\r\n{s}", .{ words.len + 2, words, if (i == 1) "0\r\n\r\n" else "" }),
         .gzip, .gzip_events => {
             // A block as it is, the last one marked so and followed by what ends the stream.
-            const end = if (kind.endsText()) "\n\n" else "";
+            const end = if (kind.isEvents()) "\n\n" else "";
             const n: u16 = @intCast(words.len + end.len);
             crc.update(words);
             crc.update(end);
@@ -9986,6 +9985,63 @@ test "an event of a compressed stream reaches the program, though nothing comes 
     var chunk_buf: [128]u8 = undefined;
     try t.host.write(try std.fmt.bufPrint(&chunk_buf, "{x}\r\n\x00\x16\x00\xe9\xffVAL-k-0123456789abcdef\r\n", .{22 + 5}));
     try testing.expect(try t.program.ended());
+}
+
+test "each part of a compressed reply that streams reaches the program, though nothing comes next" {
+    const gpa = testing.allocator;
+    const part_len = 23;
+    // Lines of JSON, and an array sent bit by bit. Two parts end with letters of the value, which
+    // could be its start.
+    const lines = "{\"n\":1,\"s\":\"all good\"}\n" ++ "{\"n\":2,\"s\":\"so VAL-k\"}\n" ++ "{\"n\":3,\"s\":\"the last\"}\n";
+    const array = "[{\"n\":1,\"s\":\"all good\"}" ++ ",{\"n\":2,\"s\":\"so far VAL" ++ "-k-0\"},{\"n\":3,\"s\":\"to\"}";
+    comptime std.debug.assert(lines.len == 3 * part_len and array.len == 3 * part_len);
+    const Reply = struct { content_type: []const u8, text: []const u8 };
+    const Coded = struct { name: []const u8, coding: decode.Coding, kind: c_int };
+    for ([_]Reply{
+        .{ .content_type = "application/x-ndjson", .text = lines },
+        .{ .content_type = "application/json", .text = array },
+    }) |reply| for ([_]Coded{
+        .{ .name = "gzip", .coding = .gzip, .kind = 1 },
+        .{ .name = "deflate", .coding = .deflate, .kind = 2 },
+        .{ .name = "zstd", .coding = .zstd, .kind = 4 },
+        .{ .name = "br", .coding = .br, .kind = 5 },
+    }) |coded| {
+        errdefer std.debug.print("{s} in {s}\n", .{ reply.content_type, coded.name });
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [4096]u8 = undefined;
+        try t.program.write(request_k);
+        _ = try t.host.message(&buf);
+        var head_buf: [256]u8 = undefined;
+        const head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Encoding: {s}\r\nTransfer-Encoding: chunked\r\n\r\n", .{ reply.content_type, coded.name });
+        try t.host.write(head);
+        try expectNext(t.program, head);
+        var comp: [1024]u8 = undefined;
+        const comp_len = ravine_bench_compress(coded.kind, reply.text.ptr, reply.text.len, &comp, comp.len, part_len);
+        try testing.expect(comp_len > 0);
+        // Each part goes with all it takes to decode it.
+        var dec = try decode.Decoder.init(coded.coding, 1024);
+        defer dec.deinit();
+        var decoded: struct {
+            n: usize = 0,
+            pub fn plain(d: *@This(), bytes: []const u8) void {
+                d.n += bytes.len;
+            }
+        } = .{};
+        var scratch: [1024]u8 = undefined;
+        var at: usize = 0;
+        for (1..4) |part| {
+            const from = at;
+            while (decoded.n < part * part_len) : (at += 1) try dec.feed(comp[at..][0..1], &scratch, &decoded);
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(gpa);
+            try chunk.print(gpa, "{x}\r\n{s}\r\n", .{ at - from, comp[from..at] });
+            try t.host.write(chunk.items);
+            try expectNext(t.program, chunk.items);
+        }
+    };
 }
 
 test "requests sent before the reply to the first came are each answered, a large one included" {

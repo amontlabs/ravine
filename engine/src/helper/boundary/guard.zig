@@ -4,7 +4,9 @@
 //! compressed stream cannot be changed in the middle, so a value found in it is not replaced:
 //! the reply is cut before the bytes that would give the value, and the record says so. To be
 //! able to cut in time, the bytes of a piece are held until what they decode to is so far back
-//! that no match can cover it: until enough came after it, whatever it says (`redact.zig`).
+//! that no match can cover it: until enough came after it, whatever it says (`redact.zig`). A piece
+//! that nothing follows goes on after `redact.end_wait_ms`: a line or an event is of use to a
+//! program before its host sends the next one.
 //!
 //! A reply that cannot be searched is cut too: a coding that does not decode, or one that
 //! unpacks past the limit.
@@ -266,19 +268,17 @@ pub const Guard = struct {
     /// The pieces that wait, in order.
     pieces: [pieces_max]Piece = undefined,
     n_pieces: usize = 0,
-    /// Whether the reply is a stream of events: where one ends, what waits goes on after
-    /// `redact.end_wait_ms` when nothing follows it.
-    events: bool = false,
-    /// Whether an event ended in the piece being decoded, and the last bytes before it.
-    event_ended: bool = false,
-    end: [4]u8 = @splat(0),
 
     /// A piece of the content that waits: where it ends, there and in what it decodes to, and when
-    /// it goes on whatever comes.
-    const Piece = struct { end: u64, place: SecretDetectors.Place, due: ?i64 };
+    /// it goes on whatever comes, `redact.end_wait_ms` after it came.
+    const Piece = struct { end: u64, place: SecretDetectors.Place, due: i64 };
 
-    /// Past so many, a piece waits as one with the piece before it.
+    /// Past so many, two that go on at the same time wait as one. There always are two: those not
+    /// due yet are due at one of the next `redact.end_wait_ms` milliseconds.
     const pieces_max = 32;
+    comptime {
+        std.debug.assert(pieces_max > redact.end_wait_ms + 1);
+    }
 
     pub const scratch_len = 64 * 1024;
 
@@ -312,7 +312,6 @@ pub const Guard = struct {
     /// decode to goes to `sink.plain(bytes)`, for whoever reads the reply's content.
     pub fn content(g: *Guard, bytes: []const u8, now: i64, sink: anytype) void {
         if (g.isCut()) return;
-        g.event_ended = false;
         var tee: Tee(@TypeOf(sink)) = .{ .g = g, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
@@ -327,16 +326,21 @@ pub const Guard = struct {
             return;
         }
         g.total += bytes.len;
-        var goes_on: ?i64 = if (g.event_ended) now + redact.end_wait_ms else null;
-        if (g.n_pieces == pieces_max) {
-            g.n_pieces -= 1;
-            goes_on = goes_on orelse g.pieces[g.n_pieces].due;
-        }
-        g.pieces[g.n_pieces] = .{ .end = g.total, .place = g.detectors.place(), .due = goes_on };
+        if (g.n_pieces == pieces_max) g.joinTwo(now);
+        g.pieces[g.n_pieces] = .{ .end = g.total, .place = g.detectors.place(), .due = now + redact.end_wait_ms };
         g.n_pieces += 1;
         var n: usize = 0;
         while (n < g.n_pieces and g.detectors.isPast(&g.pieces[n].place)) n += 1;
         g.clear(n);
+    }
+
+    /// Makes one piece of the last two that go on at the same time, those due at `now` or before
+    /// counted as such.
+    fn joinTwo(g: *Guard, now: i64) void {
+        var i: usize = g.n_pieces - 1;
+        while (i > 1 and @max(g.pieces[i - 1].due, now) != @max(g.pieces[i].due, now)) i -= 1;
+        std.mem.copyForwards(Piece, g.pieces[i - 1 .. g.n_pieces - 1], g.pieces[i..g.n_pieces]);
+        g.n_pieces -= 1;
     }
 
     /// The first `n` pieces that wait go on.
@@ -349,18 +353,15 @@ pub const Guard = struct {
 
     /// When `letGo` has something to let go of.
     pub fn due(g: *const Guard) ?i64 {
-        return for (g.pieces[0..g.n_pieces]) |p| {
-            if (p.due) |at| break at;
-        } else null;
+        return if (g.n_pieces > 0) g.pieces[0].due else null;
     }
 
-    /// Lets go of what waits to the end of the last event that is due at `now`. The search goes on
-    /// over it: a value that ends in what comes next still cuts the reply.
+    /// Lets go of the pieces that are due at `now`. The search goes on over them: a value that ends
+    /// in what comes next still cuts the reply.
     pub fn letGo(g: *Guard, now: i64) void {
-        var n = g.n_pieces;
-        while (n > 0) : (n -= 1) {
-            if (g.pieces[n - 1].due) |at| if (at <= now) return g.clear(n);
-        }
+        var n: usize = 0;
+        while (n < g.n_pieces and g.pieces[n].due <= now) n += 1;
+        g.clear(n);
     }
 
     fn Tee(comptime Sink: type) type {
@@ -369,11 +370,6 @@ pub const Guard = struct {
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
                 t.g.detectors.feedPlain(bytes);
-                if (t.g.events and redact.eventEnd(&t.g.end, bytes) != null) t.g.event_ended = true;
-                const end = &t.g.end;
-                const n = @min(bytes.len, end.len);
-                std.mem.copyForwards(u8, end[0 .. end.len - n], end[n..]);
-                @memcpy(end[end.len - n ..], bytes[bytes.len - n ..]);
                 t.sink.plain(bytes);
             }
         };
@@ -607,4 +603,43 @@ test "a reply that is not what its coding says, or unpacks past the limit, is cu
     g.content(coded, 0, &sink);
     try testing.expectEqual(Cut.too_large, g.cut);
     g.deinit(gpa);
+}
+
+test "a piece of a compressed reply goes on when its time is over, and no sooner unless enough came after it" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask_: [value.len]u8 = @splat('*');
+    var set = try redact.Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{});
+    defer set.deinit(gpa);
+    var prng = std.Random.DefaultPrng.init(0x20);
+    const rnd = prng.random();
+    var sink: Null = .{};
+    // How many pieces come in a millisecond at most: with the largest, more wait than are told apart.
+    for ([_]usize{ 1, 3, 40 }) |most| {
+        var g = try Guard.init(gpa, &set, .deflate, 1 << 20);
+        defer g.deinit(gpa);
+        g.content("\x78\x01", 0, &sink);
+        // Where each piece ends, there and in what it decodes to, and when it came.
+        const Sent = struct { end: u64, plain: u64, at: i64 };
+        var sent: std.ArrayList(Sent) = .empty;
+        defer sent.deinit(gpa);
+        var plain: u64 = 0;
+        for (1..400) |ms| {
+            const now: i64 = @intCast(ms);
+            for (0..rnd.uintAtMost(usize, most)) |_| {
+                // A block as it is, of one character or of none.
+                const piece: []const u8 = if (rnd.uintLessThan(u8, 8) == 0) "\x00\x01\x00\xfe\xff0" else "\x00\x00\x00\xff\xff";
+                plain += piece.len - 5;
+                g.content(piece, now, &sink);
+                try sent.append(gpa, .{ .end = g.total, .plain = plain, .at = now });
+            }
+            g.letGo(now);
+            try testing.expectEqual(Verdict.forward, g.verdict());
+            for (sent.items) |p| {
+                if (p.at + redact.end_wait_ms <= now) try testing.expect(g.cleared >= p.end);
+                // Before the first character there is nothing a value could be part of.
+                if (p.plain > 0 and p.at + redact.end_wait_ms > now and plain - p.plain < 11) try testing.expect(g.cleared < p.end);
+            }
+        }
+    }
 }
