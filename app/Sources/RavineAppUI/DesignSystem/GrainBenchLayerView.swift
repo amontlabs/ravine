@@ -229,40 +229,36 @@ struct GrainBenchColumns: Equatable, Sendable {
             for source in sources {
                 let from = max(t0, source.fromNs ?? t0)
                 let through = min(t1, source.throughNs ?? t1)
+                // A source with no end of its own keeps what comes after the axis, in the last column.
+                let keepsLater = isLastInterval && source.throughNs == nil
+                let first: Int
+                let projected: GrainProjection
                 if through >= from {
                     // The columns of the clipped stretch, inside this interval.
                     let span = TimelineAxis.span(t0, t1)
                     let startPart = span > 0 ? TimelineAxis.span(t0, from) / span : 0
                     let endPart = span > 0 ? TimelineAxis.span(t0, through) / span : 1
-                    let first = min(columns - 1, max(0, Int(startPart * Double(columns))))
+                    first = min(columns - 1, max(0, Int(startPart * Double(columns))))
                     let last = min(columns - 1, max(first, Int((endPart * Double(columns)).rounded(.up)) - 1))
-                    let projected = source.series.project(columnCount: last - first + 1, t0: from, t1: through)
-                    for c in 0...(last - first) {
-                        let column = base + first + c
-                        for s in 0..<5 {
-                            let n = projected.densities[s][c]
-                            guard n > 0 else { continue }
-                            if source.isAncestor { out.ancestor[s][column] &+= n } else { out.own[s][column] &+= n }
-                        }
-                        if projected.denied[c] { out.denied[column] = true }
-                        if projected.control[c] { out.control[column] = true }
-                        if projected.gap[c] { out.gap[column] = true }
-                        if projected.unreadable[c] { out.unreadable[column] = true }
-                    }
+                    projected = source.series.project(
+                        columnCount: last - first + 1, t0: from, t1: through, keepsLater: keepsLater)
+                } else if keepsLater {
+                    first = columns - 1
+                    projected = source.series.project(columnCount: 1, t0: from, t1: Int64.max)
+                } else {
+                    continue
                 }
-                if isLastInterval, source.throughNs == nil, t1 < Int64.max {
-                    let tailFrom = max(t1 + 1, source.fromNs ?? (t1 + 1))
-                    let trailing = source.series.project(columnCount: 1, t0: tailFrom, t1: Int64.max)
-                    let column = base + columns - 1
+                for c in projected.denied.indices {
+                    let column = base + first + c
                     for s in 0..<5 {
-                        let n = trailing.densities[s][0]
+                        let n = projected.densities[s][c]
                         guard n > 0 else { continue }
                         if source.isAncestor { out.ancestor[s][column] &+= n } else { out.own[s][column] &+= n }
                     }
-                    if trailing.denied[0] { out.denied[column] = true }
-                    if trailing.control[0] { out.control[column] = true }
-                    if trailing.gap[0] { out.gap[column] = true }
-                    if trailing.unreadable[0] { out.unreadable[column] = true }
+                    if projected.denied[c] { out.denied[column] = true }
+                    if projected.control[c] { out.control[column] = true }
+                    if projected.gap[c] { out.gap[column] = true }
+                    if projected.unreadable[c] { out.unreadable[column] = true }
                 }
             }
         }

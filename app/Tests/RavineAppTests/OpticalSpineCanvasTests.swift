@@ -17,7 +17,7 @@ import Testing
     final class Bench {
         let view = OpticalSpineCanvasNSView()
         var now: Int64
-        private var series = GrainSeries()
+        private(set) var series = GrainSeries()
         private var seq: UInt64 = 0
         private var lastLineNs = start
 
@@ -56,6 +56,31 @@ import Testing
                 activeLens: lens, activeSpan: nil,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 1, startNs: $0, endNs: $0) },
                 verifyFailTimeNs: nil, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+        }
+
+        /// What each stratum's layer holds, from Model to Report.
+        func strata() throws -> [Data] {
+            try Self.strata(of: view)
+        }
+
+        /// What a view that never drew before holds for the same lines, at the same moment.
+        func freshStrata() throws -> [Data] {
+            let fresh = OpticalSpineCanvasNSView()
+            fresh.clock = { [unowned self] in now }
+            fresh.palette = view.palette
+            fresh.frame = view.frame
+            fresh.apply(model(lens: .record, selected: nil))
+            defer { fresh.tearDown() }
+            return try Self.strata(of: fresh)
+        }
+
+        private static func strata(of view: OpticalSpineCanvasNSView) throws -> [Data] {
+            let images = try #require(view.layer?.sublayers?.first?.sublayers)
+            return try images[1...5].map { layer in
+                let contents = try #require(layer.contents)
+                let image = contents as! CGImage
+                return try #require(image.dataProvider?.data) as Data
+            }
         }
 
         /// A pointer event `x` points from the left, over the Tool stratum.
@@ -170,5 +195,69 @@ import Testing
         let axis = SpineAxis(t0: Self.start, t1: bench.now, width: 1000)
         #expect(try bench.click(x: 400) == axis.time(at: 400))
         bench.view.tearDown()
+    }
+
+    /// The images' end cuts the grain's last bin when lines before and after it share one.
+    @Test func aKeptImageHoldsWhatAFreshViewWouldDraw() throws {
+        let bench = Bench()
+        // Enough lines for a bin to last half a second, all in the first half of the bench.
+        for i in 0..<6000 { bench.record("tool_call", at: Self.start + Int64(i) * 300_000_000) }
+        let bin = bench.series.binWidthNs
+        #expect(bin > Self.second / 4)
+        // The first line of the bin is what the images' end is drawn at; the second is past it.
+        bench.now = (bench.now / bin + 1) * bin
+        bench.record("tool_call", at: bench.now)
+        bench.apply()
+        let end = bench.view.drawnAxis?.t1
+        bench.now += bin / 2
+        for kind in ["tool_call", "model_call", "report"] { bench.record(kind, at: bench.now) }
+        bench.apply()
+        #expect(bench.view.drawnAxis?.t1 == end)
+        let kept = try bench.strata()
+        let fresh = try bench.freshStrata()
+        for (stratum, name) in DesignCopy.strata.enumerated() {
+            #expect(kept[stratum] == fresh[stratum], "\(name)")
+        }
+        bench.view.tearDown()
+    }
+
+    /// Wherever the end cuts the lines, each is counted in one column: any end, bins of any width.
+    @Test func everyLineCountsOnceWhereverTheEndFalls() {
+        var random = SplitMix64(state: 7)
+        for round in 0..<200 {
+            var series = GrainSeries()
+            let count = Int.random(in: 1...40, using: &random)
+            // A computer a day old: its bins last long enough to hold several lines.
+            let day = 86_400 * Self.second
+            if round.isMultiple(of: 2) {
+                for i in 0..<4_200 { series.append(lines: [Self.line("host_reached", at: Int64(i) * day / 4_200)][...], unreadableTimes: []) }
+            }
+            let base = Int64.random(in: 0..<day, using: &random)
+            var times: [Int64] = []
+            for _ in 0..<count { times.append(base + Int64.random(in: 0..<(60 * Self.second), using: &random)) }
+            series.append(lines: times.map { Self.line("tool_call", at: $0) }[...], unreadableTimes: [])
+            let end = base + Int64.random(in: 0..<(60 * Self.second), using: &random)
+            let axis = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 8), GrainKnot(timeNs: max(1, end), x: 992)])
+            let columns = GrainBenchColumns.project(sources: [GrainBenchSource(series: series, fromNs: 0)], axis: axis, columnPitch: 2)
+            #expect(columns.own[1].reduce(0, +) == UInt64(count), "round \(round)")
+            let past = times.filter { $0 > end + series.binWidthNs }.count
+            #expect(columns.own[1].last! >= UInt64(past), "round \(round)")
+        }
+    }
+
+    private static func line(_ kind: String, at timeNs: Int64) -> RecordLine {
+        Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: timeNs, kind: kind, fields: [:], outside: "test")
+    }
+
+    private struct SplitMix64: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
     }
 }

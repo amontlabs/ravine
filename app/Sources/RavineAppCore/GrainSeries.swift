@@ -132,16 +132,20 @@ public struct GrainSeries: Equatable, Sendable {
 
     /// A compacted bin's counts and marks land at the midpoint of its occupied span inside
     /// the request. When a column cuts a bin the projection has the bin's time precision.
-    public func project(columnCount: Int, t0: Int64, t1: Int64) -> GrainProjection {
+    ///
+    /// With `keepsLater`, what comes after `t1` counts in the last column, and a bin that `t1` cuts
+    /// lands once, where its whole span puts it.
+    public func project(columnCount: Int, t0: Int64, t1: Int64, keepsLater: Bool = false) -> GrainProjection {
         var result = GrainProjection(columnCount: max(0, columnCount))
         guard columnCount > 0, t1 >= t0 else { return result }
         let span = UInt64(bitPattern: t1 &- t0)
-        for bin in bins.values where bin.last >= t0 && bin.first <= t1 {
+        for bin in bins.values where bin.last >= t0 && (keepsLater || bin.first <= t1) {
             let start = UInt64(bitPattern: max(bin.first, t0) &- t0)
-            let end = UInt64(bitPattern: min(bin.last, t1) &- t0)
+            let end = UInt64(bitPattern: (keepsLater ? bin.last : min(bin.last, t1)) &- t0)
             let offset = start + (end - start) / 2
             let column: Int
-            if span == 0 { column = 0 }
+            if offset > span { column = columnCount - 1 }
+            else if span == 0 { column = 0 }
             else if offset == span { column = columnCount - 1 }
             else {
                 let product = offset.multipliedFullWidth(by: UInt64(columnCount))
