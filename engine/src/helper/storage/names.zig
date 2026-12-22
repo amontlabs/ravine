@@ -669,6 +669,36 @@ pub const Names = struct {
         return false;
     }
 
+    /// The entries known of directory `ino`, one at a time.
+    pub fn entries(self: *const Names, ino: u32) Entries {
+        const d = self.dirs.find(ino) orelse return .{ .names = self, .blk = none };
+        return .{ .names = self, .blk = self.dirs.items[d].first };
+    }
+
+    pub const Entries = struct {
+        names: *const Names,
+        /// The block being read, and the entry in it.
+        blk: u32,
+        at: usize = 0,
+
+        pub const Entry = struct { block: u64, ino: u32, name: []const u8 };
+
+        pub fn next(self: *Entries) ?Entry {
+            for (0..dir_blocks_max + 1) |_| {
+                if (self.blk == none) return null;
+                const b = &self.names.blks.items[self.blk];
+                var it: Kept = .{ .bytes = self.names.listOf(b), .at = self.at };
+                if (it.next()) |e| {
+                    self.at = it.at;
+                    return .{ .block = b.block, .ino = e.ino, .name = e.name };
+                }
+                self.blk = b.after;
+                self.at = 0;
+            }
+            return null;
+        }
+    };
+
     /// The entry that names inode `ino`, or null when none known does. Of several, the newest.
     pub fn of(self: *const Names, ino: u32) ?Found {
         const b = &self.blks.items[self.pairs.items[self.pairs.find(ino) orelse return null].blk];

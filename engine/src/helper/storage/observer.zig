@@ -402,8 +402,10 @@ const Marks = struct {
     made: u32 = 0,
     replaced: u32 = 0,
     named: u32 = 0,
-    /// Is a directory or was one, and of those: one whose names were all known before.
+    /// Is a directory or was one, and of those: one that is gone, and one whose names were all
+    /// known before.
     dirs: u32 = 0,
+    dirs_gone: u32 = 0,
     whole: u32 = 0,
 };
 /// Some of the entries of a directory's block, by their order in it.
@@ -1249,6 +1251,7 @@ pub const Observer = struct {
         for (tags, marks) |tag, m| {
             if (m.removed != 0) self.inodeBlock(seq, tag.fs_block, m.removed, m.made);
         }
+        for (tags, marks) |tag, m| self.dirsGone(seq, tag.fs_block, m.dirs_gone);
         self.nameTxn(tags, marks);
         // Inodes first: a directory's inode names the blocks its entries are in.
         for (tags, marks) |tag, m| {
@@ -1364,6 +1367,7 @@ pub const Observer = struct {
                 m.dirs |= bit;
                 if (self.names.whole(first + c.index)) m.whole |= bit;
             }
+            if (was_named and isDirectory(&c.o) and (other or c.n.links == 0 or !isDirectory(&c.n))) m.dirs_gone |= bit;
         }
     }
 
@@ -1392,6 +1396,20 @@ pub const Observer = struct {
         while (it.next()) |c| {
             const bit = @as(u32, 1) << c.index;
             if (which & bit != 0) self.inodeChanged(seq, b, first + c.index, &c.o, &c.n, made & bit != 0);
+        }
+    }
+
+    /// Says each name that went with a directory of `gone`: the kernel frees a directory's blocks
+    /// without logging what they lose. Names that are not all known are a gap.
+    fn dirsGone(self: *Observer, seq: u32, b: u64, gone: u32) void {
+        if (gone == 0) return;
+        const first = self.firstInodeOf(b) orelse return;
+        for (0..32) |i| {
+            if (gone >> @intCast(i) & 1 == 0) continue;
+            const dir = first + @as(u32, @intCast(i));
+            var it = self.names.entries(dir);
+            while (it.next()) |e| self.nameGoes(seq, e.block, dir, .{ .ino = e.ino, .name = e.name });
+            if (!self.names.whole(dir)) self.gap(.{ .reason = .table_full, .commit = seq, .ino = dir });
         }
     }
 
@@ -2939,6 +2957,35 @@ test "a new directory's block tells none of the names a removed one left in it" 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expectEqualStrings("create /new/f gen 1\ncreate /new gen 1\n", try told(r, &obs, &out));
+}
+
+test "a directory removed with all it holds in one commit tells each name in it" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 12, 40, image.root_ino, image.root_block, "d");
+    try image.makeDir(r.disk, 13, 41, 12, 40, "sub");
+    try image.makeFile(r.disk, 14, 42, 41, "f", "x");
+    try image.makeFile(r.disk, 15, 43, 40, "kept", "x");
+    try image.addEntry(r.disk, image.root_block, 15, "too", 1);
+    r.sync();
+    std.mem.writeInt(u16, r.disk[image.inodeBlock(15) * block_size + 14 * image.inode_size + 26 ..][0..2], 2, .little);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // rm -rf /d: the kernel revokes its blocks, and logs nothing of what they held.
+    for ([_]u32{ 13, 14 }) |ino| removeFile(r, ino, image.root_block, "-");
+    removeFile(r, 12, image.root_block, "d");
+    std.mem.writeInt(u16, r.logical[image.inodeBlock(15) * block_size + 14 * image.inode_size + 26 ..][0..2], 1, .little);
+    var j: image.Journal = .{};
+    try j.revoke(r.disk, &.{ 40, 41 }, &r.touched, testing.allocator);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var paths: std.ArrayList(u8) = .empty;
+    defer paths.deinit(testing.allocator);
+    for (r.unlinked.items) |p| try paths.print(testing.allocator, "{s}\n", .{p});
+    try testing.expectEqualStrings("/d/sub\n/d/kept\n/d/sub/f\n/d\n", paths.items);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {

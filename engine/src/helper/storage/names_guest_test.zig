@@ -1,9 +1,10 @@
-//! The observer's paths held to the guest's own tree. A guest makes, moves, links and removes
-//! files and directories at random over the journal of a small disk, writes its blocks in place
-//! when it likes, goes back to a checkpoint, loses transactions the observer never sees whole,
-//! and starts again with its log full or empty; the names are read beside it, a write landing
-//! between any two of the reader's calls. Whatever the order, a path given is one the tree has
-//! for that inode, and with nothing missed and the names read, each inode of the tree has one.
+//! The observer's paths and facts held to the guest's own tree. A guest makes, moves, links and
+//! removes files and directories at random over the journal of a small disk, writes its blocks in
+//! place when it likes, loses transactions the observer never sees whole, and starts again with
+//! its log full or empty; the names are read beside it, a write landing between any two of the
+//! reader's calls. Whatever the order, a path given is one the tree has for that inode, and with
+//! nothing missed and the names read, each inode of the tree has one. With nothing missed, the
+//! names each transaction's facts say went and came are those the tree lost and took.
 
 const std = @import("std");
 const ext4 = @import("ext4.zig");
@@ -53,6 +54,10 @@ const Guest = struct {
     freed: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
     /// Committed and not written in place yet.
     pending: std.AutoArrayHashMapUnmanaged(u64, void) = .empty,
+    /// The names each commit takes away and gives, until the observer has said them.
+    said: std.ArrayList(Said) = .empty,
+    /// The tree as the last commit left it, a line a name.
+    tree: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// `logical` as the last commit left it: what a checkpoint writes in place.
     committed: []u8,
     j: image.Journal = .{ .base = journal_at },
@@ -82,6 +87,10 @@ const Guest = struct {
         for (&g.nodes) |*n| n.entries.deinit(gpa);
         g.dirty.deinit(gpa);
         g.freed.deinit(gpa);
+        for (g.said.items) |*x| x.deinit();
+        g.said.deinit(gpa);
+        for (g.tree.keys()) |k| gpa.free(k);
+        g.tree.deinit(gpa);
         g.pending.deinit(gpa);
         g.landing.deinit(gpa);
         g.bytes.deinit(gpa);
@@ -275,12 +284,31 @@ const Guest = struct {
             for (g.dirty.keys()) |b| try g.pending.put(gpa, b, {});
             g.dirty.clearRetainingCapacity();
             @memcpy(g.committed, g.logical);
+            try g.treeCommitted(g.j.seq - 1);
         }
         for (touched.items) |b| {
             try g.landing.append(gpa, b);
             try g.bytes.append(gpa, scratch[@intCast(b * bs)..][0..bs].*);
         }
         touched.deinit(gpa);
+    }
+
+    /// Notes what transaction `seq` does to the names of the tree.
+    fn treeCommitted(g: *Guest, seq: u32) !void {
+        var next: std.StringArrayHashMapUnmanaged(void) = .empty;
+        errdefer next.deinit(gpa);
+        for (&g.nodes, 0..) |*n, dir| for (n.entries.items) |e| {
+            const line = try lineOf(@intCast(dir), e.name, e.ino, g.nodes[e.ino].gen);
+            const slot = try next.getOrPut(gpa, line);
+            if (slot.found_existing) gpa.free(line);
+        };
+        var said: Said = .{ .seq = seq };
+        for (g.tree.keys()) |k| if (!next.contains(k)) try said.add('-', k);
+        for (next.keys()) |k| if (!g.tree.contains(k)) try said.add('+', k);
+        for (g.tree.keys()) |k| gpa.free(k);
+        g.tree.deinit(gpa);
+        g.tree = next;
+        try g.said.append(gpa, said);
     }
 
     /// Commits what changed, written in place first when the log has no room.
@@ -314,6 +342,40 @@ const Guest = struct {
     }
 };
 
+fn lineOf(dir: u32, name: []const u8, ino: u32, gen: u32) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{d}/{s} {d}.{d}", .{ dir, name, ino, gen });
+}
+
+/// Names taken away (`-`) and given (`+`) by one transaction, each `dir/name inode.generation`.
+const Said = struct {
+    seq: u32,
+    lines: std.ArrayList([]u8) = .empty,
+
+    fn deinit(s: *Said) void {
+        for (s.lines.items) |l| gpa.free(l);
+        s.lines.deinit(gpa);
+    }
+
+    fn add(s: *Said, sign: u8, line: []const u8) !void {
+        const l = try std.fmt.allocPrint(gpa, "{c}{s}", .{ sign, line });
+        errdefer gpa.free(l);
+        try s.lines.append(gpa, l);
+    }
+
+    fn less(_: void, a: []u8, b: []u8) bool {
+        return std.mem.lessThan(u8, a, b);
+    }
+
+    /// Whether the two say the same names, each once.
+    fn same(a: *Said, b: *Said) bool {
+        std.mem.sort([]u8, a.lines.items, {}, less);
+        std.mem.sort([]u8, b.lines.items, {}, less);
+        if (a.lines.items.len != b.lines.items.len) return false;
+        for (a.lines.items, b.lines.items) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+};
+
 /// The observer of a guest, its names read beside the guest's writes.
 const Run = struct {
     g: Guest,
@@ -330,12 +392,68 @@ const Run = struct {
 
     /// A gap was said since every name was last known.
     missed: bool = false,
+    /// The names the facts of the transaction being applied say.
+    heard: Said = .{ .seq = 0 },
+    /// Some of its names were a gap: those told are still each one of its own.
+    unsure: bool = false,
+    wrong: bool = false,
+    /// Holds each transaction's facts to what it did.
+    exact: bool = false,
 
     fn emit(ctx: *anyopaque, e: observer.Event) void {
         const r: *Run = @ptrCast(@alignCast(ctx));
         switch (e) {
-            .gap => r.missed = true,
-            .fact, .commit => {},
+            .gap => |g| {
+                r.missed = true;
+                r.unsure = r.unsure or g.ino != 0;
+            },
+            .fact => |f| r.hear(&f.fact) catch {
+                r.wrong = true;
+            },
+            .commit => |seq| r.committed(seq),
+        }
+    }
+
+    fn hear(r: *Run, f: *const @FieldType(@FieldType(observer.Event, "fact"), "fact")) !void {
+        const key = f.file orelse return;
+        const entry = f.entry orelse return;
+        const line = try lineOf(@intCast(entry.parent), entry.name.slice(), @intCast(key.ino), key.gen);
+        defer gpa.free(line);
+        switch (f.op) {
+            .create, .link => try r.heard.add('+', line),
+            .unlink => try r.heard.add('-', line),
+            .rename => {
+                const o = f.old orelse return error.NoOldName;
+                const was = try lineOf(@intCast(o.parent), o.name.slice(), @intCast(key.ino), key.gen);
+                defer gpa.free(was);
+                try r.heard.add('-', was);
+                try r.heard.add('+', line);
+            },
+            .write, .change, .unowned => {},
+        }
+    }
+
+    fn committed(r: *Run, seq: u32) void {
+        defer {
+            r.heard.deinit();
+            r.heard = .{ .seq = 0 };
+            r.unsure = false;
+        }
+        while (r.g.said.items.len > 0) {
+            var want = r.g.said.orderedRemove(0);
+            defer want.deinit();
+            if (want.seq != seq) continue;
+            if (!r.exact) return;
+            if (!r.unsure) {
+                if (!r.heard.same(&want)) r.wrong = true;
+                return;
+            }
+            for (r.heard.lines.items) |l| {
+                for (want.lines.items) |w| {
+                    if (std.mem.eql(u8, l, w)) break;
+                } else r.wrong = true;
+            }
+            return;
         }
     }
 
@@ -399,6 +517,8 @@ const Run = struct {
     fn stop(r: *Run) void {
         r.reader.deinit();
         r.obs.deinit();
+        r.heard.deinit();
+        r.heard = .{ .seq = 0 };
     }
 
     /// The kernel starts: it writes in place what the log it finds holds, and empties the log. The
@@ -426,6 +546,7 @@ const Run = struct {
 
     /// No path given is wrong; with `whole`, none is missing.
     fn check(r: *Run, whole: bool) !void {
+        if (r.wrong) return error.WrongFact;
         var buf: [observer.path_max]u8 = undefined;
         for (image.first_ino..image.inodes + 1) |i| {
             const ino: u32 = @intCast(i);
@@ -457,7 +578,7 @@ const cramped: observer.Limits = .{
 fn play(seed: u64, limits: observer.Limits, faults: bool, roomy: bool) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    var r: Run = .{ .g = undefined, .scratch = try gpa.alloc(u8, disk_blocks * bs) };
+    var r: Run = .{ .g = undefined, .scratch = try gpa.alloc(u8, disk_blocks * bs), .exact = !faults };
     defer gpa.free(r.scratch);
     try r.g.init(rand);
     defer r.g.deinit();
@@ -550,6 +671,15 @@ test "after transactions the observer missed, no path is wrong and every path co
 
 test "with every table full, no path is wrong" {
     for (0..seeds) |seed| play(seed, cramped, true, false) catch |err| {
+        std.debug.print("seed {d}\n", .{seed});
+        return err;
+    };
+}
+
+test "with no room for the disk's names, a fact told is true and the rest is a gap" {
+    var limits = small;
+    limits.names = cramped.names;
+    for (0..seeds) |seed| play(seed, limits, false, false) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         return err;
     };
