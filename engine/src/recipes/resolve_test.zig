@@ -413,3 +413,38 @@ test "an update of a whole recipe looks for the newest nixpkgs commit even when 
         try testing.expectEqualStrings(fixtures.rev_a, &kept.value.nixpkgs[0].rev);
     }
 }
+
+const head_a_json = "\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}";
+
+test "facts a lock cannot hold are refused with the package's name and the reason" {
+    const names_17 = "[\"n0\"" ++ fixtures.repeat(",\"n\"", 16) ++ "]";
+    const hosts_9 = "[\"example.com\"" ++ fixtures.repeat(",\"example.org\"", 8) ++ "]";
+    const downloads_5 = "[\"https://example.com/a\"" ++ fixtures.repeat(",\"https://example.com/b\"", 4) ++ "]";
+    const nixpkgs_line = "tool = \"latest\"\n";
+    const url_line = "tool = \"https://example.com/tool\"\n";
+    const cases = [_]struct { line: []const u8, facts: []const u8, why: []const u8 }{
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"1.0\",\"unfree\":true,\"unfree_names\":" ++ names_17 ++ ",\"arm64\":{\"prebuilt\":true}", .why = "17 unfree" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"1.0\",\"unfree\":true,\"unfree_names\":[\"a b\"],\"arm64\":{\"prebuilt\":true}", .why = "unfree" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"1.0\",\"arm64\":{\"prebuilt\":false,\"downloads\":" ++ downloads_5 ++ "}", .why = "5 downloads" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"1.0\",\"arm64\":{\"prebuilt\":false,\"downloads\":[\"https://example.com/a?b=c\"]}", .why = "https://example.com/a?b=c" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"1.0\",\"arm64\":{}", .why = "prebuilt" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"unstable-2022-03-06\",\"arm64\":{\"prebuilt\":true}", .why = "unstable-2022-03-06" },
+        .{ .line = nixpkgs_line, .facts = "\"version\":\"\",\"arm64\":{\"prebuilt\":true}", .why = "no version" },
+        .{ .line = url_line, .facts = "\"arm64\":{\"url\":\"https://example.com/tool\",\"sha256\":\"" ++ fixtures.sha_a ++ "\",\"hosts\":" ++ hosts_9 ++ "}", .why = "9 hosts" },
+        .{ .line = url_line, .facts = "\"arm64\":{\"url\":\"https://example.com/tool\",\"hosts\":[\"example.com\"]}", .why = "checksum" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("facts: {s}\n", .{case.facts});
+        const src = try std.mem.concat(gpa, u8, &.{ fixtures.bare, "[packages]\n", case.line });
+        defer gpa.free(src);
+        const recipe = try read(src);
+        defer gpa.destroy(recipe);
+        const json = try std.mem.concat(gpa, u8, &.{ "{" ++ head_a_json ++ ",\"packages\":[{\"name\":\"tool\",\"status\":\"ok\",", case.facts, "}]}" });
+        defer gpa.free(json);
+        var report: resolve.Report = .{};
+        try testing.expectError(error.ResolveFailed, resolve.parseAndMerge(gpa, recipe, null, .add, .all, json, &report));
+        try testing.expectEqualStrings("tool", report.package());
+        errdefer std.debug.print("detail: {s}\n", .{report.detail()});
+        try testing.expect(std.mem.indexOf(u8, report.detail(), case.why) != null);
+    }
+}

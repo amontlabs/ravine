@@ -101,6 +101,13 @@ pub const Report = struct {
         return err;
     }
 
+    /// `refuse` with a reason that names what was found.
+    fn refuseFmt(r: *Report, name: []const u8, comptime fmt: []const u8, args: anytype, err: Error) Error {
+        r.setPackage(name);
+        r.setDetailFmt(fmt, args);
+        return err;
+    }
+
     pub fn setDetail(r: *Report, msg: []const u8) void {
         const n = @min(msg.len, r.detail_buf.len);
         @memcpy(r.detail_buf[0..n], msg[0..n]);
@@ -386,19 +393,20 @@ pub fn parseAndMerge(
                             }
                         }
                     }
-                    report.setPackage(rp.name);
-                    report.setDetailFmt("asked {s}, {s} holds {s}", .{ rp.asks, nix.nixpkgs_branch, raw.version });
-                    return error.PinUnsatisfied;
+                    return report.refuseFmt(rp.name, "asked {s}, {s} holds {s}", .{ rp.asks, nix.nixpkgs_branch, raw.version }, error.PinUnsatisfied);
                 }
+                try checkVersion(rp.name, raw.version, report);
                 const chosen_commit: nix.NixpkgsCommit = if (orig.rev) |want_rev|
                     findExplicitCommit(doc.explicit_commits, want_rev) orelse
                         return report.refuse(rp.name, "explicit nixpkgs commit was not resolved", error.ResolveFailed)
                 else
                     head_commit;
                 const cidx = try internCommit(&commits_buf, &commits_len, chosen_commit);
-                if (raw.unfree_names.len > nix.pkg_unfree_names_max) return error.ResolveFailed;
+                if (raw.unfree_names.len > nix.pkg_unfree_names_max) {
+                    return report.refuseFmt(rp.name, "this package is made of {d} unfree packages, and a lock names at most {d} for one package", .{ raw.unfree_names.len, nix.pkg_unfree_names_max }, error.ResolveFailed);
+                }
                 for (raw.unfree_names) |un| {
-                    if (!nix.validUnfreeName(un)) return error.ResolveFailed;
+                    if (!nix.validUnfreeName(un)) return report.refuseFmt(rp.name, "a lock cannot hold the unfree package name \"{s}\"", .{un}, error.ResolveFailed);
                 }
                 dst.* = .{
                     .name = try a.dupe(u8, rp.name),
@@ -407,8 +415,8 @@ pub fn parseAndMerge(
                         .nixpkgs_index = cidx,
                         .unfree = raw.unfree,
                         .unfree_names = if (raw.unfree) try nix.OwnedResolved.cloneStringSlice(a, raw.unfree_names) else &.{},
-                        .arm64 = if (raw.arm64) |ar| try dupNixpkgsArch(a, ar) else null,
-                        .x86_64 = if (raw.x86_64) |ar| try dupNixpkgsArch(a, ar) else null,
+                        .arm64 = if (raw.arm64) |ar| try dupNixpkgsArch(a, ar, rp.name, report) else null,
+                        .x86_64 = if (raw.x86_64) |ar| try dupNixpkgsArch(a, ar, rp.name, report) else null,
                     } },
                 };
             },
@@ -420,10 +428,12 @@ pub fn parseAndMerge(
                 else
                     "direct";
                 if (rp.asks.len != 0 and !rp.isLatest() and !std.mem.eql(u8, ver_text, rp.asks)) {
-                    report.setPackage(rp.name);
-                    report.setDetailFmt("asked {s}, resolved {s}", .{ rp.asks, ver_text });
-                    return error.PinUnsatisfied;
+                    return report.refuseFmt(rp.name, "asked {s}, resolved {s}", .{ rp.asks, ver_text }, error.PinUnsatisfied);
                 }
+                if (raw.version.len != 0) switch (rp.origin) {
+                    .github => try checkVersion(rp.name, ver_text, report),
+                    .nixpkgs, .url => {},
+                };
                 dst.* = .{
                     .name = try a.dupe(u8, rp.name),
                     .version = try a.dupe(u8, ver_text),
@@ -542,28 +552,39 @@ fn copyPreviousPackage(
     return .{ .name = name, .version = version, .kind = kind };
 }
 
-fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw) Error!nix.NixpkgsArch {
-    const prebuilt = ar.prebuilt orelse return error.ResolveFailed;
-    if (ar.downloads.len > nix.pkg_downloads_max) return error.ResolveFailed;
+/// Refuses a version a lock cannot hold, by the package's name.
+fn checkVersion(pkg_name: []const u8, version: []const u8, report: *Report) Error!void {
+    if (catalog.validVersion(version)) return;
+    if (version.len == 0) return report.refuse(pkg_name, "this package states no version, and a lock holds each package's exact one", error.ResolveFailed);
+    return report.refuseFmt(pkg_name, "a lock cannot hold the version \"{s}\": one starts with a digit and holds letters, digits, ., - and +", .{version}, error.ResolveFailed);
+}
+
+fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report: *Report) Error!nix.NixpkgsArch {
+    const prebuilt = ar.prebuilt orelse return report.refuse(pkg_name, "resolve computer did not say whether this package is prebuilt", error.ResolveFailed);
+    if (ar.downloads.len > nix.pkg_downloads_max) {
+        return report.refuseFmt(pkg_name, "this package is not prebuilt and needs {d} downloads, and a lock holds at most {d} for one package", .{ ar.downloads.len, nix.pkg_downloads_max }, error.ResolveFailed);
+    }
     for (ar.downloads) |u| {
-        const parsed = catalog.parseHttpsUrl(u) orelse return error.ResolveFailed;
-        if (catalog.classifyHost(parsed.host) != .public) return error.ResolveFailed;
+        const parsed = catalog.parseHttpsUrl(u) orelse
+            return report.refuseFmt(pkg_name, "this package downloads from {s}, which is not a plain https address a lock can hold", .{u}, error.ResolveFailed);
+        if (catalog.classifyHost(parsed.host) != .public) return report.refuseFmt(pkg_name, "this package downloads from non-public host {s}", .{parsed.host}, error.ResolveFailed);
     }
     return nix.OwnedResolved.cloneNixpkgsArch(a, .{ .prebuilt = prebuilt, .downloads = ar.downloads });
 }
 
 fn dupDirectArch(a: std.mem.Allocator, ar: ArchRaw, pkg_name: []const u8, report: *Report) Error!nix.DirectArch {
-    const url = ar.url orelse return error.ResolveFailed;
-    const sha = ar.sha256 orelse return error.ResolveFailed;
+    const url = ar.url orelse return report.refuse(pkg_name, "resolve computer returned no address for this package", error.ResolveFailed);
+    const sha = ar.sha256 orelse return report.refuse(pkg_name, "resolve computer returned no checksum for this package", error.ResolveFailed);
     if (!catalog.validSha256(sha)) return report.refuse(pkg_name, "resolve computer produced an invalid SHA-256", error.ResolveFailed);
     const parsed = catalog.parseHttpsUrl(url) orelse return report.refuse(pkg_name, "resolved URL is not a valid https address", error.DownloadFailed);
     if (catalog.classifyHost(parsed.host) != .public) return report.refuse(pkg_name, "resolved URL points to a non-public host", error.DownloadFailed);
-    if (ar.hosts.len == 0 or ar.hosts.len > nix.pkg_hosts_max) return error.ResolveFailed;
+    if (ar.hosts.len == 0) return report.refuse(pkg_name, "resolve computer returned no download host for this package", error.ResolveFailed);
+    if (ar.hosts.len > nix.pkg_hosts_max) {
+        return report.refuseFmt(pkg_name, "this download goes through {d} hosts, and a lock holds at most {d} for one package", .{ ar.hosts.len, nix.pkg_hosts_max }, error.ResolveFailed);
+    }
     for (ar.hosts) |h| {
         if (!catalog.validHost(h) or catalog.classifyHost(h) != .public) {
-            report.setPackage(pkg_name);
-            report.setDetailFmt("download redirected to non-public host {s}", .{h});
-            return error.DownloadFailed;
+            return report.refuseFmt(pkg_name, "download redirected to non-public host {s}", .{h}, error.DownloadFailed);
         }
     }
     return nix.OwnedResolved.cloneDirectArch(a, .{ .url = url, .sha256 = sha[0..nix.hash_hex_len].*, .hosts = ar.hosts });
