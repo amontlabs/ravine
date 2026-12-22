@@ -462,15 +462,8 @@ private struct HistoryRevertControl: View {
             .frame(height: 22)
         } else {
             let isRestore: Bool = if case .restoreCheckpoint = revert.call { true } else { false }
-            let title: String = switch revert.call {
-            case .restoreCheckpoint(_, let cp): "Restore #\(cp)…"
-            case .revokeHost: "Revoke"
-            case .readHost: "Turn reading on"
-            case .unreadHost: "Turn reading off"
-            case .setNetworkMode(_, let mode): "Set back to \(mode.rawValue)"
-            case .detachSecret: "Detach"
-            case .revokeService: "Revoke"
-            }
+            // A restore asks first.
+            let title = revert.title + (isRestore ? "…" : "")
 
             Button {
                 guard live, !held else { return }

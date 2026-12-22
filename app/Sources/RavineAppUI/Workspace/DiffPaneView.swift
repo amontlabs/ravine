@@ -428,8 +428,7 @@ private struct DiffFactsKey: Equatable {
 /// line on, nothing in its record can be relied on, and its rail is drawn in carmine.
 enum LensVerifyMark {
     static func isTampered(_ line: RecordLine, computer: UInt64, pin: VerifyPin?) -> Bool {
-        guard let seq = pin?.seq, case .computer(let id) = line.computer, id == computer else { return false }
-        return line.seq >= seq
+        line.computer == .computer(computer) && RecordIntegrity.isTampered(seq: line.seq, failedFrom: pin?.seq)
     }
 }
 
