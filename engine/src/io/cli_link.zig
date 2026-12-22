@@ -686,6 +686,44 @@ test "install refuses to replace a symlink pointing outside Ravine.app and leave
     try testing.expectEqualStrings(foreign, on_disk);
 }
 
+/// Memory that runs out at `failing`'s index, and a link that someone changes under a call: once the
+/// call has read the link and keeps its path, the link points to `meanwhile`.
+const ChangingLink = struct {
+    failing: testing.FailingAllocator,
+    link: [:0]const u8,
+    meanwhile: ?[:0]const u8,
+
+    fn allocator(self: *ChangingLink) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn of(ctx: *anyopaque) *ChangingLink {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self = of(ctx);
+        if (self.meanwhile) |target| if (len == self.link.len and alignment == .@"1") {
+            sys.unlink(self.link) catch return null;
+            if (c.symlink(target, self.link) != 0) return null;
+            self.meanwhile = null;
+        };
+        return self.failing.allocator().rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return of(ctx).failing.allocator().rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return of(ctx).failing.allocator().rawRemap(memory, alignment, len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        of(ctx).failing.allocator().rawFree(memory, alignment, ra);
+    }
+};
+
 test "a link installed, moved or removed with no memory left frees what it holds once" {
     const gpa = testing.allocator;
     var td = try testdir.make();
@@ -697,21 +735,32 @@ test "a link installed, moved or removed with no memory left frees what it holds
     var app_buf: sys.PathBuf = undefined;
     const app = try makeFakeAppRavine(root, "Ravine.app", &app_buf);
     const opts: Options = .{ .app_ravine_path = app, .path_env = bin, .home_dir = root, .include_macos_standard_dirs = false };
-    // The link is absent, then points into another place Ravine was in.
-    for ([_]?[*:0]const u8{ null, "/moved/Ravine.app/Contents/Helpers/ravine" }) |before| {
+    const moved = "/moved/Ravine.app/Contents/Helpers/ravine";
+    const foreign = "/usr/local/bin/other";
+    for ([_]struct { op: *const fn (std.mem.Allocator, Options) Error!State, before: ?[:0]const u8, meanwhile: ?[:0]const u8 = null, status: Status, target: ?[]const u8 }{
+        .{ .op = install, .before = null, .status = .linked, .target = app },
+        .{ .op = install, .before = moved, .status = .linked, .target = app },
+        .{ .op = install, .before = foreign, .status = .file_in_way, .target = foreign },
+        .{ .op = remove, .before = null, .status = .absent, .target = null },
+        .{ .op = remove, .before = moved, .status = .absent, .target = null },
+        .{ .op = remove, .before = foreign, .status = .file_in_way, .target = foreign },
+        // Someone else's link took its place since it was looked at: it is left, and said.
+        .{ .op = remove, .before = moved, .meanwhile = foreign, .status = .file_in_way, .target = foreign },
+    }) |case| {
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var link_buf: sys.PathBuf = undefined;
             const link = try sys.pathZ(&link_buf, "{s}/ravine", .{bin});
             try sys.unlink(link);
-            if (before) |target| try testing.expectEqual(@as(c_int, 0), c.symlink(target, link.ptr));
-            var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
-            var made = install(failing.allocator(), opts) catch |err| {
+            if (case.before) |target| try testing.expectEqual(@as(c_int, 0), c.symlink(target, link.ptr));
+            var memory: ChangingLink = .{ .failing = .init(gpa, .{ .fail_index = fail_index }), .link = link, .meanwhile = case.meanwhile };
+            var made = case.op(memory.allocator(), opts) catch |err| {
                 try testing.expectEqual(error.OutOfMemory, err);
                 continue;
             };
             defer made.deinit(gpa);
-            try testing.expectEqualStrings(app, made.target_path.?);
+            try testing.expectEqual(case.status, made.status);
+            try testing.expectEqualDeep(case.target, @as(?[]const u8, made.target_path));
             break;
         }
     }
