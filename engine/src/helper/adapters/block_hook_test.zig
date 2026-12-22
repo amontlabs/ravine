@@ -610,24 +610,32 @@ test "a guest writing without a pause never keeps a moment waiting" {
 }
 
 /// The folder's calls passed on, with the disk's worker held at flushes of the test's choice until
-/// the control thread asked for a moment, and what was copied by the time each was made noted.
+/// a control thread asked for the hook, and what was copied by the time each came in noted.
 const Held = struct {
+    const Ask = struct {
+        /// The flush, counted from the change's first.
+        at: u64,
+        /// A checkpoint's moment, or, as a fork or a flush of the disk, the hook for itself.
+        what: enum { moment, turn } = .moment,
+    };
+    const asks_max = 6;
+
     r: *Rig,
     under: sio.StorageIo,
     vtable: sio.StorageIo.VTable,
-    /// The flushes at which a moment is asked for, checkpoint 2 and those after it.
-    asks: []const u64,
-    askers: [2]Asker = undefined,
-    threads: [2]std.Thread = undefined,
+    asks: []const Ask,
+    askers: [asks_max]Asker = undefined,
+    threads: [asks_max]std.Thread = undefined,
     asked: usize = 0,
-    made: usize = 0,
+    /// Calls the hook has, the one asked for among them, once it is asked for.
+    expect_callers: u32 = 1,
+    moments: usize = 0,
     flushes: u64 = 0,
-    copies_at_ask: [2]u64 = @splat(0),
-    copies_at_moment: [2]u64 = @splat(0),
+    copies_at_ask: [asks_max]u64 = @splat(0),
+    copies_as_let_in: [asks_max]u64 = @splat(0),
 
-    fn init(h: *Held, r: *Rig, asks: []const u64) void {
+    fn init(h: *Held, r: *Rig, asks: []const Ask) void {
         h.* = .{ .r = r, .under = r.store.s, .vtable = r.store.s.vtable.*, .asks = asks };
-        for (&h.askers, 2..) |*a, id| a.* = .{ .hook = &r.hook, .id = id };
         h.vtable.fullsync = fullsync;
         h.vtable.create = create;
         current = h;
@@ -639,15 +647,40 @@ const Held = struct {
         current = null;
     }
 
+    /// Waits for each control thread; every moment asked for was made.
+    fn join(h: *Held) !void {
+        for (0..h.asked) |i| {
+            h.threads[i].join();
+            switch (h.asks[i].what) {
+                .moment => try (h.askers[i].result orelse return error.TestUnexpectedResult),
+                .turn => {},
+            }
+        }
+    }
+
     var current: ?*Held = null;
+
+    fn turn(h: *Held, i: usize) void {
+        h.r.hook.enter();
+        defer h.r.hook.leave();
+        h.copies_as_let_in[i] = h.r.store.copies;
+    }
 
     fn fullsync(ptr: *anyopaque, handle: sio.Handle) sio.Error!void {
         const h = current orelse return error.Failed;
-        if (h.asked < h.asks.len and h.flushes == h.asks[h.asked]) {
-            h.copies_at_ask[h.asked] = h.r.store.copies;
-            h.threads[h.asked] = std.Thread.spawn(.{}, Asker.run, .{&h.askers[h.asked]}) catch return error.Failed;
+        if (h.asked < h.asks.len and h.flushes == h.asks[h.asked].at) {
+            const i = h.asked;
+            h.copies_at_ask[i] = h.r.store.copies;
             h.asked += 1;
-            h.r.awaitCallers(1) catch return error.Failed;
+            h.threads[i] = (switch (h.asks[i].what) {
+                .moment => blk: {
+                    h.moments += 1;
+                    h.askers[i] = .{ .hook = &h.r.hook, .id = 1 + h.moments };
+                    break :blk std.Thread.spawn(.{}, Asker.run, .{&h.askers[i]});
+                },
+                .turn => std.Thread.spawn(.{}, turn, .{ h, i }),
+            }) catch return error.Failed;
+            h.r.awaitCallers(h.expect_callers) catch return error.Failed;
         }
         h.flushes += 1;
         return h.under.vtable.fullsync(ptr, handle);
@@ -656,19 +689,40 @@ const Held = struct {
     fn create(ptr: *anyopaque, name: []const u8, exclusive: bool) sio.Error!sio.Handle {
         const h = current orelse return error.Failed;
         if (std.mem.endsWith(u8, name, ".data")) {
-            h.copies_at_moment[h.made] = h.r.store.copies;
-            h.made += 1;
+            for (h.asks[0..h.asked], h.askers[0..h.asked], 0..) |ask, asker, i| switch (ask.what) {
+                .moment => {
+                    var nb: [sio.name_max]u8 = undefined;
+                    if (std.mem.eql(u8, name, chain.data_name(&nb, asker.id))) h.copies_as_let_in[i] = h.r.store.copies;
+                },
+                .turn => {},
+            };
         }
         return h.under.vtable.create(ptr, name, exclusive);
     }
 };
 
+/// The guest changes the whole of its disk, which reads as zeros after, on the drive.
+fn changeAll(r: *Rig, kind: krun.WriteKind, blocks: u64) !void {
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(kind, 0, blocks * bs));
+    try testing.expect(r.hook.in_flight);
+    const s = r.sim.storage();
+    const h = try s.open(chain.disk_name);
+    try s.punch(h, 0, blocks * bs);
+    try s.fullsync(h);
+    s.close(h);
+    try r.done(kind, 0, blocks * bs, true);
+}
+
 test "a moment asked for while a change of the whole disk is copied is made after the batch under way, and holds the disk before the change" {
     const batches = 40;
     const blocks = batches * delta.batch_max;
-    // Asked for in the first batch, in the last one, and in the middle: then once more after the
-    // copies had started over for the first, past where they would have ended without.
-    const cases = [_][]const u64{ &.{0}, &.{2 * batches - 1}, &.{ batches, 2 * batches + 10 } };
+    // Asked for in the first batch, in the last one, and in the middle; then, once the copies had
+    // started over, the hook's turn, past where they would have ended without.
+    const cases = [_][]const Held.Ask{
+        &.{.{ .at = 0 }},
+        &.{.{ .at = 2 * batches - 1 }},
+        &.{ .{ .at = batches }, .{ .at = 2 * batches + 10, .what = .turn } },
+    };
     for ([_]krun.WriteKind{ .write, .write_zeroes, .discard }) |kind| {
         for (cases) |asks| {
             var r: Rig = undefined;
@@ -679,31 +733,126 @@ test "a moment asked for while a change of the whole disk is copied is made afte
             var held: Held = undefined;
             held.init(&r, asks);
             defer held.deinit();
-            try testing.expectEqual(krun.HookVerdict.proceed, r.before(kind, 0, blocks * bs));
-            try testing.expect(r.hook.in_flight);
-            const s = r.sim.storage();
-            const h = try s.open(chain.disk_name);
-            try s.punch(h, 0, blocks * bs);
-            try s.fullsync(h);
-            s.close(h);
-            try r.done(kind, 0, blocks * bs, true);
+            try changeAll(&r, kind, blocks);
             try testing.expectEqual(asks.len, held.asked);
-            for (0..asks.len) |i| {
-                held.threads[i].join();
-                try (held.askers[i].result orelse return error.TestUnexpectedResult);
-            }
+            try held.join();
             // Each came before the next batch: at most what was copied when it was asked for.
-            try testing.expectEqualSlices(u64, held.copies_at_ask[0..asks.len], held.copies_at_moment[0..asks.len]);
-            // Every checkpoint holds the disk as it was, whole, after a power cut too.
+            try testing.expectEqualSlices(u64, held.copies_at_ask[0..asks.len], held.copies_as_let_in[0..asks.len]);
+            // Both checkpoints hold the disk as it was, whole, after a power cut too.
             r.sim.crashAs(.lose_all);
             r.sim.restart();
-            for (1..asks.len + 2) |id| {
+            for ([_]u64{ 1, 2 }) |id| {
                 const got = try chain.readImage(gpa, r.sim.storage(), id, blocks, false);
                 defer gpa.free(got);
                 try testing.expectEqualSlices(u8, old, got);
             }
         }
     }
+}
+
+test "a change that started over for a checkpoint goes through, however many are asked for: it is copied twice, and one checkpoint keeps a copy to spare" {
+    const batches = 8;
+    const blocks = batches * delta.batch_max;
+    var r: Rig = undefined;
+    try r.init(blocks, true);
+    defer r.deinit();
+    const old = try gpa.dupe(u8, r.disk());
+    defer gpa.free(old);
+    // A checkpoint each time the copy reaches its last batch, six times.
+    var asks: [Held.asks_max]Held.Ask = undefined;
+    for (&asks, 1..) |*a, n| a.* = .{ .at = n * 2 * batches - 1 };
+    var held: Held = undefined;
+    held.init(&r, &asks);
+    defer held.deinit();
+    try changeAll(&r, .discard, blocks);
+    try held.join();
+    try testing.expectEqual(@as(u64, 2 * blocks), r.store.copies);
+    // The first came in at once. The second waited for the change, and holds the disk after it.
+    try testing.expectEqual(@as(usize, 2), held.asked);
+    try testing.expectEqual(held.copies_at_ask[0], held.copies_as_let_in[0]);
+    try testing.expectEqual(@as(?u64, 3), r.store.openId());
+    const zeros = try gpa.alloc(u8, old.len);
+    defer gpa.free(zeros);
+    @memset(zeros, 0);
+    for ([_][]const u8{ old, old, zeros }, 1..) |want, id| {
+        const got = try chain.readImage(gpa, r.sim.storage(), id, blocks, false);
+        defer gpa.free(got);
+        try testing.expectEqualSlices(u8, want, got);
+    }
+}
+
+/// A checkpoint asked for during the second copy of a change, and given up in the middle of it.
+const GivenUp = struct {
+    hook: *bh.Hook,
+    wanted: std.atomic.Value(bool) = .init(true),
+    made: ?bool = null,
+
+    fn isWanted(g: *GivenUp) bool {
+        return g.wanted.load(.acquire);
+    }
+
+    fn run(g: *GivenUp) void {
+        g.made = g.hook.takeMomentIf(3, g, isWanted) catch null;
+    }
+
+    var under: sio.StorageIo = undefined;
+    var rig: *Rig = undefined;
+    var self: *GivenUp = undefined;
+    var thread: ?std.Thread = null;
+    var flushes: u64 = 0;
+    var left_after: ?u64 = null;
+
+    fn fullsync(ptr: *anyopaque, handle: sio.Handle) sio.Error!void {
+        const at = flushes;
+        flushes += 1;
+        if (at == ask_at) {
+            thread = std.Thread.spawn(.{}, run, .{self}) catch return error.Failed;
+            rig.awaitCallers(1) catch return error.Failed;
+        } else if (at == give_up_at) {
+            self.wanted.store(false, .release);
+            rig.hook.nudge();
+        } else if (at > give_up_at and left_after == null and rig.hook.callers.load(.acquire) == 0) {
+            left_after = at;
+        }
+        return under.vtable.fullsync(ptr, handle);
+    }
+
+    // Two flushes a batch: the first copy ends after flushes 0 and 1, and the second goes from
+    // flush 2 to 17.
+    const ask_at = 4;
+    const give_up_at = 8;
+};
+
+test "a checkpoint given up while it waits for a change that goes through leaves at the next batch, and none is made of it" {
+    const batches = 8;
+    const blocks = batches * delta.batch_max;
+    var r: Rig = undefined;
+    try r.init(blocks, true);
+    defer r.deinit();
+    var g: GivenUp = .{ .hook = &r.hook };
+    GivenUp.under = r.store.s;
+    GivenUp.rig = &r;
+    GivenUp.self = &g;
+    GivenUp.thread = null;
+    GivenUp.flushes = 0;
+    GivenUp.left_after = null;
+    var held: Held = undefined;
+    held.init(&r, &.{.{ .at = 0 }});
+    defer held.deinit();
+    // Over the folder that asks for the first checkpoint, in the first batch.
+    var vtable = r.store.s.vtable.*;
+    vtable.fullsync = GivenUp.fullsync;
+    GivenUp.under = r.store.s;
+    r.store.s.vtable = &vtable;
+    try changeAll(&r, .discard, blocks);
+    r.store.s = GivenUp.under;
+    try held.join();
+    (GivenUp.thread orelse return error.TestUnexpectedResult).join();
+    try testing.expectEqual(@as(?bool, false), g.made);
+    // The rest of the batch under way, two flushes at most, and no more.
+    try testing.expect((GivenUp.left_after orelse return error.TestUnexpectedResult) <= GivenUp.give_up_at + 2);
+    try testing.expectEqual(@as(?u64, 2), r.store.openId());
+    try testing.expectEqual(@as(u32, 0), r.hook.parked);
 }
 
 /// The folder's calls passed on for the random histories: a moment is asked for at a flush drawn

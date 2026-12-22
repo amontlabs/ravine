@@ -679,6 +679,7 @@ pub const Runner = struct {
         // that one about to wait hears it.
         if (r.hook_ready) {
             r.hook.enter();
+            r.hook.nudge();
             r.hook.leave();
         }
         // The links and the ports send events through the server: they end first.

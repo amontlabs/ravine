@@ -22,8 +22,11 @@
 //! A change longer than a batch is copied a batch at a time, each on the drive before the next,
 //! and a control thread that waits comes in between two. Nothing of the change has landed then, so
 //! a moment made there holds the disk without it, and the change is copied again, from its first
-//! block, for the new checkpoint. From the last look at who waits until the change is in flight,
-//! the lock is never let go.
+//! block, for the new checkpoint. That happens once: a change that started over goes through, and
+//! a moment asked for during its second copy waits for it to be done, as for one in flight. So a
+//! change lands within two copies however many checkpoints are asked for, and one checkpoint at
+//! most keeps a copy of what did not change after it. From the last look at who waits until the
+//! change is in flight, the lock is never let go.
 //!
 //! A copy or a flush that fails fails the change and pauses the store; `pausedByFault` tells
 //! the helper's control loop to pause the computer. A change past the disk's end is refused and
@@ -74,7 +77,7 @@ pub const Stats = struct {
     zeroes_unread: u64 = 0,
     /// Changes libkrun said failed after `before` let them through.
     failed_after: u64 = 0,
-    /// Moments that waited for a change in flight.
+    /// Moments that waited for a change in flight, or for one that goes through.
     moments_waited: u64 = 0,
 };
 
@@ -111,11 +114,21 @@ pub const Hook = struct {
     fault_word: std.atomic.Value(u64) = .init(0),
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
+    /// The change being copied started over for a moment: the next one waits until it is done.
+    goes_through: bool = false,
     /// Calls of the control threads that wait for `mutex` or hold it, each counted before it asks:
     /// `before` lets them in before a new change, and between two batches of a long one.
     callers: std.atomic.Value(u32) = .init(0),
-    /// Signalled when the change in flight is done, and when a control thread leaves.
+    /// Those of `callers` that wait until the change at hand is done. Between two batches of it
+    /// they are let in only to look, at each nudge, whether they are still wanted.
+    parked: u32 = 0,
+    nudges: std.atomic.Value(u32) = .init(0),
+    /// The last nudge a parked call looked for. One checkpoint is asked for at a time.
+    nudge_seen: u32 = 0,
+    /// Signalled when the change at hand is done or refused, and at a nudge: for parked calls.
     settled: io.sys.Cond = .{},
+    /// Signalled when a control thread leaves or parks: for the disk's worker.
+    cleared: io.sys.Cond = .{},
     /// Called at the end of each `written` and `done`, once the observer said all it had to of it,
     /// while the guest still waits on its change.
     after: ?After = null,
@@ -123,9 +136,10 @@ pub const Hook = struct {
 
     pub const After = struct { ctx: *anyopaque, call: *const fn (*anyopaque) void };
 
-    /// Frees the hook's condition, once the machine stopped and no thread calls it.
+    /// Frees the hook's conditions, once the machine stopped and no thread calls it.
     pub fn deinit(self: *Hook) void {
         self.settled.deinit();
+        self.cleared.deinit();
     }
 
     /// The hook libkrun is given. The `BlockHook` must stay at one address while the machine
@@ -181,13 +195,27 @@ pub const Hook = struct {
         return self.letThrough(kind);
     }
 
-    /// Lets every control thread that waits go first; the lock is free meanwhile.
+    /// Before a new change, lets every control thread that waits go first; the lock is free
+    /// meanwhile.
     fn letIn(self: *Hook) void {
-        while (self.callers.load(.acquire) > 0) self.settled.wait(&self.mutex);
+        while (self.callers.load(.acquire) > 0) self.cleared.wait(&self.mutex);
+    }
+
+    /// As `letIn`, between two batches of a change: one that waits for this very change to be done
+    /// only looks whether it is still wanted, when a nudge came.
+    fn letInBetween(self: *Hook) void {
+        while (true) {
+            const to_look = self.parked > 0 and self.nudges.load(.acquire) != self.nudge_seen;
+            if (!to_look and self.callers.load(.acquire) <= self.parked) return;
+            // A nudge takes no lock: a call that was about to wait may have missed it.
+            if (to_look) self.settled.broadcast();
+            self.cleared.wait(&self.mutex);
+        }
     }
 
     /// Copies what a change longer than a batch replaces, so that `submit` finds it copied. A
-    /// moment made between two batches has a delta that holds none of the copies: they start over.
+    /// moment made between two batches has a delta that holds none of the copies: they start over,
+    /// and the change goes through.
     fn copyInSteps(self: *Hook, offset: u64, len: u64) delta.Error!void {
         const blocks = try self.store.blocksOf(offset, len);
         if (blocks.last - blocks.first < delta.batch_max) return;
@@ -195,11 +223,12 @@ pub const Hook = struct {
         var next = blocks.first;
         while (next <= blocks.last) {
             next = try self.store.copyStep(next, blocks.last);
-            self.letIn();
+            self.letInBetween();
             const now = self.store.openId();
             if (now == open) continue;
             open = now;
             next = blocks.first;
+            self.goes_through = true;
         }
     }
 
@@ -207,6 +236,7 @@ pub const Hook = struct {
     /// only while an observer reads them.
     fn letThrough(self: *Hook, kind: krun.WriteKind) krun.HookVerdict {
         self.in_flight = true;
+        self.goes_through = false;
         switch (kind) {
             .write => if (self.observer != null) {
                 self.stats.captures += 1;
@@ -223,6 +253,8 @@ pub const Hook = struct {
     fn refuse(self: *Hook, id: u64, err: delta.Error) krun.HookVerdict {
         self.store.forget(id);
         self.stats.failed += 1;
+        self.goes_through = false;
+        self.settled.broadcast();
         switch (err) {
             // The store takes no change while there is a fault, which was said as it came.
             error.OutOfRange, error.Paused => {},
@@ -324,13 +356,14 @@ pub const Hook = struct {
 
     pub fn leave(self: *Hook) void {
         _ = self.callers.fetchSub(1, .acq_rel);
-        self.settled.broadcast();
+        self.cleared.broadcast();
         self.mutex.unlock();
     }
 
-    /// A checkpoint's moment, made between two changes: once the change in flight, if any, is
-    /// done. libkrun's worker makes the change it let through in one call to the disk and then
-    /// says so, so the wait lasts that call, landed or failed.
+    /// A checkpoint's moment, made between two changes: once the change in flight, or the one that
+    /// goes through, is done, landed or failed. libkrun's worker makes the change it let through in
+    /// one call to the disk and then says so, so the wait lasts that call, and a second copy at
+    /// most before it.
     pub fn takeMoment(self: *Hook, id: u64) delta.Error!void {
         _ = try self.takeMomentIf(id, {}, struct {
             fn yes(_: void) bool {
@@ -339,24 +372,30 @@ pub const Hook = struct {
         }.yes);
     }
 
-    /// As `takeMoment`, unless `wanted` says otherwise before the change in flight is done, or as it
-    /// is: false then, and nothing is made. It is asked at each `nudge`.
+    /// As `takeMoment`, unless `wanted` says otherwise before the change it waits for is done, or as
+    /// it is: false then, and nothing is made. It is asked at each `nudge`.
     pub fn takeMomentIf(self: *Hook, id: u64, ctx: anytype, comptime wanted: fn (@TypeOf(ctx)) bool) delta.Error!bool {
         self.enter();
         defer self.leave();
-        if (self.in_flight) self.stats.moments_waited += 1;
+        if (self.in_flight or self.goes_through) self.stats.moments_waited += 1;
         while (true) {
+            const nudge_n = self.nudges.load(.acquire);
             if (!wanted(ctx)) return false;
-            if (!self.in_flight) break;
+            if (!self.in_flight and !self.goes_through) break;
+            self.nudge_seen = nudge_n;
+            self.parked += 1;
+            self.cleared.broadcast();
             self.settled.wait(&self.mutex);
+            self.parked -= 1;
         }
         try self.store.moment(id);
         return true;
     }
 
-    /// Has every call that waits for the change in flight look again whether it is still wanted.
+    /// Has every call that waits for a change to be done look again whether it is still wanted.
     /// Takes no lock.
     pub fn nudge(self: *Hook) void {
+        _ = self.nudges.fetchAdd(1, .acq_rel);
         self.settled.broadcast();
     }
 
