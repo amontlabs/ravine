@@ -606,6 +606,15 @@ pub const install_script: []const u8 =
     \\    fi
     \\  }
     \\  check_bin_target
+    \\  real() { (cd -P "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
+    \\  # The directory of this version is replaced whole: no data may be in it.
+    \\  case "$(real "${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}")/" in
+    \\    "$LIB/$VER/"*|"$(real "$LIB")/$VER/"*)
+    \\      cleanup_stage
+    \\      printf 'RAVINE_ERR the data directory is inside the directory of the programs, which an install replaces\n'
+    \\      exit 1
+    \\      ;;
+    \\  esac
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
     \\  : > "$MANIFEST"
@@ -744,9 +753,29 @@ pub const uninstall_script: []const u8 =
     \\    esac
     \\  fi
     \\  LIB="$HOME_CLEAN/.local/lib/ravine"
+    \\  real() { (cd -P "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
     \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ]; then
-    \\    rm -rf "$LIB" || exit 1
-    \\    REMOVED_LIB=1
+    \\    LIB_REAL=$(real "$LIB")
+    \\    DATA_REAL=$(real "$DATA_DIR")
+    \\    case "$DATA_REAL/" in
+    \\      "$LIB_REAL/"*)
+    \\        # The data is in the programs' directory: only the directories an install made go.
+    \\        for entry in "$LIB"/* "$LIB"/.staging-* "$LIB"/.old-*; do
+    \\          if [ ! -d "$entry" ] || [ -L "$entry" ]; then continue; fi
+    \\          case "$DATA_REAL/" in "$LIB_REAL/${entry##*/}/"*) continue ;; esac
+    \\          case "${entry##*/}" in
+    \\            .staging-*|.old-*) ;;
+    \\            *) if [ ! -f "$entry/ravine-engine" ]; then continue; fi ;;
+    \\          esac
+    \\          rm -rf "$entry" || exit 1
+    \\          REMOVED_LIB=1
+    \\        done
+    \\        ;;
+    \\      *)
+    \\        rm -rf "$LIB" || exit 1
+    \\        REMOVED_LIB=1
+    \\        ;;
+    \\    esac
     \\  fi
     \\  printf 'RAVINE_UNINSTALLED\nDATA=%s\nREMOVED_SERVICE=%s\nREMOVED_BIN=%s\nREMOVED_LIB=%s\n' "$DATA_DIR" "$REMOVED_SERVICE" "$REMOVED_BIN" "$REMOVED_LIB"
     \\  exit 0
@@ -1368,11 +1397,54 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         }
     }
     if (try kindAt(lib_z) == .directory) {
-        try sys.removeTree(gpa, lib_z, 32);
-        res.removed_lib = true;
+        var data_buf: sys.PathBuf = undefined;
+        const data_z = try sys.pathZ(&data_buf, "{s}", .{kept_data});
+        res.removed_lib = try removePrograms(gpa, lib_z, data_z);
     }
     res.kept_data_dir = kept_data;
     return res;
+}
+
+/// Removes the programs' directory `lib`, or, when the data directory `data` is in it, only the
+/// directories an install made there. Whether anything was removed.
+fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, data: [:0]const u8) UninstallError!bool {
+    var lib_buf: [sys.path_max]u8 = undefined;
+    const lib_real = sys.realpath(lib, &lib_buf) catch return error.WriteFailed;
+    var data_buf: [sys.path_max]u8 = undefined;
+    const data_real = sys.realpath(data, &data_buf) catch |err| switch (err) {
+        // No data to keep, or none that can be reached: the path as it was given still tells.
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => data,
+    };
+    if (!isIn(data_real, lib_real)) {
+        try sys.removeTree(gpa, lib, 32);
+        return true;
+    }
+    const found = sys.listDir(gpa, lib) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NameTooLong => error.NameTooLong,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.WriteFailed,
+    };
+    defer sys.freeNames(gpa, found);
+    var removed = false;
+    for (found) |name| {
+        var entry_buf: sys.PathBuf = undefined;
+        const entry = try sys.pathZ(&entry_buf, "{s}/{s}", .{ lib, name });
+        if (try kindAt(entry) != .directory) continue;
+        var real_buf: sys.PathBuf = undefined;
+        if (isIn(data_real, try sys.pathZ(&real_buf, "{s}/{s}", .{ lib_real, name }))) continue;
+        if (!std.mem.startsWith(u8, name, ".staging-") and !std.mem.startsWith(u8, name, ".old-")) {
+            var program_buf: sys.PathBuf = undefined;
+            if (try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) continue;
+        }
+        try sys.removeTree(gpa, entry, 32);
+        removed = true;
+    }
+    return removed;
+}
+
+/// Whether `path` is the directory `dir` or under it.
+fn isIn(path: []const u8, dir: []const u8) bool {
+    return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
 }
 
 /// What is at `path`, a link read as itself; null when nothing is.
@@ -2079,6 +2151,40 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
             }
         }
     }.run);
+}
+
+test "a data directory in the programs' directory is kept by an uninstall, and never replaced by an install" {
+    for ([_][]const u8{ lib_path ++ "/data", lib_path, lib_path ++ "/0.2.0/data" }) |data| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(data, "record", "kept");
+        try rig.write(data, "computers", "kept too");
+        try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
+        try rig.write(lib_path ++ "/.staging-0.2.0-1", "ravine", "part");
+        var buf: sys.PathBuf = undefined;
+        const data_dir = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, data });
+
+        if (over_ssh and std.mem.endsWith(u8, data, "/data")) {
+            var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data_dir });
+            defer ran.deinit(testing.allocator);
+            const replaced = std.mem.indexOf(u8, data, "0.2.0") != null;
+            try testing.expectEqual(if (replaced) InstallOutcome.failed else InstallOutcome.ok, ran.outcome);
+        }
+        var res = if (over_ssh)
+            try uninstallServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .ssh_path = rig.ssh, .remote_data_dir = data_dir })
+        else
+            try uninstallLocal(testing.allocator, rig.home, data_dir);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+        try testing.expect(res.removed_lib);
+        try testing.expectEqualStrings(data_dir, res.kept_data_dir.?);
+        var path_buf: [256]u8 = undefined;
+        try rig.expectFile(try std.fmt.bufPrint(&path_buf, "{s}/record", .{data}), "kept");
+        try rig.expectFile(try std.fmt.bufPrint(&path_buf, "{s}/computers", .{data}), "kept too");
+        try rig.expectNone(lib_path ++ "/0.1.0");
+        try rig.expectNone(lib_path ++ "/.staging-0.2.0-1");
+    };
 }
 
 test "uninstallServer waits for a service for as long as systemd gives it to stop, and no longer than its own limit" {
