@@ -245,6 +245,25 @@ const Seen = struct {
         return null;
     }
 
+    /// Whether the exit of generation `gen` of `computer` was seen.
+    fn exited(s: *const Seen, computer: u64, gen: u32) bool {
+        for (s.all()) |o| switch (o) {
+            .computer_exited => |e| if (e.computer == cid(computer) and e.helper_gen == gen) return true,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+        };
+        return false;
+    }
+
+    /// How many times `computer`'s helper was said to be reached.
+    fn listened(s: *const Seen, computer: u64) usize {
+        var n: usize = 0;
+        for (s.all()) |o| switch (o) {
+            .helper_listening => |l| n += @intFromBool(l.computer == cid(computer)),
+            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+        };
+        return n;
+    }
+
     /// The last set of listeners seen of `computer`.
     fn listenersOf(s: *const Seen, computer: u64) ?core.input.ListenersSeen {
         var last: ?core.input.ListenersSeen = null;
@@ -345,8 +364,15 @@ const Fake = struct {
     lines_given: usize = 0,
     lines_ended: usize = 0,
 
-    /// How long it takes to apply a policy.
+    /// How long it takes to apply a policy, to take an answer, and to hand over its lifeline or
+    /// refuse it.
     delay_apply_ms: u32 = 0,
+    delay_answer_ms: u32 = 0,
+    delay_lifeline_ms: u32 = 0,
+    /// How many asks of its status it answers as one that still boots.
+    waiting_statuses: u32 = 0,
+    /// It says it stops, and runs on.
+    ignores_stop: bool = false,
 
     // What the helper was asked.
     counts: std.EnumArray(CommandTag, usize) = .initFill(0),
@@ -566,8 +592,12 @@ const Fake = struct {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
                 switch (cmd) {
                     // Answered with a descriptor, which ends the connection.
-                    .lifeline => return f.giveLifeline(fd),
+                    .lifeline => {
+                        sys.sleepMs(f.delay_lifeline_ms);
+                        return f.giveLifeline(fd);
+                    },
                     .apply_policy => sys.sleepMs(f.delay_apply_ms),
+                    .answer => sys.sleepMs(f.delay_answer_ms),
                     else => {},
                 }
                 const ends = f.handle(fd, cmd);
@@ -677,7 +707,11 @@ const Fake = struct {
                 break;
             },
             .status => r = if (leasedGeneration(f.data, f.id)) |gen|
-                .{ .status = .{ .generation = gen, .phase = .booted, .policy_epoch = if (f.policy) |p| p.epoch else 1 } }
+                .{ .status = .{ .generation = gen, .phase = phase: {
+                    if (f.waiting_statuses == 0) break :phase .booted;
+                    f.waiting_statuses -= 1;
+                    break :phase .waiting;
+                }, .policy_epoch = if (f.policy) |p| p.epoch else 1 } }
             else
                 .{ .err = .{ .code = .failed } },
             .apply_policy => |a| {
@@ -752,7 +786,7 @@ const Fake = struct {
             error.SendFailed => f.troubles += 1,
         };
         return switch (cmd) {
-            .stop => true,
+            .stop => !f.ignores_stop,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
             .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
             .open_forward, .open_preview, .open_keyed_preview => false,
@@ -4057,8 +4091,8 @@ test "what is asked of a helper that does not answer does not fill its queue" {
     try testing.expectEqual(@as(usize, 40), try roomLeft(&b, 40));
     // One that answers again is asked again, and the engine told that it is reached.
     b.seen = .{};
-    b.driver.config.cmd_timeout_ms = 2_000;
     try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.CONT));
+    b.driver.config.cmd_timeout_ms = 2_000;
     try waitSeen(b.sink, &b.seen, isReached);
     for (0..2_000) |_| {
         if (try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 200 } }) == .ok) break;
@@ -4113,6 +4147,96 @@ test "a stop, a restore and a drop asked again by the engine started next, which
         try testing.expect(!f.isUp());
         try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
     }
+}
+
+test "a stop and a restore asked again say the exit of the generation the engine has, and of the lease's when it says none" {
+    const Case = enum {
+        /// The restore's first try wrote its own generation in the lease; the engine has the one
+        /// before.
+        restore,
+        /// The engine's state is not at hand.
+        stop,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        var l = try b.leaseOf(1);
+        l.generation = 4;
+        l.run = true;
+        l.disk = 71;
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        try lease_mod.write(dir, &l);
+        const row = b.computerRow(0);
+        row.helper_gen = 3;
+        row.state = if (case == .restore) .restoring else .stopping;
+        b.driver.driver().setView(b.world.view());
+        b.sink.setLive(&.{cid(1)});
+        switch (case) {
+            .restore => {
+                try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
+                const again: EffectRow = .{ .id = @fromBackingInt(71), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } } };
+                // Its swap ran; the helper it starts then does not come.
+                try testing.expectEqual(failed, try b.runRow(&again));
+                try testing.expect(b.seen.exited(1, 3));
+            },
+            .stop => {
+                b.driver.driver().setView(null);
+                try sys.chmod(dir, 0o500);
+                defer sys.chmod(dir, 0o700) catch |err| switch (err) {
+                    else => {},
+                };
+                try testing.expectEqual(failed, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+                try testing.expect(b.seen.exited(1, 4));
+            },
+        }
+        try testing.expect(!f.isUp());
+    }
+}
+
+test "the line of a stale computer is closed as it comes, for as long as its helper runs" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 5_000, .lifeline_retry_ms = 5 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    // Its gvproxy starts again on the lease that is too wide, each time it is ended.
+    f.ignores_stop = true;
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    // The mark and the stop end a line each: those that come after are ended for the mark alone.
+    try testing.expect(f.linesEnded(6, 2_500) >= 6);
+    try testing.expect(b.driver.leaseStale(1));
+}
+
+test "a lifeline refused to an ask sent before a cut does not count for the cut" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 5_000, .lifeline_retry_ms = 5 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    // Taken back while its gvproxy starts again: its first refusal takes long to come.
+    f.refuse_lifelines = 1;
+    f.delay_lifeline_ms = 400;
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    b.driver.driver().setView(b.world.view());
+    try waitSeen(b.sink, &b.seen, isReached);
+    sys.sleepMs(100);
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    // What the helper gave next is of a gvproxy that may be of before the narrowing.
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));
 }
 
 test "a start given up before its helper took the computer ends that helper" {
