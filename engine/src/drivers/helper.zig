@@ -1030,7 +1030,8 @@ pub const HelperDriver = struct {
                 job.snap.restart = restartOf(st, row.op);
             },
             .fork_computer => |e| {
-                job.snap.policy = policyOf(st, e.fork) orelse policyOf(st, e.source);
+                // The fork's own, never its source's: with no row its lease stays closed.
+                job.snap.policy = policyOf(st, e.fork);
                 try self.snapNames(job, st, null);
             },
             .open_port => job.snap.link_url = linkOf(st, row.op),

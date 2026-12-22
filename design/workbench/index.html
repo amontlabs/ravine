@@ -4170,8 +4170,9 @@ function forkFrom(cid, cp, name) {
   renderTitlebar(); if (S.view === 'overview') renderOverview(); else renderRcap(); drawAllAps();
   later(2600, () => {
     S.W.ghosts = S.W.ghosts.filter(x => x !== g);
+    // As the engine makes it: no host of its source, and never open.
     const p = comp(cid), start = S.W.now + 600;
-    const c = { id: name, name, state: 'running', mode: p ? p.mode : 'limited', ssh: name, start, end: null, parent: { cid, cp }, lines: [], cps: [], hosts: { allowed: p ? p.hosts.allowed.slice() : [], read: p ? p.hosts.read.slice() : [], first: {} }, ports: [], listeners: [], pregrants: [], pending: {}, tamper: null };
+    const c = { id: name, name, state: 'running', mode: p && p.mode === 'closed' ? 'closed' : 'limited', ssh: name, start, end: null, parent: { cid, cp }, lines: [], cps: [], hosts: { allowed: [], read: [], first: {} }, ports: [], listeners: [], pregrants: [], pending: {}, tamper: null };
     S.W.comps.set(name, c); S.W.order.push(name);
     S.ui.forked = { from: cid, name };
     appendLine(name, 'control', { action: 'fork', from: cid, at: cp, by: 'you' }, 'fact', { dt: 600 });

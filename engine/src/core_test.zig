@@ -1595,7 +1595,81 @@ test "every control, for a computer set up and one forked, in every state, with 
 // Forks and checkpoints
 // ---------------------------------------------------------------------------------------------
 
-test "a fork takes its source's network mode, and none of its hosts, checkpoints or operations" {
+/// Whether `computer` reaches nothing until you allow it something: it is not open, and has no
+/// host, no service and no rule.
+fn reachesNothing(h: *const Harness, computer: ids.ComputerId) bool {
+    const c = &h.state.computers.items[state_index(h, computer)];
+    for (h.state.rules.constSlice()) |*r| {
+        if (r.computer == computer) return false;
+    }
+    const by_mode = switch (c.network_mode) {
+        .open => false,
+        .limited, .closed => true,
+    };
+    return by_mode and c.hosts.len == 0 and c.read_hosts.len == 0 and c.services.len == 0 and !c.ask_unlisted;
+}
+
+test "a fork never reaches more than its source: one of an open computer starts limited, with no host" {
+    const Case = struct { source: api.NetworkMode, fork: api.NetworkMode };
+    const cases = [_]Case{
+        .{ .source = .open, .fork = .limited },
+        .{ .source = .limited, .fork = .limited },
+        .{ .source = .closed, .fork = .closed },
+    };
+    // What the rules deny or hold is what the source does not reach on its own.
+    const deny = try userRule("no-pastebin", .deny, "pastebin.com", .none);
+    var hold = try userRule("hold-delete", .hold, "api.github.com", .none);
+    hold.method = try api.RuleMethod.init("DELETE");
+    for (cases) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        const calls = [_]api.MutationCall{
+            .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = case.source } } },
+            try hostCall(.allow, m.base, "pypi.org"),
+            try hostCall(.read, m.base, "api.github.com"),
+            .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = deny } } },
+            .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = hold } } },
+            .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } },
+        };
+        for (calls) |c| {
+            _ = try acceptedOf(try h.call(m.session, n, c));
+            n += 1;
+            try h.driverOk();
+        }
+        try testing.expectEqual(case.source, h.state.computers.items[0].network_mode);
+        try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+
+        // A fork, and a fork of that fork.
+        var source = m.base;
+        for ([_][]const u8{ "fork", "grandchild" }) |name| {
+            source = (try acceptedOf(try h.call(m.session, n, .{ .checkpoints = .{ .fork = .{
+                .computer = source,
+                .checkpoint = ids.make(ids.CheckpointId, 1),
+                .name = try api.ComputerName.init(name),
+            } } }))).computer.computer;
+            n += 1;
+            try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+            try testing.expect(reachesNothing(&h, source));
+            try h.driverOk();
+            try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+            try testing.expect(reachesNothing(&h, source));
+        }
+        // The source keeps what it had.
+        try testing.expectEqual(case.source, h.state.computers.items[0].network_mode);
+        try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+
+        // Only you open the fork, as any computer.
+        _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .set_mode = .{ .computer = source, .mode = .open } } }));
+        try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+        try h.driverOk();
+        try testing.expectEqual(api.NetworkMode.open, h.state.computers.items[state_index(&h, source)].network_mode);
+        try h.follow();
+    }
+}
+
+test "a fork takes none of its source's hosts, checkpoints or operations" {
     var h = try Harness.init();
     defer h.deinit();
     const m = try withComputer(&h);

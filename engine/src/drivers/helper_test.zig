@@ -1506,7 +1506,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             // A checkpoint it never took is unknown.
             try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
             // A fork of the stopped computer from its checkpoint: its own folder, disk and lease.
-            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try b.world.computer(2, "fork", .setting_up, .limited, 0);
             try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
             var fork_buf: sys.PathBuf = undefined;
             const fork_dir = try computerDir(&fork_buf, b.tmp.path(), 2);
@@ -1940,7 +1940,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var f: Fake = undefined;
             try b.fake(&f, 1);
             defer f.stop();
-            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try b.world.computer(2, "fork", .setting_up, .limited, 0);
             try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
             var dir_buf: sys.PathBuf = undefined;
             const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
@@ -2676,7 +2676,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             } }));
             try testing.expectEqualStrings("ANTHROPIC_API_KEY", f.secret_env_var[0..f.secret_env_var_len]);
 
-            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try b.world.computer(2, "fork", .setting_up, .limited, 0);
             try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
             try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
             try testing.expectEqual(@as(u64, 2), f.fork_id);
@@ -2896,24 +2896,30 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var f: Fake = undefined;
             try b.fake(&f, 1);
             defer f.stop();
-            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try b.world.computer(2, "fork", .setting_up, .limited, 0);
             try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
             var buf: sys.PathBuf = undefined;
             const fork_dir = try computerDir(&buf, b.tmp.path(), 2);
             try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
             try testing.expectEqualStrings(fork_dir, f.fork_dir[0..f.fork_dir_len]);
             try testing.expectEqual(@as(u32, 0o700), (try sys.stat(fork_dir)).mode & 0o777);
-            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
+            // Its lease holds the mode of its own row, never its source's.
+            const lease = try b.leaseOf(2);
+            try testing.expectEqual(@as(u64, 2), lease.computer);
+            try testing.expectEqual(lease_mod.Mode.limited, lease.policy.mode);
+            // A fork the state holds no row of gets a lease that reaches nothing.
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(4), .name = try api.ComputerName.init("rowless") } }));
+            try testing.expectEqual(lease_mod.Mode.closed, (try b.leaseOf(4)).policy.mode);
             var ssh_buf: sys.PathBuf = undefined;
             const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
             defer testing.allocator.free(text);
             try testing.expect(holds(text, "\nHost fork\n"));
             // A fork the helper does not make fails, and no lease is written for it.
             f.fork_reply = .{ .err = .{ .code = .failed } };
-            try b.world.computer(3, "other", .setting_up, .open, 0);
+            try b.world.computer(3, "other", .setting_up, .limited, 0);
             try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
             try testing.expectError(error.NotFound, b.leaseOf(3));
-            try testing.expectEqual(@as(usize, 2), f.asked(.fork));
+            try testing.expectEqual(@as(usize, 3), f.asked(.fork));
         }
 
         // a setup makes the computer's private folder, its disk from the base, its lease and its SSH entry

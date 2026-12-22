@@ -459,7 +459,7 @@ extension RavineE2ETests {
         @MainActor @Test func peersAndReceiptsAcrossAFork() async throws {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
-                let base = try await env.setUp("e2e-base")
+                let base = try await env.setUp("e2e-base", mode: .open)
                 let peer = try await env.setUp("e2e-peer")
                 #expect(env.computer(base)?.parentComputer == nil && env.computer(peer)?.parentComputer == nil)
                 let peerCp = try await env.checkpoint(peer, label: "peer-only")
@@ -478,6 +478,10 @@ extension RavineE2ETests {
                 let fork = try #require(env.computer(named: "e2e-fork")).id
                 #expect(env.computer(fork)?.parentComputer == base)
                 #expect(env.computer(fork)?.parentCheckpoint == cp1)
+                // A fork of an open computer starts limited, with no host.
+                #expect(env.computer(base)?.networkMode == .open)
+                #expect(env.computer(fork)?.networkMode == .limited)
+                #expect(env.computer(fork)?.hosts == [])
                 try await env.act(.start(computer: fork), "start the fork") { env.computer(fork)?.state == .running }
                 #expect(try env.command(#"record \#(fork) fact file_change {"path":"/work/e2e-fork.txt","bytes":4}"#) == "ok")
                 let forkCp = try await env.checkpoint(fork, label: "fork-done")
