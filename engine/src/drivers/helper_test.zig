@@ -806,6 +806,94 @@ const Fake = struct {
     }
 };
 
+/// The helper program of computer `id`, as a process of its own that the driver launches: it writes
+/// its arguments in `args`, takes the lock and listens, and writes in `asked` each line it is sent. It
+/// answers as one that booted, refuses a policy while a file `refuses` is there, has no lifeline to
+/// hand over, for the engine that launched it holds the one there is, and ends at a stop. Its
+/// gvproxy's guard is a child that writes `cut` in the file of that name once the lifeline ended.
+fn writeLaunched(b: *Bench, id: u64) !void {
+    const script =
+        \\import fcntl, json, os, select, socket, sys
+        \\top = os.path.dirname(os.path.realpath(__file__))
+        \\at = lambda name: os.path.join(top, name)
+        \\gen = int(sys.argv[sys.argv.index("--generation") + 1])
+        \\status = json.loads(STATUS)
+        \\status["status"]["generation"] = gen
+        \\status = json.dumps(status, separators=(",", ":")) + "\n"
+        \\with open(at("args"), "w") as f:
+        \\    f.write(" ".join(sys.argv[1:]) + "\n")
+        \\if os.fork() == 0:
+        \\    while os.read(3, 64):
+        \\        pass
+        \\    with open(at("cut"), "a") as f:
+        \\        f.write("cut\n")
+        \\    os._exit(0)
+        \\os.close(3)
+        \\held = open(LOCK, "a")
+        \\fcntl.flock(held, fcntl.LOCK_EX)
+        \\s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        \\s.bind(PATH + ".new")
+        \\s.listen(64)
+        \\os.rename(PATH + ".new", PATH)
+        \\conns = {}
+        \\while True:
+        \\    ready, _, _ = select.select([s] + list(conns), [], [])
+        \\    for r in ready:
+        \\        if r is s:
+        \\            conns[s.accept()[0]] = b""
+        \\            continue
+        \\        try:
+        \\            got = r.recv(65536)
+        \\        except OSError:
+        \\            got = b""
+        \\        lines = (conns[r] + got).split(b"\n")
+        \\        conns[r] = lines.pop()
+        \\        try:
+        \\            for line in lines:
+        \\                with open(at("asked"), "ab") as f:
+        \\                    f.write(line + b"\n")
+        \\                what = next(iter(json.loads(line)))
+        \\                if what == "lifeline":
+        \\                    r.sendall(b"x")
+        \\                    got = b""
+        \\                    break
+        \\                refused = what == "apply_policy" and os.path.exists(at("refuses"))
+        \\                r.sendall((status if what == "status" else NO if refused else YES).encode())
+        \\                if what == "stop":
+        \\                    os._exit(0)
+        \\        except OSError:
+        \\            got = b""
+        \\        if not got:
+        \\            del conns[r]
+        \\            r.close()
+        \\
+    ;
+    var dir_buf: sys.PathBuf = undefined;
+    var lock_buf: sys.PathBuf = undefined;
+    const lock = try sys.pathZ(&lock_buf, "{s}/{s}", .{ try computerDir(&dir_buf, b.tmp.path(), id), lock_mod.file_name });
+    var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+    const path = try control.socketPath(&sock_buf, b.tmp.path(), id);
+    var out: [3][512]u8 = undefined;
+    const status = try control_json.writeLine(&out[0], control.Reply{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } });
+    const yes = try control_json.writeLine(&out[1], @as(control.Reply, .ok));
+    const no = try control_json.writeLine(&out[2], control.Reply{ .err = .{ .code = .failed } });
+    var text_buf: [8192]u8 = undefined;
+    const text = try std.fmt.bufPrint(
+        &text_buf,
+        "#!/usr/bin/python3 -I\nLOCK = {f}\nPATH = {f}\nSTATUS = {f}\nYES = {f}\nNO = {f}\n{s}",
+        .{ std.json.fmt(lock, .{}), std.json.fmt(path, .{}), std.json.fmt(status, .{}), std.json.fmt(yes, .{}), std.json.fmt(no, .{}), script },
+    );
+    try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&b.bin_buf, "ravine-helper");
+}
+
+/// How many times the file at `path` holds `needle`.
+fn timesIn(path: [:0]const u8, needle: []const u8) !usize {
+    const text = try readAll(path);
+    defer testing.allocator.free(text);
+    return std.mem.count(u8, text, needle);
+}
+
 /// The generation the lease lets run, or null when it lets none run or does not read.
 fn leasedRun(data: []const u8, id: u64) ?u64 {
     var buf: sys.PathBuf = undefined;
@@ -842,6 +930,7 @@ const Opened = struct {
 const Bench = struct {
     tmp: Tmp,
     base_buf: sys.PathBuf = undefined,
+    bin_buf: sys.PathBuf = undefined,
     world: World,
     sink: *Sink,
     driver: *HelperDriver,
@@ -1429,32 +1518,26 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
         fn case01() !void {
             if (!spawns_helpers) return;
             var b: Bench = undefined;
-            try b.make(.{});
+            // Its helper is a process that comes when it comes: no wait here is meant to run out.
+            try b.make(.{ .start_timeout_ms = 60_000, .cmd_timeout_ms = 20_000 });
             defer b.deinit();
-            // The helper program: it records its arguments, and holds the lifeline's read end until the
-            // engine closes the write end, then says so.
-            var script_buf: sys.PathBuf = undefined;
-            const script = try b.tmp.sub(&script_buf, "ravine-helper");
-            var text_buf: [1024]u8 = undefined;
-            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\n( cat <&3 > /dev/null; echo cut >> {s}/cut ) &\necho \"$@\" > {s}/args\nexit 0\n", .{ b.tmp.path(), b.tmp.path() });
-            try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
-            b.driver.config.helper_bin = script;
+            // The helper program (`writeLaunched`), and what gvproxy's guard says as its line ends.
+            try writeLaunched(&b, 1);
             try b.setUp(1, "main", .limited);
             b.computerRow(0).state = .starting;
             try b.world.secret(2, "gh", "ghp_launched", "api.github.com");
             try b.world.attach(2, 1);
             var args_buf: sys.PathBuf = undefined;
             const args_path = try b.tmp.sub(&args_buf, "args");
-            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
-            try f.loop();
-            defer f.stop();
+            var asked_buf: sys.PathBuf = undefined;
+            const asked_path = try b.tmp.sub(&asked_buf, "asked");
             try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
             const args = try readAll(args_path);
             defer testing.allocator.free(args);
             try testing.expect(std.mem.startsWith(u8, args, "run --computer 0000000000000001 --data "));
             try testing.expect(holds(args, "--generation 1"));
             try testing.expect(holds(args, "--lifeline 3"));
-            try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
+            try testing.expectEqual(@as(usize, 1), try timesIn(asked_path, "ghp_launched"));
             // The start asked again, as after a restart of the engine, finds its helper booted and keeps
             // its lifeline: gvproxy runs on.
             try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
@@ -1463,7 +1546,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             sys.sleepMs(20);
             try testing.expect(!exists(cut));
             // A narrowing the helper fails: gvproxy's lifeline is closed.
-            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try writeTestFile(b.tmp.path(), "refuses", "", 0o600);
             try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
             var waited_us: u64 = 0;
             var step_us: u64 = 250;
@@ -1471,13 +1554,10 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(exists(cut));
             // A restore of the running computer: stopped, swapped, launched again under the next
             // generation, its secrets handed over again.
-            f.apply_reply = .ok;
             try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
             try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
             try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
-            f.mutex.lock();
-            f.secret_len = 0;
-            f.mutex.unlock();
+            try sys.unlink(asked_path);
             b.computerRow(0).state = .restoring;
             try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
             const restore: EffectRow = .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
@@ -1486,7 +1566,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(@as(u64, 2), l.generation);
             try testing.expect(l.run);
             try testing.expectEqual(@as(u64, 70), l.disk);
-            try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
+            try testing.expectEqual(@as(usize, 1), try timesIn(asked_path, "ghp_launched"));
             try testing.expectEqual(@as(?u32, 2), b.driver.watching(1));
             // Stopped: the second helper's lifeline closes with it, and nothing of it outlives the test.
             try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
@@ -4237,6 +4317,28 @@ test "a lifeline refused to an ask sent before a cut does not count for the cut"
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
     // What the helper gave next is of a gvproxy that may be of before the narrowing.
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 0));
+}
+
+test "a start asked again while the helper the engine before started still boots holds that helper's lifeline" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.waiting_statuses = 3;
+    b.computerRow(0).state = .starting;
+    var l = try b.leaseOf(1);
+    l.generation = 1;
+    l.run = true;
+    var dir_buf: sys.PathBuf = undefined;
+    try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 0));
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_500));
 }
 
 test "a start given up before its helper took the computer ends that helper" {

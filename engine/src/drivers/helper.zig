@@ -1858,6 +1858,14 @@ pub const HelperDriver = struct {
                 },
             }
         }
+        // One that an earlier engine started may have held the computer already, still booting: the
+        // helper launched here then ends by itself, and neither its process nor its lifeline is
+        // the booted one's. The monitor takes that one's line.
+        if (!self.isListening(id, pid)) {
+            abandonLaunch(pid, lifeline);
+            pid = null;
+            lifeline = null;
+        }
         // The helper booted: from here on it is watched, whatever comes of the rest.
         self.watch(id, gen, pid, lifeline);
         // The engine holds the helper's lifeline before the start is done: a narrowing relies on
@@ -1879,6 +1887,16 @@ pub const HelperDriver = struct {
             },
         }
         return .ok;
+    }
+
+    /// Whether the child `pid` that this driver launched is the helper that listens on computer `id`'s
+    /// socket. A null one is not: it ended, or none was launched. One the kernel does not say
+    /// otherwise of is taken to be.
+    fn isListening(self: *const HelperDriver, id: u64, pid: ?c.pid_t) bool {
+        const mine = pid orelse return false;
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return true;
+        return mine == (peer.pidAt(path, sys.geteuid()) orelse return true);
     }
 
     /// Stops the helper of a start that cannot be finished, and gives the start up: one that would

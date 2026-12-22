@@ -31,13 +31,46 @@ const sys = io.sys;
 const socket = io.socket;
 const linux = std.os.linux;
 
-const Token = extern struct { val: [8]u32 };
+const Token = extern struct {
+    val: [8]u32,
+
+    fn pid(t: *const Token) c.pid_t {
+        return @bitCast(t.val[5]);
+    }
+};
 const local_peertoken: c_int = 6;
 const sol_local: c_int = 0;
 extern "c" fn proc_signal_with_audittoken(token: *Token, sig: c_int) c_int;
 
 const so_peerpidfd: u32 = 77;
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// The pid of the process that listens at `path`, whose user is `uid`, to compare with that of a
+/// child not reaped yet, which no other process can have; null when none can be told.
+pub fn pidAt(path: []const u8, uid: sys.Uid) ?c.pid_t {
+    const conn = socket.connectStarted(path) catch return null;
+    defer sys.close(conn.fd);
+    if (conn.pending or !socket.peerIs(conn.fd, uid)) return null;
+    if (!sys.is_darwin) return credPid(conn.fd);
+    const token = tokenOf(conn.fd) orelse return null;
+    return token.pid();
+}
+
+/// The audit token of the peer of `fd`, on a Mac.
+fn tokenOf(fd: sys.Fd) ?Token {
+    var token: Token = undefined;
+    var len: c.socklen_t = @sizeOf(Token);
+    if (c.getsockopt(fd, sol_local, local_peertoken, &token, &len) != 0 or len != @sizeOf(Token)) return null;
+    return token;
+}
+
+/// The pid of the peer of `fd`, on Linux.
+fn credPid(fd: sys.Fd) ?c.pid_t {
+    var cred: Ucred = undefined;
+    var len: c.socklen_t = @sizeOf(Ucred);
+    if (c.getsockopt(fd, c.SOL.SOCKET, linux.SO.PEERCRED, &cred, &len) != 0) return null;
+    return if (cred.pid > 0) cred.pid else null;
+}
 
 pub const Peer = struct {
     handle: if (sys.is_darwin) Token else sys.Fd,
@@ -68,23 +101,18 @@ pub const Peer = struct {
     }
 
     fn ofMac(fd: sys.Fd) ?Peer {
-        var token: Token = undefined;
-        var len: c.socklen_t = @sizeOf(Token);
-        if (c.getsockopt(fd, sol_local, local_peertoken, &token, &len) != 0 or len != @sizeOf(Token)) return null;
-        // The pid is the token's sixth value.
-        if (token.val[5] == @as(u32, @intCast(c.getpid()))) return null;
+        const token = tokenOf(fd) orelse return null;
+        if (token.pid() == c.getpid()) return null;
         return .{ .handle = token };
     }
 
     fn ofLinux(fd: sys.Fd) ?Peer {
-        var cred: Ucred = undefined;
-        var len: c.socklen_t = @sizeOf(Ucred);
-        if (c.getsockopt(fd, c.SOL.SOCKET, linux.SO.PEERCRED, &cred, &len) != 0) return null;
-        if (cred.pid <= 0 or cred.pid == c.getpid()) return null;
+        const pid = credPid(fd) orelse return null;
+        if (pid == c.getpid()) return null;
         var held: c_int = -1;
-        len = @sizeOf(c_int);
+        var len: c.socklen_t = @sizeOf(c_int);
         if (c.getsockopt(fd, c.SOL.SOCKET, so_peerpidfd, &held, &len) == 0 and held >= 0) return .{ .handle = held };
-        return byPid(fd, cred.pid);
+        return byPid(fd, pid);
     }
 
     /// The process `pid` that the kernel named as the peer of `fd`, on a Linux that gives no pidfd
