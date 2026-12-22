@@ -2480,7 +2480,7 @@ test "a lookup a hold let go waits upstream no longer than Ravine's limit, howev
     const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 5000, .tries = 2 };
     const start = net.monotonicMs();
     try testing.expect(resolveHost(up.within(60), "slow.example.com", 443) == .no_answer);
-    try testing.expect(net.monotonicMs() - start < 5000);
+    try testing.expect(net.monotonicMs() - start < 450);
 }
 
 test "a lookup over TCP ends as soon as its connection is cut, however long the resolver says nothing" {

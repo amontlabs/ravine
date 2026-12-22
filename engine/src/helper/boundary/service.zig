@@ -1751,10 +1751,12 @@ fn withPort(buf: []u8, template: []const u8, port: u16) ![]const u8 {
     return buf[0..n];
 }
 
-/// Fails when the boundary dialed the service, or called it. The service takes its connections in
-/// the order they were made: once it answered a call of the test's own, it has counted every
-/// connection made before.
-fn expectNotDialed(service: *FakeService) !void {
+/// Fails when the boundary dialed the service, or called it, for a call it has refused. Only the
+/// call's own connection dials, so no dial can come once its thread has ended. The service takes its
+/// connections in the order they were made: once it answered a call of the test's own, it has
+/// counted every connection made before.
+fn expectNotDialed(b: *Bench, service: *FakeService) !void {
+    b.l.workers.wait();
     const own: relay.Peer = .{ .fd = try net.connectLoopback(service.port, 2000, -1) };
     defer net.close(own.fd);
     try own.write(tags_call);
@@ -1794,7 +1796,7 @@ fn rulesChangeInFlight(dialing: bool, after_rules: []const u8, cut: bool) !void 
         try meanwhile.join();
         if (cut) {
             try testing.expect(!std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
-            try expectNotDialed(&service);
+            try expectNotDialed(&b, &service);
             try testing.expect(std.mem.find(u8, try b.lines(), "\"path\":\"/api/tags\",\"path_bytes\":9,\"verdict\":\"cut\",\"why\":\"rules-narrowed\"") != null);
         } else {
             try testing.expectEqualStrings("HTTP/1.1 200", statusOf(reply));
@@ -1880,7 +1882,7 @@ fn revokeBeforeDial(skip_gate: bool) !void {
     const reply = try b.call(service.port, tags_call, &buf);
     try meanwhile.join();
     try testing.expect(!std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
-    try expectNotDialed(&service);
+    try expectNotDialed(&b, &service);
     try testing.expect(std.mem.find(u8, try b.lines(), "\"verdict\":\"cut\",\"why\":\"grant-revoked\"") != null);
 }
 
