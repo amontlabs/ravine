@@ -1389,6 +1389,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     else openChapterMenu();
   });
 
+  chapterBtn?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !chapterMenuOpen) return;
+    event.preventDefault();
+    closeChapterMenu(true);
+  });
+
   chapterMenu?.addEventListener('keydown', (event) => {
     if (hasModifier(event)) return;
     const idx = chapterButtons.indexOf(document.activeElement as HTMLButtonElement);

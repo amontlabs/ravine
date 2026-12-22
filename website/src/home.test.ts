@@ -614,6 +614,20 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('closes the chapter menu with Escape from its own button too', () => {
+    const { controller } = setup();
+    controller.play();
+    const button = document.querySelector<HTMLElement>('[data-stage-chapter-btn]')!;
+    button.click();
+    button.focus();
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    button.dispatchEvent(event);
+    expect(document.querySelector<HTMLElement>('[data-stage-chapter-menu]')!.hidden).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button);
+    controller.destroy();
+  });
+
   it('keeps the sound when the timeline is dragged before it has loaded', async () => {
     const { controller, audio, playSpy, pauseSpy } = setup();
     // As browsers do, pause() rejects the play() still waiting for data.
