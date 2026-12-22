@@ -60,6 +60,9 @@ pub const DiskTap = struct {
     /// What a mark's `control` says.
     pub const moment_control = "checkpoint_moment";
 
+    /// The most gaps kept of each list: past it the two oldest are kept as one.
+    pub const gaps_max = 1024;
+
     const no_end = std.math.maxInt(u64);
 
     /// A checkpoint taken: what comes after `before`, the one taken just before it on the same
@@ -464,8 +467,35 @@ pub const DiskTap = struct {
         keep(&t.gaps, g);
     }
 
-    /// Adds `g` to a list with room for it.
+    /// Adds `g` to a list with room for it. A flood says one after the other in one span: those that
+    /// differ by their lines alone are kept as one. A list at its most has its two oldest kept as
+    /// one, which reaches wherever either may: a guest cannot make it longer, and nothing goes
+    /// unsaid.
     fn keep(list: *std.ArrayList(Gap), g: Gap) void {
+        if (g.kind == .exact and list.items.len > 0) {
+            const last = &list.items[list.items.len - 1];
+            var same = last.*;
+            same.seq = g.seq;
+            same.last = g.last;
+            if (std.meta.eql(same, g)) {
+                last.last = g.last;
+                return;
+            }
+        }
+        if (list.items.len == gaps_max) {
+            const a = list.items[0];
+            const b = list.orderedRemove(1);
+            list.items[0] = .{
+                .seq = a.seq,
+                .last = b.last,
+                .kind = .exact,
+                .from = @min(a.from, b.from),
+                .lo = @min(a.lo, b.lo),
+                .hi = if (a.open or b.open) no_end else @max(a.hi, b.hi),
+                .open = false,
+                .sure = true,
+            };
+        }
         list.appendAssumeCapacity(g);
     }
 
@@ -578,7 +608,8 @@ pub const DiskTap = struct {
         });
     }
 
-    /// The gap a line says, when its count's lines name checkpoints.
+    /// The gap a line says, when its count's lines name checkpoints. A line of another count may lie
+    /// among those kept as one.
     fn gapAt(t: *const DiskTap, l: *const Line) ?*const Gap {
         if ((t.gapCount(l) orelse return null).helper == null) return null;
         const i = std.sort.partitionPoint(Gap, t.gaps.items, l.seq, struct {

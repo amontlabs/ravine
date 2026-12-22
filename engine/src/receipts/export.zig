@@ -2353,6 +2353,57 @@ test "a file named after a checkpoint is in the receipt of the next one and in n
     }
 }
 
+test "gaps past number keep a bounded room, and each checkpoint of a flood still says its own" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const T = struct {
+        fn take(t: *DiskTap, a: std.mem.Allocator, seq: usize, row: TapRow) !Line {
+            const lines = try parseLines(a, try row.write(a, seq));
+            try t.take(std.testing.allocator, &lines[0]);
+            return lines[0];
+        }
+    };
+    var tap: DiskTap = .{ .expected = true };
+    defer tap.deinit(gpa);
+    var seq: usize = 0;
+    for ([_]TapRow{ .{ .state = "running" }, .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } } }) |row| {
+        seq += 1;
+        _ = try T.take(&tap, arena, seq, row);
+    }
+    // One flood: as many gaps as the guest likes, in one span.
+    for (0..5000) |_| {
+        seq += 1;
+        _ = try T.take(&tap, arena, seq, .{ .gap = .{ .missing = 1 } });
+    }
+    try std.testing.expectEqual(@as(usize, 1), tap.gaps.items.len);
+    // Then a checkpoint and a gap, more times than gaps are kept.
+    const rounds = DiskTap.gaps_max + 500;
+    var gap_lines: std.ArrayList(Line) = .empty;
+    for (1..rounds + 1) |id| {
+        const rows = [_]TapRow{ .{ .ask = create }, .{ .moment = .{ .since = id } }, .{ .taken = .{ .id = id, .parent = if (id == 1) null else id - 1 } }, .{ .gap = .{ .missing = 1 } } };
+        for (rows) |row| {
+            seq += 1;
+            const l = try T.take(&tap, arena, seq, row);
+            if (std.mem.eql(u8, l.kind, "gap")) try gap_lines.append(arena, l);
+        }
+        try std.testing.expect(tap.gaps.items.len <= DiskTap.gaps_max);
+    }
+    for (2..rounds + 1) |id| {
+        const s = tap.stretchOf(id).?;
+        try std.testing.expectEqual(true, tap.holds(&gap_lines.items[id - 2], &s, null).?);
+    }
+    // A gap of another source between two of the tap's is not the tap's; one of a helper whose lines
+    // name no checkpoint is, and is cut by its place.
+    _ = try T.take(&tap, arena, seq + 1, .{ .open = .{ .count = 2, .process = "8", .version = 1 } });
+    for ([_]u64{ 9, 2 }, [_]bool{ false, true }) |count, is_tap| {
+        const other = try parseLines(arena, try (TapRow{ .gap = .{ .count = count, .missing = 1 } }).write(arena, 100));
+        try std.testing.expectEqual(is_tap, tap.saysMissing(&other[0]));
+        try std.testing.expectEqual(null, tap.holds(&other[0], &tap.stretchOf(1).?, null));
+    }
+}
+
 test "a receipt of an ordinary span has the lines it had before the disk tap's lines named checkpoints, and no mark of a moment" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
