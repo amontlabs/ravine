@@ -1008,6 +1008,32 @@ test "answers that waited for a version while the disk was full are applied once
     try testing.expect(t.findLate(b.key, 1) != null);
 }
 
+test "a yes given back while the disk is full still lets the next exact copy pass" {
+    var dir: TmpDir = .{};
+    try dir.make("back");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    const f = request("api.example.com", "x");
+    var w: Waiter = .{ .fp = f };
+    _ = try t.admit(&w, .hold);
+    _ = try t.answer(.{ .key = f.key, .gen = 1, .answer = .once, .version = 1 });
+    const y = w.outcome.?.go.?;
+    {
+        const full = try FullDisk.begin();
+        defer full.end();
+        t.giveBack(y, &f) catch |err| try testing.expectEqual(error.LogFailed, err);
+    }
+    var again: Waiter = .{ .fp = f };
+    const got = try t.admit(&again, .hold);
+    try testing.expectEqual(y, got.go.?);
+    try testing.expect(try t.spend(y));
+    var third: Waiter = .{ .fp = f };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&third, .hold));
+}
+
 test "an Allow & add with no request held spends its yes only when the rules in force allow the host" {
     var rules: Rules = .{};
     defer rules.deinit();

@@ -1013,9 +1013,9 @@ pub const Table = struct {
         // Out of `going` before it is written spent, whatever comes of the write: a yes left
         // there would be written back as a late yes when the log is written again. When the
         // write fails, the caller that forwards gives the yes back (`giveBack`), which keeps it
-        // as a late yes or spends it; the caller a deny stopped lets it go. When that write fails
-        // too, the table holds the yes nowhere: the engine, never told it was spent, sends the
-        // answer again, and the rules in force decide the copy it releases.
+        // as a late yes or spends it; the caller a deny stopped lets it go: the engine, never
+        // told it was spent, sends the answer again, and the rules in force decide the copy it
+        // releases.
         _ = t.going.orderedRemove(i);
         if (t.isSpent(y.key, y.gen)) return false;
         try t.spendLocked(y.key, y.gen);
@@ -1032,11 +1032,9 @@ pub const Table = struct {
     pub fn giveBack(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
         t.lock();
         defer t.unlock();
-        // The yes leaves `going` only once it is spent, kept, or with a copy again: one that
-        // could not be written stays there, and is written back as a late yes with the log.
         if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return t.dropGoing(y);
         if (t.rulesDecide(fp)) {
-            try t.spendLocked(y.key, y.gen);
+            t.spendLocked(y.key, y.gen) catch return t.keepUnwritten(y, fp);
             return t.dropGoing(y);
         }
         // A copy parked while the yes was on its way goes on with it now.
@@ -1044,7 +1042,15 @@ pub const Table = struct {
             t.dropGoing(y);
             return t.release(w, y);
         }
-        try t.keepLate(y.key, y.gen, y.version, fp);
+        t.keepLate(y.key, y.gen, y.version, fp) catch return t.keepUnwritten(y, fp);
+        t.dropGoing(y);
+    }
+
+    /// Keeps a yes given back for the next exact copy when no line can be written of it, or as
+    /// many are kept as may be. The log holds the line the yes came from, and nothing that says it
+    /// was spent: a restart brings it back.
+    fn keepUnwritten(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
+        t.late.append(t.gpa, .{ .key = y.key, .gen = y.gen, .version = y.version, .fp = fp.* }) catch return error.Full;
         t.dropGoing(y);
     }
 
