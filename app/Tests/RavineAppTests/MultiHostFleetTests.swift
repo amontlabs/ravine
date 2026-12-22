@@ -1524,6 +1524,8 @@ final class FleetHarness {
             var inFlight = 0
             var maxConcurrent = 0
             var totalCalls = 0
+            /// Holds the first sync until the test lets it end.
+            let firstMayEnd = DispatchSemaphore(value: 0)
         }
         let gate = SyncGate()
         let localEngine = FakeEngine()
@@ -1542,12 +1544,13 @@ final class FleetHarness {
             },
             cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
             hostSshSyncer: { _ in
-                gate.lock.withLock {
+                let first = gate.lock.withLock {
                     gate.totalCalls += 1
                     gate.inFlight += 1
                     gate.maxConcurrent = max(gate.maxConcurrent, gate.inFlight)
+                    return gate.totalCalls == 1
                 }
-                Thread.sleep(forTimeInterval: 0.04)
+                if first { _ = gate.firstMayEnd.wait(timeout: .now() + 10) }
                 gate.lock.withLock { gate.inFlight -= 1 }
                 return HostSshSyncResult(ok: true, certSigned: true)
             },
@@ -1555,16 +1558,19 @@ final class FleetHarness {
         fleet.start()
         try await withFleet(fleet) {
             let check = ServerCheckResult(outcome: .installed, platform: .linux, installedVersion: "0.2.0", installedProtocol: 9)
-            try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
-            try await waitUntil("gpu-box live and sync idle") {
-                fleet.reachability(of: .remote("gpu-box")) == .live && gate.lock.withLock { gate.inFlight == 0 }
+            // Adding the server syncs it at once; going live asks for a sync while that one runs.
+            let adding = Task {
+                try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
             }
-            try await Task.sleep(for: .milliseconds(40))
-            try await waitUntil("follow-up sync idle") {
-                gate.lock.withLock { gate.inFlight == 0 }
+            try await waitUntil("gpu-box live during its first sync") {
+                fleet.reachability(of: .remote("gpu-box")) == .live && gate.lock.withLock { gate.inFlight == 1 }
             }
-
-            #expect(gate.lock.withLock { gate.totalCalls } >= 1)
+            // Long enough for a sync that did not wait to start beside the first.
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(gate.lock.withLock { gate.totalCalls } == 1, "a second sync started beside the first")
+            gate.firstMayEnd.signal()
+            try await adding.value
+            #expect(gate.lock.withLock { gate.totalCalls } >= 2, "the sync asked for while one ran was lost")
             #expect(gate.lock.withLock { gate.maxConcurrent } == 1, "runSshSyncNow must never overlap with scheduleSshSync")
         }
     }
