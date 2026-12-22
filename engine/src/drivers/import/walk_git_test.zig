@@ -987,6 +987,131 @@ test "files imported: every excludes file a config that came with the folder set
     try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
 }
 
+test "files imported: a config that came with the folder is read whole, or the import names the line" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const T = struct {
+        /// The lines after what `git init` wrote, and which of them the import ends at.
+        config: []const u8,
+        line: ?usize,
+        /// What it names as an excludes file, for Git.
+        names: []const u8 = "hidden",
+        /// Git takes the config for none.
+        refused: bool = false,
+    };
+    const cases = [_]T{
+        .{ .config = "[x][core]\n\texcludesFile = hidden\n", .line = 1 },
+        .{ .config = "[core]\n\rexcludesFile = hidden\n", .line = 2 },
+        .{ .config = "[core]\rexcludesFile = hidden\n", .line = 1 },
+        .{ .config = "[core]\n\texcludesFile = hidden\r\r\n", .line = 2 },
+        .{ .config = "[core]\n\texcludesFile = hid\rden\n", .line = 2, .names = "hid\rden" },
+        .{ .config = "[core]\n\texcludesFile = hidden\n[foo\r\"x\"]\n\texcludesFile = decoy\n", .line = 3 },
+        .{ .config = "[core]\n\texcludesFile = hidden\n[core][x]\n\texcludesFile = decoy\n", .line = 3 },
+        .{ .config = "[core]\n\texcludesFile = hidden\n[]\n\texcludesFile = decoy\n", .line = 3, .refused = true },
+        .{ .config = "[core] excludesFile = hidden\n[x] # [core]\n", .line = null },
+        .{ .config = "[core]\n\texcludesFile = ign\tore\n", .line = null, .names = "ign\tore" },
+        .{ .config = "[core]\n\texcludesFile = ign \t ore\t \n", .line = null, .names = "ign \t ore" },
+        .{ .config = "[core]\n\texcludesFile = \"hid\rden\"\n", .line = null, .names = "hid\rden" },
+        .{ .config = "[core]\r\n\texcludesFile = hidden\r\n\r\n[x \"y\"]\r\n\tkey\r\n", .line = null },
+        .{ .config = "# a\rb\n; c\r\n[core] ; d\n\texcludesFile = hid\\\n\\\r\nden # e\n", .line = null },
+        // What Git itself does not read.
+        .{ .config = "[core]\n\texcludesFile = hidden\n\tno section\n", .line = 3, .refused = true },
+        .{ .config = "[core]\n\texcludesFile : hidden\n", .line = 2, .refused = true },
+        .{ .config = "[core] excludesFile hidden\n", .line = 1, .refused = true },
+        .{ .config = "[core]\n\texcludesFile ; = hidden\n", .line = 2, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = \"hidden\n", .line = 2, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = h\\idden\n", .line = 2, .refused = true },
+        .{ .config = "[core\n\texcludesFile = hidden\n", .line = 1, .refused = true },
+        .{ .config = "[core]\n\t\x00excludesFile = hidden\n", .line = 2, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = hidden\x00den\n", .line = 2 },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("case {d}\n", .{i});
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        const config = try std.fmt.allocPrint(a, "{s}/.git/config", .{rel});
+        _ = try tmp.writeFile(config, try std.mem.concat(a, u8, &.{ had, case.config }));
+        for ([_][2][]const u8{ .{ case.names, "secret.txt\n" }, .{ "decoy", "" }, .{ "secret.txt", "ID-1." }, .{ "keep.txt", "ID-2." } }) |file| {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
+        }
+        if (case.refused) {
+            try testing.expectError(error.TestUnexpectedResult, gitIgnoresFor(home, repo, "secret.txt"));
+        } else try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
+        if (case.line) |line| {
+            const at = std.mem.count(u8, had, "\n") + line;
+            try expectStopped(repo, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{at}), config });
+        } else {
+            try expectNoneIgnoredSent(&tmp, rel, home);
+            var walked = try walkTo(repo, &.{ .home = home });
+            defer walked.deinit();
+            try testing.expect(walked.holds("ID-2."));
+        }
+    }
+    // A person's own config is read as far as it can be: Git says what is wrong with it.
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/mine\nno section\n");
+    _ = try tmp.writeFile("home/mine", "keep.txt\n");
+    const repo = try tmp.mkdir("own");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("own/keep.txt", "ID-2.");
+    var walked = try walkTo(repo, &.{ .home = home });
+    defer walked.deinit();
+    try testing.expect(!walked.holds("ID-2."));
+}
+
+test "files imported: what Git and the tools around it write in a config never ends an import" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const repo = try tmp.mkdir("repo");
+    const config = try tmp.path("repo/.git/config");
+    const commit = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i" };
+    try fixture.expectRun(&.{ "git", "init", "-q", "-b", "main", repo });
+    try fixture.expectRun(&(.{ "git", "-C", repo } ++ commit));
+    // Values and names that Git has to quote or escape, some of which hold a carriage return.
+    for ([_][2][]const u8{
+        .{ "x.lead", "  a" },      .{ "x.trail", "a  " },    .{ "x.hash", "a#b;c" },    .{ "x.tab", "a\tb" },
+        .{ "x.line", "a\nb" },     .{ "x.quote", "a\"b\\" }, .{ "x.return", "a\rb" },   .{ "x.last", "a\r" },
+        .{ "x.back", "a\x08b" },   .{ "x.empty", "" },       .{ "y.q\"\\ ]#z.k", "v" }, .{ "y.a\rb.k", "v" },
+        .{ "x.odd", "a\x0b\x0c" }, .{ "x.more", acute },
+    }) |pair| try fixture.expectRun(&.{ "git", "-C", repo, "config", pair[0], pair[1] });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "x.trail" });
+    try fixture.expectRun(&.{ "git", "-C", repo, "remote", "add", "o", "https://h/x.git" });
+    // A worktree with a config of its own, and a submodule.
+    const wt = try tmp.path("wt");
+    try fixture.expectRun(&.{ "git", "-C", repo, "worktree", "add", "-q", wt });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "extensions.worktreeConfig", "true" });
+    try fixture.expectRun(&.{ "git", "-C", wt, "config", "--worktree", "core.sparseCheckout", "true" });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", wt, "sub" });
+    // What the others write, by themselves or through Git: git-lfs, VS Code and its GitHub
+    // extension, GitHub Desktop, `repo`, and an editor on Windows.
+    const others =
+        "[lfs]\n\trepositoryformatversion = 0\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n" ++
+        "[lfs \"https://h/o/r.git/info/lfs\"]\n\taccess = basic\n\tlocksverify = true\n" ++
+        "[branch \"main\"]\n\tvscode-merge-base = origin/main\n\tgithub-pr-owner-number = \"o#r#12\"\n" ++
+        "[remote \"github-desktop-o\"]\n\turl = https://h/o/r.git\n\tfetch = +refs/heads/*:refs/remotes/github-desktop-o/*\n" ++
+        "[alias]\n\tl = !f() { git log \\\"$@\\\"; }; f\n\tm = log \\\n\t\t--merges\n[y]\n\n[z] k = v ;w\n" ++
+        "# a\rb\n\tkey\n[remote \"aosp\"]\n\treview = https://h\n\tprojectname = p/q\n" ++
+        "[core]\r\n\tautocrlf = true\r\n\r\n[gui]\r\n\tgeometry = 1x1+0+0 1 1\r\n";
+    const had = try tmp.readFile(a, "repo", ".git/config");
+    _ = try tmp.writeFile("repo/.git/config", try std.mem.concat(a, u8, &.{ had, others }));
+    try fixture.expectRun(&.{ "git", "config", "-f", config, "--list" });
+    _ = try tmp.writeFile("repo/keep.txt", "KEPT-FILE");
+    _ = try tmp.writeFile("wt/keep.txt", "KEPT-FILE");
+    _ = try tmp.writeFile("repo/sub/keep.txt", "KEPT-FILE");
+    for ([_][]const u8{ repo, wt, try tmp.path("repo/sub") }) |root| {
+        var why: walk.Why = .{};
+        errdefer std.debug.print("{s}: {s}\n", .{ root, why.text() });
+        var walked = try walkTo(root, &.{ .home = home, .why = &why });
+        defer walked.deinit();
+        try testing.expect(walked.holds("KEPT-FILE"));
+    }
+}
+
 test "files imported: a pattern's case counts as the repository's config says, whatever the disk" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
@@ -1027,12 +1152,13 @@ test "files imported: no config that came with a folder makes a pattern's case c
     const a = tmp.arena.allocator();
     const home = try tmp.mkdir("home");
     // Each says to Git that case does not count, and may say otherwise to another reader.
-    const configs = [_][]const u8{
-        "[core]\n\tignorecase = false\n\rignorecase = true\n",
-        "[core]\n\tignorecase = false\n[x][core]\n\tignorecase = true\n",
-        "[core]\n\tignorecase = false\n[core]\n\tignorecase = true\n",
+    const configs = [_]struct { []const u8, ?[]const u8 }{
+        .{ "[core]\n\tignorecase = false\n\rignorecase = true\n", "is not written as Git writes one" },
+        .{ "[core]\n\tignorecase = false\n[x][core]\n\tignorecase = true\n", "is not written as Git writes one" },
+        .{ "[core]\n\tignorecase = false\n[core]\n\tignorecase = true\n", null },
     };
-    for (configs, 0..) |config, i| {
+    for (configs, 0..) |case, i| {
+        const config, const stops = case;
         const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
         const repo = try tmp.mkdir(rel);
         errdefer std.debug.print("config {d}\n", .{i});
@@ -1042,7 +1168,7 @@ test "files imported: no config that came with a folder makes a pattern's case c
         _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), "SECRET.TXT\n");
         _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{rel}), "ID-1.");
         try testing.expect(try gitIgnores(repo, "secret.txt"));
-        try expectNoneIgnoredSent(&tmp, rel, home);
+        if (stops) |why| try expectStopped(repo, home, &.{why}) else try expectNoneIgnoredSent(&tmp, rel, home);
     }
 }
 

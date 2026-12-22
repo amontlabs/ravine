@@ -1168,40 +1168,45 @@ const Config = struct {
         defer g.depth -= 1;
         var r: remotes.Reader = .init(g.gpa, file.bytes);
         defer r.deinit();
-        while (try r.next()) |line| switch (line.kind) {
-            .other, .section => {},
-            .entry => |e| {
-                const by: Asked = .{ .config = path, .line = 1 + std.mem.count(u8, file.bytes[0..e.key_start], "\n") };
-                const section = e.header.name;
-                if (e.header.sub) |condition| {
-                    if (!is(section, "includeif") or !is(e.key, "path")) continue;
-                    switch (try g.holds(condition, path)) {
-                        .no => if (g.reach == null) {
-                            const named = (try g.resolve(e.value orelse continue, std.fs.path.dirnamePosix(path) orelse "/", by)) orelse continue;
-                            defer g.gpa.free(named);
-                            try g.know(named);
-                        },
-                        .yes => try g.include(e.value orelse continue, by),
-                        .unknown => {
-                            const before = g.doubted;
-                            g.doubted = true;
-                            defer g.doubted = before;
-                            try g.include(e.value orelse continue, by);
-                        },
-                    }
-                } else if (is(section, "include") and is(e.key, "path")) {
-                    try g.include(e.value orelse continue, by);
-                } else if (is(section, "core") and is(e.key, "excludesfile")) {
-                    try g.setExcludes(e.value orelse continue, by);
-                } else if (is(section, "core") and is(e.key, "ignorecase")) {
-                    const says = boolean(e.value);
-                    if (g.doubted or says != true) g.exact = true;
-                    if (g.doubted or says != false) g.folded = true;
-                } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
-                    g.worktree_config = boolean(e.value) orelse true;
+        var by: Asked = .{ .config = path, .line = 1 };
+        while (try r.next()) |line| {
+            defer by.line += std.mem.count(u8, file.bytes[line.start..line.end], "\n");
+            // Read otherwise than Git reads it, a line could hide what Git ignores. A person's own
+            // is read as far as it can be: no one else wrote it.
+            if (!line.plain and g.reach != null) return stop(g.opts, "Line {d} of {s} is not written as Git writes one, so Ravine cannot tell what Git ignores here. Correct the line, or take it out.", .{ by.line, path });
+            const e = switch (line.kind) {
+                .other, .section => continue,
+                .entry => |e| e,
+            };
+            const section = e.header.name;
+            if (e.header.sub) |condition| {
+                if (!is(section, "includeif") or !is(e.key, "path")) continue;
+                switch (try g.holds(condition, path)) {
+                    .no => if (g.reach == null) {
+                        const named = (try g.resolve(e.value orelse continue, std.fs.path.dirnamePosix(path) orelse "/", by)) orelse continue;
+                        defer g.gpa.free(named);
+                        try g.know(named);
+                    },
+                    .yes => try g.include(e.value orelse continue, by),
+                    .unknown => {
+                        const before = g.doubted;
+                        g.doubted = true;
+                        defer g.doubted = before;
+                        try g.include(e.value orelse continue, by);
+                    },
                 }
-            },
-        };
+            } else if (is(section, "include") and is(e.key, "path")) {
+                try g.include(e.value orelse continue, by);
+            } else if (is(section, "core") and is(e.key, "excludesfile")) {
+                try g.setExcludes(e.value orelse continue, by);
+            } else if (is(section, "core") and is(e.key, "ignorecase")) {
+                const says = boolean(e.value);
+                if (g.doubted or says != true) g.exact = true;
+                if (g.doubted or says != false) g.folded = true;
+            } else if (is(section, "extensions") and is(e.key, "worktreeconfig") and g.depth == 1) {
+                g.worktree_config = boolean(e.value) orelse true;
+            }
+        }
     }
 
     fn is(got: []const u8, key: []const u8) bool {
