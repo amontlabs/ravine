@@ -566,8 +566,8 @@ pub const Registry = struct {
             .refuse => |why| if (std.mem.eql(u8, why, "denied-by-rule") and e.ask.host.len > 0) {
                 if (verdictOf(r.policy, .{ .host = e.ask.host }, false).rule()) |i| {
                     const id = r.policy.rules[i].id;
-                    e.refused_rule_len = @intCast(id.len);
-                    @memcpy(e.refused_rule_buf[0..id.len], id);
+                    e.refused_rule_len = @intCast(@min(id.len, e.refused_rule_buf.len));
+                    @memcpy(e.refused_rule_buf[0..e.refused_rule_len], id[0..e.refused_rule_len]);
                 }
             },
             .pass, .read, .hold => {},
@@ -1300,6 +1300,21 @@ test "planted: a registry that keeps a call to a service its narrowed rules no l
         error.TestUnexpectedResult => {},
         else => return err,
     }
+}
+
+test "a connection refused by a rule whose id is longer than an id may be keeps as much of the id as it holds" {
+    var cfg = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    );
+    defer cfg.deinit();
+    // `config.parse` refuses such a rule: it is put in the policy past it.
+    const id: [rules.id_max + 1]u8 = @splat('r');
+    cfg.rules = &.{.{ .id = &id, .action = .deny, .host = "bad.example.com" }};
+    var reg = Registry.init(&cfg);
+    var e: Entry = .{};
+    try testing.expect(reg.enter(&e, .{ .host = "bad.example.com" }, NoHold{}).same(.{ .refuse = "denied-by-rule" }));
+    defer reg.leave(&e);
+    try testing.expectEqualStrings(id[0..rules.id_max], e.refusedRule());
 }
 
 test "a narrowing shuts the sockets of the connections it cuts and waits for them to leave" {
