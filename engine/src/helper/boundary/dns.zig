@@ -1188,12 +1188,14 @@ pub const Server = struct {
         pool.workers += 1;
     }
 
-    /// Queues the query `msg` for a worker, and starts one more when none waits for it. A query past `udp_max` is dropped.
+    /// Queues the query `msg` for a worker, and starts one more when the queries under way have
+    /// taken them all. A query past `udp_max` is dropped.
     fn queueUdp(s: *Server, pool: *UdpPool, msg: []const u8, from: net.Address) void {
         pool.lock();
         defer pool.unlock();
-        if (s.udp_inflight.load(.acquire) >= udp_max) return;
-        if (pool.count >= pool.idle) s.startWorker(pool) catch |err| switch (err) {
+        const under_way = s.udp_inflight.load(.acquire);
+        if (under_way >= udp_max) return;
+        if (under_way >= pool.workers) s.startWorker(pool) catch |err| switch (err) {
             // No thread to be had: the query waits for one of the workers there are.
             error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory, error.LockedMemoryLimitExceeded, error.Unexpected => {},
         };
@@ -2318,6 +2320,25 @@ test "lookups are answered by the workers the resolver started with when no othe
         answered.set(readU16(&out, 0));
     }
     try testing.expectEqual(@as(usize, asked), answered.count());
+}
+
+test "a worker that has answered, and not yet come back for the next lookup, counts among the most there may be" {
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r };
+    const pool = try std.heap.page_allocator.create(Server.UdpPool);
+    // As many workers as there may be. One has answered: its lookup is over, and it waits for none.
+    pool.* = .{ .workers = Server.udp_max };
+    server.udp_pool = pool;
+    server.udp_inflight.store(Server.udp_max - 1, .release);
+    server.queueUdp(pool, "", net.Address.loopback(1));
+    pool.lock();
+    const workers = pool.workers;
+    // None of them is a thread to wait for.
+    pool.workers -= Server.udp_max;
+    pool.unlock();
+    server.stopUdpPool();
+    try testing.expectEqual(@as(usize, Server.udp_max), workers);
 }
 
 test "a resolver that cannot start all its first workers does not start, and closes everything" {
