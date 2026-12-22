@@ -20,6 +20,15 @@ import Testing
         #expect(!open(.local, .stopped) && !open(.local, live: false) && !open(.local, held: true))
     }
 
+    /// A folder can be named like a place in Ravine's own sentences.
+    @Test func aFailedImportWritesItsPathsAsTheyAre() throws {
+        let spec = ImportSpec(source: "/Users/a/{dest}", dest: "{source}", includeIgnored: false, includeEnv: false, httpsRemotes: false)
+        let text = try #require(ImportWording.failure(.failed(.sourceUnreadable), spec: spec, home: "/Users/a"))
+        #expect(text == "~/{dest} cannot be read on your Mac: nothing was copied.")
+        let changed = try #require(ImportWording.failure(.failed(.sourceChanged), spec: spec, home: "/Users/a"))
+        #expect(changed.contains("~/{source}"))
+    }
+
     /// Each computer numbers its lines from one: in a receipt across a fork, an opinion on line 12 of
     /// this computer says nothing of line 12 of the one it was forked from.
     @Test func anOpinionIsShownOnTheLinesOfItsComputerAlone() {

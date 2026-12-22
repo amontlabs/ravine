@@ -21,7 +21,7 @@ enum ImportWording {
 
     /// `{n}` in `text` replaced by the count.
     static func filled(_ text: String, _ n: some BinaryInteger) -> String {
-        text.replacingOccurrences(of: "{n}", with: count(n))
+        CopyTemplate.fill(text, ["n": count(n)])
     }
 
     /// A size in decimal units, one decimal past bytes, as the command line writes it: `38.2 MB`.
@@ -121,9 +121,7 @@ enum ImportWording {
             default: template = C.failSetup
             }
         }
-        return template
-            .replacingOccurrences(of: "{dest}", with: dest(spec))
-            .replacingOccurrences(of: "{source}", with: source(spec.source, home: home))
+        return CopyTemplate.fill(template, ["dest": dest(spec), "source": source(spec.source, home: home)])
     }
 
     /// Why a typed destination is refused, under its field.
