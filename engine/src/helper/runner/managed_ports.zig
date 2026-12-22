@@ -3114,15 +3114,19 @@ test "a client slow to read gets the whole of a reply whose head came with its f
     const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 0, 5000 });
     defer relay.join();
     defer sys.close(e.server);
-    const server = try std.Thread.spawn(.{}, Ends.write, .{ e.server, head ++ "\r\n\r\n" ++ @as([4096]u8, @splat('b')) });
-    defer server.join();
+    const sent = head ++ "\r\n\r\n" ++ @as([4096]u8, @splat('b'));
+    {
+        const server = try std.Thread.spawn(.{}, Ends.write, .{ e.server, sent });
+        server.join();
+    }
+    // The relay has the head and the first bytes, and tried to hand them on with no room for one: the
+    // client reads nothing before that.
+    while (io.socket.bytesWaiting(e.guest) >= sent.len) sys.sleepMs(1);
+    sys.sleepMs(50);
     io.socket.setTimeouts(e.client, 5000);
     const got = try testing.allocator.alloc(u8, filler + want.len + 1);
     defer testing.allocator.free(got);
-    // Room for the head, and none for the body, for a moment.
-    var have = try io.socket.recvFull(e.client, got[0 .. want.len - 4096]);
-    sys.sleepMs(50);
-    have += try io.socket.recvFull(e.client, got[have..]);
+    const have = try io.socket.recvFull(e.client, got);
     try testing.expectEqual(filler + want.len, have);
     try testing.expect(std.mem.eql(u8, want, got[filler..have]));
 }
