@@ -179,9 +179,10 @@ pub fn addEntry(img: []u8, dir: u64, ino: u32, name: []const u8, file_type: u8) 
     const b = block(img, dir);
     var at: usize = 0;
     for (0..block_size / 8) |_| {
+        if (at + 8 > block_size) return error.DirectoryFull;
         const rec = std.mem.readInt(u16, b[at + 4 ..][0..2], .little);
         if (rec == 0) return error.DirectoryFull;
-        const used = std.mem.alignForward(usize, 8 + b[at + 6], 4);
+        const used = std.mem.alignForward(usize, @as(usize, 8) + b[at + 6], 4);
         const need = std.mem.alignForward(usize, 8 + name.len, 4);
         if (at + rec == block_size) {
             if (rec < used + need) return error.DirectoryFull;
@@ -534,4 +535,17 @@ test "a committed transaction reads back from the journal" {
         const torn = jbd2.parseTxn(&s, .{ .ctx = &src, .get = Src.get }, s.start, s.sequence, &tags, &.{}, &t);
         try testing.expect((torn == .bad) == csum);
     }
+}
+
+test "an entry is added after one of the longest name" {
+    var img: [block_size]u8 = @splat(0);
+    put32(&img, 0, 11);
+    put16(&img, 4, block_size);
+    img[6] = 255;
+    @memset(img[8..][0..255], 'x');
+    try addEntry(&img, 0, 12, "a", 1);
+    var it: ext4.Dirents = .{ .block = &img };
+    _ = try it.next();
+    const e = try it.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("a", e.name);
 }
