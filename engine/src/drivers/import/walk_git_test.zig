@@ -688,3 +688,44 @@ test "files imported: a byte-order mark is a part of the line or the name it is 
         try expectNoneIgnoredSent(&tmp, rel, home);
     }
 }
+
+test "files imported: a name with an accent that Git ignores stays, however Git is set to read it" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    // "é" whole, as an editor writes it, and apart, as the Finder names a file.
+    const one = "\u{e9}";
+    const two = "e\u{301}";
+    const cases = [_]struct { patterns: []const u8, name: []const u8 }{
+        .{ .patterns = "resume*\n", .name = "resume\u{301} prive\u{301}.pdf" },
+        .{ .patterns = "cle*\n", .name = "cl" ++ two ++ ".txt" },
+        .{ .patterns = "cl???.txt\n", .name = "cl" ++ two ++ ".txt" },
+        .{ .patterns = "*.txt\n!cl" ++ one ++ ".txt\n", .name = "cl" ++ two ++ ".txt" },
+        .{ .patterns = "*.txt\n!cl" ++ two ++ ".txt\n", .name = "cl" ++ one ++ ".txt" },
+        .{ .patterns = "*.txt\n!cl" ++ two ++ ".txt\n", .name = "cl" ++ two ++ ".txt" },
+        .{ .patterns = "cl" ++ one ++ ".txt\n", .name = "cl" ++ two ++ ".txt" },
+        .{ .patterns = "cl[" ++ one ++ "].txt\n", .name = "cl" ++ one ++ ".txt" },
+    };
+    var ignored: usize = 0;
+    for ([_][]const u8{ "true", "false", "unset" }) |setting| for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "{s}{d}", .{ setting, i });
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        // What `git init` found on this Mac is taken out: a repository made on Linux has none.
+        _ = try fixture.run(a, &.{ "git", "-C", repo, "config", "--unset", "core.precomposeunicode" }, "", home);
+        if (!std.mem.eql(u8, setting, "unset")) try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.precomposeunicode", setting });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), case.patterns);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, case.name }), "ID-1.");
+        const env = try std.fmt.allocPrint(a, "{s}/.env.cl{s}", .{ rel, two });
+        _ = try tmp.writeFile(env, "ENV-SECRET");
+        const said = try fixture.run(a, &.{ "git", "-C", repo, "ls-files", "-o", "-i", "--exclude-standard", "-z" }, "", home);
+        if (said.out.len > 0) ignored += 1;
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("ENV-SECRET"));
+    };
+    // Git ignores most of them: a test that held nothing would pass.
+    try testing.expect(ignored >= 13);
+}

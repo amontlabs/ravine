@@ -374,7 +374,7 @@ fn sameName(a: []const u8, b: []const u8, fold: bool) bool {
 const apple_double_magic = [4]u8{ 0x00, 0x05, 0x16, 0x07 };
 
 /// A file of patterns, with the folder it applies from.
-const PatternFile = struct { base: []u8, bytes: []u8 };
+const PatternFile = struct { base: compose.Spelled, bytes: []u8 };
 
 /// The root, opened once, and what the walk takes from above it.
 pub const Root = struct {
@@ -393,7 +393,7 @@ pub const Root = struct {
     git_config: bool = false,
     /// The root's path from the top of the repository that holds it ("" when it is the top or
     /// in none), and the files of patterns from that top down to the root's folder.
-    prefix: []u8,
+    prefix: compose.Path = .{},
     above: []PatternFile,
     /// The user's global excludes, read as patterns only.
     global_bytes: ?[]u8,
@@ -436,7 +436,6 @@ pub const Root = struct {
             .name = name,
             .real_name = real_name,
             .fold = fold,
-            .prefix = &.{},
             .above = &.{},
             .global_bytes = null,
         };
@@ -445,7 +444,7 @@ pub const Root = struct {
             root.place = placeOf(fd, meta, opts.limits.depth);
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
             root.global_bytes = try readGlobalExcludes(gpa, opts);
-            if (root.global_bytes) |g| ignore.parse(gpa, &root.global, "", g) catch |err| switch (err) {
+            if (root.global_bytes) |g| ignore.parse(gpa, &root.global, .top, g) catch |err| switch (err) {
                 error.TooComplex => return error.SourceUnreadable,
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -471,13 +470,13 @@ pub const Root = struct {
 
     fn freeContext(r: *Root) void {
         for (r.above) |f| {
-            r.gpa.free(f.base);
+            f.base.free(r.gpa);
             r.gpa.free(f.bytes);
         }
         r.gpa.free(r.above);
         r.above = &.{};
-        r.gpa.free(r.prefix);
-        r.prefix = &.{};
+        r.prefix.deinit(r.gpa);
+        r.prefix = .{};
         r.global.deinit(r.gpa);
         r.global = .empty;
         if (r.global_bytes) |g| r.gpa.free(g);
@@ -489,8 +488,8 @@ pub const Root = struct {
     /// to the root's folder.
     fn findRepository(r: *Root, opts: *const Options) Error!void {
         const gpa = r.gpa;
-        // `shown_len` is how long its child's name is in the prefix, spelled as patterns are.
-        const Level = struct { fd: Fd, name: []u8, shown_len: usize = 0 };
+        // `below` is how long the prefix is with the name of the level's child.
+        const Level = struct { fd: Fd, name: []u8, below: compose.Path.Length = .{} };
         var levels: std.ArrayList(Level) = .empty;
         defer {
             for (levels.items) |l| {
@@ -538,20 +537,18 @@ pub const Root = struct {
         if (!found) return;
         const n = levels.items.len;
         // The root's path from the top: the names from the top down.
-        var prefix: std.ArrayList(u8) = .empty;
-        defer prefix.deinit(gpa);
+        var prefix: compose.Path = .{};
+        errdefer prefix.deinit(gpa);
         var i = n;
         while (i > 0) {
             i -= 1;
-            if (prefix.items.len > 0) try prefix.append(gpa, '/');
-            const start = prefix.items.len;
-            compose.append(gpa, &prefix, levels.items[i].name) catch |err| return composeError(err);
-            levels.items[i].shown_len = prefix.items.len - start;
+            prefix.push(gpa, levels.items[i].name) catch |err| return composeError(err);
+            levels.items[i].below = prefix.length();
         }
         var files: std.ArrayList(PatternFile) = .empty;
         errdefer {
             for (files.items) |f| {
-                gpa.free(f.base);
+                f.base.free(gpa);
                 gpa.free(f.bytes);
             }
             files.deinit(gpa);
@@ -564,24 +561,23 @@ pub const Root = struct {
             for (&excludes) |*slot| {
                 const bytes = slot.* orelse continue;
                 slot.* = null;
-                try addPatterns(gpa, &files, "", bytes);
+                try addPatterns(gpa, &files, .top, bytes);
             }
         }
         // From the top (the last level) down to the root's folder (the first).
-        var base_len: usize = 0;
+        var base: compose.Path.Length = .{};
         i = n;
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
-            if (try readPatterns(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
-                try addPatterns(gpa, &files, prefix.items[0..base_len], bytes);
+            if (try readPatternFile(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
+                try addPatterns(gpa, &files, prefix.upTo(base), bytes);
             }
             // The next folder down is named by this level's child.
-            const child_len = levels.items[i].shown_len;
-            base_len = if (base_len == 0) child_len else base_len + 1 + child_len;
+            base = levels.items[i].below;
         }
-        r.prefix = try prefix.toOwnedSlice(gpa);
         r.above = try files.toOwnedSlice(gpa);
+        r.prefix = prefix;
     }
 };
 
@@ -595,10 +591,10 @@ fn hasFile(parent: Fd, name: []const u8, child: Meta) bool {
 
 /// Adds a file of patterns whose folder is `base` to `files`, which own `bytes` from here on.
 /// They are freed when they cannot be added.
-fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base: []const u8, bytes: []u8) error{OutOfMemory}!void {
+fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base: compose.Spelled, bytes: []u8) error{OutOfMemory}!void {
     errdefer gpa.free(bytes);
-    const own_base = try gpa.dupe(u8, base);
-    errdefer gpa.free(own_base);
+    const own_base = try base.dupe(gpa);
+    errdefer own_base.free(gpa);
     try files.append(gpa, .{ .base = own_base, .bytes = bytes });
 }
 
@@ -620,19 +616,13 @@ fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, likely: []const u8, m
     return error.NotThere;
 }
 
-/// Text as the patterns and the names they are held against are compared (`compose.zig`).
+/// What a name that could not be read both ways ends the walk with.
 fn composeError(err: compose.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        // Without it the walk could send what Git ignores.
+        // Read one way alone, the walk could send what Git ignores.
         error.Unavailable => error.SourceUnreadable,
     };
-}
-
-/// The patterns of the file `name` under `dir`, as `readPatternFile` reads it.
-fn readPatterns(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u32, links: Links) Error!?[]u8 {
-    const bytes = (try readPatternFile(gpa, dir, name, max, links)) orelse return null;
-    return compose.lines(gpa, bytes) catch |err| composeError(err);
 }
 
 /// The bytes of the regular file `name` under `dir`, read whole; null when there is none, when it
@@ -713,14 +703,14 @@ const Repository = struct {
         var buf: sys.PathBuf = undefined;
         const path = sys.pathZ(&buf, "{s}", .{config.excludes orelse return null}) catch return error.SourceUnreadable;
         const file = (try readUserFile(gpa, path, max)) orelse return null;
-        return compose.lines(gpa, file.bytes) catch |err| composeError(err);
+        return file.bytes;
     }
 
     /// The patterns of its `info/exclude`, each link on the way followed.
     fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
         const info = (try openDirFollowing(r.shared(), "info")) orelse return null;
         defer sys.close(info);
-        return readPatterns(gpa, info, "exclude", max, .followed);
+        return readPatternFile(gpa, info, "exclude", max, .followed);
     }
 };
 
@@ -826,7 +816,7 @@ fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 
     else
         return null;
     const file = (try readUserFile(gpa, path, max)) orelse return null;
-    return compose.lines(gpa, file.bytes) catch |err| composeError(err);
+    return file.bytes;
 }
 
 /// Git's bound on nested includes (`MAX_INCLUDE_DEPTH`): Git refuses a deeper chain.
@@ -1287,12 +1277,11 @@ const Walker = struct {
     progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
     path: std.ArrayList(u8) = .empty,
-    /// The root's prefix then the path below the root: the path from the outermost top, spelled as
-    /// the patterns are.
-    full: std.ArrayList(u8) = .empty,
+    /// The root's prefix then the path below the root: the path from the outermost top.
+    full: compose.Path = .{},
     set: ignore.Set,
-    /// Where the paths of the repository in force start in `full`, and its first pattern.
-    scope_offset: usize = 0,
+    /// The path in `full` of the top of the repository in force, and its first pattern.
+    scope_top: compose.Path.Length = .{},
     scope_first: usize = 0,
     /// The folders being walked, the root first: where a link's text is read from.
     dirs: std.ArrayList(Fd) = .empty,
@@ -1313,11 +1302,18 @@ const Walker = struct {
         if (w.opts.stopping) |s| if (s.load(.acquire)) return error.Stopping;
     }
 
-    fn ignored(w: *Walker, rel: []const u8, is_dir: bool) Error!bool {
+    /// Whether the entry `full` is at is ignored, in either way Git may read its name.
+    fn ignored(w: *Walker, is_dir: bool) Error!bool {
+        const rel = w.full.below(w.scope_top);
+        if (try w.ignoredAs(rel, .written, is_dir)) return true;
+        return !rel.isOne() and try w.ignoredAs(rel, .composed, is_dir);
+    }
+
+    fn ignoredAs(w: *Walker, rel: compose.Spelled, spelling: compose.Spelling, is_dir: bool) Error!bool {
         const fold = w.root.fold;
         const stopping = w.opts.stopping;
-        return try w.set.decide(w.scope_first, rel, is_dir, fold, stopping) orelse
-            try ignore.decideIn(w.root.global.items, rel, is_dir, fold, stopping) orelse false;
+        return try w.set.decide(w.scope_first, rel, spelling, is_dir, fold, stopping) orelse
+            try ignore.decideIn(w.root.global.items, rel, spelling, is_dir, fold, stopping) orelse false;
     }
 
     /// Counts one more entry sent, and checks the bounds.
@@ -1353,7 +1349,7 @@ const Walker = struct {
         const root = w.root;
         if (!w.opts.include_env and (isEnvName(root.name, root.fold) or isEnvName(root.real_name, root.fold))) return error.NothingToImport;
         try w.path.appendSlice(w.gpa, "item");
-        try w.full.appendSlice(w.gpa, root.prefix);
+        try w.full.pushPath(w.gpa, root.prefix.below(.{}));
         for (root.above) |f| w.set.push(f.base, f.bytes) catch |err| switch (err) {
             error.TooComplex => return error.SourceUnreadable,
             error.OutOfMemory => return error.OutOfMemory,
@@ -1379,10 +1375,10 @@ const Walker = struct {
     fn walkDir(w: *Walker, fd: Fd, depth: u32, place: Place) Error!void {
         const set_mark = w.set.mark();
         defer w.set.popTo(set_mark);
-        const saved_offset = w.scope_offset;
+        const saved_top = w.scope_top;
         const saved_first = w.scope_first;
         defer {
-            w.scope_offset = saved_offset;
+            w.scope_top = saved_top;
             w.scope_first = saved_first;
         }
         try w.dirs.append(w.gpa, fd);
@@ -1398,17 +1394,16 @@ const Walker = struct {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts.limits.ignore_file)) |repository| {
                 defer repository.close();
-                w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
+                w.scope_top = w.full.length();
                 w.scope_first = w.set.patterns.items.len;
                 const excludes = try repository.excludes(w.gpa, fd, w.opts);
                 defer for (excludes) |bytes| if (bytes) |b| w.gpa.free(b);
-                for (excludes) |bytes| try w.push("", bytes orelse continue);
+                for (excludes) |bytes| try w.push(.top, bytes orelse continue);
             };
             if (listed.has.gitignore) {
-                if (try readPatterns(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
+                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
                     defer w.gpa.free(bytes);
-                    const base = if (w.full.items.len > w.scope_offset) w.full.items[w.scope_offset..] else "";
-                    try w.push(base, bytes);
+                    try w.push(w.full.below(w.scope_top), bytes);
                 }
             }
         }
@@ -1419,7 +1414,7 @@ const Walker = struct {
         }
     }
 
-    fn push(w: *Walker, base: []const u8, bytes: []const u8) Error!void {
+    fn push(w: *Walker, base: compose.Spelled, bytes: []const u8) Error!void {
         w.set.push(base, bytes) catch |err| switch (err) {
             error.TooComplex => return error.SourceUnreadable,
             error.OutOfMemory => return error.OutOfMemory,
@@ -1450,17 +1445,16 @@ const Walker = struct {
         };
         if (meta.dataless) return error.SourceUnreadable;
         const path_mark = w.path.items.len;
-        const full_mark = w.full.items.len;
+        const full_mark = w.full.length();
         defer {
             w.path.shrinkRetainingCapacity(path_mark);
-            w.full.shrinkRetainingCapacity(full_mark);
+            w.full.shrinkTo(full_mark);
         }
         try w.path.append(w.gpa, '/');
         try w.path.appendSlice(w.gpa, name);
-        if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
-        compose.append(w.gpa, &w.full, name) catch |err| return composeError(err);
+        w.full.push(w.gpa, name) catch |err| return composeError(err);
         if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
-            if (try w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
+            if (try w.ignored(isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
                 return;
             }

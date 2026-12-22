@@ -18,6 +18,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const compose = @import("compose.zig");
+
+const Spelled = compose.Spelled;
+const Spelling = compose.Spelling;
 
 /// The longest pattern read, in bytes.
 pub const pattern_max = 4096;
@@ -42,8 +46,8 @@ pub const Pattern = struct {
     basename: bool,
     /// Pre-classified fast-path match kind computed once at parse time.
     kind: MatchKind = .glob,
-    /// The folder of the pattern's file, relative to the top of its repository; "" at the top.
-    base: []const u8,
+    /// The folder of the pattern's file, relative to the top of its repository.
+    base: Spelled,
 };
 
 pub const ParseError = error{ TooComplex, OutOfMemory };
@@ -56,7 +60,7 @@ pub const Set = struct {
     /// What each pushed file owns: its bytes and its base, freed when it is popped.
     owned: std.ArrayList(Owned) = .empty,
 
-    const Owned = struct { bytes: []u8, base: []u8, first: usize };
+    const Owned = struct { bytes: []u8, base: Spelled, first: usize };
 
     pub fn init(gpa: std.mem.Allocator) Set {
         return .{ .gpa = gpa };
@@ -79,7 +83,7 @@ pub const Set = struct {
             const o = s.owned.pop().?;
             s.patterns.shrinkRetainingCapacity(o.first);
             s.gpa.free(o.bytes);
-            s.gpa.free(o.base);
+            o.base.free(s.gpa);
         }
     }
 
@@ -89,11 +93,11 @@ pub const Set = struct {
     }
 
     /// Pushes the patterns of a file whose folder is `base`.
-    pub fn push(s: *Set, base: []const u8, bytes: []const u8) ParseError!void {
+    pub fn push(s: *Set, base: Spelled, bytes: []const u8) ParseError!void {
         const own_bytes = try s.gpa.dupe(u8, bytes);
         errdefer s.gpa.free(own_bytes);
-        const own_base = try s.gpa.dupe(u8, base);
-        errdefer s.gpa.free(own_base);
+        const own_base = try base.dupe(s.gpa);
+        errdefer own_base.free(s.gpa);
         const first = s.patterns.items.len;
         errdefer s.patterns.shrinkRetainingCapacity(first);
         try parse(s.gpa, &s.patterns, own_base, own_bytes);
@@ -101,9 +105,9 @@ pub const Set = struct {
     }
 
     /// What the patterns from index `from` on say of `rel` (relative to the top of their
-    /// repository): `true` ignored, `false` re-included, null when none matches.
-    pub fn decide(s: *const Set, from: usize, rel: []const u8, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
-        return decideIn(s.patterns.items[from..], rel, is_dir, fold, stopping);
+    /// repository), read one way: `true` ignored, `false` re-included, null when none matches.
+    pub fn decide(s: *const Set, from: usize, rel: Spelled, spelling: Spelling, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
+        return decideIn(s.patterns.items[from..], rel, spelling, is_dir, fold, stopping);
     }
 };
 
@@ -112,7 +116,8 @@ pub const Stop = ?*const std.atomic.Value(bool);
 
 /// What `patterns` say of `rel`: the last that matches decides. `stopping` is looked at before
 /// each pattern: one is decided in milliseconds at most, but a project may bring any number.
-pub fn decideIn(patterns: []const Pattern, rel: []const u8, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
+pub fn decideIn(patterns: []const Pattern, path: Spelled, spelling: Spelling, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
+    const rel = path.of(spelling);
     const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
     const name = if (slash) |at| rel[at + 1 ..] else rel;
     var i = patterns.len;
@@ -120,19 +125,13 @@ pub fn decideIn(patterns: []const Pattern, rel: []const u8, is_dir: bool, fold: 
         i -= 1;
         if (stopping) |s| if (s.load(.acquire)) return error.Stopping;
         const p = patterns[i];
-        if (matchesWith(p, rel, name, is_dir, fold)) return !p.negate;
+        if (matchesWith(p, p.base.of(spelling), rel, name, is_dir, fold)) return !p.negate;
     }
     return null;
 }
 
-/// Whether `p` matches `rel`, a path relative to the top of its repository.
-pub fn matches(p: Pattern, rel: []const u8, is_dir: bool, fold: bool) bool {
-    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
-    const name = if (slash) |at| rel[at + 1 ..] else rel;
-    return matchesWith(p, rel, name, is_dir, fold);
-}
-
-fn matchesWith(p: Pattern, rel: []const u8, name: []const u8, is_dir: bool, fold: bool) bool {
+/// Whether `p`, whose file is in the folder `base`, matches `rel`, whose last name is `name`.
+fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, is_dir: bool, fold: bool) bool {
     if (p.dir_only and !is_dir) return false;
     if (p.basename) {
         return switch (p.kind) {
@@ -143,10 +142,10 @@ fn matchesWith(p: Pattern, rel: []const u8, name: []const u8, is_dir: bool, fold
     }
     var text = p.text;
     if (text.len > 0 and text[0] == '/') text = text[1..];
-    const target = if (p.base.len > 0) blk: {
-        if (rel.len < p.base.len + 1 or rel[p.base.len] != '/') return false;
-        if (!samePrefix(rel[0..p.base.len], p.base, fold)) return false;
-        break :blk rel[p.base.len + 1 ..];
+    const target = if (base.len > 0) blk: {
+        if (rel.len < base.len + 1 or rel[base.len] != '/') return false;
+        if (!samePrefix(rel[0..base.len], base, fold)) return false;
+        break :blk rel[base.len + 1 ..];
     } else rel;
     return switch (p.kind) {
         .literal => samePrefix(target, text, fold),
@@ -178,7 +177,7 @@ fn classifyPattern(text: []const u8, is_basename: bool) MatchKind {
 }
 
 /// Reads the patterns of `bytes` into `out`, each with `base`. The patterns point into `bytes`.
-pub fn parse(gpa: std.mem.Allocator, out: *std.ArrayList(Pattern), base: []const u8, bytes: []const u8) ParseError!void {
+pub fn parse(gpa: std.mem.Allocator, out: *std.ArrayList(Pattern), base: Spelled, bytes: []const u8) ParseError!void {
     var text = bytes;
     // A byte-order mark at the start, which Git skips.
     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text = text[3..];
@@ -497,7 +496,7 @@ test "wildmatch: stars, sets, escapes and double stars as Git reads them" {
 test "parsing: comments, negation, folders only, anchors and trailing spaces" {
     var list: std.ArrayList(Pattern) = .empty;
     defer list.deinit(testing.allocator);
-    try parse(testing.allocator, &list, "", "# c\n\n!keep\nbuild/\n/top\nlogs/*.log\ntrail   \nesc\\ \n\\#hash\r\n");
+    try parse(testing.allocator, &list, .top, "# c\n\n!keep\nbuild/\n/top\nlogs/*.log\ntrail   \nesc\\ \n\\#hash\r\n");
     const items = list.items;
     try testing.expectEqual(@as(usize, 7), items.len);
     try testing.expect(items[0].negate and items[0].basename);
@@ -509,7 +508,7 @@ test "parsing: comments, negation, folders only, anchors and trailing spaces" {
     try testing.expectEqualStrings("\\#hash", items[6].text);
     var deep: std.ArrayList(Pattern) = .empty;
     defer deep.deinit(testing.allocator);
-    try testing.expectError(error.TooComplex, parse(testing.allocator, &deep, "", fixture.rep("a*", (stars_max + 1))));
+    try testing.expectError(error.TooComplex, parse(testing.allocator, &deep, .top, fixture.rep("a*", (stars_max + 1))));
 }
 
 test "a pattern of many stars is decided in a bounded number of steps" {
@@ -612,7 +611,7 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
             _ = try tmp.writeFile("repo/.git/info/exclude", ex);
             var exclude_list: std.ArrayList(Pattern) = .empty;
             defer exclude_list.deinit(w_gpa);
-            try parse(w_gpa, &exclude_list, "", ex);
+            try parse(w_gpa, &exclude_list, .top, ex);
 
             // What git says of each path.
             var input: std.ArrayList(u8) = .empty;
@@ -679,7 +678,7 @@ test "the matcher agrees with git check-ignore on random lines of many stars and
             }
             _ = try tmp.writeFile("repo/.gitignore", lines.items);
             var patterns: std.ArrayList(Pattern) = .empty;
-            try parse(a, &patterns, "", lines.items);
+            try parse(a, &patterns, .top, lines.items);
 
             // No path is there: Git and the walk both read these as text.
             var input: std.ArrayList(u8) = .empty;
@@ -705,8 +704,8 @@ test "the matcher agrees with git check-ignore on random lines of many stars and
                 const git_ignored = pattern.len > 0 and pattern[0] != '!';
                 var end: usize = 0;
                 const ours = while (std.mem.indexOfScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
-                    if (try decideIn(patterns.items, path[0..slash], true, fold, null) orelse false) break true;
-                } else try decideIn(patterns.items, path, false, fold, null) orelse false;
+                    if (try decideIn(patterns.items, plain(path[0..slash]), .written, true, fold, null) orelse false) break true;
+                } else try decideIn(patterns.items, plain(path), .written, false, fold, null) orelse false;
                 if (git_ignored != ours) {
                     std.debug.print("disagree on {f}: git {} (pattern {f}), ours {}, of {f}\n", .{ std.zig.fmtString(path), git_ignored, std.zig.fmtString(pattern), ours, std.zig.fmtString(lines.items) });
                     return error.TestUnexpectedResult;
@@ -716,6 +715,11 @@ test "the matcher agrees with git check-ignore on random lines of many stars and
             try testing.expectEqual(@as(usize, paths), seen);
         }
     }.run);
+}
+
+/// A path of a test, the same in both ways.
+fn plain(path: []const u8) Spelled {
+    return .{ .written = path, .composed = path };
 }
 
 /// The walk's reading of `path`: ignored when a folder above it is, else what the lists in force
@@ -728,7 +732,7 @@ fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern,
         // The folder whose entries are decided now: `path[0..end]`.
         const dir = path[0..end];
         for (files) |f| {
-            if (std.mem.eql(u8, f.base, dir)) try set.push(f.base, f.bytes);
+            if (std.mem.eql(u8, f.base, dir)) try set.push(plain(f.base), f.bytes);
         }
         const next = std.mem.indexOfScalarPos(u8, path, if (end == 0) 0 else end + 1, '/');
         const upto = next orelse path.len;
@@ -738,7 +742,7 @@ fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern,
             .directory => true,
             .file, .socket, .symlink, .other => false,
         };
-        const verdict = try set.decide(0, rel, is_dir, fold, null) orelse try decideIn(exclude, rel, is_dir, fold, null) orelse false;
+        const verdict = try set.decide(0, plain(rel), .written, is_dir, fold, null) orelse try decideIn(exclude, plain(rel), .written, is_dir, fold, null) orelse false;
         if (next == null) return verdict;
         if (verdict) return true;
         end = upto;

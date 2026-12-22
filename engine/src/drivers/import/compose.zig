@@ -1,11 +1,15 @@
-//! One spelling for the names and the patterns an import compares. On a Mac an accented letter of
-//! a file's name is kept as it was given: one character from most programs, a letter and its
-//! accent from the Finder and others. The system takes the two for one name, and so does Git
-//! there (`core.precomposeUnicode`), which composes each name before it holds it against a
-//! pattern. The composing is done by the Mac's own iconv, from its `UTF-8-MAC`, as Git's
+//! The two ways Git may read a name on a Mac. An accented letter of a file's name is kept there as
+//! it was given: one character from most programs, a letter and its accent from the Finder and
+//! others. The system takes the two for one name. Git composes each name before it holds it
+//! against a pattern when `core.precomposeUnicode` is true, reads it as it is written when it is
+//! not, and never changes a pattern. Which of the two holds for a folder depends on who made the
+//! repository and where, so the walk reads each name both ways (`Spelled`), and leaves behind what
+//! either way says is ignored.
+//!
+//! The composing is done by the Mac's own iconv, from its `UTF-8-MAC`, as Git's
 //! `precompose_utf8.c` does it: any other way to compose differs from Git's in a few characters,
-//! and a file could go to a computer that Git ignores. Here the patterns are composed too, so that
-//! both sides are spelled one way. Off a Mac the two are two names, and nothing is changed.
+//! and a file could go to a computer that Git ignores. Off a Mac Git composes nothing, and the two
+//! ways are one.
 
 const std = @import("std");
 const io = @import("io");
@@ -13,6 +17,94 @@ const io = @import("io");
 const sys = io.sys;
 
 pub const Error = error{ Unavailable, OutOfMemory };
+
+pub const Spelling = enum { written, composed };
+
+/// A path in the two ways Git may read it.
+pub const Spelled = struct {
+    written: []const u8,
+    composed: []const u8,
+
+    /// The top of a repository: no path at all.
+    pub const top: Spelled = .{ .written = "", .composed = "" };
+
+    pub fn of(s: Spelled, spelling: Spelling) []const u8 {
+        return switch (spelling) {
+            .written => s.written,
+            .composed => s.composed,
+        };
+    }
+
+    /// Whether both ways read the same.
+    pub fn isOne(s: Spelled) bool {
+        return std.mem.eql(u8, s.written, s.composed);
+    }
+
+    pub fn dupe(s: Spelled, gpa: std.mem.Allocator) error{OutOfMemory}!Spelled {
+        const written = try gpa.dupe(u8, s.written);
+        errdefer gpa.free(written);
+        return .{ .written = written, .composed = try gpa.dupe(u8, s.composed) };
+    }
+
+    pub fn free(s: Spelled, gpa: std.mem.Allocator) void {
+        gpa.free(s.written);
+        gpa.free(s.composed);
+    }
+};
+
+/// A path that grows and shrinks by one name at a time, in both ways.
+pub const Path = struct {
+    written: std.ArrayList(u8) = .empty,
+    composed: std.ArrayList(u8) = .empty,
+
+    /// How long the path is.
+    pub const Length = struct { written: usize = 0, composed: usize = 0 };
+
+    pub fn deinit(p: *Path, gpa: std.mem.Allocator) void {
+        p.written.deinit(gpa);
+        p.composed.deinit(gpa);
+    }
+
+    pub fn length(p: *const Path) Length {
+        return .{ .written = p.written.items.len, .composed = p.composed.items.len };
+    }
+
+    pub fn shrinkTo(p: *Path, n: Length) void {
+        p.written.shrinkRetainingCapacity(n.written);
+        p.composed.shrinkRetainingCapacity(n.composed);
+    }
+
+    /// Adds `name`, after a slash when the path holds something.
+    pub fn push(p: *Path, gpa: std.mem.Allocator, name: []const u8) Error!void {
+        if (p.written.items.len > 0) {
+            try p.written.append(gpa, '/');
+            try p.composed.append(gpa, '/');
+        }
+        try p.written.appendSlice(gpa, name);
+        try append(gpa, &p.composed, name);
+    }
+
+    /// Adds the whole of `path`.
+    pub fn pushPath(p: *Path, gpa: std.mem.Allocator, path: Spelled) error{OutOfMemory}!void {
+        try p.written.appendSlice(gpa, path.written);
+        try p.composed.appendSlice(gpa, path.composed);
+    }
+
+    /// The path below the folder that `n` is the length of.
+    pub fn below(p: *const Path, n: Length) Spelled {
+        return .{ .written = after(p.written.items, n.written), .composed = after(p.composed.items, n.composed) };
+    }
+
+    fn after(path: []const u8, n: usize) []const u8 {
+        if (n == 0) return path;
+        return if (path.len > n) path[n + 1 ..] else "";
+    }
+
+    /// The path of the folder that `n` is the length of.
+    pub fn upTo(p: *const Path, n: Length) Spelled {
+        return .{ .written = p.written.items[0..n.written], .composed = p.composed.items[0..n.composed] };
+    }
+};
 
 /// The Mac's iconv, the library Git calls there, opened at run time: a build off a Mac needs none.
 const Iconv = struct {
@@ -47,7 +139,7 @@ fn library() error{Unavailable}!*const Iconv {
 
 /// Adds `text` to `out`, composed. Text that does not convert whole, as one that is no UTF-8, is
 /// added as it is.
-pub fn append(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) Error!void {
+fn append(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) Error!void {
     if (!sys.is_darwin or isAscii(text)) return out.appendSlice(gpa, text);
     const i = try library();
     const failed = std.math.maxInt(usize);
@@ -65,22 +157,6 @@ pub fn append(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8)
     out.items.len += into.len - to_left;
 }
 
-/// The lines of `bytes`, each composed: one that is no UTF-8 changes none of the others. `bytes`
-/// is freed, or given back when nothing is to change.
-pub fn lines(gpa: std.mem.Allocator, bytes: []u8) Error![]u8 {
-    if (!sys.is_darwin or isAscii(bytes)) return bytes;
-    defer gpa.free(bytes);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var it = std.mem.splitScalar(u8, bytes, '\n');
-    while (it.next()) |line| {
-        // Git reads a line up to its first zero byte.
-        try append(gpa, &out, std.mem.sliceTo(line, 0));
-        if (it.peek() != null) try out.append(gpa, '\n');
-    }
-    return out.toOwnedSlice(gpa);
-}
-
 fn isAscii(text: []const u8) bool {
     for (text) |b| {
         if (b >= 0x80) return false;
@@ -88,12 +164,13 @@ fn isAscii(text: []const u8) bool {
     return true;
 }
 
-test "the two spellings of an accent become one, and what is no text stays as it is" {
+test "a name is composed as Git composes it, and what Git leaves stays as it is" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { given: []const u8, want: []const u8 }{
-        .{ .given = "donne\u{301}es/\ndonn\u{e9}es", .want = "donn\u{e9}es/\ndonn\u{e9}es" },
-        .{ .given = "plain\n\nlines\n", .want = "plain\n\nlines\n" },
-        .{ .given = "\xffe\u{301}\ne\u{301}\n", .want = "\xffe\u{301}\n\u{e9}\n" },
+        .{ .given = "donne\u{301}es", .want = "donn\u{e9}es" },
+        .{ .given = "donn\u{e9}es", .want = "donn\u{e9}es" },
+        .{ .given = "plain", .want = "plain" },
+        .{ .given = "\xffe\u{301}", .want = "\xffe\u{301}" },
         // Hangul, and an accent on nothing.
         .{ .given = "\u{1112}\u{1161}\u{11ab}", .want = "\u{d55c}" },
         .{ .given = "\u{301}", .want = "\u{301}" },
@@ -101,11 +178,20 @@ test "the two spellings of an accent become one, and what is no text stays as it
         // the angstrom sign, and a byte-order mark.
         .{ .given = "\u{958}\u{958}", .want = "\u{958}\u{958}" },
         .{ .given = "\u{212b}e\u{301}", .want = "\u{212b}\u{e9}" },
-        .{ .given = "\u{feff}!x\u{e9}\n\u{feff}\u{feff}e\u{301}", .want = "\u{feff}!x\u{e9}\n\u{feff}\u{feff}\u{e9}" },
+        .{ .given = "\u{feff}!x\u{e9}", .want = "\u{feff}!x\u{e9}" },
+        .{ .given = "\u{feff}\u{feff}e\u{301}", .want = "\u{feff}\u{feff}\u{e9}" },
     };
     for (cases) |case| {
-        const got = try lines(gpa, try gpa.dupe(u8, case.given));
-        defer gpa.free(got);
-        try std.testing.expectEqualStrings(if (sys.is_darwin) case.want else case.given, got);
+        var path: Path = .{};
+        defer path.deinit(gpa);
+        try path.push(gpa, "a");
+        const folder = path.length();
+        try path.push(gpa, case.given);
+        const got = path.below(folder);
+        try std.testing.expectEqualStrings(case.given, got.written);
+        try std.testing.expectEqualStrings(if (sys.is_darwin) case.want else case.given, got.composed);
+        try std.testing.expectEqualStrings("a", path.upTo(folder).composed);
+        path.shrinkTo(folder);
+        try std.testing.expectEqualStrings("a", path.below(.{}).written);
     }
 }
