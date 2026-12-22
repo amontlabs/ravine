@@ -791,6 +791,10 @@ const Channel = struct {
     /// whole, its program gone. A whole reply that says it closes says only that no further call is
     /// taken: a service asked to close says so at once and may still read this body to its end,
     /// slowly. Every wait is bounded by the idle limit.
+    ///
+    /// A program that sent its whole body and left does not end the call: it has nothing left to
+    /// withdraw, and the service may still take what it sent. The cost: a service that neither
+    /// reads nor closes holds such a call, and its two connections, for the idle limit.
     fn passCall(self: *Channel, head: []const u8, is_head: bool) OneError!Passed {
         const timeouts = self.shared.timeouts;
         var sending = head;
