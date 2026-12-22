@@ -1683,7 +1683,7 @@ test "an answer whose line could not be made durable never takes effect after a 
     {
         var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
         defer t.deinit();
-        t.faults.flush_fails = true;
+        t.faults.flush_fails = 1;
         try testing.expectError(error.LogFailed, t.answer(once(&f, 1)));
     }
     var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
@@ -1925,4 +1925,66 @@ test "a yes an older helper kept for a held connection lets no connection go: it
     var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443) };
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
     t.endAll();
+}
+
+test "an answer whose line can neither be made durable nor taken back is taken, and never said to have failed" {
+    var dir: TmpDir = .{};
+    try dir.make("unsure");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const f = request("api.example.com", "x");
+    const other = request("other.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.faults.flush_fails = std.math.maxInt(usize);
+        t.faults.cut_fails = true;
+        // Its line is in the log, and a start would read it.
+        try testing.expectEqual(Table.Applied.applied, try t.answer(once(&f, 1)));
+        try testing.expect(t.findLate(f.key, 1) != null);
+        // Nothing is written past it: the next answer is refused, and leaves nothing.
+        const size = try logSize(&dir);
+        try testing.expectError(error.LogFailed, t.answer(once(&other, 1)));
+        try testing.expectEqual(size, try logSize(&dir));
+    }
+    // A crash there, the line read or lost: the yes is kept, or the engine sends it again.
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        try testing.expect(t.findLate(f.key, 1) != null);
+        try testing.expect(t.findLate(other.key, 1) == null);
+        // Taken the same way, then the disk mends: the log is written again whole first, and the
+        // yes stays.
+        t.faults.flush_fails = std.math.maxInt(usize);
+        t.faults.cut_fails = true;
+        _ = try t.answer(once(&other, 1));
+        t.faults = .{};
+        const third = request("third.example", "z");
+        _ = try t.answer(once(&third, 1));
+        // A Deny of it is durable like any other.
+        _ = try t.answer(.{ .key = other.key, .gen = 1, .answer = .deny, .version = 1 });
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.spentYes(other.key, 1));
+    try testing.expectEqual(@as(usize, 2), t.counts().late);
+}
+
+test "no yes is spent on a log written again until its folder says so durably: the one before could come back" {
+    var dir: TmpDir = .{};
+    try dir.make("folder");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const f = request("api.example.com", "x");
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    var w: Waiter = undefined;
+    t.compact_bytes = 0;
+    t.faults.folder_flush_fails = true;
+    const y = try releasedBy(&t, &w, &f);
+    try testing.expectError(error.LogFailed, t.spend(y));
+    t.faults.folder_flush_fails = false;
+    try testing.expect(try t.spend(y));
 }

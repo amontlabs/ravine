@@ -554,8 +554,12 @@ pub const Faults = struct {
     /// What is written is not made durable: for a history whose crashes end the helper, never
     /// the Mac, so that the log holds every write either way.
     unflushed: bool = false,
-    /// What is written to the log is never made durable, and the disk says so.
-    flush_fails: bool = false,
+    /// How many times from now what is written is not made durable, and the disk says so.
+    flush_fails: usize = 0,
+    /// The log cannot be cut back.
+    cut_fails: bool = false,
+    /// The folder's entry for a log written again is never made durable.
+    folder_flush_fails: bool = false,
     /// What the disk takes of the log.
     disk: Disk = .ok,
     /// An answer the disk did not take is applied when the next version comes.
@@ -613,6 +617,11 @@ pub const Table = struct {
     log_bytes: usize = 0,
     /// A write that failed may have left more than `log_bytes` in the file.
     torn: bool = false,
+    /// What lies past `log_bytes` is the line of an answer that was taken: it is not cut off, the log
+    /// is written again.
+    unsure: bool = false,
+    /// The log was written again, and its folder may still name the one before after a crash.
+    folder_unsure: bool = false,
     /// The log's size when it was last written again.
     compacted_bytes: usize = 0,
     /// Past this size, and twice `compacted_bytes`, the log is written again.
@@ -785,28 +794,55 @@ pub const Table = struct {
 
     /// Appends one line to the log and makes it durable before returning. One that fails leaves
     /// nothing of it: what a full disk took of the line, or a line that is not durable, goes.
-    fn append(t: *Table, comptime fmt: []const u8, args: anytype) error{LogFailed}!void {
+    /// `Unsure` when the whole line is there, neither durable nor to be cut off: a start may read
+    /// it, or not.
+    fn append(t: *Table, comptime fmt: []const u8, args: anytype) error{ LogFailed, Unsure }!void {
         if (t.log_fd < 0) return;
         var buf: [line_max]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
         if (builtin.is_test and !t.faults.disk.grows()) return error.LogFailed;
         try t.mend();
-        if (writeAll(t.log_fd, line) and t.makeDurable(t.log_fd)) {
+        const whole = writeAll(t.log_fd, line);
+        if (whole and t.makeDurable(t.log_fd)) {
             t.log_bytes += line.len;
             return;
         }
         t.torn = true;
-        try t.mend();
-        return error.LogFailed;
+        if (t.cutBack()) return error.LogFailed;
+        // A line with no end is never read.
+        return if (whole) error.Unsure else error.LogFailed;
     }
 
-    /// Cuts the log back to its whole lines after a write that failed. Nothing is written past
-    /// what could not be cut: a joined line cannot be read, and an answer refused must not be read
-    /// back.
-    fn mend(t: *Table) error{LogFailed}!void {
-        if (!t.torn) return;
-        if (c.ftruncate(t.log_fd, @intCast(t.log_bytes)) != 0 or !t.makeDurable(t.log_fd)) return error.LogFailed;
+    /// Cuts the log back to its whole lines after a write that failed. Returns whether it is.
+    fn cutBack(t: *Table) bool {
+        if (builtin.is_test and t.faults.cut_fails) return false;
+        if (c.ftruncate(t.log_fd, @intCast(t.log_bytes)) != 0 or !t.makeDurable(t.log_fd)) return false;
         t.torn = false;
+        return true;
+    }
+
+    /// Mends the log after a write that failed, before anything else is written: nothing goes past
+    /// what is not known to be there or gone. What cannot be cut off, or must not be, goes by
+    /// writing the log again.
+    fn mend(t: *Table) error{LogFailed}!void {
+        if (t.torn and (t.unsure or !t.cutBack())) t.compact() catch |err| switch (err) {
+            error.LogFailed, error.Full => return error.LogFailed,
+        };
+        if (!t.settleFolder()) return error.LogFailed;
+    }
+
+    /// Makes the folder's entry for a log written again durable. Until it is, a crash may bring back
+    /// the log before, without what was written since.
+    fn settleFolder(t: *Table) bool {
+        if (!t.folder_unsure) return true;
+        if (builtin.is_test and t.faults.folder_flush_fails) return false;
+        const dir = t.log_dir orelse return false;
+        const dfd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (dfd < 0) return false;
+        defer _ = c.close(dfd);
+        if (!t.makeDurable(dfd)) return false;
+        t.folder_unsure = false;
+        return true;
     }
 
     /// Says in the log that a yes is spent, durably: by a line of its own, or, when the disk has
@@ -822,6 +858,7 @@ pub const Table = struct {
     fn writeOver(t: *Table, key: Key, gen: u32) bool {
         const dir = t.log_dir orelse return false;
         if (builtin.is_test and !t.faults.disk.writes()) return false;
+        if (!t.settleFolder()) return false;
         var path_buf: [1024]u8 = undefined;
         const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ dir, log_name }, 0) catch return false;
         // Opened again: a file open to append writes at its end whatever place it is given.
@@ -831,9 +868,13 @@ pub const Table = struct {
         var name_buf: [96]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, " {x} {d} ", .{ key, gen }) catch return false;
         var buf: [64 * 1024]u8 = undefined;
+        // Up to the file's end: the line of an answer taken may lie past the durable ones.
+        const end_at = c.lseek(fd, 0, c.SEEK.END);
+        if (end_at < 0) return false;
+        const size: usize = @intCast(end_at);
         var at: usize = 0;
-        while (at < t.log_bytes) {
-            const n = c.pread(fd, &buf, @min(buf.len, t.log_bytes - at), @intCast(at));
+        while (at < size) {
+            const n = c.pread(fd, &buf, @min(buf.len, size - at), @intCast(at));
             if (n <= 0) return false;
             const have = buf[0..@intCast(n)];
             var start: usize = 0;
@@ -900,17 +941,20 @@ pub const Table = struct {
         t.log_fd = fd;
         t.log_bytes = text.items.len;
         t.torn = false;
-        t.owed.clearRetainingCapacity();
+        t.unsure = false;
         for (t.late.items) |*l| l.logged = true;
         for (t.going.items) |*y| y.logged = true;
-        const dfd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
-        if (dfd < 0) return error.LogFailed;
-        defer _ = c.close(dfd);
-        if (!t.makeDurable(dfd)) return error.LogFailed;
+        t.folder_unsure = true;
+        if (!t.settleFolder()) return error.LogFailed;
+        // The new log holds every yes spent.
+        t.owed.clearRetainingCapacity();
     }
 
-    fn makeDurable(t: *const Table, fd: c.fd_t) bool {
-        if (builtin.is_test and t.faults.flush_fails) return false;
+    fn makeDurable(t: *Table, fd: c.fd_t) bool {
+        if (builtin.is_test and t.faults.flush_fails > 0) {
+            t.faults.flush_fails -= 1;
+            return false;
+        }
         if (builtin.is_test and t.faults.unflushed) return true;
         return flush(fd);
     }
@@ -964,7 +1008,7 @@ pub const Table = struct {
             if (t.append("L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) })) {
                 l.logged = true;
             } else |err| switch (err) {
-                error.LogFailed => {},
+                error.LogFailed, error.Unsure => {},
             }
         }
         t.late.appendAssumeCapacity(l);
@@ -1245,7 +1289,7 @@ pub const Table = struct {
     /// Takes one answer from the engine. A yes, or an answer that waits for its version, is written
     /// durably before anything is done with it, so that a helper that crashes applies it again
     /// when it starts; room for all it may lead to is made sure of before that, so that one
-    /// refused is neither written nor kept. A Deny in force needs no line: applied again, it
+    /// refused is neither written nor kept, and one that may be read back is not refused. A Deny in force needs no line: applied again, it
     /// changes nothing.
     pub fn answer(t: *Table, g: Given) Error!Applied {
         t.lock();
@@ -1294,7 +1338,13 @@ pub const Table = struct {
         }
         t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version }) catch |err| {
             if (builtin.is_test and t.faults.keep_failed) t.pending.appendAssumeCapacity(g);
-            return err;
+            switch (err) {
+                error.LogFailed => return error.LogFailed,
+                // A start may read it: said failed, it could take effect after you were asked
+                // again. It is taken. Should a crash lose the line, the engine's line is still
+                // answered, and it sends the answer again.
+                error.Unsure => t.unsure = true,
+            }
         };
         if (waits) {
             t.pending.appendAssumeCapacity(g);
