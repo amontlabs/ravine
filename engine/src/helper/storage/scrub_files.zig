@@ -30,11 +30,6 @@ const Block = ext4.Block;
 
 /// The most blocks of one directory read.
 const dir_blocks_max = 4096;
-/// The most extents of one file read: 1 GiB written one block here and one there. A disk with a
-/// file in more pieces fails the scrub.
-const file_extents_max = 1 << 18;
-/// The most blocks of one file's extent tree: each holds 340 extents, a tree half full 170.
-const file_tree_max = 2048;
 /// The most symbolic links followed on one path: past them the kernel says the path loops.
 const links_max = 40;
 /// The longest target of a link kept in its inode, and of one kept in a block: the kernel keeps a
@@ -172,8 +167,6 @@ pub const Fs = struct {
     /// The filesystem keeps metadata checksums, from this seed.
     sums: bool,
     seed: u32,
-    exts: []ext4.Extent,
-    tree: []u64,
     /// The superblock as the scrub leaves it: the orphan list grows as files are removed.
     sb: [1024]u8,
     /// The inodes on the orphan list.
@@ -195,10 +188,6 @@ pub const Fs = struct {
     counted: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, counter: *Counter, sb: []const u8, where: *Where) Error!Fs {
-        const exts = try gpa.alloc(ext4.Extent, file_extents_max);
-        errdefer gpa.free(exts);
-        const tree = try gpa.alloc(u64, file_tree_max);
-        errdefer gpa.free(tree);
         return .{
             .gpa = gpa,
             .s = s,
@@ -208,8 +197,6 @@ pub const Fs = struct {
             .counter = counter,
             .sums = meta_csum.metadataCsum(sb),
             .seed = meta_csum.seed(sb),
-            .exts = exts,
-            .tree = tree,
             .sb = sb[0..1024].*,
             .kept = try .initEmpty(gpa, @intCast(geo.blocks_count)),
             .where = where,
@@ -217,8 +204,6 @@ pub const Fs = struct {
     }
 
     pub fn deinit(self: *Fs) void {
-        self.gpa.free(self.exts);
-        self.gpa.free(self.tree);
         self.kept.deinit(self.gpa);
         self.orphans.deinit(self.gpa);
     }
@@ -274,13 +259,22 @@ pub const Fs = struct {
         if (self.held > held_per_block * self.geo.blocks_count) return error.Extent;
     }
 
-    /// The extents of `inode`, in the order of its blocks.
-    fn extentsOf(self: *Fs, inode: *const ext4.Inode) Error![]const ext4.Extent {
-        const got = try ext4.extents(self.geo, inode, self.reader, self.exts, self.tree);
-        var blocks: u64 = got.tree;
-        for (self.exts[0..got.extents]) |e| blocks += e.len;
-        try self.count(blocks);
-        return self.exts[0..got.extents];
+    /// The extents of `inode`, in the order of its blocks, one at a time: a file may be in half as
+    /// many pieces as the disk has blocks. As `ext4.extents`, it finds none in a link held in its
+    /// inode, a device or inline data.
+    fn piecesOf(self: *Fs, inode: *const ext4.Inode) Error!Pieces {
+        var p: Pieces = .{ .fs = self };
+        if (inode.flags & ext4.inline_flag != 0) return p;
+        if (inode.flags & ext4.extents_flag == 0) {
+            if (std.mem.allEqual(u8, &inode.iblock, 0)) return p;
+            switch (inode.kind()) {
+                .link, .other => return p,
+                .dir, .file => return error.Extent,
+            }
+        }
+        @memcpy(p.nodes[0].bytes[0..inode.iblock.len], &inode.iblock);
+        try p.enter(inode.iblock.len, null);
+        return p;
     }
 
     /// Calls `visit` with each live entry of directory `dir`, and the block that holds it, until
@@ -459,9 +453,10 @@ pub const Fs = struct {
     /// The first block of link `inode`, which holds its target.
     fn targetBlock(self: *Fs, inode: *const ext4.Inode) Error!u64 {
         const b: u64 = if (inode.flags & ext4.extents_flag != 0) mapped: {
-            const exts = try self.extentsOf(inode);
-            if (exts.len == 0 or exts[0].lblk != 0) return error.Dirent;
-            break :mapped exts[0].pblk;
+            var pieces = try self.piecesOf(inode);
+            const first = try pieces.next() orelse return error.Dirent;
+            if (first.lblk != 0) return error.Dirent;
+            break :mapped first.pblk;
         } else ext4.le32(&inode.iblock, 0);
         if (b == 0) return error.Dirent;
         if (!self.geo.within(b, 1)) return error.Extent;
@@ -484,7 +479,8 @@ pub const Fs = struct {
 
     /// Punches every block of `inode` from logical block `from` on.
     fn punchFrom(self: *Fs, inode: *const ext4.Inode, from: u64) Error!void {
-        for (try self.extentsOf(inode)) |e| {
+        var pieces = try self.piecesOf(inode);
+        while (try pieces.next()) |e| {
             const end = @as(u64, e.lblk) + e.len;
             if (end <= from) continue;
             const skip = if (from > e.lblk) from - e.lblk else 0;
@@ -686,14 +682,16 @@ pub const Fs = struct {
         if (of.inode.size == 0 or of.inode.size % block_size != 0) return error.Orphans;
         const blocks = of.inode.size / block_size;
         if (blocks > orphan_blocks_max) return error.Orphans;
-        // The extents are copied out: punching an orphan reads its own into `self.exts`.
-        const exts = try self.gpa.dupe(ext4.Extent, try self.extentsOf(&of.inode));
-        defer self.gpa.free(exts);
+        var held: std.ArrayList(ext4.Extent) = .empty;
+        defer held.deinit(self.gpa);
         var next: u64 = 0;
-        for (exts) |e| {
-            if (e.lblk != next) return error.Orphans;
+        var pieces = try self.piecesOf(&of.inode);
+        while (try pieces.next()) |e| {
+            if (e.lblk != next or held.items.len == blocks) return error.Orphans;
             next += e.len;
+            try held.append(self.gpa, e);
         }
+        const exts = held.items;
         if (next != blocks) return error.Orphans;
         var ob: Block = undefined;
         for (exts) |e| {
@@ -789,17 +787,16 @@ pub const Fs = struct {
             try self.blockMapPass(.{ .file = stream }, tokens, &inode.iblock);
             return self.flush(stream, tokens, true);
         }
-        const exts = try self.extentsOf(inode);
-        for (exts) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
-        try self.flush(stream, tokens, true);
-        if (clean) |c| {
-            for (exts) |e| {
-                if (e.len <= look_blocks) continue;
-                if (e.pblk >= c.bit_length) continue;
-                const end = @min(c.bit_length, @as(usize, @intCast(e.pblk + (e.len - look_blocks))));
-                c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
-            }
+        var pieces = try self.piecesOf(inode);
+        while (try pieces.next()) |e| {
+            try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
+            // Scanned by the flush below at the latest: one that fails ends the scrub.
+            const c = clean orelse continue;
+            if (e.len <= look_blocks or e.pblk >= c.bit_length) continue;
+            const end = @min(c.bit_length, @as(usize, @intCast(e.pblk + (e.len - look_blocks))));
+            c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
         }
+        try self.flush(stream, tokens, true);
     }
 
     /// Scrubs block `b` of the inode table, whose bytes are `raw` and whose first inode is `first`:
@@ -904,7 +901,8 @@ pub const Fs = struct {
 
     fn eachFolderBlock(self: *Fs, folder: Folder, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
         if (inode.flags & ext4.extents_flag == 0) return self.blockMapPass(.{ .folder = folder }, tokens, &inode.iblock);
-        for (try self.extentsOf(inode)) |e| {
+        var pieces = try self.piecesOf(inode);
+        while (try pieces.next()) |e| {
             for (0..e.len) |k| try self.scrubFolderBlock(folder, e.pblk + k, tokens);
         }
     }
@@ -954,8 +952,9 @@ pub const Fs = struct {
     /// indirect trees, in the file's order. Every pointer is the guest's. Its index blocks are
     /// read first, each once: one named twice fails, so a tree that loops ends. Then the data
     /// blocks are fed, and one that is an index block of the file fails, so no index block is
-    /// ever scanned or rewritten as data. A pointer past the filesystem fails, and so does a walk
-    /// that reads more than `block_map_max` blocks in all, so a tree forged huge ends.
+    /// ever scanned or rewritten as data. A pointer past the filesystem fails, and so does a map of
+    /// more than `index_blocks_max` index blocks. Its blocks count as any file's do, so a tree
+    /// forged huge ends.
     fn blockMapPass(self: *Fs, sink: Sink, tokens: []const []const u8, iblock: *const [60]u8) Error!void {
         var map: BlockMap = .{ .fs = self, .sink = sink, .tokens = tokens };
         defer map.indexes.deinit(self.gpa);
@@ -1014,9 +1013,9 @@ const Stream = struct {
     }
 };
 
-/// The most blocks, index and data, read of one file mapped by ext2's block map. The resize inode
-/// of a 512 GiB filesystem reads under 4096.
-const block_map_max = 65536;
+/// The most index blocks of one file mapped by ext2's block map, which are kept while it is read:
+/// enough for a file of 256 GiB with no hole.
+const index_blocks_max = 65536;
 /// The pointers in one index block.
 const pointers = block_size / 4;
 
@@ -1030,19 +1029,81 @@ const Folder = struct {
 /// Where the data blocks of a block map go.
 const Sink = union(enum) { file: *Stream, folder: Folder };
 
-/// One walk of a block map, and its count of blocks read.
+/// One walk of a file's extents. It keeps the blocks on the way from the root of the tree to the
+/// extent it is at, and no other. Every block counts as one the file says it holds before it is
+/// read (`Fs.count`), and each extent must start past the one before, so a forged tree ends.
+const Pieces = struct {
+    const Node = struct {
+        bytes: Block = undefined,
+        /// Its entries, and the next to read.
+        count: usize = 0,
+        at: usize = 0,
+    };
+
+    fs: *Fs,
+    nodes: [ext4.depth_max + 1]Node = @splat(.{}),
+    /// The nodes in use, and how many levels lie below the last of them.
+    used: usize = 0,
+    depth: u16 = 0,
+    next_lblk: u64 = 0,
+
+    /// Puts in use the node whose `len` bytes were read after the last; `depth` is what the node
+    /// above says of it.
+    fn enter(p: *Pieces, len: usize, depth: ?u16) Error!void {
+        const node = &p.nodes[p.used];
+        const count = ext4.le16(&node.bytes, 2);
+        const most = ext4.le16(&node.bytes, 4);
+        const below = ext4.le16(&node.bytes, 6);
+        if (ext4.le16(&node.bytes, 0) != 0xF30A or count > most or 12 + 12 * @as(usize, most) > len) return error.Extent;
+        if (below != depth orelse below or p.used + below >= p.nodes.len) return error.Extent;
+        node.count = count;
+        node.at = 0;
+        p.used += 1;
+        p.depth = below;
+    }
+
+    fn next(p: *Pieces) Error!?ext4.Extent {
+        // Each turn takes an entry of a node, or leaves one.
+        while (p.used > 0) {
+            const node = &p.nodes[p.used - 1];
+            if (node.at == node.count) {
+                p.used -= 1;
+                p.depth += 1;
+                continue;
+            }
+            const e = node.bytes[12 + 12 * node.at ..][0..12];
+            node.at += 1;
+            if (p.depth > 0) {
+                const b = @as(u64, ext4.le32(e, 4)) | @as(u64, ext4.le16(e, 8)) << 32;
+                if (!p.fs.geo.within(b, 1)) return error.Extent;
+                try p.fs.count(1);
+                try p.fs.reader.get(b, &p.nodes[p.used].bytes);
+                try p.enter(block_size, p.depth - 1);
+                continue;
+            }
+            const raw = ext4.le16(e, 4);
+            const len: u32 = if (raw > 32768) raw - 32768 else raw;
+            const lblk = ext4.le32(e, 0);
+            const pblk = @as(u64, ext4.le32(e, 8)) | @as(u64, ext4.le16(e, 6)) << 32;
+            if (len == 0 or lblk < p.next_lblk or !p.fs.geo.within(pblk, len)) return error.Extent;
+            p.next_lblk = @as(u64, lblk) + len;
+            try p.fs.count(len);
+            return .{ .lblk = lblk, .pblk = pblk, .len = len };
+        }
+        return null;
+    }
+};
+
+/// One walk of a block map.
 const BlockMap = struct {
     fs: *Fs,
     sink: Sink,
     tokens: []const []const u8,
-    read: u32 = 0,
     /// The file's index blocks, single, double and triple.
     indexes: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn take(w: *BlockMap, blk: u32) Error!void {
         if (!w.fs.geo.within(blk, 1)) return error.Extent;
-        w.read += 1;
-        if (w.read > block_map_max) return error.Extent;
         try w.fs.count(1);
     }
 
@@ -1050,6 +1111,7 @@ const BlockMap = struct {
     fn collect(w: *BlockMap, blk: u32, depth: u8) Error!void {
         if (blk == 0) return;
         try w.take(blk);
+        if (w.indexes.count() == index_blocks_max) return error.Extent;
         if ((try w.indexes.getOrPut(w.fs.gpa, blk)).found_existing) return error.Extent;
         if (depth == 1) return;
         var ib: Block = undefined;

@@ -1496,3 +1496,109 @@ test "a token that a text file splits is erased where its prefix is, however few
         try testing.expectEqualStrings(text, (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0..text.len]);
     }
 }
+
+test "a file in as many pieces as a disk can hold does not refuse the fork" {
+    // A disk of 2 GiB, its blocks on the machine's own files where nothing is written.
+    const pieces = (1 << 18) + 1;
+    const groups = 17;
+    const first = 1024;
+    for ([_]bool{ true, false }) |by_extents| {
+        var name: [64:0]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&name, "/tmp/ravine-scrub-pieces-{d}", .{std.c.getpid()}, 0);
+        _ = std.c.mkdir(path, 0o700);
+        defer _ = std.c.rmdir(path);
+        var posix = try io_mod.PosixStorageIo.init(path);
+        defer posix.deinit();
+        const s = posix.storage();
+        const h = try s.create("fork.tmp", false);
+        defer s.unlink("fork.tmp") catch {};
+        defer s.close(h);
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        const put32 = struct {
+            fn f(b: []u8, o: usize, v: u64) void {
+                std.mem.writeInt(u32, b[o..][0..4], @intCast(v), .little);
+            }
+        }.f;
+        // Sixteen groups more, with no inode or block in use by their flags.
+        const sb = d[1024..2048];
+        put32(sb, 0, groups * image.inodes);
+        put32(sb, 4, groups * 32768);
+        const gd = d[image.gdt_block * block_size ..][0..block_size];
+        for (1..groups) |g| {
+            @memcpy(gd[32 * g ..][0..32], gd[0..32]);
+            gd[32 * g + 0x12] = ext4.bg_inode_uninit | ext4.bg_block_uninit;
+        }
+        const blockAt = struct {
+            fn f(piece: u64, apart: bool) u64 {
+                return first + if (apart) 2 * piece else piece;
+            }
+        }.f;
+        // The nodes of the file's map lie from block 40 on, and are written as they are filled.
+        var node: ext4.Block = undefined;
+        var next: u64 = 512;
+        const count: u64 = if (by_extents) pieces else 65_600;
+        if (by_extents) {
+            image.writeInode(d, 26, 0x8180, pieces * block_size, 1, 0, 0, 1);
+            const root = inodeBytes(d, 26)[40..100];
+            const leaf_fill = 340;
+            const leaves = (pieces + leaf_fill - 1) / leaf_fill;
+            const tops = (leaves + leaf_fill - 1) / leaf_fill;
+            put32(root, 0, 0xF30A | @as(u64, tops) << 16);
+            put32(root, 4, 0x2_0004);
+            for (0..tops) |t| {
+                put32(root, 12 + 12 * t, t * leaf_fill * leaf_fill);
+                put32(root, 16 + 12 * t, 40 + t);
+                const under = @min(leaf_fill, leaves - t * leaf_fill);
+                @memset(&node, 0);
+                put32(&node, 0, 0xF30A | @as(u64, under) << 16);
+                put32(&node, 4, leaf_fill | 0x1_0000);
+                for (0..under) |l| {
+                    put32(&node, 12 + 12 * l, (t * leaf_fill + l) * leaf_fill);
+                    put32(&node, 16 + 12 * l, 64 + t * leaf_fill + l);
+                }
+                @memcpy(d[(40 + t) * block_size ..][0..block_size], &node);
+            }
+            for (0..leaves) |l| {
+                const held = @min(leaf_fill, pieces - l * leaf_fill);
+                @memset(&node, 0);
+                put32(&node, 0, 0xF30A | @as(u64, held) << 16);
+                put32(&node, 4, leaf_fill);
+                for (0..held) |i| {
+                    put32(&node, 12 + 12 * i, l * leaf_fill + i);
+                    put32(&node, 16 + 12 * i, 1);
+                    put32(&node, 20 + 12 * i, blockAt(l * leaf_fill + i, true));
+                }
+                try s.pwrite(h, &node, (64 + l) * block_size);
+            }
+        } else {
+            // Twelve direct blocks, one index block, and as many as it takes under a double one.
+            var direct: [12]u32 = undefined;
+            for (&direct, 0..) |*b, i| b.* = @intCast(blockAt(i, false));
+            blockMapFile(d, 26, count * block_size, &direct, 40, 41, 0);
+            const per = block_size / 4;
+            for (0..(count - 12 + per - 1) / per) |l| {
+                const at: u64 = if (l == 0) 40 else under: {
+                    put32(d[41 * block_size ..][0..block_size], 4 * (l - 1), next);
+                    next += 1;
+                    break :under next - 1;
+                };
+                @memset(&node, 0);
+                for (0..@min(per, count - 12 - l * per)) |i| put32(&node, 4 * i, blockAt(12 + l * per + i, false));
+                if (at == 40) @memcpy(d[40 * block_size ..][0..block_size], &node) else try s.pwrite(h, &node, at * block_size);
+            }
+        }
+        image.setInodeUsed(d, 26, true);
+        for (0..32768) |b| image.setBlockUsed(d, b, true);
+        try s.pwrite(h, d, 0);
+        // A token across the last two pieces, and the disk's end.
+        const last = blockAt(count - 1, by_extents) * block_size;
+        try s.pwrite(h, "RAVINET", blockAt(count - 2, by_extents) * block_size + block_size - 7);
+        try s.pwrite(h, "OK-v1fragsecret", last);
+        try s.pwrite(h, "\x00", groups * 32768 * block_size - 1);
+        try scrub(testing.allocator, s, h, &.{"RAVINETOK-"});
+        var out: [15]u8 = undefined;
+        try s.preadExact(h, &out, last);
+        try testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
+}
