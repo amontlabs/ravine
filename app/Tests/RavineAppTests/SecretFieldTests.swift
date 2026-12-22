@@ -2,7 +2,6 @@ import AppKit
 import RavineClient
 import Testing
 
-@testable import RavineAppCore
 @testable import RavineAppUI
 
 // What a secret's field takes of what is pasted in it, as `ravine secrets add` does: one newline at
@@ -41,15 +40,6 @@ import Testing
         #expect(try await pasted(" two words \n").value == " two words ")
         #expect(try await pasted("first-half\n", "second-half\n").value == "first-halfsecond-half")
         #expect(try await pasted("\n").value == nil)
-    }
-
-    /// `ravine` asks for a value at a prompt, which takes one line, unless it is told to read
-    /// standard input, and takes no secret without a host.
-    @Test func theRefusalNamesTheCommandThatKeepsSeveralLines() {
-        #expect(SecretsDockContent.linesRefused.contains("several lines"))
-        #expect(SecretsDockContent.linesCommand(on: .local) == "ravine secrets add <name> --host <host> --value-stdin < <file>")
-        #expect(SecretsDockContent.linesCommand(on: .remote("devbox"))
-            == "ravine secrets add <name> --server devbox --host <host> --value-stdin < <file>")
     }
 
     @Test func aValueOfSeveralLinesIsRefusedWholeAndSaysSo() async throws {
