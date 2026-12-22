@@ -217,7 +217,9 @@ const Flags = packed struct(u8) {
     gone: bool = false,
     /// It makes room for others: it goes once its opinion is taken, whatever could read it.
     leaving: bool = false,
-    _pad: u3 = 0,
+    /// A commit let go ended its account.
+    ended: bool = false,
+    _pad: u2 = 0,
 };
 
 /// What of a fact of a file the rules read.
@@ -503,6 +505,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         latest: ?struct { count: Count, n: Number, author: Author },
         /// The folds one decision asked for, kept while nothing they read can change.
         folds: [64]struct { round: u64, count: Count, key: FileKey, tid: Tid, below: Number, fold: Fold },
+        /// The second of the commits' time, or the commit, at which every write kept was last looked
+        /// at.
+        looked_at: u64,
         syncs: [16]SyncList,
         answered: ?Answered,
         round: u64,
@@ -518,7 +523,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// a table takes memory only as far as it was ever filled.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 48);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 49);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -554,6 +559,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.latest = null;
             for (&self.folds) |*f| f.round = 0;
             for (&self.syncs) |*s| s.* = .{};
+            self.looked_at = 0;
             self.answered = null;
             self.round = 1;
             self.unsettled = false;
@@ -822,7 +828,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             const j = self.report_len;
             self.kept[j] = k;
-            self.flags[j] = .{ .settled = opinion != null };
+            self.flags[j] = .{ .settled = opinion != null, .ended = class == .write and k.closed_at != never };
             self.classes[j] = class;
             self.tids[j] = tid;
             if (opinion) |o| self.said[j] = o;
@@ -2184,7 +2190,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const tid = self.tids[j];
                 switch (self.classes[j]) {
                     .name, .write => {
-                        if (f.ends and tid <= c) r.closed_at = @min(r.closed_at, c);
+                        if (f.ends and tid <= c) {
+                            r.closed_at = @min(r.closed_at, c);
+                            self.flags[j].ended = true;
+                        }
                         if (content and tid <= c +| 1) r.content_at = @min(r.content_at, c);
                     },
                     .plain, .attribute, .sync, .raw, .connection => {},
@@ -2206,6 +2215,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn letReportsGo(self: *Self) void {
             const latest = self.lastTimed(self.settled[self.current]);
+            // A matched write waits for its data for up to a minute, and there can be tens of
+            // thousands: those whose account no fact ended are looked at once a second.
+            const second = if (latest) |t| t / std.time.ns_per_s else self.settled[self.current];
+            const all = second != self.looked_at;
+            self.looked_at = second;
             for (0..self.report_len) |jj| {
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
@@ -2226,7 +2240,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             }
                         },
                         .write => {
-                            if (tid > s or !(self.isOver(j) or self.isExpired(j, s, latest))) continue;
+                            if (tid > s or !(flags.ended or (all and (self.isOver(j) or self.isExpired(j, s, latest))))) continue;
                             if (self.hasOpenSync(j)) continue;
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
