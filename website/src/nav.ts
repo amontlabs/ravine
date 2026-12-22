@@ -145,7 +145,7 @@ export function installNavigation({
   let navSeq = 0;
   let activeTransition: ViewTransitionLike | null = null;
   let idleHandle: number | null = null;
-  let idleViaRaf = false;
+  let idleViaTimeout = false;
 
   const historyKey = () => `${win.location.pathname}${win.location.search}${win.location.hash}`;
 
@@ -351,7 +351,7 @@ export function installNavigation({
           prewarm(other);
         }, { timeout: 1400 });
       } else {
-        idleViaRaf = true;
+        idleViaTimeout = true;
         idleHandle = win.setTimeout(() => {
           idleHandle = null;
           prewarm(other);
@@ -372,7 +372,7 @@ export function installNavigation({
       doc.removeEventListener('focusin', onPrewarmEvent);
       win.removeEventListener('popstate', onPopState);
       if (idleHandle !== null) {
-        if (idleViaRaf) win.clearTimeout(idleHandle);
+        if (idleViaTimeout) win.clearTimeout(idleHandle);
         else (win as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(idleHandle);
         idleHandle = null;
       }
