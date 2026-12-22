@@ -123,8 +123,12 @@ pub fn connectWithin(path: []const u8, wait_ms: u32) ConnectError!Fd {
     cloexec(fd);
     noSigpipe(fd);
     makeRoom(fd, connection_room);
-    setTimeouts(fd, wait_ms);
+    const deadline = Deadline.afterMs(wait_ms) catch return error.EngineUnreachable;
     while (true) {
+        // A signal cuts the wait short: it goes on for the time left.
+        const left_ms = deadline.remainingMs() catch return error.EngineUnreachable;
+        if (left_ms == 0) return error.EngineUnreachable;
+        setTimeouts(fd, @intCast(left_ms));
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) break;
         switch (c.errno(@as(c_int, -1))) {
             .INTR => continue,
@@ -820,4 +824,48 @@ test "a listener that takes no connection and whose queue is full holds a connec
     var len: c.socklen_t = @sizeOf(c.timeval);
     try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, @ptrCast(&left), &len));
     try std.testing.expectEqual(@as(i64, 0), @as(i64, left.sec) + left.usec);
+}
+
+test "a connect that signals keep cutting short ends once its time passed" {
+    // Only Linux waits for room in a listener's queue.
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/s", .{td.path()});
+    const listener = try listen(path);
+    defer close(listener);
+    var held: [256]Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| close(fd);
+    while (true) {
+        const started = try connectStarted(path);
+        held[n] = started.fd;
+        n += 1;
+        if (started.pending) break;
+    }
+    const Signals = struct {
+        extern "c" fn pthread_self() c.pthread_t;
+        extern "c" fn pthread_kill(thread: c.pthread_t, sig: c_int) c_int;
+        var over: std.atomic.Value(bool) = .init(false);
+
+        fn taken(_: std.posix.SIG) callconv(.c) void {}
+        /// Until the connect ended, or for far longer than its time.
+        fn send(to: c.pthread_t) void {
+            for (0..1000) |_| {
+                if (over.load(.acquire)) return;
+                _ = pthread_kill(to, @intFromEnum(std.posix.SIG.USR1));
+                _ = c.poll(&.{}, 0, 10);
+            }
+        }
+    };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.USR1, &.{ .handler = .{ .handler = Signals.taken }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old);
+    defer std.posix.sigaction(.USR1, &old, null);
+    const signals = try std.Thread.spawn(.{}, Signals.send, .{Signals.pthread_self()});
+    defer signals.join();
+    defer Signals.over.store(true, .release);
+    const deadline = try Deadline.afterMs(5_000);
+    try std.testing.expectError(error.EngineUnreachable, connectWithin(path, 200));
+    try std.testing.expect(!deadline.expired());
 }
