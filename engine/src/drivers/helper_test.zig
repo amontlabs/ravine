@@ -4329,6 +4329,31 @@ test "a computer whose lease is behind is dropped while the monitor looks at it 
     }
 }
 
+test "the monitor does not look at a stale computer while a job holds its lock" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 60_000 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    f.keep(.apply_policy);
+    const narrowing = rowOf(narrowingOf(1, 2));
+    b.driver.driver().issue(&narrowing, b.sink);
+    try f.waitSent(.apply_policy, 1);
+    try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+    b.world.state.computer_marks.items[0].last_narrowing = 5;
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.leaseStale(1));
+    // A look finds the helper alive, and has a thread stop it. The monitor turns every `poll_ms`.
+    for (0..300) |_| {
+        for (&b.driver.stoppers) |*slot| try testing.expectEqual(null, @atomicLoad(?*anyopaque, @as(*?*anyopaque, @ptrCast(slot)), .acquire));
+        sys.sleepMs(1);
+    }
+    f.letGo(.apply_policy);
+    try testing.expect(stoppedWithin(&f, patience_ms));
+}
+
 test "a helper nothing watches is stopped at once when a narrowing reaches neither it nor its lease" {
     var b: Bench = undefined;
     try b.make(.{});
