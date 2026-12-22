@@ -23,20 +23,28 @@ test "a commit noted once is known in its own data directory from then on" {
     defer tmp.deinit();
     const s = &sys.real;
     try testing.expectEqual(@as(usize, 2), checked.unknown(s, tmp.path(), &both).len);
-    try checked.note(s, tmp.path(), &.{fixtures.rev_a.*});
-    try checked.note(s, tmp.path(), &.{fixtures.rev_a.*});
+    try checked.note(s, tmp.path(), &.{fixtures.commit_a});
+    try checked.note(s, tmp.path(), &.{fixtures.commit_a});
     try testing.expectEqual(@as(usize, 0), checked.unknown(s, tmp.path(), &only_a).len);
     const left = checked.unknown(s, tmp.path(), &both);
     try testing.expectEqual(@as(usize, 1), left.len);
-    try testing.expectEqualStrings(fixtures.rev_b, &left.slice()[0]);
+    try testing.expectEqualStrings(fixtures.rev_b, &left.slice()[0].rev);
     var other = try fixtures.TmpDir.init();
     defer other.deinit();
     try testing.expectEqual(@as(usize, 1), checked.unknown(s, other.path(), &only_a).len);
 
     // A resolve vouches for what it found, never for what it kept of the lock before it.
     try testing.expectEqual(@as(usize, 2), checked.found(&both, null).len);
-    try testing.expectEqualStrings(fixtures.rev_b, &checked.found(&both, &only_a).slice()[0]);
+    try testing.expectEqualStrings(fixtures.rev_b, &checked.found(&both, &only_a).slice()[0].rev);
     try testing.expectEqual(@as(usize, 0), checked.found(&only_a, &both).len);
+
+    // Another checksum for the same commit is another question, one that differs by the case of a
+    // letter too.
+    for ([_][]const u8{ fixtures.nar_b, "sha256-" ++ fixtures.repeat("a", 43) ++ "=" }) |nar| {
+        const other_sum: nix.Resolved = .{ .nixpkgs = &.{nix.NixpkgsCommit.init(fixtures.rev_a, nar).?} };
+        try testing.expectEqual(@as(usize, 1), checked.unknown(s, tmp.path(), &other_sum).len);
+        try testing.expectEqual(@as(usize, 1), checked.found(&other_sum, &only_a).len);
+    }
 }
 
 /// A resolve computer that writes `says` on its disk, or nothing when it is null.
@@ -95,7 +103,7 @@ test "the commits of a lock pass only when the resolve computer says each is on 
         var computer: Computer = .{ .says = case.says };
         const cfg: builder.Config = .{ .data_dir = tmp.path(), .base_disk_path = base_path, .base_id = "base-1", .runner = .{ .ctx = &computer, .spawn_fn = Computer.spawn }, .poll_ms = 1 };
         var report: resolve.Report = .{};
-        const got: ?resolve.Error = if (resolve.checkCommits(gpa, &cfg, &.{ fixtures.rev_a.*, fixtures.rev_b.* }, &report)) |_| null else |err| err;
+        const got: ?resolve.Error = if (resolve.checkCommits(gpa, &cfg, &.{ fixtures.commit_a, fixtures.commit_b }, &report)) |_| null else |err| err;
         try testing.expectEqual(case.want, got);
         try testing.expect(std.mem.indexOf(u8, report.detail(), case.detail) != null);
         try testing.expect(computer.hosts_ok and computer.script_ok);

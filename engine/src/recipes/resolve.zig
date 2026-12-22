@@ -16,7 +16,6 @@ const catalog = @import("catalog.zig");
 const toml = @import("toml.zig");
 const nix = @import("nix.zig");
 const builder = @import("builder.zig");
-const checked = @import("checked.zig");
 
 const sys = io.sys;
 const Sys = sys.Sys;
@@ -774,9 +773,9 @@ fn writeRun(w: *Writer) Writer.Error!void {
     , .{ .end = resolver_end, .resolver = resolver });
 }
 
-/// Writes the script that asks only whether `revs` are on `nix.nixpkgs_branch`. It needs no Nix,
+/// Writes the script that asks only whether `commits` are on `nix.nixpkgs_branch`. It needs no Nix,
 /// so none is installed.
-fn writeCheckScript(w: *Writer, revs: []const checked.Rev) Writer.Error!void {
+fn writeCheckScript(w: *Writer, commits: []const nix.NixpkgsCommit) Writer.Error!void {
     try writeScriptStart(w);
     try w.print(
         \\
@@ -798,16 +797,16 @@ fn writeCheckScript(w: *Writer, revs: []const checked.Rev) Writer.Error!void {
     try jw.write(nix.nixpkgs_branch);
     try jw.objectField("check");
     try jw.beginArray();
-    for (revs) |*rev| try jw.write(@as([]const u8, rev));
+    for (commits) |*commit| try jw.write(@as([]const u8, &commit.rev));
     try jw.endArray();
     try jw.endObject();
     try writeRun(w);
 }
 
-pub fn checkScriptAlloc(gpa: std.mem.Allocator, revs: []const checked.Rev) error{OutOfMemory}![]u8 {
+pub fn checkScriptAlloc(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit) error{OutOfMemory}![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    writeCheckScript(&aw.writer, revs) catch |err| switch (err) {
+    writeCheckScript(&aw.writer, commits) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return aw.toOwnedSlice();
@@ -919,17 +918,17 @@ pub fn resolveInVm(
     return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
 }
 
-/// Asks, in a computer of its own that reaches GitHub alone, whether each of `revs` is on
+/// Asks, in a computer of its own that reaches GitHub alone, whether each of `commits` is on
 /// `nix.nixpkgs_branch`, as a resolve asks of a commit a recipe names. Returns when all are.
 /// `BranchUnverified` is GitHub's word that one is not; any other error leaves it unanswered, and
 /// none of the commits may be used then either.
-pub fn checkCommits(gpa: std.mem.Allocator, cfg: *const builder.Config, revs: []const checked.Rev, report: *Report) Error!void {
+pub fn checkCommits(gpa: std.mem.Allocator, cfg: *const builder.Config, commits: []const nix.NixpkgsCommit, report: *Report) Error!void {
     report.* = .{};
-    const script = try checkScriptAlloc(gpa, revs);
+    const script = try checkScriptAlloc(gpa, commits);
     defer gpa.free(script);
     const raw_json = try runInVm(gpa, cfg, script, &.{github_api}, report);
     defer gpa.free(raw_json);
-    return readChecked(gpa, revs, raw_json, report);
+    return readChecked(gpa, commits, raw_json, report);
 }
 
 /// What the resolve computer writes when it was asked about commits alone.
@@ -942,8 +941,8 @@ const CheckOutput = struct {
     },
 };
 
-/// Holds the untrusted `raw_json` to `revs`: each is there, and said to be on the branch.
-pub fn readChecked(gpa: std.mem.Allocator, revs: []const checked.Rev, raw_json: []const u8, report: *Report) Error!void {
+/// Holds the untrusted `raw_json` to `commits`: each is there, and said to be on the branch.
+pub fn readChecked(gpa: std.mem.Allocator, commits: []const nix.NixpkgsCommit, raw_json: []const u8, report: *Report) Error!void {
     const parsed = std.json.parseFromSlice(CheckOutput, gpa, raw_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -952,7 +951,8 @@ pub fn readChecked(gpa: std.mem.Allocator, revs: []const checked.Rev, raw_json: 
         },
     };
     defer parsed.deinit();
-    for (revs) |*rev| {
+    for (commits) |*commit| {
+        const rev = &commit.rev;
         const answer = for (parsed.value.checked_commits) |c| {
             if (std.mem.eql(u8, c.rev, rev)) break c;
         } else {

@@ -242,7 +242,7 @@ const Source = union(enum) {
 
 /// Asks GitHub whether nixpkgs commits are on the branch recipes are built from, and gives null
 /// when all are: `askInComputer`, or a test's stand-in.
-const Ask = *const fn (world: *const World, data: []const u8, revs: []const checked.Rev, paths: parse.RecipePaths) Error!?Failure;
+const Ask = *const fn (world: *const World, data: []const u8, commits: []const nix.NixpkgsCommit, paths: parse.RecipePaths) Error!?Failure;
 
 /// Holds a lock to the branch recipes are built from (`nix-under-recipes-v2`): it builds with a Nix
 /// that checks what it fetches (`nix.holdsCommits`), and each nixpkgs commit of `resolved` is known
@@ -269,7 +269,7 @@ fn holdToBranch(world: *const World, data: []const u8, resolved: *const nix.Reso
     return null;
 }
 
-fn askInComputer(world: *const World, data: []const u8, revs: []const checked.Rev, paths: parse.RecipePaths) Error!?Failure {
+fn askInComputer(world: *const World, data: []const u8, commits: []const nix.NixpkgsCommit, paths: parse.RecipePaths) Error!?Failure {
     var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
     defer arena_state.deinit();
     const vm = switch (try locateLocalVmPaths(arena_state.allocator(), world, data, paths)) {
@@ -282,7 +282,7 @@ fn askInComputer(world: *const World, data: []const u8, revs: []const checked.Re
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
     var report: resolve.Report = .{};
-    resolve.checkCommits(world.gpa, &cfg, revs, &report) catch |err| {
+    resolve.checkCommits(world.gpa, &cfg, commits, &report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .recipe = .recipe_cancelled };
         return try askFailure(world, err, &report);
     };
@@ -1295,8 +1295,8 @@ const FakeAsk = struct {
     var asked: usize = 0;
     var says: ?RecipeFailure = null;
 
-    fn ask(_: *const World, _: []const u8, revs: []const checked.Rev, _: parse.RecipePaths) Error!?Failure {
-        asked += revs.len;
+    fn ask(_: *const World, _: []const u8, commits: []const nix.NixpkgsCommit, _: parse.RecipePaths) Error!?Failure {
+        asked += commits.len;
         return if (says) |failure| .{ .recipe = failure } else null;
     }
 };

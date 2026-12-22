@@ -5414,8 +5414,7 @@ test "ravine recipe add, list, show, plan, update check and remove work without 
 /// Notes in the data directory `data` that the commits of the tests' locks are on the branch, as a
 /// resolve that found them there does: a test asks GitHub nothing.
 fn knowTestCommits(data: []const u8) !void {
-    const revs = [_]recipes.checked.Rev{ "0123456789abcdef0123456789abcdef01234567".*, "fedcba9876543210fedcba9876543210fedcba98".* };
-    try recipes.checked.note(&sys.real, data, &revs);
+    try recipes.checked.note(&sys.real, data, &.{recipes.nix.NixpkgsCommit.init(test_nixpkgs_rev, test_nixpkgs_nar).?});
 }
 
 test "a lock from elsewhere whose nixpkgs commits could not be checked registers and builds nothing" {
