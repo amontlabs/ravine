@@ -1168,7 +1168,8 @@ fn readPreviewHead(fd: Fd, buf: []u8, timeout_ms: u32) ?PreviewHead {
 
 /// The head of the `CONNECT` waiting on `fd`, read without taking it off the socket. Bytes already
 /// peeked would keep the socket readable, so its low-water mark is raised past them: the next poll
-/// then ends only when more came, or when the client ended its writing and no more can.
+/// then ends only when more came, or when the client ended its writing and no more can. That holds
+/// for TCP, which is what a preview listens on: Linux's poll ignores the mark on a Unix socket.
 fn peekHead(fd: Fd, buf: []u8, deadline: u64) ?[]const u8 {
     defer _ = setLowWater(fd, 1);
     var last: usize = 0;
@@ -1773,6 +1774,22 @@ fn connectLoopback(port: u16) ?Fd {
     return fd;
 }
 
+/// The two ends of a TCP connection over loopback, the client's first: what a preview's
+/// listener takes.
+fn tcpPair() ![2]Fd {
+    const listener = try bindLoopback(false, 0);
+    defer sys.close(listener);
+    var addr: c.sockaddr.in = undefined;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(listener, @ptrCast(&addr), &len));
+    const client = connectLoopback(std.mem.bigToNative(u16, addr.port)) orelse return error.TestUnexpectedResult;
+    errdefer sys.close(client);
+    try testing.expect(try io.socket.pollReadable(listener, 2000));
+    const taken = try io.socket.acceptNext(listener) orelse return error.TestUnexpectedResult;
+    setBlocking(taken);
+    return .{ client, taken };
+}
+
 /// A host port free on both wildcard addresses and both loopback addresses, for now.
 /// Callers that subsequently bind it still use `openFresh` (or retry on `InUse`) in case
 /// another process claims the port between probing it and binding it.
@@ -2199,8 +2216,7 @@ test "a head is sent to the guest as closingHead makes it, in as few writes as i
 }
 
 test "a preview client that ends its writing inside a CONNECT head is let go at once" {
-    var ends: [2]Fd = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+    const ends = try tcpPair();
     defer for (ends) |fd| sys.close(fd);
     // A head that comes in two parts is read whole.
     try sendAll(ends[0], "CONNECT example.com:443 HT");
