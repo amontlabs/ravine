@@ -17,4 +17,12 @@ import Testing
         #expect(CopyTemplate.fill("{{a}}", ["a": "x"]) == "{x}")
         #expect(CopyTemplate.fill("", ["a": "x"]) == "")
     }
+
+    @Test func theHostHighlightedInTheBoundaryIsTheOneItLists() {
+        let shell = ShellState()
+        for host in ["api.example.com:443", "api.example.com", "2001:db8::1", "::1", "x:", ""] {
+            shell.openBoundary(for: 7, highlightingHost: host)
+            #expect(shell.highlightedBoundaryHost(for: 7) == BoundarySeenHost.bare(host), "\(host)")
+        }
+    }
 }
