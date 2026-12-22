@@ -1076,7 +1076,7 @@ pub const Observer = struct {
     fn applyCommit(self: *Observer) void {
         const sup = self.sup orelse return;
         const pos = self.commit_at orelse {
-            if (self.grew and self.following == .whole and self.commitWaits(&sup)) {
+            if (self.grew and self.known() and self.commitWaits(&sup)) {
                 self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = self.next.seq });
                 self.again(self.tail);
             }
@@ -1173,7 +1173,7 @@ pub const Observer = struct {
     /// The block after a commit is none of the transaction that comes next, or the log goes on in
     /// what somebody else than its kernel wrote.
     fn lookAhead(self: *Observer) void {
-        if (self.following == .lost) return;
+        if (self.isLost()) return;
         if (!self.startsAt(self.next)) return;
         self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = self.next.seq });
         self.again(self.tail);
@@ -1307,6 +1307,13 @@ pub const Observer = struct {
         self.version +%= 1;
         self.epoch +%= 1;
         if (x.pos != 0) self.lookAhead();
+    }
+
+    fn isLost(self: *const Observer) bool {
+        return switch (self.following) {
+            .lost => true,
+            .off, .found, .whole, .again => false,
+        };
     }
 
     /// Nothing is known any more of the log, nor of what it gives, until a superblock says where it is.
@@ -1529,11 +1536,8 @@ pub const Observer = struct {
         self.say(pending);
         self.gap(.{ .reason = .metadata_outside_journal, .block = b });
         self.endStep(b);
-        // When it holds names, or the inode of a directory, they are no longer sure.
-        const named = if (self.firstInodeOf(b)) |first| for (0..block_size / self.geo.inode_size) |i| {
-            if (self.names.isDir(first + @as(u32, @intCast(i)))) break true;
-        } else false else self.names.holds(b);
-        if (named) self.forgetNames();
+        // When it holds names or inodes, which are directories and what those name is no longer sure.
+        if (self.firstInodeOf(b) != null or self.names.holds(b)) self.forgetNames();
     }
 
     /// Block `b` is written: what the names' reader read of it in this step is old.
@@ -1676,7 +1680,7 @@ pub const Observer = struct {
             var data: Block = undefined;
             jbd2.Txn.dataOf(tag, copy, &data);
             self.remember(seq, tag, &data);
-            if (self.following == .lost) return;
+            if (self.isLost()) return;
         }
     }
 
@@ -3952,7 +3956,7 @@ fn logGives(disk: []const u8, b: u64) ?Block {
         }
         for (t.tagSlice()) |tag| if (tag.fs_block == b) {
             var data: Block = undefined;
-            jbd2.Txn.dataOf(tag, LogDisk.get(&d, tag.pos).?, &data);
+            jbd2.Txn.dataOf(tag, LogDisk.get(&d, tag.pos) orelse continue, &data);
             given = data;
             given_seq = seq;
         };
@@ -3970,7 +3974,7 @@ fn logGives(disk: []const u8, b: u64) ?Block {
 /// The root's block of `img` with the name "a" given to inode `ino`.
 fn renamedRoot(img: []const u8, ino: u32) Block {
     var forged = img[image.root_block * block_size ..][0..block_size].*;
-    const at = std.mem.indexOfScalar(u8, forged[24..], 'a').? + 24;
+    const at = (std.mem.indexOfScalar(u8, forged[24..], 'a') orelse return forged) + 24;
     std.mem.writeInt(u32, forged[at - 8 ..][0..4], ino, .little);
     return forged;
 }
@@ -4922,17 +4926,22 @@ test "a root directory that could not be read is read again once its inode is wr
     defer r.deinit();
     try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
     r.sync();
-    // The inode of the root says nothing a reader takes.
-    r.disk[image.inodeBlock(root_ino) * block_size + image.inode_size + 40] ^= 0xFF;
-    var obs = try r.observer(.{});
-    defer obs.deinit();
-    try r.readNames(&obs);
-    try testing.expect(!obs.namesWait());
-    r.write(&obs, image.inodeBlock(root_ino), r.logical[@intCast(image.inodeBlock(root_ino) * block_size)..][0..block_size]);
-    try testing.expect(obs.namesWait());
-    try r.readNames(&obs);
-    var buf: [path_max]u8 = undefined;
-    try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    const good = r.logical[@intCast(image.inodeBlock(root_ino) * block_size)..][0..block_size];
+    // The root's inode lists no blocks a reader takes, or is no directory's.
+    for ([_]usize{ 40, 0 }) |byte| {
+        @memcpy(r.disk[@intCast(image.inodeBlock(root_ino) * block_size)..][0..block_size], good);
+        r.disk[image.inodeBlock(root_ino) * block_size + image.inode_size + byte] ^= 0xFF;
+        r.disk[image.inodeBlock(root_ino) * block_size + image.inode_size + byte + 1] ^= 0xFF;
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try testing.expect(!obs.namesWait());
+        r.write(&obs, image.inodeBlock(root_ino), good);
+        try testing.expect(obs.namesWait());
+        try r.readNames(&obs);
+        var buf: [path_max]u8 = undefined;
+        try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    }
 }
 
 test "after a transaction missed no name is taken from the next" {

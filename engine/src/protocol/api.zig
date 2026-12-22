@@ -1068,17 +1068,24 @@ pub const StoredKind = enum {
     /// only when its reason is a loss.
     pub fn ofLine(name: []const u8, line: []const u8) StoredKind {
         const k = of(name);
-        if (k != .disk_gap) return k;
+        if (!std.mem.eql(u8, name, "disk_gap")) return k;
         const key = "\"reason\":\"";
         const at = (std.mem.indexOf(u8, line, key) orelse return k) + key.len;
         const end = std.mem.indexOfScalarPos(u8, line, at, '"') orelse return k;
-        return ofReason(k, line[at..end]);
+        return k.ofReason(line[at..end]);
     }
 
     /// The kind of a line of kind `k` whose field `reason` is `reason`.
     pub fn ofReason(k: StoredKind, reason: ?[]const u8) StoredKind {
-        if (k != .disk_gap or diskGapIsLoss(reason orelse return k)) return k;
-        return .log_written_back;
+        return switch (k) {
+            .disk_gap => if (diskGapIsLoss(reason orelse return k)) k else .log_written_back,
+            .model_call, .tool_call, .file_change, .host_reached, .control, .gap, .silence, .report => k,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back, .event, .other => k,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => k,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => k,
+            .held, .hold_ended, .yes_spent, .host_reconnected => k,
+            .service, .service_call, .header_set, .header_removed => k,
+        };
     }
 
     /// Whether a `disk_gap` line of `reason` says that changes of the disk may be missing. The helper's

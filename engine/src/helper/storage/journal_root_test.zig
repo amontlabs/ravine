@@ -154,7 +154,7 @@ const World = struct {
             .fact => |f| {
                 // An inode taken into use is made anew, and what is said of its blocks is said of all of them:
                 // the names of a directory made follow.
-                const made = f.fact.what.blocks and w.made_ino != 0 and f.fact.file != null and f.fact.file.?.ino == w.made_ino;
+                const made = if (f.fact.file) |k| w.made_ino != 0 and k.ino == w.made_ino else false;
                 if (!f.fact.what.blocks or made) for (f.fact.blocks()) |r| {
                     for (0..r.len) |k| if (r.start + k < blocks) {
                         w.said[@intCast(r.start + k)] = true;
@@ -405,7 +405,8 @@ const World = struct {
         var it: ext4.Dirents = .{ .block = w.mem.of(image.root_block) };
         while (it.next() catch return false) |_| {}
         const top = ext4.Inode.parse(w.mem.of(image.itable_block)[image.inode_size..][0..image.inode_size]) catch return false;
-        if (top.mode != 0x41ED or top.iblock[20] != image.root_block) return false;
+        const top_at = image.inode_size;
+        if (top.mode != 0x41ED or !std.mem.eql(u8, &top.iblock, w.made.of(image.itable_block)[top_at + 40 ..][0..60])) return false;
         // The kernel finds its journal by the group's and the inode's own places, before it writes
         // anything back.
         if (!std.mem.eql(u8, w.disk.of(image.gdt_block)[0..32], w.made.of(image.gdt_block)[0..32])) return false;
