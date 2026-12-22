@@ -4229,12 +4229,12 @@ const Exchange = struct {
             },
             .held_too_much => return self.cut("held-too-much"),
             .cut => |why| {
-                return if (why == .value_found) self.cutFound(&r.g.detectors) else self.cut(switch (why) {
-                    .value_found => "value-in-a-compressed-reply",
-                    .not_decodable => "not-what-its-coding-says",
-                    .too_large => "unpacks-past-the-limit",
-                    .none => "cut-for-no-reason",
-                });
+                return switch (why) {
+                    .value_found => self.cutFound(&r.g.detectors),
+                    .not_decodable => self.cut("not-what-its-coding-says"),
+                    .too_large => self.cut("unpacks-past-the-limit"),
+                    .none => self.cut("cut-for-no-reason"),
+                };
             },
         }
     }
@@ -7812,7 +7812,7 @@ fn echoed(program: Peer, host: Peer, framed: bool, total: usize) !usize {
     var got: usize = 0;
     var buf: [64 * 1024]u8 = undefined;
     while (got < total) {
-        const n = program.readSome(&buf) catch 0;
+        const n = program.readSome(&buf) catch break;
         if (n == 0) break;
         for (buf[0..n]) |b| got += @intFromBool(b == 'x');
     }
@@ -8069,9 +8069,10 @@ const TlsConn = struct {
             errdefer _ = c.shutdown(client.fd, c.SHUT.RDWR);
             // The boundary looks at the hello first, as `run` does.
             if (server == &t.conn.client) _ = t.conn.peekClientHello(false) orelse return error.NoHello;
-            server.conn = tls.stls_server_new(server_ctx, server.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.NoTls;
+            const server_conn = tls.stls_server_new(server_ctx, server.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.NoTls;
+            server.conn = server_conn;
             if (server == &t.conn.client and t.conn.hello_taken > 0) {
-                try testing.expect(tls.stls_read_first(server.conn.?, &t.conn.hello_buf, t.conn.hello_taken) != 0);
+                try testing.expect(tls.stls_read_first(server_conn, &t.conn.hello_buf, t.conn.hello_taken) != 0);
             }
             try server.handshake(5000);
         }
@@ -8792,10 +8793,7 @@ test "requests read whole before they are sent share one bound, past which one i
 fn expectKept(h: *Harness, want: usize) !void {
     const deadline = net.deadlineIn(5000);
     while (h.shared.kept.load(.acquire) != want) {
-        _ = net.leftMs(deadline) catch {
-            std.debug.print("kept {d}, not {d}\n", .{ h.shared.kept.load(.acquire), want });
-            return error.TestUnexpectedResult;
-        };
+        _ = net.leftMs(deadline) catch return testing.expectEqual(want, h.shared.kept.load(.acquire));
         var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = c.nanosleep(&ts, null);
     }

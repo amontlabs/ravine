@@ -57,6 +57,7 @@ test {
     _ = stored;
     _ = guard;
     _ = mint;
+    _ = names;
     _ = clienthello;
     _ = record;
     _ = config;
