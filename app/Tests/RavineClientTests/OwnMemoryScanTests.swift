@@ -81,20 +81,10 @@ struct OwnMemoryScanTests {
                 memset_s(n.baseAddress!, n.count, 0, n.count)
                 n.deallocate()
             }
-            // Read `region`'s pieces through `readOwnMemory` and treat unrelated regions as zeroed
-            // so the boundary loop exercises the real piece/overlap logic without re-reading the
-            // entire process heap six times.
-            var dirty = false
+            // Only the pieces that hold `region` are read, so the real piece and overlap logic runs
+            // without searching the whole process six times.
             let reading: OwnMemoryReader = { address, count, destination in
-                if address < regionHi && address + UInt(count) > regionLo {
-                    dirty = true
-                    return readOwnMemory(address, count, destination)
-                }
-                if dirty {
-                    memset(scratch.baseAddress!, 0, scratch.count)
-                    dirty = false
-                }
-                return true
+                address < regionHi && address + UInt(count) > regionLo && readOwnMemory(address, count, destination)
             }
             let found = copiesInOwnMemory(
                 of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)],
@@ -149,18 +139,10 @@ struct OwnMemoryScanTests {
         memset(scratch.baseAddress!, 0, scratch.count)
         let regionLo = region.base
         let regionHi = region.base + UInt(region.size)
-        var dirty = false
+        // Only the pieces that hold `region` are read, and none of them with the bad page in it.
         let reading: OwnMemoryReader = { address, count, destination in
             if address < bad + UInt(page), address + UInt(count) > bad { return false }
-            if address < regionHi && address + UInt(count) > regionLo {
-                dirty = true
-                return readOwnMemory(address, count, destination)
-            }
-            if dirty {
-                memset(scratch.baseAddress!, 0, scratch.count)
-                dirty = false
-            }
-            return true
+            return address < regionHi && address + UInt(count) > regionLo && readOwnMemory(address, count, destination)
         }
         let found = copiesInOwnMemory(
             of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)],
