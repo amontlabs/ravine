@@ -585,7 +585,7 @@ fn play(seed: u64) !void {
     }
 }
 
-const seeds = 300;
+const seeds = 1000;
 
 test "whatever root writes, each change of the disk is said, no name is of before, and all come back" {
     for (0..seeds) |seed| play(seed) catch |err| {
