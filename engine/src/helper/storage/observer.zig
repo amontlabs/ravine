@@ -1285,7 +1285,10 @@ pub const Observer = struct {
 
     /// How many names a file has by its inode. A directory has one, and its inode counts those in it.
     fn namesOf(n: *const ext4.Inode) u16 {
-        return if (n.kind() == .dir) @min(n.links, 1) else n.links;
+        return switch (n.kind()) {
+            .dir => @min(n.links, 1),
+            .file, .link, .other => n.links,
+        };
     }
 
     fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, beside: types.Beside) void {

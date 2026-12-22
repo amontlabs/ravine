@@ -612,23 +612,23 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         spawns: u32 = 0,
         launches: u32 = 0,
         /// The tables that had no place left at some time.
-        full: struct {
-            commits: bool = false,
-            processes: bool = false,
-            launches: bool = false,
-            counts: bool = false,
-            gaps: bool = false,
-            moments: bool = false,
-            marks: bool = false,
-            files: bool = false,
-            raws: bool = false,
-            skips: bool = false,
-            history: bool = false,
-            turns: bool = false,
-            high: bool = false,
-            lists: bool = false,
-            answers: bool = false,
-            runs: bool = false,
+        met: struct {
+            full_commits: bool = false,
+            full_processes: bool = false,
+            full_launches: bool = false,
+            full_counts: bool = false,
+            full_gaps: bool = false,
+            full_moments: bool = false,
+            full_marks: bool = false,
+            full_files: bool = false,
+            full_raws: bool = false,
+            full_skips: bool = false,
+            full_history: bool = false,
+            full_turns: bool = false,
+            full_high: bool = false,
+            full_lists: bool = false,
+            full_answers: bool = false,
+            full_runs: bool = false,
         } = .{},
         step: u64 = 0,
 
@@ -683,7 +683,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 error.TooMany => {
                     if (!is_tight) return err;
                     self.cov.reports_refused += 1;
-                    if (r.body == .blkwrite and self.m.report_len < size.reports) self.full.raws = true;
+                    if (r.body == .blkwrite and self.m.report_len < size.reports) self.met.full_raws = true;
                     try self.m.lost(r.count, T.Ring.of(r.body), r.n, 1);
                 },
                 else => return err,
@@ -941,7 +941,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             }
             const through = if (self.ring_len > 0) self.ring[0].n else self.kq;
             try self.both("drained", .{ self.m.count(), through });
-            if (self.m.mark_len == size.marks) self.full.marks = true;
+            if (self.m.mark_len == size.marks) self.met.full_marks = true;
             try self.both("mark", .{matcher.Mark{ .count = self.m.count(), .drained = through, .boundary = self.boundary }});
             // The disk source and the comparer have delivered every commit below the oldest one
             // still in flight or lost.
@@ -1174,7 +1174,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (!act.kind.boundary()) {
                 for (self.m.commits[0..self.m.commit_len]) |x| {
                     if (x.count == self.m.count() and x.commit == act.tid) break;
-                } else self.full.commits = true;
+                } else self.met.full_commits = true;
             }
             if (self.m.skip_len > left_out or self.m.fact_len > 0 and self.m.facts[self.m.fact_len - 1].body == .left_out) self.cov.facts_left_out += 1;
             self.given[self.given_len] = .{ .act = a, .line = line, .count = self.m.count(), .mark = self.kq };
@@ -1400,7 +1400,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.cov.spawns += 1;
                 },
                 .launch => {
-                    if (self.m.procs.launch_len == size.launches) self.full.launches = true;
+                    if (self.m.procs.launch_len == size.launches) self.met.full_launches = true;
                     inline for (.{ self.m, self.once }) |x| try x.procs.launch(run_b + 1, "C", "value-of-c");
                     self.cov.launches += 1;
                 },
@@ -1456,7 +1456,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (self.m.counts.len == size.counts) {
                         // The helper lets the paused guest go on: nothing of it was taken back.
                         if (self.m.restore(cp.moment, self.kq, self.tx - 1)) |_| return error.CountOverTheLast else |err| if (err != error.TooMany) return err;
-                        self.full.counts = true;
+                        self.met.full_counts = true;
                         self.op = .none;
                         return;
                     }
@@ -1515,26 +1515,26 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (!is_tight) return;
             const m = self.m;
             for (m.counts.infos[0..m.counts.len]) |*i| {
-                if (i.gaps_joined) self.full.gaps = true;
-                if (i.moments_gone) self.full.moments = true;
+                if (i.gaps_joined) self.met.full_gaps = true;
+                if (i.moments_gone) self.met.full_moments = true;
             }
-            if (m.procs.gone != null) self.full.processes = true;
-            if (!m.procs.history_whole) self.full.history = true;
+            if (m.procs.gone != null) self.met.full_processes = true;
+            if (!m.procs.history_whole) self.met.full_history = true;
             for (m.files.forgotten[0..m.counts.len]) |*x| {
-                if (x.replaced) self.full.files = true;
+                if (x.replaced) self.met.full_files = true;
             }
-            if (m.past_rows[0] or m.past_rows[1]) self.full.skips = true;
+            if (m.past_rows[0] or m.past_rows[1]) self.met.full_skips = true;
             if (m.forgotten[m.current].blocks) {
-                if (m.blind.lost.forgot > 0) self.full.turns = true;
-                if (m.blind.high_lost != null) self.full.high = true;
+                if (m.blind.lost.forgot > 0) self.met.full_turns = true;
+                if (m.blind.high_lost != null) self.met.full_high = true;
             }
-            if (m.lists.full.lists) self.full.lists = true;
-            if (m.lists.full.answers) self.full.answers = true;
-            if (m.lists.full.runs) self.full.runs = true;
+            if (m.lists.full.lists) self.met.full_lists = true;
+            if (m.lists.full.answers) self.met.full_answers = true;
+            if (m.lists.full.runs) self.met.full_runs = true;
         }
 
         fn addFull(self: *Self) void {
-            inline for (@typeInfo(@TypeOf(self.full)).@"struct".field_names) |name| @field(self.cov, "full_" ++ name) += @intFromBool(@field(self.full, name));
+            inline for (@typeInfo(@TypeOf(self.met)).@"struct".field_names) |name| @field(self.cov, name) += @intFromBool(@field(self.met, name));
         }
 
         fn fail(law: Law, step: u64, comptime fmt: []const u8, args: anytype) Violation {
