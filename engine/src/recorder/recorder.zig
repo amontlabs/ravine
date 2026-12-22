@@ -685,7 +685,13 @@ pub const Scope = struct {
         const fd = ops.open(p, .create_exclusive) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
         };
-        errdefer ops.close(fd);
+        // A segment not begun whole is taken away: it is created again, never written over.
+        errdefer {
+            ops.close(fd);
+            ops.unlink(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
         var header: [segment.header_size]u8 = undefined;
         segment.encodeHeader(.{ .computer = self.computer, .segment = n, .first_seq = self.next_seq, .prev = self.prev }, &header);
         try ops.pwriteAll(fd, &header, 0);
@@ -2002,6 +2008,40 @@ test "a line whose write failed part way leaves nothing of it under the lines wr
         try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
         try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
     };
+}
+
+test "a segment that could not be begun is begun once there is room" {
+    for ([_]struct { op: io.sim_sys.Op, effect: io.sim_sys.Effect }{
+        .{ .op = .pwrite, .effect = .fail }, .{ .op = .pwrite, .effect = .fail_partial },
+        .{ .op = .flush, .effect = .fail },  .{ .op = .flush_dir, .effect = .fail },
+    }) |fault| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const text: [700]u8 = @splat('x');
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            scope.segment_size_max = 1000;
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            // The flush of the segment before is the first of the two a new one makes.
+            const skip: u64 = if (fault.op == .flush) 2 else 1;
+            sim.fault = .{ .at = sim.op_calls.get(fault.op) + skip, .op = fault.op, .effect = fault.effect, .cut = 5 };
+            try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text }));
+            try testing.expect(sim.struck);
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = &text });
+            try scope.commit();
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+        }
+        sim.crash();
+        sim.restart();
+        var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
+    }
 }
 
 test "a directory that cannot be read, or a head that cannot, is a failure and not damage" {
