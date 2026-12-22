@@ -47,6 +47,9 @@ stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t le
 // (each protocol with its length before it).
 stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_t *alpn_wire, size_t alpn_wire_len);
 
+// Has the connection read `bytes` before what its socket holds: a hello already taken from it.
+// Called before the handshake; `bytes` stay where they are until it ends. 0 when it cannot.
+int stls_read_first(stls_conn *c, const uint8_t *bytes, size_t len);
 int stls_handshake(stls_conn *c);
 int stls_read(stls_conn *c, void *buf, int len);
 int stls_write(stls_conn *c, const void *buf, int len);

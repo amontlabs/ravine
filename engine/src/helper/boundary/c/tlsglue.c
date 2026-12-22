@@ -42,6 +42,8 @@ struct stls_conn {
     int hello_seen;
     int last_error;
     int eof;
+    // What the connection reads once it has read the bytes given to it first, or null.
+    BIO *socket_in;
     // The protocol the server side selects, with its length before it.
     uint8_t alpn[34];
     char detail[200];
@@ -284,9 +286,29 @@ static int classify(stls_conn *c, int rc, int want_read, int want_write, int fai
     return failed;
 }
 
+int stls_read_first(stls_conn *c, const uint8_t *bytes, size_t len) {
+    BIO *socket = SSL_get_rbio(c->ssl);
+    BIO *first = BIO_new_mem_buf(bytes, (int)len);
+    if (!socket || !first || BIO_up_ref(socket) != 1) {
+        BIO_free(first);
+        return 0;
+    }
+    // Read to its end, it asks to be tried again rather than say that the peer closed.
+    BIO_set_mem_eof_return(first, -1);
+    c->socket_in = socket;
+    SSL_set0_rbio(c->ssl, first);
+    return 1;
+}
+
 int stls_handshake(stls_conn *c) {
     ERR_clear_error();
     int rc = SSL_do_handshake(c->ssl);
+    if (rc != 1 && c->socket_in && BIO_pending(SSL_get_rbio(c->ssl)) == 0) {
+        SSL_set0_rbio(c->ssl, c->socket_in);
+        c->socket_in = NULL;
+        ERR_clear_error();
+        rc = SSL_do_handshake(c->ssl);
+    }
     if (rc == 1) return STLS_DONE;
     return classify(c, rc, STLS_WANT_READ, STLS_WANT_WRITE, STLS_FAILED, 0);
 }
@@ -316,6 +338,7 @@ void stls_shutdown(stls_conn *c) {
 void stls_free(stls_conn *c) {
     if (!c) return;
     if (c->ssl) SSL_free(c->ssl);
+    BIO_free(c->socket_in);
     free(c);
 }
 

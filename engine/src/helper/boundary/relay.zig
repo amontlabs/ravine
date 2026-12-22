@@ -1084,6 +1084,8 @@ const Connection = struct {
     dialed: ?net.Address = null,
     /// The record the program's hello came in: the names `peekClientHello` returns lie in it.
     hello_buf: [5 + clienthello.record_max]u8 = undefined,
+    /// How much of `hello_buf` was taken from the socket, and is to be read before what it holds.
+    hello_taken: usize = 0,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
     /// The host's side of a connection whose host spoke first, opened to find that out; -1 for
@@ -1218,13 +1220,31 @@ const Connection = struct {
         while (true) {
             const got = try peeker.more(&self.hello_buf);
             const len = try clienthello.recordLength(got) orelse continue;
-            if (got.len < len) continue;
+            if (got.len < len) {
+                // More than a socket is sure to hold: it is never there whole to look at, and
+                // what sends it waits for room.
+                if (len > hello_peek_max) return self.takeHello(len);
+                continue;
+            }
             if (builtin.is_test) if (self.shared.test_hello_came) |hook| hook.f(hook.ctx);
             // Past the deadline a hello is refused though it is whole: nothing is decided or
             // dialed for it.
             _ = try net.leftMs(peeker.deadline);
             return clienthello.parse(got[0..len]);
         }
+    }
+
+    /// The largest hello left in the socket. A Unix socket of macOS holds 8 KiB.
+    const hello_peek_max = 4096;
+
+    /// Takes the hello, `len` bytes, from the socket as it comes.
+    fn takeHello(self: *Connection, len: usize) (net.Error || clienthello.Error)!clienthello.Hello {
+        while (self.hello_taken < len) {
+            const n = try self.client.readUntil(self.hello_buf[self.hello_taken..len], self.hello_deadline);
+            if (n == 0) return error.Closed;
+            self.hello_taken += n;
+        }
+        return clienthello.parse(self.hello_buf[0..len]);
     }
 
     fn run(self: *Connection) void {
@@ -1600,7 +1620,7 @@ const Connection = struct {
     /// Passes the connection unread: the bytes go both ways as they come.
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        tunnel(&self.client, &self.upstream, self.shared.timeouts.idle_ms);
+        tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
             self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
@@ -1654,6 +1674,11 @@ const Connection = struct {
             return;
         };
         self.client.conn = client_conn;
+        if (self.hello_taken > 0 and tls.stls_read_first(client_conn, &self.hello_buf, self.hello_taken) == 0) {
+            self.endUpstream(true);
+            self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
+            return;
+        }
         self.client.handshake(shared.timeouts.handshake_ms) catch {
             var f: tls.Fail = undefined;
             tls.stls_failure(client_conn, &f);
@@ -1747,11 +1772,13 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
 /// Copies bytes both ways, unread. A side that ends is told to the other by a half-close, so a
 /// program that closes its writing side after its request still reads the reply, and the
 /// connection ends once both sides did.
-fn tunnel(client: *net.Stream, upstream: *net.Stream, idle_ms: i32) void {
+/// `first` was already taken from the program, and goes before the rest.
+fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, idle_ms: i32) void {
     var up_buf: [read_max]u8 = undefined;
+    @memcpy(up_buf[0..first.len], first);
     var down_buf: [read_max]u8 = undefined;
     var t: Tunnel = .{
-        .up = .{ .from = client, .to = upstream, .buf = &up_buf },
+        .up = .{ .from = client, .to = upstream, .buf = &up_buf, .end = first.len },
         .down = .{ .from = upstream, .to = client, .buf = &down_buf },
         .half_close = true,
         .idle_ms = idle_ms,
@@ -7564,7 +7591,7 @@ const Passed = struct {
     }
 
     fn run(p: *Passed) void {
-        tunnel(&p.client, &p.upstream, p.idle_ms);
+        tunnel(&p.client, &p.upstream, "", p.idle_ms);
         p.client.end(false);
         p.upstream.end(false);
     }
@@ -7851,6 +7878,11 @@ const TlsConn = struct {
     host: net.Stream,
 
     fn open(h: *Harness, name: [:0]const u8) !*TlsConn {
+        return openWith(h, name, "\x08http/1.1");
+    }
+
+    /// `open`, the program offering the protocols `alpn`, as a hello lists them.
+    fn openWith(h: *Harness, name: [:0]const u8, alpn: []const u8) !*TlsConn {
         const gpa = testing.allocator;
         const now = @divTrunc(net.nowMs(), 1000);
         var seed: [32]u8 = undefined;
@@ -7890,16 +7922,23 @@ const TlsConn = struct {
         self.* = .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .t = t, .program = .{ .fd = t.program.fd }, .host = .{ .fd = t.host.fd } };
         try net.setNonBlocking(t.program.fd);
         try net.setNonBlocking(t.host.fd);
-        for ([_]*net.Stream{ &t.conn.upstream, &self.program }, [_]*net.Stream{ &self.host, &t.conn.client }) |client, server| {
-            client.conn = tls.stls_client_new(client_ctx, client.fd, name.ptr, "\x08http/1.1", 9) orelse return error.NoTls;
+        for ([_]*net.Stream{ &t.conn.upstream, &self.program }, [_]*net.Stream{ &self.host, &t.conn.client }, [_][]const u8{ "\x08http/1.1", alpn }) |client, server, offers| {
+            client.conn = tls.stls_client_new(client_ctx, client.fd, name.ptr, offers.ptr, offers.len) orelse return error.NoTls;
+            var shaken: net.Error!void = {};
+            const other = try std.Thread.spawn(.{}, struct {
+                fn run(s: *net.Stream, result: *net.Error!void) void {
+                    result.* = s.handshake(5000);
+                }
+            }.run, .{ client, &shaken });
+            defer other.join();
+            errdefer _ = c.shutdown(client.fd, c.SHUT.RDWR);
+            // The boundary looks at the hello first, as `run` does.
+            if (server == &t.conn.client) _ = t.conn.peekClientHello(false) orelse return error.NoHello;
             server.conn = tls.stls_server_new(server_ctx, server.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.NoTls;
-            // Both ends in turn, as far as each goes without waiting.
-            for (0..20) |_| {
-                const a = tls.stls_handshake(client.conn.?);
-                const b = tls.stls_handshake(server.conn.?);
-                if (a == tls.done and b == tls.done) break;
-                try testing.expect(a != tls.failed and b != tls.failed);
-            } else return error.NoHandshake;
+            if (server == &t.conn.client and t.conn.hello_taken > 0) {
+                try testing.expect(tls.stls_read_first(server.conn.?, &t.conn.hello_buf, t.conn.hello_taken) != 0);
+            }
+            try server.handshake(5000);
         }
         t.thread = try std.Thread.spawn(.{}, TestConn.run, .{t});
         return self;
@@ -8338,4 +8377,70 @@ test "a program that waits before its hello is held to the rules of the name in 
     try waitRecorded(h, "\"way\":\"refused\",\"why\":\"denied-by-rule\"");
     var buf: [16]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), try (Peer{ .fd = at_host }).readSome(&buf));
+}
+
+test "a hello larger than what the socket holds by default is read whole" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.handshake_ms = 1500;
+    h.shared.dial = .{ .test_unchecked = true };
+    const host_fd = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(host_fd);
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "large-hello");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    // A name on every list there is, and a session ticket as large as one is.
+    const alpn: [900][]const u8 = @splat("a-protocol-of-16");
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "example.com", .alpn = &alpn });
+    try testing.expect(hello.items.len > 14_000);
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const Write = struct {
+        fn run(p: Peer, bytes: []const u8) void {
+            p.write(bytes) catch return;
+        }
+    };
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(net.boundPort(host_fd))));
+    const writer = try std.Thread.spawn(.{}, Write.run, .{ p, hello.items });
+    defer writer.join();
+    defer _ = c.shutdown(fd, c.SHUT.RDWR);
+    // It reaches the host whole, before what comes after it.
+    var pfd = [1]c.pollfd{.{ .fd = host_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 5000));
+    const at_host = net.accept(host_fd) orelse return error.TestUnexpectedResult;
+    defer net.close(at_host);
+    const got = try testing.allocator.alloc(u8, hello.items.len);
+    defer testing.allocator.free(got);
+    var n: usize = 0;
+    while (n < got.len) {
+        const k = try (Peer{ .fd = at_host }).readSome(got[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualSlices(u8, hello.items, got[0..n]);
+}
+
+test "a hello larger than what the socket holds by default is answered in TLS on a host that is read" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const offers = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        const other = "\x10a-protocol-of-16";
+        var all: [600 * other.len + 9]u8 = undefined;
+        for (0..600) |i| @memcpy(all[i * other.len ..][0..other.len], other);
+        @memcpy(all[600 * other.len ..], "\x08http/1.1");
+        break :blk all;
+    };
+    const b = try TlsConn.openWith(h, "api.example.com", &offers);
+    defer b.close();
+    try testing.expect(b.t.conn.hello_taken > 10_000);
+    var buf: [4096]u8 = undefined;
+    try b.program.writeAll(request_k, 5000);
+    const at_host = try TlsConn.read(&b.host, &buf, request_k.len + 1);
+    try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-k-0123456789abcdef") != null);
 }
