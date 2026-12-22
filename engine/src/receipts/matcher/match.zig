@@ -152,7 +152,8 @@ const Held = union(enum) {
     name: struct { file: FileKey, change: Change, parent: u64, old_parent: u64, op: types.NameOp },
     setattr: struct { file: FileKey, size: ?u64, mode: ?u16 },
     /// `time` is its transaction's, once the matcher let that commit go.
-    write: struct { file: FileKey, time: ?u64 = null },
+    /// `may`: a mapping it can be written through, not a write.
+    write: struct { file: FileKey, time: ?u64 = null, may: bool },
     sync: struct { file: FileKey, head: Number },
     blkwrite: struct { offset: u64, len: u64 },
     tcp_syn: struct { dst: u128, isn: u32, dport: u16 },
@@ -769,7 +770,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     tid = sa.tid;
                 },
                 .write => |*w| {
-                    k.body = .{ .write = .{ .file = w.file } };
+                    k.body = .{ .write = .{ .file = w.file, .may = w.may } };
                     class = .write;
                     tid = w.tid;
                 },
@@ -1989,7 +1990,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Whether report `w` is a write sync `r` settles: numbered below its head, accounted for
         /// by no fact, and with no opinion yet.
         fn isOpenWrite(self: *const Self, w: u32, r: *const Kept, head: Number) bool {
-            return self.classes[w] == .write and self.kept[w].n < head and !self.flags[w].accounted and !self.flags[w].settled and
+            return self.classes[w] == .write and !self.kept[w].body.write.may and self.kept[w].n < head and !self.flags[w].accounted and !self.flags[w].settled and
                 self.isOf(w, r.count, r.body.sync.file);
         }
 

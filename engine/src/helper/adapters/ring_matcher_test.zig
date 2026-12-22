@@ -1355,3 +1355,30 @@ test "a mode set right after a write is no lie about the size, which the disk do
     try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 3).?);
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
 }
+
+test "a file mapped to be written and synced with no change is no lie: a mapping is not a write" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // Three files mapped shared; a page of the second is written through its mapping.
+    for ([_]u64{ 72, 70, 71 }) |ino| r.k.emit(file, .{ .kind = kind(.mmap_shared), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .tid = 5, .aux32 = 3 });
+    r.k.emit(file, .{ .kind = kind(.mmap_write), .pser = 100, .ino = 71, .gen = 1, .dev = 7, .tid = 5 });
+    for ([_]u64{ 70, 71 }) |ino| r.k.emit(file, .{ .kind = kind(.sync), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .aux32 = 5, .aux = 4 });
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion{ .none = .nothing_to_compare }, r.m.ofReport(n - 2).?);
+    // The page written never reached the disk: that is one.
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(n - 3).?);
+    // What lands in the third, which nothing synced, was written through its mapping.
+    r.b.onDiskEvent(ev(6, fileFact(.write, 72, 30)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}

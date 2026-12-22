@@ -140,8 +140,9 @@ pub const Body = union(enum) {
     /// An attribute changed: the mode or the size it left.
     setattr: struct { file: FileKey, tid: Tid, mode: ?u16 = null, size: ?u64 = null },
     /// Content written, through `write(2)` or a shared mapping, in the transaction its last
-    /// change of time or size joined.
-    write: struct { file: FileKey, tid: Tid, mapped: bool = false },
+    /// change of time or size joined. `may`: the file was only mapped, so that it can be written
+    /// with no report of it: what lands can be its, and that nothing does makes it no lie.
+    write: struct { file: FileKey, tid: Tid, mapped: bool = false, may: bool = false },
     /// A sync of a file that returned: the transaction that commits after it, and the number
     /// below which the writes it settles were reported.
     sync: struct { file: FileKey, next_tid: Tid, head: Number },

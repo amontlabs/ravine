@@ -19,7 +19,8 @@
 //!                                disk holds a size only once the data is written back (no size at
 //!                                the kernel's limit, 2^48 - 1)
 //!   write, mmap_write, mmap_shared
-//!                 pser           write: file, tid, mapped for the two mappings
+//!                 pser           write: file, tid, mapped for the two mappings; mmap_shared says
+//!                                only that the file can be written through one (`may`)
 //!   sync          pser           sync: file, next_tid = aux32, head = the number below which the
 //!                                file ring's records came, at the head word in aux
 //!   blkwrite      pser           blkwrite: offset = ino, len = aux, whatever aux32's way
@@ -484,7 +485,15 @@ pub const Bridge = struct {
                 } } } };
             },
             .write => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid } } } },
-            .mmap_write, .mmap_shared => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid, .mapped = true } } } },
+            .mmap_write, .mmap_shared => return .{ .report = .{ .pser = pser, .body = .{ .write = .{
+                .file = self.fileOf(r),
+                .tid = r.tid,
+                .mapped = true,
+                .may = switch (r.kind) {
+                    .mmap_shared => true,
+                    else => false,
+                },
+            } } } },
             .sync => return .{ .report = .{ .pser = pser, .body = .{ .sync = .{
                 .file = self.fileOf(r),
                 .next_tid = r.aux32,
