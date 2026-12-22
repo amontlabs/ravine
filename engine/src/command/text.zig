@@ -62,6 +62,39 @@ pub fn writeQuoted(w: *Writer, text: []const u8) Error!void {
 /// The fewest columns a row is given: below it, rows are cut at this width all the same.
 pub const width_min = 40;
 
+/// How text that another machine, or a computer, wrote is passed on: as lines of text, or as
+/// lines of JSON.
+pub const Lines = enum { text, json };
+
+/// Writes the lines of `bytes`, which another machine or a computer wrote, with every character
+/// that must not reach a terminal escaped: as `writeEscaped` writes it, or in JSON as `\uXXXX`,
+/// which means the same character there. Newlines stay, and the tabs of a text.
+pub fn writeLines(w: *Writer, bytes: []const u8, form: Lines) Error!void {
+    switch (form) {
+        .json => return printable.writeSafeJson(w, bytes),
+        .text => {},
+    }
+    var rest = bytes;
+    while (std.mem.indexOfAny(u8, rest, "\n\t")) |at| {
+        try writeEscaped(w, rest[0..at]);
+        try w.writeByte(rest[at]);
+        rest = rest[at + 1 ..];
+    }
+    try writeEscaped(w, rest);
+}
+
+/// How many bytes at the end of `bytes` begin a character whose other bytes are still to come.
+pub fn unfinished(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= 3 and back <= bytes.len) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b & 0xc0 == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (len > back) back else 0;
+    }
+    return 0;
+}
+
 /// Writes `content` in rows at most `width` columns wide: the first after `first`, the others
 /// after `next`, each prefix as wide as the other. `content` is text already escaped, with no
 /// newline.

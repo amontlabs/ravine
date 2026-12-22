@@ -212,25 +212,12 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
     const started = remote.spawn(opts.ssh_path, h.ssh_target, command[0..n], opts.ssh_connect_timeout_s) catch |err| switch (err) {
         error.BadWord, error.SpawnFailed => return fail(world, "the ssh session to the host could not be started.", .engine_unreachable),
     };
-    // What it prints is printed here, as it comes.
-    var buf: [4096]u8 = undefined;
-    var wrote = true;
-    while (true) {
-        const got = sys.readSome(started.fd, &buf) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        if (!wrote) continue;
-        world.out.writeAll(buf[0..got]) catch |err| switch (err) {
-            // It is read to its end all the same, so that it is not stopped half way.
-            error.WriteFailed => wrote = false,
-        };
-    }
+    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    const wrote = calls.passOn(world.out, started.fd, .text) catch |err| switch (err) {
+        error.ReadFailed => true,
+    };
     sys.close(started.fd);
     const ended = remote.wait(started.pid);
-    world.out.flush() catch |err| switch (err) {
-        error.WriteFailed => wrote = false,
-    };
     if (!wrote) return @backingInt(Exit.failed);
     return switch (ended) {
         // ssh's own failure, 255, is a host that did not answer.
@@ -456,4 +443,21 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     defer ran.deinit();
     try testing.expectEqual(@as(u8, 1), ran.code);
     try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: no host is registered under this name"));
+}
+
+test "what a host prints reaches the terminal as text, never as a command to it" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var reg: hosts.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 });
+    try reg.save(testing.allocator, data);
+    var ssh_buf: sys.PathBuf = undefined;
+    // The pause parts the two bytes of the last `é` between two reads.
+    const fake = try remote.writeFakeSsh(data, "ssh", "printf 'Size: \\033[2J\\033]0;owned\\007\\302\\233 caf\\303\\251\\n\\303'\nsleep 0.2\nprintf '\\251\\n\\303'", &ssh_buf);
+    const ran = try runStore(data, .{ .what = .status, .host = "devbox" }, fake);
+    defer ran.deinit();
+    try testing.expectEqual(@as(u8, 0), ran.code);
+    try testing.expectEqualStrings("Size: \\x1b[2J\\x1b]0;owned\\x07\\u{9b} café\né\n\\xc3", ran.out);
 }

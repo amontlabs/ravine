@@ -208,6 +208,34 @@ pub fn fanOut(count: usize, ctx: anytype, comptime work: fn (@TypeOf(ctx), usize
     for (threads[0..spawned]) |t| t.join();
 }
 
+/// Prints on `out` what a program run on another machine prints on `fd`, as it comes and to its
+/// end, with nothing a terminal would read as more than text (`text.writeLines`). False when
+/// `out` could not be written: `fd` is read to its end all the same, so that the program there is
+/// not stopped half way.
+pub fn passOn(out: *Writer, fd: sys.Fd, form: text.Lines) error{ReadFailed}!bool {
+    var buf: [4096]u8 = undefined;
+    var held: usize = 0;
+    var wrote = true;
+    while (true) {
+        const got = try sys.readSome(fd, buf[held..]);
+        const bytes = buf[0 .. held + got];
+        // A character whose bytes have not all come waits for the rest, but at the end.
+        held = if (got == 0) 0 else text.unfinished(bytes);
+        const whole = bytes[0 .. bytes.len - held];
+        if (wrote) wrote = printed: {
+            text.writeLines(out, whole, form) catch |err| switch (err) {
+                error.WriteFailed => break :printed false,
+            };
+            out.flush() catch |err| switch (err) {
+                error.WriteFailed => break :printed false,
+            };
+            break :printed true;
+        };
+        if (got == 0) return wrote;
+        std.mem.copyForwards(u8, buf[0..held], bytes[whole.len..]);
+    }
+}
+
 /// Prints `prefix: message\n` to standard error, flushes, and returns `exit` as a process code.
 pub fn failMsg(world: *const World, prefix: []const u8, message: []const u8, exit: table.Exit) u8 {
     say: {

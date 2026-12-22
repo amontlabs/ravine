@@ -13,6 +13,7 @@ const ssh = @import("ssh");
 const recipes = @import("recipes");
 const calls = @import("calls.zig");
 const parse = @import("parse.zig");
+const text = @import("text.zig");
 const Failure = @import("failure.zig").Failure;
 const RecipeFailure = @import("failure.zig").RecipeFailure;
 
@@ -108,14 +109,18 @@ fn registryFailure(err: (store.RegisterError || store.LoadError || store.RemoveE
 fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolve.Report) Error!Failure {
     const pkg = report.package();
     const detail = report.detail();
-    if (pkg.len != 0 and detail.len != 0) {
-        try world.err.print("Package {s}: {s}\n", .{ pkg, detail });
-    } else if (detail.len != 0) {
-        try world.err.print("Resolve: {s}\n", .{detail});
+    // The computer that resolved wrote the log, and what the detail quotes: no character of
+    // either reaches the terminal as a command to it.
+    if (detail.len != 0) {
+        try world.err.writeAll(if (pkg.len != 0) "Package " else "Resolve");
+        try text.writeLines(world.err, pkg, .text);
+        try world.err.writeAll(": ");
+        try text.writeLines(world.err, detail, .text);
+        try world.err.writeByte('\n');
     }
     const tail = report.logTail();
     if (tail.len != 0) {
-        try world.err.writeAll(tail);
+        try text.writeLines(world.err, tail, .text);
         if (!std.mem.endsWith(u8, tail, "\n")) try world.err.writeByte('\n');
     }
     try world.err.flush();
@@ -566,11 +571,12 @@ const Transfer = struct {
     }
 };
 
-/// Runs `words` on `ssh_target`, optionally sending `send_transfer` to stdin first, streaming
-/// output to `out`, and mapping exit codes to `Failure`.
+/// Runs `words` on `ssh_target`, optionally sending `send_transfer` to stdin first, printing
+/// its output, lines of `form`, on `out` as it comes, and mapping exit codes to `Failure`.
 fn runRemoteSsh(
     world: *const World,
     out: *Writer,
+    form: text.Lines,
     ssh_target: []const u8,
     words: []const []const u8,
     send_transfer: ?*const Transfer,
@@ -590,17 +596,9 @@ fn runRemoteSsh(
         error.SendFailed => false,
     }) else true;
     _ = c.shutdown(child.fd, c.SHUT.WR);
-    var buf: [4096]u8 = undefined;
-    var output_failed = false;
-    while (true) {
-        const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = read_fail };
-        if (n == 0) break;
-        if (!output_failed) {
-            out.writeAll(buf[0..n]) catch |err| switch (err) {
-                error.WriteFailed => output_failed = true,
-            };
-        }
-    }
+    const output_failed = !(calls.passOn(out, child.fd, form) catch |err| switch (err) {
+        error.ReadFailed => return .{ .recipe = read_fail },
+    });
     sys.close(child.fd);
     const ended = remote.wait(child.pid);
     reaped = true;
@@ -631,24 +629,24 @@ fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []cons
     const host = hosts.find(name) orelse return .unknown_host;
     const command = [_][]const u8{ host.remote_ravine_path orelse "ravine", "recipe", "import-and-build", recipe_name, "--data", host.remote_data_dir orelse "" };
     const words = if (host.remote_data_dir != null) command[0..] else command[0..4];
-    return runRemoteSsh(world, out, host.ssh_target, words, &transfer, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
+    return runRemoteSsh(world, out, .text, host.ssh_target, words, &transfer, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
 }
 
 /// The words of `ravine computers setup <computer> <mode> --recipe=<recipe>` as a host runs
 /// them: each flag with its value in one word, so the whole is never more than a session takes.
-fn hostSetupWords(out: *[remote.words_max][]const u8, text: *[sys.path_max + store.name_max + 32]u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, remote_data: ?[]const u8, remote_ravine: ?[]const u8, json: bool) error{NameTooLong}![]const []const u8 {
+fn hostSetupWords(out: *[remote.words_max][]const u8, words_text: *[sys.path_max + store.name_max + 32]u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, remote_data: ?[]const u8, remote_ravine: ?[]const u8, json: bool) error{NameTooLong}![]const []const u8 {
     var used: usize = 0;
     var n: usize = 0;
     for ([_][]const u8{ remote_ravine orelse "ravine", "computers", "setup", computer, mode }) |word| {
         out[n] = word;
         n += 1;
     }
-    const recipe_flag = std.fmt.bufPrint(text[used..], "--recipe={s}", .{recipe_name}) catch return error.NameTooLong;
+    const recipe_flag = std.fmt.bufPrint(words_text[used..], "--recipe={s}", .{recipe_name}) catch return error.NameTooLong;
     used += recipe_flag.len;
     out[n] = recipe_flag;
     n += 1;
     if (remote_data) |dir| {
-        const data_flag = std.fmt.bufPrint(text[used..], "--data={s}", .{dir}) catch return error.NameTooLong;
+        const data_flag = std.fmt.bufPrint(words_text[used..], "--data={s}", .{dir}) catch return error.NameTooLong;
         out[n] = data_flag;
         n += 1;
     }
@@ -677,7 +675,7 @@ pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8,
     var words_buf: [remote.words_max][]const u8 = undefined;
     var text_buf: [sys.path_max + store.name_max + 32]u8 = undefined;
     const words = hostSetupWords(&words_buf, &text_buf, computer, mode, recipe_name, host.remote_data_dir, host.remote_ravine_path, json) catch return .{ .recipe = .recipe_host_setup_failed };
-    return runRemoteSsh(world, world.out, host.ssh_target, words, null, .recipe_host_setup_failed, .recipe_host_setup_refused, .recipe_host_setup_failed);
+    return runRemoteSsh(world, world.out, if (json) .json else .text, host.ssh_target, words, null, .recipe_host_setup_failed, .recipe_host_setup_refused, .recipe_host_setup_failed);
 }
 
 fn importAndBuild(world: *const World, registry: *const Registry, name: []const u8) Error!?Failure {
@@ -1141,4 +1139,44 @@ test "hostSetupWords honors configured remote_ravine_path and defaults to ravine
     const custom_words = try hostSetupWords(&words_buf, &text_buf, "api", "open", "dev", null, "/opt/bin/ravine", false);
     try std.testing.expectEqualStrings("/opt/bin/ravine", custom_words[0]);
     try std.testing.expectEqual(@as(usize, 6), custom_words.len);
+}
+
+fn reported(world_err: *Writer, report: *const resolve.Report) !Failure {
+    var out: Writer.Discarding = .init(&.{});
+    const world: World = .{ .gpa = std.testing.allocator, .out = &out.writer, .err = world_err, .env = io.default_data.Env.process };
+    return resolveFailure(&world, error.ResolveFailed, report);
+}
+
+test "what a resolve computer wrote reaches the terminal as text, never as a command to it" {
+    var err: Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var report: resolve.Report = .{};
+    report.setDetail("asked 22, nixpkgs holds \x1b[2J");
+    const tail = "building\n\x1b]0;owned\x07 caf\u{e9}\ttab\nlast";
+    @memcpy(report.log_tail_buf[0..tail.len], tail);
+    report.log_tail_len = tail.len;
+    try std.testing.expectEqual(RecipeFailure.recipe_resolve_failed, (try reported(&err.writer, &report)).recipe);
+    try std.testing.expectEqualStrings("Resolve: asked 22, nixpkgs holds \\x1b[2J\nbuilding\n\\x1b]0;owned\\x07 caf\u{e9}\ttab\nlast\n", err.written());
+}
+
+test "what a host prints of a recipe reaches the terminal as text, and its JSON stays the JSON it was" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-recipe-host-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    defer sys.removeTreeQuiet(gpa, root, 2);
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(root, "ssh", "printf '{\"a\":\"\\342\\200\\256x\"}\\n'", &ssh_buf);
+    for ([_]struct { bool, []const u8 }{ .{ false, "{\"a\":\"\\u{202e}x\"}\n" }, .{ true, "{\"a\":\"\\u202ex\"}\n" } }) |case| {
+        var out: Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var err: Writer.Discarding = .init(&.{});
+        var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+        world.client.ssh_path = fake;
+        const failed = try runRemoteSsh(&world, &out.writer, if (case[0]) .json else .text, "me@devbox", &.{ "ravine", "computers", "setup" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
+        try std.testing.expect(failed == null);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
 }
