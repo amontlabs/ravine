@@ -1241,9 +1241,10 @@ pub const Observer = struct {
         const owner = ext4.Inode.differs(ob, nb, .owner);
         const attributes = ext4.Inode.differs(ob, nb, .attributes);
         // The kernel cuts a file with no name left once no program holds it open, over as many
-        // transactions as it takes, and gives it no new time until it is done.
+        // transactions as it takes, and gives it no new time until it is done. One that frees extents
+        // of a block of the tree only takes them off the inode's count of blocks.
         const going = n.links == 0 and n.size == 0 and !time and !owner and !attributes and o.mode == n.mode and
-            (o.size != 0 or !std.mem.eql(u8, &o.iblock, &n.iblock));
+            (o.size != 0 or !std.mem.eql(u8, &o.iblock, &n.iblock) or n.blocks < o.blocks);
         return .{
             .accessed = ext4.Inode.onlyAccessed(ob, nb),
             .freed = !n.inUse() or going,
@@ -2137,6 +2138,54 @@ test "a change says what of its inode the line does not: a read, a freeing, an o
         errdefer std.debug.print("case {d}\n", .{i});
         const f = r.rec.find(.change) orelse return error.NoFact;
         try testing.expectEqual(c.want, f.beside);
+    }
+}
+
+test "each transaction that frees a file whose extents stand in blocks of their own says that it is freed" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    const leaf = 45;
+    var runs: [6]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = 30 + 2 * i, .len = 1 };
+    try r.makeFile(11, "a", 30);
+    image.writeInodeTree(r.logical, 11, 0x81A4, 6 * block_size, 1, leaf, &runs, 1);
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    const held = struct {
+        /// The count of 512-byte sectors, those of the leaf with those of the runs.
+        fn set(b: []u8, blocks: u32) void {
+            std.mem.writeInt(u32, b[28..32], blocks * 8, .little);
+        }
+    };
+    held.set(inode, 7);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // Removed, and cut from its end: the first extents go; then more, all of the same leaf, whose
+    // inode only counts fewer blocks; then the last, with a time of deletion.
+    for ([_]struct { left: u32, done: bool }{ .{ .left = 4, .done = false }, .{ .left = 1, .done = false }, .{ .left = 0, .done = true } }, 0..) |step, i| {
+        if (i == 0) image.removeEntry(r.logical, image.root_block, "a");
+        image.writeInodeTree(r.logical, 11, 0x81A4, 0, 0, leaf, if (step.done) runs[0..1] else runs[0..step.left], 1);
+        held.set(inode, if (step.done) 0 else step.left + 1);
+        if (step.done) {
+            @memset(inode[40..100], 0);
+            inode[20] = 9;
+        }
+        r.rec.events.clearRetainingCapacity();
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), leaf, image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), leaf, image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("transaction {d}\n", .{i + 1});
+        var said: u32 = 0;
+        for (r.rec.events.items) |e| switch (e) {
+            .fact => |f| if (f.fact.op == .change and f.fact.file != null and f.fact.file.?.ino == 11) {
+                try testing.expect(f.fact.beside.freed);
+                said += 1;
+            },
+            .gap, .commit => {},
+        };
+        try testing.expect(said > 0);
     }
 }
 

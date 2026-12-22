@@ -282,6 +282,8 @@ pub const Inode = struct {
     iblock: [60]u8,
     generation: u32,
     dtime: u32,
+    /// How many blocks it holds, those of its extent tree with them, in the unit its flags say.
+    blocks: u64,
 
     pub fn parse(b: []const u8) Error!Inode {
         if (b.len < 128) return error.Inode;
@@ -294,6 +296,7 @@ pub const Inode = struct {
             .flags = le32(b, 32),
             .iblock = b[40..100].*,
             .generation = le32(b, 100),
+            .blocks = @as(u64, le32(b, 28)) | @as(u64, le16(b, 116)) << 32,
         };
     }
 
