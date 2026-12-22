@@ -224,6 +224,36 @@ final class FleetHarness {
         #expect(throws: HostRegistryError.self) { try registry.load() }
     }
 
+    private func withRegistry(_ body: (HostRegistry) throws -> Void) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try body(HostRegistry(dataDirectory: folder.path))
+    }
+
+    /// A `hosts.json` that names a server Ravine does not take, as a typo makes one, is left as it
+    /// is, as `ravine` leaves it: reaching another server never deletes what was typed.
+    @Test func aHostsFileWithAServerNotTakenIsLeftAsItIs() throws {
+        let good = #"{"name":"devbox","ssh_target":"me@devbox","added_at_ns":1}"#
+        let bad = [
+            #"{"name":"My Box","ssh_target":"me@mybox","added_at_ns":1}"#,
+            #"{"name":"mini","ssh_target":"me@mini:22","added_at_ns":1}"#,
+            #"{"name":"devbox","ssh_target":"me@other","added_at_ns":1}"#,
+        ]
+        for entry in bad {
+            try withRegistry { registry in
+                let text = Data(#"{"v":1,"hosts":[\#(good),\#(entry)]}"#.utf8)
+                try text.write(to: registry.fileURL)
+                #expect(try registry.load().map(\.sshTarget) == ["me@devbox"])
+                #expect(throws: HostRegistryError.self) { try registry.noteSeen(name: "devbox", nowNs: 9) }
+                #expect(throws: HostRegistryError.self) { try registry.updateRemoteRavinePath(name: "devbox", path: "/r") }
+                #expect(throws: HostRegistryError.self) { try registry.remove(name: "devbox") }
+                #expect(throws: HostRegistryError.self) { try registry.add(HostEntry(name: "new", sshTarget: "h"), nowNs: 9) }
+                #expect(try Data(contentsOf: registry.fileURL) == text, "\(entry)")
+            }
+        }
+    }
+
     @Test func aHostNameIsAnAliasThatNeverNamesThisMac() {
         for ok in ["devbox", "a", "box-2", "x-", String(repeating: "a", count: 32)] {
             #expect(HostRegistry.validName(ok), "\(ok)")
