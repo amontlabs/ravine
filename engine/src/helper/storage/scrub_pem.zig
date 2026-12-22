@@ -189,10 +189,12 @@ const Key = struct {
 
     /// Whether the lines between a header and an end line are as wide as programs make them, with like
     /// marks between them. The marks beside the header and the end line may then be others, as in
-    /// source code that goes on after each line with a backslash.
+    /// source code that goes on after each line with a backslash. A key of one line has no such marks:
+    /// that it stands close to both is what shows it.
     fn isBlock(key: *const Key) bool {
         const n = key.lines.len;
-        if (!key.text.head or !key.text.tail or n < 2) return false;
+        if (!key.text.head or !key.text.tail or n == 0) return false;
+        if (n == 1 and !(key.near(0) and key.near(1))) return false;
         const width = key.lines[0].chars;
         if (std.mem.indexOfScalar(usize, &usual_widths, width) == null or key.lines[n - 1].chars > width) return false;
         const mark = key.gap(1);

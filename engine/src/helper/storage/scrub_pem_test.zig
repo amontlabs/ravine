@@ -150,6 +150,7 @@ fn escaped(bytes: []const u8) ![]u8 {
     for (bytes) |c| switch (c) {
         '\n' => try out.writer.writeAll("\\n"),
         '\t' => try out.writer.writeAll("\\t"),
+        '\r' => try out.writer.writeAll("\\r"),
         0x1B => try out.writer.writeAll("\\u001b"),
         '"', '\\' => try out.writer.print("\\{c}", .{c}),
         else => try out.writer.writeByte(c),
@@ -474,6 +475,51 @@ test "a whole key goes when the marks beside its header and its end line are not
         errdefer std.debug.print("form {d}, {d} lines\n", .{ f, size[0] });
         try testing.expectEqualStrings(t.want.written(), out);
     };
+}
+
+test "a whole key of one line goes whatever marks stand on its two sides" {
+    var bytes: [64][64]u8 = undefined;
+    // What precedes the header, follows it, follows the line, and follows the end line.
+    const forms = [_][4][]const u8{
+        // JavaScript, Python and Go, each joining strings.
+        .{ "const key = \"", "\\n\" +\n  \"", "\" +\n  \"\\n", "\\n\";\n" },
+        .{ "key = (\"", "\\n\" + \"", "\" + \"\\n", "\\n\")\n" },
+        .{ "const key = \"", "\\n\" + `", "` + \"\\n", "\"\n" },
+        .{ "key = \"", "\n", " \\\n", "\"\n" },
+        .{ "key = \"", "\n", " \\\n \\\n", "\"\n" },
+        .{ "", "\r\n", "\n", "\n" },
+        .{ "", " # of the test server\n", "\n", "\n" },
+        .{ "", "\n", " # of the test server\n", "\n" },
+        .{ "{\"head\":\"", "\",\"rest\":\"", "\\n", "\\n\"}\n" },
+        // A diff that takes the line out.
+        .{ " ", "\n-", "\n ", "\n" },
+    };
+    for (forms, 0..) |form, f| {
+        const body = makeBody(1, 64, &bytes);
+        var t: Text = .{};
+        defer t.deinit();
+        try t.put("{s}", .{form[0]});
+        for ([_][]const u8{ "-----BEGIN PRIVATE KEY-----", body[0], "-----END PRIVATE KEY-----" }, form[1..]) |part, mark| {
+            try t.putKey(part);
+            try t.put("{s}", .{mark});
+        }
+        var has = try gpa.dupe(u8, t.has.written());
+        var want = try gpa.dupe(u8, t.want.written());
+        defer gpa.free(has);
+        defer gpa.free(want);
+        for (0..3) |depth| {
+            const out = try scrubbed(has);
+            defer gpa.free(out);
+            errdefer std.debug.print("form {d}, escaped {d} times\n", .{ f, depth });
+            try testing.expectEqualStrings(want, out);
+            const more = try escaped(has);
+            gpa.free(has);
+            has = more;
+            const less = try escaped(want);
+            gpa.free(want);
+            want = less;
+        }
+    }
 }
 
 test "base64 near a text that only names a key's lines stays" {
