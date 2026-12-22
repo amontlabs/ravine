@@ -3,9 +3,9 @@
 //! once it went over every other file, each is scrubbed here as a database. One that does not read
 //! as SQLite's format goes by the rule of every other file.
 //!
-//! A database is read with the log beside it, which the pass over folders notes by its name. A log
-//! whose database is not found is a database's state by itself when it holds the first page. When it
-//! does not, it goes by the plain rule, and keeps its commits: its database is still beside it in the
+//! A database is read with the log or the journal beside it, which the pass over folders notes by their
+//! names. One whose database is not found is a database's state by itself when it holds the first page. When it
+//! does not, it goes by the plain rule, and its checksums hold: its database is still beside it in the
 //! fork.
 
 const std = @import("std");
@@ -22,48 +22,62 @@ const Error = files.Error;
 /// size alone, which costs a guest nothing. A database has one hole at most, SQLite's locked page.
 const size_per_held = 2;
 
-/// The most logs whose names are kept, and the most blocks of folders read to find the files beside
-/// them: past them a log is one that found no database.
+/// The most logs and journals whose names are kept, and the most blocks of folders read to find the
+/// files beside them: past them a log is one that found no database.
 const notes_max = 4096;
 const search_blocks_max = 1 << 18;
 
 /// What the first bytes of a file say it is.
-pub const Kind = enum { database, log };
+pub const Kind = enum {
+    database,
+    log,
+    journal,
+    /// The journal of a database, which SQLite is done with and kept, or any file that starts with
+    /// zeros.
+    blank,
+};
 
 pub fn kindOf(start: []const u8) ?Kind {
     if (std.mem.startsWith(u8, start, sqlite.magic)) return .database;
     if (sqlite.Log.isStart(start)) return .log;
+    if (sqlite.Journal.isStart(start)) return .journal;
+    if (sqlite.Journal.isBlank(start)) return .blank;
     return null;
 }
 
-/// A file put aside, and the one beside it, by their places in the list.
-pub const Aside = struct { ino: u32, kind: Kind, log: ?usize = null, taken: bool = false };
+/// A file put aside, and those beside it, by their places in the list.
+pub const Aside = struct { ino: u32, kind: Kind, log: ?usize = null, journal: ?usize = null, taken: bool = false };
 
-/// The name of a log, in folder `folder`.
+/// The name of a log or a journal, in folder `folder`.
 pub const Note = struct {
+    const Suffix = enum { log, journal };
+
     folder: u32,
     ino: u32,
+    /// The name of the database beside it, as its own starts.
     len: u8,
     name: [files.name_max]u8,
+    suffix: Suffix,
 
-    const suffix = "-wal";
-
-    /// The name of the database it is the log of.
-    fn database(n: *const Note) []const u8 {
-        return n.name[0 .. n.len - suffix.len];
+    fn suffixOf(name: []const u8) ?struct { is: Suffix, text: []const u8 } {
+        if (std.mem.endsWith(u8, name, "-wal")) return .{ .is = .log, .text = "-wal" };
+        if (std.mem.endsWith(u8, name, "-journal")) return .{ .is = .journal, .text = "-journal" };
+        return null;
     }
 };
 
-/// Notes the names of logs in `block`, one of folder `folder`.
+/// Notes the names of logs and journals in `block`, one of folder `folder`.
 pub fn note(fs: *Fs, folder: u32, block: *const Block) error{OutOfMemory}!void {
-    if (std.mem.indexOf(u8, block, Note.suffix) == null) return;
+    if (std.mem.indexOf(u8, block, "-wal") == null and std.mem.indexOf(u8, block, "-journal") == null) return;
     var it: ext4.Dirents = .{ .block = block };
     // A folder that does not read on holds no more names for the kernel either.
     while (it.next() catch null) |e| {
         if (fs.notes.items.len == notes_max) return;
-        if (e.name.len <= Note.suffix.len or !std.mem.endsWith(u8, e.name, Note.suffix)) continue;
-        var n: Note = .{ .folder = folder, .ino = e.ino, .len = @intCast(e.name.len), .name = undefined };
-        @memcpy(n.name[0..e.name.len], e.name);
+        const suffix = Note.suffixOf(e.name) orelse continue;
+        const len = e.name.len - suffix.text.len;
+        if (len == 0) continue;
+        var n: Note = .{ .folder = folder, .ino = e.ino, .len = @intCast(len), .name = undefined, .suffix = suffix.is };
+        @memcpy(n.name[0..len], e.name[0..len]);
         try fs.notes.append(fs.gpa, n);
     }
 }
@@ -80,21 +94,28 @@ fn placeOf(fs: *const Fs, ino: u32, kind: Kind) ?usize {
     return if (i < list.len and list[i].ino == ino and list[i].kind == kind and !list[i].taken) i else null;
 }
 
-/// Puts each log beside its database. A folder that cannot be read finds none.
+/// Puts each log and each journal beside its database. A folder that cannot be read finds none.
 fn pair(fs: *Fs) Error!void {
     fs.past_link = false;
     const before = fs.counter.blocks;
     for (fs.notes.items) |*n| {
         if (fs.counter.blocks - before > search_blocks_max) return;
-        const log = placeOf(fs, n.ino, .log) orelse continue;
-        const found = fs.find(n.folder, n.database(), null) catch |err| switch (err) {
+        const beside = switch (n.suffix) {
+            .log => placeOf(fs, n.ino, .log),
+            .journal => placeOf(fs, n.ino, .journal) orelse placeOf(fs, n.ino, .blank),
+        } orelse continue;
+        const found = fs.find(n.folder, n.name[0..n.len], null) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => continue,
         } orelse continue;
-        const db = placeOf(fs, found.ino, .database) orelse continue;
-        if (fs.aside.items[db].log != null) continue;
-        fs.aside.items[db].log = log;
-        fs.aside.items[log].taken = true;
+        const db = &fs.aside.items[placeOf(fs, found.ino, .database) orelse continue];
+        const place = switch (n.suffix) {
+            .log => &db.log,
+            .journal => &db.journal,
+        };
+        if (place.* != null) continue;
+        place.* = beside;
+        fs.aside.items[beside].taken = true;
     }
 }
 
@@ -247,8 +268,15 @@ pub fn scrubAside(fs: *Fs, stream: *files.Stream, tokens: []const []const u8, cl
         var group: sqlite.Group = switch (a.kind) {
             .database => .{ .database = try work.open(a.ino) },
             .log => .{ .log = try work.open(a.ino) },
+            .journal => .{ .journal = try work.open(a.ino) },
+            .blank => {
+                fs.where.ino = a.ino;
+                try work.plain(a.ino);
+                continue;
+            },
         };
         if (a.log) |i| group.log = try work.open(fs.aside.items[i].ino);
+        if (a.journal) |i| group.journal = try work.open(fs.aside.items[i].ino);
         fs.where.ino = a.ino;
         try work.scrub(group);
     }
@@ -263,7 +291,7 @@ const Work = struct {
     tokens: []const []const u8,
     clean: ?*std.DynamicBitSetUnmanaged,
     room: *sqlite.Room,
-    member: [2]Member = undefined,
+    member: [3]Member = undefined,
     n: usize = 0,
 
     fn open(w: *Work, ino: u32) Error!*sqlite.File {
@@ -278,6 +306,15 @@ const Work = struct {
         return &m.file;
     }
 
+    /// Scrubs file `ino` by the rule of every other file.
+    fn plain(w: *Work, ino: u32) Error!void {
+        w.fs.where.ino = ino;
+        var raw: Block = undefined;
+        const inode = (try w.fs.load(ino, &raw)).inode;
+        try w.fs.scrubFile(w.stream, &inode, w.tokens, w.clean, null);
+        if (w.stream.cut) w.fs.where.cut.add(ino);
+    }
+
     fn scrub(w: *Work, group: sqlite.Group) Error!void {
         const members = w.member[0..w.n];
         const dense = for (members) |*m| {
@@ -286,11 +323,7 @@ const Work = struct {
         switch (try sqlite.scrub(w.fs.gpa, w.room, w.tokens, group, dense)) {
             .read => {},
             .plain => |held| {
-                for (members) |*m| {
-                    w.fs.where.ino = m.ino;
-                    try w.fs.scrubFile(w.stream, &m.inode, w.tokens, w.clean, null);
-                    if (w.stream.cut) w.fs.where.cut.add(m.ino);
-                }
+                for (members) |*m| try w.plain(m.ino);
                 try sqlite.seal(w.room, &held);
             },
         }

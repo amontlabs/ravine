@@ -222,7 +222,7 @@ pub const Fs = struct {
     counted: u64 = 0,
     /// The files put aside, in the order of their inodes.
     aside: std.ArrayList(groups.Aside) = .empty,
-    /// The names of logs of databases, met in folders.
+    /// The names of logs and journals of databases, met in folders.
     notes: std.ArrayList(groups.Note) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, counter: *Counter, sb: []const u8, where: *Where) Error!Fs {

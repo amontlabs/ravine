@@ -688,7 +688,86 @@ fn through(a: std.mem.Allocator, db: []const u8, wal: []const u8) !struct { byte
     return .{ .bytes = out.items, .commits = commits };
 }
 
-/// Forks a computer that holds `wal` beside the database `db`, or alone, and reads the fork's back in
+/// A rollback journal of the change of `was` into `is`, in pages of `page`: the images before it, of
+/// which `each` stand behind one header, or all of them when that is 0 and the file was not flushed.
+fn journalOf(a: std.mem.Allocator, page: usize, was: []const u8, is: []const u8, each: u32) ![]u8 {
+    const sector = 512;
+    var out: std.ArrayList(u8) = .empty;
+    var nonce: u32 = 0xF7000000;
+    var n: u32 = 0;
+    var head: usize = 0;
+    for (0..was.len / page) |i| {
+        const old = was[i * page ..][0..page];
+        if ((i + 1) * page <= is.len and std.mem.eql(u8, is[i * page ..][0..page], old)) continue;
+        if (n == 0 or n == each) {
+            try out.appendNTimes(a, 0, std.mem.alignForward(usize, out.items.len, sector) - out.items.len);
+            head = out.items.len;
+            n = 0;
+            nonce +%= 0x01010101;
+            try out.appendNTimes(a, 0, sector);
+            @memcpy(out.items[head..][0..8], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+            for ([_]u32{ if (each == 0) 0xFFFFFFFF else 0, nonce, @intCast(was.len / page), sector, @intCast(page) }, 0..) |v, k| put32(out.items[head..], 8 + 4 * k, v);
+        }
+        n += 1;
+        if (each > 0) put32(out.items[head..], 8, n);
+        var sum = nonce;
+        var k = page - 200;
+        while (k > 0) : (k -|= 200) sum +%= old[k];
+        var number: [4]u8 = undefined;
+        put32(&number, 0, @intCast(i + 1));
+        try out.appendSlice(a, &number);
+        try out.appendSlice(a, old);
+        put32(&number, 0, sum);
+        try out.appendSlice(a, &number);
+        if (each == 0) n = 1;
+    }
+    return out.items;
+}
+
+/// The database `db` once SQLite put back what `journal` holds, and how many pages it did.
+fn putBack(a: std.mem.Allocator, db: []const u8, journal: []const u8) !struct { bytes: []u8, pages: usize } {
+    const sector = get32(journal, 20);
+    const page = get32(journal, 24);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, db);
+    try out.resize(a, get32(journal, 16) * page);
+    if (out.items.len > db.len) @memset(out.items[db.len..], 0);
+    var at: usize = 0;
+    var pages: usize = 0;
+    all: while (at + sector <= journal.len and get32(journal, at) == 0xd9d505f9 and get32(journal, at + 4) == 0x20a163d7) {
+        const nonce = get32(journal, at + 12);
+        var left = get32(journal, at + 8);
+        at += sector;
+        while (left > 0 and at + page + 8 <= journal.len) : (left -= 1) {
+            const p = get32(journal, at);
+            const old = journal[at + 4 ..][0..page];
+            var sum = nonce;
+            var k = page - 200;
+            while (k > 0) : (k -|= 200) sum +%= old[k];
+            if (p == 0 or sum != get32(journal, at + 4 + page)) break :all;
+            if (p * page <= out.items.len) @memcpy(out.items[(p - 1) * page ..][0..page], old);
+            pages += 1;
+            at += page + 8;
+        }
+        at = std.mem.alignForward(usize, at, sector);
+    }
+    return .{ .bytes = out.items, .pages = pages };
+}
+
+/// Forks a computer that holds `journal` beside the database `db`, or alone, and reads the fork's back
+/// in their place.
+fn forkJournal(db: ?[]u8, journal: []u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var disk = try Disk.make(arena.allocator(), if (db) |d| d.len + journal.len else journal.len);
+    const db_at = if (db) |d| try disk.add("state.db", d) else null;
+    const at = try disk.add("state.db-journal", journal);
+    _ = try disk.fork();
+    disk.get(at, journal);
+    if (db_at) |x| if (db) |d| disk.get(x, d);
+}
+
+/// Forks a computer with `wal` beside the database `db`, or alone, and reads the fork's back in
 /// their place.
 fn forkLog(db: ?[]u8, wal: []u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1050,4 +1129,136 @@ test "a log that holds the first page but found no database keeps every commit a
     try testing.expectEqual(rows.len, new.len);
     // The time behind each text is there.
     for (rows, new) |x, y| try testing.expect(std.mem.eql(u8, x[x.len - 4 ..], y[y.len - 4 ..]));
+}
+
+test "a journal puts back every page" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]u32{ 0, 7 }) |each| for ([_]bool{ false, true }) |maps| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page + each);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{ .page = page, .maps = maps }, 40, 10);
+        // A change that was cut short: its new pages are in the file, and the old ones in the journal.
+        for ([_][2]usize{ .{ 1, 3 }, .{ 3, 1 } }) |change| {
+            const was = states[change[0]];
+            const db = try a.dupe(u8, states[change[1]]);
+            const journal = try journalOf(a, page, was, db, each);
+            const before = try putBack(a, db, journal);
+            if (db.len >= was.len) try testing.expect(std.mem.eql(u8, was, before.bytes));
+            try forkJournal(db, journal);
+            const after = try putBack(a, db, journal);
+            try testing.expectEqual(before.pages, after.pages);
+            try expectLaw(a, (try Reader.read(a, before.bytes)).rows.items, (try Reader.read(a, after.bytes)).rows.items);
+            try secrets.expectGone(db);
+            try secrets.expectGone(journal);
+        }
+    };
+}
+
+test "a journal that SQLite is done with is emptied when it held a secret, or the database did" {
+    for (0..3) |case| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(case);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{}, 20, 10);
+        const db = try a.dupe(u8, states[1]);
+        const journal = try journalOf(a, 4096, states[0], db, 0);
+        @memset(journal[0..28], 0);
+        if (case > 0) {
+            // A token cut inside its prefix, or a key inside its header, and nothing else.
+            const clean = try (try Db.make(a, .{}, &.{try record(a, &.{ .nothing, .{ .text = "hello" } })}, "")).bytes();
+            const secret = if (case == 1) try secrets.token("ghp_") else try secrets.key(9, "\n");
+            const cut: usize = if (case == 1) 2 else 9;
+            const old = try a.alloc(u8, 9000);
+            for (old) |*c| c.* = ' ';
+            put32(old, 600, 1);
+            put32(old, 604, 2);
+            put32(old, 604 + 4096 + 4, 2);
+            put32(old, 604 + 4096 + 8, 0);
+            @memcpy(old[604 + 4096 - cut ..][0..cut], secret[0..cut]);
+            @memcpy(old[604 + 4096 + 12 ..][0 .. secret.len - cut], secret[cut..]);
+            @memset(old[0..512], 0);
+            const db_was = try a.dupe(u8, clean);
+            try forkJournal(clean, old);
+            try testing.expect(std.mem.eql(u8, db_was, clean));
+            try secrets.expectGone(old);
+            continue;
+        }
+        try forkJournal(db, journal);
+        try expectLaw(a, (try Reader.read(a, states[1])).rows.items, (try Reader.read(a, db)).rows.items);
+        try secrets.expectGone(db);
+        try secrets.expectGone(journal);
+    }
+}
+
+test "a change of the size of the pages that was cut short is put back" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(4);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const was = (try growing(a, r, &secrets, .{ .page = 1024 }, 30, 30))[0];
+    // `VACUUM` writes the whole database anew, and stopped after some pages of 4096.
+    const new = (try growing(a, r, &secrets, .{ .page = 4096 }, 30, 30))[0];
+    const db = try a.dupe(u8, was);
+    @memcpy(db[0 .. 8 * 4096], new[0 .. 8 * 4096]);
+    const journal = try journalOf(a, 1024, was, db, 0);
+    const before = try putBack(a, db, journal);
+    try testing.expect(std.mem.eql(u8, was, before.bytes));
+    try forkJournal(db, journal);
+    const after = try putBack(a, db, journal);
+    try testing.expectEqual(before.pages, after.pages);
+    try expectLaw(a, (try Reader.read(a, was)).rows.items, (try Reader.read(a, after.bytes)).rows.items);
+}
+
+test "the name at the end of a journal, which joins the changes of many databases, stays" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(4);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const states = try growing(a, r, &secrets, .{}, 20, 10);
+    const db = try a.dupe(u8, states[1]);
+    const name = "/root/state.db-mj01234567";
+    var end: [4 + name.len + 16]u8 = undefined;
+    put32(&end, 0, (1 << 30) / 4096 + 1);
+    @memcpy(end[4..][0..name.len], name);
+    var sum: u32 = 0;
+    for (name) |c| sum += c;
+    put32(&end, 4 + name.len, name.len);
+    put32(&end, 8 + name.len, sum);
+    @memcpy(end[12 + name.len ..], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+    const journal = try join(a, &.{ try journalOf(a, 4096, states[0], db, 0), &end });
+    try forkJournal(db, journal);
+    try testing.expect(std.mem.endsWith(u8, journal, &end));
+    try secrets.expectGone(journal);
+}
+
+test "a journal whose database is not on the disk keeps every page and every row" {
+    for (0..4) |seed| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{}, 40, 10);
+        const journal = try journalOf(a, 4096, states[2], states[0], 7);
+        const was = try putBack(a, states[0], journal);
+        try forkJournal(null, journal);
+        const is = try putBack(a, states[0], journal);
+        try testing.expectEqual(was.pages, is.pages);
+        const rows = (try Reader.read(a, was.bytes)).rows.items;
+        const new = (try Reader.read(a, is.bytes)).rows.items;
+        try testing.expectEqual(rows.len, new.len);
+        for (rows, new) |x, y| try testing.expect(std.mem.eql(u8, x[x.len - 4 ..], y[y.len - 4 ..]));
+        try secrets.expectGone(journal);
+    }
 }

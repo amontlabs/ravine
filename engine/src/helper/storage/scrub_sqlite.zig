@@ -1,5 +1,5 @@
-//! A SQLite database to a fork's scrub (`scrub.zig`), with its write-ahead log: which of their bytes
-//! are one text. What a token or a private key is stays in `scrub_tokens.zig` and `scrub_pem.zig`.
+//! A SQLite database to a fork's scrub (`scrub.zig`), with its write-ahead log or its rollback
+//! journal: which of their bytes are one text. What a token or a private key is stays in `scrub_tokens.zig` and `scrub_pem.zig`.
 //!
 //! 1. A value is one text: each text or blob of a row is judged by itself, from its first byte to its
 //!    last, over all the pages it lies on. What stands beside it, a length, a number or the next
@@ -10,11 +10,12 @@
 //!    free ones. There a sign of a secret is enough, and no proof is needed.
 //! 4. When a secret was found, the pages that nothing uses are emptied, since a piece of one looks
 //!    like nothing; when it was a private key, the free space inside pages goes too.
-//! 5. A checksum that held is written again, and one that did not is left wrong: a log ends where it
-//!    ended.
+//! 5. A checksum that held is written again, and one that did not is left wrong: a log and a journal
+//!    end where they ended.
 //!
-//! A log holds newer images of pages. A reader gets those, and the database's file for the rest;
-//! someone who removes the log gets the file alone. Both states are gone over, so both stay sound. A
+//! A log holds newer images of pages, and the journal of a change that was cut short the older ones
+//! that SQLite puts back. A reader gets those, and the database's file for the rest; someone who
+//! removes the log or the journal gets the file alone. Both states are gone over, so both stay sound. A
 //! long row that both hold may start on two images of one page and go on in the same others. The file
 //! alone is gone over first, and nothing is written there that a reader of both gets: each of the two
 //! is judged by the whole text, before a part of it is gone.
@@ -76,7 +77,7 @@ pub const File = struct {
 };
 
 /// The files read as one database.
-pub const Group = struct { database: ?*File = null, log: ?*File = null };
+pub const Group = struct { database: ?*File = null, log: ?*File = null, journal: ?*File = null };
 
 /// How a group was scrubbed.
 pub const Outcome = union(enum) {
@@ -88,12 +89,13 @@ pub const Outcome = union(enum) {
 };
 
 /// The files whose checksums held.
-pub const Held = struct { log: ?Log = null };
+pub const Held = struct { log: ?Log = null, journal: ?Journal = null };
 
 /// Writes again the checksums of the files of a group that went by the plain rule.
 pub fn seal(room: *Room, held: *const Held) Error!void {
     room.cache.drop();
     if (held.log) |*l| try l.seal(room, 0);
+    if (held.journal) |*j| try j.seal(room);
     try room.cache.flush();
 }
 
@@ -217,6 +219,8 @@ const Text = struct {
     scanned: usize = 0,
     parts: [parts_max]Part = undefined,
     parts_n: usize = 0,
+    /// It holds pages that start at no known place, behind their numbers.
+    shifted: bool = false,
 
     fn clear(t: *Text) void {
         t.n = 0;
@@ -283,6 +287,9 @@ fn columnLen(t: u64) u64 {
     };
 }
 
+/// More images of a log or a journal than this are not followed.
+const images_max = 1 << 20;
+
 /// A write-ahead log: frames, each the image of a page behind a header, whose checksum goes over all
 /// that lies before it.
 pub const Log = struct {
@@ -290,8 +297,6 @@ pub const Log = struct {
     const version = 3007000;
     const head_size = 32;
     const frame_head = 24;
-    /// More frames than this are not followed.
-    const frames_max = 1 << 20;
 
     file: *File,
     page: u32,
@@ -335,7 +340,7 @@ pub const Log = struct {
             sum.add(room.page[0..page]);
             if (!sum.is(frame[16..24])) break;
             l.held = k + 1;
-            if (k < frames_max) try newest.append(a, @as(u64, p) << 32 | k);
+            if (k < images_max) try newest.append(a, @as(u64, p) << 32 | k);
             const pages = u32At(&frame, 4);
             if (pages == 0) continue;
             l.committed = k + 1;
@@ -401,14 +406,183 @@ pub const Log = struct {
     };
 };
 
+/// A rollback journal: the images that pages had before a change, behind a header or more of them.
+pub const Journal = struct {
+    const start_bytes = [8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 };
+    /// The bytes of a header that say something.
+    const head_size = 28;
+    /// An image lies at a multiple of this in the file.
+    const unit = 4;
+    /// The bytes after the name at a journal's end: its length, its checksum and the start bytes.
+    const name_tail = 16;
+
+    file: *File,
+    page: u32,
+    sector: u32,
+    /// The pages of the database before the change.
+    pages: u32,
+    /// The images that SQLite would put back: those before the first whose checksum is wrong. Behind the
+    /// last of them, from `after` on, it reads nothing.
+    held: u64 = 0,
+    after: u64 = head_size,
+
+    pub fn isStart(start: []const u8) bool {
+        return std.mem.startsWith(u8, start, &start_bytes);
+    }
+
+    /// Whether a file starts as a journal does that SQLite is done with and kept.
+    pub fn isBlank(start: []const u8) bool {
+        return start.len >= head_size and std.mem.allEqual(u8, start[0..head_size], 0);
+    }
+
+    /// Reads `f` as SQLite does after a crash; null when it puts nothing of it back. `images` gets each
+    /// page with the place of its image.
+    fn open(room: *Room, a: std.mem.Allocator, f: *File, images: *std.ArrayList(u64)) Error!?Journal {
+        if (f.size < head_size) return null;
+        var head: [head_size]u8 = undefined;
+        try room.cache.read(f, 0, &head);
+        const sector = u32At(&head, 20);
+        if (!isStart(&head) or sector < 32 or sector > page_max or !std.math.isPowerOfTwo(sector)) return null;
+        var j: Journal = .{ .file = f, .page = pageSize(u32At(&head, 24)) orelse return null, .sector = sector, .pages = u32At(&head, 16) };
+        var walk: Walk = .{ .j = &j };
+        while (try walk.next(room)) |step| switch (step) {
+            .head => {},
+            .image => |im| {
+                if (im.page == 0 or im.page == lock_byte / j.page + 1) break;
+                var stored: [4]u8 = undefined;
+                try room.cache.read(f, im.at + j.page, &stored);
+                if (try j.sumOf(room, im) != u32At(&stored, 0)) break;
+                j.held += 1;
+                j.after = im.at + j.page + stored.len;
+                const place = std.math.cast(u32, im.at / unit) orelse std.math.maxInt(u32);
+                if (j.held <= images_max) try images.append(a, @as(u64, im.page) << 32 | place);
+            },
+        };
+        std.mem.sort(u64, images.items, {}, std.sort.asc(u64));
+        return j;
+    }
+
+    /// Whether `images`, in the order of their pages, are those of a journal that SQLite wrote: no page
+    /// twice, and none past the end that the database had.
+    fn isSound(j: *const Journal, images: []const u64) bool {
+        if (j.held > images_max or j.after / unit >= std.math.maxInt(u32)) return false;
+        for (images, 0..) |x, i| {
+            if (x >> 32 > j.pages or (i > 0 and images[i - 1] >> 32 == x >> 32)) return false;
+        }
+        return true;
+    }
+
+    const PageImage = struct { page: u32, at: u64, nonce: u32 };
+
+    /// The headers and the images of a journal, one after the other.
+    const Walk = struct {
+        const Step = union(enum) { head: u64, image: PageImage };
+
+        j: *const Journal,
+        at: u64 = 0,
+        left: u64 = 0,
+        nonce: u32 = 0,
+
+        fn next(w: *Walk, room: *Room) Error!?Step {
+            const f = w.j.file;
+            if (w.left == 0) {
+                const start = std.mem.alignForward(u64, w.at, w.j.sector);
+                if (start + w.j.sector > f.size) return null;
+                var head: [head_size]u8 = undefined;
+                try room.cache.read(f, start, &head);
+                if (!isStart(&head)) return null;
+                const n = u32At(&head, 8);
+                // As many as the file has room for, when it was not flushed.
+                w.left = if (n == std.math.maxInt(u32)) std.math.maxInt(u64) else n;
+                w.nonce = u32At(&head, 12);
+                w.at = start + w.j.sector;
+                return .{ .head = start };
+            }
+            if (w.at + number_size + w.j.page + 4 > f.size) return null;
+            var number: [number_size]u8 = undefined;
+            try room.cache.read(f, w.at, &number);
+            defer w.at += number_size + w.j.page + 4;
+            w.left -= 1;
+            return .{ .image = .{ .page = u32At(&number, 0), .at = w.at + number_size, .nonce = w.nonce } };
+        }
+    };
+
+    /// The checksum of an image: of one byte in 200.
+    fn sumOf(j: *const Journal, room: *Room, im: PageImage) Error!u32 {
+        const bytes = room.page[0..j.page];
+        try room.cache.read(j.file, im.at, bytes);
+        var sum = im.nonce;
+        var i = j.page - 200;
+        while (i > 0) : (i -|= 200) sum +%= bytes[i];
+        return sum;
+    }
+
+    /// Writes again the checksum of each image that SQLite would put back.
+    fn seal(j: *const Journal, room: *Room) Error!void {
+        var walk: Walk = .{ .j = j };
+        var n: u64 = 0;
+        while (n < j.held) switch (try walk.next(room) orelse return) {
+            .head => {},
+            .image => |im| {
+                var now: [4]u8 = undefined;
+                std.mem.writeInt(u32, &now, try j.sumOf(room, im), .big);
+                try room.cache.put(j.file, im.at + j.page, now.len, &now);
+                n += 1;
+            },
+        };
+    }
+
+    /// Where the name of the file that joins the changes of many databases starts, at the end of `f`; the
+    /// file's end when there is none. By it SQLite knows whether the change was cut short.
+    fn nameAt(room: *Room, f: *File) Error!u64 {
+        if (f.size < head_size + name_tail) return f.size;
+        var end: [name_tail]u8 = undefined;
+        try room.cache.read(f, f.size - end.len, &end);
+        const len = u32At(&end, 0);
+        if (!isStart(end[8..]) or len == 0 or len > block_size or len + number_size > f.size - end.len - head_size) return f.size;
+        var name: [block_size]u8 = undefined;
+        const at = f.size - end.len - len;
+        try room.cache.read(f, at, name[0..len]);
+        // SQLite adds its bytes as its machine reads a character: with a sign or without.
+        var plain: u32 = 0;
+        var signed: u32 = 0;
+        for (name[0..len]) |c| {
+            plain +%= c;
+            signed +%= @bitCast(@as(i32, @as(i8, @bitCast(c))));
+        }
+        const said = u32At(&end, 4);
+        return if (said == plain or said == signed) at - number_size else f.size;
+    }
+};
+
+/// What holds the images that stand for those of a database's file.
+const Over = union(enum) {
+    log: *const Log,
+    journal: *const Journal,
+
+    fn image(o: Over, place: u32) Image {
+        return switch (o) {
+            .log => |l| .{ .file = l.file, .at = l.at(place) + Log.frame_head },
+            .journal => |j| .{ .file = j.file, .at = @as(u64, place) * Journal.unit },
+        };
+    }
+
+    fn pages(o: Over) u32 {
+        return switch (o) {
+            .log => |l| l.pages,
+            .journal => |j| j.pages,
+        };
+    }
+};
+
 /// One state of a database: which image of each page a reader gets, and which of them are free.
 const View = struct {
     page: u32,
     usable: u32 = 0,
     /// The images that stand for the file's, in the order of the pages: the page in the high half, and
-    /// the frame of `log` in the low one.
-    over: []const u64 = &.{},
-    log: ?*const Log = null,
+    /// the place of its image in `over` in the low one.
+    images: []const u64 = &.{},
+    over: ?Over = null,
     database: ?*File,
     /// The pages the database's own file holds.
     own: u32,
@@ -428,30 +602,30 @@ const View = struct {
 
     fn image(v: *const View, p: u32) ?Image {
         if (p == 0 or p > v.count) return null;
-        if (v.log) |l| if (v.overAt(p)) |k| return .{ .file = l.file, .at = l.at(k) + Log.frame_head };
+        if (v.over) |o| if (v.placeOf(p)) |place| return o.image(place);
         if (p > v.own) return null;
         return .{ .file = v.database orelse return null, .at = @as(u64, p - 1) * v.page };
     }
 
-    /// The frame that stands for page `p` of the file.
-    fn overAt(v: *const View, p: u32) ?u32 {
-        const i = std.sort.lowerBound(u64, v.over, @as(u64, p) << 32, struct {
+    /// The place of the image that stands for page `p` of the file.
+    fn placeOf(v: *const View, p: u32) ?u32 {
+        const i = std.sort.lowerBound(u64, v.images, @as(u64, p) << 32, struct {
             fn order(want: u64, x: u64) std.math.Order {
                 return std.math.order(want, x);
             }
         }.order);
-        if (i == v.over.len or v.over[i] >> 32 != p) return null;
-        return @truncate(v.over[i]);
+        if (i == v.images.len or v.images[i] >> 32 != p) return null;
+        return @truncate(v.images[i]);
     }
 
     fn isFree(v: *const View, p: u32) bool {
         return p <= v.top and v.free.isSet(p);
     }
 
-    /// Whether someone who reads the file without its log gets another image of page `p`, or one of
+    /// Whether someone who reads the file without its log or its journal gets another image of page `p`, or one of
     /// another state.
     fn hides(v: *const View, p: u32) bool {
-        return p > v.count or v.overAt(p) != null or v.isFree(p);
+        return p > v.count or v.placeOf(p) != null or v.isFree(p);
     }
 
     /// Whether page `p` is gone over, and written, in this state.
@@ -630,7 +804,7 @@ pub fn scrub(gpa: std.mem.Allocator, room: *Room, tokens: []const []const u8, gr
     var s: Scrub = .{ .a = arena.allocator(), .room = room, .tokens = tokens, .group = group };
     room.cache.drop();
     if (try s.run(dense)) return .read;
-    return .{ .plain = .{ .log = s.log } };
+    return .{ .plain = .{ .log = s.log, .journal = s.journal } };
 }
 
 const Scrub = struct {
@@ -639,6 +813,7 @@ const Scrub = struct {
     tokens: []const []const u8,
     group: Group,
     log: ?Log = null,
+    journal: ?Journal = null,
     page: u32 = 0,
     /// The bytes of the page held that something uses.
     taken: std.DynamicBitSetUnmanaged = .{},
@@ -662,26 +837,42 @@ const Scrub = struct {
     /// Whether the group is a database; nothing is written before that is known.
     fn run(s: *Scrub, dense: bool) Error!bool {
         var newest: std.ArrayList(u64) = .empty;
+        var older: std.ArrayList(u64) = .empty;
         if (s.group.log) |f| s.log = try Log.open(s.room, s.a, f, &newest);
+        if (s.group.journal) |f| s.journal = try Journal.open(s.room, s.a, f, &older);
         if (!dense) return false;
-        var own: u32 = 0;
+        var over: ?Over = null;
+        if (s.log) |*l| if (l.committed > 0) {
+            if (l.committed > images_max) return false;
+            over = .{ .log = l };
+            s.page = l.page;
+        };
+        if (s.journal) |*j| if (j.held > 0) {
+            // No database has both.
+            if (over != null or !j.isSound(older.items)) return false;
+            over = .{ .journal = j };
+            // A change of the size of the pages is in the file already, and not in the journal.
+            s.page = j.page;
+        };
         if (s.group.database) |db| {
-            s.page = (try s.ownPageSize(db)) orelse return false;
-            own = std.math.cast(u32, db.size / s.page) orelse return false;
-            try db.used.resize(s.a, @intCast(db.count * block_size / s.page + 1), false);
+            const size = try s.ownPageSize(db);
+            if (s.page == 0) s.page = size orelse return false;
+            if (s.log) |*l| if (l.page != s.page) return false;
         }
-        var over: ?*const Log = null;
-        if (s.log) |*l| {
-            if (l.committed > Log.frames_max) return false;
-            if (s.page == 0) s.page = l.page;
-            if (s.page != l.page) return false;
-            if (l.committed > 0) over = l;
-        }
-        if (s.group.log) |f| try f.used.resize(s.a, @intCast(f.count * block_size / s.page + 1), false);
-        // With a log, a reader gets as many pages as its last commit says.
-        var live = (try s.view(over, newest.items, own)) orelse return false;
+        if (s.page == 0) return false;
+        const own = if (s.group.database) |db| std.math.cast(u32, db.size / s.page) orelse return false else 0;
+        for ([_]?*File{ s.group.database, s.group.log, s.group.journal }) |file| if (file) |f| {
+            try f.used.resize(s.a, @intCast(f.count * block_size / s.page + 1), false);
+        };
+        // With a log, a reader gets as many pages as its last commit says, and with a journal, as many as
+        // there were.
+        const images = if (over) |o| switch (o) {
+            .log => newest.items,
+            .journal => older.items,
+        } else &.{};
+        var live = (try s.view(over, images, own)) orelse return false;
         s.taken = try .initEmpty(s.a, live.usable);
-        // The file as someone finds it who removes the log.
+        // The file as someone finds it who removes the log or the journal.
         var apart: ?View = if (over != null) try s.view(null, &.{}, own) else null;
         if (apart) |*v| v.live = &live;
         const alone: ?*const View = if (over == null) &live else if (apart) |*v| v else null;
@@ -696,6 +887,7 @@ const Scrub = struct {
         }
         if (s.found) try s.rest(&live, alone, .empty);
         if (s.log) |*l| if (l.file.changed) |from| try l.seal(s.room, from);
+        if (s.journal) |*j| if (j.file.changed != null) try j.seal(s.room);
         try s.room.cache.flush();
         return true;
     }
@@ -713,10 +905,9 @@ const Scrub = struct {
         return pageSize(if (size == 1) page_max else size);
     }
 
-    /// The database that a reader sees whose file holds `own` pages, those of `over` in the frames of
-    /// `log`; null when its first page does not say what SQLite writes there.
-    fn view(s: *Scrub, log: ?*const Log, over: []const u64, own: u32) Error!?View {
-        var v: View = .{ .page = s.page, .over = over, .log = log, .database = s.group.database, .own = own, .count = if (log) |l| l.pages else own };
+    /// The database that a reader sees whose file holds `own` pages, and `over` the `images` of some; null when its first page does not say what SQLite writes there.
+    fn view(s: *Scrub, over: ?Over, images: []const u64, own: u32) Error!?View {
+        var v: View = .{ .page = s.page, .images = images, .over = over, .database = s.group.database, .own = own, .count = if (over) |o| o.pages() else own };
         const first = v.image(1) orelse return null;
         var head: [header_size]u8 = undefined;
         try s.room.cache.read(first.file, first.at, &head);
@@ -726,15 +917,15 @@ const Scrub = struct {
         // The number of pages holds when the last to write it knew of it: a database may be shorter
         // than its file.
         const said = u32At(&head, 28);
-        if (log == null and said > 0 and said < own and std.mem.eql(u8, head[24..28], head[92..96])) v.count = said;
+        if (over == null and said > 0 and said < own and std.mem.eql(u8, head[24..28], head[92..96])) v.count = said;
         if (v.count >= pages_max) return null;
         v.maps = u32At(&head, 52) != 0;
         v.top = @min(v.count, own);
-        for (over) |x| if (x >> 32 <= v.count) {
+        for (images) |x| if (x >> 32 <= v.count) {
             v.top = @max(v.top, @as(u32, @intCast(x >> 32)));
         };
-        // Every page past the file's end is in the log. A number that a guest wrote costs it nothing.
-        if (v.top > 4 * (@as(u64, own) + over.len) + 1024) return null;
+        // Every page past the file's end is in the log or the journal. A number that a guest wrote costs it nothing.
+        if (v.top > 4 * (@as(u64, own) + images.len) + 1024) return null;
         v.free = try .initEmpty(s.a, v.top + 1);
         v.trunks = try .initEmpty(s.a, v.top + 1);
         v.seen = try .initEmpty(s.a, v.top + 1);
@@ -913,14 +1104,14 @@ const Scrub = struct {
     }
 
     /// Goes over every image that no view read, and what lies in none. `alone` is the database's file
-    /// without its log.
+    /// without its log or its journal.
     fn rest(s: *Scrub, live: *const View, alone: ?*const View, pass: Pass) Error!void {
         if (s.group.database) |db| {
             const own = live.own;
             for (1..@as(usize, own) + 1) |n| {
                 const p: u32 = @intCast(n);
                 const im: Image = .{ .file = db, .at = @as(u64, p - 1) * s.page };
-                const replaced = p > live.count or live.overAt(p) != null;
+                const replaced = p > live.count or live.placeOf(p) != null;
                 if (s.isUsed(im)) {
                     try s.extension(live, im, pass);
                     continue;
@@ -937,30 +1128,63 @@ const Scrub = struct {
             const end = @as(u64, own) * s.page;
             if (pass.looks()) try s.piece(db, end, db.count * block_size - end);
         }
-        const file = s.group.log orelse return;
+        if (s.group.log) |f| try s.restOfLog(f, live, pass);
+        if (s.group.journal) |f| try s.restOfJournal(f, live, pass);
+    }
+
+    fn restOfLog(s: *Scrub, f: *File, live: *const View, pass: Pass) Error!void {
         const l = if (s.log) |*l| l else {
             // SQLite takes nothing of it.
-            if (pass.looks()) try s.piece(file, 0, file.count * block_size);
+            if (pass.looks()) try s.piece(f, 0, f.count * block_size);
             return;
         };
         for (0..@intCast(l.frames)) |k| {
-            const im: Image = .{ .file = file, .at = l.at(k) + Log.frame_head };
-            if (s.isUsed(im)) {
-                try s.extension(live, im, pass);
-                continue;
-            }
             var number: [number_size]u8 = undefined;
-            try s.room.cache.read(file, l.at(k), &number);
-            const p = u32At(&number, 0);
-            const newest = p <= live.count and if (live.overAt(p)) |i| i == k else false;
-            if (!newest) {
-                try s.unused(live, im, 0, pass);
-            } else if (live.isFree(p)) {
-                try s.unused(live, im, try s.numbersLen(live, p), pass);
-            } else if (pass.looks()) try s.piece(file, im.at, s.page);
+            try s.room.cache.read(f, l.at(k), &number);
+            try s.stood(live, .{ .file = f, .at = l.at(k) + Log.frame_head }, u32At(&number, 0), pass);
         }
         const end = l.at(l.frames);
-        try s.loose(live, file, end, file.count * block_size - end, pass);
+        try s.loose(live, f, end, f.count * block_size - end, pass);
+    }
+
+    fn restOfJournal(s: *Scrub, f: *File, live: *const View, pass: Pass) Error!void {
+        const name = try Journal.nameAt(s.room, f);
+        var from: u64 = Journal.head_size;
+        if (s.journal) |*j| {
+            var walk: Journal.Walk = .{ .j = j };
+            var n: u64 = 0;
+            var end: u64 = 0;
+            while (n < j.held) switch (try walk.next(s.room) orelse break) {
+                .head => |at| {
+                    // The rest of a header's sector is zeros, and so is what stands before one.
+                    if (!pass.looks()) continue;
+                    try s.piece(f, end, at - end);
+                    try s.piece(f, at + Journal.head_size, j.sector - Journal.head_size);
+                },
+                .image => |im| {
+                    try s.stood(live, .{ .file = f, .at = im.at }, im.page, pass);
+                    end = im.at + j.page + 4;
+                    n += 1;
+                },
+            };
+            from = j.after;
+        }
+        // What the journal held before lies at any place in it.
+        if (name > from) {
+            s.room.text.shifted = true;
+            defer s.room.text.shifted = false;
+            try s.loose(live, f, from, name - from, pass);
+        }
+        if (pass.looks()) try s.piece(f, f.size, f.count * block_size - f.size);
+    }
+
+    /// Goes over `im`, an image of page `p` in a log or a journal, when no view read it.
+    fn stood(s: *Scrub, live: *const View, im: Image, p: u32, pass: Pass) Error!void {
+        if (s.isUsed(im)) return s.extension(live, im, pass);
+        const in_use = if (live.image(p)) |i| i.file == im.file and i.at == im.at else false;
+        if (!in_use) return s.unused(live, im, 0, pass);
+        if (live.isFree(p)) return s.unused(live, im, try s.numbersLen(live, p), pass);
+        if (pass.looks()) try s.piece(im.file, im.at, s.page);
     }
 
     /// Goes over the bytes at the end of `im`, a page that a view read, which SQLite leaves to an
@@ -1036,6 +1260,10 @@ const Scrub = struct {
         const window = t.bytes[0..t.n];
         const done = if (all) t.n else t.n - Text.look;
         var dirty: [Text.cap / block_size]bool = @splat(false);
+        if (t.shifted) if (unused_of) |pages| for (window[t.scanned..done], t.scanned..) |c, i| {
+            if (c > pages >> 24 or t.n - i <= number_size or u32At(window, i) > pages) continue;
+            s.lookAtRest(window, i + number_size);
+        };
         const sign = if (unused_of) |pages| holdsKeySign(window, t.scanned, done, all, pages) else false;
         const found = s.erase(window, t.scanned, done, &dirty);
         if (found.changed or sign) s.found = true;
