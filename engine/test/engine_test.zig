@@ -196,6 +196,38 @@ fn flipByte(path: [:0]const u8, at: u64) !void {
     try sys.pwriteAll(fd, &b, at);
 }
 
+/// A client whose engine stops before it answers. It runs on a thread of its own, so the test can
+/// free the stopped engine: its sockets close, and the client reads what the engine sent, if
+/// anything, then the end, rather than waiting out its own time limit.
+const Unanswered = struct {
+    data: []const u8,
+    /// The call it makes once it is open; null when opening is what the engine never answers.
+    call: ?*const api.MutationCall = null,
+    result: client_mod.Error!void = {},
+    thread: std.Thread = undefined,
+
+    fn start(self: *Unanswered) !void {
+        self.thread = try std.Thread.spawn(.{}, go, .{self});
+    }
+
+    fn go(self: *Unanswered) void {
+        self.result = self.run();
+    }
+
+    fn run(self: *Unanswered) client_mod.Error!void {
+        const cl = try client_mod.Client.open(gpa, self.data, .{ .retries = 0, .io_timeout_ms = 10_000 });
+        defer cl.close();
+        if (self.call) |c| _ = try cl.call(c);
+    }
+
+    /// What the client was left with; no error when the engine answered it. Called once the
+    /// engine is freed.
+    fn finish(self: *Unanswered) client_mod.Error!void {
+        self.thread.join();
+        return self.result;
+    }
+};
+
 test "the log and the saves rebuild the state, drop a torn write, and never forget an input" {
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-durable");
@@ -228,8 +260,11 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     var crash_opts = opts;
     crash_opts.crash_after_flushes = 1;
     r = try support.Running.start(gpa, crash_opts);
-    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 }));
-    try r.waitCrash(gpa);
+    var opening: Unanswered = .{ .data = tmp.path() };
+    try opening.start();
+    const crashed = r.waitCrash(gpa);
+    try testing.expectError(error.EngineUnreachable, opening.finish());
+    try crashed;
     {
         const fd = try sys.open(log_path, .read_write_create);
         defer sys.close(fd);
@@ -989,28 +1024,22 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 });
-    defer cl.close();
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
     // the loop is idle, so nothing else touches it.
     var id: u64 = 1000;
     while (r.engine.rt.vault.count() < core.limits.secrets) : (id += 1) try r.engine.rt.vault.put(@fromBackingInt(id), "other");
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
-    const reply = cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init("ghp_must_be_redacted") } } });
-    if (reply) |got| switch (got) {
-        .accepted => |a| {
-            std.debug.print("secrets.add was accepted, secret {d}, while the vault holds its value: {}\n", .{ @backingInt(a.secret.secret), r.engine.rt.vault.has(a.secret.secret) });
-            return error.TestUnexpectedResult;
-        },
-        .refused => return error.TestUnexpectedResult,
-    } else |err| switch (err) {
-        error.OutcomeUnknown, error.EngineUnreachable => {},
-        else => return err,
-    }
-    try testing.expect(r.returnedWithin(2000));
+    const add: api.MutationCall = .{ .secrets = .{ .add = .{ .name = try api.SecretName.init("github"), .allowed_hosts = hosts, .value = try api.SecretValue.init("ghp_must_be_redacted") } } };
+    var adding: Unanswered = .{ .data = tmp.path(), .call = &add };
+    try adding.start();
+    const returned = r.returnedWithin(5000);
     stopped = true;
-    try testing.expectError(error.WriteFailed, r.kill(gpa));
+    const killed = r.kill(gpa);
+    // Neither accepted nor refused: the engine stopped before it answered.
+    try testing.expectError(error.OutcomeUnknown, adding.finish());
+    try testing.expect(returned);
+    try testing.expectError(error.WriteFailed, killed);
 }
 
 test "a wait that fails stops the loop with its name, never spins" {
@@ -1045,22 +1074,20 @@ test "a broken invariant is reported, even when the loop stopped with a failure 
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1 });
         var stopped = false;
         errdefer if (!stopped) r.kill(gpa) catch {};
-        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 })) |cl| {
-            cl.close();
-            return error.TestUnexpectedResult;
-        } else |_| {}
-        try testing.expect(r.returnedWithin(5000));
+        var opening: Unanswered = .{ .data = tmp.path() };
+        try opening.start();
+        const returned = r.returnedWithin(5000);
         // A session with no id, as only a fault of the engine could leave it, after the loop
         // returned: nothing else touches the state.
         const st: *core.State = @constCast(r.engine.state());
-        try testing.expectEqual(@as(usize, 1), st.sessions.len);
-        st.sessions.items[0].id = @fromBackingInt(0);
+        const sessions = st.sessions.len;
+        if (returned and sessions == 1) st.sessions.items[0].id = @fromBackingInt(0);
         stopped = true;
-        if (by_itself) {
-            try testing.expectError(error.IdZero, r.waitCrash(gpa));
-        } else {
-            try testing.expectError(error.IdZero, r.kill(gpa));
-        }
+        const ended = if (by_itself and returned) r.waitCrash(gpa) else r.kill(gpa);
+        try testing.expectError(error.EngineUnreachable, opening.finish());
+        try testing.expect(returned);
+        try testing.expectEqual(@as(usize, 1), sessions);
+        try testing.expectError(error.IdZero, ended);
     }
 }
 
