@@ -54,11 +54,6 @@ private func callCliLinkOp(
     return try decodeLooseJSON(LocalCliLinkState.self, status: status, out: &out, failureMessage: "unreadable cli link state")
 }
 
-func withOptionalRavineStr<R>(_ text: String?, _ body: (RavineStr) throws -> R) rethrows -> R {
-    if let text { return try withRavineStr(text, body) }
-    return try body(RavineStr(ptr: nil, len: 0))
-}
-
 func decodeLooseJSON<T: Decodable>(
     _ type: T.Type, status: RavineStatus, out: inout RavineBuf, failureMessage: String
 ) throws(RavineError) -> T {

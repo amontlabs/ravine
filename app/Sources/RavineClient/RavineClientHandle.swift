@@ -31,7 +31,8 @@ public final class RavineClientHandle: @unchecked Sendable {
         state = .open(raw)
     }
 
-    /// A handle with a raw id the library may never have issued, for tests of its refusals.
+    /// The registered handle of a raw id: one the library issued, or in tests of its refusals one
+    /// it never did.
     static func wrapping(raw: UInt64) -> RavineClientHandle {
         let handle = RavineClientHandle(raw: raw)
         RavineLibrary.register(handle, raw: raw)
@@ -41,15 +42,7 @@ public final class RavineClientHandle: @unchecked Sendable {
     /// Connects to the engine whose data directory is `dataDirectory` and opens a session. The
     /// library must be started (`RavineLibrary`).
     public static func open(dataDirectory: String) throws(RavineError) -> RavineClientHandle {
-        try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineClientHandle in
-            var raw: UInt64 = 0
-            let status = withRavineStr(dataDirectory) { ravine_client_open($0, &raw) }
-            RavineLibrary.afterCall()
-            try checkStatus(status)
-            let handle = RavineClientHandle(raw: raw)
-            RavineLibrary.register(handle, raw: raw)
-            return handle
-        }
+        try opened { raw in withRavineStr(dataDirectory) { ravine_client_open($0, &raw) } }
     }
 
     /// Connects to a remote engine over an SSH stdio relay (`reaching-a-host`) and opens a session.
@@ -60,20 +53,25 @@ public final class RavineClientHandle: @unchecked Sendable {
         remoteDataDir: String?,
         remoteRavinePath: String? = nil
     ) throws(RavineError) -> RavineClientHandle {
-        try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineClientHandle in
-            var raw: UInt64 = 0
-            let status: RavineStatus = withRavineStr(sshTarget) { target in
+        try opened { raw in
+            withRavineStr(sshTarget) { target in
                 withOptionalRavineStr(remoteDataDir) { dir in
                     withOptionalRavineStr(remoteRavinePath) { ravine in
                         ravine_client_open_ssh_at(target, dir, ravine, &raw)
                     }
                 }
             }
+        }
+    }
+
+    /// The handle `call` opens, registered so `RavineLibrary.shutdown()` closes it.
+    private static func opened(_ call: (inout UInt64) -> RavineStatus) throws(RavineError) -> RavineClientHandle {
+        try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineClientHandle in
+            var raw: UInt64 = 0
+            let status = call(&raw)
             RavineLibrary.afterCall()
             try checkStatus(status)
-            let handle = RavineClientHandle(raw: raw)
-            RavineLibrary.register(handle, raw: raw)
-            return handle
+            return wrapping(raw: raw)
         }
     }
 
@@ -187,10 +185,6 @@ public final class RavineClientHandle: @unchecked Sendable {
 /// Calls `body` with `text` as a borrowed `RavineStr`, valid during the call only. Its pointer is
 /// never NULL, even for empty text: `{NULL, 0}` means "none" to some calls.
 func withRavineStr<R>(_ text: String, _ body: (RavineStr) throws -> R) rethrows -> R {
-    if text.isEmpty {
-        var zero: CChar = 0
-        return try withUnsafePointer(to: &zero) { try body(RavineStr(ptr: $0, len: 0)) }
-    }
     var copy = text
     return try copy.withUTF8 { buf in
         guard let base = buf.baseAddress else {
@@ -201,6 +195,12 @@ func withRavineStr<R>(_ text: String, _ body: (RavineStr) throws -> R) rethrows 
             try body(RavineStr(ptr: ptr, len: buf.count))
         }
     }
+}
+
+/// Calls `body` with `text` as `withRavineStr` does, or with `{NULL, 0}` when there is none.
+func withOptionalRavineStr<R>(_ text: String?, _ body: (RavineStr) throws -> R) rethrows -> R {
+    if let text { return try withRavineStr(text, body) }
+    return try body(RavineStr(ptr: nil, len: 0))
 }
 
 /// Calls `body` with `texts` as borrowed `RavineStr`s, all valid during the call only.
