@@ -678,6 +678,8 @@ pub const SimStorageIo = struct {
     struck: bool = false,
     /// Calls not counted and never struck: a check reading the machine.
     quiet: bool = false,
+    /// Bytes the drive cannot read: a read that asks for any of them fails, each time.
+    unreadable: ?struct { name: []const u8, off: u64, len: u64 } = null,
 
     /// The largest file the machine holds.
     pub const file_max = 64 << 20;
@@ -890,6 +892,11 @@ pub const SimStorageIo = struct {
         const self = ofPtr(p);
         _ = try self.enter(.read);
         const f = try self.fileOf(h);
+        if (self.unreadable) |bad| {
+            if (find(self.entries.items, bad.name)) |i| {
+                if (self.entries.items[i].file == f and off < bad.off + bad.len and bad.off < off + buf.len) return error.Failed;
+            }
+        }
         const data = self.files.items[f].cur.items;
         if (off >= data.len) return 0;
         const n = @min(buf.len, data.len - @as(usize, @intCast(off)));

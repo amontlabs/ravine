@@ -364,8 +364,14 @@ const Ahead = struct {
                 if (o != end or end - off == self.buf.len or self.data_len - end < block_size) break;
                 end += block_size;
             }
-            const len: usize = @intCast(end - off);
-            try s.preadExact(self.data, self.buf[0..len], off);
+            var len: usize = @intCast(end - off);
+            s.preadExact(self.data, self.buf[0..len], off) catch |err| {
+                if (len == block_size) return err;
+                // A block after the one asked for may be one that nothing needs: a second copy of
+                // a block, passed over. Only the one asked for says whether the read failed.
+                len = block_size;
+                try s.preadExact(self.data, self.buf[0..len], off);
+            };
             self.off = off;
             self.len = len;
         }
@@ -492,5 +498,44 @@ test "deltas read a run at a time lay the same blocks over a buffer and a disk a
         defer s.close(h);
         try applyToFile(gpa, s, &.{ 1, 2 }, blocks, h, false);
         try std.testing.expectEqualSlices(u8, want, sim.contents(disk_name).?);
+    }
+}
+
+test "a copy that cannot be read fails a delta only when its block has no earlier copy" {
+    const gpa = std.testing.allocator;
+    // The disk's block each of the data's blocks is a copy of, one after another: an entry whose
+    // block an earlier one gave is passed over.
+    const copies = [_]u64{ 5, 5, 6, 7, 6, 8, 9, 5, 10 };
+    const blocks = 16;
+    var data: [copies.len * block_size]u8 = undefined;
+    var idx: [copies.len * index.entry_size]u8 = undefined;
+    for (copies, 0..) |b, i| {
+        const bytes = data[i * block_size ..][0..block_size];
+        @memset(bytes, @intCast(i + 1));
+        const e: index.Entry = .{ .batch = 1, .block = b, .off = i * block_size, .data_crc = crc.of(bytes) };
+        idx[i * index.entry_size ..][0..index.entry_size].* = e.encode();
+    }
+    var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, blocks);
+    defer done.deinit(gpa);
+    for (copies, 0..) |b, bad| {
+        var sim = io_mod.SimStorageIo.init(gpa, 1);
+        defer sim.deinit();
+        var ib: [io_mod.name_max]u8 = undefined;
+        var db: [io_mod.name_max]u8 = undefined;
+        try sim.writeDurable(idx_name(&ib, 1), &idx);
+        try sim.writeDurable(data_name(&db, 1), &data);
+        sim.unreadable = .{ .name = data_name(&db, 1), .off = bad * block_size, .len = block_size };
+        var got: [blocks * block_size]u8 = @splat(0);
+        const laid = apply(sim.storage(), &.{1}, blocks, &done, .{ .buffer = &got }, false);
+        if (std.mem.indexOfScalar(u64, copies[0..bad], b) == null) {
+            try std.testing.expectError(error.Failed, laid);
+            continue;
+        }
+        try std.testing.expectEqual(@as(u64, 6), try laid);
+        for (0..blocks) |at| {
+            const first = std.mem.indexOfScalar(u64, &copies, at);
+            const want: u8 = if (first) |i| @intCast(i + 1) else 0;
+            try std.testing.expect(std.mem.allEqual(u8, got[at * block_size ..][0..block_size], want));
+        }
     }
 }
