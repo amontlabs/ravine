@@ -42,7 +42,7 @@ struct ClientIOStarvationTests {
             // inside `follow(timeoutMs: 90_000)` (proving all `sessionCount` followers are blocked
             // concurrently rather than cycling sequentially or relying on a fixed sleep). Account
             // for @MainActor FIFO starvation from concurrent synchronous @MainActor sibling suites
-            // on low-core runners; `followTimeoutMs` exceeds the 45s/60s wall deadlines so no
+            // on low-core runners; `followTimeoutMs` exceeds the 60s wall deadline so no
             // follower can expire while waiting.
             _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
                 sessions.allSatisfy { $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection }
