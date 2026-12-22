@@ -1903,6 +1903,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return;
             }
             const l = self.listOf(f.count, key);
+            // A file made is its maker's, whoever wrote it, moved it or removed it in the same transaction:
+            // with no report of its making, no other stands for that one.
+            if ((h.op == .create or (h.is.unused and planted != .slot_is_a_gap)) and !self.isMakingTold(l, f)) return;
             if (h.is.freed) return self.accountsFreeing(i, l, sum);
             const ended = self.lists.endedBefore(l, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
@@ -1950,6 +1953,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (data and !sum.gap and self.couldWait(l, f, key)) sum.gap = true;
             if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, l, sum, c_time, ended);
+        }
+
+        /// Whether a report says that the file was made in the fact's transaction.
+        fn isMakingTold(self: *Self, l: *const List, f: *const KeptFact) bool {
+            for (self.within(l.names, f.commit, f.commit)) |j| {
+                if (inWindow(&self.kept[j], f) and creates(self.kept[j].body.name.op)) return true;
+            }
+            return false;
         }
 
         // --- a file's lists ---------------------------------------------------------------

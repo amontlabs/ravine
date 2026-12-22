@@ -768,6 +768,30 @@ test "a temporary file made and removed within one transaction is its maker's, a
     try w.expect(try w.commit(25, &.{slotOf(.{ .dev = root_dev, .ino = 2706, .gen = 1 })}), .{ .unattributed = .gap });
 }
 
+test "a file made with no report is a hidden act, whoever writes or removes it in its transaction" {
+    // B makes files with no report in a tree A removes, moves over or cleans; each is gone with its inode
+    // at the commit, or held open.
+    for ([_]types.NameOp{ .unlink, .rename_over }) |op| for ([_]bool{ false, true }) |held| {
+        var w = try W.init();
+        defer w.deinit();
+        const key: FileKey = .{ .dev = root_dev, .ino = 2710, .gen = 4 };
+        try w.rep(100, .{ .name = .{ .op = op, .file = key, .tid = 20, .entry = try entry(500, "x") } });
+        const removal = w.m.nextReport() - 1;
+        const f = try w.commit(20, &.{if (held) .{ .op = .create, .file = key, .mode = 0o600 } else slotOf(key)});
+        try w.expect(f, .{ .unattributed = .no_report });
+        // Of an inode free before and after, the disk cannot say that A's removal is so.
+        if (!held) try testing.expectEqual(ReportOpinion{ .none = .nothing_to_compare }, w.m.ofReport(removal).?);
+    };
+    // One A writes in the open: its data is A's, its making is not.
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2711, .gen = 4 };
+    try w.rep(100, write(key, 20));
+    const f = try w.commit(20, &.{ .{ .op = .create, .file = key, .mode = 0o600, .entry = try entry(500, "y") }, blocksFact(key, 9000, 6200, 3) });
+    try w.expect(f, .{ .unattributed = .no_report });
+    try w.expect(f + 1, .{ .matched = run_a });
+}
+
 test "a file that never had a name at a commit is its maker's from its making to its freeing" {
     // `mkstemp` then `unlink`, and `O_TMPFILE`; written, or not; held open over the commit. And the same
     // with no report.

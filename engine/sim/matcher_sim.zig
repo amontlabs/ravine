@@ -422,8 +422,9 @@ pub const Action = union(enum) {
     /// A name of the target's file is removed, the last made or the first; the inode is freed with it
     /// when it was the last and `at_once`.
     unlink: struct { run: T.RunId, target: u8, first: bool, hidden: bool = false, at_once: bool = false },
-    /// A temporary file: removed within its transaction, and then closed too or held open.
-    temp: struct { run: T.RunId, held: bool, hidden: bool = false },
+    /// A temporary file: removed within its transaction, and then closed too or held open. Made with no
+    /// report, it can be removed by the other run in the open (`taken`).
+    temp: struct { run: T.RunId, held: bool, hidden: bool = false, taken: bool = false },
     free: struct { target: u8, step: Step },
     /// The target's file changes in three parts; with `hidden`, `B` changes one of them.
     parts: struct { run: T.RunId, target: u8, hidden: bool = false },
@@ -485,6 +486,7 @@ pub const Coverage = struct {
     facts_left_out: u64 = 0,
     unlinks: u64 = 0,
     temporary: u64 = 0,
+    taken: u64 = 0,
     freeings: u64 = 0,
     long_freeings: u64 = 0,
     freeings_in_doubt: u64 = 0,
@@ -1279,7 +1281,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.gk += 1;
                     const act = &self.acts[i];
                     const name = try self.nameOf(i);
-                    if (t.held and t.run == run_b) {
+                    if (t.hidden and t.taken) {
+                        _ = self.emit(i, run_a, .{ .name = .{ .op = .unlink, .file = fileKey(act.key), .tid = act.tid, .entry = name } });
+                        self.cov.taken += 1;
+                    } else if (t.held and t.run == run_b) {
                         self.report(i, .{ .name = .{ .op = .tmpfile, .file = fileKey(act.key), .tid = act.tid, .entry = name } });
                     } else for ([_]T.NameOp{ .create, .unlink }) |op| self.report(i, .{ .name = .{ .op = op, .file = fileKey(act.key), .tid = act.tid, .entry = name } });
                     self.cov.temporary += 1;
@@ -1901,7 +1906,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     26 => .{ .chmod = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     27 => .{ .link = .{ .run = if (self.opts.no_fault) self.ownerOf(made) else run, .target = made, .hidden = !self.opts.no_fault and run == run_b and r.uintLessThan(u8, 3) == 0 } },
                     34, 35, 36 => .{ .unlink = .{ .run = if (self.opts.no_fault) self.ownerOf(made) else run, .target = made, .first = r.boolean(), .hidden = !self.opts.no_fault and run == run_b and r.uintLessThan(u8, 3) == 0, .at_once = r.boolean() } },
-                    37 => if (r.boolean()) continue else .{ .temp = .{ .run = run, .held = r.boolean(), .hidden = !self.opts.no_fault and run == run_b and r.boolean() } },
+                    37 => if (r.boolean()) continue else .{ .temp = .{ .run = run, .held = r.boolean(), .hidden = !self.opts.no_fault and run == run_b and r.boolean(), .taken = r.boolean() } },
                     38, 39, 40 => .{ .free = .{ .target = made, .step = r.enumValue(Step) } },
                     41 => .{ .parts = .{ .run = if (self.opts.no_fault) self.ownerOf(made) else run, .target = made, .hidden = !self.opts.no_fault and r.boolean() } },
                     42, 43 => if (self.opts.max_forgets == 0) continue else .{ .forget = @intCast(r.uintLessThan(u8, 2)) },
