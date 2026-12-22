@@ -2276,10 +2276,16 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
             const kept: KeptDisk = .{};
             try kept.publish(&b);
-            var claim = try kept.claim(&b, "web");
-            // The maker ends as a process does: its locks are let go, and what it laid stays.
-            claim.s.close(claim.held);
-            claim.turn.release();
+            {
+                // No program starts meanwhile: a child of another case would hold the locks too, until
+                // it runs its program.
+                io.proc.fork_lock.lock();
+                defer io.proc.fork_lock.unlock();
+                var claim = try kept.claim(&b, "web");
+                // The maker ends as a process does: its locks are let go, and what it laid stays.
+                claim.s.close(claim.held);
+                claim.turn.release();
+            }
 
             try b.setUp(7, "web", .limited);
             var dir_buf: sys.PathBuf = undefined;
