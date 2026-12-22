@@ -285,7 +285,7 @@ pub const Blind = struct {
     /// of it then is what is said of all those that lost theirs.
     turns: [4096]Turn,
     lost: Turn,
-    /// How many are forgotten now, and the last commit one was read again in.
+    /// How many of those with a place are forgotten now, and the last commit one was read again in.
     len: u32,
     learned_to: Tid,
     /// The inodes past the bits. One whose place another took is in doubt up to `high_lost`, and so is
@@ -298,6 +298,7 @@ pub const Blind = struct {
     const words = inodes / 64;
     const Turn = struct { bit: u32 = none, forgot: Tid = 0, learned: Tid = 0 };
     const none = std.math.maxInt(u32);
+    const always = std.math.maxInt(Tid);
 
     pub fn clear(self: *Blind) void {
         @memset(&self.now, 0);
@@ -334,7 +335,8 @@ pub const Blind = struct {
         if (ino >= inodes) {
             const h = &self.high[@intCast(ino % self.high.len)];
             if (h.ino != ino) {
-                if (h.ino != 0) self.high_lost = @max(self.high_lost orelse 0, if (h.now) std.math.maxInt(Tid) else h.turn.learned);
+                if (h.ino != 0) self.high_lost = @max(self.high_lost orelse 0, if (h.now) always else h.turn.learned);
+                if (h.now) self.len -= 1;
                 h.* = .{ .ino = ino };
             }
             if (!h.now) self.len += 1;
@@ -386,7 +388,7 @@ pub const Blind = struct {
 
     /// Whether data landed in commit `commit` in a block of no file could be a file's.
     pub fn any(self: *const Blind, commit: Tid) bool {
-        return self.len > 0 or commit <= self.learned_to;
+        return self.len > 0 or self.high_lost == always or commit <= self.learned_to;
     }
 };
 
@@ -429,6 +431,14 @@ test "a forgotten inode is in doubt until it changes itself, whatever others sha
     for (0..5000) |i| try testing.expect(b.is(far + i * 7, 16) and !b.is(2000 + i, 16));
     for (0..5000) |i| b.changed(far + i * 7, 16);
     try testing.expect(b.is(far, 17) and b.any(17));
+}
+
+test "inodes forgotten without end are counted no further than those kept" {
+    const b = try testing.allocator.create(Blind);
+    defer testing.allocator.destroy(b);
+    b.clear();
+    for (0..5000) |i| b.forget((1 << 22) + i, 15);
+    try testing.expect(b.len <= b.high.len and b.any(99));
 }
 
 test "names made and removed come to the same in any order, and to another when one differs" {
