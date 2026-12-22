@@ -262,6 +262,8 @@ public final class FleetStore {
     @ObservationIgnored private var localSetupReadShown: [PartialKeyPath<FleetStore>: UInt64] = [:]
     @ObservationIgnored private var ravineConfExistsCache: (path: String, exists: Bool) = ("", false)
     @ObservationIgnored private let seenWriter = SeenWriter()
+    /// The removal under way of each host, by name.
+    @ObservationIgnored private var removals: [String: Task<Result<Void, HostRegistryError>, Never>] = [:]
 
     /// Resolves the current user's home directory, falling back to `NSHomeDirectory()` when
     /// `HOME` is absent or empty (e.g. Finder-launched app bundles).
@@ -583,9 +585,26 @@ public final class FleetStore {
     }
 
     /// Stops following a remote host, takes it out of `hosts.json`, and removes its kept SSH
-    /// entries from `remote.conf`. Its engine and computers are left as they are.
+    /// entries from `remote.conf`. Its engine and computers are left as they are. Asked again while
+    /// the host is being removed, it waits for that removal and ends as it does.
     public func removeHost(_ name: String) async throws(HostRegistryError) {
-        guard entry(for: .remote(name)) != nil else { throw .unknown(name) }
+        let removal: Task<Result<Void, HostRegistryError>, Never>
+        if let underWay = removals[name] {
+            removal = underWay
+        } else {
+            guard entry(for: .remote(name)) != nil else { throw .unknown(name) }
+            removal = Task {
+                do throws(HostRegistryError) { return .success(try await takeOut(name)) }
+                catch { return .failure(error) }
+            }
+            removals[name] = removal
+        }
+        let outcome = await removal.value
+        if removals[name] == removal { removals[name] = nil }
+        try outcome.get()
+    }
+
+    private func takeOut(_ name: String) async throws(HostRegistryError) {
         if let registry {
             _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
         }
@@ -648,6 +667,8 @@ public final class FleetStore {
     }
 
     private func attach(_ entry: HostEntry) {
+        // A removal of this name still ending is of the host that had it before.
+        removals[entry.name] = nil
         let transport = transportFactory(entry)
         let store = storeFactory(entry, transport)
         transports[entry.name] = transport

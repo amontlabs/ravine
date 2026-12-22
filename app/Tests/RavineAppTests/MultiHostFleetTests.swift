@@ -483,6 +483,30 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// Asking twice to remove a host removes it once, and both are told how it went. The same
+    /// name can be added and removed again.
+    @Test func removingAHostAgainWhileHostsJsonIsLockedIsTheSameRemoval() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux])
+        for _ in 0..<2 {
+            let lock = try HostsLock(folder: h.folder)
+            var asked = 0
+            let removals = (0..<2).map { _ in
+                Task {
+                    asked += 1
+                    try await h.fleet.removeHost("devbox")
+                }
+            }
+            try await waitUntil("both removals are asked for") { asked == 2 }
+            lock.release()
+            for removal in removals {
+                await #expect(throws: Never.self) { try await removal.value }
+            }
+            #expect(try h.registry.load().isEmpty && h.fleet.hosts == [.local])
+            try await h.fleet.addHost(HostEntry(name: "devbox", sshTarget: "me@devbox"))
+        }
+        await h.cleanUp()
+    }
+
     // -----------------------------------------------------------------------------------------
     // fleet-reports-unreachable-host-without-failing-local-host
     // -----------------------------------------------------------------------------------------
