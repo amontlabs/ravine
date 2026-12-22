@@ -695,7 +695,14 @@ pub const Table = struct {
         if (t.log_fd < 0) return;
         var buf: [line_max]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
-        if (!writeAll(t.log_fd, line) or !flush(t.log_fd)) return error.LogFailed;
+        const size = c.lseek(t.log_fd, 0, c.SEEK.END);
+        if (!writeAll(t.log_fd, line)) {
+            // A full disk may take part of the line. That part goes, so that the next line written
+            // is not joined to it: a joined line cannot be read, and the log with it.
+            if (size >= 0) _ = c.ftruncate(t.log_fd, size);
+            return error.LogFailed;
+        }
+        if (!flush(t.log_fd)) return error.LogFailed;
         t.log_bytes += line.len;
     }
 

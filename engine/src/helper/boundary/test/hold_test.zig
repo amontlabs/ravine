@@ -892,6 +892,40 @@ test "a log whose last line a crash cut is mended, and the helper starts again a
     try testing.expectEqual(@as(usize, 2), t.counts().late);
 }
 
+test "a line the disk took only in part is taken back, so the next ones are read again after a restart" {
+    var dir: TmpDir = .{};
+    try dir.make("full");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const c = std.c;
+    const refused = request("refused.example", "x");
+    const kept = request("kept.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        // A disk with room for ten more bytes: the limit on a file's size cuts a write as a full
+        // disk does, and signals it.
+        var act: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+        var old_act: c.Sigaction = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.sigaction(.XFSZ, &act, &old_act));
+        defer _ = c.sigaction(.XFSZ, &old_act, null);
+        var limit: c.rlimit = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.getrlimit(.FSIZE, &limit));
+        {
+            const ten: c.rlimit = .{ .cur = 10, .max = limit.max };
+            try testing.expectEqual(@as(c_int, 0), c.setrlimit(.FSIZE, &ten));
+            defer _ = c.setrlimit(.FSIZE, &limit);
+            try testing.expectError(error.LogFailed, t.answer(.{ .key = refused.key, .gen = 1, .answer = .once, .version = 1 }));
+        }
+        _ = try t.answer(.{ .key = kept.key, .gen = 1, .answer = .once, .version = 1 });
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.findLate(kept.key, 1) != null);
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+}
+
 test "an Allow & add with no request held spends its yes only when the rules in force allow the host" {
     var rules: Rules = .{};
     defer rules.deinit();
