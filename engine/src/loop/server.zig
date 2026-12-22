@@ -1071,7 +1071,7 @@ pub const Engine = struct {
             }
             break :n total;
         };
-        try self.rt.callStaged(self.opts.origin, msg.header, msg.body, n, CallSink{ .engine = self, .c = c, .msg = msg });
+        try self.handToCore(c, msg, n, CallSink{ .engine = self, .c = c, .msg = msg });
     }
 
     fn extensionRemove(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, id: *const api.ExtensionId) RunError!void {
@@ -1089,7 +1089,7 @@ pub const Engine = struct {
                 return self.callRefused(c, msg, .unknown_extension);
             }
         }
-        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
+        try self.handToCore(c, msg, 0, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
     }
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
@@ -1291,7 +1291,18 @@ pub const Engine = struct {
             return self.callRefused(c, msg, .version_unsupported);
         }
         if (is_request and try self.extensionCall(c, msg)) return;
-        try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
+        try self.handToCore(c, msg, 0, CallSink{ .engine = self, .c = c, .msg = msg });
+    }
+
+    /// Hands a call to the runtime, with how many parts were staged for it. A call there was no
+    /// memory to check closes its connection, as a read there was none to answer does, and one a
+    /// record that does not read keeps from being checked is refused as a read of it is.
+    fn handToCore(self: *Engine, c: *Conn, msg: *const socket.Message, staged: u16, sink: anytype) RunError!void {
+        self.rt.callStaged(self.opts.origin, msg.header, msg.body, staged, sink) catch |err| switch (err) {
+            error.CallNotTaken => self.closeOutOfMemory(c),
+            error.RecordUnreadable => self.callRefused(c, msg, .log_damaged),
+            error.WriteFailed, error.CountersExhausted, error.OutOfMemory, error.Crashed, error.DataDirectoryGone, error.ReadFailed => |e| return e,
+        };
     }
 
     /// Whether a raw encoded `api.Request` body names a v9-only mutation (`ports.grant`,

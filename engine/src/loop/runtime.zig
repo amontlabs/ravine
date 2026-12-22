@@ -103,6 +103,12 @@ pub const OpenError = store_mod.OpenError || recorder.OpenError || error{ OutOfM
 /// not be read (`DataDir.checkInPlace`).
 pub const InputError = error{ WriteFailed, CountersExhausted, OutOfMemory, Crashed, DataDirectoryGone, ReadFailed };
 
+/// Why a call is not answered: the input it became failed on its way to disk, which stops the
+/// engine, or it could not be checked, for want of memory (`CallNotTaken`) or of a record that
+/// reads (`RecordUnreadable`). Nothing of it was then taken, and the engine goes on: whoever hands
+/// calls in answers the caller.
+pub const CallError = InputError || error{ CallNotTaken, RecordUnreadable };
+
 /// The secret a reply says was added.
 fn addedBy(reply: api.Reply) ?api.SecretId {
     return switch (reply) {
@@ -414,14 +420,14 @@ pub const Runtime = struct {
 
     /// A register or a request, as it came on a socket of `origin`: a request's secret value is
     /// taken out, the call sealed, validated and guarded, then applied.
-    pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) InputError!void {
+    pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) CallError!void {
         return rt.callStaged(origin, header, body, 0, sink);
     }
 
     /// `call`, for an extension's install or enable whose `staged` parts the engine staged just
     /// before it (`stage`): the count is sealed into the call, so the core takes the change only
     /// with exactly those parts.
-    pub fn callStaged(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, staged: u16, sink: anytype) InputError!void {
+    pub fn callStaged(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, staged: u16, sink: anytype) CallError!void {
         var frame: input.Frame = .{ .origin = origin, .header = header, .sealed = "" };
         // A secret's value is taken out of `secrets.add` before the core sees the call. It
         // points into `body`, which its owner wipes after the call.
@@ -451,8 +457,8 @@ pub const Runtime = struct {
         if (secret_value) |value| {
             if (inputs.isFreshRequest(rt.store.state, &in)) {
                 const present = rt.recording.holdsValue(value) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ReadFailed => return error.ReadFailed,
+                    error.OutOfMemory => return error.CallNotTaken,
+                    error.ReadFailed => return error.RecordUnreadable,
                     error.Damaged, error.NameTooLong => return rt.refuse(.log_damaged, sink),
                     error.VersionUnsupported => return rt.refuse(.version_unsupported, sink),
                 };
@@ -460,7 +466,9 @@ pub const Runtime = struct {
             }
             // Room in the vault for the value, before the call can be durable; given back
             // once the call is done if the value did not take it.
-            try rt.vault.reserve();
+            rt.vault.reserve() catch |err| switch (err) {
+                error.OutOfMemory => return error.CallNotTaken,
+            };
         }
         // The item of the secret the call would add, before its slot is flushed (`KcFirst`):
         // the core numbers it with the state's next secret number.
@@ -1065,6 +1073,33 @@ test "lines written once memory came back are at the time of their input, and du
     var needle_buf: [64]u8 = undefined;
     const needle = try std.fmt.bufPrint(&needle_buf, "\"time\":\"{s}\"", .{io.json.rfc3339(&time_buf, forked_at)});
     try testing.expect(try countLines(&c, second, needle) > 0);
+}
+
+test "a secret's value that cannot be looked for in the record refuses its call, and the engine goes on" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c: Caller = undefined;
+    try c.openWith(failing.allocator());
+    defer c.close();
+    _ = try setupMain(&c);
+    const add = try addSecret("tok", &.{"api.example.com"}, "looked-for-31");
+    // A record that cannot be read now.
+    c.sim.fault = .{ .at = c.sim.op_calls.get(.pread) + 1, .op = .pread, .effect = .fail };
+    try testing.expectError(error.RecordUnreadable, c.send(add));
+    try testing.expect(c.sim.struck);
+    // No memory to read it with, at each allocation the search makes.
+    var allocations: usize = 0;
+    while (true) : (allocations += 1) {
+        failing.fail_index = failing.alloc_index + allocations;
+        const answer = c.send(add) catch |err| {
+            try testing.expectEqual(error.CallNotTaken, err);
+            continue;
+        };
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(answer == .reply);
+        break;
+    }
+    try testing.expect(allocations > 0);
+    try testing.expectEqual(@as(usize, 1), c.rt.state().secrets.constSlice().len);
 }
 
 test "a checkpoint's line names, for each count of its computer's sources, the last line before its moment" {
