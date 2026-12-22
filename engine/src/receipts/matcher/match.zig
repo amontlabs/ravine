@@ -376,13 +376,42 @@ pub const KeptFact = struct {
     body: union(enum) {
         file: HeldFile,
         connection: types.Connection,
-        /// Facts there was no room for: the disk source's, or the boundary's.
-        left_out: struct { disk: bool },
+        /// Facts there was no room for.
+        left_out: Row,
     },
 };
 
-/// Lines of facts there was no room for, until their commit is applied. `disk` says whose.
-const Skip = struct { line: u64, lines: u32, disk: bool, closed: bool };
+/// Facts there was no room for, the disk source's or the boundary's: which places from the first on
+/// have a line of one. A line the record dropped has none.
+const Row = struct {
+    disk: bool,
+    /// Every place from the first on, with no room left for another row.
+    whole: bool = false,
+    kept: [words]u64 = @splat(0),
+
+    const words = 14;
+    const places = 64 * words;
+
+    /// How far past the first place the line `nth` of the row is.
+    fn offset(self: *const Row, nth: u32) u64 {
+        if (self.whole) return nth;
+        var left = nth;
+        for (self.kept, 0..) |word, i| {
+            const n = @popCount(word);
+            if (left >= n) {
+                left -= n;
+                continue;
+            }
+            var w = word;
+            for (0..left) |_| w &= w - 1;
+            return i * 64 + @ctz(w);
+        }
+        return 0;
+    }
+};
+
+/// A row, until its commit is applied.
+const Skip = struct { line: u64, lines: u32, closed: bool, row: Row };
 
 /// What of a count the matcher let go of for want of room, that a fact to come could have been
 /// matched with, or the disk source of its own.
@@ -582,6 +611,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fact_tails: [fact_buckets]u32,
         skips: [size.skips]Skip,
         skip_len: u32,
+        /// Data written in place was left out, with no line in the record: the next commit misses it.
+        skipped_loose: bool,
         /// The line of the last fact kept, of the boundary's lines and of the disk's.
         last_line: [2]u64,
 
@@ -618,7 +649,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// a table takes memory only as far as it was ever filled.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 49);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 50);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -646,6 +677,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.fact_heads, nil);
             @memset(&self.fact_tails, nil);
             self.skip_len = 0;
+            self.skipped_loose = false;
             self.last_line = @splat(0);
             self.commit_len = 0;
             self.mark_len = 0;
@@ -1056,28 +1088,41 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // The end of the table is kept for the rows of facts left out.
             if (self.fact_len + self.pending >= size.facts - size.skips) return self.leaveOut(c, line, tid, true);
             self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .body = .{ .file = .of(f) } };
-            self.last_line[1] = line;
+            if (line > 0) self.last_line[1] = line;
             self.pending += 1;
         }
 
-        /// Notes the line of a fact there is no room for. It joins the last row of the same lines
-        /// while no fact was kept between them: a line between is then a gap's. A new row starts
-        /// only once there was room again, and by then the rows before it have joined the facts.
+        /// Notes the line of a fact there is no room for. It joins the last row of the same source
+        /// while no fact was kept between them.
         fn leaveOut(self: *Self, c: Count, line: u64, tid: Tid, disk: bool) void {
             if (tid > 0) self.leftOut(c, tid);
+            if (line == 0) {
+                // No line of it is there to hold an opinion against.
+                if (disk and tid == 0) self.skipped_loose = true;
+                return;
+            }
             var i = self.skip_len;
             while (i > 0) {
                 i -= 1;
                 const s = &self.skips[i];
-                if (s.disk != disk) continue;
-                const follows = line >= s.line +| s.lines and line - s.line < std.math.maxInt(u32);
-                if (!follows or (self.last_line[@intFromBool(disk)] > s.line and self.skip_len < size.skips)) break;
-                s.lines = @intCast(line - s.line + 1);
+                if (s.row.disk != disk) continue;
+                const far = line -| s.line;
+                const room = self.skip_len < size.skips;
+                if (far == 0 or far >= std.math.maxInt(u32) or (self.last_line[@intFromBool(disk)] > s.line and room)) break;
+                if (!s.row.whole and far < Row.places) {
+                    s.row.kept[@intCast(far / 64)] |= @as(u64, 1) << @intCast(far % 64);
+                    s.lines += 1;
+                } else {
+                    if (room) break;
+                    s.row.whole = true;
+                    s.lines = @intCast(far + 1);
+                }
                 s.closed = !disk;
                 return;
             }
             const at = @min(self.skip_len, size.skips - 1);
-            self.skips[at] = .{ .line = line, .lines = 1, .disk = disk, .closed = !disk };
+            self.skips[at] = .{ .line = line, .lines = 1, .closed = !disk, .row = .{ .disk = disk } };
+            self.skips[at].row.kept[0] = 1;
             self.skip_len = at + 1;
         }
 
@@ -1090,6 +1135,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (f.commit == 0) f.commit = tid;
             }
             self.pending_closed = self.pending;
+            if (self.skipped_loose) self.leftOut(c, tid);
+            self.skipped_loose = false;
             for (self.skips[0..self.skip_len]) |*s| {
                 if (s.closed) continue;
                 s.closed = true;
@@ -1168,7 +1215,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     kept += 1;
                     continue;
                 }
-                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.lines, .count = self.current, .body = .{ .left_out = .{ .disk = s.disk } } };
+                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.lines, .count = self.current, .body = .{ .left_out = s.row } };
                 self.join(0);
             }
             self.skip_len = kept;
@@ -1268,7 +1315,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return;
             }
             self.facts[self.fact_len] = .{ .line = line, .count = c, .body = .{ .connection = conn } };
-            self.last_line[0] = line;
+            if (line > 0) self.last_line[0] = line;
             self.join(mark_n);
             // The device's reports of its packets are matched as soon as the boundary saw it.
             var it = self.chain(connectionBucket(report_buckets, conn.proto, conn.flow.dst, conn.flow.dport, switch (conn.proto) {
@@ -2307,10 +2354,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn next(self: *const Self, at: *Cursor) ?Said {
             if (at.fact < self.decided) {
                 const f = &self.facts[at.fact];
-                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line +| at.line, .disk = switch (f.body) {
+                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line +| switch (f.body) {
+                    .file, .connection => at.line,
+                    .left_out => |*l| l.offset(at.line),
+                }, .disk = switch (f.body) {
                     .file => true,
                     .connection => false,
-                    .left_out => |l| l.disk,
+                    .left_out => |*l| l.disk,
                 }, .opinion = f.opinion.? } };
                 at.line += 1;
                 if (at.line == f.lines) {

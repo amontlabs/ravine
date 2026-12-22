@@ -1428,6 +1428,40 @@ test "a transaction of more facts than the table holds: each has its line's opin
     try w.expect(sure, .{ .matched = run_a });
 }
 
+test "of the facts left out, those whose line the record kept are said, and no other line is" {
+    var w = try W.init();
+    defer w.deinit();
+    // One line of three was dropped, and once a hundred thousand in a row.
+    const many = types.limits.facts + 5000;
+    var line: u64 = 0;
+    for (0..many) |i| {
+        line += if (i == many - 1000) 100_000 else 1;
+        const f: FileFact = .{ .op = .change, .file = .{ .dev = root_dev, .ino = 100 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 };
+        try w.m.fact(0, 5, if (line % 3 == 0) 0 else line, &f);
+    }
+    try w.m.applied(0, 5);
+    try w.m.flush(0, w.n, null, 5);
+    try w.m.delivered(0, 5);
+    _ = try w.m.decide();
+    var at = w.m.untaken();
+    var want: u64 = 0;
+    var said: u32 = 0;
+    while (w.m.next(&at)) |s| switch (s) {
+        .fact => |f| {
+            if (f.line == 0) continue;
+            want += 1;
+            if (want == many - 1000 + 1) want += 100_000 - 1;
+            if (want % 3 == 0) want += 1;
+            try testing.expectEqual(want, f.line);
+            try testing.expectEqual(FactOpinion{ .unattributed = .gap }, f.opinion);
+            said += 1;
+        },
+        .report => {},
+    };
+    try testing.expectEqual(line - @intFromBool(line % 3 == 0), want);
+    try testing.expect(said > many / 3 * 2 - 2 and said <= many / 3 * 2 + 2);
+}
+
 test "a write report reaches back one transaction only for a change of time or size, never for data" {
     var w = try W.init();
     defer w.deinit();

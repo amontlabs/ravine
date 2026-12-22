@@ -173,6 +173,8 @@ pub const Numbered = struct {
     /// The lines of the counts lost before this one: a line's place in all this source gave is that
     /// and its number, and stays its own when the number changes.
     before: u64 = 0,
+    /// The place of the last line kept: one dropped takes a place too, and none is written there.
+    kept_place: u64 = 0,
     /// The last count whose end was sent.
     end_of: ?u64 = null,
     /// A hello is owed: the link is new, or the recorder no longer holds the count.
@@ -253,6 +255,7 @@ pub const Numbered = struct {
         @memcpy(dst[1 + kind.len ..], fields);
         self.entries[(self.head + self.len) % self.entries.len] = .{ .n = n, .off = off, .len = @intCast(len), .class = class };
         self.len += 1;
+        self.kept_place = self.before + n;
         self.byte_hi = off + len;
         switch (class) {
             .ordinary => {
@@ -312,6 +315,11 @@ pub const Numbered = struct {
     /// The place of the line that gets the next number.
     fn nextPlace(self: *const Numbered) u64 {
         return self.before + self.next_n;
+    }
+
+    /// `place` when a line was kept there last, else 0, which is no line's: the line was dropped.
+    fn keptAt(self: *const Numbered, place: u64) u64 {
+        return if (self.kept_place == place) place else 0;
     }
 
     /// What the record calls the line at `place` now: its number, and the count that number is of,
@@ -648,7 +656,7 @@ pub const Link = struct {
         } else {
             const line_n = l.streams[indexOf(.boundary)].nextPlace();
             l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, m.class);
-            if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = line_n };
+            if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = l.streams[indexOf(.boundary)].keptAt(line_n) };
         }
         return true;
     }
@@ -677,7 +685,7 @@ pub const Link = struct {
                 .fact => |f| {
                     const fields = fileChange(l.fields_buf, f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
                         s.skip(1);
-                        break :blk n;
+                        break :blk 0;
                     };
                     s.put("file_change", fields);
                 },
@@ -687,7 +695,7 @@ pub const Link = struct {
                     else => {
                         const fields = diskGap(l.fields_buf, g) orelse {
                             s.skip(1);
-                            break :blk n;
+                            break :blk 0;
                         };
                         s.putAs("disk_gap", fields, .kept);
                     },
@@ -695,7 +703,7 @@ pub const Link = struct {
                 // A commit applied changes no line of its own.
                 .commit => return n,
             }
-            break :blk n;
+            break :blk s.keptAt(n);
         };
         l.notify();
         return line;
@@ -718,16 +726,18 @@ pub const Link = struct {
         return .{ .ctx = l, .record = onKernelRecord };
     }
 
-    /// Where the lines of the kernel's reports stand: the place the next one takes.
+    /// Where the lines of the kernel's reports stand.
     pub fn kernelLines(l: *Link) ring_matcher.LinesAt {
-        return .{ .ctx = l, .next = nextKernelPlace };
+        return .{ .ctx = l, .last = lastKernelPlace };
     }
 
-    fn nextKernelPlace(ctx: *anyopaque) u64 {
+    fn lastKernelPlace(ctx: *anyopaque) ring_matcher.LinesAt.Last {
         const l: *Link = @ptrCast(@alignCast(ctx));
         l.mutex.lock();
         defer l.mutex.unlock();
-        return l.streams[indexOf(.kernel_ring)].nextPlace();
+        const s = &l.streams[indexOf(.kernel_ring)];
+        const place = s.nextPlace() - 1;
+        return .{ .place = place, .kept = s.keptAt(place) };
     }
 
     fn onKernelRecord(ctx: *anyopaque, r: *const ring_drain.Record) void {
@@ -1591,19 +1601,32 @@ pub const Opinions = struct {
         while (true) {
             var past = at;
             const said = m.next(&past);
+            // A line the record dropped is a gap there, and there is none to hold an opinion against:
+            // so what is written here is bounded by what bounds the record.
+            if (said) |s| if (link != null and lineOf(s) == 0) {
+                at = past;
+                continue;
+            };
             if (said) |s| if (o.line(buf[len..], s, link)) |text| {
                 len += text.len;
                 at = past;
                 continue;
             };
-            if (len == 0 or !appendLine(o.fd, buf[0..len])) break;
+            if (len > 0 and !appendLine(o.fd, buf[0..len])) break;
             m.took(at);
+            if (said == null or len == 0) break;
             len = 0;
-            if (said == null) break;
         }
         // Refused only for a count the matcher never opened, which none of its own is.
         m.letGo() catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {},
+        };
+    }
+
+    fn lineOf(said: matcher_mod.Said) u64 {
+        return switch (said) {
+            .fact => |f| f.line,
+            .report => |r| r.line,
         };
     }
 
@@ -2463,6 +2486,78 @@ test "opinions of a session longer than the matcher's tables are all written, on
     try testing.expectEqual(@as(u64, steps), facts);
     try testing.expectEqual(@as(u64, 1 + 2 * steps), reports);
     try testing.expect(m.report_live < 1000);
+}
+
+/// What a flood of `connect` reports leaves in the opinions beside what the record took of them.
+const Flood = struct { lines: u64, line_bytes: u64, opinions: u64, bytes: u64 };
+
+/// `n` reports of `connect`, with an engine that takes `takes` lines for each thousand of them.
+fn flood(n: u64, takes: usize) !Flood {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{});
+    defer l.destroy();
+    const m = try testing.allocator.create(matcher_mod.Matcher);
+    defer testing.allocator.destroy(m);
+    try m.init(1, 0);
+    var op = try Opinions.open(td.path(), 77);
+    defer op.close();
+    const tap = l.kernelTap();
+    const at = l.kernelLines();
+    const s = &l.streams[indexOf(.kernel_ring)];
+    var out: Flood = .{ .lines = 0, .line_bytes = 0, .opinions = 0, .bytes = 0 };
+    const rec: ring_drain.Record = .{
+        .ring = .file,
+        .seq = 1,
+        .kind = .connect,
+        .flags = 0,
+        .gap_before = 0,
+        .gap_more = false,
+        .generation = 1,
+        .stale = false,
+        .ts = 1,
+        .pser = 10,
+        .pid = 10,
+        .ino = 0x01010101,
+        .gen = 443 << 16,
+        .tid = 0,
+        .dev = 0,
+        .aux32 = 6,
+        .aux = 0,
+        .text = "",
+        .text_whole = true,
+        .passed_over_before = 0,
+    };
+    for (0..n) |i| {
+        const bytes = s.byte_hi;
+        tap.record(tap.ctx, &rec);
+        const place = at.last(at.ctx).kept;
+        out.line_bytes += s.byte_hi - bytes;
+        try m.report(.{ .count = 0, .n = i, .pser = 10, .line = place, .body = .{ .connect = .{ .proto = .tcp, .flow = .{ .dst = 1, .dport = 443 } } } });
+        if (i % 1000 != 999) continue;
+        try m.drained(0, i + 1);
+        _ = try m.decide();
+        op.catchUp(m, l);
+        if (takes > 0 and s.len > 0) s.forget(s.at(@min(takes, s.len) - 1).n);
+    }
+    out.lines = s.numbered - s.dropped;
+    var buf: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&buf, "{s}/opinions.jsonl", .{td.path()}), 1 << 30);
+    defer testing.allocator.free(text);
+    out.bytes = text.len;
+    out.opinions = std.mem.countScalar(u8, text, '\n');
+    return out;
+}
+
+test "the opinions grow no faster than the record: only a line the record took has one" {
+    const reports = 2_000_000;
+    for ([_]usize{ 0, 100 }) |takes| {
+        const f = try flood(reports, takes);
+        // The ring full, and what an engine that reads slowly made room for.
+        try testing.expect(f.lines >= 3000 and f.lines < 4096 + reports / 1000 * takes);
+        try testing.expectEqual(f.lines, f.opinions);
+        try testing.expect(f.bytes < 2 * f.line_bytes);
+    }
 }
 
 test "a line of the opinions cut short, as by a Mac that lost power, is taken off before the next is written" {

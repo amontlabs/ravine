@@ -43,8 +43,9 @@ pub const limits = struct {
     pub const files = 16384;
     /// Raw writes no commit has touched the blocks of yet.
     pub const raws = 512;
-    /// Rows of facts there was no room for, kept until they can be said.
-    pub const skips = 8;
+    /// Rows of facts there was no room for, kept until they can be said: the places of the lines of
+    /// all that a transaction of 1,024 journal blocks, each full of names, can hold.
+    pub const skips = 400;
     /// Process reports kept to give a restored count its past.
     pub const history = 4096;
     pub const ranges_per_fact = 4;
