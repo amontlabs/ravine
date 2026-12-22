@@ -116,8 +116,10 @@ const Run = struct { from: usize, to: usize, chars: usize };
 const Text = struct {
     from: usize,
     to: usize,
-    /// A header ends at `from`, or starts there.
+    /// A private key's header ends at `from`.
     head: bool,
+    /// A header of another kind starts at `from`: a certificate's, or that of a key for tests.
+    other: bool = false,
     /// An end line starts at `to`.
     tail: bool,
     /// It starts where a page of a database goes on with a long text, with nothing of another field.
@@ -145,7 +147,9 @@ fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, dirty: [
     if (from_header > 0) if (header) |h| wipe(window, h, dirty);
     if (from_end < n) if (end_line) |e| wipe(window, e, dirty);
     const changed = from_header > 0 or from_end < n;
-    return .{ .changed = changed, .cut = changed and !(text.head and text.tail) };
+    // A key for tests, whose lines all go, is no part of one.
+    const whole = text.tail and (text.head or (text.other and from_end == 0));
+    return .{ .changed = changed, .cut = changed and !whole };
 }
 
 /// The runs of a text that may be a key's lines.
@@ -323,7 +327,8 @@ fn endOf(window: []const u8, at: usize, header: usize) struct { text: usize, tai
 }
 
 /// The text that runs up to the end line at `end`, from `from` on; null when it starts with a
-/// private key's header, which was judged with this end line. A page of a database that goes on with
+/// private key's header, which was judged with this end line. A header of another kind says nothing
+/// of the lines behind it: only those that the end line shows are a private key's. A page of a database that goes on with
 /// a long text starts with the number of the next page, whose last bytes may read as text.
 fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
     var text: Text = .{ .from = from, .to = end, .head = false, .tail = true };
@@ -332,14 +337,14 @@ fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
         const n = textAt(window[i..]);
         if (n == 0) {
             text.from = i + 1;
-            text.head = false;
+            text.other = false;
         } else if (window[i] == '-' and isMarker(window[i..])) {
             text.from = i;
-            text.head = std.mem.startsWith(u8, window[i..], begin_marker);
+            text.other = std.mem.startsWith(u8, window[i..], begin_marker);
         }
         i += @max(n, 1);
     }
-    if (text.head) return if (markerEnd(window, text.from, begin_marker) == null) text else null;
+    if (text.other) return if (markerEnd(window, text.from, begin_marker) == null) text else null;
     const page = std.mem.alignBackward(usize, text.from -| 1, page_min);
     if (text.from > page and text.from <= page + page_number and window[page] == 0) {
         text.from = @min(end, page + page_number);

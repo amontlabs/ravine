@@ -522,6 +522,62 @@ test "a whole key of one line goes whatever marks stand on its two sides" {
     }
 }
 
+test "a certificate or a public key that is cut stays when a private key's end line follows" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(12, 64, &bytes);
+    var public: std.Io.Writer.Allocating = .init(gpa);
+    defer public.deinit();
+    for (body) |line| try public.writer.print("{s}\n", .{line});
+    var prose: [12000]u8 = undefined;
+    for (&prose, 0..) |*c, i| {
+        const words = "The rest of the file is not shown here, and what follows is only said of it. ";
+        c.* = words[i % words.len];
+    }
+    for ([_][]const u8{ "CERTIFICATE", "PUBLIC KEY" }) |label| {
+        // A sentence that names the end line, so many bytes further on.
+        for ([_]usize{ 30, 150, 400, 12000 }) |far| for ([_][]const u8{ " it ends with ", " it ends with\n" }) |last| {
+            const text = try std.fmt.allocPrint(gpa, "-----BEGIN {s}-----\n{s}{s}{s}-----END PRIVATE KEY-----\nand no more\n", .{ label, public.written(), prose[0 .. far - last.len], last });
+            defer gpa.free(text);
+            const out = try scrubbed(text);
+            defer gpa.free(out);
+            errdefer std.debug.print("text of a {s}, {d} bytes\n", .{ label, far });
+            try testing.expectEqualStrings(text, out);
+        };
+        // The end of a key that a terminal shows after it: that goes, and nothing else.
+        var t: Text = .{};
+        defer t.deinit();
+        try t.put("$ head -12 fullchain.pem\n-----BEGIN {s}-----\n{s}$ tail -4 privkey.pem\n", .{ label, public.written() });
+        for ([_][]const u8{ body[3], body[7], body[5][0..24], "-----END PRIVATE KEY-----" }) |line| {
+            try t.putKey(line);
+            try t.put("\n", .{});
+        }
+        const out = try scrubbed(t.has.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("text of a terminal, {s}\n", .{label});
+        try testing.expectEqualStrings(t.want.written(), out);
+    }
+}
+
+test "a key for tests goes whole when a private key's end line ends it" {
+    var bytes: [64][64]u8 = undefined;
+    for ([_][2]usize{ .{ 1, 64 }, .{ 3, 36 }, .{ 26, 24 } }) |size| for ([_][]const u8{ "\n", "\\n", "\r\n" }) |end| {
+        const body = makeBody(size[0], size[1], &bytes);
+        var t: Text = .{};
+        defer t.deinit();
+        try t.put("var key = `-----BEGIN RSA TESTING KEY-----{s}", .{end});
+        for (body) |line| {
+            try t.putKey(line);
+            try t.put("{s}", .{end});
+        }
+        try t.putKey("-----END RSA PRIVATE KEY-----");
+        try t.put("`\n", .{});
+        const out = try scrubbed(t.has.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("text of {d} lines, line end {any}\n", .{ size[0], end });
+        try testing.expectEqualStrings(t.want.written(), out);
+    };
+}
+
 test "base64 near a text that only names a key's lines stays" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(40, 40, &bytes);
