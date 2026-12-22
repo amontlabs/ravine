@@ -1062,9 +1062,10 @@ pub const Scope = struct {
     }
 
     /// `verify` of the scope's files, which must also end at the line this writer last wrote:
-    /// lines taken away whole, with the `head` file, still show against it.
+    /// lines taken away whole, with the `head` file, still show against it. Lines written since
+    /// the last commit are past the one `head` names, and the scope is whole with them.
     pub fn verify(self: *const Scope) ReadError!Report {
-        var report = try verifyWithSys(self.gpa, self.ops, self.dirZ(), self.computer);
+        var report = try verifyFiles(self.gpa, self.ops, self.dirZ(), self.computer, if (self.dirty) self.head() else null);
         switch (report.outcome) {
             .intact => {},
             .damaged, .version_unsupported, .torn_tail => return report,
@@ -1411,6 +1412,12 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
 
 /// `verify`, on the machine `ops`.
 pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64) ReadError!Report {
+    return verifyFiles(gpa, ops, dir, computer, null);
+}
+
+/// `verifyWithSys`, for a writer whose last line is `uncommitted` and not yet named by the `head`
+/// file: the line the file names is then one of the chain that ends at `uncommitted`.
+fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, uncommitted: ?Head) ReadError!Report {
     var report: Report = .{ .outcome = .intact, .segments = 0, .lines = 0, .head = null, .bad_segment = null, .bad_offset = null };
     const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1443,6 +1450,8 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
             return r.*;
         }
     }.at;
+    // Whether the line the head names was read, as it names it.
+    var named = false;
     for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
@@ -1467,6 +1476,9 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
                     };
                     report.lines += 1;
                     report.head = .{ .seq = line.at.seq, .hash = line.at.hash, .segment = n };
+                    if (head_file) |hf| if (matchesHead(report.head, hf)) {
+                        named = true;
+                    };
                 },
                 .end => break,
                 .torn => |at| {
@@ -1482,7 +1494,8 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
     // The last line is the one the head names, in the segment it names: lines cut from the
     // end, lines added past it, or another chain in their place all show against it.
     if (head_file) |hf| {
-        if (!matchesHead(report.head, hf)) return fail(&report, .damaged, @intCast(segments.len), 0);
+        const whole = if (uncommitted) |last| named and matchesHead(report.head, last) else matchesHead(report.head, hf);
+        if (!whole) return fail(&report, .damaged, @intCast(segments.len), 0);
     }
     return report;
 }
@@ -1974,6 +1987,51 @@ const Texted = struct {
         try jw.write(self.text);
     }
 };
+
+test "lines written and not yet committed leave a scope whole to its writer, and a line taken from under them does not" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    // Before the first commit, and after one, with the lines past it in one segment or more.
+    scope.segment_size_max = 900;
+    var n: u64 = 0;
+    for ([_]u64{ 1, 1, 9 }) |count| {
+        for (0..count) |_| {
+            n += 1;
+            try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+        }
+        const report = try scope.verify();
+        try testing.expectEqual(Outcome.intact, report.outcome);
+        try testing.expectEqual(n, report.lines);
+        try scope.commit();
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    }
+    try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n + 1 });
+
+    // A head that names a line of another chain, one past the last, or none that reads.
+    const head_text = try testing.allocator.dupe(u8, sim.contents("/rec/c1/head").?);
+    defer testing.allocator.free(head_text);
+    const hash_at = std.mem.indexOf(u8, head_text, "\"hash\":\"").? + "\"hash\":\"".len;
+    const other = try testing.allocator.dupe(u8, head_text);
+    defer testing.allocator.free(other);
+    other[hash_at] = if (other[hash_at] == '0') '1' else '0';
+    sim.writeDurable("/rec/c1/head", other);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    const past = try std.mem.replaceOwned(u8, testing.allocator, head_text, "\"seq\":11", "\"seq\":19");
+    defer testing.allocator.free(past);
+    try testing.expect(!std.mem.eql(u8, past, head_text));
+    sim.writeDurable("/rec/c1/head", past);
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    sim.writeDurable("/rec/c1/head", "{}");
+    try testing.expectEqual(Outcome.damaged, (try scope.verify()).outcome);
+    sim.writeDurable("/rec/c1/head", head_text);
+    try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    // To a reader of the files alone, a line past the head is one the writer never said it wrote.
+    try testing.expectEqual(Outcome.damaged, (try verifyWithSys(testing.allocator, &ops, "/rec/c1", 1)).outcome);
+}
 
 test "a line whose write failed part way leaves nothing of it under the lines written after, in its segment or the next" {
     // The line after the one that failed is shorter, or so long that it begins a segment.

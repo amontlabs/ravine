@@ -6404,6 +6404,27 @@ test "the pages of a diff after its first read none of the record's lines again,
     try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
 }
 
+test "the engine's record verifies whole while the line of who calls waits for an input to follow it" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    // A connection's first call writes who calls; one refused before it is an input, as a call
+    // that holds a secret's value is, has no line after it.
+    const caller: io.peer_auth.Identity = .{};
+    try e.rt.recording.recordCaller(try ops.wallNs(), 1, &caller);
+    try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = null } } }, api.version));
+    try std.testing.expect(e.reply.read.record_verify.ok);
+}
+
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
     var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
