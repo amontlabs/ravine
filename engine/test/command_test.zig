@@ -1112,6 +1112,21 @@ test "extensions list says that imported extensions could not be read, with --js
     try r.stop(gpa);
 }
 
+test "the command names the protocol it speaks, and no other, wherever it names one" {
+    for ([_][]const []const u8{ &.{"--help"}, &.{"--llms"}, &.{"--version"} }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        var rest: []const u8 = ran.out;
+        while (std.mem.indexOf(u8, rest, "protocol ")) |at| {
+            rest = rest[at + "protocol ".len ..];
+            const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+            if (end == 0) continue;
+            try testing.expectEqual(@as(u16, api.version), try std.fmt.parseInt(u16, rest[0..end], 10));
+        }
+    }
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();
