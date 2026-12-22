@@ -646,6 +646,46 @@ const script_head: []const u8 =
     \\    ROUTE=""
     \\    follow "$1"
     \\  }
+    \\  # Removes every file an install puts in a directory of its own from the directory $1, and it when nothing else is in it.
+    \\  take_files() {
+    \\    for file in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux .manifest; do
+    \\      if [ -d "$1/$file" ] && [ ! -L "$1/$file" ]; then continue; fi
+    \\      rm -f "$1/$file" || return 1
+    \\    done
+    \\    rmdir "$1" 2>/dev/null || true
+    \\  }
+    \\  # Whether the directory $1 holds nothing but such files.
+    \\  only_files() {
+    \\    for file in "$1"/* "$1"/.*; do
+    \\      case "${file##*/}" in .|..) continue ;; esac
+    \\      if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
+    \\      case "${file##*/}" in
+    \\        ravine|ravine-engine|ravine-helper|libkrun.so|gvproxy|vmlinux|.manifest) ;;
+    \\        *) return 1 ;;
+    \\      esac
+    \\      if [ ! -f "$file" ] || [ -L "$file" ]; then return 1; fi
+    \\    done
+    \\  }
+    \\  # Whether the directory $1 of the programs' directory is one an install left: named
+    \\  # $2<version>-<process> of a process that is no more, no link, and not on the way to the data.
+    \\  # Leaves the version in LEFT.
+    \\  is_left() {
+    \\    LEFT=${1#"$2"}
+    \\    case "$LEFT" in *-*) ;; *) return 1 ;; esac
+    \\    OF=${LEFT##*-}
+    \\    LEFT=${LEFT%-*}
+    \\    case "$OF" in ''|0*|*[!0-9]*) return 1 ;; esac
+    \\    case "$LEFT" in ''|[.-]*|*..*|*[!0-9A-Za-z._-]*) return 1 ;; esac
+    \\    if [ ! -d "$LIB/$1" ] || [ -L "$LIB/$1" ]; then return 1; fi
+    \\    if on_route "/$1"; then return 1; fi
+    \\    ! kill -0 "$OF" 2>/dev/null
+    \\  }
+    \\  # Removes what installs left under the name $1, when nothing else is in it.
+    \\  clear_left() {
+    \\    for left in "$LIB/$1"*; do
+    \\      if is_left "${left##*/}" "$1" && only_files "$left" && take_files "$left"; then REMOVED_LIB=1; fi
+    \\    done
+    \\  }
     \\  # Whether the way to the data directory goes through $1 of the programs' directory, or ends there.
     \\  on_route() {
     \\    case "$NL$ROUTE" in *"$NL$LIB_REAL$1$NL"*|*"$NL$LIB_REAL$1/"*) return 0 ;; esac
@@ -661,15 +701,17 @@ pub const install_script: []const u8 = script_head ++
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
     \\  mkdir -p "$LIB" || exit 1
-    \\  # The directories of an install end with its process id: one that is no more left them.
-    \\  clear_left() {
-    \\    for left in "$LIB/$1"*; do
-    \\      if [ -d "$left" ] && ! kill -0 "${left##*-}" 2>/dev/null; then rm -rf "$left"; fi
-    \\    done
-    \\  }
+    \\  DATA_DIR="${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
+    \\  look "$DATA_DIR"
+    \\  # An install that was cut between its two renames left the version it was to replace under
+    \\  # another name.
+    \\  for left in "$LIB"/.old-*; do
+    \\    if is_left "${left##*/}" .old- && [ -f "$left/ravine-engine" ] && [ ! -e "$LIB/$LEFT" ] && [ ! -L "$LIB/$LEFT" ]; then
+    \\      mv "$left" "$LIB/$LEFT" || exit 1
+    \\    fi
+    \\  done
     \\  clear_left .staging-
     \\  STAGE="$LIB/.staging-$VER-$$"
-    \\  rm -rf "$STAGE"
     \\  mkdir -m 0700 "$STAGE" || exit 1
     \\  cleanup_stage() {
     \\    rm -rf "$STAGE"
@@ -698,7 +740,7 @@ pub const install_script: []const u8 = script_head ++
     \\  check_bin_target
     \\  # The directory of this version is replaced whole: no data may be in it, nor a link to it.
     \\  check_data() {
-    \\    look "${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
+    \\    look "$DATA_DIR"
     \\    if on_route "/$VER"; then
     \\      stop "the data directory is inside the directory of the programs, or reached through it, and an install replaces that"
     \\    fi
@@ -760,13 +802,21 @@ pub const install_script: []const u8 = script_head ++
     \\  chmod 0755 "$STAGE/ravine" "$STAGE/ravine-engine" "$STAGE/ravine-helper" "$STAGE/gvproxy" || { cleanup_stage; exit 1; }
     \\  chmod 0644 "$STAGE/libkrun.so" "$STAGE/vmlinux" || { cleanup_stage; exit 1; }
     \\  chmod 0755 "$STAGE" || { cleanup_stage; exit 1; }
+    \\  step
+    \\  # One install at a time from here: one that nobody waits for any more may still be at it. The
+    \\  # lock goes with this process.
+    \\  if command -v flock >/dev/null 2>&1; then
+    \\    exec 9<"$LIB"
+    \\    if ! flock -w 240 9; then stop "another install is still finishing on this server"; fi
+    \\    step
+    \\  fi
     \\  check_bin_target
     \\  check_data
     \\  DEST="$LIB/$VER"
     \\  OLD=""
-    \\  if [ -e "$DEST" ]; then
+    \\  if [ -e "$DEST" ] || [ -L "$DEST" ]; then
     \\    OLD="$LIB/.old-$VER-$$"
-    \\    rm -rf "$OLD"
+    \\    if [ -e "$OLD" ] || [ -L "$OLD" ]; then stop "$OLD is in the way"; fi
     \\    mv "$DEST" "$OLD" || { cleanup_stage; exit 1; }
     \\  fi
     \\  if ! mv "$STAGE" "$DEST"; then
@@ -774,8 +824,7 @@ pub const install_script: []const u8 = script_head ++
     \\    cleanup_stage
     \\    exit 1
     \\  fi
-    \\  if [ -n "$OLD" ]; then rm -rf "$OLD"; fi
-    \\  clear_left .old-
+    \\  step
     \\  mkdir -p "$HOME_CLEAN/.local/bin" || exit 1
     \\  if [ -d "$BIN" ] && [ ! -L "$BIN" ]; then
     \\    printf 'RAVINE_ERR file_in_way\n'
@@ -790,10 +839,8 @@ pub const install_script: []const u8 = script_head ++
     \\  mkdir -p "$UNIT_DIR" || exit 1
     \\  UNIT_TMP="$UNIT_DIR/.ravine-engine.service.tmp.$$"
     \\  if [ -n "$DATA_ARG" ]; then
-    \\    DATA_DIR="$DATA_ARG"
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$VER/ravine-engine --driver helper --systemd-scope --data $DATA_ARG --helper %h/.local/lib/ravine/$VER/ravine-helper --libkrun %h/.local/lib/ravine/$VER/libkrun.so --gvproxy %h/.local/lib/ravine/$VER/gvproxy --kernel %h/.local/lib/ravine/$VER/vmlinux --base-disk $DATA_ARG/base/disk.raw"
     \\  else
-    \\    DATA_DIR="$HOME_CLEAN/.local/share/ravine"
     \\    EXEC_LINE="ExecStart=%h/.local/lib/ravine/$VER/ravine-engine --driver helper --systemd-scope --helper %h/.local/lib/ravine/$VER/ravine-helper --libkrun %h/.local/lib/ravine/$VER/libkrun.so --gvproxy %h/.local/lib/ravine/$VER/gvproxy --kernel %h/.local/lib/ravine/$VER/vmlinux --base-disk %h/.local/share/ravine/base/disk.raw"
     \\  fi
     \\  printf '[Unit]\nDescription=Ravine engine\n\n[Service]\nType=exec\n%s\nKillMode=process\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=5\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n' "$EXEC_LINE" > "$UNIT_TMP" || { rm -f "$UNIT_TMP"; exit 1; }
@@ -804,6 +851,9 @@ pub const install_script: []const u8 = script_head ++
     \\    printf 'RAVINE_SERVICE_FAILED\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\    exit 1
     \\  fi
+    \\  # The new version runs: what it replaced goes, and what installs before it kept.
+    \\  if [ -d "$OLD" ] && [ ! -L "$OLD" ] && only_files "$OLD"; then take_files "$OLD" || true; fi
+    \\  clear_left .old-
     \\  printf 'RAVINE_OK\nHOME=%s\nDATA=%s\n' "$HOME_CLEAN" "$DATA_DIR"
     \\  exit 0
     \\}
@@ -847,23 +897,15 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    esac
     \\  fi
     \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ]; then
-    \\    if on_route ""; then
-    \\        # The data is in the programs' directory, or reached through it: only the directories an
-    \\        # install made go, and none on the way.
-    \\        for entry in "$LIB"/* "$LIB"/.staging-* "$LIB"/.old-*; do
-    \\          if [ ! -d "$entry" ] || [ -L "$entry" ]; then continue; fi
-    \\          if on_route "/${entry##*/}"; then continue; fi
-    \\          case "${entry##*/}" in
-    \\            .staging-*|.old-*) ;;
-    \\            *) if [ ! -f "$entry/ravine-engine" ]; then continue; fi ;;
-    \\          esac
-    \\          rm -rf "$entry" || exit 1
-    \\          REMOVED_LIB=1
-    \\        done
-    \\    else
-    \\        rm -rf "$LIB" || exit 1
-    \\        REMOVED_LIB=1
-    \\    fi
+    \\    clear_left .staging-
+    \\    clear_left .old-
+    \\    for entry in "$LIB"/*; do
+    \\      if [ ! -d "$entry" ] || [ -L "$entry" ] || [ ! -f "$entry/ravine-engine" ]; then continue; fi
+    \\      if on_route "/${entry##*/}"; then continue; fi
+    \\      take_files "$entry" || exit 1
+    \\      REMOVED_LIB=1
+    \\    done
+    \\    if ! on_route "" && rmdir "$LIB" 2>/dev/null; then REMOVED_LIB=1; fi
     \\  fi
     \\  printf 'RAVINE_UNINSTALLED\nDATA=%s\nREMOVED_SERVICE=%s\nREMOVED_BIN=%s\nREMOVED_LIB=%s\n' "$DATA_DIR" "$REMOVED_SERVICE" "$REMOVED_BIN" "$REMOVED_LIB"
     \\  exit 0
@@ -1585,14 +1627,19 @@ const Route = struct {
     }
 };
 
-/// Removes the programs' directory `lib`, whose real path is `lib_real`, or, when the way to the
-/// data directory goes through it, only the directories an install made there, and none on the way.
-/// Whether anything was removed.
+/// Every file an install puts in a directory of its own: the bundle's, and while it is under way
+/// their list.
+const install_files = blk: {
+    var names: [payload_files.len + 1][]const u8 = undefined;
+    for (payload_files, names[0..payload_files.len]) |payload, *name| name.* = payload.name;
+    names[payload_files.len] = ".manifest";
+    break :blk names;
+};
+
+/// Removes from the programs' directory `lib`, whose real path is `lib_real`, the files installs put
+/// there, the directories they were in, and `lib` when nothing else is left. A directory on the way
+/// to the data directory is left whole. Whether anything was removed.
 fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u8, route: *const Route) UninstallError!bool {
-    if (!route.passes(lib_real)) {
-        try sys.removeTree(gpa, lib, 32);
-        return true;
-    }
     const found = sys.listDir(gpa, lib) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.NameTooLong => error.NameTooLong,
@@ -1606,14 +1653,54 @@ fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u
         if (try kindAt(entry) != .directory) continue;
         var real_buf: sys.PathBuf = undefined;
         if (route.passes(try sys.pathZ(&real_buf, "{s}/{s}", .{ lib_real, name }))) continue;
-        if (!std.mem.startsWith(u8, name, ".staging-") and !std.mem.startsWith(u8, name, ".old-")) {
+        if (leftBy(name)) |pid| {
+            // What an install left goes whole or not at all.
+            const only_files = sys.filesAmong(entry, &install_files) catch |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => continue,
+            } != null;
+            if (!only_files or !isGone(pid)) continue;
+        } else {
             var program_buf: sys.PathBuf = undefined;
-            if (try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) continue;
+            if (name[0] == '.' or try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) continue;
         }
-        try sys.removeTree(gpa, entry, 32);
+        for (install_files) |file| {
+            var file_buf: sys.PathBuf = undefined;
+            const at = try sys.pathZ(&file_buf, "{s}/{s}", .{ entry, file });
+            if (try kindAt(at) != .directory) try sys.unlink(at);
+        }
+        _ = removedEmpty(entry);
         removed = true;
     }
-    return removed;
+    return (!route.passes(lib_real) and removedEmpty(lib)) or removed;
+}
+
+/// Whether the directory `path` was removed: one that holds anything stays.
+fn removedEmpty(path: [:0]const u8) bool {
+    sys.rmdir(path) catch |err| switch (err) {
+        error.WriteFailed => return false,
+    };
+    return true;
+}
+
+/// The process that left the directory `name`, when it is one an install names
+/// `.staging-<version>-<process>` or `.old-<version>-<process>`.
+fn leftBy(name: []const u8) ?c.pid_t {
+    const rest = for ([_][]const u8{ ".staging-", ".old-" }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) break name[prefix.len..];
+    } else return null;
+    const dash = std.mem.lastIndexOfScalar(u8, rest, '-') orelse return null;
+    const digits = rest[dash + 1 ..];
+    if (!validVersion(rest[0..dash]) or !isDigits(digits) or digits[0] == '0') return null;
+    return std.fmt.parseInt(c.pid_t, digits, 10) catch null;
+}
+
+/// Whether no process of this user is `pid`: none with that number ran an install here.
+fn isGone(pid: c.pid_t) bool {
+    if (c.kill(pid, @fromBackingInt(@intCast(0))) == 0) return false;
+    return switch (c.errno(@as(c_int, -1))) {
+        .SRCH, .PERM => true,
+        else => false,
+    };
 }
 
 /// Whether `path` is the directory `dir` or under it.
@@ -1757,6 +1844,9 @@ const Rig = struct {
             try testdir.writeFile(rig.bundle, payload.name, try std.fmt.bufPrint(&buf, "FAKE_PAYLOAD_OF_{s}_0123456789", .{payload.name}));
         }
         try rig.program("systemctl", "echo \"$*\" >> '{s}/systemctl.log'\n", .{rig.td.path()});
+        // The real one, and its use written down. A Mac has none.
+        const flock = if (sys.is_darwin) "exec /usr/bin/perl -e '" ++ mac_flock ++ "' -- \"$@\"" else "exec /usr/bin/flock \"$@\"";
+        try rig.program("flock", "echo \"$*\" >> '{s}/flock.log'\n{s}\n", .{ rig.td.path(), flock });
         try rig.program("sudo", "touch '{s}/sudo.ran'\nexit 99\n", .{rig.td.path()});
         var body_buf: [512]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ rig.home, rig.bin });
@@ -1767,9 +1857,22 @@ const Rig = struct {
         rig.td.remove();
     }
 
+    /// `flock` of util-linux, as far as the scripts use it.
+    const mac_flock =
+        \\use Fcntl ":flock"; my ($m, $w) = (LOCK_EX, -1);
+        \\while (@ARGV && $ARGV[0] =~ /^-/) {
+        \\  my $o = shift; $m = LOCK_SH if $o eq "-s"; $w = 0 if $o eq "-n"; $w = shift if $o eq "-w";
+        \\}
+        \\my $t = shift; my $f;
+        \\if ($t =~ /^[0-9]+$/) { open($f, "<&=", $t) or exit 66 } else { sysopen($f, $t, O_RDONLY) or exit 66 }
+        \\$SIG{ALRM} = sub { exit 1 }; alarm $w if $w > 0;
+        \\flock($f, $w == 0 ? $m | LOCK_NB : $m) or exit 1; alarm 0;
+        \\exit(@ARGV ? system(@ARGV) >> 8 : 0);
+    ;
+
     /// Puts the script `body` ahead of the system's program `name`.
     fn program(rig: *const Rig, name: []const u8, comptime body: []const u8, args: anytype) !void {
-        var body_buf: [1024]u8 = undefined;
+        var body_buf: [2048]u8 = undefined;
         var path_buf: sys.PathBuf = undefined;
         _ = try remote.writeTestExecutable(rig.bin, name, try std.fmt.bufPrint(&body_buf, "#!/bin/sh\n" ++ body, args), 0o755, &path_buf);
     }
@@ -2348,7 +2451,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         try rig.write(data, "record", "kept");
         try rig.write(data, "computers", "kept too");
         try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
-        try rig.write(lib_path ++ "/.staging-0.2.0-1", "ravine", "part");
+        try rig.write(lib_path ++ "/.staging-0.2.0-99999999", "ravine", "part");
         var buf: sys.PathBuf = undefined;
         const data_dir = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, data });
 
@@ -2370,7 +2473,7 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         try rig.expectFile(try std.fmt.bufPrint(&path_buf, "{s}/record", .{data}), "kept");
         try rig.expectFile(try std.fmt.bufPrint(&path_buf, "{s}/computers", .{data}), "kept too");
         try rig.expectNone(lib_path ++ "/0.1.0");
-        try rig.expectNone(lib_path ++ "/.staging-0.2.0-1");
+        try rig.expectNone(lib_path ++ "/.staging-0.2.0-99999999");
     };
 }
 
@@ -2509,28 +2612,205 @@ test "an uninstall whose service cannot be stopped removes nothing and says it f
     try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
 }
 
-test "what an install cut short left on the server is removed by the next one, and not what a running one uses" {
-    var rig: Rig = undefined;
-    try rig.make();
-    defer rig.remove();
-    // A process that has ended, and this one.
+/// A process that has ended, for the name of what an install left.
+fn goneProcess() proc.Pid {
     const gone = proc.forkChild();
     if (gone == 0) c._exit(0);
     _ = proc.wait(gone);
-    var stage_buf: [96]u8 = undefined;
-    const stage = try std.fmt.bufPrint(&stage_buf, lib_path ++ "/.staging-0.1.0-{d}", .{gone});
-    var old_buf: [96]u8 = undefined;
+    return gone;
+}
+
+test "what an install cut short left is removed by the next one and by an uninstall, and nothing that only looks like it" {
+    const gone = goneProcess();
+    for (0..3) |how| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        const Dir = struct { name: []const u8, pid: ?proc.Pid = null, file: ?[]const u8 = "ravine", goes: bool = false };
+        const dirs = [_]Dir{
+            .{ .name = ".staging-0.1.0-", .pid = gone, .goes = true },
+            .{ .name = ".staging-1.0.0-rc.1-", .pid = gone, .file = null, .goes = true },
+            .{ .name = ".old-0.2.0-", .pid = gone, .file = "vmlinux", .goes = true },
+            // One that runs.
+            .{ .name = ".staging-0.3.0-", .pid = c.getpid() },
+            // A name of no version, or of no process.
+            .{ .name = ".staging-data" },
+            .{ .name = ".old-data" },
+            .{ .name = ".old-0.1.0" },
+            .{ .name = ".staging-0.1.0-12x" },
+            .{ .name = ".staging--", .pid = gone },
+            .{ .name = ".staging-..-", .pid = gone },
+            // What no install puts there.
+            .{ .name = ".staging-data-", .pid = gone, .file = "LAYOUT" },
+        };
+        var names: [dirs.len][64]u8 = undefined;
+        var paths: [dirs.len][]const u8 = undefined;
+        for (dirs, &names, &paths) |dir, *buf, *path| {
+            path.* = if (dir.pid) |pid| try std.fmt.bufPrint(buf, lib_path ++ "/{s}{d}", .{ dir.name, pid }) else try std.fmt.bufPrint(buf, lib_path ++ "/{s}", .{dir.name});
+            try rig.mkdirs(path.*);
+            if (dir.file) |file| try rig.write(path.*, file, "part");
+        }
+        // A link with such a name, to a directory with nothing else in it.
+        try rig.write("elsewhere", "ravine", "part");
+        var link_buf: [64]u8 = undefined;
+        const link = try std.fmt.bufPrint(&link_buf, lib_path ++ "/.old-0.4.0-{d}", .{gone});
+        try rig.link("../../../elsewhere", link);
+
+        if (how == 0) {
+            var res = try rig.install(testing.allocator);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+        } else {
+            var res = if (how == 1) try rig.uninstall(testing.allocator) else try uninstallLocal(testing.allocator, rig.home, null);
+            defer res.deinit(testing.allocator);
+            try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+        }
+        for (dirs, paths) |dir, path| {
+            var buf: sys.PathBuf = undefined;
+            const there = if (sys.stat(try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, path }))) |_| true else |err| switch (err) {
+                error.NotFound => false,
+                else => return err,
+            };
+            testing.expectEqual(!dir.goes, there) catch |err| {
+                std.debug.print("{d}: {s}\n", .{ how, path });
+                return err;
+            };
+        }
+        try rig.expectFile("elsewhere/ravine", "part");
+    }
+}
+
+test "a data directory named as an install names what it leaves is kept" {
+    const gone = goneProcess();
+    for (0..3) |how| for ([_][]const u8{ ".staging-data", ".old-data", ".staging-0.1.0-", ".old-0.1.0-" }) |name| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        var name_buf: [64]u8 = undefined;
+        const at = if (std.mem.endsWith(u8, name, "-")) try std.fmt.bufPrint(&name_buf, lib_path ++ "/{s}{d}", .{ name, gone }) else try std.fmt.bufPrint(&name_buf, lib_path ++ "/{s}", .{name});
+        try rig.mkdirs(at);
+        var buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&buf, "{s}/{s}", .{ rig.home, at });
+        // Empty, as the engine finds it before it first runs; then with a record.
+        for ([_]bool{ false, true }) |used| {
+            if (used) try rig.write(at, "record", "kept");
+            if (how == 0) {
+                var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+                defer res.deinit(testing.allocator);
+                try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            } else {
+                var res = (try uninstallOf(&rig, how == 1, data)).?;
+                res.deinit(testing.allocator);
+            }
+            _ = try sys.stat(data);
+        }
+        try rig.write(at, "record", "kept");
+    };
+}
+
+test "an uninstall leaves what no install put with the programs, whatever the data directory it is given" {
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // An engine's data that the uninstall is not told of.
+        try rig.write(lib_path ++ "/data", "record", "kept");
+        try rig.write(lib_path ++ "/0.2.0/data", "record", "kept too");
+        for (payload_files) |payload| try rig.write(lib_path ++ "/0.2.0", payload.name, "program");
+        try rig.write(lib_path ++ "/0.1.0", "ravine-engine", "old");
+        var res = if (over_ssh) try rig.uninstall(testing.allocator) else try uninstallLocal(testing.allocator, rig.home, null);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.removed_lib);
+        try rig.expectFile(lib_path ++ "/data/record", "kept");
+        try rig.expectFile(lib_path ++ "/0.2.0/data/record", "kept too");
+        for (payload_files) |payload| {
+            var name_buf: [64]u8 = undefined;
+            try rig.expectNone(try std.fmt.bufPrint(&name_buf, lib_path ++ "/0.2.0/{s}", .{payload.name}));
+        }
+        try rig.expectNone(lib_path ++ "/0.1.0");
+    }
+}
+
+test "the version an install moved away and never replaced is put back, and kept until the new one runs" {
+    const gone = goneProcess();
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    var old_buf: [64]u8 = undefined;
     const old = try std.fmt.bufPrint(&old_buf, lib_path ++ "/.old-0.1.0-{d}", .{gone});
-    var live_buf: [96]u8 = undefined;
-    const live = try std.fmt.bufPrint(&live_buf, lib_path ++ "/.staging-0.3.0-{d}", .{c.getpid()});
-    for ([_][]const u8{ stage, old, live }) |dir| try rig.write(dir, "ravine", "part");
-    var res = try rig.install(testing.allocator);
-    defer res.deinit(testing.allocator);
-    try testing.expectEqual(InstallOutcome.ok, res.outcome);
-    try rig.expectNone(stage);
+    for (payload_files) |payload| try rig.write(old, payload.name, "0.1.0");
+    // An install that ends before it puts anything in place.
+    try rig.program("tar", "exit 1\n", .{});
+    var cut = try rig.install(testing.allocator);
+    defer cut.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.failed, cut.outcome);
+    try rig.expectFile(lib_path ++ "/0.1.0/ravine-engine", "0.1.0");
     try rig.expectNone(old);
+    var tar_buf: sys.PathBuf = undefined;
+    try sys.unlink(try sys.pathZ(&tar_buf, "{s}/tar", .{rig.bin}));
+
+    // The same version again, whose service does not start: the one it replaces is still there.
+    var again = try rig.install(testing.allocator);
+    again.deinit(testing.allocator);
+    try testdir.writeFile(rig.bundle, "vmlinux", "newer");
+    try rig.program("systemctl", "for arg in \"$@\"; do if [ \"$arg\" = is-active ]; then exit 3; fi; done\n", .{});
+    var failed = try rig.install(testing.allocator);
+    defer failed.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.service_start_failed, failed.outcome);
+    try rig.expectFile(lib_path ++ "/0.2.0/vmlinux", "newer");
+    var lib_buf: sys.PathBuf = undefined;
+    const kept = try sys.listDir(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path, .{rig.home}));
+    defer sys.freeNames(testing.allocator, kept);
+    const kept_old = for (kept) |name| {
+        if (std.mem.startsWith(u8, name, ".old-0.2.0-")) break name;
+    } else return error.TestUnexpectedResult;
     var file_buf: [128]u8 = undefined;
-    try rig.expectFile(try std.fmt.bufPrint(&file_buf, "{s}/ravine", .{live}), "part");
+    const kept_file = try std.fmt.bufPrint(&file_buf, lib_path ++ "/{s}/vmlinux", .{kept_old});
+    try rig.expectFile(kept_file, "FAKE_PAYLOAD_OF_vmlinux_0123456789");
+    // Once one runs, it goes.
+    try rig.program("systemctl", "", .{});
+    var ran = try rig.install(testing.allocator);
+    defer ran.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, ran.outcome);
+    try rig.expectNone(kept_file[0 .. kept_file.len - "/vmlinux".len]);
+}
+
+test "of two installs that end together, the second waits, and each file is there once" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    var body_buf: [1024]u8 = undefined;
+    rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-detached", try std.fmt.bufPrint(&body_buf, detached_ssh, .{ rig.home, rig.bin }), &rig.ssh_buf);
+    // The first is held as it starts its service, until the second asks for the files' turn.
+    try rig.program("systemctl", "echo \"$*\" >> '{0s}/systemctl.log'\ncase \"$*\" in *daemon-reload*) echo in >> '{0s}/turns'; while [ ! -e '{0s}/go' ]; do sleep 0.05; done; echo out >> '{0s}/turns' ;; esac\n", .{rig.td.path()});
+    const Second = struct {
+        fn run(r: *const Rig, outcome: *?InstallOutcome) void {
+            var res = r.install(testing.allocator) catch return;
+            outcome.* = res.outcome;
+            res.deinit(testing.allocator);
+        }
+    };
+    var outcomes: [2]?InstallOutcome = .{ null, null };
+    const first = try std.Thread.spawn(.{}, Second.run, .{ &rig, &outcomes[0] });
+    try waitForLog(&rig, "turns", "in", 1);
+    const second = try std.Thread.spawn(.{}, Second.run, .{ &rig, &outcomes[1] });
+    try waitForLog(&rig, "flock.log", "-w", 2);
+    try testdir.writeFile(rig.td.path(), "go", "");
+    first.join();
+    second.join();
+    for (outcomes) |outcome| try testing.expectEqual(InstallOutcome.ok, outcome.?);
+    const turns = try rig.log("turns");
+    defer testing.allocator.free(turns);
+    try testing.expectEqualStrings("in\nout\nin\nout\n", turns);
+    var lib_buf: sys.PathBuf = undefined;
+    const left = try sys.listDir(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path, .{rig.home}));
+    defer sys.freeNames(testing.allocator, left);
+    try testing.expectEqual(@as(usize, 1), left.len);
+    try testing.expectEqual(payload_files.len, blk: {
+        const files = try sys.listDir(testing.allocator, try sys.pathZ(&lib_buf, "{s}/" ++ lib_path ++ "/0.2.0", .{rig.home}));
+        defer sys.freeNames(testing.allocator, files);
+        break :blk files.len;
+    });
 }
 
 test "uninstallServer waits for a service for as long as systemd gives it to stop, and no longer than its own limit" {
