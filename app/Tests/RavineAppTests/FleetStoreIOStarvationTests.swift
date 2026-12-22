@@ -107,7 +107,7 @@ struct FleetStoreIOStarvationTests {
 
             // Wait until all `totalBlockers` (> activeProcessorCount) closures are blocked
             // concurrently. On the cooperative pool this stalls at `activeProcessorCount`.
-            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
                 gate.activeCount >= totalBlockers
             }
             #expect(
@@ -124,7 +124,7 @@ struct FleetStoreIOStarvationTests {
                 })
             }
 
-            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
                 probeBox.completedCount >= priorities.count
             }
             #expect(
@@ -140,7 +140,7 @@ struct FleetStoreIOStarvationTests {
                 }
                 callBox.set(res)
             })
-            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
                 callBox.get() != nil
             }
             let callResult = try #require(
@@ -273,7 +273,7 @@ struct FleetStoreIOStarvationTests {
             // - Site 3 (`scheduleSshSync`) + Site 5 (`scheduleAutoUpdateCheckIfNeeded`) +
             //   Site 6 (`performInPlaceUpdate`) on `autobox`
             // - Site 4 (`scheduleNewerVersionProbeIfNeeded`) on `newerbox`
-            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
                 let autoUpdated = fleet.remoteVersions[.remote("autobox")] == "0.2.0"
                     && fleet.serverUpdateState[.remote("autobox")] == .same
                 let newerProbed = fleet.serverUpdateState[.remote("newerbox")] == .newer(remoteVersion: "9.9.9")
@@ -333,28 +333,6 @@ struct FleetStoreIOStarvationTests {
             await fleet.stopRemoteHosts()
             await fleet.local.stop()
             throw error
-        }
-    }
-
-    @MainActor
-    private static func waitUntil(
-        timeout: Duration = .seconds(5),
-        wallLimit: Duration = .seconds(45),
-        _ ready: @MainActor () -> Bool
-    ) async throws -> Bool {
-        let step = Duration.milliseconds(5)
-        let stallCap = Duration.milliseconds(250)
-        let start = ContinuousClock.now
-        let hardDeadline = start + wallLimit
-        var active = Duration.zero
-        while true {
-            await Task.yield()
-            if ready() { return true }
-            if active >= timeout || ContinuousClock.now >= hardDeadline { return false }
-            let turnStart = ContinuousClock.now
-            try await Task.sleep(for: step)
-            let elapsed = ContinuousClock.now - turnStart
-            active += elapsed > stallCap ? step : elapsed
         }
     }
 

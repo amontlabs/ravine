@@ -44,28 +44,9 @@ struct ClientIOStarvationTests {
             // for @MainActor FIFO starvation from concurrent synchronous @MainActor sibling suites
             // on low-core runners; `followTimeoutMs` exceeds the 45s/60s wall deadlines so no
             // follower can expire while waiting.
-            let enterWallDeadline = ContinuousClock.now + .seconds(45)
-            let enterTimeout: Duration = .seconds(5)
-            let enterStep: Duration = .milliseconds(5)
-            var enterActive: Duration = .zero
-            var postYields = 0
-            while true {
-                let allLive = sessions.allSatisfy {
-                    $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
-                }
-                if allLive && tracker.activeCount == Self.sessionCount { break }
-                if enterActive >= enterTimeout || ContinuousClock.now >= enterWallDeadline {
-                    if postYields < 32 {
-                        postYields += 1
-                        await Task.yield()
-                        continue
-                    }
-                    break
-                }
-                let before = ContinuousClock.now
-                try await Task.sleep(for: enterStep)
-                let waited = ContinuousClock.now - before
-                enterActive += waited > .milliseconds(250) ? enterStep : waited
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) {
+                sessions.allSatisfy { $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection }
+                    && tracker.activeCount == Self.sessionCount
             }
             let liveCount = sessions.filter {
                 $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
@@ -129,25 +110,7 @@ struct ClientIOStarvationTests {
 
             // Wait until all factories are actively blocked (on a capped GCD queue this stalls at
             // `64 + processorCount`, never reaching `sessionCount`).
-            let enterWallDeadline = ContinuousClock.now + .seconds(45)
-            let enterTimeout: Duration = .seconds(5)
-            let enterStep: Duration = .milliseconds(5)
-            var enterActive: Duration = .zero
-            var postYields = 0
-            while gate.waitingCount < Self.sessionCount {
-                if enterActive >= enterTimeout || ContinuousClock.now >= enterWallDeadline {
-                    if postYields < 32 {
-                        postYields += 1
-                        await Task.yield()
-                        continue
-                    }
-                    break
-                }
-                let before = ContinuousClock.now
-                try await Task.sleep(for: enterStep)
-                let waited = ContinuousClock.now - before
-                enterActive += waited > .milliseconds(250) ? enterStep : waited
-            }
+            _ = try await poll(timeout: .seconds(5), step: .milliseconds(5)) { gate.waitingCount >= Self.sessionCount }
             #expect(
                 gate.waitingCount == Self.sessionCount,
                 "expected all \(Self.sessionCount) factories to run concurrently, only \(gate.waitingCount) entered")
@@ -201,24 +164,8 @@ struct ClientIOStarvationTests {
             for _ in 0..<15 {
                 recorder.reset()
                 store.start()
-                let cycleWallDeadline = ContinuousClock.now + .seconds(45)
-                let cycleTimeout: Duration = .seconds(5)
-                let cycleStep: Duration = .milliseconds(2)
-                var cycleActive: Duration = .zero
-                var postYields = 0
-                while store.connectionState != .live || recorder.followThread == nil {
-                    if cycleActive >= cycleTimeout || ContinuousClock.now >= cycleWallDeadline {
-                        if postYields < 16 {
-                            postYields += 1
-                            await Task.yield()
-                            continue
-                        }
-                        throw TimedOut(description: "cycle did not reach follow()")
-                    }
-                    let before = ContinuousClock.now
-                    try await Task.sleep(for: cycleStep)
-                    let waited = ContinuousClock.now - before
-                    cycleActive += waited > .milliseconds(250) ? cycleStep : waited
+                try await waitUntil("cycle did not reach follow()", timeout: .seconds(5), step: .milliseconds(2)) {
+                    store.connectionState == .live && recorder.followThread != nil
                 }
                 let stackBytes = try #require(recorder.followStackBytes)
                 #expect(stackBytes >= 512 * 1024, "follow() ran on stack of \(stackBytes) bytes (< 512 KiB)")

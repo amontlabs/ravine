@@ -542,29 +542,6 @@ func scratchFolder() throws -> URL {
 // ---------------------------------------------------------------------------------------------
 
 @Suite @MainActor struct StoreTracingTests {
-    func until(_ what: String, _ condition: () -> Bool) async throws {
-        let clock = ContinuousClock()
-        let timeout: Duration = .seconds(5)
-        let wallDeadline = clock.now + .seconds(60)
-        let step: Duration = .milliseconds(5)
-        var activeElapsed: Duration = .zero
-        var postDeadlineYields = 0
-        while !condition() {
-            if activeElapsed >= timeout || clock.now >= wallDeadline {
-                if postDeadlineYields < 16 {
-                    postDeadlineYields += 1
-                    await Task.yield()
-                    continue
-                }
-                throw TimedOut(description: what)
-            }
-            let before = clock.now
-            try await Task.sleep(for: step)
-            let waited = clock.now - before
-            activeElapsed += waited > .milliseconds(250) ? step : waited
-        }
-    }
-
     @Test func theStoreTracesItsChangesAndNeverASecretsValue() async throws {
         let planted = "PLANTED-zq81-value"
         let folder = try scratchFolder()
@@ -582,13 +559,13 @@ func scratchFolder() throws -> URL {
             followTimeoutMs: 25, reconnectBackoff: ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
             tracer: tracer)
         store.start()
-        try await until("live") { store.connectionState == .live && store.projection == engine.currentProjection }
+        try await waitUntil("live", timeout: .seconds(5)) { store.connectionState == .live && store.projection == engine.currentProjection }
 
         let value = SecretBytes(copying: Array(planted.utf8))
         await store.submitAnswered(.addSecret(name: "github", allowedHosts: ["api.github.com"], value: value))
         #expect(value.isWiped)
         await store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
-        try await until("computer") { store.projection?.computers.isEmpty == false }
+        try await waitUntil("computer", timeout: .seconds(5)) { store.projection?.computers.isEmpty == false }
         store.overviewMode = .history
         if let c = store.projection?.computers.first?.id { store.openComputer(c) }
         tracer.dumpSnapshot(reason: "test")
@@ -630,7 +607,7 @@ func scratchFolder() throws -> URL {
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
             followTimeoutMs: 25, tracer: off)
         store.start()
-        try await until("live") { store.connectionState == .live }
+        try await waitUntil("live", timeout: .seconds(5)) { store.connectionState == .live }
         store.overviewMode = .history
         await store.stop()
         #expect(off.eventCount == 0)

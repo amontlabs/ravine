@@ -10,39 +10,6 @@ import Testing
 // and engine each. Checked on the real `FleetStore` and `RavineStore` against two `FakeEngine`s,
 // the remote one reached through a transport of the test's own in place of the SSH relay.
 
-/// Stall-aware `@MainActor` polling helper. When concurrent synchronous `@MainActor` sibling
-/// suites saturate the main actor FIFO queue (e.g. on 3-vCPU CI runners), a single `step` sleep
-/// can stall for multiple seconds before background `sessionLive` / `.utility` tasks get a turn.
-/// Credit only `step` for stalled turns while keeping a hard `wallDeadline` upper bound; true
-/// unresponsive hangs still fail in `timeout`.
-@MainActor
-private func waitUntil(
-    _ what: String,
-    timeout: Duration = .seconds(10),
-    step: Duration = .milliseconds(5),
-    _ condition: () -> Bool
-) async throws {
-    let clock = ContinuousClock()
-    let wallDeadline = clock.now + max(timeout * 8, .seconds(60))
-    let stallThreshold = max(step * 10, .milliseconds(250))
-    var activeElapsed: Duration = .zero
-    var postDeadlineYields = 0
-    while !condition() {
-        if activeElapsed >= timeout || clock.now >= wallDeadline {
-            if postDeadlineYields < 16 {
-                postDeadlineYields += 1
-                await Task.yield()
-                continue
-            }
-            throw TimedOut(description: what)
-        }
-        let before = clock.now
-        try await Task.sleep(for: step)
-        let waited = clock.now - before
-        activeElapsed += waited > stallThreshold ? step : waited
-    }
-}
-
 /// Runs `body` and always awaits full fleet teardown before returning or rethrowing, avoiding
 /// fire-and-forget `defer { Task { ... } }` leaks that race folder cleanup or sibling tests.
 @MainActor
