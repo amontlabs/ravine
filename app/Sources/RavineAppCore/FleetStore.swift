@@ -332,7 +332,10 @@ public final class FleetStore {
     private static let cutInstallsMax = 3
     /// How many times each remote host was reached.
     @ObservationIgnored private var timesReached: [String: UInt64] = [:]
-    @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
+    /// Until when each remote host that cannot connect is not asked for its version again: one that
+    /// answered, or that failed its update, is asked once every `recheckAfter`, any other at each try.
+    @ObservationIgnored private var nextVersionChecks: [String: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private let recheckAfter: Duration
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
     /// Counts the changes made to this Mac's SSH include and CLI link, each once it is shown.
@@ -465,6 +468,7 @@ public final class FleetStore {
         bundleDirectoryProvider: BundleDirectoryProvider? = nil,
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
+        recheckAfter: Duration = .seconds(60),
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }
     ) {
         self.local = local
@@ -539,6 +543,7 @@ public final class FleetStore {
         self.bundleDirectoryProvider = bundleDirectoryProvider ?? { FleetStore.defaultLinuxBundleDirectory() }
 
         self.nowNs = nowNs
+        self.recheckAfter = recheckAfter
         seenWriter = SeenWriter(writing: hostChanges)
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
         let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
@@ -714,7 +719,7 @@ public final class FleetStore {
         timesReached.removeValue(forKey: name)
         cutInstalls.removeValue(forKey: name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
-        probedNewerVersionHosts.remove(name)
+        nextVersionChecks.removeValue(forKey: name)
         sshSyncErrors[host] = nil
         observedPlatforms[host] = nil
         remoteVersions[host] = nil
@@ -812,7 +817,7 @@ public final class FleetStore {
             }
             if state.isLive, !wasLive, case .remote(let name) = host {
                 self.timesReached[name, default: 0] += 1
-                self.probedNewerVersionHosts.remove(name)
+                self.nextVersionChecks.removeValue(forKey: name)
                 self.versionProbeTasks.removeValue(forKey: name)?.cancel()
                 switch self.serverUpdateState[host] {
                 case .newer, .unread, .older, .updateFailed: self.serverUpdateState[host] = .same
@@ -1212,8 +1217,13 @@ public final class FleetStore {
 
     private var hasServerFiles: Bool { hasCustomServerInstaller || bundleDirectoryProvider() != nil }
 
+    private func checkVersionLater(_ hostName: String) {
+        nextVersionChecks[hostName] = ContinuousClock.now + recheckAfter
+    }
+
     /// Shows a server that is not updated, by what `check` said of it.
     private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
+        checkVersionLater(hostName)
         let host = HostID.remote(hostName)
         if remoteStores[hostName]?.connectionState.isLive == true {
             remoteVersions[host] = check.installedVersion
@@ -1234,14 +1244,11 @@ public final class FleetStore {
 
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
-        // One known to be older is asked at each try to connect; any other until it answers once.
-        let older = switch serverUpdateState[host] {
-        case .older, .updateFailed: true
-        case .same, .updating, .newer, .unread, nil: false
-        }
-        guard older || !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil,
+        guard nextVersionChecks[hostName].map({ ContinuousClock.now >= $0 }) ?? true, versionProbeTasks[hostName] == nil,
               hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
               let hostEntry = entry(for: host) else { return }
+        // Asked no more often when it does not answer either.
+        if case .updateFailed = serverUpdateState[host] { checkVersionLater(hostName) }
         let checker = serverChecker, version = localVersion
         versionProbeTasks[hostName] = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
@@ -1254,7 +1261,6 @@ public final class FleetStore {
             case .unread, .older, .updateFailed: break
             case .same, .updating, .newer, nil: return
             }
-            self.probedNewerVersionHosts.insert(hostName)
             if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,
                self.hasServerFiles {
                 // It is this Mac that is newer: the server is updated as any older one.
@@ -1318,7 +1324,7 @@ public final class FleetStore {
     private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?) {
         let host = HostID.remote(hostName)
         attemptedAutoUpdateVersions[hostName] = nil
-        probedNewerVersionHosts.remove(hostName)
+        nextVersionChecks[hostName] = nil
         if remoteStores[hostName]?.connectionState.isLive == true {
             serverUpdateState[host] = .same
         } else if case .newer = before {
@@ -1349,7 +1355,7 @@ public final class FleetStore {
             showUnupdated(hostName, check)
             // Another Mac may have updated it to this release: it connects then.
             if serverUpdateState[host] == .same {
-                probedNewerVersionHosts.remove(hostName)
+                nextVersionChecks[hostName] = nil
                 remoteStores[hostName]?.reconnectNow()
             }
             return
@@ -1391,10 +1397,11 @@ public final class FleetStore {
             // Until it connects, the engine from before the install can be the one that runs.
             let live = remoteStores[hostName]?.connectionState.isLive == true
             serverUpdateState[host] = live ? .same : .older(remoteVersion: check.installedVersion)
-            probedNewerVersionHosts.remove(hostName)
+            nextVersionChecks[hostName] = nil
             remoteStores[hostName]?.reconnectNow()
             scheduleSshSync(for: hostName)
         } else {
+            checkVersionLater(hostName)
             serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion)
         }
     }
@@ -1586,7 +1593,7 @@ public final class FleetStore {
         attemptedAutoUpdateVersions.removeAll()
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()
-        probedNewerVersionHosts.removeAll()
+        nextVersionChecks.removeAll()
         for host in remoteHosts {
             await remoteStores[host.name]?.stop()
             transports[host.name]?.shutDown()

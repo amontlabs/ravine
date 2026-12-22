@@ -1655,6 +1655,7 @@ final class FleetHarness {
     /// runs on after one that succeeded.
     private func updating(
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
+        recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
@@ -1668,6 +1669,7 @@ final class FleetHarness {
             local: FleetHarness.store(of: FakeEngine()), registry: registry,
             transportFactory: { entry in
                 FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
+                    onTry()
                     if unsupported, count.withLock({ !$0.installed }) {
                         throw .failed(.versionUnsupported, message: "version_unsupported")
                     }
@@ -1694,7 +1696,7 @@ final class FleetHarness {
                 }
                 return ServerInstallResult(outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil)
             },
-            localVersion: "0.2.0")
+            localVersion: "0.2.0", recheckAfter: recheckAfter)
         fleet.start()
         try await withFleet(fleet) {
             try await body(fleet, engine, { count.withLock { $0.checks } }, { count.withLock { $0.installs } })
@@ -1843,6 +1845,35 @@ final class FleetHarness {
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .target)
             #expect(checks() == 1 && installs() == 0)
             #expect(try registry.load().count == 64)
+        }
+    }
+
+    /// A server that cannot connect and answered, or failed its update, is not asked for its version at
+    /// each try to connect: once in a while is enough to follow what is done there.
+    @Test func aServerThatStaysUnableToConnectIsSeldomAskedAgain() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        let rootless = ServerCheckResult(outcome: .rootNeeded, lingerOk: false, installedVersion: "0.1.0", installedProtocol: 7)
+        let untold = ServerCheckResult(outcome: .ready, tellsRunningEngine: false)
+        for (first, asked, installed) in [(older, 2, 1), (rootless, 1, 0), (untold, 1, 0)] {
+            let tries = Mutex(0)
+            // The later answers are none: a check without one counts too, for an update that failed.
+            try await updating(
+                [first, first, nil], unsupported: true, ends: [.failed], recheckAfter: .seconds(3600),
+                onTry: { tries.withLock { $0 += 1 } }
+            ) { _, _, checks, installs in
+                try await waitUntil("it was asked") { checks() == asked && installs() == installed }
+                let before = tries.withLock { $0 }
+                try await waitUntil("it tried to connect again and again") { tries.withLock { $0 } >= before + 10 }
+                #expect(checks() == asked && installs() == installed)
+            }
+        }
+        // Asked again once the time has passed, and then not at each try either.
+        let tries = Mutex(0)
+        try await updating([rootless, nil], unsupported: true, recheckAfter: .milliseconds(300), onTry: {
+            tries.withLock { $0 += 1 }
+        }) { _, _, checks, _ in
+            try await waitUntil("it was asked again") { checks() == 2 }
+            #expect(tries.withLock { $0 } > 2)
         }
     }
 
