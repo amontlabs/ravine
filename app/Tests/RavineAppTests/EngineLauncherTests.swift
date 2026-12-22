@@ -397,6 +397,7 @@ struct EngineLauncherTests {
             private let state = Mutex(false)
             var isUp: Bool { state.withLock { $0 } }
             func start() { state.withLock { $0 = true } }
+            func stop() { state.withLock { $0 = false } }
         }
 
         /// Quits as the app does when it is not connected.
@@ -411,18 +412,32 @@ struct EngineLauncherTests {
         }
     }
 
-    /// Quitting right after the app opened stops the engine it is starting: nothing is left running
-    /// in the background.
+    /// Quitting right after the app opened ends the engine it is starting, however long that one
+    /// takes to be ready: nothing is left running in the background.
     @MainActor @Test func quittingWhileTheEngineStartsStopsIt() async throws {
         let s = try Starting()
         s.store.start()
         try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
         #expect(!s.store.connectionState.isLive)
-        let quitting = Task { await s.quit() }
-        try await Task.sleep(for: .milliseconds(20))
+        await s.quit()
+        #expect(s.child.hasExited && !s.engine.engineStopped)
+    }
+
+    /// An engine the app started that takes clients is asked: one in use goes on, also when it does
+    /// not answer at the moment of the quit.
+    @MainActor @Test(arguments: [true, false])
+    func quittingNeverEndsAnEngineThatWasReady(answers: Bool) async throws {
+        let s = try Starting()
+        s.store.start()
+        try await waitUntil("the engine is spawned") { s.launcher.launchCount == 1 }
+        let client = try s.engine.connect()
+        _ = try client.computersSetup(name: "api", networkMode: .limited)
+        client.close()
         s.up.start()
-        await quitting.value
-        #expect(s.engine.engineStopped && s.child.hasExited)
+        try await waitUntil("the app is connected") { s.store.connectionState.isLive }
+        if !answers { s.up.stop() }
+        await s.quit()
+        #expect(!s.child.hasExited && !s.engine.engineStopped)
     }
 
     /// The same when the quit comes as the engine is being spawned.
@@ -438,9 +453,8 @@ struct EngineLauncherTests {
         let quitting = Task { await s.quit() }
         try await Task.sleep(for: .milliseconds(20))
         spawned.signal()
-        s.up.start()
         await quitting.value
-        #expect(s.engine.engineStopped && s.child.hasExited)
+        #expect(s.child.hasExited)
     }
 
     /// An engine that is not idle, or that this app does not manage, is left running.

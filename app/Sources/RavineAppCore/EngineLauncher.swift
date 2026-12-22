@@ -258,29 +258,18 @@ public final class SpawnedEngine: Sendable {
         exitState.withLock { $0.source = source }
         let reap: @Sendable () -> Void = { [self] in
             var status: Int32 = 0
-            while true {
-                let rc = waitpid(pid, &status, WNOHANG)
-                if rc > 0 {
-                    let src = self.exitState.withLock { s -> (any DispatchSourceProcess)? in
-                        s.status = status
-                        let old = s.source
-                        s.source = nil
-                        return old
-                    }
-                    src?.cancel()
-                    return
-                }
-                if rc == 0 { return }
-                if errno == EINTR { continue }
-                let src = self.exitState.withLock { s -> (any DispatchSourceProcess)? in
-                    if s.status == nil { s.status = 0 }
-                    let old = s.source
-                    s.source = nil
-                    return old
-                }
-                src?.cancel()
-                return
+            // Reaped with the lock held: until `status` says so the pid is this child's, for `end`.
+            let ended = self.exitState.withLock { s -> (any DispatchSourceProcess)? in
+                guard s.status == nil else { return nil }
+                var rc: pid_t
+                repeat { rc = waitpid(pid, &status, WNOHANG) } while rc < 0 && errno == EINTR
+                if rc == 0 { return nil }
+                s.status = rc > 0 ? status : 0
+                let source = s.source
+                s.source = nil
+                return source
             }
+            ended?.cancel()
         }
         source.setEventHandler(handler: reap)
         source.resume()
@@ -296,6 +285,11 @@ public final class SpawnedEngine: Sendable {
 
     public var hasExited: Bool {
         exitState.withLock { $0.status != nil }
+    }
+
+    /// Asks the process to end (`SIGTERM`). Does nothing once it has: its pid can be another's then.
+    func end() {
+        exitState.withLock { if $0.status == nil, pid > 0 { kill(pid, SIGTERM) } }
     }
 }
 
@@ -322,6 +316,8 @@ public final class EngineLauncher: Sendable {
         var autoStartSuppressed: Bool = false
         /// `open` was let start an engine and has not said yet how that went.
         var spawning: Bool = false
+        /// Whether the engine's socket took a client since `activeChild` was spawned.
+        var childAnswered: Bool = false
     }
 
     private let state = Mutex(State())
@@ -366,16 +362,18 @@ public final class EngineLauncher: Sendable {
     private static let launcherIO = DispatchQueue(label: "dev.ravine.launcher-io", qos: .utility)
 
     /// Stops the engine of this launcher's data directory if the app manages it and it is idle, and
-    /// waits for its exit, for a quit with no connection to ask on: an engine still being started
-    /// is waited for until it can be asked. Call `suppressAutoStart` first.
+    /// waits for its exit, for a quit with no connection to ask on. An engine this app started and
+    /// that takes no client yet cannot be asked: its process is ended, as a crash would end it, and
+    /// computers that ran before it go on. No other engine's process is ever ended. Call
+    /// `suppressAutoStart` first.
     public func stopIdleEngine(within limit: Duration) async {
         let deadline = ContinuousClock.now + limit
         while ContinuousClock.now < deadline {
-            let starting = state.withLock { s in s.spawning || s.activeChild.map { !$0.hasExited } ?? false }
             let asked: Result<Void, RavineError> = await withCheckedContinuation { continuation in
                 Self.launcherIO.async { [self] in
                     continuation.resume(returning: Result { () throws(RavineError) in
                         let client = try openClient(config.dataDirectory)
+                        noteAnswer()
                         defer { client.close() }
                         try client.engineStop(force: false, appManagedOnly: true)
                     })
@@ -386,10 +384,23 @@ public final class EngineLauncher: Sendable {
                 await waitForEngineExit(timeout: deadline - ContinuousClock.now)
                 return
             case .failure(let error):
-                guard error.code == .engineUnreachable, starting else { return }
+                guard error.code == .engineUnreachable else { return }
             }
+            let (spawning, starting) = state.withLock { s in
+                (s.spawning, s.childAnswered ? nil : s.activeChild.flatMap { $0.hasExited ? nil : $0 })
+            }
+            if let starting {
+                starting.end()
+                await waitForEngineExit(timeout: deadline - ContinuousClock.now)
+                return
+            }
+            guard spawning else { return }
             do { try await Task.sleep(for: .milliseconds(15)) } catch { return }
         }
+    }
+
+    private func noteAnswer() {
+        state.withLock { $0.childAnswered = true }
     }
 
     /// Waits off the main actor until the engine for this launcher's data directory has exited and
@@ -439,6 +450,7 @@ public final class EngineLauncher: Sendable {
     public func open() throws(RavineError) -> any RavineClientProtocol {
         do {
             let client = try openClient(config.dataDirectory)
+            noteAnswer()
             state.withLock { $0.lastLaunchAttempt = nil }
             return client
         } catch let initialError {
@@ -491,6 +503,7 @@ public final class EngineLauncher: Sendable {
         state.withLock { s in
             s.spawning = false
             s.activeChild = spawned
+            s.childAnswered = false
             s.launchCount += 1
         }
         return spawned
@@ -507,6 +520,7 @@ public final class EngineLauncher: Sendable {
             let exited = child.hasExited
             do {
                 let client = try openClient(config.dataDirectory)
+                noteAnswer()
                 state.withLock { $0.lastLaunchAttempt = nil }
                 return client
             } catch let error {
