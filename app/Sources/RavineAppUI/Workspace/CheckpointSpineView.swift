@@ -1230,11 +1230,13 @@ private struct SpineMorePopover: View {
             }
             MachinedMenuRow(
                 title: DesignCopy.Imports.open, symbol: "square.and.arrow.down",
-                isDisabled: offline || computer.state != .running || held
+                isDisabled: !SpineImportOffer.isOpen(on: fleetHost.host, state: computer.state, isLive: !offline, held: held)
             ) {
                 page = .importFiles(history: pinnedHistory)
             }
-            .help(computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
+            .help(
+                fleetHost.host.isRemote ? "Only for computers on this Mac"
+                    : computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
             .accessibilityIdentifier(RavineAccessibilityID.panelImportOpen)
             verifyRow
 
@@ -1331,6 +1333,14 @@ private struct SpineMorePopover: View {
                 onVerify()
             }
         }
+    }
+}
+
+/// When the More menu offers to import files of this Mac into a computer: never into one of a server,
+/// whose engine would read the path on its own disk.
+enum SpineImportOffer {
+    static func isOpen(on host: HostID, state: ComputerState, isLive: Bool, held: Bool) -> Bool {
+        !host.isRemote && isLive && state == .running && !held
     }
 }
 

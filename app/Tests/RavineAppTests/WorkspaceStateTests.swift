@@ -8,6 +8,18 @@ import Testing
 /// What the workspace says of a span it does not hold whole.
 @MainActor
 @Suite struct WorkspaceStateTests {
+    // MARK: Importing
+
+    /// The engine of a server would read a path of this Mac on its own disk.
+    @Test func filesOfThisMacAreNotOfferedToAServersComputer() {
+        func open(_ host: HostID, _ state: ComputerState = .running, live: Bool = true, held: Bool = false) -> Bool {
+            SpineImportOffer.isOpen(on: host, state: state, isLive: live, held: held)
+        }
+        #expect(open(.local))
+        #expect(!open(.remote("devbox")))
+        #expect(!open(.local, .stopped) && !open(.local, live: false) && !open(.local, held: true))
+    }
+
     // MARK: Files
 
     /// A program inside can report a change of any file: the Diff lens lists only those Ravine saw.
