@@ -233,30 +233,14 @@ pub fn buildIso(gpa: std.mem.Allocator, volume_id: []const u8, files: []const Se
     errdefer gpa.free(img);
     @memset(img, 0);
 
-    // Build Primary + Rock Ridge root directory sector first to know its exact byte size.
-    var rr_root_len: usize = 0;
-    {
-        const sec = sectorSlice(img, root_lba);
-        rr_root_len = try writePrimaryRootDir(sec, root_lba, files, file_lbas[0..files.len]);
-    }
-    // Build Joliet root directory sector.
-    var j_root_len: usize = 0;
-    {
-        const sec = sectorSlice(img, j_root_lba);
-        j_root_len = try writeJolietRootDir(sec, j_root_lba, files, file_lbas[0..files.len]);
-    }
-
-    // Write Primary L-Path and M-Path tables (root entry alone = 10 bytes).
-    writePathTable(sectorSlice(img, pt_l_lba), root_lba, false);
-    writePathTable(sectorSlice(img, pt_m_lba), root_lba, true);
-
-    // Write Joliet L-Path and M-Path tables.
-    writePathTable(sectorSlice(img, j_pt_l_lba), j_root_lba, false);
-    writePathTable(sectorSlice(img, j_pt_m_lba), j_root_lba, true);
-
-    // Write PVD (sector 16), SVD (sector 17), Terminator (sector 18).
-    writePvd(sectorSlice(img, pvd_lba), volume_id, total_sectors, pt_l_lba, pt_m_lba, root_lba, @intCast(rr_root_len));
-    writeJolietSvd(sectorSlice(img, svd_lba), volume_id, total_sectors, j_pt_l_lba, j_pt_m_lba, j_root_lba, @intCast(j_root_len));
+    try writePrimaryRootDir(sectorSlice(img, root_lba), root_lba, files, file_lbas[0..files.len]);
+    try writeJolietRootDir(sectorSlice(img, j_root_lba), j_root_lba, files, file_lbas[0..files.len]);
+    writePathTable(sectorSlice(img, pt_l_lba), root_lba, .little);
+    writePathTable(sectorSlice(img, pt_m_lba), root_lba, .big);
+    writePathTable(sectorSlice(img, j_pt_l_lba), j_root_lba, .little);
+    writePathTable(sectorSlice(img, j_pt_m_lba), j_root_lba, .big);
+    try writeVolumeDescriptor(sectorSlice(img, pvd_lba), .primary, volume_id, total_sectors, pt_l_lba, pt_m_lba, root_lba);
+    try writeVolumeDescriptor(sectorSlice(img, svd_lba), .joliet, volume_id, total_sectors, j_pt_l_lba, j_pt_m_lba, j_root_lba);
     {
         const term = sectorSlice(img, term_lba);
         term[0] = 255;
@@ -317,101 +301,59 @@ fn writeDirDate7(dst: []u8) void {
     dst[6] = 0;
 }
 
-fn writeRootDirRecord(dst: []u8, root_lba: u32, root_len: u32) void {
-    @memset(dst[0..34], 0);
-    dst[0] = 34; // record length
-    writeBoth32(dst, 2, root_lba);
-    writeBoth32(dst, 10, root_len);
-    writeDirDate7(dst[18..25]);
-    dst[25] = 0x02; // directory
-    writeBoth16(dst, 28, 1); // volume sequence number
-    dst[32] = 1; // identifier length
-    dst[33] = 0x00; // root identifier
-}
+/// Which of the two trees a volume descriptor names: the ISO 9660 one, whose texts are ASCII, or
+/// Joliet's, whose texts are UCS-2.
+const Volume = enum { primary, joliet };
 
-fn writePvd(sec: *[sector_size]u8, vol_id: []const u8, total_sectors: u32, pt_l: u32, pt_m: u32, root_lba: u32, root_len: u32) void {
-    sec[0] = 1; // Primary Volume Descriptor
+fn writeVolumeDescriptor(sec: *[sector_size]u8, volume: Volume, vol_id: []const u8, total_sectors: u32, pt_l: u32, pt_m: u32, root_lba: u32) Error!void {
+    const text = switch (volume) {
+        .primary => &writePaddedAscii,
+        .joliet => &writePaddedUcs2Be,
+    };
+    sec[0] = switch (volume) {
+        .primary => 1,
+        .joliet => 2,
+    };
     @memcpy(sec[1..6], "CD001");
     sec[6] = 1;
-    writePaddedAscii(sec[8..40], "LINUX");
-    writePaddedAscii(sec[40..72], vol_id);
+    text(sec[8..40], "LINUX");
+    text(sec[40..72], vol_id);
     writeBoth32(sec, 80, total_sectors);
+    switch (volume) {
+        .primary => {},
+        // Joliet Level 3 UCS-2 escape sequence.
+        .joliet => @memcpy(sec[88..91], "%/E"),
+    }
     writeBoth16(sec, 120, 1); // volume set size
     writeBoth16(sec, 124, 1); // volume sequence number
     writeBoth16(sec, 128, sector_size);
     writeBoth32(sec, 132, 10); // path table size (root entry only)
     std.mem.writeInt(u32, sec[140..144], pt_l, .little);
     std.mem.writeInt(u32, sec[148..152], pt_m, .big);
-    writeRootDirRecord(sec[156..190], root_lba, root_len);
-    writePaddedAscii(sec[190..318], "");
-    writePaddedAscii(sec[318..446], "RAVINE");
-    writePaddedAscii(sec[446..574], "RAVINE");
-    writePaddedAscii(sec[574..702], "RAVINE");
-    writePaddedAscii(sec[702..739], "");
-    writePaddedAscii(sec[739..776], "");
-    writePaddedAscii(sec[776..813], "");
+    _ = try writeDirRecord(sec[156..190], root_lba, sector_size, directory, &.{0x00}, &.{});
+    text(sec[190..318], "");
+    for ([_]usize{ 318, 446, 574 }) |at| text(sec[at..][0..128], "RAVINE"); // publisher, preparer, application
+    for ([_]usize{ 702, 739, 776 }) |at| text(sec[at..][0..37], "");
     writeDate17(sec[813..830]);
     writeDate17(sec[830..847]);
-    @memset(sec[847..864], '0');
-    sec[863] = 0;
-    @memset(sec[864..881], '0');
-    sec[880] = 0;
+    for ([_]usize{ 847, 864 }) |at| {
+        @memset(sec[at..][0..16], '0'); // no expiry, effective at once
+        sec[at + 16] = 0;
+    }
     sec[881] = 1; // file structure version
 }
 
-fn writeJolietSvd(sec: *[sector_size]u8, vol_id: []const u8, total_sectors: u32, pt_l: u32, pt_m: u32, root_lba: u32, root_len: u32) void {
-    sec[0] = 2; // Supplementary Volume Descriptor
-    @memcpy(sec[1..6], "CD001");
-    sec[6] = 1;
-    writePaddedUcs2Be(sec[8..40], "LINUX");
-    writePaddedUcs2Be(sec[40..72], vol_id);
-    writeBoth32(sec, 80, total_sectors);
-    // Joliet Level 3 UCS-2 escape sequence: "%/E".
-    sec[88] = '%';
-    sec[89] = '/';
-    sec[90] = 'E';
-    writeBoth16(sec, 120, 1);
-    writeBoth16(sec, 124, 1);
-    writeBoth16(sec, 128, sector_size);
-    writeBoth32(sec, 132, 10);
-    std.mem.writeInt(u32, sec[140..144], pt_l, .little);
-    std.mem.writeInt(u32, sec[148..152], pt_m, .big);
-    writeRootDirRecord(sec[156..190], root_lba, root_len);
-    writePaddedUcs2Be(sec[190..318], "");
-    writePaddedUcs2Be(sec[318..446], "RAVINE");
-    writePaddedUcs2Be(sec[446..574], "RAVINE");
-    writePaddedUcs2Be(sec[574..702], "RAVINE");
-    writePaddedUcs2Be(sec[702..739], "");
-    writePaddedUcs2Be(sec[739..776], "");
-    writePaddedUcs2Be(sec[776..813], "");
-    writeDate17(sec[813..830]);
-    writeDate17(sec[830..847]);
-    @memset(sec[847..864], '0');
-    sec[863] = 0;
-    @memset(sec[864..881], '0');
-    sec[880] = 0;
-    sec[881] = 1;
-}
-
-fn writePathTable(sec: *[sector_size]u8, root_lba: u32, big_endian: bool) void {
-    sec[0] = 1; // length of dir identifier
-    sec[1] = 0; // extended attribute record length
-    if (big_endian) {
-        std.mem.writeInt(u32, sec[2..6], root_lba, .big);
-        std.mem.writeInt(u16, sec[6..8], 1, .big);
-    } else {
-        std.mem.writeInt(u32, sec[2..6], root_lba, .little);
-        std.mem.writeInt(u16, sec[6..8], 1, .little);
-    }
-    sec[8] = 0x00; // root name
-    sec[9] = 0x00; // pad to even length
+fn writePathTable(sec: *[sector_size]u8, root_lba: u32, endian: std.builtin.Endian) void {
+    sec[0] = 1; // length of dir identifier; the root's is one zero byte, padded to two
+    std.mem.writeInt(u32, sec[2..6], root_lba, endian);
+    std.mem.writeInt(u16, sec[6..8], 1, endian);
 }
 
 /// Writes the Primary + Rock Ridge root directory records (`.`, `..`, and each file with SUSP
 /// `PX` + `NM` entries so Linux `isofs` sees exact lowercase names).
-fn writePrimaryRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!usize {
+fn writePrimaryRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!void {
     var pos: usize = 0;
-    // `.` entry with SUSP SP + RR + PX + ER ("RRIP_1991A").
+    // `.` entry with SUSP SP + PX + ER ("RRIP_1991A").
     var dot_su: [160]u8 = undefined;
     var su_len: usize = 0;
     // SP (System Use Sharing Protocol Indicator)
@@ -419,35 +361,20 @@ fn writePrimaryRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const Seed
     su_len += 7;
     // PX (POSIX attributes: 040555 dir, nlink=2, uid=0, gid=0)
     su_len += writePx(dot_su[su_len..], 0o040555, 2, 1);
-    // ER (Extension Reference: RRIP_1991A)
+    // ER (Extension Reference: RRIP_1991A), its texts short so that the record stays under 255 bytes.
     const id = "RRIP_1991A";
-    const desc = "THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS";
-    const src_txt = "PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE.";
-    _ = src_txt;
-    // Keep ER concise so `.` record fits comfortably under 255 bytes!
-    const short_desc = "ROCK RIDGE";
-    const short_src = "IEEE P1282";
-    const er_len: usize = 8 + id.len + short_desc.len + short_src.len;
-    dot_su[su_len] = 'E';
-    dot_su[su_len + 1] = 'R';
-    dot_su[su_len + 2] = @intCast(er_len);
-    dot_su[su_len + 3] = 1;
-    dot_su[su_len + 4] = @intCast(id.len);
-    dot_su[su_len + 5] = @intCast(short_desc.len);
-    dot_su[su_len + 6] = @intCast(short_src.len);
-    dot_su[su_len + 7] = 1;
-    @memcpy(dot_su[su_len + 8 ..][0..id.len], id);
-    @memcpy(dot_su[su_len + 8 + id.len ..][0..short_desc.len], short_desc);
-    @memcpy(dot_su[su_len + 8 + id.len + short_desc.len ..][0..short_src.len], short_src);
-    su_len += er_len;
-    _ = desc;
+    const about = "ROCK RIDGE";
+    const source = "IEEE P1282";
+    const er = [_]u8{ 'E', 'R', 8 + id.len + about.len + source.len, 1, id.len, about.len, source.len, 1 } ++ id ++ about ++ source;
+    @memcpy(dot_su[su_len..][0..er.len], er);
+    su_len += er.len;
 
-    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x00}, dot_su[0..su_len]);
+    pos += try writeDirRecord(sec[pos..], root_lba, sector_size, directory, &.{0x00}, dot_su[0..su_len]);
 
     // `..` entry with PX.
     var ddot_su: [48]u8 = undefined;
     const ddot_su_len = writePx(&ddot_su, 0o040555, 2, 1);
-    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x01}, ddot_su[0..ddot_su_len]);
+    pos += try writeDirRecord(sec[pos..], root_lba, sector_size, directory, &.{0x01}, ddot_su[0..ddot_su_len]);
 
     // File entries (with ISO 9660 `NAME;1` plus Rock Ridge `PX` + `NM` for exact lowercase name).
     for (files, 0..) |f, i| {
@@ -470,9 +397,8 @@ fn writePrimaryRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const Seed
         @memcpy(su[sl + 5 ..][0..f.name.len], f.name);
         sl += nm_len;
 
-        pos += try appendDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, iso_id[0..iso_len], su[0..sl]);
+        pos += try writeDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, iso_id[0..iso_len], su[0..sl]);
     }
-    return sector_size;
 }
 
 fn writePx(dst: []u8, mode: u32, nlink: u32, ino: u32) usize {
@@ -490,10 +416,10 @@ fn writePx(dst: []u8, mode: u32, nlink: u32, ino: u32) usize {
 }
 
 /// Writes the Joliet root directory records (`.`, `..`, and each file encoded in UCS-2BE).
-fn writeJolietRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!usize {
+fn writeJolietRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!void {
     var pos: usize = 0;
-    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x00}, &.{});
-    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x01}, &.{});
+    pos += try writeDirRecord(sec[pos..], root_lba, sector_size, directory, &.{0x00}, &.{});
+    pos += try writeDirRecord(sec[pos..], root_lba, sector_size, directory, &.{0x01}, &.{});
     for (files, 0..) |f, i| {
         var ucs: [132]u8 = undefined;
         const ulen = (f.name.len + 2) * 2;
@@ -502,12 +428,14 @@ fn writeJolietRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedF
         }
         std.mem.writeInt(u16, ucs[f.name.len * 2 ..][0..2], ';', .big);
         std.mem.writeInt(u16, ucs[(f.name.len + 1) * 2 ..][0..2], '1', .big);
-        pos += try appendDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, ucs[0..ulen], &.{});
+        pos += try writeDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, ucs[0..ulen], &.{});
     }
-    return sector_size;
 }
 
-fn appendDirRecord(dst: []u8, lba: u32, data_len: u32, flags: u8, name: []const u8, su: []const u8) Error!usize {
+/// A directory record's flags for a directory.
+const directory: u8 = 0x02;
+
+fn writeDirRecord(dst: []u8, lba: u32, data_len: u32, flags: u8, name: []const u8, su: []const u8) Error!usize {
     const pad_after_name: usize = if (name.len % 2 == 0) 1 else 0;
     var rec_len = 33 + name.len + pad_after_name + su.len;
     if (rec_len % 2 != 0) rec_len += 1;
