@@ -1021,7 +1021,19 @@ export function mountStage(root: HTMLElement = document.body): StageController |
           updateScale();
           ensureLoop();
         })
-        .catch(() => {});
+        .catch(() => {
+          // The chunk did not arrive. A canvas stage still holds the previous film, so this one's
+          // typographic scenes replace it.
+          if (destroyed || current !== id || !engine.hasCanvasStage()) return;
+          const isIdle = state === 'idle';
+          engine.load(mod, isIdle ? mod.previewTime : visualTime, {
+            showPoster: isIdle,
+            motionT: isIdle ? idleClock(performance.now()) : liveMotionT(visualTime),
+            transitionDur: 0,
+          });
+          updateScale();
+          ensureLoop();
+        });
     }
     initialized = true;
 

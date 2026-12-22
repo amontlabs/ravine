@@ -285,6 +285,37 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('shows the chosen film\'s own scenes when its sculpture chunk cannot be loaded', async () => {
+    vi.resetModules();
+    vi.doMock('./trilogy/sculpture/architecture', () => {
+      throw new Error('chunk gone');
+    });
+    // A 2D context that accepts every call, so the overview draws on a canvas stage as it does in a browser.
+    const context: CanvasRenderingContext2D = new Proxy({} as CanvasRenderingContext2D, {
+      get: (target, key) =>
+        key in target
+          ? Reflect.get(target, key)
+          : () => ({ width: 0, addColorStop: () => {} }),
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as never);
+    vi.stubGlobal('CanvasRenderingContext2D', class {});
+    const fresh = await import('./home');
+    window.history.replaceState(null, '', '/');
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const audio = document.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
+    vi.spyOn(audio, 'pause').mockImplementation(() => {});
+    const controller = fresh.mountStage(document.body)!;
+    expect(document.querySelector('.st-canvas-layer')).not.toBeNull();
+
+    document.querySelector<HTMLButtonElement>('#tab-architecture')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.st-canvas-layer')).toBeNull());
+    expect(controller.active()).toBe('architecture');
+    expect(document.querySelectorAll('.st-scene-layer[data-scene="proofs"]')).toHaveLength(1);
+    controller.destroy();
+    vi.doUnmock('./trilogy/sculpture/architecture');
+    vi.unstubAllGlobals();
+  });
+
   it('switches films on tab click and keyboard arrows and keeps the URL in sync', () => {
     const { controller, audio } = setup();
     document.querySelector<HTMLButtonElement>('#tab-architecture')!.click();
