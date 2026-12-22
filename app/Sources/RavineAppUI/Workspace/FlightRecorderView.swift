@@ -227,7 +227,7 @@ enum WorkbenchRecordFormatter {
 
     /// `port` is the port a line about one names by its row, when the line that opened it is held.
     static func controlText(_ line: RecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
-        if let service = ServiceRecordText.text(of: line) { return service }
+        if let service = ServiceRecordText.text(of: line, on: host) { return service }
         let f = line.fields
         if let action = f["action"]?.stringValue {
             switch action {

@@ -103,7 +103,7 @@ enum RecordLineWords {
             let old = line.fields["old_path"]?.stringValue
             return "\(plain(line.fields["op"]?.stringValue ?? "change"))\(cuts): \(old.map { "\(name: $0) → " } ?? "")\(name: path)"
         case .hostReached, .control, .report, .other, .network: return nil
-        case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line).map { "\($0)" }
+        case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line, on: host).map { "\($0)" }
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
              .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:

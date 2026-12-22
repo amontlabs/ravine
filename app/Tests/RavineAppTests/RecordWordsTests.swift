@@ -160,6 +160,18 @@ import Testing
         #expect(words("reply_cut", ["id": 1, "call": 1, "port": 11434, "why": "grant-revoked"], outside: "boundary")
             == "Cut short a reply of port 11434 on devbox: grant revoked")
         #expect(Self.words("rule_added", Self.rule(["action": "allow", "host": "", "service": 11434])).hasSuffix("on this Mac"))
+        // What the row, VoiceOver, the filter and a folded run read is one text.
+        let lines = [
+            Self.line("service_granted", ["computer_id": 1, "grant": ["port": 11434, "name": "ollama", "grant": 5]]),
+            Self.line("control", ["action": "grant_service", "port": 11434, "name": "ollama"]),
+        ]
+        for line in lines {
+            let row = RecorderModel.DisplayRow(PresentedRecordLine(line), on: devbox)
+            #expect(row.plainText == "Let this computer reach port 11434 on devbox, as ollama")
+            #expect(WorkbenchRecordFormatter.controlText(line, on: devbox) == row.plainText)
+            #expect(WorkbenchRecordFormatter.controlText(line) == "Let this computer reach port 11434 on this Mac, as ollama")
+        }
+        #expect(words("service_revoked", ["computer_id": 1, "port": 11434]) == "Took back port 11434 of devbox")
     }
 
     // MARK: Links
