@@ -107,6 +107,15 @@ pub fn listen(path: []const u8) ListenError!Fd {
 }
 
 pub fn connect(path: []const u8) ConnectError!Fd {
+    return connectWithin(path, connect_wait_ms);
+}
+
+/// How long a listener with no room in its queue is waited for: one that takes no connection is
+/// not reached. A Mac says so at once.
+const connect_wait_ms = 10_000;
+
+/// `connect`, which waits `wait_ms` at the most.
+pub fn connectWithin(path: []const u8, wait_ms: u32) ConnectError!Fd {
     const addr = try sockaddrOf(path);
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.EngineUnreachable;
@@ -114,6 +123,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
     cloexec(fd);
     noSigpipe(fd);
     makeRoom(fd, connection_room);
+    setTimeouts(fd, wait_ms);
     while (true) {
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) break;
         switch (c.errno(@as(c_int, -1))) {
@@ -121,6 +131,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
             else => return error.EngineUnreachable,
         }
     }
+    setTimeouts(fd, 0);
     return fd;
 }
 
@@ -787,4 +798,35 @@ test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot 
     try std.testing.expectError(error.PathTooLong, helperSocketPath(&buf, &dir, 1));
     try std.testing.expectError(error.BadPath, helperSocketPath(&buf, "/data\x00/x", 1));
     try std.testing.expect(path_len_max >= helper_path_max);
+}
+
+test "a listener that takes no connection and whose queue is full holds a connect no longer than its time" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/s", .{td.path()});
+    const listener = try listen(path);
+    defer close(listener);
+    var held: [256]Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| close(fd);
+    while (n < held.len) : (n += 1) {
+        const started = connectStarted(path) catch break;
+        held[n] = started.fd;
+        if (started.pending) {
+            n += 1;
+            break;
+        }
+    }
+    try std.testing.expect(n < held.len);
+    try std.testing.expectError(error.EngineUnreachable, connectWithin(path, 100));
+    // Once there is room, a connection is made, and what it then waits for is its owner's to say.
+    const taken = (try acceptNext(listener)).?;
+    defer close(taken);
+    const fd = try connectWithin(path, 20_000);
+    defer close(fd);
+    var left: c.timeval = undefined;
+    var len: c.socklen_t = @sizeOf(c.timeval);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, @ptrCast(&left), &len));
+    try std.testing.expectEqual(@as(i64, 0), @as(i64, left.sec) + left.usec);
 }
