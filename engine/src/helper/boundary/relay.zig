@@ -43,6 +43,9 @@ const placeholders = @import("placeholders.zig");
 /// Limits on each phase of a connection, in milliseconds on the monotonic clock.
 pub const Timeouts = struct {
     handshake_ms: i32 = 10_000,
+    /// How long an open computer's program may say nothing before its host is asked whether it
+    /// speaks first.
+    silence_ms: i32 = 250,
     connect_ms: i32 = 10_000,
     /// Total time for the program to finish sending one request head (after the handshake for
     /// the first request, or after the first byte arrives on a keep-alive connection).
@@ -1083,6 +1086,11 @@ const Connection = struct {
     hello_buf: [5 + clienthello.record_max]u8 = undefined,
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
+    /// The host's side of a connection whose host spoke first, opened to find that out; -1 for
+    /// none.
+    spoke_first: net.Fd = -1,
+    /// When the program must have said what the connection is.
+    hello_deadline: i64 = 0,
 
     /// The dialed address as the record writes it, empty before one is chosen.
     fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
@@ -1118,6 +1126,8 @@ const Connection = struct {
     /// Takes the connection out of the registry, once its sockets are closed and every value it
     /// held wiped, and lets go of its policy.
     fn leave(self: *Connection) void {
+        if (self.spoke_first >= 0) net.close(self.spoke_first);
+        self.spoke_first = -1;
         self.registry().leave(&self.entry);
         if (self.applied) |a| a.release();
         self.applied = null;
@@ -1147,6 +1157,11 @@ const Connection = struct {
     /// connection was refused for want of one. With `allow_plain_tcp`, what is no hello is an
     /// empty one, of a program that does not speak TLS.
     fn peekClientHello(self: *Connection, allow_plain_tcp: bool) ?clienthello.Hello {
+        self.hello_deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
+        if (allow_plain_tcp and self.hostSpeaksFirst()) {
+            self.send_tls_alert = false;
+            return .{};
+        }
         return self.readHello() catch |err| {
             switch (err) {
                 error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
@@ -1166,8 +1181,40 @@ const Connection = struct {
         };
     }
 
+    /// Whether the connection is one where the host speaks first, as those of mail, FTP and MySQL
+    /// are. Asked only of a program that says nothing for a while: the host is then reached at
+    /// the address the program asked for, and whoever speaks first tells. No TLS host speaks
+    /// before the hello, so a program that only waits before its own gains nothing by it: that
+    /// connection to the host is closed, and its hello is read and decided on as any other.
+    fn hostSpeaksFirst(self: *Connection) bool {
+        const asked = self.asked orelse return false;
+        const timeouts = self.shared.timeouts;
+        const silent = if (net.waitOr(self.client.fd, true, @min(timeouts.silence_ms, timeouts.handshake_ms), self.cancel)) |_| false else |err| switch (err) {
+            error.TimedOut => true,
+            error.Closed => false,
+        };
+        if (!silent) return false;
+        // One that cannot be reached is refused for what it is, by whoever dials it next.
+        const fd = self.dialHost(asked) catch return true;
+        var fds = [3]c.pollfd{
+            .{ .fd = self.client.fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = self.cancel, .events = c.POLL.IN, .revents = 0 },
+        };
+        net.pollUntil(&fds, self.hello_deadline) catch {
+            net.close(fd);
+            return false;
+        };
+        if (fds[0].revents != 0) {
+            net.close(fd);
+            return false;
+        }
+        self.spoke_first = fd;
+        return true;
+    }
+
     fn readHello(self: *Connection) (net.Error || clienthello.Error)!clienthello.Hello {
-        var peeker: Peeker = .{ .fd = self.client.fd, .cancel = self.cancel, .deadline = net.deadlineIn(self.shared.timeouts.handshake_ms) };
+        var peeker: Peeker = .{ .fd = self.client.fd, .cancel = self.cancel, .deadline = self.hello_deadline };
         while (true) {
             const got = try peeker.more(&self.hello_buf);
             const len = try clienthello.recordLength(got) orelse continue;
@@ -1348,7 +1395,7 @@ const Connection = struct {
     /// Opens the host's side at `address`. When it cannot, gives `yes` back, refuses the
     /// connection and returns false.
     fn connectHost(self: *Connection, address: net.Address, yes: ?hold.Yes, hello: *const clienthello.Hello) bool {
-        self.upstream.fd = self.dialHost(address) catch |err| {
+        self.upstream.fd = self.takeSpokeFirst() orelse self.dialHost(address) catch |err| {
             self.giveBack(yes);
             switch (err) {
                 error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, hello),
@@ -1364,6 +1411,12 @@ const Connection = struct {
         self.endUpstream(false);
         self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
         return false;
+    }
+
+    fn takeSpokeFirst(self: *Connection) ?net.Fd {
+        if (self.spoke_first < 0) return null;
+        defer self.spoke_first = -1;
+        return self.spoke_first;
     }
 
     fn dialHost(self: *Connection, address: net.Address) net.DialError!net.Fd {
@@ -1871,18 +1924,10 @@ const Tunnel = struct {
             p.fd = s.fd;
             p.events |= if (writes != w.crossed) c.POLL.OUT else c.POLL.IN;
         }
-        while (true) {
-            const rc = c.poll(&fds, 3, if (now) 0 else try net.leftMs(deadline));
-            if (rc >= 0) {
-                if (fds[2].revents != 0) return error.Closed;
-                if (rc == 0 and !now) return error.TimedOut;
-                return;
-            }
-            switch (c.errno(rc)) {
-                .INTR => {},
-                else => return error.Closed,
-            }
-        }
+        net.pollUntil(&fds, if (now) net.monotonicMs() else deadline) catch |err| switch (err) {
+            error.TimedOut => if (!now) return err,
+            error.Closed => return err,
+        };
     }
 };
 
@@ -3060,21 +3105,7 @@ const Exchange = struct {
                 .{ .fd = upstream.fd, .events = c.POLL.IN, .revents = 0 },
                 .{ .fd = self.conn.cancel, .events = c.POLL.IN, .revents = 0 },
             };
-            try pollUntil(&fds, deadline);
-        }
-    }
-
-    /// Waits until one of `fds` is ready. `error.Closed` when it is the last, the connection's
-    /// cancel.
-    fn pollUntil(fds: *[3]c.pollfd, deadline: i64) net.Error!void {
-        while (true) {
-            const rc = c.poll(fds, 3, try net.leftMs(deadline));
-            if (rc > 0) return if (fds[2].revents != 0) error.Closed else {};
-            if (rc == 0) return error.TimedOut;
-            switch (c.errno(rc)) {
-                .INTR => {},
-                else => return error.Closed,
-            }
+            try net.pollUntil(&fds, deadline);
         }
     }
 
@@ -3585,7 +3616,7 @@ const Exchange = struct {
         for (fds[0..2]) |*p| {
             if (p.events == 0) p.fd = -1;
         }
-        try pollUntil(&fds, limit.at);
+        try net.pollUntil(&fds, limit.at);
     }
 
     /// Reads what the host sends into `buf`. 0 at its end.
@@ -8247,4 +8278,64 @@ test "a reply to a request that waits to send its body ends the connection, and 
     try expectNext(t.program, no);
     try testing.expect(try t.program.ended());
     try testing.expectEqual(@as(usize, 0), try t.host.readSome(&buf));
+}
+
+test "an open computer's connection reaches a host that speaks first" {
+    const host_fd = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(host_fd);
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.timeouts.handshake_ms = 1500;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "speaks-first");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    try (Peer{ .fd = fd }).write(&proxyHeader(net.Address.loopback(net.boundPort(host_fd))));
+    var pfd = [1]c.pollfd{.{ .fd = host_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 5000));
+    const at_host = net.accept(host_fd) orelse return error.TestUnexpectedResult;
+    defer net.close(at_host);
+    const banner = "220 mail.example ESMTP\r\n";
+    try (Peer{ .fd = at_host }).write(banner);
+    try expectNext(.{ .fd = fd }, banner);
+    // The same connection carries what the program answers.
+    try (Peer{ .fd = fd }).write("EHLO c1\r\n");
+    try expectNext(.{ .fd = at_host }, "EHLO c1\r\n");
+}
+
+test "a program that waits before its hello is held to the rules of the name in it" {
+    const host_fd = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(host_fd);
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r","rules":[{"id":"no-evil","action":"deny","host":"evil.example"}]}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.timeouts.silence_ms = 10;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "late-hello");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(net.boundPort(host_fd))));
+    // The boundary has reached the host, which says nothing.
+    var pfd = [1]c.pollfd{.{ .fd = host_fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 5000));
+    const at_host = net.accept(host_fd) orelse return error.TestUnexpectedResult;
+    defer net.close(at_host);
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "evil.example" });
+    try p.write(hello.items);
+    try expectNext(p, &clienthello.alert(clienthello.alert_access_denied));
+    try waitRecorded(h, "\"way\":\"refused\",\"why\":\"denied-by-rule\"");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try (Peer{ .fd = at_host }).readSome(&buf));
 }

@@ -830,6 +830,25 @@ pub fn waitUntilEither(fd: Fd, for_read: bool, deadline: i64, cancel: Fd, also: 
     }
 }
 
+/// Waits until one of `fds` is ready, by an absolute `deadline`; those that are say so in
+/// `revents`. The last is what ends every wait, as `cancel` of `waitOr`: `error.Closed` once it
+/// is readable. A deadline that passed still looks once.
+pub fn pollUntil(fds: *[3]c.pollfd, deadline: i64) Error!void {
+    while (true) {
+        const left = leftMs(deadline) catch |err| switch (err) {
+            error.TimedOut => 0,
+            error.Closed => return err,
+        };
+        const rc = c.poll(fds, 3, left);
+        if (rc > 0) return if (fds[2].revents != 0) error.Closed else {};
+        if (rc == 0) return error.TimedOut;
+        switch (c.errno(rc)) {
+            .INTR => {},
+            else => return error.Closed,
+        }
+    }
+}
+
 /// Looks at the first bytes a socket holds without taking them, until `need` says how many it
 /// wants or the limit passes. Returns how many of `buf` are filled.
 pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
