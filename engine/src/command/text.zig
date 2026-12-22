@@ -71,7 +71,17 @@ pub fn writeRows(w: *Writer, first: []const u8, next: []const u8, content: []con
     try w.writeAll(first);
     var cols: usize = 0;
     var it: printable.Iterator = .{ .bytes = content };
-    while (it.next()) |item| {
+    while (it.at < content.len) {
+        // Printable ASCII, a column each, goes out up to the end of the row at once.
+        const rest = content[it.at..];
+        const ascii = printable.asciiSafeSpan(rest[0..@min(rest.len, room -| cols)], .{});
+        if (ascii > 0) {
+            try w.writeAll(rest[0..ascii]);
+            it.at += ascii;
+            cols += ascii;
+            continue;
+        }
+        const item = it.next() orelse break;
         const cp_cols: usize, const bytes: []const u8 = switch (item) {
             .char => |c| .{ printable.columnsOf(c.cp), c.bytes },
             // Escaped text holds none; one would take a column, shown as the terminal shows it.
@@ -1247,6 +1257,40 @@ test "bidi controls, zero-width characters and separators are escaped" {
     const out = try render(writeEscaped, .{"a\u{202e}b\u{200b}c\u{2028}d\u{feff}e\u{2066}f\u{e0041}g"});
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("a\\u{202e}b\\u{200b}c\\u{2028}d\\u{feff}e\\u{2066}f\\u{e0041}g", out);
+}
+
+test "rows are cut as one character at a time would cut them, whatever the text and the width" {
+    const pieces = [_][]const u8{ "a", "bc", "/v1/messages", "\u{e9}", "\u{6f22}\u{5b57}", "\\x1b[31m", "\xff", "a long run of plain words with no end in sight, " };
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    for (0..500) |_| {
+        var content: Writer.Allocating = .init(testing.allocator);
+        defer content.deinit();
+        for (0..random.uintLessThan(usize, 12)) |_| try content.writer.writeAll(pieces[random.uintLessThan(usize, pieces.len)]);
+        const width = random.intRangeAtMost(usize, 0, 90);
+        const room = @max(width, width_min) - 2;
+        var want: Writer.Allocating = .init(testing.allocator);
+        defer want.deinit();
+        try want.writer.writeAll("> ");
+        var cols: usize = 0;
+        var it: printable.Iterator = .{ .bytes = content.written() };
+        while (it.next()) |item| {
+            const taken: usize, const bytes: []const u8 = switch (item) {
+                .char => |c| .{ printable.columnsOf(c.cp), c.bytes },
+                .byte => |*b| .{ 1, b[0..1] },
+            };
+            if (cols + taken > room) {
+                try want.writer.writeAll("\n. ");
+                cols = 0;
+            }
+            try want.writer.writeAll(bytes);
+            cols += taken;
+        }
+        try want.writer.writeAll("\n");
+        const got = try render(writeRows, .{ "> ", ". ", content.written(), width });
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want.written(), got);
+    }
 }
 
 test "a row stays within its width where a terminal shows every character past ASCII two columns wide" {
