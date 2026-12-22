@@ -857,6 +857,11 @@ fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!RavineBuf {
 
 /// What `write(jw, ctx)` writes, in a buffer the caller owns.
 fn jsonBufWith(ctx: anytype, comptime write: anytype) error{OutOfMemory}!RavineBuf {
+    return adoptOwnedBuf(try jsonWith(ctx, write));
+}
+
+/// What `write(jw, ctx)` writes, of `g.gpa`.
+fn jsonWith(ctx: anytype, comptime write: anytype) error{OutOfMemory}![]u8 {
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
@@ -864,7 +869,7 @@ fn jsonBufWith(ctx: anytype, comptime write: anytype) error{OutOfMemory}!RavineB
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return error.OutOfMemory,
     };
-    return adoptOwnedBuf(try aw.toOwnedSlice());
+    return aw.toOwnedSlice();
 }
 
 fn writeAnything(jw: *json.Stringify, value: anytype) json.Error!void {
@@ -1862,7 +1867,11 @@ pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr
                     .@"error" = if (x.reason.len == 0) @tagName(x.code) else x.reason.slice(),
                     .field = x.field.slice(),
                 };
-                const message = jsonBufWith(said, writeAnything) catch |err| switch (err) {
+                const reason = jsonWith(said, writeAnything) catch |err| switch (err) {
+                    error.OutOfMemory => break :blk noMemory(),
+                };
+                // A library that is stopping hands out no message: the refusal goes without one.
+                const message = adoptOwnedBuf(reason) catch |err| switch (err) {
                     error.OutOfMemory => empty_buf,
                 };
                 break :blk .{ .code = @intCast(@backingInt(x.code)), .message = message };

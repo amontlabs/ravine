@@ -3621,6 +3621,30 @@ test "B18b: secrets.add details_json uses name per mvp-api-v3" {
     try expectLacks(details, "\"secret_name\"");
 }
 
+test "a refused extension import with no memory for its reason answers out_of_memory" {
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    ravine.useAllocator(failing.allocator());
+    defer ravine.useAllocator(null);
+    try expectOk(ravine.ravine_client_init());
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-import-oom");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
+    defer r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var out: ravine.RavineBuf = undefined;
+    // With memory, the refusal; then every allocation once the call has its connection fails.
+    try expectCode(@backingInt(api.ErrorCode.manifest_refused), ravine.ravine_extensions_import(a, str(bad_host_manifest), &out));
+    failing.fail_index = failing.alloc_index;
+    const st = ravine.ravine_extensions_import(a, str(bad_host_manifest), &out);
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(failing.has_induced_failure);
+    try expectCode(@backingInt(ravine.Code.out_of_memory), st);
+}
+
 test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and closed handle" {
     try begin();
     var tmp = try support.TmpDir.make("c-engine-stop");
