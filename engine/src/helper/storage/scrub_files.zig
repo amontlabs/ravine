@@ -161,9 +161,30 @@ pub const Fs = struct {
         }
     }
 
+    const Found = struct { ino: u32, block: u64 };
+
+    /// The entry named `name` in directory `dir`, of inode `ino` when that is given, and the block
+    /// that holds it. Null when there is none, or when `dir` is no directory: the guest may have
+    /// a file or a symbolic link where the scrub looks for a directory.
+    fn find(self: *Fs, dir: u32, name: []const u8, ino: ?u32) Error!?Found {
+        const Find = struct {
+            name: []const u8,
+            ino: ?u32,
+            found: ?Found = null,
+            fn visit(f: *@This(), b: u64, e: ext4.Dirent) Error!bool {
+                if (e.ino != f.ino orelse e.ino or !std.mem.eql(u8, e.name, f.name)) return false;
+                f.found = .{ .ino = e.ino, .block = b };
+                return true;
+            }
+        };
+        var f: Find = .{ .name = name, .ino = ino };
+        try self.entries(dir, &f, Find.visit);
+        return f.found;
+    }
+
     /// The inode named `name` in directory `dir`, or null.
     pub fn lookup(self: *Fs, dir: u32, name: []const u8) Error!?u32 {
-        return try ext4.lookupDir(self.geo, self.reader, dir, name, dir_blocks_max);
+        return if (try self.find(dir, name, null)) |f| f.ino else null;
     }
 
     /// The inode at `path` under `dir`, or null when a part is missing.
@@ -211,19 +232,7 @@ pub const Fs = struct {
 
     /// Removes the entry `name` of `ino` from directory `dir`.
     fn dropName(self: *Fs, dir: u32, ino: u32, name: []const u8) Error!void {
-        const Find = struct {
-            name: []const u8,
-            ino: u32,
-            block: ?u64 = null,
-            fn visit(f: *@This(), b: u64, e: ext4.Dirent) Error!bool {
-                if (e.ino != f.ino or !std.mem.eql(u8, e.name, f.name)) return false;
-                f.block = b;
-                return true;
-            }
-        };
-        var f: Find = .{ .name = name, .ino = ino };
-        try self.entries(dir, &f, Find.visit);
-        const b = f.block orelse return;
+        const b = (try self.find(dir, name, ino) orelse return).block;
         var block: Block = undefined;
         try self.reader.get(b, &block);
         // On a checksummed filesystem the block must carry its tail and a checksum that holds:

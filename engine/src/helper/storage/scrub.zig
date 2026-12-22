@@ -555,6 +555,30 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     try testing.expectEqual(@as(usize, 1), names);
 }
 
+test "the scrub passes over a file or a symbolic link where it looks for a directory" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    const root = image.root_block;
+    // `/etc/ssh` a file; `/root/.codex` a link to a directory of dotfiles; a file among the homes.
+    try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
+    try image.makeFile(d, 14, 41, 40, "ssh", "no directory");
+    try image.makeDir(d, 15, 42, image.root_ino, root, "root");
+    image.writeInode(d, 16, 0xA1FF, 13, 1, 0, 0, 1);
+    @memcpy(inodeBytes(d, 16)[40..53], "dotfiles/.cdx");
+    image.setInodeUsed(d, 16, true);
+    try image.addEntry(d, 42, 16, ".codex", 7);
+    try image.makeFile(d, 17, 43, 42, ".claude.json", "{\"k\":\"claudejsonsecret\"}");
+    try image.makeDir(d, 18, 44, image.root_ino, root, "home");
+    try image.makeFile(d, 19, 45, 44, "README", "the homes");
+    try image.makeDir(d, 20, 46, 18, 44, "ana");
+    try image.makeFile(d, 21, 47, 46, ".claude.json", "{\"k\":\"anasecret\"}");
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    for ([_][]const u8{ "claudejsonsecret", "anasecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
+    for ([_][]const u8{ "no directory", "the homes", "dotfiles/.cdx" }) |kept| try testing.expect(std.mem.indexOf(u8, out, kept) != null);
+}
+
 test "the scrub finds a token split across a file's blocks that are not next to each other" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
