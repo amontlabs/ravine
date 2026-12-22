@@ -162,6 +162,8 @@ public struct FleetComputerRow: Identifiable, Equatable, Sendable {
     /// `api` on this Mac, `api.devbox` on host `devbox`.
     public let qualifiedName: String
     public let state: ComputerState
+    /// Why it is paused, when nobody asked for it.
+    public let pauseCause: PauseCause?
     public let waitingAsks: Int
     /// False while its host is not reached: what is shown is the last state seen.
     public let actionsEnabled: Bool
@@ -1648,6 +1650,7 @@ public final class FleetStore {
                     name: c.name,
                     qualifiedName: host.qualifiedName(c.name),
                     state: c.state,
+                    pauseCause: c.pauseCause,
                     waitingAsks: waitingByComputer[c.id, default: 0],
                     actionsEnabled: reach.isLive)
             }

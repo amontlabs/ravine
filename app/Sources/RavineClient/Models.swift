@@ -35,6 +35,13 @@ public enum ComputerState: String, Codable, Sendable, CaseIterable {
     case notObserved = "not_observed"
 }
 
+/// Why a computer is paused that nobody asked to pause: the disk of the machine it runs on had no
+/// room for what its programs wrote, or failed in another way.
+public enum PauseCause: String, Codable, Sendable, CaseIterable {
+    case diskFull = "disk_full"
+    case diskFailed = "disk_failed"
+}
+
 extension ComputerState {
     /// Whether a stop may be asked of a computer in this state: one that runs or is paused, and
     /// one the engine lost sight of, which a stop brings back to a state it knows. Every place
@@ -180,6 +187,9 @@ public struct ComputerRow: Hashable, Sendable, Decodable {
     /// (`host-service-channel`). A grant is here once its helper applied it, and gone from your
     /// revoke on. A fork starts with none.
     public let services: [ServiceGrant]
+    /// Why it is paused, when nobody asked for it. Kept while an operation that may leave it paused
+    /// holds it, and nil once it runs again or stopped.
+    public let pauseCause: PauseCause?
 }
 
 /// A channel you granted a computer to `127.0.0.1:port` of your Mac. `name` is the name you gave
@@ -201,7 +211,7 @@ public struct ServiceGrant: Hashable, Sendable, Decodable {
 }
 
 extension ComputerRow {
-    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts, askUnlisted, askRevision, services }
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts, askUnlisted, askRevision, services, pauseCause }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -219,6 +229,7 @@ extension ComputerRow {
         askUnlisted = try c.decode(Bool.self, forKey: .askUnlisted)
         askRevision = try c.decode(UInt64.self, forKey: .askRevision)
         services = try c.decode([ServiceGrant].self, forKey: .services)
+        pauseCause = try c.decodeIfPresent(PauseCause.self, forKey: .pauseCause)
     }
 }
 

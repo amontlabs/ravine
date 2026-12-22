@@ -322,6 +322,12 @@ private struct DeckComputerRow: View {
                     .foregroundStyle(palette.crimsonText)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, 4)
+            } else if computer.pauseCause != nil {
+                // Nobody asked for this pause, and the window that shows its notice may be closed.
+                Text(computer.stateWord)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .padding(.bottom, 4)
             }
         }
         // A confirmation goes once the computer can no longer take it: it changed state, is

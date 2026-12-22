@@ -18,6 +18,7 @@
 //!
 //! ```
 //! link <computer> <url>                          a program inside asks to open a link
+//! pause <computer> disk_full|disk_failed           its helper pauses it for the disk under it
 //! record <computer> fact|report <kind> <json>      a line of the computer's record from outside
 //! stop                                             stop the engine cleanly
 //! ```
@@ -60,6 +61,7 @@ pub const Refusal = enum {
     invalid_kind,
     invalid_url,
     invalid_link,
+    invalid_cause,
     invalid_payload,
     reserved_field,
     secret_in_line,
@@ -126,11 +128,14 @@ pub const Record = struct {
     payload: []const u8,
 };
 
+pub const Pause = struct { computer: u64, cause: api.PauseCause };
+
 pub const Command = union(enum) {
     /// A blank line: no answer.
     empty,
     stop,
     link: Link,
+    pause: Pause,
     record: Record,
 };
 
@@ -195,6 +200,12 @@ pub fn parseCommand(raw: []const u8) Parsed {
         // The engine reads a callback port from the URL's `redirect_uri`, never from beside it.
         if (w.next() != null) return .{ .refused = .extra_argument };
         return .{ .command = .{ .link = .{ .computer = computer, .url = url } } };
+    }
+    if (std.mem.eql(u8, verb, "pause")) {
+        const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
+        const cause = std.meta.stringToEnum(api.PauseCause, w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_cause };
+        if (w.next() != null) return .{ .refused = .extra_argument };
+        return .{ .command = .{ .pause = .{ .computer = computer, .cause = cause } } };
     }
     if (std.mem.eql(u8, verb, "record")) {
         const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
@@ -346,6 +357,7 @@ fn writeValue(jw: *json.Stringify, v: *const std.json.Value, filter: json.Filter
 const Job = struct {
     what: union(enum) {
         link: Link,
+        pause: Pause,
         record: struct { computer: u64, is: recorder.Is, kind: []const u8, payload: *const std.json.Value },
     },
     /// Null when the command was done.
@@ -452,11 +464,13 @@ pub const Harness = struct {
         const st = h.engine.state();
         const computer = switch (job.what) {
             .link => |l| l.computer,
+            .pause => |p| p.computer,
             .record => |r| r.computer,
         };
         if (!hasComputer(st, computer)) return job.finish(.unknown_computer);
         switch (job.what) {
             .link => |l| job.finish(h.observeLink(l)),
+            .pause => |p| job.finish(h.observePause(p)),
             .record => |r| job.finish(h.writeRecord(r.computer, r.is, r.kind, r.payload)),
         }
     }
@@ -475,6 +489,16 @@ pub const Harness = struct {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return .invalid_link,
         };
         h.mock.observe(observation) catch |err| switch (err) {
+            error.Full => return .observations_full,
+            error.NoSink => return .stopping,
+        };
+        return null;
+    }
+
+    /// Hands the engine what the driver says of a computer whose helper paused it. One that does not
+    /// run, or that an operation holds, is left as it is, as the engine leaves it.
+    fn observePause(h: *Harness, p: Pause) ?Refusal {
+        h.mock.observe(.{ .computer_paused = .{ .computer = @fromBackingInt(p.computer), .helper_gen = helperGenOf(h.engine.state(), p.computer), .cause = p.cause } }) catch |err| switch (err) {
             error.Full => return .observations_full,
             error.NoSink => return .stopping,
         };
@@ -559,6 +583,10 @@ pub const Harness = struct {
             .stop => return if (h.isClosed()) .{ .refused = .stopping } else .stopped,
             .link => |l| {
                 var job: Job = .{ .what = .{ .link = l } };
+                return answerOf(h.submit(&job));
+            },
+            .pause => |p| {
+                var job: Job = .{ .what = .{ .pause = p } };
                 return answerOf(h.submit(&job));
             },
             .record => |r| {
@@ -887,6 +915,16 @@ fn expectCommand(want: Command, line: []const u8) !void {
             return error.TestUnexpectedResult;
         },
     }
+}
+
+test "commands: a pause names its computer and one of the causes" {
+    try expectCommand(.{ .pause = .{ .computer = 3, .cause = .disk_full } }, "pause 3 disk_full");
+    try expectCommand(.{ .pause = .{ .computer = 3, .cause = .disk_failed } }, "pause 3 disk_failed");
+    try expectRefused(.missing_argument, "pause");
+    try expectRefused(.missing_argument, "pause 3");
+    try expectRefused(.invalid_computer, "pause main disk_full");
+    try expectRefused(.invalid_cause, "pause 3 full");
+    try expectRefused(.extra_argument, "pause 3 disk_full now");
 }
 
 test "commands: link, record, stop, blank lines" {

@@ -586,7 +586,7 @@ struct CheckpointSpineView: View {
         if isBusy {
             HStack(spacing: 7) {
                 BusySpinner(size: 11, color: palette.ink2)
-                Text(computer.state.workbenchWord)
+                Text(computer.stateWord)
                     .font(.ravine(.small, weight: .medium))
                     .foregroundStyle(palette.ink2)
             }
@@ -944,7 +944,7 @@ private struct SpineLeftCapStatusText: View {
                         .tracking(0.9)
                         .foregroundStyle(palette.ink3)
                         .lineLimit(1)
-                    Text(computer.state.workbenchWord)
+                    Text(computer.stateWord)
                         .font(RavineFonts.font(size: 13, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
@@ -1631,7 +1631,7 @@ private struct SpineBusyStatusView: View {
         if computer.state == .settingUp, computer.parentComputer == nil, let live = store.baseImageStatus?.compactSubtitle {
             return live
         }
-        return computer.state.workbenchWord
+        return computer.stateWord
     }
 
     var body: some View {
@@ -1647,11 +1647,12 @@ private struct SpineBusyStatusView: View {
 }
 
 extension ComputerState {
-    /// Exact workbench state wording (`DesignCopy.StateWord.*`).
-    var workbenchWord: String {
+    /// Exact workbench state wording (`DesignCopy.StateWord.*`). `cause` is why it is paused, when
+    /// nobody asked for it.
+    func workbenchWord(_ cause: PauseCause?) -> String {
         switch self {
         case .running: DesignCopy.StateWord.running
-        case .paused: DesignCopy.StateWord.paused
+        case .paused: DesignCopy.StateWord.paused(cause)
         case .stopped: DesignCopy.StateWord.stopped
         case .settingUp: DesignCopy.StateWord.settingUp
         case .starting: DesignCopy.StateWord.starting

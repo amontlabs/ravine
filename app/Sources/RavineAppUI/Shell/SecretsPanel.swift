@@ -811,7 +811,7 @@ private struct SecretRowView: View {
             MachinedMenuPicker(
                 selection: Binding(get: { picked }, set: { attachTo.set($0, in: history) }),
                 items: free.map {
-                    .init(value: $0.id, title: $0.name, detail: $0.state == .running ? nil : $0.state.title)
+                    .init(value: $0.id, title: $0.name, detail: $0.state == .running ? nil : $0.state.title($0.pauseCause))
                 },
                 placeholder: "Computer", compact: false, maxWidth: 118, accessibilityTitle: "Attach to computer"
             )

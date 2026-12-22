@@ -282,6 +282,29 @@ extension RavineE2ETests {
             }
         }
 
+        /// A helper paused its computer for a full disk, and nobody asked for it: the app shows it
+        /// paused with why, tells it once, and resumes it as any other.
+        @MainActor @Test func aPauseForAFullDiskIsToldAndResumed() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let store = env.store
+                let main = try await env.setUp("e2e-main")
+                try await env.act(.start(computer: main), "start") { env.computer(main)?.state == .running }
+
+                #expect(try env.command("pause \(main) disk_full") == "ok")
+                try await env.waitUntil("the pause to show") { env.computer(main)?.state == .paused }
+                #expect(env.computer(main)?.pauseCause == .diskFull)
+                let told = store.toasts.items.filter { $0.about == .paused(computer: main) }
+                #expect(told.map(\.message) == [UserText.paused("e2e-main", for: .diskFull, on: .local)])
+                try await env.waitUntil("History to say why") {
+                    store.historyEntries.contains { $0.title == "Paused e2e-main: disk full" }
+                }
+
+                try await env.act(.resume(computer: main), "resume") { env.computer(main)?.state == .running }
+                #expect(env.computer(main)?.pauseCause == nil)
+                #expect(!store.toasts.items.contains { $0.about == .paused(computer: main) })
+            }
+        }
+
         /// Lines from outside the engine in a computer's record: facts, a gap, and a program's
         /// reports, among them a report named as a model call and an agent's summary. Each is
         /// shown as what it is and no report is ever shown as a fact (`never-shown-as-a-fact`);

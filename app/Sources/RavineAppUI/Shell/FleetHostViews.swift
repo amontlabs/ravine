@@ -187,7 +187,7 @@ private struct FleetComputerRowView: View {
     var body: some View {
         Button { fleet.open(row.ref) } label: {
             HStack(spacing: 7) {
-                ComputerStatusMark(state: row.state)
+                ComputerStatusMark(state: row.state, cause: row.pauseCause)
                 Text(verbatim: row.name)
                     .font(.ravineMono(.small))
                     .foregroundStyle(palette.ink)

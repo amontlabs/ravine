@@ -100,6 +100,24 @@ public enum UserText {
         return "The secret is ready. A computer sees only its placeholder, never its value."
     }
 
+    /// Why a computer is paused that nobody asked to pause, in the words the state's own are made with.
+    public static func why(_ cause: PauseCause) -> String {
+        switch cause {
+        case .diskFull: "disk full"
+        case .diskFailed: "disk error"
+        }
+    }
+
+    /// A computer paused by itself, for the disk of the machine that runs it. Nothing frees the disk
+    /// or resumes it but the person.
+    public static func paused(_ computer: String, for cause: PauseCause, on host: HostID) -> String {
+        let disk = host.isRemote ? "the disk of \(host.displayName)" : "this Mac's disk"
+        switch cause {
+        case .diskFull: return "\(computer) was paused: \(disk) was full. Resume it once there is room."
+        case .diskFailed: return "\(computer) was paused: \(disk) gave an error. Resume it to try again."
+        }
+    }
+
     public static func outcomeUnknown(_ error: RavineError) -> String {
         "\(error.userMessage) The app is reading the current state again."
     }
@@ -118,6 +136,8 @@ public enum UserText {
             exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),
+            why(.diskFull), why(.diskFailed),
+            paused("web", for: .diskFull, on: .local), paused("web", for: .diskFailed, on: .local),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
         ]
     }
@@ -139,10 +159,18 @@ public struct ToastItem: Hashable, Sendable, Identifiable {
         public let text: String
     }
 
+    /// What a notice is about, when it stands for something that still holds: a newer one about the
+    /// same thing takes its place, and it goes once the thing is over.
+    public enum Subject: Hashable, Sendable {
+        /// A computer paused for its disk. The notice offers to resume it.
+        case paused(computer: UInt64)
+    }
+
     public let id: UInt64
     public let kind: Kind
     public let message: String
     public let detail: CopyableDetail?
+    public let about: Subject?
 }
 
 /// The notices shown, newest last, at most `capacity`.
@@ -155,15 +183,24 @@ public struct ToastQueue: Equatable, Sendable {
     public init() {}
 
     @discardableResult
-    public mutating func push(_ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil) -> UInt64 {
+    public mutating func push(
+        _ kind: ToastItem.Kind, _ message: String, detail: ToastItem.CopyableDetail? = nil, about: ToastItem.Subject? = nil
+    ) -> UInt64 {
         let id = nextId
         nextId += 1
-        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail))
+        if let about { items.removeAll { $0.about == about } }
+        items.append(ToastItem(id: id, kind: kind, message: message, detail: detail, about: about))
         if items.count > Self.capacity { items.removeFirst(items.count - Self.capacity) }
         return id
     }
 
     public mutating func dismiss(_ id: UInt64) {
         items.removeAll { $0.id == id }
+    }
+
+    /// Takes away each notice about something that `holds` says is over.
+    mutating func keep(_ holds: (ToastItem.Subject) -> Bool) {
+        guard items.contains(where: { $0.about.map(holds) == false }) else { return }
+        items.removeAll { $0.about.map(holds) == false }
     }
 }

@@ -143,6 +143,25 @@ import Testing
         #expect(entries.map(\.title) == ["Set up dev-box", "Started dev-box", "Paused dev-box"])
     }
 
+    /// A computer paused by its helper, which nobody asked for, has an entry of its own that says why.
+    @Test func aPauseNobodyAskedForSaysWhy() {
+        func paused(_ cause: String?) -> (RavineEventKind, [String: Any]) {
+            (.computerState, ["computer": 1, "state": "paused", "pause_cause": cause ?? NSNull()])
+        }
+        let entries = Self.build([
+            Self.added(1, "dev-box", state: "stopped"),
+            Self.state(1, "starting"), Self.state(1, "running"), paused("disk_full"),
+            Self.state(1, "resuming"), Self.state(1, "running"), paused("disk_failed"),
+            Self.state(1, "resuming"), Self.state(1, "running"), paused(nil),
+            // The cause comes after: the pause is told once.
+            paused("disk_full"),
+        ])
+        #expect(entries.map(\.title) == [
+            "Set up dev-box", "Started dev-box", "Paused dev-box: disk full", "Resumed dev-box", "Paused dev-box: disk error",
+            "Resumed dev-box", "Paused dev-box",
+        ])
+    }
+
     /// A state change whose state before is not known makes no entry.
     @Test func aStateChangeWithoutItsStateBeforeSaysNothing() {
         let entries = Self.build([Self.state(1, "running"), Self.state(1, "stopped")])

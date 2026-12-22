@@ -315,6 +315,8 @@ enum DesignCopy {
     enum StateWord {
         static let running = "Running"
         static let paused = "Paused"
+        static let pausedDiskFull = "Paused: disk full"
+        static let pausedDiskFailed = "Paused: disk error"
         static let stopped = "Stopped"
         static let settingUp = "Setting up…"
         static let starting = "Starting…"

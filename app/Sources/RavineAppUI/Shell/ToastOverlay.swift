@@ -93,6 +93,9 @@ private struct ToastCard: View {
                 if let detail = item.detail {
                     detailRow(detail)
                 }
+                if case .paused(let computer) = item.about {
+                    resumeButton(computer)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             IconButton(symbol: "xmark", title: "Close", compact: true) {
@@ -114,6 +117,17 @@ private struct ToastCard: View {
             store.dismissToast(item.id)
         }
         .resetCopyFlash($copied)
+    }
+
+    /// Resumes the computer the notice tells was paused. The notice goes once it runs.
+    private func resumeButton(_ id: UInt64) -> some View {
+        let history = store.projection?.history
+        let computer = store.projection?.computer(id)
+        let ready = computer?.state == .paused && computer?.op == nil && store.actions[.computer(id)] == nil
+        return ActionButton(title: UserAction.Kind.resume.title, symbol: "play", size: .compact) {
+            _ = store.submit(.resume(computer: id), history: history)
+        }
+        .disabled(!ready || !store.connectionState.isLive)
     }
 
     private func detailRow(_ detail: ToastItem.CopyableDetail) -> some View {

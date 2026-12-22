@@ -26,7 +26,7 @@ struct ComputerSwitcher: View {
             }
         }
         .buttonStyle(TitlebarFlatButtonStyle(active: shell.showsSwitcher, leadingPadding: 5, trailingPadding: 6))
-        .help("\(computer.name) · \(computer.state.workbenchWord) · \(computer.networkMode.rawValue) · Switch computer")
+        .help("\(computer.name) · \(computer.stateWord) · \(computer.networkMode.rawValue) · Switch computer")
         .accessibilityLabel("Switch computer")
         .accessibilityValue(computer.name)
         .accessibilityIdentifier(RavineAccessibilityID.topBarSwitcher)
@@ -325,7 +325,7 @@ struct PeerSwitcherLayer: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(verbatim: "\(computer.state.workbenchWord) · \(computer.networkMode.rawValue)")
+                Text(verbatim: "\(computer.stateWord) · \(computer.networkMode.rawValue)")
                     .font(RavineFonts.monoFont(size: 11.5))
                     .foregroundStyle(palette.ink3)
                     .lineLimit(1)

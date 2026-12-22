@@ -176,7 +176,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"call_refused","data":{"session":3,"number":9,"code":"port_busy"}}"#, .callRefused(refused(3, 9, "port_busy"))),
         (#"{"kind":"computer_added","data":{"computer":2,"name":"try","state":"setting_up","network_mode":"closed","parent_computer":1,"parent_checkpoint":4,"op":8}}"#,
          .computerAdded(.init(computer: 2, name: "try", state: .settingUp, networkMode: .closed, parentComputer: 1, parentCheckpoint: 4, op: 8))),
-        (#"{"kind":"computer_state","data":{"computer":2,"state":"restoring"}}"#, .computerState(computer: 2, state: .restoring)),
+        (#"{"kind":"computer_state","data":{"computer":2,"state":"paused","pause_cause":"disk_full"}}"#,
+         .computerState(computer: 2, state: .paused, pauseCause: .diskFull)),
         (#"{"kind":"computer_dropped","data":{"computer":2}}"#, .computerDropped(computer: 2)),
         (#"{"kind":"computer_checkpoint","data":{"computer":2,"checkpoint":5,"parent":null,"taken":true,"label":"before tests"}}"#,
          .computerCheckpoint(.init(computer: 2, checkpoint: 5, parent: nil, taken: true, label: "before tests"))),
@@ -249,6 +250,22 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         ]
         for (text, expected) in cases {
             #expect(try RavineJSON.decoder().decode(RavineEvent.self, from: json(text)) == expected, "\(text)")
+        }
+    }
+
+    /// A computer says why it is paused in its row, its summary and its event. One that says nothing,
+    /// as an older record does, is paused for no cause the app knows.
+    @Test func whyAComputerIsPausedDecodesAndMayBeLeftOut() throws {
+        func event(_ data: String) throws -> RavineEvent {
+            try RavineJSON.decoder().decode(RavineEvent.self, from: json(#"{"kind":"computer_state","data":{\#(data)}}"#))
+        }
+        #expect(try event(#""computer":2,"state":"restoring""#) == .computerState(computer: 2, state: .restoring))
+        #expect(try event(#""computer":2,"state":"running","pause_cause":null"#) == .computerState(computer: 2, state: .running))
+        #expect(try event(#""computer":2,"state":"paused","pause_cause":"disk_failed""#)
+            == .computerState(computer: 2, state: .paused, pauseCause: .diskFailed))
+        let row = #""id":2,"name":"b","state":"paused","network_mode":"closed","last_checkpoint":null,"parent_computer":null,"parent_checkpoint":null,"op":null,"hosts":[],"read_hosts":[],"ask_unlisted":false,"ask_revision":0,"services":[]"#
+        for (more, cause) in [("", PauseCause?.none), (#","pause_cause":null"#, nil), (#","pause_cause":"disk_full""#, .diskFull)] {
+            #expect(try RavineJSON.decode(ComputerRow.self, from: json(#"{"v":10,\#(row)\#(more)}"#)).pauseCause == cause)
         }
     }
 

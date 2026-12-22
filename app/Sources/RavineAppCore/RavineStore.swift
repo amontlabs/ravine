@@ -432,12 +432,31 @@ public final class RavineStore {
     }
 
     private func show(_ p: RavineProjection) {
+        tellPauses(from: projection, to: p)
         projection = p
         projectionObserver?(p)
         tracer?.record(category: .store, name: "store.projection", fields: [
             "history": String(p.history.prefix(8)), "seq": String(p.seq), "computers": String(p.computers.count),
             "secrets": String(p.secrets.count), "pending": String(self.actions.underWay.count),
         ])
+    }
+
+    /// Tells of each computer that `next` shows paused for its disk and `previous` did not: one notice
+    /// a pause, also of one from before the app opened, and none when the engine is reached again
+    /// and still says so. A notice goes once its computer is no longer paused for that, since
+    /// what it asks is done.
+    private func tellPauses(from previous: RavineProjection?, to next: RavineProjection) {
+        toasts.keep { about in
+            switch about {
+            case .paused(let c): next.computer(c)?.pauseCause != nil
+            }
+        }
+        let before = previous?.history == next.history ? previous : nil
+        for computer in next.computers {
+            guard let cause = computer.pauseCause, before?.computer(computer.id)?.pauseCause == nil else { continue }
+            toasts.push(
+                .warning, UserText.paused(computer.name, for: cause, on: host), about: .paused(computer: computer.id))
+        }
     }
 
     private func setPhase(_ p: SessionPhase) {
@@ -1303,7 +1322,7 @@ public final class RavineStore {
                 id: id, name: row.name, state: row.state, networkMode: row.networkMode,
                 sshAlias: sshInfoByComputer[id]?.value?.sshAlias, waitingLinkCount: waiting[id, default: 0],
                 recentRefusedCount: feed?.aperture.refusedCount ?? 0, hasRecentGap: feed?.aperture.hasRecentGap ?? false,
-                hasVerifyFailure: feed?.verifyFailure != nil)
+                hasVerifyFailure: feed?.verifyFailure != nil, pauseCause: row.pauseCause)
         }
         let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
         let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
