@@ -3972,16 +3972,28 @@ const Exchange = struct {
         return true;
     }
 
+    const Told = struct {
+        reader: *model.MaybeReader,
+        any: bool = false,
+        pub fn plain(t: *Told, bytes: []const u8) void {
+            t.any = true;
+            t.reader.plain(bytes);
+        }
+    };
+
     /// Forwards a reply's body as it comes, and gives what it decodes to to `reader`, for as long
     /// as it can be decoded.
     fn relayUnsearched(self: *Exchange, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var body = http1.Body.init(kind);
         var decoder: ?decode.Decoder = null;
         defer if (decoder) |*d| d.deinit();
-        var read = reader.reader != null;
+        var read = reader.reader != null and kind.hasBody();
+        // Whether some of it was given to the reader, which then says itself what is missing.
+        var told: Told = .{ .reader = reader };
         if (read and !coding.isIdentity()) {
             decoder = decode.Decoder.init(coding, reply_decode_max) catch null;
             read = decoder != null;
+            if (!read) reader.not_given += 1;
         }
         while (!body.done()) {
             if (!try self.moreOfReply(kind, rest)) break;
@@ -3995,8 +4007,9 @@ const Exchange = struct {
                 const bytes = rest.*[used..][0..seg.len];
                 if (read and seg.kind.isContent()) {
                     if (decoder) |*d| {
-                        d.feed(bytes, self.dscratch, reader) catch {
+                        d.feed(bytes, self.dscratch, &told) catch {
                             read = false;
+                            if (!told.any) reader.not_given += 1;
                         };
                     } else reader.plain(bytes);
                 }
@@ -8021,7 +8034,7 @@ test "a reply that lasts until its host closes ends for the program as the host 
             try b.host.writeAll(reply, 5000);
             switch (way) {
                 .says_so => {
-                    tls.stls_shutdown(b.host.conn.?);
+                    _ = tls.stls_shutdown(b.host.conn.?);
                     _ = c.shutdown(b.host.fd, c.SHUT.RDWR);
                 },
                 .cuts => _ = c.shutdown(b.host.fd, c.SHUT.RDWR),
@@ -8046,7 +8059,7 @@ test "a host is told when the program leaves before its reply came" {
     const request = "GET /slow HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
     try b.program.writeAll(request, 5000);
     _ = try TlsConn.read(&b.host, &buf, request.len);
-    tls.stls_shutdown(b.program.conn.?);
+    _ = tls.stls_shutdown(b.program.conn.?);
     _ = c.shutdown(b.program.fd, c.SHUT.WR);
     try testing.expectEqual(@as(usize, 0), try b.host.read(&buf, 5000));
     // It may still answer, as it could without Ravine: the program may only be done sending.
@@ -8443,4 +8456,78 @@ test "a hello larger than what the socket holds by default is answered in TLS on
     try b.program.writeAll(request_k, 5000);
     const at_host = try TlsConn.read(&b.host, &buf, request_k.len + 1);
     try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-k-0123456789abcdef") != null);
+}
+
+test "a program that reads slowly is still told in TLS that its reply ended" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
+    try b.program.writeAll(request, 5000);
+    _ = try TlsConn.read(&b.host, &buf, request.len);
+    // What came with the handshake is out of the way.
+    try testing.expectEqual(net.Stream.Step.want_read, try b.program.tryRead(&buf));
+    // The reply fills what the program's socket holds, but for less than a goodbye takes: a
+    // record is 22 bytes longer than what it carries.
+    var room: c_int = 0;
+    var room_len: c.socklen_t = @sizeOf(c_int);
+    try testing.expectEqual(@as(c_int, 0), c.getsockopt(b.t.conn.client.fd, c.SOL.SOCKET, c.SO.SNDBUF, &room, &room_len));
+    const head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    const body = try testing.allocator.alloc(u8, @as(usize, @intCast(room)) - head.len - 2 * 22 - 10);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    try b.host.writeAll(head, 5000);
+    try expectWithin(&b.t.conn.client.written_total, head.len);
+    try b.host.writeAll(body, 5000);
+    try expectWithin(&b.t.conn.client.written_total, head.len + body.len);
+    b.host.endWriting(true);
+    // Long enough for the boundary to be done with the reply.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+    _ = c.nanosleep(&ts, null);
+    var n: usize = 0;
+    while (true) {
+        const k = try b.program.read(&buf, 5000);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqual(head.len + body.len, n);
+    try testing.expect(!b.program.cut_short);
+}
+
+/// Waits until the other thread's count at `count` is `want`.
+fn expectWithin(count: *const u64, want: u64) !void {
+    const deadline = net.deadlineIn(5000);
+    while (@atomicLoad(u64, count, .acquire) != want) {
+        _ = try net.leftMs(deadline);
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
+test "a model reply in a coding that is not read is said not read" {
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.anthropic.com"],"model_hosts":["api.anthropic.com"],"roots":"r"}
+    , SeenDecoders.decoders());
+    defer h.destroy();
+    for ([_][]const u8{ "compress", "gzip" }) |coding| {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        var buf: [4096]u8 = undefined;
+        try t.program.write("GET /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n");
+        _ = try t.host.message(&buf);
+        var reply_buf: [256]u8 = undefined;
+        const reply = try std.fmt.bufPrint(&reply_buf, "HTTP/1.1 200 OK\r\nContent-Encoding: {s}\r\nContent-Length: 9\r\n\r\nnot gzip!", .{coding});
+        try t.host.write(reply);
+        try expectNext(t.program, reply);
+    }
+    var at: usize = 0;
+    for (0..2) |_| {
+        const deadline = net.deadlineIn(5000);
+        while (std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1") == null) _ = net.leftMs(deadline) catch return error.NotRecorded;
+        at = std.mem.findPos(u8, try h.lines(), at, "\"not_read\":1").? + 1;
+    }
 }

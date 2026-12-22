@@ -329,10 +329,12 @@ int stls_write(stls_conn *c, const void *buf, int len) {
 
 int stls_pending(stls_conn *c) { return SSL_pending(c->ssl); }
 
-void stls_shutdown(stls_conn *c) {
+int stls_shutdown(stls_conn *c) {
     ERR_clear_error();
-    SSL_shutdown(c->ssl);
+    int rc = SSL_shutdown(c->ssl);
+    int waits = rc < 0 && SSL_get_error(c->ssl, rc) == SSL_ERROR_WANT_WRITE;
     ERR_clear_error();
+    return waits ? STLS_IO_WANT_WRITE : STLS_IO_END;
 }
 
 void stls_free(stls_conn *c) {

@@ -1014,11 +1014,23 @@ pub const Stream = struct {
         }
     }
 
+    /// How long a goodbye may wait for a peer that has not read what came before it.
+    const goodbye_ms = 1000;
+
+    /// Without its goodbye a reply reads as cut, and the socket may be full with the reply's own
+    /// last bytes.
+    fn sayGoodbye(s: *Stream, conn: *tls.Conn) void {
+        const deadline = deadlineIn(goodbye_ms);
+        while (tls.stls_shutdown(conn) == tls.io_want_write) {
+            waitUntilEither(s.fd, false, deadline, s.cancel, s.also) catch return;
+        }
+    }
+
     /// Says that nothing more is written, `clean` in TLS first. What the other side still sends
     /// can be read.
     pub fn endWriting(s: *Stream, clean: bool) void {
         if (s.conn) |conn| {
-            if (clean) tls.stls_shutdown(conn);
+            if (clean) s.sayGoodbye(conn);
         }
         _ = c.shutdown(s.fd, c.SHUT.WR);
     }
@@ -1026,7 +1038,7 @@ pub const Stream = struct {
     /// Ends the stream. `clean` says so in TLS first; without it the other side sees a cut.
     pub fn end(s: *Stream, clean: bool) void {
         if (s.conn) |conn| {
-            if (clean) tls.stls_shutdown(conn);
+            if (clean) s.sayGoodbye(conn);
             tls.stls_free(conn);
             s.conn = null;
         }

@@ -55,7 +55,9 @@ int stls_read(stls_conn *c, void *buf, int len);
 int stls_write(stls_conn *c, const void *buf, int len);
 int stls_pending(stls_conn *c);
 // Says the connection ends, in TLS. Best effort: the socket is closed by the caller.
-void stls_shutdown(stls_conn *c);
+// Says goodbye in TLS. `STLS_IO_WANT_WRITE` when the socket has no room for it yet: call it again
+// once it has. Anything else is as far as it goes.
+int stls_shutdown(stls_conn *c);
 void stls_free(stls_conn *c);
 
 void stls_failure(stls_conn *c, stls_fail *out);

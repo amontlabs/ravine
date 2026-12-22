@@ -43,7 +43,7 @@ pub extern fn stls_handshake(c: *Conn) c_int;
 pub extern fn stls_read(c: *Conn, buf: [*]u8, len: c_int) c_int;
 pub extern fn stls_write(c: *Conn, buf: [*]const u8, len: c_int) c_int;
 pub extern fn stls_pending(c: *Conn) c_int;
-pub extern fn stls_shutdown(c: *Conn) void;
+pub extern fn stls_shutdown(c: *Conn) c_int;
 pub extern fn stls_free(c: ?*Conn) void;
 pub extern fn stls_failure(c: *Conn, out: *Fail) void;
 pub extern fn stls_version(c: *Conn) [*:0]const u8;
