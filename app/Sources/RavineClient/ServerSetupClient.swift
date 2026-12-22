@@ -50,6 +50,36 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     public let serviceActive, libDirExists: Bool
     public let rootCommand: String?
     public let installPaths: ServerInstallPaths
+    /// Whether the version is that of the engine the server runs. When nothing told which it runs,
+    /// what is installed is no ground to update it: it can be a newer one.
+    public let tellsRunningEngine: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case outcome, platform, os, arch, distro, homeDir, dataDir, kvmOk, kvmDetail, cowOk, cowDetail, lingerOk
+        case lingerDetail, installedVersion, installedProtocol, installedRavinePath, serviceActive, libDirExists
+        case rootCommand, installPaths
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            outcome: try c.decode(ServerCheckOutcome.self, forKey: .outcome),
+            platform: try c.decode(RemotePlatform.self, forKey: .platform),
+            os: try c.decode(String.self, forKey: .os), arch: try c.decode(String.self, forKey: .arch),
+            distro: try c.decode(String.self, forKey: .distro), homeDir: try c.decode(String.self, forKey: .homeDir),
+            dataDir: try c.decode(String.self, forKey: .dataDir),
+            kvmOk: try c.decode(Bool.self, forKey: .kvmOk), kvmDetail: try c.decode(String.self, forKey: .kvmDetail),
+            cowOk: try c.decode(Bool.self, forKey: .cowOk), cowDetail: try c.decode(String.self, forKey: .cowDetail),
+            lingerOk: try c.decode(Bool.self, forKey: .lingerOk),
+            lingerDetail: try c.decode(String.self, forKey: .lingerDetail),
+            installedVersion: try c.decodeIfPresent(String.self, forKey: .installedVersion),
+            installedProtocol: try c.decodeIfPresent(UInt16.self, forKey: .installedProtocol),
+            installedRavinePath: try c.decodeIfPresent(String.self, forKey: .installedRavinePath),
+            serviceActive: try c.decode(Bool.self, forKey: .serviceActive),
+            libDirExists: try c.decode(Bool.self, forKey: .libDirExists),
+            rootCommand: try c.decodeIfPresent(String.self, forKey: .rootCommand),
+            installPaths: try c.decode(ServerInstallPaths.self, forKey: .installPaths))
+    }
 
     public init(
         outcome: ServerCheckOutcome, platform: RemotePlatform = .linux, os: String = "Linux", arch: String = "x86_64",
@@ -58,7 +88,8 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         lingerOk: Bool = true, lingerDetail: String = "",
         installedVersion: String? = nil, installedProtocol: UInt16? = nil, installedRavinePath: String? = nil,
         serviceActive: Bool = false, libDirExists: Bool = false, rootCommand: String? = nil,
-        installPaths: ServerInstallPaths = ServerInstallPaths(libDir: "~/.local/lib/ravine/", binLink: "~/.local/bin/ravine", serviceUnit: "~/.config/systemd/user/ravine-engine.service")
+        installPaths: ServerInstallPaths = ServerInstallPaths(libDir: "~/.local/lib/ravine/", binLink: "~/.local/bin/ravine", serviceUnit: "~/.config/systemd/user/ravine-engine.service"),
+        tellsRunningEngine: Bool = true
     ) {
         self.outcome = outcome; self.platform = platform; self.os = os; self.arch = arch; self.distro = distro
         self.homeDir = homeDir; self.dataDir = dataDir; self.kvmOk = kvmOk; self.kvmDetail = kvmDetail
@@ -66,6 +97,44 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         self.installedVersion = installedVersion; self.installedProtocol = installedProtocol
         self.installedRavinePath = installedRavinePath; self.serviceActive = serviceActive
         self.libDirExists = libDirExists; self.rootCommand = rootCommand; self.installPaths = installPaths
+        self.tellsRunningEngine = tellsRunningEngine
+    }
+
+    /// How a release and its protocol stand to those of `mine`; nil when the version does not read.
+    static func relation(_ version: String, protocol spoken: UInt16?, to mine: RavineVersionInfo) -> ComparisonResult? {
+        if let spoken, spoken > mine.protocolVersion { return .orderedDescending }
+        if let spoken, spoken < mine.minProtocol { return .orderedAscending }
+        guard let a = ReleaseVersion(version), let b = ReleaseVersion(mine.version) else { return nil }
+        if a != b { return a < b ? .orderedAscending : .orderedDescending }
+        return spoken.map { $0 < mine.protocolVersion } == true ? .orderedAscending : .orderedSame
+    }
+
+    /// This check, by the engine the server runs instead of the first `ravine` in its path. It is
+    /// newer as soon as one of the two is: an install would replace both.
+    func served(by engine: ServedEngine?, mine: RavineVersionInfo) -> ServerCheckResult {
+        guard let engine, let relation = Self.relation(engine.version, protocol: engine.protocolVersion, to: mine) else {
+            return with(outcome, installedVersion, installedProtocol, tellsRunningEngine: false)
+        }
+        if outcome == .newerInstalled { return self }
+        let ready = kvmOk && cowOk && lingerOk
+        let shown: ServerCheckOutcome = switch (outcome, relation) {
+        case (_, .orderedDescending): .newerInstalled
+        case (.olderInstalled, .orderedSame): .installed
+        case (.installed, .orderedAscending) where ready: .olderInstalled
+        default: outcome
+        }
+        return with(shown, engine.version, engine.protocolVersion, tellsRunningEngine: true)
+    }
+
+    private func with(
+        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, tellsRunningEngine: Bool
+    ) -> ServerCheckResult {
+        ServerCheckResult(
+            outcome: outcome, platform: platform, os: os, arch: arch, distro: distro, homeDir: homeDir, dataDir: dataDir,
+            kvmOk: kvmOk, kvmDetail: kvmDetail, cowOk: cowOk, cowDetail: cowDetail, lingerOk: lingerOk,
+            lingerDetail: lingerDetail, installedVersion: version, installedProtocol: spoken,
+            installedRavinePath: installedRavinePath, serviceActive: serviceActive, libDirExists: libDirExists,
+            rootCommand: rootCommand, installPaths: installPaths, tellsRunningEngine: tellsRunningEngine)
     }
 }
 
@@ -109,7 +178,8 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
     }
 }
 
-/// Probes a remote server over SSH without changing anything on it (`ravine_server_check`).
+/// Probes a remote server over SSH without changing anything on it (`ravine_server_check`), then asks
+/// a Linux server with a Ravine which release its service runs.
 public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVersion: String? = nil, sshPath: String? = nil) throws(RavineError) -> ServerCheckResult {
     var out = emptyBuf
     let status = withRavineStr(sshTarget) { t in
@@ -117,7 +187,13 @@ public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVe
             withOptionalRavineStr(localVersion) { v in withOptionalRavineStr(sshPath) { ravine_server_check(t, d, v, $0, &out) } }
         }
     }
-    return try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
+    let check = try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
+    guard check.platform == .linux, check.installedVersion != nil else { return check }
+    let built = try readRavineVersionInfo()
+    let mine = RavineVersionInfo(
+        version: localVersion ?? built.version, protocolVersion: built.protocolVersion,
+        minProtocol: built.minProtocol, versions: built.versions)
+    return check.served(by: try ServedEngine.read(sshTarget: sshTarget, sshPath: sshPath), mine: mine)
 }
 
 private final class ServerInstallProgressBox: @unchecked Sendable {

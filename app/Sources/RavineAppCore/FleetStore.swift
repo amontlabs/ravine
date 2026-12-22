@@ -973,7 +973,42 @@ public final class FleetStore {
         addServerError = nil
         let initial = ServerInstallProgress(phase: .programs, bytesSent: 0, bytesTotal: 0)
         addServerStage = .sending(initial); onProgress(initial)
-        let installer = serverInstaller, version = localVersion, bundlePath = bundleURL?.path ?? ""
+        // The plan on screen can be old: another Mac can have set the server up since.
+        let checker = serverChecker, installer = serverInstaller, version = localVersion, bundlePath = bundleURL?.path ?? ""
+        let now = await Self.runBlockingIO { try? checker(trimmedTarget, resolvedDir, version) }
+        guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+        guard let now, now.outcome != .unreachable else {
+            addServerStage = .unreachable(target: trimmedTarget)
+            return addServerStage
+        }
+        addServerLastCheck = now
+        switch now.outcome {
+        case .newerInstalled:
+            addServerStage = .serverNewer(now)
+            return addServerStage
+        case .olderInstalled where now.serviceActive && !now.tellsRunningEngine:
+            let detail = "Ravine runs on \(resolvedName), and which release could not be read. Update it there, then check again."
+            addServerError = detail
+            addServerStage = .failInstall(title: "Ravine on \(resolvedName) was left as it is", detail: detail)
+            return addServerStage
+        case .installed:
+            do {
+                try await finishAddHost(
+                    candidate: candidate, check: now, remoteRavinePath: now.installedRavinePath,
+                    remoteVersion: now.installedVersion, markAutoUpdated: false, generation: gen)
+            } catch {
+                guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+                addServerError = error.errorDescription; addServerStage = .target
+            }
+            return addServerStage
+        case .rootNeeded:
+            addServerStage = .planRoot(now)
+            return addServerStage
+        case .unsupportedPlatform:
+            addServerStage = .unsupportedPlatform(os: now.os, arch: now.arch)
+            return addServerStage
+        case .ready, .olderInstalled, .unreachable: break
+        }
         let reportProgress: @Sendable (ServerInstallProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self, self.addServerGeneration == gen, case .sending = self.addServerStage else { return }
@@ -1043,6 +1078,11 @@ public final class FleetStore {
         addServerStage = .live(serverName: candidate.name)
     }
 
+    /// Whether a server may be updated without a word: it is known to run an older release.
+    private static func isUpdatable(_ check: ServerCheckResult) -> Bool {
+        check.outcome == .olderInstalled && check.platform == .linux && check.tellsRunningEngine
+    }
+
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
         guard !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil,
@@ -1056,7 +1096,7 @@ public final class FleetStore {
             let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
             guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil, case .newer = self.serverUpdateState[host],
                   let check else { return }
-            if check.outcome == .olderInstalled, check.platform == .linux, self.attemptedAutoUpdateVersions[hostName] != version {
+            if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version {
                 // It is this Mac that is newer: the server is updated as any older one.
                 self.remoteVersions[host] = check.installedVersion
                 await self.updateServer(hostName)
@@ -1094,7 +1134,7 @@ public final class FleetStore {
             } while answer == nil || answer?.outcome == .unreachable
             guard let self, let check = answer else { return }
             if let installed = check.installedVersion { self.remoteVersions[host] = installed }
-            if check.outcome == .olderInstalled, check.platform == .linux {
+            if Self.isUpdatable(check) {
                 await self.performInPlaceUpdate(hostName: hostName, entry: hostEntry, fromVersion: check.installedVersion)
             }
         }
@@ -1121,6 +1161,22 @@ public final class FleetStore {
         guard bundleURL != nil || hasCustomServerInstaller else { return }
         let host = HostID.remote(hostName), targetVersion = localVersion
         serverUpdateState[host] = .updating(from: fromVersion, to: targetVersion)
+        // Another Mac can have updated it since it was last asked.
+        let checker = serverChecker
+        let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
+        guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+        guard let check, Self.isUpdatable(check) else {
+            if check?.outcome == .newerInstalled, let newer = check?.installedVersion {
+                remoteVersions[host] = newer
+                let live = remoteStores[hostName]?.connectionState.isLive == true
+                serverUpdateState[host] = live ? .same : .newer(remoteVersion: newer)
+            } else {
+                if let found = check?.installedVersion { remoteVersions[host] = found }
+                serverUpdateState[host] = .same
+                remoteStores[hostName]?.reconnectNow()
+            }
+            return
+        }
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
         let result = await Self.runBlockingIO { try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { _ in } }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }

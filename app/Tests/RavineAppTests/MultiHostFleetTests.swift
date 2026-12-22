@@ -1405,6 +1405,7 @@ final class FleetHarness {
                 stub.lock.withLock { stub.synced.append(hostName) }
                 return HostSshSyncResult(ok: true, computers: 0, pinned: 0, entries: 0, certSigned: true)
             },
+            serverChecker: { _, _, _ throws(RavineError) in ServerCheckResult(outcome: .ready, os: "Linux", arch: "x86_64") },
             serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
                 onProgress(ServerInstallProgress(phase: .programs, bytesSent: 100, bytesTotal: 200))
                 onProgress(ServerInstallProgress(phase: .runtime, bytesSent: 400, bytesTotal: 400))
@@ -1703,7 +1704,38 @@ final class FleetHarness {
             try await waitUntil("devbox offline") { !fleet.reachability(of: devbox).isLive }
             engine.restart()
             try await waitUntil("devbox updated") { installs() == 1 && fleet.reachability(of: devbox) == .live }
-            #expect(checks() == 2)
+            #expect(checks() == 3)
+        }
+    }
+
+    /// A server is never set back to an older release: it is asked again just before an install, when
+    /// another Mac may have updated it since, and left alone when nothing tells which engine it runs.
+    @Test func aServerAnotherMacUpdatedMeanwhileIsNotSetBack() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 10)
+        for unsupported in [false, true] {
+            try await updating([older, newer], unsupported: unsupported) { fleet, _, checks, installs in
+                try await waitUntil("devbox is known newer") { fleet.remoteVersions[devbox] == "0.3.0" }
+                #expect(checks() == 2 && installs() == 0)
+                #expect(fleet.reachability(of: devbox)
+                    == (unsupported ? .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0") : .live))
+                await fleet.updateServer("devbox")
+                #expect(installs() == 0)
+            }
+            let untold = ServerCheckResult(
+                outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8, tellsRunningEngine: false)
+            try await updating([untold], unsupported: unsupported) { fleet, _, checks, installs in
+                try await waitUntil("devbox was asked") { checks() >= 1 }
+                await fleet.updateServer("devbox")
+                #expect(installs() == 0)
+            }
+        }
+
+        // The plan of Add server, shown for as long as the person reads it.
+        try await updating([newer]) { fleet, _, _, installs in
+            #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+                == .serverNewer(newer))
+            #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
         }
     }
 
@@ -1787,9 +1819,10 @@ final class FleetHarness {
                 }
                 try await Task.sleep(for: .milliseconds(40))
             }
-            #expect(stub.lock.withLock { stub.checkCounts["me@okbox"] } == 1)
+            // Asked as it connected, and again just before the install.
+            #expect(stub.lock.withLock { stub.checkCounts["me@okbox"] } == 2)
             #expect(stub.lock.withLock { stub.installCounts["me@okbox"] } == 1)
-            #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 1)
+            #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 2)
             #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
 
             // Manual updateServer explicitly bypasses the auto-update latch.
@@ -1835,6 +1868,7 @@ final class FleetHarness {
                 gate.lock.withLock { gate.syncCalls += 1 }
                 return HostSshSyncResult(ok: true)
             },
+            serverChecker: { _, _, _ throws(RavineError) in ServerCheckResult(outcome: .ready, os: "Linux", arch: "x86_64") },
             serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
                 gate.lock.withLock {
                     gate.savedProgress = onProgress
