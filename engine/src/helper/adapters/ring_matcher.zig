@@ -14,8 +14,10 @@
 //!                                the text `new\0old\0` and the old directory's 8 bytes, little
 //!                                endian
 //!   tmpfile       pser           name: no entry
-//!   setattr       pser           mode = aux & 0xffff, size = aux >> 16 (none when at the
-//!                                kernel's limit, 2^48 - 1)
+//!   setattr       pser           mode = aux & 0xffff and size = aux >> 16, each when aux32 says it
+//!                                was set: the kernel gives both as they are in memory, and the
+//!                                disk holds a size only once the data is written back (no size at
+//!                                the kernel's limit, 2^48 - 1)
 //!   write, mmap_write, mmap_shared
 //!                 pser           write: file, tid, mapped for the two mappings
 //!   sync          pser           sync: file, next_tid = aux32, head = the number below which the
@@ -477,8 +479,8 @@ pub const Bridge = struct {
                 return .{ .report = .{ .pser = pser, .body = .{ .setattr = .{
                     .file = self.fileOf(r),
                     .tid = r.tid,
-                    .mode = @intCast(r.aux & 0xffff),
-                    .size = if (size == size_limit) null else size,
+                    .mode = if (r.aux32 & attr_mode != 0) @intCast(r.aux & 0xffff) else null,
+                    .size = if (r.aux32 & attr_size == 0 or size == size_limit) null else size,
                 } } } };
             },
             .write => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid } } } },
@@ -834,6 +836,9 @@ fn isEmpty(stop: ring_drain.Stop) bool {
 
 /// setattr's size is cut at 2^48 - 1: that value says only "this or more".
 const size_limit: u64 = (1 << 48) - 1;
+/// The attributes a setattr says were set, as Linux numbers them (`ATTR_MODE`, `ATTR_SIZE`).
+const attr_mode = 1;
+const attr_size = 8;
 /// blkwrite's ways (`enum ravine_blk_op`): write, discard, secure erase, zero-out, punch.
 const blk_ways = 4;
 const ip_tcp = 6;

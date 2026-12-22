@@ -1323,3 +1323,35 @@ test "a file the disk source forgot for room leaves the other files' opinions, a
     _ = try other.m.decide();
     try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, other.m.ofFact(0).?);
 }
+
+/// The attributes a `setattr` names (`ATTR_MODE`, `ATTR_SIZE`), as Linux numbers them.
+const attr_mode = 1;
+const attr_size = 8;
+
+fn modeAndSize(mode: u16, size: u64) u64 {
+    return 0o100000 | @as(u64, mode) | (size << 16);
+}
+
+test "a mode set right after a write is no lie about the size, which the disk does not hold yet" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // `echo hi > f; chmod 600 f`: the kernel's report of the mode gives the size too, 3, while the
+    // inode on the disk says 0 until the data is written back.
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5, .aux = 2, .text = "f" });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5, .aux32 = attr_mode, .aux = modeAndSize(0o600, 3) });
+    var made = fileFact(.create, 11, 4);
+    made.mode = 0o100600;
+    made.entry = .{ .parent = 2, .name = try .of("f") };
+    r.b.onDiskEvent(ev(5, made));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 3).?);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
