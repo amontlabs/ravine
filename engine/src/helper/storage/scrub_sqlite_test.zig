@@ -1474,6 +1474,33 @@ test "a database whose file and log leave other bytes of a page free ends the sc
     }
 }
 
+test "a scrub with no memory for a step of it says so and leaves nothing behind" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(6);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const states = try growing(a, r, &secrets, .{ .page = 512, .spare = 3 }, 10, 5);
+    var wal = try Log.start(a, 512, true, 5);
+    try wal.commit(states[0], states[1], true);
+    var disk = try Disk.make(a, states[0].len + wal.out.items.len);
+    _ = try disk.add("state.db", states[0]);
+    _ = try disk.add("state.db-wal", wal.out.items);
+    image.sealAll(disk.bytes);
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn of(short: std.mem.Allocator, bytes: []const u8) !void {
+            var sim = io_mod.SimStorageIo.init(gpa, 1);
+            defer sim.deinit();
+            const st = sim.storage();
+            const h = try st.create("fork.tmp", true);
+            defer st.close(h);
+            try st.pwrite(h, bytes, 0);
+            try scrub.scrub(short, st, h, &prefixes);
+        }
+    }.of, .{disk.bytes});
+}
+
 test "a database whose size on the disk is a lie ends the scrub" {
     for ([_]u64{ std.math.maxInt(u64), std.math.maxInt(u64) - block_size + 1, std.math.maxInt(i64), 1 << 44, 1, 0 }) |size| {
         for ([_][]const u8{ "state.db", "state.db-wal", "state.db-journal" }) |lying| {
