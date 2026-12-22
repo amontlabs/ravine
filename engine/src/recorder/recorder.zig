@@ -399,7 +399,8 @@ fn lossOf(rest: []const u8) Loss {
     return if (std.mem.indexOfScalar(u8, after[0..len], 0) != null) .not_written else .changed;
 }
 
-/// The fields of the line that says lines are missing from the record (`Scope.mend`).
+/// The fields of the line that says lines are missing from the record (`Scope.mend`). Those of them
+/// the engine still knows are written again after it, under other numbers: `missing` counts them too.
 const Missing = struct {
     first: u64,
     /// The last line known to have been there.

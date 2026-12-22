@@ -126,14 +126,18 @@ import Testing
         #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what VoiceOver reads")
     }
 
+    /// The lines Ravine still knew follow the gap, written again: the words hold whether any was.
     @Test func aRecordThatWasMendedSaysWhy() {
         for (cause, why) in [
-            ("not_on_disk", "part of it never reached the disk"), ("changed", "part of it was changed or taken away on the disk"),
+            ("not_on_disk", "never reached the disk"), ("changed", "was changed or taken away on the disk"),
         ] {
-            let gap = PresentedRecordLine(Self.line("gap", [
-                "missing": 4812, "first_line": 91, "cause": cause, "named": ["seq": 4902, "hash": "00"], "kept": "000002.lost-91",
-            ], outside: "recorder"))
-            #expect(WorkspaceRecordText.summary(gap.line) == "\(WorkbenchFormat.number(4812)) lines missing from the record: \(why)")
+            for (missing, lines) in [(1, "1 line was"), (4812, "\(WorkbenchFormat.number(4812)) lines were")] {
+                let gap = PresentedRecordLine(Self.line("gap", [
+                    "missing": missing, "first_line": 91, "cause": cause, "named": ["seq": 90 + missing, "hash": "00"], "kept": "000002.lost-91",
+                ], outside: "recorder"))
+                #expect(WorkspaceRecordText.summary(gap.line)
+                    == "\(lines) lost here because part of the record \(why). Ravine wrote again what it still knew.")
+            }
         }
     }
 
