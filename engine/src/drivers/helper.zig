@@ -1931,7 +1931,8 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch return failed;
-        if (!l.attaches(s.id)) {
+        const held = l.attaches(s.id);
+        if (!held) {
             if (l.secret_count == lease_mod.secrets_max) return failed;
             l.secrets[l.secret_count] = s.id;
             l.secret_count += 1;
@@ -1939,7 +1940,17 @@ pub const HelperDriver = struct {
         l.effect = @max(l.effect, @backingInt(job.row.id));
         self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
-        return self.outcomeOrGone(id, try self.askSecret(client, id, s, epoch));
+        const outcome = self.outcomeOrGone(id, try self.askSecret(client, id, s, epoch));
+        switch (outcome) {
+            // Refused, it is attached to nothing: a lease that named it would have the engine
+            // started next stop the computer over it (`staleOnAdoption`).
+            .failed => if (!held) {
+                unleaseSecret(&l, s.id);
+                self.writeLease(id, dir, &l) catch return failed;
+            },
+            .ok, .gave_up => {},
+        }
+        return outcome;
     }
 
     fn askSecret(self: *HelperDriver, client: *control.Client, id: u64, s: *SecretCopy, epoch: u64) Stopping!Asked {

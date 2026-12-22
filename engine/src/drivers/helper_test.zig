@@ -334,6 +334,7 @@ const Fake = struct {
     pause_reply: control.Reply = .ok,
     fork_reply: control.Reply = .ok,
     detach_reply: control.Reply = .ok,
+    attach_reply: control.Reply = .ok,
     /// Whether it hands the engine its lifeline, once per run, keeping the read end as
     /// gvproxy's guard does.
     gives_lifeline: bool = true,
@@ -683,6 +684,7 @@ const Fake = struct {
                 }
             },
             .attach_secret => |a| {
+                r = f.attach_reply;
                 f.secret_id = a.id;
                 f.secret_epoch = a.epoch;
                 @memcpy(f.secret_value[0..a.value.len], a.value);
@@ -3653,4 +3655,25 @@ test "a stop that ended the helper and could not write its lease says the comput
     b.sink.setLive(&.{cid(1)});
     try testing.expectEqual(failed, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
     try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
+}
+
+test "a secret its helper refused is not left in the lease, for the next engine to stop the computer over" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.attach_reply = .{ .err = .{ .code = .refused } };
+    const attach: core.Effect = .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } };
+    try testing.expectEqual(failed, try b.run(attach));
+    try testing.expect(!(try b.leaseOf(1)).attaches(9));
+    // One it held already stays when it is refused again.
+    f.attach_reply = .ok;
+    try testing.expectEqual(ok, try b.run(attach));
+    f.attach_reply = .{ .err = .{ .code = .refused } };
+    try testing.expectEqual(failed, try b.run(attach));
+    try testing.expect((try b.leaseOf(1)).attaches(9));
 }
