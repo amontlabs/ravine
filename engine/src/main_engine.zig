@@ -17,14 +17,15 @@
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
 //! computer under its own `ravine-helper` (`--helper`, required with it), each set up from the disk
 //! `--base-disk` (required with it), with the libkrun, gvproxy and kernel the helper is given.
-//! Helpers are started by the engine itself, and end with it, unless `--launchd` makes each a
-//! launchd job, which only a Mac has: the flag is refused anywhere else. On Linux each helper
-//! runs in a scope of the user's systemd whenever systemd gives the user one
-//! (`systemd-run --user --scope`), and then outlives the engine as a launchd job does; where it
-//! gives none, each helper is the engine's own child. `--systemd-scope` asks for the scopes: with
-//! it, an engine whose user gets none says so and does not start, and the flag is refused
-//! anywhere but on Linux. The helper flags are refused with the local driver. Every flag that
-//! takes a value refuses another flag in its place.
+//! Helpers are started by the engine itself, unless `--launchd` makes each a launchd job, which
+//! only a Mac has: the flag is refused anywhere else. On a Mac a helper outlives the engine either
+//! way, and the engine started next takes it back. On Linux each helper runs in a scope of the
+//! user's systemd whenever systemd gives the user one (`systemd-run --user --scope`), and then
+//! outlives the engine as a launchd job does; where it gives none, each helper is the engine's own
+//! child and ends with it. `--systemd-scope` asks for the scopes: with it, an engine whose user
+//! gets none says so and does not start, and the flag is refused anywhere but on Linux. The helper
+//! flags are refused with the local driver. Every flag that takes a value refuses another flag in
+//! its place.
 //!
 //! On Linux the helper driver runs computers with KVM and forks their disks by sharing blocks:
 //! an engine whose user cannot open `/dev/kvm`, or whose data directory is on a file system that

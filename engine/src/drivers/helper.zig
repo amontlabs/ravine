@@ -21,6 +21,10 @@
 //! - **A helper is running while it holds its lock.** Whether a command can reach a helper is
 //!   asked of its socket; whether a helper is gone is asked of its lock, never of a socket that
 //!   refused or a process that ended.
+//! - **A helper is not always this engine's child.** One outlives the engine that started it,
+//!   whatever the launch mode. So its lifeline is asked of it whenever the driver holds none, and
+//!   one wanted gone that will not stop is killed as the process behind its own socket (`peer`),
+//!   never by a pid remembered.
 //! - **What a helper says unasked** (`link_requested`, `port_finished`) reaches the sink from
 //!   whichever connection it comes on. The monitor keeps one connection to each running helper,
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
@@ -51,6 +55,7 @@ const signin = @import("signin");
 const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const base_image = @import("base_image.zig");
+const peer = @import("peer.zig");
 /// The copy of a file or folder of the Mac into a computer (`files-imported-from-your-mac`).
 pub const import = @import("import/import.zig");
 
@@ -76,8 +81,10 @@ const Lease = lease_mod.Lease;
 /// How a helper is started.
 pub const LaunchMode = enum {
     /// A child of the engine (`helper_daemon.spawn`), which holds the write end of the helper's
-    /// lifeline: for development and the tests, and for a Linux host whose systemd gives the
-    /// user no scope. A helper started so ends with the engine.
+    /// lifeline: a Mac's unless launchd is asked for, and a Linux host's whose systemd gives the
+    /// user no scope. On Linux the kernel ends the helper with the engine. On a Mac nothing does:
+    /// it runs on, and the engine started next takes it back as it does a launchd job, by its lock
+    /// and its control socket.
     direct,
     /// A launchd job of the user's GUI domain, from a plist in the computer's folder: a Mac's.
     launchd,
@@ -139,8 +146,7 @@ pub const Config = struct {
     /// How long a fork made by a running source's helper may take: a clone, its deltas laid
     /// over it and the login scrub of the whole disk.
     fork_timeout_ms: u32 = 120_000,
-    /// How often a helper the engine did not spawn (a launchd job, or one in a scope) whose
-    /// lifeline it does not hold is asked for one.
+    /// How often a helper whose lifeline the engine does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
@@ -385,8 +391,7 @@ const Watched = struct {
     /// The helper's process, when this driver spawned it and has not reaped it.
     pid: ?c.pid_t = null,
     /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`). The engine
-    /// makes it for a helper it spawns, and takes it from a launchd helper, or one in a scope,
-    /// over its socket.
+    /// makes the first one of a helper it spawns, and takes every other over the helper's socket.
     lifeline: ?sys.Fd = null,
     /// The awake time before which the monitor does not ask the helper for its lifeline again.
     /// A helper hands over a fresh one each time it starts gvproxy, after a line that ended, so
@@ -1563,14 +1568,9 @@ pub const HelperDriver = struct {
         }
         // The helper booted: from here on it is watched, whatever comes of the rest.
         self.watch(id, gen, pid, lifeline);
-        // A helper the engine did not spawn hands its lifeline over before the start is done: a
-        // narrowing relies on the engine holding it. One that gives none is not started.
-        switch (self.config.launch_mode) {
-            .direct => {},
-            .launchd, .systemd_scope => if (!self.ensureLifeline(id, gen)) {
-                return self.stopOrGiveUp(client, dir, l, effect, pid);
-            },
-        }
+        // The engine holds the helper's lifeline before the start is done: a narrowing relies on
+        // it. A helper that gives none is not started.
+        if (!try self.waitLifeline(id, gen)) return self.stopOrGiveUp(client, dir, l, effect, pid);
         // Every secret attached is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
             if (s.missing) continue;
@@ -1637,6 +1637,19 @@ pub const HelperDriver = struct {
                 self.kill(l.computer, pid);
                 return .gave_up;
             },
+        }
+    }
+
+    /// Whether the engine comes to hold the lifeline of helper `gen` of computer `id` within
+    /// `cmd_timeout_ms`: a helper has none to give while its gvproxy starts again, as it does once
+    /// the engine that held the last one ended.
+    fn waitLifeline(self: *HelperDriver, id: u64, gen: u32) Stopping!bool {
+        const deadline = deadlineIn(self.config.cmd_timeout_ms);
+        while (true) {
+            if (self.ensureLifeline(id, gen)) return true;
+            if (self.stopped()) return error.Stopping;
+            if (passed(deadline) or self.leaseStale(id) or self.lifelineOf(id, gen) == null) return false;
+            sys.sleepMs(self.config.poll_ms);
         }
     }
 
@@ -2504,18 +2517,32 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Kills a helper wanted gone: the child this driver spawned, or the launchd job by its
-    /// label or the scope by its unit, never a pid that may have been given to another process
-    /// since.
+    /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned by
+    /// its own socket, or the launchd job by its label or the scope by its unit, never a pid that
+    /// may have been given to another process since.
     fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
                 spawn.killChild(p) catch |err| switch (err) {
                     error.KillFailed => {},
                 };
-            },
+            } else self.killListening(id),
             .launchd => _ = self.launchctl(.kill, id, ""),
             .systemd_scope => _ = self.systemctl(.kill, id),
+        }
+    }
+
+    /// Kills the helper that listens on computer `id`'s socket, while the computer's lock is held:
+    /// it is asked who it is first, and the lock after, so a helper that let it go meanwhile is
+    /// not there to kill, and neither is one started since.
+    fn killListening(self: *HelperDriver, id: u64) void {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return;
+        var listening = peer.Peer.at(path, sys.geteuid()) orelse return;
+        defer listening.close();
+        switch (self.life(id)) {
+            .alive => listening.kill(),
+            .gone, .unknown => {},
         }
     }
 
@@ -2565,8 +2592,7 @@ pub const HelperDriver = struct {
         return line;
     }
 
-    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), in either launch mode,
-    /// and never the helper.
+    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), and never the helper.
     fn cutLifeline(self: *HelperDriver, id: u64) void {
         // Claims and cuts take turns: a line being claimed is cut once it is held.
         self.lifeline_mutex.lock();
@@ -2585,14 +2611,10 @@ pub const HelperDriver = struct {
                 w.lifeline_next_ns = 0;
             }
         }
-        switch (self.config.launch_mode) {
-            .direct => {},
-            // The fresh line of a helper the engine did not spawn, not yet claimed, as while
-            // its gvproxy started again, is taken and closed now: no narrowing cut ever skips
-            // one.
-            .launchd, .systemd_scope => if (!cut) {
-                if (self.claimLifeline(id)) |line| sys.close(line);
-            },
+        // A fresh line not yet claimed, as while its gvproxy started again, is taken and closed
+        // now: no narrowing cut ever skips one.
+        if (!cut) {
+            if (self.claimLifeline(id)) |line| sys.close(line);
         }
         self.wakeMonitor();
     }
@@ -2624,10 +2646,12 @@ pub const HelperDriver = struct {
             if (changed) {
                 // The earlier helper's connection and lifeline are of a helper that is gone.
                 self.closeWatched(w);
+                if (w.pid) |p| reapQuietly(p);
                 w.listeners = null;
                 if (w.lifeline) |fd| sys.close(fd);
                 w.lifeline = null;
                 w.generation = gen;
+                w.pid = null;
                 w.lifeline_next_ns = 0;
                 w.helper_lease_version = lease_mod.version;
             }
@@ -2698,13 +2722,10 @@ pub const HelperDriver = struct {
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                // A helper the engine did not spawn whose lifeline it does not hold, adopted
-                // after a restart or whose line a narrowing ended, is asked for a fresh one, at
-                // most once every `lifeline_retry_ms`.
-                const claim = switch (self.config.launch_mode) {
-                    .direct => false,
-                    .launchd, .systemd_scope => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
-                };
+                // A helper whose lifeline the engine does not hold, adopted after a restart or
+                // whose line a narrowing ended, is asked for a fresh one, at most once every
+                // `lifeline_retry_ms`.
+                const claim = if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false;
                 if (claim) w.lifeline_next_ns = (now orelse w.lifeline_next_ns) + @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
                 const probe_life = w.fd == null or if (now) |t| t >= w.next_life_ns else true;
                 if (probe_life) {
@@ -2764,12 +2785,9 @@ pub const HelperDriver = struct {
                 } else {
                     min_wait_ms = @min(min_wait_ms orelse self.config.poll_ms, self.config.poll_ms);
                 }
-                switch (self.config.launch_mode) {
-                    .direct => {},
-                    .launchd, .systemd_scope => if (w.lifeline == null) {
-                        const rem = if (now_after) |t| remainingMs(t, w.lifeline_next_ns) else self.config.poll_ms;
-                        min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
-                    },
+                if (w.lifeline == null) {
+                    const rem = if (now_after) |t| remainingMs(t, w.lifeline_next_ns) else self.config.poll_ms;
+                    min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
                 }
             }
             self.watch_mutex.unlock();
@@ -3352,6 +3370,7 @@ const Argv = struct {
 test {
     _ = @import("helper_test.zig");
     _ = @import("import/import.zig");
+    _ = peer;
 }
 
 test "a stop asked of a stale computer's helper starts again when another helper is watched" {
@@ -3368,6 +3387,11 @@ test "a stop asked of a stale computer's helper starts again when another helper
     self.watch(7, 2, null, null);
     try std.testing.expectEqual(@as(?u64, null), self.stale[0].stop_asked_ns);
     try std.testing.expect(self.stale[0].used);
+    // The earlier helper's process is not the later one's: a kill of this one never goes to it.
+    self.watchedOf(7).?.pid = std.math.maxInt(c.pid_t);
+    self.watch(7, 3, null, null);
+    try std.testing.expectEqual(@as(?c.pid_t, null), self.pidOf(7));
+    self.watched = @splat(.{});
 }
 
 test "a held request reaches the engine with the rule that holds it and the tool, which an ask line shows" {

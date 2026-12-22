@@ -3477,3 +3477,139 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
         }
     }.run);
 }
+
+/// A helper that is a process of its own, as one that outlived the engine that started it: it
+/// holds the computer's lock, listens on its socket, says it is booted, hands over one lifeline,
+/// and says `ok` to everything else, `stop` too, which it never does.
+const Stubborn = struct {
+    pid: c.pid_t,
+
+    const script =
+        \\import fcntl, os, select, signal, socket, sys
+        \\lock, path, status, ok = sys.argv[1:5]
+        \\signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        \\held = open(lock, "a")
+        \\fcntl.flock(held, fcntl.LOCK_EX)
+        \\s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        \\s.bind(path + ".new")
+        \\s.listen(64)
+        \\os.rename(path + ".new", path)
+        \\conns = {}
+        \\while True:
+        \\    ready, _, _ = select.select([s] + list(conns), [], [])
+        \\    for r in ready:
+        \\        if r is s:
+        \\            conns[s.accept()[0]] = b""
+        \\            continue
+        \\        try:
+        \\            got = r.recv(65536)
+        \\        except OSError:
+        \\            got = b""
+        \\        lines = (conns[r] + got).split(b"\n")
+        \\        conns[r] = lines.pop()
+        \\        try:
+        \\            for line in lines:
+        \\                r.sendall((status if b'"status"' in line else ok).encode())
+        \\        except OSError:
+        \\            got = b""
+        \\        if not got:
+        \\            del conns[r]
+        \\            r.close()
+        \\
+    ;
+
+    fn start(data: []const u8, id: u64) !Stubborn {
+        var dir_buf: sys.PathBuf = undefined;
+        var lock_buf: sys.PathBuf = undefined;
+        const lock = try sys.pathZ(&lock_buf, "{s}/{s}", .{ try computerDir(&dir_buf, data, id), lock_mod.file_name });
+        var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = try control.socketPath(&sock_buf, data, id);
+        var status_buf: [512:0]u8 = undefined;
+        const status = try control_json.writeLine(status_buf[0..511], control.Reply{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } });
+        status_buf[status.len] = 0;
+        var ok_buf: [64:0]u8 = undefined;
+        const yes = try control_json.writeLine(ok_buf[0..63], @as(control.Reply, .ok));
+        ok_buf[yes.len] = 0;
+        const argv = [_:null]?[*:0]const u8{ "python3", "-I", "-c", script, lock.ptr, path.ptr, &status_buf, &ok_buf };
+        const pid = try helper_daemon.spawn.spawn(.{ .path = "/usr/bin/python3", .argv = &argv, .env = &helper_daemon.spawn.clean_env });
+        const s: Stubborn = .{ .pid = pid };
+        errdefer s.end();
+        for (0..10_000) |_| {
+            if (exists(path)) return s;
+            sleepUs(1_000);
+        }
+        return error.HelperDidNotStart;
+    }
+
+    /// How it ended, waiting up to ten seconds for it; null when it still runs.
+    fn ended(s: Stubborn) !?helper_daemon.spawn.Exit {
+        for (0..10_000) |_| {
+            if (try helper_daemon.spawn.reap(s.pid)) |how| return how;
+            sleepUs(1_000);
+        }
+        return null;
+    }
+
+    fn end(s: Stubborn) void {
+        helper_daemon.spawn.killChild(s.pid) catch return;
+        _ = helper_daemon.spawn.wait(s.pid) catch |err| switch (err) {
+            error.WaitFailed => {},
+        };
+    }
+};
+
+test "a helper that outlived the engine which started it and ignores stop is killed, and its computer is stopped, then dropped" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    const h = try Stubborn.start(b.tmp.path(), 1);
+    var gone = false;
+    defer if (!gone) h.end();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    gone = true;
+    try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
+    try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+}
+
+test "a helper that outlived the engine which started it, its lease wider than asked, is killed when it ignores stop" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    const h = try Stubborn.start(b.tmp.path(), 1);
+    var gone = false;
+    defer if (!gone) h.end();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    // A narrowing the engine holds never reached the lease before it ended.
+    try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+    b.world.state.computer_marks.items[0].last_narrowing = 5;
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.leaseStale(1));
+    const how = try h.ended();
+    gone = how != null;
+    try testing.expectEqual(@as(u32, 9), (how orelse return error.TestUnexpectedResult).signal);
+}
+
+test "a narrowing that fails ends gvproxy each time, for a helper that outlived the engine which started it too" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    for (1..4) |i| {
+        // The engine takes the line of the gvproxy that runs, and ends it when a narrowing fails.
+        try testing.expectEqual(i, f.linesGiven(i, 5_000));
+        try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 1 + i, .narrowing = true } }));
+        try testing.expectEqual(i, f.linesEnded(i, 5_000));
+        try testing.expect(f.isUp());
+    }
+}
