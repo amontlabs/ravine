@@ -335,8 +335,8 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 2..10 are older formats before v11; one past today's is a later format. Formats 11 and 12 are
-    // migrated on load.
+    // 2..10 are older formats before v11; one past the newest is a later format. Format 11 is
+    // migrated on load, and 12 is the one written with no computer paused for its disk.
     for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, core.codec.state_format_version + 1 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
@@ -348,7 +348,7 @@ test "a saved state of a later or an earlier format is refused by name" {
         const p = try tmp.sub(&buf, "engine/state.a");
         const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
         defer gpa.free(bytes);
-        try std.testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, bytes[8..10], .little));
+        try std.testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, bytes[8..10], .little));
         std.mem.writeInt(u16, bytes[8..10], format, .little);
         core.codec.resealState(bytes);
         {
@@ -1374,7 +1374,7 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
         var pbuf: sys.PathBuf = undefined;
         const migrated = try sys.readFileAlloc(gpa, try tmp.sub(&pbuf, "engine/state.b"), core.codec.state_size_max);
         defer gpa.free(migrated);
-        try testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, migrated[8..10], .little));
+        try testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, migrated[8..10], .little));
     }
 }
 

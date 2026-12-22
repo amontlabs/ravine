@@ -2117,6 +2117,14 @@ pub fn decodeListUncaused(r: *Reader, out: anytype) DecodeError!void {
     for (out.items[0..count]) |*item| try decodeUncaused(List_.Item, r, item);
 }
 
+/// The state `ev` says a computer is in now; null of any other event.
+pub fn stateTold(ev: *const Event) ?*const ComputerStateChanged {
+    return switch (eventV8Kind(tagOf(Event, ev))) {
+        .computer_state => constCaseOf(Event, "computer_state", ev),
+        .port_opening, .v9_only, .call_refused, .operation_finished, .files_imported, .common => null,
+    };
+}
+
 /// Encodes `ev` in protocol v9 / state v12 layout. Every event of today's is one of v9's.
 pub fn encodeEventV9(w: anytype, ev: *const Event) EncodeError!void {
     switch (eventV8Kind(tagOf(Event, ev))) {

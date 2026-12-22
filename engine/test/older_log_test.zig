@@ -180,3 +180,110 @@ test "logs of preview.1 with a close asked again after its port finished replay 
     try replays(case("close-done", 17, 28, 7, 8, 0));
     try replays(case("close-failed", 17, 28, 7, 8, 0));
 }
+
+/// A caller of this engine's runtime on the simulated machine, whose driver does all it is asked.
+const Caller = struct {
+    rt: *Runtime,
+    session: u64 = 0,
+    number: u64 = 0,
+    body: [api.body_size_max]u8 = undefined,
+
+    pub fn applied(_: *Caller, _: *const core.State) void {}
+    pub fn publish(_: *Caller, _: *const core.Outputs) void {}
+    pub fn answer(c: *Caller, a: loop.runtime.Answer) void {
+        switch (a) {
+            .registered => |id| c.session = @backingInt(id),
+            .reply => {},
+            .refused => |code| std.debug.panic("refused: {t}", .{code}),
+        }
+    }
+
+    fn send(c: *Caller, kind: api.Kind, body: []const u8) !void {
+        try c.rt.call(.host, .{ .version = api.version, .kind = kind, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = c.session, .number = c.number }, body, c);
+        c.number += 1;
+        while (c.rt.state().operations.len > 0) {
+            const row = c.rt.state().operations.items[0].effectRow();
+            try c.rt.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = .ok, .summary = null } }, c);
+        }
+    }
+
+    fn call(c: *Caller, what: api.MutationCall) !void {
+        const request: api.Request = .{ .history = c.rt.state().history, .call = what };
+        try c.send(.request, try api.encodeToBuffer(api.Request, &request, &c.body));
+    }
+
+    fn paused(c: *Caller, cause: ?api.PauseCause) !void {
+        const row = &c.rt.state().computers.items[0];
+        try c.rt.fromDriver(.{ .observation = .{ .computer_paused = .{ .computer = row.id, .helper_gen = row.helper_gen, .cause = cause } } }, c);
+        try testing.expectEqual(api.ComputerState.paused, row.state);
+        try testing.expectEqual(cause, row.pause_cause);
+    }
+};
+
+/// Whether the build before this one, which reads states of format 11 and 12 and slots of format 6
+/// and 7, opens the directory: it refuses one where either saved file or any slot whose checksum
+/// holds is of another, whichever save the slot is of.
+fn buildBeforeOpens(sim: *SimSys) !bool {
+    for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
+        const format = std.mem.readInt(u16, (sim.contents(path) orelse continue)[8..10], .little);
+        if (format != 11 and format != 12) return false;
+    }
+    const log = sim.contents("/data/engine/log").?;
+    var at: usize = 0;
+    while (at < log.len) : (at += core.limits.log_slot_size) {
+        const slot = core.codec.decodeSlotHeader(log[at..@min(log.len, at + core.limits.log_slot_size)]) catch |err| switch (err) {
+            error.Torn => continue,
+            error.LogDamaged, error.VersionUnsupported => return err,
+        };
+        if (slot.format_version != 6 and slot.format_version != 7) return false;
+    }
+    return true;
+}
+
+test "the build before opens the directory unless a computer is paused for its disk, and again once it goes on" {
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const rt = try gpa.create(Runtime);
+    defer gpa.destroy(rt);
+    const c = try gpa.create(Caller);
+    defer gpa.destroy(c);
+    c.* = .{ .rt = rt };
+    try rt.open(gpa, &ops, .{ .data = "/data" });
+    var open = true;
+    defer if (open) rt.close(.crash);
+    try c.send(.register, "");
+    try c.call(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("work"), .network_mode = .limited } } });
+    const id = rt.state().computers.items[0].id;
+    try c.call(.{ .computers = .{ .start = .{ .computer = id } } });
+    try testing.expect(try buildBeforeOpens(&sim));
+
+    // Paused for a full disk: the log says so, and so does each save, for as long as it is paused.
+    try c.paused(.disk_full);
+    try testing.expect(!try buildBeforeOpens(&sim));
+    for (0..2) |_| {
+        rt.close(.clean);
+        open = false;
+        try rt.open(gpa, &ops, .{ .data = "/data" });
+        open = true;
+        try testing.expectEqual(api.PauseCause.disk_full, rt.state().computers.items[0].pause_cause.?);
+        try testing.expect(!try buildBeforeOpens(&sim));
+    }
+    // Resumed: at once, and whatever stops the engine then.
+    try c.call(.{ .computers = .{ .@"resume" = .{ .computer = id } } });
+    try testing.expectEqual(api.ComputerState.running, rt.state().computers.items[0].state);
+    try testing.expect(try buildBeforeOpens(&sim));
+    const last = rt.state().last_input;
+    sim.crash();
+    rt.close(.crash);
+    open = false;
+    sim.restart();
+    try testing.expect(try buildBeforeOpens(&sim));
+    try rt.open(gpa, &ops, .{ .data = "/data" });
+    open = true;
+    try testing.expectEqual(last, rt.state().last_input);
+    try testing.expect(try buildBeforeOpens(&sim));
+    // A pause no helper gave a cause of is one the build before knows how to hold.
+    try c.paused(null);
+    try testing.expect(try buildBeforeOpens(&sim));
+}

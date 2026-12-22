@@ -1178,15 +1178,17 @@ test "a slot or a state of another format is refused by name, and damage is neve
         try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
     }
-    // Formats 6 and 7 are read and replay cleanly (migrated == true) for inputs those formats have.
-    for ([_]u16{ 6, 7 }) |older| {
+    // Format 6 is read and replays cleanly, and is written no more (migrated == true). Format 7 is
+    // the one an input that needs nothing newer is written in, and format 8 reads the same.
+    for ([_]u16{ 6, 7, 8 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
         const decoded_slot = try codec.decodeSlot(old_slot[0..slot.len], &body);
         try testing.expectEqual(older, decoded_slot.format_version);
         const rep = try codec.replay(.none, back, saved, &.{old_slot[0..slot.len]});
-        try testing.expect(rep.migrated);
+        try testing.expectEqual(older == 6, rep.migrated);
+        try testing.expectEqual(older == 8, rep.newest_slots);
         try testing.expectEqual(@as(usize, 1), rep.applied);
     }
     // Reserved bytes set, with the checksum made: damage.
@@ -1202,9 +1204,10 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 13, and a slot as format 8: each has its own version.
-    try testing.expectEqual(@as(u16, 13), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // A state is saved as format 12, and a slot as format 7, for nothing here needs a newer one: each
+    // has its own version.
+    try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, log.slots[0][32..34], .little));
     // Format 14, without and then with its checksum made.
     std.mem.writeInt(u16, state_copy[8..10], 14, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1217,8 +1220,8 @@ test "a slot or a state of another format is refused by name, and damage is neve
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    // A v13 body merely stamped with format 11 fails as StateDamaged; a genuine v11 or v12 encoding
-    // decodes cleanly with its own format_version and migrates in replay.
+    // A v12 body merely stamped with format 11 fails as StateDamaged; a genuine v11 or v12 encoding
+    // decodes cleanly with its own format_version.
     std.mem.writeInt(u16, state_copy[8..10], 11, .little);
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1230,7 +1233,8 @@ test "a slot or a state of another format is refused by name, and damage is neve
             const dec = try codec.decodeState(older, back);
             try testing.expectEqual(@as(u16, format), dec.format_version);
             const rep = try codec.replay(.none, back, older, &.{});
-            try testing.expect(rep.migrated);
+            // Format 12 is still written, for a state with no cause.
+            try testing.expectEqual(format == 11, rep.migrated);
             try back.check();
         }
     }
@@ -4858,6 +4862,43 @@ test "a pause seen while a checkpoint holds the computer waits for its end, and 
 
 fn causeOf(h: *const Harness, computer: ids.ComputerId) ?api.PauseCause {
     return h.state.computers.items[state_index(h, computer)].pause_cause;
+}
+
+test "a save says why a computer is paused while one is, and of a pause that is over it leaves the cause out alone" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(buf);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const m = try withRunning(&h);
+    try h.run(pausedSeen(m.base, genOf(&h, m.base), .disk_full));
+    const told = h.state.ring.last;
+    try testing.expectEqual(@as(u16, 13), (try codec.decodeState(try codec.encodeState(h.state, 1, buf), back)).format_version);
+    try testing.expectEqual(h.digest(), api.digest(State, back));
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .computers = .{ .@"resume" = .{ .computer = m.base } } }));
+    // A resume that fails puts the pause back, with its cause.
+    try testing.expectEqual(@as(u16, 13), codec.formatOf(h.state));
+    try h.driverOk();
+    try testing.expectEqual(@as(u16, 12), (try codec.decodeState(try codec.encodeState(h.state, 2, buf), back)).format_version);
+    // The engine that runs tells a client that follows late what it told the others.
+    const cause = &h.state.ring.slots[@intCast(told % core.events.capacity)].event.computer_state.pause_cause;
+    try testing.expectEqual(api.PauseCause.disk_full, cause.*.?);
+    var batch: core.events.Batch = .{};
+    const before: ids.EventSeq = ids.make(ids.EventSeq, told - 1);
+    try testing.expectEqual(core.events.Read.events, core.events.read(.none, &h.state.ring, h.state.history, h.state.history, before, &batch));
+    // One started from the save has it no more, of the pause nor of the resume that said it too: a
+    // client from before either starts from the whole state, and one that was told of both goes on.
+    try testing.expectEqual(core.events.Read.resync, core.events.read(.none, &back.ring, back.history, back.history, before, &batch));
+    try testing.expectEqual(core.events.Read.resync, core.events.read(.none, &back.ring, back.history, back.history, ids.make(ids.EventSeq, told), &batch));
+    try testing.expect(told < back.ring.clients_from);
+    var end = back.ring.clients_from;
+    while (!back.ring.get(end).?.ends_input) end += 1;
+    try testing.expectEqual(core.events.Read.events, core.events.read(.none, &back.ring, back.history, back.history, ids.make(ids.EventSeq, end), &batch));
+    // All else is as it was.
+    cause.* = null;
+    h.state.ring.slots[@intCast(back.ring.clients_from % core.events.capacity)].event.computer_state.pause_cause = null;
+    try testing.expectEqual(h.digest(), api.digest(State, back));
 }
 
 test "why a computer is paused stays with it until it runs or stops, and is never lost to a word that names none" {

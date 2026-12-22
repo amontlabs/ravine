@@ -6,6 +6,7 @@
 const std = @import("std");
 const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
+const moves = @import("moves.zig");
 const limits = @import("limits.zig");
 const checked = @import("checked.zig");
 const Planted = @import("planted.zig").Planted;
@@ -18,6 +19,11 @@ pub const seq_max: u64 = std.math.maxInt(u64) - capacity;
 pub const Ring = struct {
     /// The number of the last event put out, 0 before the first.
     last: u64 = 0,
+    /// A client whose last event is before this one starts from the whole state, as one left behind
+    /// does: 0 until a saved state is read, then the last event read that shows a computer paused
+    /// with no cause. The save may have left the cause out (`codec.formatOf`), and no client is shown
+    /// a pause without what it said.
+    clients_from: u64 = 0,
     slots: [capacity]api.EventRecord = undefined,
 
     pub const max_encoded_size = 8 + 2 + capacity * api.maxEncodedSize(api.EventRecord);
@@ -60,6 +66,17 @@ pub const Ring = struct {
         return slot;
     }
 
+    /// Sets `clients_from` for the events just read.
+    pub fn setClientsFrom(self: *Ring) void {
+        self.clients_from = 0;
+        if (self.last == 0) return;
+        var seq = self.oldest();
+        while (seq <= self.last) : (seq += 1) {
+            const told = api.stateTold(&self.slots[checked.ringSlot(seq, capacity)].event) orelse continue;
+            if (told.pause_cause == null and moves.keepsPauseCause(told.state)) self.clients_from = seq;
+        }
+    }
+
     pub fn encodeWire(self: *const Ring, w: anytype) api.EncodeError!void {
         return self.encodeWireWith(w, encodeSlot);
     }
@@ -86,6 +103,7 @@ pub const Ring = struct {
 
     pub fn decodeWireWith(out: *Ring, r: *api.Reader, comptime decodeRecord: anytype) api.DecodeError!void {
         out.last = try r.int(u64);
+        out.clients_from = 0;
         if (out.last > seq_max) return error.InvalidTag;
         const count = try r.int(u16);
         const expected: u64 = if (out.last == 0) 0 else out.last - out.oldest() + 1;
@@ -142,6 +160,7 @@ pub fn read(
         if (!held.ends_input) return .resync;
     }
     if (ids.raw(after) == ring.last) return .events;
+    if (ids.raw(after) < ring.clients_from) return .resync;
     var last_end: u16 = 0;
     var seq = ids.raw(after) + 1;
     while (seq <= ring.last and out.len < limits.read_events_max) : (seq += 1) {

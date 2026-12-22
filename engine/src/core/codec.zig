@@ -35,9 +35,14 @@ const State = state_mod.State;
 /// held request names. Version 8: the computers' rules and open asks, and a computer's asking on
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
+///
+/// A state is written in version 13 only while a computer has a cause (`formatOf`), and in version 12
+/// otherwise, byte for byte as the build before wrote it: that build then opens the directory.
 pub const state_format_version: u16 = 13;
+pub const state_format_uncaused: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12, 13 };
-/// The format of a slot of the log this build writes, and the ones it reads.
+/// The newest format of a slot of the log this build writes, and the ones it reads. An input that
+/// needs nothing of version 8 is written in version 7.
 /// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a
 /// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
 /// listeners. Version 6: calls that grant and revoke a service, rules
@@ -50,6 +55,7 @@ pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
 pub const slot_format_version: u16 = 8;
+pub const slot_format_plain: u16 = 7;
 pub const slot_formats_read = [_]u16{ 6, 7, 8 };
 
 // ---------------------------------------------------------------------------------------------
@@ -81,7 +87,18 @@ const s_last_input = 72;
 const s_last_event = 80;
 const s_body_size = 88;
 
+/// The format `state` is written in. Its computers alone decide: once none is paused for its disk, a
+/// save leaves out of the ring's past events why one was. The record has their lines by then, written
+/// before the input after them was taken, and no client is given the events without what they said
+/// (`events.Ring.clients_from`).
+pub fn formatOf(state: *const State) u16 {
+    for (state.computers.constSlice()) |*c| if (c.pause_cause != null) return state_format_version;
+    return state_format_uncaused;
+}
+
+/// Encodes `state` in the format it needs (`formatOf`).
 pub fn encodeState(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (formatOf(state) == state_format_uncaused) return encodeStateV12(state, save, buf);
     if (buf.len < state_header_size) return error.NoSpace;
     const body = try api.encodeToBuffer(State, state, buf[state_header_size..]);
     return writeStateHeader(state, save, state_format_version, buf, body.len);
@@ -110,6 +127,17 @@ fn stateChecksum(header: *const [state_header_size]u8, body: []const u8) [32]u8 
     return h.finalResult();
 }
 
+/// The format the header of a saved state names, 0 of one too short to have a header.
+pub fn savedFormat(bytes: []const u8) u16 {
+    if (bytes.len < state_header_size) return 0;
+    return std.mem.readInt(u16, bytes[s_format..][0..2], .little);
+}
+
+/// The format the header of a slot names.
+pub fn slotFormat(header: *const [slot_header_size]u8) u16 {
+    return std.mem.readInt(u16, header[l_format..][0..2], .little);
+}
+
 /// Checksums of the saved state and of a slot, for tests that build a valid file of another
 /// format.
 pub fn resealState(bytes: []u8) void {
@@ -117,19 +145,38 @@ pub fn resealState(bytes: []u8) void {
     bytes[s_checksum..][0..32].* = sum;
 }
 
-/// Encodes `state` in saved state format 12 (prior to why a computer is paused), for migration tests
-/// and round-trip checks.
+/// Encodes `state` in saved state format 12, which does not say why a computer is, or was, paused.
 pub fn encodeStateV12(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
     if (buf.len < state_header_size) return error.NoSpace;
     var w: api.BufferWriter = .{ .buf = buf[state_header_size..] };
+    try encodeStateBodyV12(&w, state);
+    return writeStateHeader(state, save, state_format_uncaused, buf, w.pos);
+}
+
+fn encodeStateBodyV12(w: anytype, state: *const State) api.EncodeError!void {
     inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
         switch (comptime sinceV12(name)) {
-            .computers => try api.encodeListUncaused(&w, &state.computers),
-            .ring => try state.ring.encodeWireWith(&w, api.encodeEventRecordV9),
-            .same => try api.encode(&w, F, &@field(state, name)),
+            .computers => try api.encodeListUncaused(w, &state.computers),
+            .ring => try state.ring.encodeWireWith(w, api.encodeEventRecordV9),
+            .same => try api.encode(w, F, &@field(state, name)),
         }
     }
-    return writeStateHeader(state, save, 12, buf, w.pos);
+}
+
+/// The digest of what a start must bring back of `state`: all of it but why, in the ring's events, a
+/// computer was paused, which a save made once none is leaves out (`formatOf`).
+pub fn keptDigest(state: *const State) [32]u8 {
+    var w: api.HashWriter = .{};
+    encodeKept(&w, state) catch |err| switch (err) {
+        // A HashWriter has no end, so it never runs out of space.
+        error.NoSpace => {},
+    };
+    return w.final();
+}
+
+fn encodeKept(w: anytype, state: *const State) api.EncodeError!void {
+    try encodeStateBodyV12(w, state);
+    for (state.computers.constSlice()) |*c| try api.encode(w, ?api.PauseCause, &c.pause_cause);
 }
 
 /// What format 13 changed of a state's field `name`: a computer's row, and the events of the ring.
@@ -392,6 +439,7 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
         };
     }
+    out.ring.setClientsFrom();
     const saved: Saved = .{
         .history = ids.make(ids.HistoryId, std.mem.readInt(u128, header[s_history..][0..16], .little)),
         .save = std.mem.readInt(u64, header[s_save..][0..8], .little),
@@ -457,7 +505,12 @@ comptime {
 }
 
 pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
-    return encodeSlotVersion(slot, body, out, slot_format_version);
+    return encodeSlotVersion(slot, body, out, slotFormatOf(body));
+}
+
+/// The format of the slot `body` is written in.
+pub fn slotFormatOf(body: *const input.Body) u16 {
+    return if (slotBodyIsV7(body)) slot_format_plain else slot_format_version;
 }
 
 /// Encodes a log slot in format 6 (prior to port pre-grants, preview ports, and listener
@@ -567,8 +620,12 @@ pub const Replayed = struct {
     applied: usize,
     /// Whether the log ended at a slot whose checksum fails, dropped as the last write.
     dropped_torn_tail: bool,
-    /// Whether an older state or slot format was decoded during replay and migrated in memory.
+    /// Whether an older state or slot format was decoded during replay and migrated in memory: one
+    /// this build writes no more.
     migrated: bool = false,
+    /// Whether a slot of the log, one left from an older save among them, is of a format the build
+    /// before does not read.
+    newest_slots: bool = false,
 };
 
 /// Rebuilds the state from a saved state and the slots of the log, in the order of the log.
@@ -586,7 +643,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         .saved = saved,
         .applied = 0,
         .dropped_torn_tail = false,
-        .migrated = saved.format_version < state_format_version,
+        .migrated = saved.format_version < state_format_uncaused,
     };
     var body: input.Body = undefined;
     var outputs: core.Outputs = undefined;
@@ -622,7 +679,8 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.Torn, error.LogDamaged => return error.LogDamaged,
             error.VersionUnsupported => return error.VersionUnsupported,
         };
-        if (slot.format_version < slot_format_version) result.migrated = true;
+        if (slot.format_version < slot_format_plain) result.migrated = true;
+        if (slot.format_version == slot_format_version) result.newest_slots = true;
         if (skip_at) |at| {
             if (at == i) break;
         }
@@ -649,7 +707,10 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         if (out.last_input != slot.input) return error.LogDamaged;
         result.applied += 1;
     }
-    for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
+    for (slots[stop..]) |later| {
+        const format = try checkLeftOver(later, out.history, saved.save) orelse continue;
+        if (format == slot_format_version) result.newest_slots = true;
+    }
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
 }
@@ -752,15 +813,16 @@ fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
 /// of this save would be one after a hole, and a slot of a newer save means the saved state is
-/// older than its log.
-fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!void {
+/// older than its log. Returns its format, null of one that is torn.
+fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!?u16 {
     var body: input.Body = undefined;
     const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
-        error.Torn => return,
+        error.Torn => return null,
         error.LogDamaged => return error.LogDamaged,
         error.VersionUnsupported => return error.VersionUnsupported,
     };
     if (slot.history == history and slot.save >= save) return error.LogDamaged;
+    return slot.format_version;
 }
 
 /// The fault `replay_drops_last_slot`: the position of the last slot of this save.
@@ -938,7 +1000,7 @@ test "a state of format 12 is read, and a computer it holds paused does not say 
     st.ring.markEnd();
     try st.check();
 
-    _ = try decodeState(try encodeState(st, 3, buf), back);
+    try testing.expectEqual(@as(u16, 13), (try decodeState(try encodeState(st, 3, buf), back)).format_version);
     try testing.expectEqual(api.PauseCause.disk_full, back.computers.items[2].pause_cause.?);
 
     const v12 = try encodeStateV12(st, 3, buf);
@@ -961,6 +1023,37 @@ test "a state of format 12 is read, and a computer it holds paused does not say 
         try testing.expectEqual(null, proj_back.computers.items[2].pause_cause);
         try proj_back.check();
     }
+}
+
+/// The sum of what the build before why a computer is paused (0df8edb4d) wrote for the state and the
+/// inputs of the test below, which was run in it.
+const uncaused_sum = "ee765375f509e4c774cfdfbd4c88156954adad5920d63a9056fd6349cb9e2313";
+
+test "a state and a slot that say nothing of why a computer is paused are what the build before wrote, byte for byte" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    st.computers.items[2].state = .paused;
+    _ = try st.ring.append(&.{ .computer_state = .{ .computer = st.computers.items[2].id, .state = .paused } });
+    st.ring.markEnd();
+    try st.check();
+    var h: Sha256 = .init(.{});
+    h.update(try encodeState(st, 3, buf));
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    const slot: Slot = .{ .input = 9, .save = 3, .history = st.history, .wall_ns = 5, .awake_ns = 6 };
+    const id = st.computers.items[2].id;
+    const bodies = [_]input.Body{
+        .{ .clock = .{ .awake_ns = 77 } },
+        .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .ok, .summary = null } },
+        .{ .observation = .{ .computer_exited = .{ .computer = id, .helper_gen = 1 } } },
+        .{ .observation = .{ .listeners_seen = .{ .computer = id, .helper_gen = 1, .listeners = .{} } } },
+    };
+    for (&bodies) |*body| h.update(try encodeSlot(slot, body, &slot_buf));
+    var sum: [32]u8 = undefined;
+    h.final(&sum);
+    try testing.expectEqualStrings(uncaused_sum, &std.fmt.bytesToHex(sum, .lower));
 }
 
 test "a slot of an older format is read, and never with an observation that format does not have" {
