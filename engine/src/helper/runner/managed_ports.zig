@@ -336,20 +336,6 @@ pub const Ports = struct {
         return out[0..n];
     }
 
-    /// Whether a forward is open on `guest_port`: the only guest ports the preview reaches.
-    fn forwarded(p: *Ports, guest_port: u16) bool {
-        p.mutex.lock();
-        defer p.mutex.unlock();
-        for (p.slots) |slot| {
-            const s = slot orelse continue;
-            switch (s.kind) {
-                .forward => if (s.guest_port == guest_port) return true,
-                .preview => {},
-            }
-        }
-        return false;
-    }
-
     /// The computer paused or went on: while it is paused every bridge ends and every new
     /// connection is closed when taken.
     pub fn setPaused(p: *Ports, paused: bool) void {
@@ -500,6 +486,14 @@ const Bridge = struct {
     mac: Fd = -1,
     guest: Fd = -1,
     thread: ?std.Thread = null,
+
+    /// Shuts both sides, so the bridge's thread ends at once; under the forward's `mutex`.
+    fn end(b: *Bridge) void {
+        if (!b.used) return;
+        b.cut = true;
+        if (b.mac >= 0) _ = c.shutdown(b.mac, c.SHUT.RDWR);
+        if (b.guest >= 0) _ = c.shutdown(b.guest, c.SHUT.RDWR);
+    }
 };
 
 const Forward = struct {
@@ -604,12 +598,6 @@ const Forward = struct {
         const guest = f.ports.dialGuest(port) orelse return null;
         if (!f.admit(b, guest)) return null;
         return guest;
-    }
-
-    /// Passes `b.mac` to guest port `port`, both ways, as it is.
-    fn bridgeTo(f: *Forward, b: *Bridge, port: u16) void {
-        const guest = f.dialFor(b, port) orelse return;
-        pump(b.mac, guest);
     }
 
     const ForwardAction = union(enum) {
@@ -850,23 +838,15 @@ const Forward = struct {
         f.mutex.lock();
         defer f.mutex.unlock();
         for (&f.bridges) |*b| {
-            if (!b.used or b.target != port) continue;
-            b.cut = true;
-            if (b.mac >= 0) _ = c.shutdown(b.mac, c.SHUT.RDWR);
-            if (b.guest >= 0) _ = c.shutdown(b.guest, c.SHUT.RDWR);
+            if (b.target == port) b.end();
         }
     }
 
-    /// Ends every bridge under way: both sides are shut, so its thread ends at once.
+    /// Ends every bridge under way.
     fn endBridges(f: *Forward) void {
         f.mutex.lock();
         defer f.mutex.unlock();
-        for (&f.bridges) |*b| {
-            if (!b.used) continue;
-            b.cut = true;
-            if (b.mac >= 0) _ = c.shutdown(b.mac, c.SHUT.RDWR);
-            if (b.guest >= 0) _ = c.shutdown(b.guest, c.SHUT.RDWR);
-        }
+        for (&f.bridges) |*b| b.end();
         f.cancel.signal();
     }
 
