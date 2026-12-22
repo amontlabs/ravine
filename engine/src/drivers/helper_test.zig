@@ -1528,6 +1528,20 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
+            // A disk the scrub refuses makes no fork, and the computer's log says why.
+            {
+                var disk_buf: sys.PathBuf = undefined;
+                const disk = try sys.open(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}), .write_existing);
+                defer sys.close(disk);
+                try sys.writeAll(disk, &@as([4096]u8, @splat('X')));
+            }
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(9), .label = null, .trigger = .asked } }));
+            try b.world.computer(4, "refused", .setting_up, .open, 0);
+            try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(9), .fork = cid(4), .name = try api.ComputerName.init("refused") } }));
+            var log_buf: sys.PathBuf = undefined;
+            const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+            defer testing.allocator.free(said);
+            try testing.expect(holds(said, "fork 4 was not made: removing the logins, reading the filesystem's layout: NotExt4\n"));
             try testing.expect(holds(text, "\nHost main\n"));
         }
 

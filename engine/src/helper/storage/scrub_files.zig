@@ -72,6 +72,53 @@ pub const Error = io_mod.Error || ext4.Error || error{
     Checksum,
 };
 
+/// What the scrub was at, for the line that says why it refused a disk: a path or an inode of the
+/// image, never what a file or a link holds.
+pub const Where = struct {
+    pub const Step = enum { filesystem, journal, open_deleted_files, logins, files, free_blocks, whole_disk };
+
+    /// The longest path the scrub looks up: a home of the longest name, and a login file in it.
+    const path_max = 320;
+
+    step: Step = .filesystem,
+    /// The path of a login, a host key or the folder of either, as the scrub looks it up.
+    path_buf: [path_max]u8 = undefined,
+    path_len: usize = 0,
+    /// The inode read last on the way: of the image, 0 for none.
+    ino: u32 = 0,
+
+    fn at(w: *Where, path: []const u8) void {
+        w.path_len = @min(path.len, w.path_buf.len);
+        @memcpy(w.path_buf[0..w.path_len], path[0..w.path_len]);
+        w.ino = root_ino;
+    }
+
+    pub fn enter(w: *Where, step: Step) void {
+        w.* = .{ .step = step };
+    }
+
+    /// Says where the scrub was. The path may hold a name of the guest's: what is not printable
+    /// ASCII in it is escaped, so that it stays one line.
+    pub fn write(w: *const Where, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try out.writeAll(switch (w.step) {
+            .filesystem => "reading the filesystem's layout",
+            .journal => "replaying the journal",
+            .open_deleted_files => "emptying the files deleted while open",
+            .logins => "looking for logins and host keys",
+            .files => "reading the files for tokens and keys",
+            .free_blocks => "emptying the free blocks",
+            .whole_disk => "reading the whole disk for tokens and keys",
+        });
+        if (w.path_len > 0) {
+            try out.writeAll(" at ");
+            for (w.path_buf[0..w.path_len]) |b| {
+                if (std.ascii.isPrint(b) and b != '\\') try out.writeByte(b) else try out.print("\\x{x:0>2}", .{b});
+            }
+        }
+        if (w.ino != 0) try out.print(", inode {d}", .{w.ino});
+    }
+};
+
 /// The login files of the agents Ravine knows, under a home.
 const login_files = [_][]const u8{
     ".codex/auth.json",
@@ -96,11 +143,13 @@ pub const Fs = struct {
     orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The orphan file, once `checkOrphanFile` found it whole; 0 before, or when there is none.
     orphan_file: u32 = 0,
+    /// What the scrub is at.
+    where: *Where,
     /// The directory blocks read, and those of them read past a link.
     dir_blocks: u64 = 0,
     linked_blocks: u64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8) Error!Fs {
+    pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8, where: *Where) Error!Fs {
         return .{
             .gpa = gpa,
             .s = s,
@@ -111,6 +160,7 @@ pub const Fs = struct {
             .seed = meta_csum.seed(sb),
             .exts = try gpa.alloc(ext4.Extent, file_extents_max),
             .sb = sb[0..1024].*,
+            .where = where,
         };
     }
 
@@ -232,6 +282,7 @@ pub const Fs = struct {
     /// it. What cannot be read is an error, and so is anything on the path itself, no link
     /// followed yet, that is neither a directory, a file nor a link where a directory should be.
     fn resolve(self: *Fs, path: []const u8) Error!?Place {
+        self.where.at(path);
         // What is left of the path to look up, and the directories it went through, the root first.
         var rest = try self.gpa.dupe(u8, path);
         defer self.gpa.free(rest);
@@ -259,6 +310,7 @@ pub const Fs = struct {
                 if (self.linked_blocks > linked_blocks_max) return error.Links;
             }
             const ino = (found orelse return null).ino;
+            self.where.ino = ino;
             var raw: Block = undefined;
             const f = try self.load(ino, &raw);
             switch (f.inode.kind()) {
@@ -497,6 +549,7 @@ pub const Fs = struct {
             // An orphan is an inode in use: allocated in its group's bitmap, with a mode. A free
             // one names no file, and its deletion time is no next.
             if (!try self.allocated(ino)) return error.Orphans;
+            self.where.ino = ino;
             const f = try self.load(ino, &raw);
             if (f.inode.mode == 0) return error.Orphans;
             try self.punchOrphan(&f.inode);
@@ -517,6 +570,7 @@ pub const Fs = struct {
     /// is passed over.
     fn checkOrphanFile(self: *Fs) Error!void {
         const ino = self.geo.orphan_ino;
+        self.where.ino = ino;
         var raw: Block = undefined;
         const of = try self.load(ino, &raw);
         if (!try self.allocated(ino) or of.inode.mode == 0 or of.inode.links == 0) return error.Orphans;
@@ -603,6 +657,7 @@ pub const Fs = struct {
                     .dir, .link, .other => continue,
                 }
                 if (!inode.inUse()) continue;
+                self.where.ino = ino;
                 stream.n = 0;
                 stream.carry = .{};
                 stream.next = 0;

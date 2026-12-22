@@ -53,7 +53,16 @@ pub const login_token_prefixes = [_][]const u8{
     "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", "xoxb-", "xoxp-", "ya29.",
 };
 
+pub const Where = files.Where;
+
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
+    var where: Where = .{};
+    return scrubSaying(gpa, s, h, tokens, &where);
+}
+
+/// Scrubs the disk; `where` holds what the scrub was at when it fails.
+pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8, where: *Where) Error!void {
+    where.enter(.filesystem);
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
     const blocks = size / block_size;
@@ -66,7 +75,9 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     var clean = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(blocks));
     defer clean.deinit(gpa);
     if (geo.journal_ino != 0) {
+        where.enter(.journal);
         if (try replay(gpa, s, h, &geo, &dr, &clean)) {
+            where.enter(.filesystem);
             // Replay wrote committed blocks in place (possibly descriptors or block 0): reload geo.
             try s.preadExact(h, &b0, 0);
             var after = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
@@ -78,13 +89,18 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
             geo = after;
         }
     }
-    var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
+    var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048], where);
     defer fs.deinit();
     // The orphan list first: the removals put more files on it.
+    where.enter(.open_deleted_files);
     try fs.emptyOrphans();
+    where.enter(.logins);
     try fs.removeSecrets();
+    where.enter(.files);
     try fs.fileOrderPass(tokens, &clean);
+    where.enter(.free_blocks);
     try punchFree(s, h, &geo, &clean);
+    where.enter(.whole_disk);
     try overwriteTokens(gpa, s, h, size, tokens, &clean);
 }
 

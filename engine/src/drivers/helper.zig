@@ -2167,7 +2167,12 @@ pub const HelperDriver = struct {
         if (!made) {
             var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
             defer store.deinit();
-            storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens) catch |err| return storageFailure(err);
+            var line: [storage.fork.log_line_max]u8 = undefined;
+            var why: std.Io.Writer = .fixed(&line);
+            storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens, &why) catch |err| {
+                helper_daemon.logLine(src, why.buffered());
+                return storageFailure(err);
+            };
         }
         var raw_tok: [8]u8 = undefined;
         sys.randomBytes(&raw_tok) catch return failed;

@@ -1693,7 +1693,12 @@ pub const Runner = struct {
             const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
                 std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
             if (!known) return error.Refused;
-            storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes) catch return error.Failed;
+            var line: [storage.fork.log_line_max]u8 = undefined;
+            var why: std.Io.Writer = .fixed(&line);
+            storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &why) catch {
+                daemon.logLine(r.dir(), why.buffered());
+                return error.Failed;
+            };
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
