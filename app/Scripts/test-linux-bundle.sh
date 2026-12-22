@@ -233,6 +233,37 @@ refused_for 'was not staged from this source tree' 'took a payload staged before
   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped" release
 
+# release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
+# that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
+# reading Info.plist takes a Mac.
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  cp "$here/release-dmg.sh" "$tree/app/Scripts/"
+  app_bundle="$tree/app/.build/Ravine.app"
+  mkdir -p "$app_bundle/Contents/Resources" "$tmp/signers"
+  cp -R "$valid" "$app_bundle/Contents/Resources/linux_x86_64"
+  chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string></dict></plist>\n' \
+    >"$app_bundle/Contents/Info.plist"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/codesign"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
+  printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
+  chmod +x "$tmp/signers/"*
+  release() {
+    PATH="$tmp/signers:$PATH" "$tree/app/Scripts/release-dmg.sh" \
+      --skip-build --skip-notarize --identity fake --out "$tmp/release.dmg" "$@" >"$tmp/release.log" 2>&1
+  }
+  release --version 0.1.0 --build-number 7 ||
+    { echo "test-linux-bundle.sh: release-dmg.sh refused the bundle's own version" >&2; cat "$tmp/release.log" >&2; exit 1; }
+  for asked in '--version 0.2.0' '--build-number 8'; do
+    rm -f "$tmp/release.dmg"
+    # shellcheck disable=SC2086
+    if release $asked || [[ -e "$tmp/release.dmg" ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a bundle without the $asked asked for" >&2
+      exit 1
+    fi
+  done
+fi
+
 # 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
 # download, the hash and the unpacking are faked, so it needs no network and compiles nothing.
 fakes="$tmp/fakes"

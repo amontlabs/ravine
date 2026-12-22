@@ -160,6 +160,13 @@ fi
 "$here/stage-linux-server.sh" --check --out "$linux_res" >/dev/null
 
 bundle_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$bundle/Contents/Info.plist")"
+bundle_build="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$bundle/Contents/Info.plist")"
+# A bundle that was not built here keeps its own numbers: others asked for are refused.
+if [[ -n "$version" && "$version" != "$bundle_version" ]] ||
+  [[ -n "$build_number" && "$build_number" != "$bundle_build" ]]; then
+  echo "release-dmg.sh: $bundle is version $bundle_version ($bundle_build), not the one asked for: build it without --skip-build" >&2
+  exit 1
+fi
 arch="$(uname -m)"
 if [[ -z "$out_dmg" ]]; then
   out_dmg="$app/.build/Ravine-${bundle_version}-${arch}.dmg"
