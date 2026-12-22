@@ -553,6 +553,7 @@ pub const Observer = struct {
     any_replaced: bool = false,
     /// What `growth` found of the last directory asked for.
     grown: Growth = .{},
+    old_exts: []ext4.Extent = &.{},
     exts: []ext4.Extent,
     tree: []u64,
 
@@ -632,6 +633,7 @@ pub const Observer = struct {
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.txn_inodes = try gpa.alloc(Marks, limits.journal_blocks);
         self.txn_had = try gpa.alloc(EntrySet, limits.journal_blocks);
+        self.old_exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
     }
@@ -678,6 +680,7 @@ pub const Observer = struct {
         self.txn_at.deinit(gpa);
         gpa.free(self.txn_inodes);
         gpa.free(self.txn_had);
+        gpa.free(self.old_exts);
         gpa.free(self.exts);
         gpa.free(self.tree);
     }
@@ -1513,13 +1516,14 @@ pub const Observer = struct {
         how: enum {
             /// It has the blocks it had.
             same,
-            /// It took some. The kernel moves entries among the
+            /// It took some: `old_exts` are those it had. The kernel moves entries among the
             /// blocks of a directory only as it grows.
             grown,
             /// It was made: it had none.
             made,
             unknown,
         } = .same,
+        old: usize = 0,
     };
 
     fn growth(self: *Observer, dir: u32) Growth {
@@ -1535,12 +1539,24 @@ pub const Observer = struct {
         if (self.isMarked(dir, "made") or !isDirectory(&o)) return .{ .dir = dir, .how = .made };
         const n = self.inode(dir) catch return unknown;
         if (o.size == n.size and std.mem.eql(u8, &o.iblock, &n.iblock)) return .{ .dir = dir };
-        return .{ .dir = dir, .how = .grown };
+        const got = ext4.extents(&self.geo, &o, before, self.old_exts, self.tree) catch return unknown;
+        return .{ .dir = dir, .how = .grown, .old = got.extents };
     }
 
     fn readPrevious(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
         const self: *Observer = @ptrCast(@alignCast(ctx));
         if (!self.previous(b, out)) return error.Unreadable;
+    }
+
+    /// Whether block `b` was directory `g.dir`'s before the transaction.
+    fn hadBlock(self: *const Observer, g: Growth, b: u64) bool {
+        return switch (g.how) {
+            .same => true,
+            .made, .unknown => false,
+            .grown => for (self.old_exts[0..g.old]) |e| {
+                if (b >= e.pblk and b - e.pblk < e.len) break true;
+            } else false,
+        };
     }
 
     /// Says the names that go from block `b` of directory `dir`, or those that come to it. `had`
@@ -1551,9 +1567,8 @@ pub const Observer = struct {
         var new: Block = undefined;
         var ob: [block_size / 8]Name = undefined;
         var nb: [block_size / 8]Name = undefined;
-        // A block that held no entries before is one the directory just took: its old bytes are
-        // whatever the block held, and none of its entries were there.
-        const on: ?usize = if (self.previous(b, &old)) entries(&old, &ob) catch 0 else null;
+        // What a block held before the directory took it was never the directory's.
+        const on = if (self.hadBlock(g, b)) self.entriesBefore(b, &old, &ob) else 0;
         const nn = if (self.layered().get(b, &new)) entries(&new, &nb) else |err| err;
         const olds = ob[0 .. on orelse return self.refused(seq, b, way)];
         const news = nb[0 .. nn catch return self.refused(seq, b, way)];
@@ -1594,6 +1609,11 @@ pub const Observer = struct {
                 while (it.next()) |i| self.nameComes(seq, b, dir, news[i], self.pairOf(news, &came, i, olds, &went));
             },
         }
+    }
+
+    fn entriesBefore(self: *Observer, b: u64, old: *Block, out: []Name) ?usize {
+        if (!self.previous(b, old)) return null;
+        return entries(old, out) catch null;
     }
 
     /// Block `b` or its old copy cannot be read as a directory's.
@@ -2900,6 +2920,25 @@ test "a directory that outgrows its block tells only the file that was made" {
     defer out.deinit(testing.allocator);
     try testing.expectEqualStrings("create /e gen 1\n", try told(r, &obs, &out));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a new directory's block tells none of the names a removed one left in it" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    // Block 40 was a directory's: it holds the names of files that are long gone.
+    r.disk[40 * block_size ..][0..block_size].* = names_test.block(&.{ .{ .ino = 21, .name = "old", .file_type = 1 }, .{ .ino = 11, .name = "f", .file_type = 1 } });
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try image.makeDir(r.logical, 12, 40, image.root_ino, image.root_block, "new");
+    try image.makeFile(r.logical, 11, 41, 40, "f", "x");
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ 40, image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("create /new/f gen 1\ncreate /new gen 1\n", try told(r, &obs, &out));
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
