@@ -111,7 +111,7 @@ pub const ImageSpec = struct {
     mirror_url: ?[]const u8 = host_image.mirror_url,
     /// Pinned 64-hex SHA-256 from Canonical's official release-20261129/SHA256SUMS.
     sha256_hex: []const u8 = host_image.sha256_hex,
-    /// Expected download size in bytes.
+    /// Expected download size in bytes; 0 when it is not known.
     expected_bytes: u64 = host_image.expected_bytes,
     /// Sparse prepared base disk size (8 GiB, grown by cloud-init resize_rootfs).
     prepared_disk_bytes: u64 = 8 * 1024 * 1024 * 1024,
@@ -345,7 +345,7 @@ const Prep = struct {
         download.fetchVerified(p.gpa, .{
             .urls = urls[0..if (mirror.len > 0) 2 else 1],
             .expected_sha256_hex = spec.sha256_hex,
-            .expected_size = spec.expected_bytes,
+            .expected_size = if (spec.expected_bytes > 0) spec.expected_bytes else null,
             .dir_path = p.base_dir,
             .dest_name = "ubuntu.img",
             .part_name = "ubuntu.img.part",
@@ -600,6 +600,10 @@ fn pathIn(buf: *sys.PathBuf, dir: []const u8, name: []const u8) error{IoFailed}!
 
 /// Formats a plain-English offline diagnostic naming what needs downloading and how large it is.
 pub fn formatOfflineMessage(buf: []u8, spec: ImageSpec) []const u8 {
+    if (spec.expected_bytes == 0) {
+        return std.fmt.bufPrint(buf, "No internet connection. Ravine needs to download {s} before creating the first Linux computer.", .{spec.display_name}) catch
+            "No internet connection. Ravine needs to download the Ubuntu base image.";
+    }
     const mb = (spec.expected_bytes + (1000 * 1000) / 2) / (1000 * 1000);
     return std.fmt.bufPrint(
         buf,
@@ -609,18 +613,39 @@ pub fn formatOfflineMessage(buf: []u8, spec: ImageSpec) []const u8 {
 }
 
 fn resolveSpec(cfg: Config) ImageSpec {
-    var spec = cfg.spec;
-    if (!cfg.read_env_overrides) return spec;
-    if (sys.getenv("RAVINE_BASE_IMAGE_URL")) |u| {
+    if (!cfg.read_env_overrides) return cfg.spec;
+    return overridden(cfg.spec, .{
+        .url = sys.getenv("RAVINE_BASE_IMAGE_URL"),
+        .mirror_url = sys.getenv("RAVINE_BASE_IMAGE_MIRROR_URL"),
+        .sha256 = sys.getenv("RAVINE_BASE_IMAGE_SHA256"),
+        .size = sys.getenv("RAVINE_BASE_IMAGE_SIZE"),
+    });
+}
+
+/// What the `RAVINE_BASE_IMAGE_*` variables hold; null for one not set.
+const Overrides = struct {
+    url: ?[]const u8 = null,
+    mirror_url: ?[]const u8 = null,
+    sha256: ?[]const u8 = null,
+    size: ?[]const u8 = null,
+};
+
+/// `spec` with what `o` gives in its place. Another checksum is another image: the size and the
+/// mirror of `spec` are not its own.
+fn overridden(given: ImageSpec, o: Overrides) ImageSpec {
+    var spec = given;
+    if (o.url) |u| {
         if (u.len > 0) spec.primary_url = u;
     }
-    if (sys.getenv("RAVINE_BASE_IMAGE_MIRROR_URL")) |m| {
-        spec.mirror_url = if (m.len > 0) m else null;
-    }
-    if (sys.getenv("RAVINE_BASE_IMAGE_SHA256")) |h| {
-        if (h.len == download.sha256_hex_len) spec.sha256_hex = h;
-    }
-    if (sys.getenv("RAVINE_BASE_IMAGE_SIZE")) |s| {
+    if (o.sha256) |h| if (h.len == download.sha256_hex_len) {
+        spec.sha256_hex = h;
+        if (!std.ascii.eqlIgnoreCase(h, given.sha256_hex)) {
+            spec.expected_bytes = 0;
+            spec.mirror_url = null;
+        }
+    };
+    if (o.mirror_url) |m| spec.mirror_url = if (m.len > 0) m else null;
+    if (o.size) |s| {
         if (std.fmt.parseInt(u64, s, 10)) |sz| {
             if (sz > 0) spec.expected_bytes = sz;
         } else |err| switch (err) {
@@ -1835,4 +1860,19 @@ test "the computer of a preparation whose engine was killed is ended by the next
     }
     try testing.expect(reaped);
     try testing.expectError(error.NotFound, sys.stat(socks));
+}
+
+test "an image given in place of the pinned one is not held to the pinned one's size" {
+    const own = overridden(.{}, .{ .url = "https://example.com/mine.img", .sha256 = &@as([64]u8, @splat('a')) });
+    try testing.expectEqualStrings("https://example.com/mine.img", own.primary_url);
+    try testing.expectEqual(@as(u64, 0), own.expected_bytes);
+    // Its mirror holds the pinned image.
+    try testing.expectEqual(@as(?[]const u8, null), own.mirror_url);
+    // A size given is its size, and the pinned image from another address keeps its own.
+    try testing.expectEqual(@as(u64, 5), overridden(.{}, .{ .url = "https://example.com/mine.img", .sha256 = &@as([64]u8, @splat('a')), .size = "5" }).expected_bytes);
+    const elsewhere = overridden(.{}, .{ .url = "https://example.com/ubuntu.img" });
+    try testing.expectEqual(host_image.expected_bytes, elsewhere.expected_bytes);
+    try testing.expectEqualStrings(host_image.mirror_url, elsewhere.mirror_url.?);
+    var buf: [320]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, formatOfflineMessage(&buf, own), "MB") == null);
 }
