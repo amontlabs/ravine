@@ -1289,6 +1289,76 @@ test "a cause of a refused input is named only when the engine's state shows it"
     try r.stop(gpa);
 }
 
+test "a line set aside while its computer is dropped is not said to wait for an answer" {
+    var tmp = try support.TmpDir.make("cmd-dismiss-dropped");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const cl = try client_mod.Client.open(gpa, data, .{});
+    defer cl.close();
+    const helper_gen = gen: {
+        const view = (try cl.snapshot()).ok;
+        defer gpa.destroy(view);
+        break :gen view.computers.items[0].helper_gen;
+    };
+    const asked: [32]u8 = @splat(0xab);
+    try mock.observe(.{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = helper_gen,
+        .fingerprint = asked,
+        .host = try api.Host.init("api.example.com"),
+        .port = 0,
+        .method = try api.RuleMethod.init("GET"),
+        .path = try api.RulePath.init("/v1"),
+        .body_sha256 = asked,
+        .rule_version = 1,
+    } });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A line is listed once its burst's time passed.
+    const revision = shown: {
+        const t0 = try sys.tryAwakeNs();
+        while ((try sys.tryAwakeNs()) - t0 < 10 * std.time.ns_per_s) {
+            const ran = try runIn(data, &.{ "network", "list-asks", "api", "--json" }, .{});
+            defer ran.deinit();
+            try ran.expectCode(0);
+            const asks = (try jsonLines(arena, try arena.dupe(u8, ran.out)))[0];
+            if (asks.get("rows").?.array.items.len > 0) break :shown int(asks, "revision");
+        }
+        return error.Timeout;
+    };
+    const fingerprint = repeat("ab", 32);
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "api", fingerprint, "1" }, .operation_under_way, "ravine network answer-ask", "Only one that ended");
+    var revision_buf: [20]u8 = undefined;
+    const answered = try runIn(data, &.{ "network", "answer-ask", "api", fingerprint, "1", "deny", num(&revision_buf, revision) }, .{});
+    defer answered.deinit();
+    try answered.expectCode(0);
+    try support.waitIdle(data);
+    const stop = try runIn(data, &.{ "computers", "stop", "api" }, .{});
+    defer stop.deinit();
+    try stop.expectCode(0);
+    try support.waitIdle(data);
+    mock.mutex.lock();
+    mock.mode = .hold;
+    mock.mutex.unlock();
+    // The line is answered, and its computer is being dropped.
+    _ = (try cl.call(&.{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1) } } })).accepted;
+    try refusedSaying(data, &.{ "network", "dismiss-ask", "1", fingerprint, "1" }, .operation_under_way, "or its computer is being dropped", "Only one that ended");
+    _ = mock.release(.ok);
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

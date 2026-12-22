@@ -356,7 +356,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
         }),
         .network_dismiss_ask = words(.{
             .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks.",
-            .operation_under_way = "The request still waits for your answer: answer it with ravine network answer-ask. Only one that ended is dismissed.",
+            .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask.",
         }),
         .links_approve = words(.{
             .expired = "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
