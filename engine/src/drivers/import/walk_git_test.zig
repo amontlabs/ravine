@@ -399,23 +399,24 @@ test "files imported: patterns a repository keeps behind links are read, as Git 
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
     const a = tmp.arena.allocator();
-    _ = try tmp.writeFile("patterns", "secret.txt\n");
-    _ = try tmp.mkdir("info");
-    try fixture.symlink("../patterns", try tmp.path("info/exclude"));
+    // What several checkouts share, as Android's repo tool and `git-new-workdir` lay it out.
+    try makeGitDir(&tmp, "store");
+    _ = try tmp.mkdir("store/info");
+    _ = try tmp.writeFile("store/info/exclude", "secret.txt\n");
     for ([_][]const u8{ "exclude", "info", "git", "objects" }) |what| {
         const repo = try tmp.mkdir(what[0..1]);
         try fixture.expectRun(&.{ "git", "init", "-q", repo });
         const info = try std.fmt.allocPrint(a, "{s}/.git/info", .{repo});
         try fixture.expectRun(&.{ "/bin/rm", "-rf", info });
-        try fixture.symlink("../../info", info);
+        try fixture.symlink("../../store/info", info);
         if (std.mem.eql(u8, what, "exclude")) {
             try fixture.expectRun(&.{ "/bin/rm", info });
             try fixture.expectRun(&.{ "/bin/mkdir", info });
-            try fixture.symlink("../../../patterns", try std.fmt.allocPrint(a, "{s}/exclude", .{info}));
+            try fixture.symlink("../../../store/info/exclude", try std.fmt.allocPrint(a, "{s}/exclude", .{info}));
         } else if (std.mem.eql(u8, what, "git")) {
             try fixture.rename(try std.fmt.allocPrint(a, "{s}/.git", .{repo}), try tmp.path("moved"));
             try fixture.expectRun(&.{ "/bin/rm", try tmp.path("moved/info") });
-            try fixture.symlink("../info", try tmp.path("moved/info"));
+            try fixture.symlink("../store/info", try tmp.path("moved/info"));
             try fixture.symlink("../moved", try std.fmt.allocPrint(a, "{s}/.git", .{repo}));
         } else if (std.mem.eql(u8, what, "objects")) {
             // As `repo` lays out each project of an Android tree.
@@ -530,9 +531,11 @@ test "files imported: the excludes file a repository's own config names is read"
     const home = try tmp.mkdir("home");
     _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/all\n");
     _ = try tmp.writeFile("home/all", "*.all\n");
-    _ = try tmp.writeFile("home/mine", "secret.txt\n");
-    _ = try tmp.writeFile("shared.cfg", "[core]\n\texcludesFile = ~/mine\n");
-    const values = [_][]const u8{ "team/patterns", "~/mine", try tmp.path("home/mine"), "" };
+    _ = try tmp.writeFile("home/.gitignore_team", "secret.txt\n");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/shared", "[core]\n\texcludesFile = ~/.gitignore_team\n");
+    const values = [_][]const u8{ "team/patterns", "~/.gitignore_team", try tmp.path("home/.gitignore_team"), "" };
     for (values, 0..) |value, i| {
         const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
         const repo = try tmp.mkdir(rel);
@@ -540,7 +543,7 @@ test "files imported: the excludes file a repository's own config names is read"
         if (value.len > 0) {
             try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", value });
         } else {
-            try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", try tmp.path("shared.cfg") });
+            try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", "~/.config/git/shared" });
         }
         for ([_][]const u8{ "team", "sub" }) |dir| _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, dir }));
         _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/team/patterns", .{rel}), "secret.txt\n");
@@ -935,4 +938,135 @@ test "files imported: a pattern's case counts as the repository's config says, w
         // What the config says outright is all that counts.
         if (case.setting != null) try testing.expectEqual(!case.ignored, walked.holds("ID-1."));
     }
+}
+
+test "files imported: a project's Git files make the walk read no file outside the repository and the person's own Git setup" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    for ([_][]const u8{ "home/.config", "home/.config/git", "home/dotfiles", "home/.ssh" }) |dir| _ = try tmp.mkdir(dir);
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/dotfiles/named\n[includeIf \"gitdir:/nowhere/\"]\n\tpath = dotfiles/other.cfg\n");
+    // A project that guesses at a line of a file of the person's would see which file was left.
+    const guessed = "host prod-db\n";
+    const private = try tmp.writeFile("home/.ssh/config", guessed);
+    const honest = "secret.txt\n";
+    for ([_][]const u8{ "home/dotfiles/named", "home/dotfiles/ig", "home/.gitignore_team", "home/.config/git/team" }) |rel| _ = try tmp.writeFile(rel, honest);
+    _ = try tmp.writeFile("home/dotfiles/other.cfg", "[core]\n\texcludesFile = ~/dotfiles/named\n");
+    try fixture.symlink("dotfiles/ig", try tmp.path("home/.gitignore_global"));
+    // Another repository of the person's.
+    const main = try tmp.mkdir("main");
+    try fixture.expectRun(&.{ "git", "init", "-q", main });
+    try fixture.expectRun(&.{ "git", "-C", main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    _ = try tmp.writeFile("main/.git/info/exclude", honest);
+    _ = try tmp.writeFile("main/rules", honest);
+
+    // How the project's own files lead to `to`, and whether the walk may go there.
+    const Way = enum { excludes, include, include_of_include, worktree_config, link_exclude, link_info, link_config };
+    const T = struct { way: Way, to: []const u8, may: bool };
+    const outside = private;
+    const outside_dir = try tmp.mkdir("home/.ssh/info");
+    _ = try tmp.writeFile("home/.ssh/info/exclude", guessed);
+    const cases = [_]T{
+        .{ .way = .excludes, .to = outside, .may = false },
+        .{ .way = .include, .to = outside, .may = false },
+        .{ .way = .include_of_include, .to = outside, .may = false },
+        .{ .way = .worktree_config, .to = outside, .may = false },
+        .{ .way = .link_exclude, .to = outside, .may = false },
+        .{ .way = .link_info, .to = outside_dir, .may = false },
+        .{ .way = .link_config, .to = outside, .may = false },
+        .{ .way = .excludes, .to = "~/.ssh/config", .may = false },
+        .{ .way = .excludes, .to = "~/.config/git/../../.ssh/config", .may = false },
+        .{ .way = .excludes, .to = "~/dotfiles/ig", .may = false },
+        // Not there: Git passes it over, and there is nothing to read.
+        .{ .way = .excludes, .to = "~/.ssh/none", .may = true },
+        .{ .way = .excludes, .to = "rules", .may = true },
+        .{ .way = .excludes, .to = ".git/rules", .may = true },
+        .{ .way = .excludes, .to = "~/.gitignore_team", .may = true },
+        // A link of the person's own: a project cannot make one there.
+        .{ .way = .excludes, .to = "~/.gitignore_global", .may = true },
+        .{ .way = .excludes, .to = "~/.config/git/team", .may = true },
+        .{ .way = .excludes, .to = "~/dotfiles/named", .may = true },
+        .{ .way = .include, .to = "~/dotfiles/other.cfg", .may = true },
+        .{ .way = .include, .to = "~/.gitconfig", .may = true },
+        .{ .way = .excludes, .to = try tmp.path("main/.git/info/exclude"), .may = true },
+        .{ .way = .link_exclude, .to = try tmp.path("main/.git/info/exclude"), .may = true },
+        .{ .way = .link_info, .to = try tmp.path("main/.git/info"), .may = true },
+        .{ .way = .link_config, .to = try tmp.path("main/.git/config"), .may = true },
+        .{ .way = .excludes, .to = try tmp.path("main/rules"), .may = false },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        errdefer std.debug.print("case {d}: {s} to {s}\n", .{ i, @tagName(case.way), case.to });
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        for ([_][]const u8{ "rules", ".git/rules" }) |own| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, own }), honest);
+        const config = try std.fmt.allocPrint(a, "{s}/.git/config", .{repo});
+        const more = try std.fmt.allocPrint(a, "{s}/.git/more", .{repo});
+        const exclude = try std.fmt.allocPrint(a, "{s}/.git/info/exclude", .{repo});
+        const names: []const u8 = switch (case.way) {
+            .excludes => blk: {
+                try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", case.to });
+                break :blk config;
+            },
+            .include => blk: {
+                try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", case.to });
+                break :blk config;
+            },
+            .include_of_include => blk: {
+                try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", "more" });
+                try fixture.expectRun(&.{ "git", "config", "-f", more, "include.path", case.to });
+                break :blk more;
+            },
+            .worktree_config => blk: {
+                try fixture.expectRun(&.{ "git", "-C", repo, "config", "extensions.worktreeConfig", "true" });
+                const own = try std.fmt.allocPrint(a, "{s}/.git/config.worktree", .{repo});
+                try fixture.expectRun(&.{ "git", "config", "-f", own, "core.excludesFile", case.to });
+                break :blk own;
+            },
+            .link_exclude, .link_config => blk: {
+                const at = if (case.way == .link_config) config else exclude;
+                try fixture.expectRun(&.{ "/bin/rm", at });
+                try fixture.symlink(case.to, at);
+                break :blk at;
+            },
+            .link_info => blk: {
+                try fixture.expectRun(&.{ "/bin/rm", "-rf", std.fs.path.dirname(exclude).? });
+                try fixture.symlink(case.to, std.fs.path.dirname(exclude).?);
+                break :blk exclude;
+            },
+        };
+        for ([_][]const u8{ "host prod-db", "host other", "secret.txt", "keep.txt" }, 0..) |file, n| {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file }), try std.fmt.allocPrint(a, "ID-{d}.", .{n}));
+        }
+        const base = std.fs.path.basename(case.to);
+        if (case.may) {
+            var walked = try walkTo(repo, &.{ .home = home });
+            defer walked.deinit();
+            for ([_][]const u8{ "ID-0.", "ID-1.", "ID-3." }) |id| try testing.expect(walked.holds(id));
+            // The user's own excludes file ignores it in all of them.
+            try testing.expect(!walked.holds("ID-2."));
+        } else try expectStopped(repo, home, &.{ base, names, "a part of your own Git setup" });
+    }
+
+    // A linked worktree may read what its repository's config names in the repository.
+    const wt = try tmp.path("wt");
+    try fixture.expectRun(&.{ "git", "-C", main, "worktree", "add", "-q", wt });
+    try fixture.expectRun(&.{ "git", "-C", main, "config", "core.excludesFile", try tmp.path("main/rules") });
+    _ = try tmp.writeFile("wt/secret.txt", "ID-2.");
+    _ = try tmp.writeFile("wt/keep.txt", "ID-3.");
+    var walked = try walkTo(wt, &.{});
+    defer walked.deinit();
+    try testing.expect(!walked.holds("ID-2.") and walked.holds("ID-3."));
+    // One that only says it is a worktree of it may not.
+    _ = try tmp.mkdir("fake");
+    _ = try tmp.mkdir("fake/git");
+    _ = try tmp.writeFile("fake/.git", "gitdir: git\n");
+    _ = try tmp.writeFile("fake/git/HEAD", "ref: refs/heads/main\n");
+    _ = try tmp.writeFile("fake/git/commondir", try tmp.path("main/.git"));
+    try fixture.expectRun(&.{ "git", "-C", main, "config", "--unset", "core.excludesFile" });
+    try fixture.expectRun(&.{ "git", "-C", main, "config", "extensions.worktreeConfig", "true" });
+    try fixture.expectRun(&.{ "git", "config", "-f", try tmp.path("fake/git/config.worktree"), "core.excludesFile", try tmp.path("main/rules") });
+    _ = try tmp.writeFile("fake/keep.txt", "ID-3.");
+    try expectStopped(try tmp.path("fake"), home, &.{ "main/rules", "fake/git/config.worktree", "a part of your own Git setup" });
 }
