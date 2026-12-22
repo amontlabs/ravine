@@ -105,8 +105,8 @@ enum WorkspaceRecordText {
     static let leadKeys = ["path", "host", "model", "provider", "tool", "name", "status", "state", "mode", "text", "message", "reason"]
 
     /// The line in words, or its fields for a kind that has none.
-    static func summary(_ line: RecordLine) -> String {
-        RecordLineWords.text(of: line) ?? fieldText(line)
+    static func summary(_ line: RecordLine, on host: HostID = .local) -> String {
+        RecordLineWords.text(of: line, on: host) ?? fieldText(line)
     }
 
     private static func fieldText(_ line: RecordLine) -> String {
@@ -220,7 +220,7 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    static func controlText(_ line: RecordLine) -> String {
+    static func controlText(_ line: RecordLine, on host: HostID = .local) -> String {
         if let service = ServiceRecordText.text(of: line) { return service }
         let f = line.fields
         if let action = f["action"]?.stringValue {
@@ -349,7 +349,7 @@ enum WorkbenchRecordFormatter {
                 case "paused": return "Paused"
                 case "stopped": return "Stopped"
                 case let state?: return state.replacingOccurrences(of: "_", with: " ").capitalized
-                default: return WorkspaceRecordText.summary(line)
+                default: return WorkspaceRecordText.summary(line, on: host)
                 }
             case .computerDropped:
                 return "Dropped"
@@ -359,24 +359,24 @@ enum WorkbenchRecordFormatter {
                 case "denied": return "Denied link"
                 case "expired": return "Link expired, not answered"
                 case "cancelled": return "Link withdrawn, not answered"
-                default: return WorkspaceRecordText.summary(line)
+                default: return WorkspaceRecordText.summary(line, on: host)
                 }
             default:
                 break
             }
         }
-        return WorkspaceRecordText.summary(line)
+        return WorkspaceRecordText.summary(line, on: host)
     }
 
-    static func plainText(_ row: PresentedRecordLine) -> String {
+    static func plainText(_ row: PresentedRecordLine, on host: HostID = .local) -> String {
         let line = row.line
         let f = line.fields
         switch row.kind {
         case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)
+            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
             return "\(text) unverified report"
         case .gap:
-            return "record gap \(WorkspaceRecordText.summary(line))"
+            return "record gap \(WorkspaceRecordText.summary(line, on: host))"
         case .unreadable:
             return "unreadable \(f["bytes"]?.stringValue ?? line.raw)"
         case .fact, .opinion:
@@ -384,9 +384,9 @@ enum WorkbenchRecordFormatter {
         }
         switch line.kind {
         case .fileChange where f["path"] == nil:
-            return WorkspaceRecordText.summary(line)
+            return WorkspaceRecordText.summary(line, on: host)
         case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
-            return WorkspaceRecordText.summary(line) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
+            return WorkspaceRecordText.summary(line, on: host) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
@@ -414,16 +414,17 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            return controlText(line)
+            return controlText(line, on: host)
         case .report:
-            return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
+            return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)) + " unverified report"
         case .gap:
-            return "record gap \(WorkspaceRecordText.summary(line))"
+            return "record gap \(WorkspaceRecordText.summary(line, on: host))"
         }
     }
 
     static func attributedSummary(
         _ row: PresentedRecordLine,
+        on host: HostID = .local,
         sans: NSFont,
         sansMedium: NSFont,
         sansItalic: NSFont,
@@ -449,7 +450,7 @@ enum WorkbenchRecordFormatter {
 
         switch row.kind {
         case .report:
-            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)
+            let text = f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
             append("\u{201C}\(text)\u{201D}", font: sansItalic, color: ink2)
             let src = f["source"]?.stringValue ?? sourceWord(line.source)
             if !src.isEmpty { append(" · \(src)", font: sansItalic, color: ink3) }
@@ -461,14 +462,14 @@ enum WorkbenchRecordFormatter {
                     append(" · \(why)", font: sans, color: ink3)
                 }
             } else {
-                append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+                append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             }
             return out
         case .unreadable:
             append(f["bytes"]?.stringValue ?? line.raw, font: mono, color: ink)
             return out
         case .opinion:
-            append(WorkspaceRecordText.summary(line), font: sans, color: palette.nsOpinionText)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: palette.nsOpinionText)
             return out
         case .fact:
             break
@@ -476,17 +477,17 @@ enum WorkbenchRecordFormatter {
 
         switch line.kind {
         case .fileChange where f["path"] == nil:
-            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
         case .modelCall where f["fact"] != nil:
-            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
         case .toolCall where f["fact"] != nil:
-            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
         case .modelCall:
             let side = f["side"]?.stringValue ?? ""
             let req = f["request"].map(WorkspaceRecordText.scalar)
             if side == "request" || (side.isEmpty && f["status"] == nil && f["model"] != nil) {
-                let model = f["model"]?.stringValue ?? WorkspaceRecordText.summary(line)
+                let model = f["model"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)
                 append(model, font: sans, color: ink)
                 var tail: [String] = []
                 if let req { tail.append("request \(req)") }
@@ -502,7 +503,7 @@ enum WorkbenchRecordFormatter {
                 }
                 if !tail.isEmpty { append(" · \(tail.joined(separator: " · "))", font: sans, color: ink3) }
             } else {
-                append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+                append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
             }
         case .toolCall:
             let tool = f["tool"]?.stringValue ?? "tool"
@@ -555,14 +556,14 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            append(controlText(line), font: sans, color: ink)
+            append(controlText(line, on: host), font: sans, color: ink)
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
                 // The call's own words already end with "by you".
             } else if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)
             }
         case .report, .gap:
-            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
+            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
         }
         return out
     }
@@ -803,6 +804,7 @@ struct FlightRecorderView: View {
     @State private var pendingNavigation: RecorderNavigation?
     @State private var reveal: UUID?
     @State private var unreadableReveal: RecordLineID?
+    @Environment(\.fleetHost) private var fleetHost
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
     @Environment(\.shellEscape) private var shellEscape
@@ -834,7 +836,7 @@ struct FlightRecorderView: View {
                 versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
                 window: span.window, pill: pill, search: effectiveSearch,
                 allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
-                foldEnabled: true, segments: segmentMetadata(for: span.window))
+                foldEnabled: true, segments: segmentMetadata(for: span.window), host: fleetHost.host)
         }
         let failure = store.feed(computerId).verifyFailure
         let isCurrent = model.key == key
@@ -1209,6 +1211,7 @@ struct RecorderKey: Hashable, Sendable {
     let unfoldedKeys: Set<String>
     let foldEnabled: Bool
     let segments: [RecorderSegmentMeta]
+    let host: HostID
 
     init(
         count: Int, firstSeq: UInt64?, lastSeq: UInt64?, shown: Int,
@@ -1217,7 +1220,8 @@ struct RecorderKey: Hashable, Sendable {
         allowedKinds: Set<RecordKindFilter>? = nil,
         unfoldedKeys: Set<String> = [],
         foldEnabled: Bool = true,
-        segments: [RecorderSegmentMeta] = []
+        segments: [RecorderSegmentMeta] = [],
+        host: HostID = .local
     ) {
         self.count = count
         self.firstSeq = firstSeq
@@ -1232,6 +1236,7 @@ struct RecorderKey: Hashable, Sendable {
         self.unfoldedKeys = unfoldedKeys
         self.foldEnabled = foldEnabled
         self.segments = segments
+        self.host = host
     }
 
     /// What the rows are chosen by, apart from the lines: rows added at the end under the same context are only more of the same list.
@@ -1257,19 +1262,24 @@ struct RecorderModel: Sendable {
     /// The table formats only rows it draws.
     struct DisplayRow: Sendable, Identifiable, Equatable {
         let row: PresentedRecordLine
+        /// Where its computer runs, which its words name.
+        let host: HostID
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
         var line: RecordLine { row.line }
         var tag: String { RecordLineTag.of(line) }
-        var summary: String { WorkspaceRecordText.summary(line) }
+        var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
 
-        nonisolated init(_ row: PresentedRecordLine) { self.row = row }
+        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local) {
+            self.row = row
+            self.host = host
+        }
 
         static func == (lhs: DisplayRow, rhs: DisplayRow) -> Bool {
             lhs.id == rhs.id && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
@@ -1636,10 +1646,10 @@ struct RecorderModel: Sendable {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
             let kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
-            let display = kept ?? DisplayRow(PresentedRecordLine(line))
+            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
-                if !rawMatches && !WorkbenchRecordFormatter.plainText(display.row).localizedStandardContains(query) {
+                if !rawMatches && !WorkbenchRecordFormatter.plainText(display.row, on: display.host).localizedStandardContains(query) {
                     if let kept { built[id] = kept }
                     continue
                 }
@@ -1826,7 +1836,7 @@ private struct RecordInspector: View {
             .init(key: "lines", value: "\(WorkbenchFormat.number(run.oldest.line.seq)) – \(WorkbenchFormat.number(run.newest.line.seq))"),
             .init(key: "from", value: RecorderModel.clock(ns: run.oldest.line.timeNs), help: run.oldest.line.timeString),
             .init(key: "to", value: RecorderModel.clock(ns: run.newest.line.timeNs), help: run.newest.line.timeString),
-            .init(key: "same", value: WorkbenchRecordFormatter.plainText(run.newest.row)),
+            .init(key: "same", value: WorkbenchRecordFormatter.plainText(run.newest.row, on: run.newest.host)),
         ])
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1848,7 +1858,7 @@ private struct RecordInspector: View {
                     let metric = WorkbenchFormat.recordMetric(for: member.line)
                     WorkbenchInspectorLinkRow(
                         seq: member.line.seq,
-                        text: WorkbenchRecordFormatter.plainText(member.row),
+                        text: WorkbenchRecordFormatter.plainText(member.row, on: member.host),
                         trailing: metric.isEmpty ? WorkbenchFormat.clock(ns: member.line.timeNs) : metric,
                         action: { onSelectLine(member.id, run.foldKey) })
                 }
@@ -2566,11 +2576,11 @@ final class FlightRecorderRowView: NSView {
             let item = run.newest
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row)), folded \(run.count) lines"))"
+            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row, on: item.host)), folded \(run.count) lines"))"
         case .line(let item, _, _, _):
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row))")
+            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row, on: item.host))")
         }
     }
 
@@ -2883,7 +2893,7 @@ final class FlightRecorderRowView: NSView {
             WorkbenchFormat.recordMetric(for: item.line)
         }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
-            item.row,
+            item.row, on: item.host,
             sans: Self.summarySansFont,
             sansMedium: Self.summarySansMediumFont,
             sansItalic: Self.summaryReportFont,

@@ -4,12 +4,13 @@ import RavineClient
 /// What a line of the record says, in words, for the kinds Ravine's own sources write: the engine,
 /// the boundary, the disk tap and the recorder. The names of hosts, rules, secrets and files are
 /// those the line holds. Nil for a line whose fields are not those its kind has, and for a kind
-/// not known here: such a line shows its fields.
+/// not known here: such a line shows its fields. `host` is where the computer runs: the ports and
+/// files its lines name are that host's.
 enum RecordLineWords {
-    static func text(of line: RecordLine) -> String? {
+    static func text(of line: RecordLine, on host: HostID = .local) -> String? {
         guard line.is == .fact else { return reported(line) }
         switch line.kind {
-        case .event(let kind): return event(line, kind)
+        case .event(let kind): return event(line, kind, on: host)
         case .gap, .diskGap, .silence, .mark, .caller, .keychainStore: return recorder(line)
         case .modelCall, .toolCall: return line.fields["fact"]?.stringValue.map(ModelFactWords.text)
         case .fileChange:
@@ -20,7 +21,7 @@ enum RecordLineWords {
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
              .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:
-            return boundary(line)
+            return boundary(line, on: host)
         }
     }
 
@@ -34,9 +35,11 @@ enum RecordLineWords {
         return ": \(plain(code))"
     }
 
+    private static func place(of host: HostID) -> String { host.isRemote ? host.displayName : "this Mac" }
+
     // MARK: The engine
 
-    private static func event(_ line: RecordLine, _ kind: RavineEventKind) -> String? {
+    private static func event(_ line: RecordLine, _ kind: RavineEventKind, on host: HostID) -> String? {
         let f = line.fields
         func text(_ key: String) -> String? { f[key]?.stringValue }
         func number(_ key: String) -> UInt64? { f[key]?.whole }
@@ -73,18 +76,19 @@ enum RecordLineWords {
             return "Refused a call of session #\(session): \(plain(code))"
         case .ruleAdded, .askLine, .filesImported, .portGranted, .portRevoked:
             guard let event = try? line.engineEvent() else { return nil }
-            return decoded(event)
+            return decoded(event, on: host)
         default: return nil
         }
     }
 
-    private static func decoded(_ event: RavineEvent) -> String? {
+    private static func decoded(_ event: RavineEvent, on host: HostID) -> String? {
+        let place = place(of: host)
         switch event {
-        case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(named(row.rule))"
+        case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(named(row.rule, on: host))"
         case .portGranted(let range): return "Pre-granted \(ports(range))"
         case .portRevoked(let range): return "Removed the pre-grant of \(ports(range))"
         case .askLine(let row):
-            let what = row.isServiceCall ? "a call to port \(row.service) on this Mac" : "a request to \(row.host)"
+            let what = row.isServiceCall ? "a call to port \(row.service) on \(place)" : "a request to \(row.host)"
             switch row.status {
             case .held: return "Held \(what) for your answer" + (row.copies > 1 ? " · \(row.copies) copies" : "")
             case .notAnswered: return "\(what.prefix(1).uppercased())\(what.dropFirst()) ended without your answer"
@@ -93,7 +97,7 @@ enum RecordLineWords {
         case .filesImported(let e):
             let dest = "~/\(e.spec.dest)"
             switch e.outcome {
-            case .done: return "Copied from your Mac to \(dest)"
+            case .done: return "Copied from \(host.isRemote ? place : "your Mac") to \(dest)"
             case .failed(.outcomeUnknown): return "Copy to \(dest) not known to be in place"
             case .failed: return "Copy to \(dest) placed nothing"
             }
@@ -103,8 +107,8 @@ enum RecordLineWords {
 
     /// What a rule matches: `GET /v1 on api.example.com`, the tools of a model call, or the calls
     /// to a port of the Mac.
-    private static func named(_ rule: Rule) -> String {
-        if rule.isServiceRule { return "\(ServiceRuleText.callsPhrase(rule)) of port \(rule.service) on this Mac" }
+    private static func named(_ rule: Rule, on host: HostID) -> String {
+        if rule.isServiceRule { return "\(ServiceRuleText.callsPhrase(rule)) of port \(rule.service) on \(place(of: host))" }
         switch rule.tool {
         case .none:
             let what = [rule.method, rule.path].filter { !$0.isEmpty }.joined(separator: " ")
@@ -158,11 +162,11 @@ enum RecordLineWords {
 
     // MARK: The boundary
 
-    private static func boundary(_ line: RecordLine) -> String? {
+    private static func boundary(_ line: RecordLine, on place: HostID) -> String? {
         let f = line.fields
         func text(_ key: String) -> String? { f[key]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } }
-        /// The host a request goes to, or the port of a service on this Mac.
-        let host = text("host") ?? f["port"]?.whole.flatMap { $0 == 0 ? nil : "port \($0) on this Mac" }
+        /// The host a request goes to, or the port of a service on the computer's host.
+        let host = text("host") ?? f["port"]?.whole.flatMap { $0 == 0 ? nil : "port \($0) on \(Self.place(of: place))" }
         let request = host.map { "a request to \($0)" } ?? "a request"
         let reply = host.map { "a reply of \($0)" } ?? "a reply"
         let by = text("rule").map { " by \($0)" } ?? ""

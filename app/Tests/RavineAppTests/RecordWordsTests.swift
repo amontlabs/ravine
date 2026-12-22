@@ -135,6 +135,26 @@ import Testing
         #expect(Self.shown(line) == "Blocks changed that no file is known to hold")
     }
 
+    // MARK: Servers
+
+    /// The ports a server's computer reaches are the server's, not this Mac's.
+    @Test func aServersPortIsNotSaidThisMacs() {
+        let devbox = HostID.remote("devbox")
+        func words(_ kind: String, _ fields: [String: Any], outside: String? = nil) -> String {
+            WorkbenchRecordFormatter.controlText(Self.line(kind, fields, outside: outside), on: devbox)
+        }
+        #expect(words("rule_added", Self.rule(["action": "allow", "host": "", "service": 11434]))
+            == "Added a rule that allows all calls of port 11434 on devbox")
+        #expect(words("ask_line", [
+            "computer_id": 1, "fingerprint": String(repeating: "a", count: 64), "line": 1, "host": "", "port": 0,
+            "method": "GET", "path": "/a", "body_sha256": NSNull(), "rule_version": 1, "status": "held", "answer": NSNull(),
+            "copies": 1, "revision": 1, "rule": "", "tool": "", "service": 11434,
+        ]) == "Held a call to port 11434 on devbox for your answer")
+        #expect(words("reply_cut", ["id": 1, "call": 1, "port": 11434, "why": "grant-revoked"], outside: "boundary")
+            == "Cut short a reply of port 11434 on devbox: grant revoked")
+        #expect(Self.words("rule_added", Self.rule(["action": "allow", "host": "", "service": 11434])).hasSuffix("on this Mac"))
+    }
+
     // MARK: Links
 
     @Test func aLinkNobodyAnsweredIsNotDenied() {

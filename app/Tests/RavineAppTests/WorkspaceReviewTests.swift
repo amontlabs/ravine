@@ -139,7 +139,7 @@ import Testing
 
         let more = first + [Self.recordLine(3, text: "c")]
         let two = try #require(await RecorderModel.build(lines: more, key: Self.key(more), version: 2, reusing: one))
-        #expect(two.rows.map(\.summary) == more.map(WorkspaceRecordText.summary))
+        #expect(two.rows.map(\.summary) == more.map { WorkspaceRecordText.summary($0) })
         #expect(two.revision.generation == one.revision.generation && two.revision.end == 3)
 
         let changed = [Self.recordLine(1), Self.recordLine(2, text: "z"), Self.recordLine(3, text: "c")]
