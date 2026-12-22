@@ -525,8 +525,8 @@ pub fn Counts(comptime Log: type) type {
             }
         }
 
-        /// After `recover`: every count taken up is quiet since `now_ns`. The log does not say
-        /// when a source was last heard, and one that is alive has yet to come back.
+        /// Every count open is quiet since `now_ns` and no earlier: after `recover`, for the log
+        /// does not say when a source was last heard, and while no source can send.
         pub fn quietSince(self: *Self, now_ns: u64) void {
             for (&self.slots) |*s| if (s.open) |*o| {
                 o.quiet_since_ns = now_ns;

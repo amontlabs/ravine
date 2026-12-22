@@ -394,7 +394,8 @@ pub const Engine = struct {
     }
 
     /// The awake time `now` passed for every count open: a source silent past its interval gets
-    /// a silence. Paused computers are skipped so pausing never fabricates silence gaps (`B20g`).
+    /// a silence. The time a computer is paused is not counted, so pausing never fabricates
+    /// silence gaps (`B20g`).
     fn tickCounts(self: *Engine, now: u64) void {
         const st = self.rt.store.state;
         var it = self.rt.recording.counts.iterator();
@@ -403,7 +404,10 @@ pub const Engine = struct {
             // A dropped computer's record ended with it, and `recordCounts` no longer gives it.
             const idx = indexOf(&st.computers, comp_id) orelse continue;
             switch (st.computers.items[idx].state) {
-                .paused => continue,
+                .paused => {
+                    kv.value_ptr.*.counts.quietSince(now);
+                    continue;
+                },
                 .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
             }
             kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
@@ -6499,6 +6503,47 @@ test "a source is called silent once its interval passed since the engine began 
     e.now_ns += 10 * interval;
     e.tickCounts(e.now_ns);
     try std.testing.expectEqual(last, e.rt.recording.existingScope(1).?.head().?.seq);
+}
+
+test "the time a computer is paused is no silence of its sources, while it is or after" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const interval = @import("recording.zig").ScopeCounts.silence_after_ns;
+    const second = std.time.ns_per_s;
+    e.now_ns = interval;
+    const cs = Engine.recordCounts(e, 1).?;
+    try cs.hello(boundary, 9, 1, null, e.now_ns);
+    try h.run(.{ .computers = .{ .start = .{ .computer = main } } });
+    try h.run(.{ .computers = .{ .pause = .{ .computer = main } } });
+    for (0..10) |_| {
+        e.now_ns += interval / 4;
+        e.tickCounts(e.now_ns);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try silences(e));
+    // Its sources, held with it, have not said a word yet when the clock next ticks.
+    try h.run(.{ .computers = .{ .@"resume" = .{ .computer = main } } });
+    e.now_ns += second;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(@as(usize, 0), try silences(e));
+    // One that stays quiet once the computer runs is silent.
+    e.now_ns += interval;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(@as(usize, 1), try silences(e));
 }
 
 /// How many silences the record of computer 1 holds.
