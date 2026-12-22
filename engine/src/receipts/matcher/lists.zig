@@ -138,16 +138,23 @@ pub const List = struct {
     folds: u32 = nil,
     /// The names its reports say, by transaction and in order: three for each name report.
     told: u32 = nil,
+    /// Its writes by transaction in runs of `run_len`, and what those of each run have in common: made
+    /// at the second question.
+    runs: u32 = nil,
+    asked: bool = false,
 };
 
 /// What the reports of one file and transaction numbered below `below` come to, once asked.
 pub const Folded = struct { below: Number = 0, result: ?Fold = null };
 
 /// The orders of the files asked for in a round. `reports` and `facts` are the tables' sizes, `Answer`
-/// what is kept of a fact's question.
-pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) type {
+/// what is kept of a fact's question, `Run` what is kept of writes that lie together.
+pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, comptime Run: type) type {
     return struct {
         const Self = @This();
+
+        /// How many writes a run of the lowest level holds.
+        pub const run_len = if (reports < 4096) 2 else 64;
 
         round: u64,
         slots: [slot_count]Slot,
@@ -173,6 +180,8 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) 
         fold_len: u32,
         answers: [list_count]Kept,
         answer_len: u32,
+        runs: [4 * reports / run_len]Run,
+        run_count: u32,
 
         const slot_count = 16384;
         /// Twice the files one transaction of 1,024 journal blocks can change, 16 inodes a block: a
@@ -198,6 +207,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) 
             self.told_len = 0;
             self.fold_len = 0;
             self.answer_len = 0;
+            self.run_count = 0;
         }
 
         fn slotOf(self: *Self, c: Count, key: FileKey) *Slot {
@@ -270,6 +280,23 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) 
                 @memset(self.folds[l.folds..][0..len], .{});
             }
             return self.folds[l.folds..][0..len];
+        }
+
+        /// The runs of a file's writes, a tree: a run is followed by those of its first half, then by
+        /// those of its second. `made`: they were made before this.
+        pub fn runsOf(self: *Self, l: *List) struct { all: []Run, made: bool } {
+            const made = l.runs != nil;
+            const len = 2 * leavesOf(l) - 1;
+            if (!made) {
+                l.runs = self.run_count;
+                self.run_count += len;
+            }
+            return .{ .all = self.runs[l.runs..][0..len], .made = made };
+        }
+
+        /// How many runs of the lowest level the file's writes make.
+        pub fn leavesOf(l: *const List) u32 {
+            return @max(1, (l.writes_by_tid.len + run_len - 1) / run_len);
         }
 
         /// Room for three names for each name report of the file.
@@ -387,7 +414,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type) 
 const testing = std.testing;
 
 test "the least transaction of the syncs past a number is the one a walk of them finds" {
-    const L = Lists(64, 8, void);
+    const L = Lists(64, 8, void, void);
     const l = try testing.allocator.create(L);
     defer testing.allocator.destroy(l);
     l.init();

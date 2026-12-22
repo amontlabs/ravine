@@ -503,6 +503,22 @@ const Summary = struct {
         }
     }
 
+    /// The reports `other` was made of, each for all it says, account for `covers` here too.
+    fn addAll(self: *Summary, other: *const Summary, covers: Parts) void {
+        if (!other.any) return;
+        self.needs = self.needs.less(covers);
+        self.any = true;
+        self.gap = self.gap or other.gap;
+        self.touched = self.touched or other.touched;
+        self.several = self.several or other.several or (self.run != null and other.run != null and self.run.? != other.run.?);
+        if (self.run == null) self.run = other.run;
+        if (other.reason != null and (self.reason == null or other.reason_n < self.reason_n)) {
+            self.reason = other.reason;
+            self.reason_n = other.reason_n;
+        }
+        self.lowest = @min(self.lowest, other.lowest);
+    }
+
     /// What a part of the reports say, `other`, whose needs are what those of `self` left.
     fn merge(self: *Summary, other: *const Summary) void {
         self.needs = other.needs;
@@ -547,6 +563,38 @@ const Answered = struct {
     const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u8, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
 };
 
+/// What writes of one file that lie together, in the order of their transactions, have in common: a
+/// fact takes them, or leaves them, all at once.
+const Run = struct {
+    /// What they say as those that account for a fact.
+    sum: Summary = .{},
+    n_lo: Number = std.math.maxInt(Number),
+    n_hi: Number = 0,
+    closed_lo: Tid = never,
+    closed_hi: Tid = 0,
+    /// The times of their transactions, and whether one has one and one has none.
+    time_lo: u64 = std.math.maxInt(u64),
+    time_hi: u64 = 0,
+    timed: bool = false,
+    untimed: bool = false,
+    /// Each was said to account for a fact.
+    accounted: bool = false,
+
+    fn of(a: Run, b: Run) Run {
+        var x = a;
+        x.sum.addAll(&b.sum, .{});
+        x.n_lo = @min(a.n_lo, b.n_lo);
+        x.n_hi = @max(a.n_hi, b.n_hi);
+        x.closed_lo = @min(a.closed_lo, b.closed_lo);
+        x.closed_hi = @max(a.closed_hi, b.closed_hi);
+        x.time_lo = @min(a.time_lo, b.time_lo);
+        x.time_hi = @max(a.time_hi, b.time_hi);
+        x.timed = a.timed or b.timed;
+        x.untimed = a.untimed or b.untimed;
+        return x;
+    }
+};
+
 /// What the facts not decided yet hold a sync back by.
 const OpenFacts = struct { round: u64 = 0, count: Count = 0, commit: u64 = std.math.maxInt(u64), mark: Number = std.math.maxInt(Number) };
 
@@ -563,7 +611,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
 pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
     return struct {
         const Self = @This();
-        const Lists = lists_mod.Lists(size.reports, size.facts, Answered);
+        const Lists = lists_mod.Lists(size.reports, size.facts, Answered, Run);
 
         /// The device of the filesystem the disk source reads.
         root_dev: u32,
@@ -1761,9 +1809,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 // Data lands at a writeback from the write's transaction on, never before, and only its
                 // first landing is the write's: up to the transaction a sync of the file after it made
                 // commit, and without one within the window.
-                if (data) for (self.openWrites(l, ended, c)) |j| {
-                    if (inWindow(&self.kept[j], f) and self.reaches(j, c, ended) and self.landsHere(l, i, j, c_time)) self.accountWrite(sum, j, h.parts, landed);
-                };
+                if (data) self.accountsOpen(sum, i, l, ended, c_time, landed);
                 // One `write(2)` can change the time in one transaction and the size in the next: the
                 // report names the last, and accounts for a change of time or size alone in the one
                 // before. Its data, and blocks allocated for it, never land before it.
@@ -1951,10 +1997,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return std.sort.partitionPoint(u32, ids, Before{ .m = self, .tid = tid }, Before.before);
         }
 
-        /// The writes of a transaction up to `c` whose account `ended`, the last end before `c`, left
-        /// open.
-        fn openWrites(self: *Self, l: *const List, ended: ?Ended, c: Tid) []const u32 {
+        /// The writes of the file of a transaction up to the fact's, whose account no fact ended before
+        /// it (`ended`, the last that ended one) and whose data can land in its commit, account for
+        /// `covers` of it.
+        fn accountsOpen(self: *Self, sum: *Summary, i: u32, l: *List, ended: ?Ended, c_time: ?u64, covers: Parts) void {
+            const f = &self.facts[i];
+            const c = f.commit;
             const ids = self.lists.idsOf(l.writes_by_tid);
+            if (!f.body.file.parts.meets(covers)) return;
             var from: usize = l.open_from;
             if (ended) |e| {
                 const Before = struct {
@@ -1968,9 +2018,119 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 from = @max(from, std.sort.partitionPoint(u32, ids, Before{ .m = self, .e = e }, Before.before));
             }
             const to = if (c == never) ids.len else self.tidPlace(ids, c + 1);
-            if (from >= to) return &.{};
+            if (from >= to) return;
+            const q: Question = .{ .sum = sum, .i = i, .l = l, .ids = ids, .from = @intCast(from), .to = @intCast(to), .c_time = c_time, .covers = covers };
+            // A few, and those the first question of a file is about, are taken one by one; many commits
+            // that ask for the same take them together.
+            if (to - from <= few) return self.askEach(&q, q.from, q.to);
+            if (!l.asked) {
+                l.asked = true;
+                return self.askEach(&q, q.from, q.to);
+            }
+            self.joinSyncs(l, f.mark);
+            const runs = self.lists.runsOf(l);
+            if (!runs.made) _ = self.makeRuns(ids, runs.all, 0, Lists.leavesOf(l));
+            self.askRuns(&q, runs.all, 0, Lists.leavesOf(l));
+        }
+
+        /// Writes it takes no longer to look at one by one.
+        const few = if (size.reports < 4096) 2 else 8;
+        const Question = struct { sum: *Summary, i: u32, l: *List, ids: []const u32, from: u32, to: u32, c_time: ?u64, covers: Parts };
+
+        /// What the writes in `ids` that lie in the runs of the lowest level from `lo` to `hi` have in
+        /// common, those of each half noted after it.
+        fn makeRuns(self: *Self, ids: []const u32, runs: []Run, lo: u32, hi: u32) Run {
+            if (hi - lo > 1) {
+                const mid = lo + (hi - lo) / 2;
+                const second = 2 * (mid - lo);
+                runs[0] = .of(self.makeRuns(ids, runs[1..second], lo, mid), self.makeRuns(ids, runs[second..], mid, hi));
+                return runs[0];
+            }
+            var x: Run = .{};
+            for (ids[lo * Lists.run_len .. @min(ids.len, hi * Lists.run_len)]) |j| {
+                self.walked(1);
+                const w = &self.kept[j];
+                x.sum.add(w.author, w.n, .{});
+                if (self.couldHaveLanded(j)) x.sum.gap = true;
+                x.n_lo = @min(x.n_lo, w.n);
+                x.n_hi = @max(x.n_hi, w.n);
+                x.closed_lo = @min(x.closed_lo, w.closed_at);
+                x.closed_hi = @max(x.closed_hi, w.closed_at);
+                if (w.body.write.time orelse self.timeOf(w.count, self.tids[j])) |t| {
+                    x.time_lo = @min(x.time_lo, t);
+                    x.time_hi = @max(x.time_hi, t);
+                    x.timed = true;
+                } else x.untimed = true;
+            }
+            runs[0] = x;
+            return x;
+        }
+
+        fn askRuns(self: *Self, q: *const Question, runs: []Run, lo: u32, hi: u32) void {
+            const first = @max(q.from, lo * Lists.run_len);
+            const past = @min(q.to, hi * Lists.run_len);
+            if (first >= past) return;
+            self.walked(1);
+            const whole = first == lo * Lists.run_len and past == @min(q.ids.len, hi * Lists.run_len);
+            if (self.takesRun(q, &runs[0], self.tids[q.ids[first]], self.tids[q.ids[past - 1]])) |all| {
+                if (!all) return;
+                if (whole) {
+                    q.sum.addAll(&runs[0].sum, q.covers);
+                    return self.noteAccounted(q.ids, runs, lo, hi);
+                }
+            }
+            if (hi - lo == 1) return self.askEach(q, first, past);
+            const mid = lo + (hi - lo) / 2;
+            const second = 2 * (mid - lo);
+            self.askRuns(q, runs[1..second], lo, mid);
+            self.askRuns(q, runs[second..], mid, hi);
+        }
+
+        /// Whether the fact takes all the writes of a run, of transactions from `lo` to `hi`, or none of
+        /// them; null when it can be some. As `askEach` asks of each.
+        fn takesRun(self: *Self, q: *const Question, x: *const Run, lo: Tid, hi: Tid) ?bool {
+            const f = &self.facts[q.i];
+            const c = f.commit;
+            if (x.n_lo >= f.mark or x.closed_hi < c) return false;
+            // The later a write was made, the fewer syncs came after it, so the further it reaches.
+            const near = self.lists.leastPast(q.l, x.n_lo);
+            const far = self.lists.leastPast(q.l, x.n_hi);
+            const lands: ?bool = if (far) |reach|
+                (if (c <= near.?) true else if (c > reach) false else null)
+            else if (near != null)
+                null
+            else if (q.c_time != null and x.timed and x.untimed)
+                null
+            else if (q.c_time != null and x.timed)
+                (if (q.c_time.? -| x.time_lo <= write_window_ns) true else if (q.c_time.? -| x.time_hi > write_window_ns) false else null)
+            else
+                (if (c - lo <= write_commits) true else if (c - hi > write_commits) false else null);
+            if (lands == false) return false;
+            return if (lands == true and x.n_hi < f.mark and x.closed_lo >= c) true else null;
+        }
+
+        /// The same for the writes from place `from` to `to` of the question, one by one.
+        fn askEach(self: *Self, q: *const Question, from: u32, to: u32) void {
+            const f = &self.facts[q.i];
             self.walked(to - from);
-            return ids[from..to];
+            for (q.ids[from..to]) |j| {
+                const w = &self.kept[j];
+                if (inWindow(w, f) and w.closed_at >= f.commit and self.landsHere(q.l, q.i, j, q.c_time)) self.accountWrite(q.sum, j, f.body.file.parts, q.covers);
+            }
+        }
+
+        fn noteAccounted(self: *Self, ids: []const u32, runs: []Run, lo: u32, hi: u32) void {
+            if (runs[0].accounted) return;
+            runs[0].accounted = true;
+            self.walked(1);
+            if (hi - lo == 1) {
+                for (ids[lo * Lists.run_len .. @min(ids.len, hi * Lists.run_len)]) |j| self.flags[j].accounted = true;
+                return self.walked(Lists.run_len);
+            }
+            const mid = lo + (hi - lo) / 2;
+            const second = 2 * (mid - lo);
+            self.noteAccounted(ids, runs[1..second], lo, mid);
+            self.noteAccounted(ids, runs[second..], mid, hi);
         }
 
         /// The syncs of the file numbered below `below` are looked at, and no other.
@@ -2038,9 +2198,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 for (self.within(l.names, c, c)) |j| {
                     if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .{ .rest = true });
                 }
-                if (self.lists.inCommit(l, c)) |x| if (x.lands) for (self.openWrites(l, ended, c)) |j| {
-                    if (inWindow(&self.kept[j], f) and self.reaches(j, c, ended) and self.landsHere(l, i, j, c_time)) self.accountWrite(sum, j, h.parts, .{ .rest = true });
-                };
+                if (self.lists.inCommit(l, c)) |x| if (x.lands) self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
             var link = self.dir_heads[dirBucket(key.ino, c)];
@@ -2076,12 +2234,17 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn accountWrite(self: *Self, sum: *Summary, j: u32, says: Parts, covers: Parts) void {
             if (!says.meets(covers)) return;
             self.account(sum, j, says, covers);
+            if (self.couldHaveLanded(j)) sum.gap = true;
+        }
+
+        /// Whether the data of write `j` could have landed with no fact that says so.
+        fn couldHaveLanded(self: *const Self, j: u32) bool {
             const w = &self.kept[j];
-            if (self.isBlind(w.count, w.body.write.file.ino, self.tids[j])) sum.gap = true;
+            if (self.isBlind(w.count, w.body.write.file.ino, self.tids[j])) return true;
             // A sync that bounded it may be gone.
-            if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten_sync) sum.gap = true;
-            const h = self.forgotten[self.kept[j].count].left_out orelse return;
-            if (self.tids[j] <= h.hi) sum.gap = true;
+            if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten_sync) return true;
+            const h = self.forgotten[w.count].left_out orelse return false;
+            return self.tids[j] <= h.hi;
         }
 
         fn creates(op: types.NameOp) bool {

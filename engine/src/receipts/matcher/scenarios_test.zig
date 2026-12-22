@@ -1518,6 +1518,23 @@ const Load = enum {
     names_half_told,
     /// Writes in place to one file in one commit, every second one of blocks a raw write covers.
     writes_half_raw,
+    /// Writes of one file whose data does not land, then commits that each change its size, a sixteenth as
+    /// many, all brought by one write of the disk.
+    unlanded,
+    /// The same, half of them syncs, each of the write before it, that reach further and further.
+    unlanded_synced,
+    /// The same with no sync, written in as many transactions, each commit a second after the one
+    /// before and with a mark of its own.
+    unlanded_late,
+
+    /// Whether what was forgotten of any file changes what the matcher asks: only a name's question
+    /// hangs on it.
+    fn named(self: Load) bool {
+        return switch (self) {
+            .names, .names_by_turns, .unseen_names, .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told => true,
+            .syncs, .synced_writes, .in_place, .in_place_each, .files, .writes_half_raw, .unlanded, .unlanded_synced, .unlanded_late => false,
+        };
+    }
 
     /// The most the tables hold of it.
     fn most(self: Load) u32 {
@@ -1526,6 +1543,7 @@ const Load = enum {
             .synced_writes => types.limits.reports / 2 - 8,
             .names, .unseen_names => 65_000,
             .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told, .writes_half_raw => 60_000,
+            .unlanded, .unlanded_synced, .unlanded_late => types.limits.commits * 16 - 16,
             .names_by_turns => 32_000,
             .in_place => types.limits.commits - 8,
             .in_place_each => 16_000,
@@ -1629,6 +1647,26 @@ fn stepsOf(load: Load, n: u32, forgotten: bool) !u64 {
             try T.end(&w, tid);
             try T.step(&w);
         },
+        .unlanded, .unlanded_synced, .unlanded_late => {
+            const commits = n / 16;
+            for (0..n) |i| {
+                const at: u32 = @intCast(i / 16);
+                if (load == .unlanded_synced and i % 2 == 1) {
+                    try T.report(&w, .{ .sync = .{ .file = notes, .next_tid = tid + at, .head = w.n } });
+                } else try T.report(&w, write(notes, if (load == .unlanded_late) tid + at else tid));
+            }
+            for (0..commits) |i| {
+                try m.fact(c, tid, 1 + i, &inodeChange(notes, .{ .size = true }, 10 + i));
+                try m.applied(c, tid);
+                if (load == .unlanded_late) {
+                    try T.report(&w, .{ .connect = .{ .proto = .tcp, .flow = .{ .dst = 1, .dport = 1 } } });
+                    try m.flush(c, w.n, @as(u64, tid) * std.time.ns_per_s, tid);
+                }
+                tid += 1;
+            }
+            try T.end(&w, tid);
+            try T.step(&w);
+        },
         .names_in_two_commits => {
             for (0..n) |i| try T.report(&w, .{ .name = .{ .op = .link, .file = notes, .tid = tid + @as(types.Tid, @intCast(i % 2)) * 4, .entry = try T.named(@intCast(i)) } });
             for ([_]u32{ 0, 1 }) |odd| {
@@ -1667,6 +1705,7 @@ fn stepsOf(load: Load, n: u32, forgotten: bool) !u64 {
 
 test "twice the syncs, names or writes of a file are twice the work, up to what the tables hold" {
     for (std.enums.values(Load)) |load| for ([_]bool{ false, true }) |forgotten| {
+        if (forgotten and !load.named()) continue;
         const most = load.most();
         var before: ?u64 = null;
         for ([_]u32{ 16, 4, 2, 1 }) |part| {
