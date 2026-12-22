@@ -13,6 +13,10 @@
 //!    and every PEM private key
 //!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
 //!    also when it runs from one block into another that is not next to it on the disk;
+//!    A token in the name of a file, in a link's target held in its inode, or in an extended
+//!    attribute is overwritten with letters instead, and the checksum over it written again: zeros
+//!    are no name, and a wrong checksum makes the fork's kernel refuse the folder and turn the
+//!    disk read-only;
 //! 5. every block a group's bitmap marks free is punched: an earlier version of a login file,
 //!    written new and renamed over, stays in freed blocks;
 //! 6. the whole disk is read in its own order for the same tokens and keys: metadata, and blocks
@@ -1454,4 +1458,58 @@ test "bytes that only start like a token are left as they are, and a token goes 
     try testing.expectEqualSlices(u8, chance, out[30 * block_size ..][0..chance.len]);
     try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
     try testing.expectEqualStrings("\x00after", out[30 * block_size + chance.len + 41 ..][0..6]);
+}
+
+test "a file, a link and an attribute named like a token leave every checksum whole" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "app");
+    try image.makeFile(d, 14, 41, 40, "keep.txt", "kept");
+    try image.makeFile(d, 15, 42, 40, "task-admin-list.tsx", "a page");
+    try image.makeLink(d, 16, 40, "page", "task-admin-list.tsx", 0);
+    try image.makeFile(d, 17, 43, 40, "last.txt", "last");
+    // An attribute of file 14, in its inode and in a block of its own.
+    @memcpy(inodeBytes(d, 14)[200..][0..20], "sk-admin-0123456789a");
+    std.mem.writeInt(u32, inodeBytes(d, 17)[104..108], 44, .little);
+    image.setBlockUsed(d, 44, true);
+    const attributes = d[44 * block_size ..][0..block_size];
+    @memset(attributes, 0);
+    std.mem.writeInt(u32, attributes[0..4], 0xEA02_0000, .little);
+    @memcpy(attributes[4000..][0..20], "sk-admin-0123456789a");
+    image.sealChecksums(d);
+    const seed = meta_csum.seed(d[1024..2048]);
+    addDirTail(d, 40);
+    const dir_seed = meta_csum.inodeSeed(seed, 13, 1);
+    meta_csum.sealDirBlock(dir_seed, d[40 * block_size ..][0..block_size]);
+    meta_csum.sealAttributes(seed, 44, attributes);
+    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
+    meta_csum.sealSuper(d[1024..2048]);
+    const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &login_token_prefixes));
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "sk-admin-") == null);
+    const block = out[40 * block_size ..][0..block_size];
+    try testing.expect(meta_csum.dirBlockOk(dir_seed, block));
+    try testing.expect(meta_csum.attributesOk(seed, 44, out[44 * block_size ..][0..block_size]));
+    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    // Every name is there, each a name a program can read, and each leads to its file.
+    var it: ext4.Dirents = .{ .block = block };
+    for ([_]u32{ 14, 15, 16, 17 }) |ino| {
+        const e = (try it.next()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(ino, e.ino);
+        for (e.name) |ch| try testing.expect(std.ascii.isPrint(ch));
+    }
+    try testing.expect(std.mem.indexOfScalar(u8, inodeBytes(out, 16)[40..][0.."task-admin-list.tsx".len], 0) == null);
+}
+
+test "a folder elsewhere on the disk whose blocks cannot be read does not refuse the fork" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "broken");
+    std.mem.writeInt(u32, inodeBytes(d, 13)[60..64], 9999, .little);
+    try image.makeFile(d, 26, 30, image.root_block, "notes.txt", "RAVINETOK-v1abc");
+    try testing.expect(!holdsToken(try scrubbed(&sim, d, &.{"RAVINETOK-"}), &.{"RAVINETOK-"}));
 }

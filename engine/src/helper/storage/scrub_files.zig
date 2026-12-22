@@ -60,6 +60,8 @@ const name_max = 255;
 /// The flag of an inode that counts its blocks in blocks of the filesystem, not of 512 bytes.
 const huge_file_flag = 0x40000;
 pub const root_ino = 2;
+/// The first four bytes of a block of extended attributes.
+const attributes_magic = 0xEA020000;
 /// The lowest number ext4 gives the first inode of a file: those before are its own.
 const first_ino_min = 11;
 
@@ -685,13 +687,19 @@ pub const Fs = struct {
                     try self.reader.get(loc.block, &raw);
                     cached_blk = loc.block;
                 }
-                const inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]);
-                switch (inode.kind()) {
-                    .file => {},
-                    .dir, .link, .other => continue,
-                }
+                const bytes = raw[loc.off..][0..self.geo.inode_size];
+                const inode = try ext4.Inode.parse(bytes);
                 if (!inode.inUse()) continue;
                 self.where.ino = ino;
+                if (try self.maskInode(ino, &inode, bytes, tokens)) try self.s.pwrite(self.h, &raw, loc.block * block_size);
+                switch (inode.kind()) {
+                    .file => {},
+                    .dir => {
+                        try self.maskNames(ino, &inode, tokens);
+                        continue;
+                    },
+                    .link, .other => continue,
+                }
                 stream.n = 0;
                 stream.carry = .{};
                 stream.next = 0;
@@ -711,6 +719,60 @@ pub const Fs = struct {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Masks the tokens in what inode `ino`, whose bytes are `bytes`, holds besides its data: a
+    /// link's target and extended attributes in the inode, and those in a block of their own, which
+    /// is written. Returns whether `bytes` changed. Like every mask, it writes a checksum again only
+    /// where the one before it held: the kernel refuses the others already.
+    fn maskInode(self: *Fs, ino: u32, inode: *const ext4.Inode, bytes: []u8, tokens: []const []const u8) Error!bool {
+        const attributes = ext4.le32(bytes, 104) | if (self.geo.feature_incompat & ext4.incompat_64bit != 0) @as(u64, ext4.le16(bytes, 118)) << 32 else 0;
+        if (attributes != 0 and self.geo.within(attributes, 1)) {
+            var block: Block = undefined;
+            try self.reader.get(attributes, &block);
+            const whole = !self.sums or meta_csum.attributesOk(self.seed, attributes, &block);
+            if (ext4.le32(&block, 0) == attributes_magic and maskTokens(block[32..], tokens, null)) {
+                if (self.sums and whole) meta_csum.sealAttributes(self.seed, attributes, &block);
+                try self.s.pwrite(self.h, &block, attributes * block_size);
+            }
+        }
+        const whole = self.sums and meta_csum.inodeOk(self.seed, ino, bytes);
+        var changed = false;
+        switch (inode.kind()) {
+            .link => if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0 and inode.size <= target_in_inode_max) {
+                changed = maskTokens(bytes[40..][0..@intCast(inode.size)], tokens, null);
+            },
+            .file, .dir, .other => {},
+        }
+        if (bytes.len > 128) {
+            const from = 128 + @as(usize, ext4.le16(bytes, 128));
+            if (from < bytes.len and maskTokens(bytes[from..], tokens, null)) changed = true;
+        }
+        if (changed and whole) meta_csum.sealInode(self.seed, ino, bytes);
+        return changed;
+    }
+
+    /// Masks the tokens in the names of directory `ino`, and those names removed left between its
+    /// entries. A directory whose blocks cannot be found is left to the pass over the disk.
+    fn maskNames(self: *Fs, ino: u32, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
+        if (inode.flags & ext4.extents_flag == 0) return;
+        const dir_seed = meta_csum.inodeSeed(self.seed, ino, inode.generation);
+        var block: Block = undefined;
+        const exts = self.extentsOf(inode) catch |err| switch (err) {
+            error.Extent => return,
+            else => |e| return e,
+        };
+        for (exts) |e| {
+            for (0..e.len) |k| {
+                const b = e.pblk + k;
+                try self.reader.get(b, &block);
+                if (scanFirst(&block, block_size, block_size, tokens).tok == null) continue;
+                const whole = self.sums and meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(dir_seed, &block);
+                if (!maskEntries(&block, tokens)) continue;
+                if (whole) meta_csum.sealDirBlock(dir_seed, &block);
+                try self.s.pwrite(self.h, &block, b * block_size);
             }
         }
     }
@@ -1145,6 +1207,54 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
     }
     if (first.pem) |pem_at| {
         if (try wipePemsFrom(window, starts, pem_at, dirty, carry, final)) any = true;
+    }
+    return any;
+}
+
+/// Writes letters over each token in `bytes`, which stay the text of a name or a value; returns
+/// whether there was one. With `ino`, the token's last characters are that number, so that two files
+/// of one folder whose names held a token keep two names.
+fn maskTokens(bytes: []u8, tokens: []const []const u8, ino: ?u32) bool {
+    var any = false;
+    for (tokens) |t| {
+        var at: usize = 0;
+        // Each turn looks at one place the prefix is at, past the last.
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| {
+            const end = tokenEnd(bytes, i, t) orelse {
+                at = i + 1;
+                continue;
+            };
+            @memset(bytes[i..end], 'x');
+            if (ino) |n| {
+                var left = n;
+                var d = end;
+                while (left != 0 and d > i) : (left /= 10) {
+                    d -= 1;
+                    bytes[d] = '0' + @as(u8, @intCast(left % 10));
+                }
+            }
+            any = true;
+            at = end;
+        }
+    }
+    return any;
+}
+
+/// Masks the tokens in the names of directory block `block`, and in what lies between its entries; returns whether there was one. It stops where an entry cannot be read.
+fn maskEntries(block: *Block, tokens: []const []const u8) bool {
+    var any = false;
+    var at: usize = 0;
+    // Each entry is at least 8 bytes.
+    for (0..block_size / 8) |_| {
+        if (at + 8 > block_size) break;
+        const ino = ext4.le32(block, at);
+        const rec = ext4.le16(block, at + 4);
+        const len: usize = if (ino == 0) 0 else block[at + 6];
+        if (rec < 8 or at + rec > block_size or 8 + len > rec) break;
+        if (maskTokens(block[at + 8 ..][0..len], tokens, ino)) any = true;
+        const rest = block[at + 8 + len .. at + rec];
+        if (maskTokens(rest, tokens, null)) any = true;
+        at += rec;
     }
     return any;
 }

@@ -98,6 +98,23 @@ pub fn dirBlockOk(dir_seed: u32, block: []const u8) bool {
     return le32(block, n + 8) == crc.raw(dir_seed, block[0..n]);
 }
 
+/// The checksum of block `pblk` of extended attributes: over its number and its bytes, the field at
+/// byte 16 read as zeros, as the kernel's `ext4_xattr_block_csum` computes it.
+fn attributesSum(fs_seed: u32, pblk: u64, block: []const u8) u32 {
+    var nr: [8]u8 = undefined;
+    std.mem.writeInt(u64, &nr, pblk, .little);
+    const c = crc.raw(crc.raw(fs_seed, &nr), block[0..16]);
+    return crc.raw(crc.raw(c, &[_]u8{ 0, 0, 0, 0 }), block[20..]);
+}
+
+pub fn sealAttributes(fs_seed: u32, pblk: u64, block: []u8) void {
+    std.mem.writeInt(u32, block[16..20], attributesSum(fs_seed, pblk, block), .little);
+}
+
+pub fn attributesOk(fs_seed: u32, pblk: u64, block: []const u8) bool {
+    return le32(block, 16) == attributesSum(fs_seed, pblk, block);
+}
+
 /// The checksum of one block of the orphan file, at `pblk` on the disk: over the block's number
 /// and its inode numbers, seeded by the orphan file's inode, as the kernel's
 /// `ext4_orphan_file_block_csum` computes it. It sits in the block's last 4 bytes, after the
