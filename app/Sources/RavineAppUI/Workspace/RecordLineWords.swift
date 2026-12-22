@@ -58,7 +58,12 @@ enum RecordLineWords {
         case .modelCall, .toolCall: return line.fields["fact"]?.stringValue.map(ModelFactWords.text)
         case .fileChange:
             // Blocks no file is known to own have no path.
-            return line.fields["path"] == nil ? "Blocks changed that no file is known to hold" : nil
+            guard let path = line.fields["path"]?.stringValue else { return "Blocks changed that no file is known to hold" }
+            // One whose names are whole is set by its row, from its fields.
+            let cuts = cut(line.fields, "path", "its path") + cut(line.fields, "old_path", "its old path")
+            guard !cuts.pieces.isEmpty else { return nil }
+            let old = line.fields["old_path"]?.stringValue
+            return "\(plain(line.fields["op"]?.stringValue ?? "change"))\(cuts): \(old.map { "\(name: $0) → " } ?? "")\(name: path)"
         case .hostReached, .control, .report, .other, .network: return nil
         case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line).map { "\($0)" }
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
@@ -76,6 +81,16 @@ enum RecordLineWords {
     private static func why(_ code: String?) -> RecordPhrase {
         guard let code, !code.isEmpty else { return "" }
         return ": \(plain(code))"
+    }
+
+    /// `, its path cut (1.2 KB in all)` when the text under `key` is what was left of a longer one.
+    private static func cut(_ f: [String: JSONValue], _ key: String, _ what: String) -> RecordPhrase {
+        guard f["\(key)_cut"]?.boolValue == true else { return "" }
+        return cut(what, whole: f["\(key)_bytes"]?.whole)
+    }
+
+    private static func cut(_ what: String, whole: UInt64?) -> RecordPhrase {
+        ", \(what) cut\(whole.map { " (\(WorkbenchFormat.bytes($0)) in all)" } ?? "")"
     }
 
     private static func place(of host: HostID) -> String { host.isRemote ? host.displayName : "this Mac" }
@@ -218,6 +233,8 @@ enum RecordLineWords {
         let reply: RecordPhrase = host.map { "a reply of \($0)" } ?? "a reply"
         let by: RecordPhrase = text("rule").map { " by \(name: $0)" } ?? ""
         let reason = why(text("why"))
+        /// A header or a parameter of the request asks its server to take it as another one.
+        let asking: RecordPhrase = text("override").map { ", asking its server for another \(plain($0))" } ?? ""
         switch line.kind {
         case .firstSeenHost: return host.map { "\($0) named for the first time" }
         case .lookup:
@@ -237,7 +254,7 @@ enum RecordLineWords {
             let side = text("side") == "computer" ? "with the program inside, for" : "with"
             return host.map { "No encrypted connection \(side) \($0)\(reason)" }
         case .requestRefused:
-            return text("why") == "denied-by-rule" ? "Denied \(request)\(by)" : "Refused \(request)\(reason)"
+            return text("why") == "denied-by-rule" ? "Denied \(request)\(by)\(asking)" : "Refused \(request)\(reason)\(asking)"
         case .foreignCredential: return "A credential that is not this computer's in \(request)"
         case .secretSwapped: return text("secret").map { "Put secret \(name: $0) in \(request)" }
         case .placeholderSeen:
@@ -247,7 +264,10 @@ enum RecordLineWords {
             guard let method = text("method"), let path = text("path") else { return nil }
             // The path is the program's, and can be long: where the request goes comes before it.
             let to: RecordPhrase = host.map { " to \($0)" } ?? ""
-            return "Request\(to): \(name: "\(method) \(path)")"
+            // The record keeps its first bytes, and says how many there were.
+            let whole = f["path_bytes"]?.whole.flatMap { $0 > UInt64(path.utf8.count) ? $0 : nil }
+            let cut = whole.map { Self.cut("its path", whole: $0) } ?? Self.cut(f, "path", "its path")
+            return "Request\(to)\(cut): \(name: "\(method) \(path)")"
         case .replyRefused: return "Refused \(reply)\(reason)"
         case .requestBodyNotRead: return "The body of \(request) not read\(reason)"
         case .replyCut: return "Cut short \(reply)\(reason)"
@@ -263,7 +283,11 @@ enum RecordLineWords {
                 + (unread.isEmpty ? "" : ", messages not read: \(unread.joined(separator: ", "))")
         case .held:
             let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
-            if !what.isEmpty { return "Held \(name: what)\(host.map { " to \($0)" } ?? "") for your answer" }
+            if !what.isEmpty {
+                let service = f["service"]?.whole.flatMap { $0 == 0 ? nil : $0 }
+                let held = service.map { "a call to port \($0) on \(Self.place(of: place))" as RecordPhrase } ?? request
+                return "Held \(held) for your answer\(asking)\(Self.cut(f, "path", "its path")): \(name: what)"
+            }
             guard let name = text("host") else { return "Held a connection for your answer" }
             let port = f["port"]?.whole.flatMap { $0 == 0 ? nil : ":\($0)" } ?? ""
             return "Held a connection to \(name: name + port) for your answer"
@@ -300,7 +324,10 @@ enum RecordLineWords {
             case "exec":
                 guard case .array(let argv)? = f["argv"] else { return nil }
                 let words = argv.compactMap(\.stringValue).filter { !$0.isEmpty }
-                return words.isEmpty ? nil : "ran \(name: words.joined(separator: " "))"
+                guard !words.isEmpty else { return nil }
+                let command: RecordPhrase = "\(name: words.joined(separator: " "))"
+                guard f["argv_cut"]?.boolValue == true else { return "ran \(command)" }
+                return "ran a command\(f["argv_bytes"]?.whole.map { ", cut (\(WorkbenchFormat.bytes($0)) in all)" } ?? ", cut"): \(command)"
             case "fork": return "\(process) started"
             case "exit": return "\(process) ended" + (f["exit_code"]?.whole.map { " with \($0)" } ?? "")
             case "ptrace", "memwrite": return "\(process) touched another process"
@@ -309,7 +336,9 @@ enum RecordLineWords {
         case "file":
             let name = f["name"]?.stringValue ?? f["ino"]?.whole.map { "file \($0)" }
             guard let name, !op.isEmpty else { return nil }
-            return "\(plain(op)) " + (f["old_name"]?.stringValue.map { "\(name: $0) → " } ?? "") + "\(name: name)"
+            let cuts = cut(f, "name", "its name") + cut(f, "old_name", "its old name")
+            return "\(plain(op))\(cuts)\(cuts.pieces.isEmpty ? " " : ": ")"
+                + (f["old_name"]?.stringValue.map { "\(name: $0) → " } ?? "") + "\(name: name)"
         case "connection":
             guard let dst = f["dst"]?.stringValue, let port = f["dport"]?.whole else { return nil }
             return "\(op == "connect" ? "connected to" : "sent to") \(name: "\(dst):\(port)")"

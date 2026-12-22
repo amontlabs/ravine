@@ -383,7 +383,7 @@ enum WorkbenchRecordFormatter {
             break
         }
         switch line.kind {
-        case .fileChange where f["path"] == nil:
+        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
             return WorkspaceRecordText.summary(line, on: host)
         case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
             return WorkspaceRecordText.summary(line, on: host) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
@@ -484,8 +484,8 @@ enum WorkbenchRecordFormatter {
         }
 
         switch line.kind {
-        case .fileChange where f["path"] == nil:
-            append(WorkspaceRecordText.summary(line, on: host), font: sans, color: ink)
+        case .fileChange where RecordLineWords.phrase(of: line, on: host) != nil:
+            appendWords(WorkspaceRecordText.summary(line, on: host))
         case .modelCall where f["fact"] != nil:
             appendWords(WorkspaceRecordText.summary(line, on: host))
             if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }

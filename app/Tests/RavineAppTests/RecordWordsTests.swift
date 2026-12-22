@@ -273,6 +273,46 @@ import Testing
 
     // MARK: Held and cut
 
+    @Test func aHeldCallSaysItsServiceAndWhatItAsks() {
+        func held(_ more: [String: Any]) -> String {
+            let fields: [String: Any] = ["host": "a.example", "port": 0, "method": "GET", "path": "/a", "body_sha256": "aa", "fingerprint": "bb", "rule_version": 1]
+            return Self.words("held", fields.merging(more) { _, new in new }, outside: "boundary")
+        }
+        #expect(held([:]) == "Held a request to a.example for your answer: GET /a")
+        #expect(held(["host": "", "service": 11434, "method": "POST", "path": "/api/generate"])
+            == "Held a call to port 11434 on this Mac for your answer: POST /api/generate")
+        #expect(held(["override": "method"]) == "Held a request to a.example for your answer, asking its server for another method: GET /a")
+        #expect(held(["override": "method-and-path"]) == "Held a request to a.example for your answer, asking its server for another method and path: GET /a")
+        #expect(held(["port": 5432, "method": "", "path": ""]) == "Held a connection to a.example:5432 for your answer")
+        #expect(Self.words("request_refused", [
+            "why": "denied-by-rule", "rule": "no-deletes", "rule_version": 1, "override": "method", "id": 1, "request": 1, "host": "a.example",
+        ], outside: "boundary") == "Denied a request to a.example by no-deletes, asking its server for another method")
+    }
+
+    /// A text cut to fit the record says so, with its whole length, before what is left of it.
+    @MainActor
+    @Test func aCutTextSaysItIsCut() {
+        let request: [String: Any] = ["method": "GET", "path": "/abc", "path_bytes": 4, "id": 1, "request": 1, "host": "a.example"]
+        #expect(Self.words("request", request, outside: "boundary") == "Request to a.example: GET /abc")
+        #expect(Self.words("request", request.merging(["path_bytes": 1200]) { _, new in new }, outside: "boundary")
+            == "Request to a.example, its path cut (1.2 KB in all): GET /abc")
+        let file = Self.line("file_change", ["op": "write", "path": "/work/a", "path_cut": true, "path_bytes": 5000, "size": 1], outside: "disk_tap")
+        #expect(Self.shown(file) == "write, its path cut (5.0 KB in all): /work/a")
+        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(file)) == "write, its path cut (5.0 KB in all): /work/a")
+        #expect(Self.names(file) == ["/work/a"])
+        let moved = Self.line("file_change", [
+            "op": "rename", "path": "/b", "old_path": "/a", "old_path_cut": true, "old_path_bytes": 5000, "size": 1,
+        ], outside: "disk_tap")
+        #expect(Self.shown(moved) == "rename, its old path cut (5.0 KB in all): /a → /b")
+        func report(_ kind: String, _ fields: [String: Any]) -> String {
+            WorkspaceRecordText.summary(Self.line(kind, fields, is: "report", outside: "agent"))
+        }
+        #expect(report("process", ["op": "exec", "argv": ["sh", "-c"]]) == "ran sh -c")
+        #expect(report("process", ["op": "exec", "argv": ["sh", "-c"], "argv_cut": true, "argv_bytes": 9000])
+            == "ran a command, cut (9.0 KB in all): sh -c")
+        #expect(report("file", ["op": "create", "name": "aa", "name_cut": true, "name_bytes": 900]) == "create, its name cut (900 B in all): aa")
+    }
+
     // MARK: What could not be read
 
     /// The inspector shows the fact a line holds, not only the side it was read on.
