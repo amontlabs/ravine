@@ -698,25 +698,38 @@ test "what was left out is counted though no line comes after it: by a tick with
     }
 }
 
-/// `text` as the inside of a JSON string, in `buf`. What does not fit is cut, never inside a
-/// UTF-8 sequence: a character whose bytes do not all fit is left out whole.
+/// `text` as the inside of a JSON string, in `buf`, each control byte and each byte that is no
+/// part of a character written `?`: a host or a program may send any. What does not fit is cut,
+/// never inside a character.
 pub fn esc(buf: []u8, text: []const u8) []const u8 {
     var n: usize = 0;
-    for (text) |ch| {
-        const piece: []const u8 = switch (ch) {
+    var at: usize = 0;
+    while (at < text.len) {
+        const wide = wideAt(text[at..]);
+        const piece: []const u8 = if (wide > 0) text[at..][0..wide] else switch (text[at]) {
             '"' => "\\\"",
             '\\' => "\\\\",
             '\n' => "\\n",
             '\r' => "\\r",
             '\t' => "\\t",
-            0...8, 11, 12, 14...0x1f, 0x7f => "?",
-            else => &.{ch},
+            0...8, 11, 12, 14...0x1f, 0x7f...0xff => "?",
+            else => text[at..][0..1],
         };
-        if (piece.len > buf.len - n) return buf[0..wholeUtf8(buf[0..n])];
+        if (piece.len > buf.len - n) break;
         @memcpy(buf[n..][0..piece.len], piece);
         n += piece.len;
+        at += @max(wide, 1);
     }
     return buf[0..n];
+}
+
+/// How many bytes the character `text` begins with takes; 0 for one of a single byte, and for a
+/// byte that begins none.
+fn wideAt(text: []const u8) usize {
+    if (text[0] < 0x80) return 0;
+    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return 0;
+    if (len > text.len or !std.unicode.utf8ValidateSlice(text[0..len])) return 0;
+    return len;
 }
 
 /// How many bytes `esc` writes `text` in.
@@ -782,6 +795,28 @@ test "a string's quotes, backslashes and line breaks are escaped" {
     try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd?", esc(&buf, "a\"b\\c\nd\x01"));
     var small: [4]u8 = undefined;
     try std.testing.expectEqualStrings("abcd", esc(&small, "abcdef"));
+}
+
+test "a string of any bytes is the inside of a JSON string" {
+    var buf: [64]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "a\xffb", "a?b" },
+        // The first byte of a character, and what follows is no part of one.
+        .{ "\xc3(", "?(" },
+        .{ "\xe2\x82", "??" },
+        .{ "\xed\xa0\x80", "???" },
+        .{ "\u{e9}\x80\u{1f600}", "\u{e9}?\u{1f600}" },
+    }) |case| try std.testing.expectEqualStrings(case[1], esc(&buf, case[0]));
+    var prng = std.Random.DefaultPrng.init(7);
+    for (0..2000) |_| {
+        var text: [24]u8 = undefined;
+        prng.random().bytes(&text);
+        const cut = prng.random().uintLessThan(usize, 65);
+        var line: [80]u8 = undefined;
+        const whole = try std.fmt.bufPrint(&line, "\"{s}\"", .{esc(buf[0..cut], &text)});
+        const v = try std.json.parseFromSlice([]const u8, std.testing.allocator, whole, .{});
+        v.deinit();
+    }
 }
 
 test "a string cut to its buffer is never cut inside a character" {
