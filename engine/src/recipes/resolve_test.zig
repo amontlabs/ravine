@@ -382,3 +382,34 @@ test "resolveInVm returns instantly without spawning a VM when previous lock alr
     try testing.expect(std.mem.indexOf(u8, script, "subprocess.Popen") != null);
     try testing.expect(std.mem.indexOf(u8, script, "collectUnfree") != null);
 }
+
+test "an update of a whole recipe looks for the newest nixpkgs commit even when no package of it moves" {
+    // Nothing is added, or only a package at a fixed address: the lock's own commit still moves.
+    const hosts = [_][]const u8{"example.com"};
+    const cli: nix.DirectArch = .{ .url = "https://example.com/cli", .sha256 = fixtures.sha_a.*, .hosts = &hosts };
+    const cases = [_]struct { src: []const u8, packages: []const nix.ResolvedPackage }{
+        .{ .src = fixtures.bare, .packages = &.{} },
+        .{
+            .src = fixtures.bare ++ "[packages]\ncli = \"https://example.com/cli\"\n",
+            .packages = &.{.{ .name = "cli", .version = "direct", .kind = .{ .direct = .{ .arm64 = cli, .x86_64 = cli } } }},
+        },
+    };
+    for (cases) |case| {
+        const recipe = try read(case.src);
+        defer gpa.destroy(recipe);
+        const locked: nix.Resolved = .{ .nixpkgs = &.{fixtures.commit_a}, .packages = case.packages };
+        try testing.expect(nix.validateResolved(recipe, &locked));
+        // No base system to make the resolve computer from: a resolve that needs one says so.
+        const cfg: builder.Config = .{
+            .data_dir = "/nonexistent-update-dir",
+            .base_disk_path = "/nonexistent-update-base.raw",
+            .runner = undefined,
+        };
+        var report: resolve.Report = .{};
+        try testing.expectError(error.BaseMissing, resolve.resolveInVm(gpa, &cfg, recipe, &locked, .update, .all, &report));
+        // An add of the same lines keeps the lock, and needs none.
+        var kept = try resolve.resolveInVm(gpa, &cfg, recipe, &locked, .add, .all, &report);
+        defer kept.deinit();
+        try testing.expectEqualStrings(fixtures.rev_a, &kept.value.nixpkgs[0].rev);
+    }
+}

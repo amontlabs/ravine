@@ -1140,6 +1140,12 @@ fn tryInstantResolve(
 ) Error!?nix.OwnedResolved {
     const prev = previous orelse return null;
     if (prev.nixpkgs.len == 0) return null;
+    // An update of the whole recipe moves the lock to the newest nixpkgs commit, whatever its
+    // packages: only the resolve computer finds which one that is.
+    switch (scope) {
+        .all => if (mode == .update) return null,
+        .one => {},
+    }
     for (recipe.packages()) |*rp| {
         if (shouldKeepPrevious(rp, prev, mode, scope) == null) return null;
     }
