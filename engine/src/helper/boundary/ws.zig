@@ -277,7 +277,6 @@ pub const Reader = struct {
 pub const Splitter = struct {
     state: enum { header, payload } = .header,
     hdr: FrameHeader = .{},
-    control: bool = false,
     allow_deflate: bool = false,
 
     pub const SplitError = Error || error{
@@ -335,7 +334,6 @@ pub const Splitter = struct {
                 }
                 if (!got.ready) return .{ .kind = .partial, .len = got.taken };
                 try s.hdr.apply(s.allow_deflate, true);
-                s.control = s.hdr.control;
                 s.state = if (s.hdr.remaining == 0) .header else .payload;
                 return s.finishSeg(.header, got.taken, s.hdr.remaining == 0);
             },

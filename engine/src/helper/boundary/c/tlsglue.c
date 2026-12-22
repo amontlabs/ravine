@@ -225,31 +225,14 @@ static stls_conn *conn_new(stls_ctx *ctx, int fd) {
 }
 
 stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t leaf_len,
-                           const uint8_t *chain, size_t chain_len, const uint8_t *key, size_t key_len,
                            const char *alpn) {
     stls_conn *c = conn_new(ctx, fd);
     if (!c) return NULL;
     const unsigned char *p = leaf;
     X509 *cert = d2i_X509(NULL, &p, (long)leaf_len);
-    X509 *ca = ctx->ca;
-    int own_ca = 0;
-    if (!ca && chain) {
-        p = chain;
-        ca = d2i_X509(NULL, &p, (long)chain_len);
-        own_ca = 1;
-    }
-    EVP_PKEY *pkey = ctx->leaf_key;
-    int own_key = 0;
-    if (!pkey && key) {
-        p = key;
-        pkey = d2i_AutoPrivateKey(NULL, &p, (long)key_len);
-        own_key = 1;
-    }
-    int ok = cert && ca && pkey && SSL_use_certificate(c->ssl, cert) == 1 &&
-             SSL_use_PrivateKey(c->ssl, pkey) == 1 && SSL_add1_chain_cert(c->ssl, ca) == 1;
+    int ok = cert && ctx->ca && ctx->leaf_key && SSL_use_certificate(c->ssl, cert) == 1 &&
+             SSL_use_PrivateKey(c->ssl, ctx->leaf_key) == 1 && SSL_add1_chain_cert(c->ssl, ctx->ca) == 1;
     X509_free(cert);
-    if (own_ca) X509_free(ca);
-    if (own_key) EVP_PKEY_free(pkey);
     if (!ok) {
         last_error_text(c->detail, sizeof c->detail);
         stls_free(c);

@@ -438,8 +438,6 @@ pub const Shared = struct {
     policies: Policies,
     authority: mint.Authority,
     leaf_key: mint.KeyPair,
-    leaf_key_der: [160]u8 = undefined,
-    leaf_key_len: usize = 0,
     server_ctx: *tls.Ctx,
     client_ctx: *tls.Ctx,
     leaves: std.ArrayList(Leaf) = .empty,
@@ -515,7 +513,7 @@ pub const Shared = struct {
         errdefer authority.deinit(gpa);
         const leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed;
         var leaf_key_der: [160]u8 = undefined;
-        errdefer std.crypto.secureZero(u8, &leaf_key_der);
+        defer std.crypto.secureZero(u8, &leaf_key_der);
         const leaf_key_slice = mint.privateKeyDer(leaf_key, &leaf_key_der) catch return error.KeyFailed;
         if (tls.stls_ctx_set_server_creds(server_ctx, authority.cert.ptr, authority.cert.len, leaf_key_slice.ptr, leaf_key_slice.len) == 0) {
             return error.TlsSetupFailed;
@@ -528,12 +526,9 @@ pub const Shared = struct {
             .policies = .{ .gpa = gpa, .record = record, .registry = policy.Registry.init(&first.cfg), .current = first },
             .authority = authority,
             .leaf_key = leaf_key,
-            .leaf_key_der = leaf_key_der,
-            .leaf_key_len = leaf_key_slice.len,
             .server_ctx = server_ctx,
             .client_ctx = client_ctx,
         };
-        std.crypto.secureZero(u8, &leaf_key_der);
         self.policies.registry.initInPlace(&first.cfg);
         errdefer self.policies.registry.deinit();
         self.startHolds() catch return error.OutOfMemory;
@@ -711,6 +706,17 @@ pub const Shared = struct {
         _ = c.pthread_mutex_destroy(&self.leaves_mutex);
     }
 
+    /// The certificate cached for `host`, copied into `out`, while it is fresh. Called with
+    /// `leaves_mutex` held.
+    fn cachedLeaf(self: *Shared, host: []const u8, now: i64, out: *[leaf_der_max]u8) ?[]const u8 {
+        const leaf = &self.leaves.items[self.leaves_index.get(host) orelse return null];
+        if (!leafFresh(leaf.made, now) or leaf.der.len > out.len) return null;
+        self.leaf_seq += 1;
+        leaf.used_seq = self.leaf_seq;
+        @memcpy(out[0..leaf.der.len], leaf.der);
+        return out[0..leaf.der.len];
+    }
+
     /// The certificate for `host`: made at the first connection to it, copied into `out`, and
     /// cached up to `leaves_cap` entries (evicting expired entries first, then least recently
     /// used). Signing runs outside `leaves_mutex` so one host never stalls another.
@@ -719,15 +725,7 @@ pub const Shared = struct {
         {
             _ = c.pthread_mutex_lock(&self.leaves_mutex);
             defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
-            if (self.leaves_index.get(host)) |idx| {
-                const leaf = &self.leaves.items[idx];
-                if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
-                    self.leaf_seq += 1;
-                    leaf.used_seq = self.leaf_seq;
-                    @memcpy(out[0..leaf.der.len], leaf.der);
-                    return out[0..leaf.der.len];
-                }
-            }
+            if (self.cachedLeaf(host, now, out)) |der| return der;
         }
 
         var serial: [16]u8 = undefined;
@@ -741,17 +739,15 @@ pub const Shared = struct {
 
         _ = c.pthread_mutex_lock(&self.leaves_mutex);
         defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
+        // Another connection to the host may have made one meanwhile.
+        if (self.cachedLeaf(host, now, out)) |cached| {
+            self.gpa.free(der);
+            return cached;
+        }
         self.leaf_seq += 1;
         const seq = self.leaf_seq;
-
         if (self.leaves_index.get(host)) |idx| {
             const leaf = &self.leaves.items[idx];
-            if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
-                self.gpa.free(der);
-                leaf.used_seq = seq;
-                @memcpy(out[0..leaf.der.len], leaf.der);
-                return out[0..leaf.der.len];
-            }
             self.gpa.free(leaf.der);
             leaf.der = der;
             leaf.made = now;
@@ -763,8 +759,8 @@ pub const Shared = struct {
         const cap = @max(self.leaves_cap, 1);
         const host_copy = try self.gpa.dupe(u8, host);
         errdefer self.gpa.free(host_copy);
+        try self.leaves_index.ensureUnusedCapacity(self.gpa, 1);
         if (self.leaves.items.len >= cap) {
-            try self.leaves_index.ensureUnusedCapacity(self.gpa, 1);
             var victim: usize = 0;
             for (self.leaves.items, 0..) |leaf, i| {
                 if (!leafFresh(leaf.made, now)) {
@@ -782,7 +778,6 @@ pub const Shared = struct {
             self.leaves_index.putAssumeCapacityNoClobber(host_copy, victim);
         } else {
             try self.leaves.ensureUnusedCapacity(self.gpa, 1);
-            try self.leaves_index.ensureUnusedCapacity(self.gpa, 1);
             const idx = self.leaves.items.len;
             self.leaves.appendAssumeCapacity(.{ .host = host_copy, .der = der, .made = now, .used_seq = seq });
             self.leaves_index.putAssumeCapacityNoClobber(host_copy, idx);
@@ -1599,7 +1594,7 @@ const Connection = struct {
             return;
         };
         const offers_any = hello.alpn_len > 0;
-        const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, null, 0, null, 0, if (offers_any) "http/1.1" else null) orelse {
+        const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, if (offers_any) "http/1.1" else null) orelse {
             self.endUpstream(true);
             self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
             return;
@@ -1772,8 +1767,19 @@ const HostFrames = struct {
         if (f.comp_detectors) |*d| d.reset();
     }
 
-    fn compFoundSecret(f: *const HostFrames) bool {
-        return if (f.comp_detectors) |*d| d.found() else false;
+    /// Refuses the compressed message under way once a value was found in it: none of the bytes
+    /// held for it go on.
+    fn refuseFound(f: *HostFrames) error{ValueInCompressedFrame}!void {
+        const d = if (f.comp_detectors) |*d| d else return;
+        if (!d.found()) return;
+        f.dropHeld();
+        return error.ValueInCompressedFrame;
+    }
+
+    fn dropHeld(f: *HostFrames) void {
+        std.crypto.secureZero(u8, f.comp_held.items);
+        f.comp_held.clearRetainingCapacity();
+        f.comp_active = false;
     }
 
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
@@ -1822,16 +1828,9 @@ const HostFrames = struct {
             d.decoded = 0;
         }
         if (f.comp_detectors) |*d| d.finish();
-        if (f.compFoundSecret()) {
-            std.crypto.secureZero(u8, f.comp_held.items);
-            f.comp_held.clearRetainingCapacity();
-            f.comp_active = false;
-            return error.ValueInCompressedFrame;
-        }
+        try f.refuseFound();
         try f.emitCompressed(f.comp_held.items);
-        std.crypto.secureZero(u8, f.comp_held.items);
-        f.comp_held.clearRetainingCapacity();
-        f.comp_active = false;
+        f.dropHeld();
         f.resetCompDetectors();
         if (f.server_no_context_takeover) {
             if (f.comp_dec) |*d| d.deinit();
@@ -1849,10 +1848,10 @@ const HostFrames = struct {
                 .partial => {},
                 .header => {
                     const h = f.split.headerBytes();
-                    if (f.split.control) {
+                    if (f.split.hdr.control) {
                         @memcpy(f.control[0..h.len], h);
                         f.control_len = h.len;
-                        if (seg.end) try f.controlDone(h.len);
+                        if (seg.end) try f.controlDone();
                     } else if (seg.compressed) {
                         if (!f.comp_active) {
                             f.resetCompDetectors();
@@ -1872,12 +1871,7 @@ const HostFrames = struct {
                         const sc = f.comp_scratch orelse return error.BadCoding;
                         var sink: CompSink = .{ .f = f };
                         if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
-                        if (f.compFoundSecret()) {
-                            std.crypto.secureZero(u8, f.comp_held.items);
-                            f.comp_held.clearRetainingCapacity();
-                            f.comp_active = false;
-                            return error.ValueInCompressedFrame;
-                        }
+                        try f.refuseFound();
                         if (seg.message_end) try f.finishCompressed();
                     } else if (f.r) |r| {
                         try r.content(b);
@@ -1888,14 +1882,14 @@ const HostFrames = struct {
                 .control => {
                     @memcpy(f.control[f.control_len..][0..b.len], b);
                     f.control_len += b.len;
-                    if (seg.end) try f.controlDone(f.control_len);
+                    if (seg.end) try f.controlDone();
                 },
             }
         }
     }
 
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
-    fn controlDone(f: *HostFrames, _: usize) FeedError!void {
+    fn controlDone(f: *HostFrames) FeedError!void {
         const payload = f.control[f.split.headerBytes().len..f.control_len];
         if (f.set) |set| {
             try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});

@@ -58,11 +58,6 @@ pub const Why = enum {
     other_computer,
 };
 
-pub const Swapped = struct {
-    secret: u32,
-    place: Place,
-};
-
 pub const Seen = struct {
     secret: u32,
     where: Where,
@@ -167,6 +162,7 @@ fn hostAllowed(hosts: []const []const u8, host: []const u8) bool {
 const Scratch = struct {
     buf: []u8,
     used: usize = 0,
+    /// The most it held at once: what was written and given up is to be wiped too.
     high_water: usize = 0,
 
     fn take(s: *Scratch, n: usize) Error![]u8 {

@@ -36,7 +36,7 @@ pub extern fn stls_settings() [*:0]const u8;
 pub extern fn stls_ctx_new(server: c_int, roots_pem: ?[*:0]const u8, min_tls13: c_int, err: [*]u8, err_len: usize) ?*Ctx;
 pub extern fn stls_ctx_set_server_creds(ctx: *Ctx, chain: [*]const u8, chain_len: usize, key: [*]const u8, key_len: usize) c_int;
 pub extern fn stls_ctx_free(ctx: ?*Ctx) void;
-pub extern fn stls_server_new(ctx: *Ctx, fd: c_int, leaf: [*]const u8, leaf_len: usize, chain: ?[*]const u8, chain_len: usize, key: ?[*]const u8, key_len: usize, alpn: ?[*:0]const u8) ?*Conn;
+pub extern fn stls_server_new(ctx: *Ctx, fd: c_int, leaf: [*]const u8, leaf_len: usize, alpn: ?[*:0]const u8) ?*Conn;
 pub extern fn stls_client_new(ctx: *Ctx, fd: c_int, host: [*:0]const u8, alpn_wire: [*]const u8, alpn_wire_len: usize) ?*Conn;
 pub extern fn stls_handshake(c: *Conn) c_int;
 pub extern fn stls_read(c: *Conn, buf: [*]u8, len: c_int) c_int;
