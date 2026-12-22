@@ -606,8 +606,14 @@ const Forward = struct {
         exchange: struct { guest: Fd, body_left: usize },
     };
 
-    /// Serves a connection to a forward while keeping >220 KiB of temporary head buffers off the
-    /// stack across the connection's `pump` / `finishExchange` lifetime.
+    /// Serves a connection to a forward. The guest is dialled first, and nothing of the
+    /// client's reaches the guest before its first bytes are decided (`classify`): bytes that
+    /// are not HTTP pass as they are; an HTTP head is read whole, within `forward_head_max` and
+    /// `head_timeout_ms` from the connection, and held to `refusal`. A head that passes asks for
+    /// a WebSocket or another upgrade, and the connection is passed as it is from then on, or is
+    /// one request: it reaches the guest saying `Connection: close`, its reply comes back saying
+    /// so too, and the connection ends, so every request a browser sends on a connection to a
+    /// forward is held to the guard. What the guest says before that is held as `Held` says.
     fn serveForward(f: *Forward, b: *Bridge) void {
         switch (f.prepareForward(b)) {
             .done => {},
@@ -616,7 +622,11 @@ const Forward = struct {
         }
     }
 
+    /// The connection up to the end of its head. A function of its own, never inlined: its buffers
+    /// leave the stack before the connection, which may last for days, goes on.
     noinline fn prepareForward(f: *Forward, b: *Bridge) ForwardAction {
+        // Both bounds count from the connection: a client that never speaks holds a bridge
+        // `head_timeout_ms` at most.
         const accepted = nowMs();
         const deadline = accepted + f.ports.head_timeout_ms;
         const release_at = accepted + f.ports.greeting_grace_ms;
@@ -627,11 +637,13 @@ const Forward = struct {
         while (true) {
             const now = nowMs();
             if (now >= release_at) held.pass(b.mac) catch return .done;
+            // A guest that ended, all it said passed on, ends the connection.
             if (held.ended and !held.reply and held.len == 0) {
                 _ = c.shutdown(b.mac, c.SHUT.WR);
                 return .done;
             }
             if (now >= deadline) {
+                // A client that began a head is told; one that said nothing is only closed.
                 if (got > 0) respond(b.mac, 0, "408 Request Timeout");
                 return .done;
             }
@@ -649,6 +661,8 @@ const Forward = struct {
                 else => {},
             };
             if (rc <= 0) {
+                // The client ended before it said anything that decides: what it said passes,
+                // unless it was an unfinished HTTP head.
                 switch (classify(head_buf[0..got])) {
                     .raw, .token => {},
                     .more, .head => return .done,
@@ -663,6 +677,8 @@ const Forward = struct {
             got += @intCast(rc);
             switch (classify(head_buf[0..got])) {
                 .raw => {
+                    // A client that is not HTTP gets what the guest said first, unless that
+                    // could be a reply: then the guest is not what it was taken for.
                     if (held.reply) return .done;
                     held.flush(b.mac) catch return .done;
                     sendAll(guest, head_buf[0..got]) catch return .done;
@@ -685,10 +701,12 @@ const Forward = struct {
             respond(b.mac, 0, status);
             return .done;
         }
+        // An HTTP server never speaks first: a request to one that did is not passed.
         if (guest_spoke) {
             respond(b.mac, 0, "400 Bad Request");
             return .done;
         }
+        // After a switch of protocols nothing on the connection is HTTP/1 any more.
         if (asksUpgrade(head)) {
             sendAll(guest, head) catch return .done;
             sendAll(guest, early) catch return .done;
@@ -701,7 +719,8 @@ const Forward = struct {
         return .{ .exchange = .{ .guest = guest, .body_left = length - first_body.len } };
     }
 
-    /// Passes one plain request to guest port `port` and its one reply back.
+    /// Passes one plain request to guest port `port` and its one reply back. `early` holds the
+    /// first bytes of its body, and maybe more, which are dropped.
     fn oneRequest(f: *Forward, b: *Bridge, port: u16, head: []const u8, early: []const u8) void {
         const length = bodyLengthOrRespond(b.mac, head) orelse return;
         const guest = f.dialFor(b, port) orelse {
@@ -715,7 +734,8 @@ const Forward = struct {
     }
 
     /// Sends the remaining `body_left` bytes from `mac` to `guest`, then relays the guest's one
-    /// reply back with `Connection: close`, reusing a single 64 KiB stack buffer across phases.
+    /// reply back, made to say `Connection: close`, and ends the connection: one the guest kept
+    /// open as a raw pipe would carry the browser's next request to the guest unread.
     fn finishExchange(mac: Fd, guest: Fd, body_left: usize, head_ms: u32) void {
         var buf: [chunk]u8 = undefined;
         io.socket.setTimeouts(mac, head_ms);
@@ -741,6 +761,8 @@ const Forward = struct {
         sendTimeout(guest);
         const rewritten = buf[head_max..][0 .. head_max + 32];
         const reply_head = closingReply(rewritten, reply[0..head_end]) orelse return;
+        // A reply that says its length ends there, whatever the guest sends after; one that does
+        // not ends when the guest ends it, or after `half_open_ms` with nothing from it.
         var reply_left: ?usize = switch (lengthOf(reply[0..head_end])) {
             .bytes => |n| n,
             .none, .chunked, .bad => null,
@@ -770,11 +792,12 @@ const Forward = struct {
             return;
         };
         if (previewPort(req.host, f.ports.computer)) |port| {
-            // B2: raw CONNECT to a preview port is disallowed (never sends 200 or dials bypassing Guard).
+            // A tunnel to a preview port would carry requests past the guard (`B2`).
             if (req.connect) {
                 respond(b.mac, read.unread, "403 Forbidden");
                 return;
             }
+            // Named first: a close of the port read from here on ends the bridge.
             if (!f.claim(b, port)) return;
             var pairs: [forwards_max]PortPair = undefined;
             const open_pairs = f.ports.forwardPairs(&pairs);
@@ -803,10 +826,13 @@ const Forward = struct {
             return;
         };
         if (!req.connect) {
+            // A plain request to another host would leave outside the boundary's TLS: refused,
+            // and recorded as the computer's.
             boundary.refuse_fn(boundary.ctx, req.host, "preview-plain-request");
             respond(b.mac, read.unread, "403 Forbidden");
             return;
         }
+        // The boundary reads the `CONNECT` itself and owns the socket from here.
         const fd = b.mac;
         {
             f.mutex.lock();
@@ -1097,9 +1123,8 @@ const PreviewHead = struct {
     unread: usize,
 };
 
-/// Reads a preview request head directly into `buf` for non-`CONNECT` requests (zero `MSG_PEEK`
-/// loop and zero `sleepMs(20)`), while keeping `CONNECT` heads unread in the socket buffer for
-/// `boundary.connect_fn`.
+/// Reads the head of a preview's request into `buf`, within `timeout_ms`. A `CONNECT`'s is left
+/// unread on the socket: the boundary it may be handed to reads it itself.
 fn readPreviewHead(fd: Fd, buf: []u8, timeout_ms: u32) ?PreviewHead {
     const deadline = nowMs() + timeout_ms;
     while (true) {

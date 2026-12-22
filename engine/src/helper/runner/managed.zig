@@ -250,7 +250,7 @@ pub const Runner = struct {
     /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
-    /// On macOS, the helper's own mapping of the rings, which `region` is in: unmapped at its end.
+    /// The helper's own mapping of the rings, which `region` is in: unmapped at its end.
     ring_alias: ?ring_map.Alias = null,
 
     // Threads and sockets.
@@ -808,8 +808,8 @@ pub const Runner = struct {
         if (!r.bridge_ready) return;
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
-        // The rings are read from the helper's own mapping on macOS, which stays until the end;
-        // elsewhere only when the machine never ran, as `run` drops them when libkrun's loop ends.
+        // The rings are read from the helper's own mapping, which stays until the end; with none,
+        // only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
@@ -1191,6 +1191,7 @@ pub const Runner = struct {
             @memcpy(s.placeholder_buf[0..a.placeholder.len], a.placeholder);
             s.placeholder_len = a.placeholder.len;
         } else {
+            // One width for every id: no placeholder is part of another.
             var hex: [16]u8 = undefined;
             lease.hex16(&hex, a.id);
             const ph = std.fmt.bufPrint(&s.placeholder_buf, "ravine-secret-{s}", .{hex}) catch return failed;
@@ -1204,6 +1205,7 @@ pub const Runner = struct {
             r.attached.secret_count += 1;
         }
         r.vault.put(&r.attached, a.id, a.value, daemon.secrets.digestOf(a.value)) catch {
+            // The vault keeps what it held: the boundary goes back to the secrets the helper holds.
             if (!replacing) {
                 r.attached.secret_count -= 1;
                 r.attached.secrets[r.attached.secret_count] = 0;

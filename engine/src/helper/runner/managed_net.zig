@@ -508,12 +508,15 @@ pub const Net = struct {
     }
 };
 
-/// Serves the authority's PEM text on `{computer}/ca.sock` using `serve.UnixSocketWorker`.
+/// Serves the authority's PEM text on `{computer}/ca.sock`: each connection gets the whole text and
+/// the end of it, and is closed once the guest closes its end. What the guest sends is dropped
+/// unread, so nothing it sends reaches the helper this way.
 pub const CaServer = struct {
     pem: []const u8,
     listener: daemon.control.Listener,
     send_timeout_ms: u32 = ca_send_timeout_ms,
     worker: serve.UnixSocketWorker = undefined,
+    /// Connections given the whole text.
     served: std.atomic.Value(u64) = .init(0),
 
     pub fn start(s: *CaServer) serve.StartError!void {
@@ -534,7 +537,8 @@ pub const CaServer = struct {
 };
 
 /// Serves the computer's attached placeholder environment variables (`ENV_VAR=ravine-secret-<16hex>\n`)
-/// on `{computer}/env.sock`, connected by libkrun to vsock port `env_port` (`B2`).
+/// on `{computer}/env.sock`, connected by libkrun to vsock port `env_port` (`B2`). No real value of
+/// a secret is ever placed in its buffer.
 pub const EnvServer = struct {
     listener: daemon.control.Listener,
     send_timeout_ms: u32 = ca_send_timeout_ms,
@@ -683,6 +687,7 @@ const Out = struct {
         };
         o.put(t);
     }
+
     fn kvStr(o: *Out, prefix_and_key: []const u8, val: []const u8) void {
         o.put(prefix_and_key);
         o.str(val);
@@ -703,11 +708,15 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         .limited => o.hosts(&policy.hosts),
         .closed, .open => o.put("[]"),
     }
+    // Only the hosts the policy marks read are read; no provider host is read by default
+    // (`ending-the-encrypted-connection-v3`). A closed computer reads nothing.
     o.put(",\"read\":");
     switch (policy.mode) {
         .limited, .open => o.hosts(&policy.read_hosts),
         .closed => o.put("[]"),
     }
+    // The version the rules are issued at: the engine's policy epoch, not the boundary's own
+    // count (`allow-hold-or-deny`).
     o.kvNum(",\"rule_version\":", policy.epoch);
     o.put(if (policy.ask_unlisted) ",\"ask_unlisted\":true,\"rules\":[" else ",\"ask_unlisted\":false,\"rules\":[");
     for (policy.rules.slice(), 0..) |*r, i| {
@@ -738,6 +747,7 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         }
         o.put("}");
     }
+    // The services granted, in every mode: a service's channel is not the network.
     o.put("],\"services\":[");
     for (policy.services.slice(), 0..) |*sv, i| {
         if (i > 0) o.put(",");

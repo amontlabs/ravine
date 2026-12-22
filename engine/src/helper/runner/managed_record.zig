@@ -155,6 +155,7 @@ pub const Numbered = struct {
     entries: []Entry,
     head: usize = 0,
     len: usize = 0,
+    /// No line kept before this one is still to send: where `firstUnsent` starts to look.
     unsent_at: usize = 0,
     /// Where the oldest line kept starts, and where the next goes, counted from the start: the
     /// place in `bytes` is the rest after dividing by its length.
@@ -428,6 +429,7 @@ pub const Link = struct {
     mutex: sys.Mutex = .{},
     streams: [stream_count]Numbered,
     wake: sys.Wake,
+    /// `wake` was signalled since the link's thread last looked: a burst of lines signals it once.
     wake_armed: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -1176,6 +1178,7 @@ fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const type
     if (path) |p| {
         try jwField(jw, "path", p);
     } else if (fact.file) |f| {
+        // A file the observer cannot name: its inode stands for its path.
         var b: [32]u8 = undefined;
         try jwField(jw, "path", std.fmt.bufPrint(&b, "<inode {d}>", .{f.ino}) catch "<inode>");
     }
@@ -1249,6 +1252,7 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
     try jwField(jw, "thread", r.flags & ring_drain.f_thread != 0);
     if (std.mem.eql(u8, kind, "process")) {
         switch (r.kind) {
+            // The kernel writes the parent's serial in `tid` and the child's in `pser`.
             .fork => try jwField(jw, "parent", r.tid),
             .exec => {
                 try jw.objectField("argv");
@@ -1319,6 +1323,7 @@ pub const Opinions = struct {
     fd: Fd,
     process: u64,
     written: u32 = 0,
+    /// Every report before this one has its opinion written.
     report_scan_from: u32 = 0,
     reports_written: [(types.limits.reports + 63) / 64]u64 = @splat(0),
 
@@ -1375,6 +1380,8 @@ fn appendLine(fd: Fd, bytes: []const u8) bool {
     return appendLineWith(fd, bytes, sys.writeAll);
 }
 
+/// Appends one line whole: a write that fails part way is cut back off, so the next line never
+/// starts inside it.
 fn appendLineWith(fd: Fd, bytes: []const u8, write_fn: *const fn (Fd, []const u8) sys.WriteError!void) bool {
     const pos = c.lseek(fd, 0, c.SEEK.END);
     write_fn(fd, bytes) catch |err| switch (err) {

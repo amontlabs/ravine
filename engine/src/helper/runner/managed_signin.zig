@@ -46,7 +46,9 @@ pub const Links = struct {
     listener: control.Listener,
     frame_timeout_ms: u32 = frame_timeout_ms,
     worker: serve.UnixSocketWorker = undefined,
+    /// Frames that did not read as a link a Mac opens.
     refused: u64 = 0,
+    /// Senders that did not finish their frame in `frame_timeout_ms`.
     timed_out: u64 = 0,
     sent: u64 = 0,
 
@@ -59,6 +61,9 @@ pub const Links = struct {
         l.worker.stop();
     }
 
+    /// Reads one frame from `fd`, and sends its link to the monitors when it reads. The frame has
+    /// `frame_timeout_ms` in all, however its bytes are spread, and a stop ends the wait for it:
+    /// a sender that writes a byte at a time never holds the links, nor their stop.
     fn onConn(ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void {
         const l: *Links = @ptrCast(@alignCast(ctx));
         io.socket.setNonBlocking(fd) catch |err| switch (err) {

@@ -115,6 +115,8 @@ pub const Exec = struct {
         return self.wait(pid);
     }
 
+    /// `posix_spawn` with every descriptor close-on-exec by default: only the three opened on
+    /// `/dev/null` are the program's.
     fn spawnDarwin(path_z: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) RunError!c.pid_t {
         var attr: c.posix_spawnattr_t = undefined;
         if (c.posix_spawnattr_init(&attr) != 0) return error.Failed;
@@ -144,6 +146,9 @@ pub const Exec = struct {
         };
     }
 
+    /// `fork` and `execve`, with only system calls between the two: another thread may have held any
+    /// lock when this one forked. A byte on the pipe is a program that did not start; the pipe
+    /// closes with nothing written once one did.
     fn spawnLinux(path_z: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) RunError!c.pid_t {
         const linux = std.os.linux;
         var pipe: [2]c.fd_t = undefined;
@@ -240,6 +245,7 @@ pub const Exec = struct {
         }
     }
 
+    /// Kills the program and waits until it is gone, so that it leaves no zombie.
     fn reapTimedOut(pid: c.pid_t) RunError!void {
         killAndWait(pid);
         return error.TimedOut;

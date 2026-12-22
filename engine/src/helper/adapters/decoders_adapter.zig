@@ -407,6 +407,8 @@ pub fn canonicalB64(seg: []const u8) bool {
     };
 }
 
+/// The one string a token holds at a place, up to `max_len` bytes: refused when it is written
+/// twice, is not a string, is longer, or lies in an array.
 fn StringClaim(comptime max_len: usize) type {
     return struct {
         buf: [max_len]u8 = undefined,
@@ -493,7 +495,14 @@ fn ClaimSink(comptime Spec: type) type {
 }
 
 /// Extracts `Spec`'s account id from a strictly formatted signed JWT (`alg != none`, three
-/// canonical base64url segments, valid UTF-8 JSON objects with no lone UTF-16 surrogates).
+/// canonical base64url segments, valid UTF-8 JSON objects with no lone UTF-16 surrogates), copied
+/// into `out`; null when the token names none, or names one in a way two readers could read apart.
+///
+/// The signature is not checked here, and need not be for what this answer decides, which is only
+/// whether a request may carry the token to its provider's hosts: the provider checks it. A token
+/// made up or changed inside the computer to name this computer's account fails there (401) and
+/// carries nothing out, and a real token of another account carries that account's id, signed,
+/// which matches no sign-in of this computer and is refused at the boundary.
 fn extractJwtClaims(comptime Spec: type, credential: []const u8, out: *[account_max]u8) ?[]const u8 {
     const token = tokenOf(credential);
     if (token.len == 0 or token.len > token_max) return null;

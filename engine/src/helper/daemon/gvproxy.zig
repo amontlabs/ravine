@@ -233,6 +233,7 @@ pub const ArgvError = error{
     DnsUpstreamMissing,
 };
 
+/// `v` in decimal: a u32 has at most 10 digits, which the buffer always holds.
 fn decimal(buf: *[10:0]u8, v: u32) [*:0]const u8 {
     const s = std.fmt.bufPrint(buf[0..10], "{d}", .{v}) catch buf[0..0];
     buf[s.len] = 0;
@@ -313,6 +314,7 @@ fn onSigchld(_: c.SIG) callconv(.c) void {
     if (fd >= 0) _ = c.write(fd, "c", 1);
 }
 
+/// A guard that cannot watch its lines ends gvproxy rather than leave it running unguarded.
 fn killAndReapOnPollFailure(child: c.pid_t) GuardError!?spawn.Exit {
     try spawn.killChild(child);
     _ = try spawn.wait(child);

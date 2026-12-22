@@ -316,15 +316,19 @@ pub fn waitReady(fd: Fd, events: i16, wake: *sys.Wake, stopping: *const std.atom
         _ = io.socket.pollMany(&fds, ms) catch |err| switch (err) {
             error.PollFailed => return .timed_out,
         };
+        // A stop comes first, even when the socket is ready too. The wake is drained here;
+        // `stopping`, set before it was signalled, says why.
         if (fds[1].revents != 0) wake.drain();
         if (stopping.load(.acquire)) return .stopping;
         if (fds[0].revents != 0) return .ready;
     }
 }
 
-/// Sends `payload` on `fd` within `timeout_ms`, half-closes the writing side so libkrun forwards
-/// EOF rather than a reset, and waits for the reader to close its end.
+/// Sends `payload` on `fd`, ends its writing side, and waits for the reader to close its end, all
+/// within `timeout_ms`; a stop ends the wait. True once the whole payload was sent and the writing
+/// side ended.
 pub fn sendAndWaitClose(fd: Fd, payload: []const u8, timeout_ms: u32, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) bool {
+    // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not.
     io.socket.setNonBlocking(fd) catch |err| switch (err) {
         error.NonBlockingFailed => return false,
     };
@@ -344,7 +348,12 @@ pub fn sendAndWaitClose(fd: Fd, payload: []const u8, timeout_ms: u32, wake: *sys
             .stopping, .timed_out => return false,
         }
     }
+    // Only the writing side ends here. On macOS a full close shows libkrun a hang-up on its write
+    // filter at once, and it drops the guest's connection before the guest has read the text; a
+    // shutdown of the writing side shows the guest the end of the text instead.
     if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
+    // The guest has nothing to send: a byte it sends anyway is dropped and ends the wait, so a
+    // guest that writes cannot keep this thread busy.
     var discard: [64]u8 = undefined;
     while (true) {
         switch (waitReady(fd, io.socket.poll_in, wake, stopping, until)) {
@@ -357,7 +366,8 @@ pub fn sendAndWaitClose(fd: Fd, payload: []const u8, timeout_ms: u32, wake: *sys
     return true;
 }
 
-/// Single-threaded Unix-socket accept loop with `-1` idle poll and `Wake`-driven stop.
+/// Serves the connections of one Unix socket in turn, on a thread of its own. `serve_fn` bounds its
+/// own time and ends early on a stop, so no peer holds the next one, nor the stop, for long.
 pub const UnixSocketWorker = struct {
     listener: control.Listener,
     wake: sys.Wake = undefined,
@@ -399,6 +409,7 @@ pub const UnixSocketWorker = struct {
             };
             if (fds[1].revents != 0) w.wake.drain();
             if (ready == 0 or fds[0].revents == 0) continue;
+            // A stop is heard between two connections: no flood of them holds it up.
             while (!w.stopping.load(.acquire)) {
                 const next = w.listener.accept() catch |err| switch (err) {
                     error.TooManyOpen, error.AcceptFailed => break,
