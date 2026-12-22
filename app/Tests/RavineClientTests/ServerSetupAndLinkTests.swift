@@ -267,6 +267,8 @@ import Testing
         try Self.elf.write(to: release.appendingPathComponent("ravine-engine"))
         try Self.writeExecutable(ssh, contents: """
             #!/bin/sh
+            # `ssh -G` opens no session: it tells which options this Mac's ssh has.
+            if [ "$1" != -G ]; then echo asked >> '\(root.path)/asked'; fi
             printf 'Welcome to devbox\\n'
             # What the server says of itself is replaced; what it says of its service is not.
             PATH="\(bin.path):$PATH" /bin/dash -s | grep '^served_\\|^RAVINE_CHECK_BEGIN'
@@ -284,7 +286,13 @@ import Testing
             try Self.writeExecutable(bin.appendingPathComponent("systemctl"), contents: service == nil
                 ? "#!/bin/sh\nexit 1\n"
                 : "#!/bin/sh\necho '{ path=\(release.path)/ravine-engine ; argv[]=\(release.path)/ravine-engine --driver helper ; ignore_errors=no ; pid=7 }'\n")
-            return try checkServer(sshTarget: "me@gpu-box", localVersion: "0.2.0", sshPath: ssh.path)
+            // One session tells it all: each more is a sign-in the person may have to confirm.
+            let asked = root.appendingPathComponent("asked")
+            try Data().write(to: asked)
+            let found = try checkServer(sshTarget: "me@gpu-box", localVersion: "0.2.0", sshPath: ssh.path)
+            let sessions = try String(contentsOf: asked, encoding: .utf8)
+            #expect(sessions == "asked\n", "\(service ?? "none"), in the path: \(inPath)")
+            return found
         }
         let older = "ravine 0.1.4, protocol 8", same = "ravine 0.2.0, protocol 9"
         for (service, outcome, version) in [

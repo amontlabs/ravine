@@ -2201,6 +2201,8 @@ const Push = struct {
     said_ok: bool = false,
     steps_left: usize = steps_max,
     said_service_failed: bool = false,
+    /// How many times the script said what it saw of the releases there.
+    looks: usize = 0,
     /// What ran before is being put back, or an install that was cut is settled, which can come to that.
     putting_back: bool = false,
     /// The server runs this release already, by an engine that answers: nothing was installed.
@@ -2359,11 +2361,18 @@ const Push = struct {
         if (std.mem.eql(u8, line, "RAVINE_OK")) self.said_ok = true;
         // The script takes no step before it is ready but to settle an install that was cut.
         if (std.mem.eql(u8, line, "RAVINE_BACK") or (!self.ready and std.mem.eql(u8, line, "RAVINE_STEP"))) self.putting_back = true;
-        if (std.mem.startsWith(u8, line, "RAVINE_SEEN ")) self.putting_back = false;
+        if (std.mem.startsWith(u8, line, "RAVINE_SEEN ")) {
+            self.looks += 1;
+            self.putting_back = false;
+        }
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
-                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
+                // It is what a second look found, after the one this machine judged.
+                .changed_meanwhile => if (self.looks > 1) {
+                    self.reason = reason;
+                },
+                .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .engine_unknown, .unfinished, .putting_back => {},
             };
@@ -6232,19 +6241,26 @@ test "a server that goes silent while what ran before is put back says so" {
 }
 
 test "what a server says of releases that no script says is no reason and no crash" {
-    for ([_][]const u8{
-        "RAVINE_WHY newer_installed\\nRAVINE_ERR no",    "RAVINE_WHY changed_meanwhile\\nRAVINE_ERR no",
-        "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no",   "RAVINE_SEEN yes|yes|yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no",
-        "RAVINE_WHY \\nRAVINE_WHY gone\\nRAVINE_ERR no",
-    }) |lines| {
+    for ([_]struct { lines: []const u8, reason: ?Reason = null }{
+        // This machine finds the first. The second needs another look at the server after the one judged.
+        .{ .lines = "RAVINE_WHY newer_installed\\nRAVINE_ERR no" },
+        .{ .lines = "RAVINE_WHY changed_meanwhile\\nRAVINE_ERR no" },
+        .{ .lines = "RAVINE_SEEN no|yes|no|yes||\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR no" },
+        .{ .lines = "RAVINE_SEEN no|yes|no|yes||\\nRAVINE_SEEN no|yes|no|yes||\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR no", .reason = .changed_meanwhile },
+        .{ .lines = "RAVINE_SEEN \\nRAVINE_READY\\nRAVINE_ERR no" },
+        .{ .lines = "RAVINE_SEEN yes|yes|yes|yes|ravine 9.9.9\\nRAVINE_READY\\nRAVINE_ERR no" },
+        .{ .lines = "RAVINE_WHY \\nRAVINE_WHY gone\\nRAVINE_ERR no" },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row.lines});
         var rig: Rig = undefined;
         try rig.make();
         defer rig.remove();
         var body_buf: [512]u8 = undefined;
-        rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-odd", try std.fmt.bufPrint(&body_buf, "printf '{s}\\n'\ncat >/dev/null\nexit 1", .{lines}), &rig.ssh_buf);
+        rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-odd", try std.fmt.bufPrint(&body_buf, "printf '{s}\\n'\ncat >/dev/null\nexit 1", .{row.lines}), &rig.ssh_buf);
         var res = try rig.install(testing.allocator);
         defer res.deinit(testing.allocator);
         try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqual(row.reason, res.reason);
         try testing.expectEqual(null, res.found_version);
         try testing.expectEqualStrings("no", res.detail.?);
     }
