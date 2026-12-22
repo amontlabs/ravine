@@ -174,6 +174,8 @@ pub const Record = struct {
     budget: ?Budget = null,
     /// The file's name, which `open` keeps; null for one that is never moved, as a test's pipe.
     named: ?Named = null,
+    /// The file ends inside a line, of which a full disk took a part.
+    torn: bool = false,
     /// How large the file grows before it is moved and a new one begun.
     file_max: u64 = file_max,
     clock: *const fn () u64 = monotonicNs,
@@ -182,7 +184,16 @@ pub const Record = struct {
         const fd = c.open(path.ptr, open_flags, @as(c.mode_t, 0o600));
         if (fd < 0) return error.OpenFailed;
         errdefer _ = c.close(fd);
-        return .{ .fd = fd, .gpa = gpa, .computer = computer, .budget = .{}, .named = try .of(path, fd) };
+        return .{ .fd = fd, .gpa = gpa, .computer = computer, .budget = .{}, .named = try .of(path, fd), .torn = endsInLine(path) };
+    }
+
+    /// Whether the file at `path` ends inside a line: the helper that wrote it ended on a full disk.
+    fn endsInLine(path: [:0]const u8) bool {
+        const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return false;
+        defer _ = c.close(fd);
+        var last: [1]u8 = undefined;
+        return c.lseek(fd, -1, c.SEEK.END) >= 0 and c.read(fd, &last, 1) == 1 and last[0] != '\n';
     }
 
     /// Writes one line: `fields` is the inside of a JSON object, after the time and the computer.
@@ -322,6 +333,7 @@ pub const Record = struct {
         };
         _ = c.close(r.fd);
         r.fd = fd;
+        r.torn = false;
         if (n.dropped == 0) return;
         // What a reader of the two files does not find there any more.
         var buf: [128]u8 = undefined;
@@ -329,15 +341,27 @@ pub const Record = struct {
         if (r.writeAll(said)) n.dropped = 0;
     }
 
+    /// Writes `bytes`, whole lines, on a line of their own. Returns whether the file took them all.
     fn writeAll(r: *Record, bytes: []const u8) bool {
+        if (r.torn) {
+            if (r.writeSome("\n") != 1) return false;
+            r.torn = false;
+        }
+        const done = r.writeSome(bytes);
+        if (done > 0) r.torn = bytes[done - 1] != '\n';
+        return done == bytes.len;
+    }
+
+    /// Writes `bytes`, and returns how many of them the file took.
+    fn writeSome(r: *Record, bytes: []const u8) usize {
         var done: usize = 0;
         while (done < bytes.len) {
             const rc = c.write(r.fd, bytes[done..].ptr, bytes.len - done);
-            if (rc <= 0) return false;
+            if (rc <= 0) break;
             done += @intCast(rc);
-            if (r.named) |*n| n.bytes += @intCast(rc);
         }
-        return true;
+        if (r.named) |*n| n.bytes += done;
+        return done;
     }
 
     /// What a line holds of `text`, a text the computer or a host chose: at most its first `max`
@@ -626,6 +650,63 @@ test "a file that cannot be moved, or followed by a new one, goes on, and is mov
         const now = try TestDir.read(d.now);
         defer std.testing.allocator.free(now);
         try std.testing.expect(now.len > 0 and now.len <= 4096);
+    }
+}
+
+/// Lets no file of this process grow past a size while it is held, as a full disk does: a write
+/// takes the bytes there is room for, and the next one none.
+const FullDisk = struct {
+    before: c.rlimit = undefined,
+    action: c.Sigaction = undefined,
+
+    fn at(f: *FullDisk, bytes: u64) !void {
+        // The signal that says so ends a process that does not ignore it.
+        const ignored: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+        if (c.sigaction(.XFSZ, &ignored, &f.action) != 0) return error.SignalFailed;
+        if (c.getrlimit(.FSIZE, &f.before) != 0) return error.LimitFailed;
+        var small = f.before;
+        small.cur = @intCast(bytes);
+        if (c.setrlimit(.FSIZE, &small) != 0) return error.LimitFailed;
+    }
+
+    fn end(f: *FullDisk) void {
+        _ = c.setrlimit(.FSIZE, &f.before);
+        _ = c.sigaction(.XFSZ, &f.action, null);
+    }
+};
+
+test "a line the disk took a part of does not take the next one with it, in this helper or the one after" {
+    var d: TestDir = .{};
+    try d.make();
+    defer _ = d.remove();
+    var r = try Record.open(std.testing.allocator, d.now, "00aa");
+    var full: FullDisk = .{};
+    for (0..2) |n| {
+        const bytes: u64 = @intCast(c.lseek(r.fd, 0, c.SEEK.END));
+        {
+            try full.at(bytes + 20);
+            defer full.end();
+            try std.testing.expect(!r.put("\"kind\":\"service-call\",\"n\":9", .{}));
+        }
+        try std.testing.expectEqual(@as(i64, @intCast(bytes + 20)), c.lseek(r.fd, 0, c.SEEK.END));
+        // The second time, the helper ends before it writes again.
+        if (n == 1) {
+            _ = c.close(r.fd);
+            r = try Record.open(std.testing.allocator, d.now, "00aa");
+        }
+        try std.testing.expect(r.put("\"kind\":\"service-call\",\"n\":{d}", .{n}));
+    }
+    defer _ = c.close(r.fd);
+    const text = try TestDir.read(d.now);
+    defer std.testing.allocator.free(text);
+    // What was said to be written is a line of its own.
+    for ([_][]const u8{ "\"n\":0}", "\"n\":1}" }) |mark| {
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        const line = while (lines.next()) |l| {
+            if (std.mem.endsWith(u8, l, mark)) break l;
+        } else return error.TestUnexpectedResult;
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        v.deinit();
     }
 }
 
