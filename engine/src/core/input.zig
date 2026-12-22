@@ -268,7 +268,8 @@ fn observedInto(o: *const RawObservation, out: *Body) ValidationError!void {
 }
 
 /// Builds the input a slot of the engine's log holds. The slot passed `validate` when it was
-/// written; it passes the same checks again.
+/// written; it passes the same checks again, but for the one an older build did not make
+/// (`PublicPort`).
 pub fn fromLog(body: *const Body) ValidationError!Input {
     try check(body, true);
     return .{ .seal = .validated, .body = body.* };
@@ -364,7 +365,7 @@ fn check(body: *const Body, comptime verify_callback_port: bool) ValidationError
                 // The port is the URL's, never one a computer names apart from it. `validate`
                 // just derived `callback_port` via `callbackPort`; `fromLog` re-verifies it.
                 if (comptime verify_callback_port) {
-                    if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
+                    if (try callbackPortWith(url, .any) != l.callback_port) return error.InvalidInput;
                 }
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
@@ -772,6 +773,15 @@ pub const callback_port_min: u16 = 1024;
 /// (another spelling of this Mac, a private address) is refused: the link is never opened with a
 /// callback the engine cannot bind, nor with one it would take for another machine's.
 pub fn callbackPort(url: []const u8) ValidationError!?u16 {
+    return callbackPortWith(url, .reads);
+}
+
+/// What the port of a `redirect_uri` to a public host has to be. A new link's must read. One in
+/// the log may be anything: builds up to 0.1.0-preview.1 kept such a link without reading its
+/// port, and an engine that refused it now would not start on their data.
+const PublicPort = enum { reads, any };
+
+fn callbackPortWith(url: []const u8, public_port: PublicPort) ValidationError!?u16 {
     const end = std.mem.indexOfScalar(u8, url, '#') orelse url.len;
     const before_fragment = url[0..end];
     const query_start = (std.mem.indexOfScalar(u8, before_fragment, '?') orelse return null) + 1;
@@ -803,7 +813,7 @@ pub fn callbackPort(url: []const u8) ValidationError!?u16 {
         for (value) |c| {
             if (c <= 0x20 or c > 0x7e) return error.InvalidInput;
         }
-        found = try loopbackPort(value);
+        found = try loopbackPort(value, public_port);
     }
     return found;
 }
@@ -818,7 +828,7 @@ fn holdsControl(bytes: []const u8) bool {
 
 /// The port of `uri` when it is `http` to `localhost`, `127.0.0.1` or `[::1]`; null for a URI to
 /// a public host, or of another scheme.
-fn loopbackPort(uri: []const u8) ValidationError!?u16 {
+fn loopbackPort(uri: []const u8, public_port: PublicPort) ValidationError!?u16 {
     const scheme = "http://";
     if (!std.ascii.startsWithIgnoreCase(uri, scheme)) return null;
     const rest = uri[scheme.len..];
@@ -847,8 +857,11 @@ fn loopbackPort(uri: []const u8) ValidationError!?u16 {
     }
     // Any other host is a public one, or one that names this Mac or a machine near it in another
     // spelling: refused, never taken for another machine's.
-    if (port_text) |pt| {
-        _ = parsePort(pt) orelse return error.InvalidInput;
+    switch (public_port) {
+        .reads => if (port_text) |digits| {
+            _ = parsePort(digits) orelse return error.InvalidInput;
+        },
+        .any => {},
     }
     if (!validUrlHost(host)) return error.InvalidInput;
     return null;
@@ -1068,6 +1081,17 @@ test "a link's callback port is read from its loopback redirect_uri, never below
     const over_label: [api.Label.capacity + 1]u8 = @splat('a');
     try std.testing.expect(validLabel(over_label[0..api.Label.capacity]));
     try std.testing.expect(!validLabel(&over_label));
+}
+
+test "a link an older build logged, whose redirect_uri names a public host with a port that does not read, still loads" {
+    const url = "https://auth.example.com/a?redirect_uri=http://app.example.com:99999/cb";
+    const asked: RawObservation = .{ .link_requested = .{ .computer = ids.make(ids.ComputerId, 1), .helper_gen = 1, .url = try api.Url.init(url) } };
+    try std.testing.expectError(error.InvalidInput, validate(&.{ .observation = asked }));
+    var logged: Body = .{ .observation = .{ .link_requested = .{ .computer = ids.make(ids.ComputerId, 1), .helper_gen = 1, .url = try api.Url.init(url), .callback_port = null } } };
+    _ = try fromLog(&logged);
+    // A port the URL does not name is still damage.
+    logged.observation.link_requested.callback_port = 8085;
+    try std.testing.expectError(error.InvalidInput, fromLog(&logged));
 }
 
 test "a link opens only https to a public host" {
