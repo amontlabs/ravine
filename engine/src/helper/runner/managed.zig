@@ -1298,8 +1298,10 @@ pub const Runner = struct {
             .paused => {},
             .waiting, .holding, .exited => return refused,
         }
-        h.resumeWait(pause_timeout_ms, null) catch return failed;
+        // The store takes changes before the guest makes one: a write of the first moment, met by a
+        // store still paused, would fail inside the computer, and a fault it met would be lost.
         if (r.hook_ready) r.hook.unpause();
+        h.resumeWait(pause_timeout_ms, null) catch return failed;
         r.phase = .booted;
         r.reached.setPaused(false);
         return .ok;
