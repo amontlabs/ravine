@@ -443,12 +443,16 @@ pub const Options = struct {
     end_wait_ms: u32 = 3_000,
 };
 
-/// Callback invoked when the boundary records a connection fact (`host_reached`), so the
-/// helper feeds `Matcher.connection(...)` (`B15`).
+/// Callback invoked when the boundary recorded a connection fact (`host_reached`), so the helper
+/// feeds `Matcher.connection(...)` (`B15`): once the record's lock is let go, with the fact to be
+/// had from `Link.nextConnection`.
 pub const ConnHook = struct {
     ctx: *anyopaque,
-    on_conn: *const fn (ctx: *anyopaque, conn: types.Connection, line_n: u64) void,
+    on_conn: *const fn (ctx: *anyopaque) void,
 };
+
+/// A connection the boundary recorded, and the number of its line.
+pub const ConnEvent = struct { conn: types.Connection, line_n: u64 };
 
 pub const Link = struct {
     gpa: std.mem.Allocator,
@@ -476,6 +480,12 @@ pub const Link = struct {
     fields_buf: []u8,
     /// Optional matcher connection feed (`B15`); set before the machine runs.
     conn_hook: ?ConnHook = null,
+    /// The connections recorded that the matcher has not heard, in the order of their lines, from
+    /// `conns_at` on. Under `mutex`.
+    conns: std.ArrayList(ConnEvent) = .empty,
+    conns_at: usize = 0,
+    /// Those that found no memory to wait in: the matcher never hears them.
+    conns_lost: u64 = 0,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -536,6 +546,7 @@ pub const Link = struct {
         l.thread = null;
         l.disconnect();
         for (&l.streams) |*s| s.deinit(l.gpa);
+        l.conns.deinit(l.gpa);
         std.crypto.secureZero(u8, l.scratch);
         std.crypto.secureZero(u8, l.fields_buf);
         std.crypto.secureZero(u8, l.out.buf);
@@ -582,23 +593,48 @@ pub const Link = struct {
 
     /// What `boundary.record.Record` calls with each line, under its lock: it never waits.
     pub fn boundaryHook(l: *Link) LineHook {
-        return .{ .ctx = l, .line_fn = onBoundaryLine };
+        return .{ .ctx = l, .line_fn = onBoundaryLine, .after_fn = afterBoundaryLine };
     }
-
-    const ConnEvent = struct { conn: types.Connection, line_n: u64 };
 
     fn onBoundaryLine(ctx: *anyopaque, text: []const u8) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
         var conn_event: ?ConnEvent = null;
-        var hook: ?ConnHook = null;
         l.mutex.lock();
         const kept = l.boundaryLocked(text, &conn_event);
-        hook = l.conn_hook;
+        if (conn_event) |ev| if (l.conn_hook != null) l.conns.append(l.gpa, ev) catch {
+            l.conns_lost += 1;
+        };
         l.mutex.unlock();
-        if (conn_event) |ev| {
-            if (hook) |h| h.on_conn(h.ctx, ev.conn, ev.line_n);
-        }
         if (kept) l.notify();
+    }
+
+    fn afterBoundaryLine(ctx: *anyopaque) void {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        l.mutex.lock();
+        const hook = if (l.conns.items.len > 0) l.conn_hook else null;
+        l.mutex.unlock();
+        if (hook) |h| h.on_conn(h.ctx);
+    }
+
+    /// How many connections wait for the matcher.
+    pub fn connectionsWaiting(l: *Link) usize {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.conns.items.len - l.conns_at;
+    }
+
+    /// The next connection for the matcher, in the order of their lines.
+    pub fn nextConnection(l: *Link) ?ConnEvent {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        if (l.conns_at == l.conns.items.len) return null;
+        const ev = l.conns.items[l.conns_at];
+        l.conns_at += 1;
+        if (l.conns_at == l.conns.items.len) {
+            l.conns.clearRetainingCapacity();
+            l.conns_at = 0;
+        }
+        return ev;
     }
 
     fn boundaryLocked(l: *Link, text: []const u8, conn_out: *?ConnEvent) bool {
@@ -641,12 +677,16 @@ pub const Link = struct {
                     };
                     s.put("file_change", fields);
                 },
-                .gap => |g| {
-                    const fields = diskGap(l.fields_buf, g) orelse {
-                        s.skip(1);
-                        break :blk n;
-                    };
-                    s.putAs("disk_gap", fields, .kept);
+                .gap => |g| switch (g.reason) {
+                    // Numbers taken with no line: the recorder writes a gap of as many.
+                    .left_out => s.skip(g.events),
+                    else => {
+                        const fields = diskGap(l.fields_buf, g) orelse {
+                            s.skip(1);
+                            break :blk n;
+                        };
+                        s.putAs("disk_gap", fields, .kept);
+                    },
                 },
                 // A commit applied changes no line of its own.
                 .commit => return n,
@@ -2296,4 +2336,17 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
     const after = try sys.readFileAlloc(testing.allocator, op_path, 16384);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(text, after);
+}
+
+test "events of the disk left out of a transaction take as many numbers, with no line" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    defer link.destroy();
+    const s = &link.streams[indexOf(.disk_tap)];
+    _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 3 } }, null);
+    _ = link.diskEvent(.{ .gap = .{ .reason = .left_out, .commit = 3, .events = 4_000_000 } }, null);
+    _ = link.diskEvent(.{ .commit = 3 }, null);
+    _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 4 } }, null);
+    try testing.expectEqual(@as(usize, 2), s.len);
+    try testing.expectEqual(@as(u64, 1), s.at(0).n);
+    try testing.expectEqual(@as(u64, 4_000_002), s.at(1).n);
 }

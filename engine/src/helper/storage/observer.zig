@@ -27,6 +27,11 @@
 //! transaction or a structure the readers refuse, a name longer than a fact holds, a table full,
 //! a file forgotten for room. Every table is fixed at the start and never grows, every loop
 //! bounded by one, and every lookup of a write is a hash or a binary search.
+//!
+//! The guest's write is held while what it changed is read and said, so each call of the write hook
+//! has a budget of events and one of extent tree blocks (`Limits`), however many transactions the
+//! call holds. Past the first, one gap for each transaction says how many events of it were left
+//! out; past the second, a file whose tree is not in its inode is forgotten.
 
 const std = @import("std");
 const matcher = @import("matcher");
@@ -51,6 +56,13 @@ pub const Limits = struct {
     owners: u32 = 4096,
     /// Names known, for paths.
     names: u32 = 4096,
+    /// Facts and gaps said of the transactions of one call of the write hook: about twice what the
+    /// largest that `journal_blocks` holds says when it is an install, some 15,000 files made and
+    /// named, each holding its blocks and one forgotten for it. The rest is for files in many runs
+    /// of blocks.
+    said: u32 = 1 << 17,
+    /// Blocks of extent trees read in one call of the write hook.
+    tree_reads: u32 = 4096,
 };
 
 pub const GapReason = enum {
@@ -71,17 +83,21 @@ pub const GapReason = enum {
     table_full,
     /// The log was followed again from a later transaction.
     resync,
-    /// A file or directory forgotten to make room for a newer one: its blocks are said without
-    /// it until its inode changes again.
+    /// A file or directory forgotten to make room for a newer one, or because the write it changed
+    /// in had as many blocks of extent trees read as one may: its blocks are said without it until
+    /// its inode changes again.
     evicted,
     /// A write that is not a whole number of blocks: the part past the last whole block.
     partial_block,
     /// A write of zeroes or a discard larger than the write hook reads block by block: the
     /// blocks it changed are not read.
     zeroes_unread,
+    /// The facts and gaps of a transaction past those one write says: `Gap.events` of them.
+    left_out,
 };
 
-pub const Gap = struct { reason: GapReason, block: u64 = 0, commit: types.Tid = 0, ino: u32 = 0 };
+/// `events` is what the gap stands for: one, or as many as were left out.
+pub const Gap = struct { reason: GapReason, block: u64 = 0, commit: types.Tid = 0, ino: u32 = 0, events: u64 = 1 };
 
 pub const Event = union(enum) {
     fact: struct { commit: types.Tid, fact: FileFact, checksum_unchecked: bool },
@@ -472,6 +488,16 @@ pub const Observer = struct {
     /// Inodes taken into use by the transaction being applied, not yet named.
     created: [64]u32 = undefined,
     created_count: usize = 0,
+    /// The budgets of each call of the write hook, and what the one under way has used of them.
+    said_max: u32,
+    tree_reads_max: u32,
+    in_call: bool = false,
+    /// A transaction is being applied: its events alone count, and may be left out. What else a
+    /// write says is a few for each of its blocks.
+    applying: bool = false,
+    said: u32 = 0,
+    left_out: u64 = 0,
+    tree_reads: u32 = 0,
 
     pub const Error = ext4.Error || error{OutOfMemory};
 
@@ -508,6 +534,8 @@ pub const Observer = struct {
             .txn_at = .{},
             .exts = &.{},
             .tree = &.{},
+            .said_max = limits.said,
+            .tree_reads_max = limits.tree_reads,
         };
         errdefer self.deinitTables();
         try self.allocTables(limits);
@@ -643,7 +671,35 @@ pub const Observer = struct {
         self.next_seq = sup.sequence;
     }
 
+    /// A call of the write hook begins: all that is written until `endCall` has one budget.
+    pub fn beginCall(self: *Observer) void {
+        self.in_call = true;
+        self.said = 0;
+        self.tree_reads = 0;
+    }
+
+    pub fn endCall(self: *Observer) void {
+        self.in_call = false;
+    }
+
+    /// Whether the call under way has said all it may of its transactions.
+    fn saidAll(self: *const Observer) bool {
+        return self.applying and self.said >= self.said_max;
+    }
+
+    /// Counts the event at hand; whether it is left out.
+    fn leaveOut(self: *Observer) bool {
+        if (!self.applying) return false;
+        if (self.saidAll()) {
+            self.left_out += 1;
+            return true;
+        }
+        self.said += 1;
+        return false;
+    }
+
     fn gap(self: *Observer, g: Gap) void {
+        if (self.leaveOut()) return;
         self.sink.emit(self.sink.ctx, .{ .gap = g });
     }
 
@@ -656,6 +712,7 @@ pub const Observer = struct {
     }
 
     fn fact(self: *Observer, commit: types.Tid, f: FileFact) void {
+        if (self.leaveOut()) return;
         const unchecked = if (self.sup) |s| !s.checksummed() else true;
         self.sink.emit(self.sink.ctx, .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = unchecked } });
     }
@@ -696,7 +753,11 @@ pub const Observer = struct {
 
     /// A write the guest landed: `bytes` from filesystem block `first`. A tail that is not a whole
     /// block is a gap. Contiguous `data=ordered` blocks for the same target coalesce into one fact.
+    /// Outside `beginCall` and `endCall`, it is a call of its own.
     pub fn written(self: *Observer, first: u64, bytes: []const u8) void {
+        const alone = !self.in_call;
+        if (alone) self.beginCall();
+        defer if (alone) self.endCall();
         const n = bytes.len / block_size;
         if (bytes.len % block_size != 0) self.gap(.{ .reason = .partial_block, .block = first + n });
         var commit_seen = false;
@@ -1097,10 +1158,26 @@ pub const Observer = struct {
         return .{ .ctx = self, .read = readLayered };
     }
 
+    /// As `readLayered`, for the blocks of extent trees, as many as one call may read.
+    fn readTree(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
+        const self: *Observer = @ptrCast(@alignCast(ctx));
+        if (self.applying) {
+            if (self.tree_reads >= self.tree_reads_max) return error.Unreadable;
+            self.tree_reads += 1;
+        }
+        return readLayered(ctx, b, out);
+    }
+
     // --- Transactions.
 
     fn apply(self: *Observer, sup: *const jbd2.Super, t: *const jbd2.Txn) void {
         self.created_count = 0;
+        self.applying = true;
+        self.left_out = 0;
+        defer {
+            self.applying = false;
+            if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = t.seq, .events = self.left_out });
+        }
         // A block revoked was freed: its committed copy is no longer the filesystem's.
         var revokes = t.revokes(sup, self.source());
         while (revokes.next()) |r| self.dropShadow(r);
@@ -1181,18 +1258,16 @@ pub const Observer = struct {
     }
 
     /// A change of a file's blocks: the data blocks its extents now hold, as file data, in as
-    /// many facts as they need.
+    /// many facts as they need; one with none for a file that holds no block.
     fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent) void {
         const per = types.limits.ranges_per_fact;
-        var at: usize = 0;
-        for (0..exts.len / per + 1) |_| {
+        const needed = @max(1, (exts.len + per - 1) / per);
+        for (0..needed) |k| {
             var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .mode = n.mode, .size = n.size };
-            const take = @min(per, exts.len - at);
-            for (exts[at..][0..take], 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
-            f.range_count = @intCast(take);
+            const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
+            for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
+            f.range_count = @intCast(of.len);
             self.fact(seq, f);
-            at += take;
-            if (at == exts.len) break;
         }
     }
 
@@ -1203,8 +1278,9 @@ pub const Observer = struct {
         self.dirs.forget(ino);
         self.owners.forget(ino);
         if (!n.inUse()) return &.{};
-        const got = ext4.extents(&self.geo, n, self.layered(), self.exts, self.tree) catch {
-            self.gap(.{ .reason = .structure, .commit = seq, .ino = ino });
+        const got = ext4.extents(&self.geo, n, .{ .ctx = self, .read = readTree }, self.exts, self.tree) catch {
+            const unread = self.applying and self.tree_reads >= self.tree_reads_max;
+            self.gap(.{ .reason = if (unread) .evicted else .structure, .commit = seq, .ino = ino });
             return null;
         };
         const exts = self.exts[0..got.extents];
@@ -1264,20 +1340,47 @@ pub const Observer = struct {
         const olds = ob[0..on];
         const news = nb[0..nn];
         const head, const tail = sharedEnds(olds, news);
-        self.namesAdded(seq, b, dir, olds, news, news[head .. nn - tail]);
-        self.namesRemoved(seq, b, dir, olds, news, olds[head .. on - tail]);
+        // Found once for the block, not once for each name: a block holds hundreds, and root
+        // inside may give them all to one inode.
+        var come_buf: [block_size / 8]Name = undefined;
+        var gone_buf: [block_size / 8]Name = undefined;
+        const come = without(news[head .. nn - tail], olds, &come_buf);
+        const gone = without(olds[head .. on - tail], news, &gone_buf);
+        self.namesAdded(seq, b, dir, come, gone);
+        self.namesRemoved(seq, b, dir, come, gone);
     }
 
-    /// Says each entry of `changed`, a part of `news`, that `olds` does not hold.
-    fn namesAdded(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
-        for (changed) |e| {
-            if (has(olds, e)) continue;
+    /// The entries of `list` that `other` does not hold, in `out`.
+    fn without(list: []const Name, other: []const Name, out: []Name) []const Name {
+        var n: usize = 0;
+        for (list) |x| {
+            if (has(other, x)) continue;
+            out[n] = x;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn ofInode(list: []const Name, ino: u32) ?Name {
+        for (list) |x| {
+            if (x.ino == ino) return x;
+        }
+        return null;
+    }
+
+    /// Says each entry the block gained, `come`, beside those it lost, `gone`.
+    fn namesAdded(self: *Observer, seq: u32, b: u64, dir: u32, come: []const Name, gone: []const Name) void {
+        for (come) |e| {
             self.setName(e.ino, dir, e.name);
+            // Each name says one event: past the budget it is counted without reading its inode.
+            if (self.saidAll()) {
+                if (ofInode(gone, e.ino) == null) _ = self.takeCreated(e.ino);
+                self.left_out += 1;
+                continue;
+            }
             const entry = self.entryOf(seq, b, dir, e.name) orelse continue;
             // The same inode named before under another name in this block: a rename.
-            const moved = for (olds) |o| {
-                if (o.ino == e.ino and !has(news, o)) break o;
-            } else null;
+            const moved = ofInode(gone, e.ino);
             const n = self.inode(e.ino) catch {
                 self.gap(.{ .reason = .structure, .block = b, .commit = seq });
                 continue;
@@ -1294,16 +1397,16 @@ pub const Observer = struct {
         }
     }
 
-    /// Says each entry of `changed`, a part of `olds`, that `news` does not hold.
-    fn namesRemoved(self: *Observer, seq: u32, b: u64, dir: u32, olds: []const Name, news: []const Name, changed: []const Name) void {
-        for (changed) |o| {
-            if (has(news, o)) continue;
+    /// Says each entry the block lost, `gone`, beside those it gained, `come`.
+    fn namesRemoved(self: *Observer, seq: u32, b: u64, dir: u32, come: []const Name, gone: []const Name) void {
+        for (gone) |o| {
             self.clearName(o.ino, dir, o.name);
             // A name moved within the block was said as a rename.
-            const renamed = for (news) |e| {
-                if (e.ino == o.ino and !has(olds, e)) break true;
-            } else false;
-            if (renamed) continue;
+            if (ofInode(come, o.ino) != null) continue;
+            if (self.saidAll()) {
+                self.left_out += 1;
+                continue;
+            }
             const entry = self.entryOf(seq, b, dir, o.name) orelse continue;
             const n = self.inode(o.ino) catch {
                 self.gap(.{ .reason = .structure, .block = b, .commit = seq });
@@ -1942,6 +2045,7 @@ test "known runs never overlap, a newer claim takes the blocks, and the oldest f
 
 test {
     _ = @import("observer_fuzz_test.zig");
+    _ = @import("observer_budget_test.zig");
 }
 
 test "an in-place write that differs from the committed copy is a gap, and the copy stays" {
