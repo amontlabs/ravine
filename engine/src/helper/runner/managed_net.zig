@@ -268,10 +268,7 @@ pub const Net = struct {
             .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed,
             .send_timeout_ms = n.ca_send_timeout_ms,
         };
-        n.ca.start() catch {
-            n.ca.listener.close();
-            return error.AuthorityFailed;
-        };
+        n.ca.start() catch return error.AuthorityFailed;
         n.ca_running = true;
     }
 

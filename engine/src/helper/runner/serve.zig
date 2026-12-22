@@ -122,8 +122,9 @@ pub const Server = struct {
     /// Extra time `push` waits for a monitor's write lock beyond `monitor_send_ms`.
     monitor_lock_grace_ms: u32 = 100,
 
-    /// Serves `listener`, which it owns from here, until `stop`.
+    /// Serves `listener`, which it owns from here, until `stop`; closed when it fails.
     pub fn start(s: *Server) StartError!void {
+        errdefer s.listener.close();
         s.wake = sys.Wake.init() catch return error.NoWake;
         s.thread = std.Thread.spawn(.{}, loop, .{s}) catch {
             s.wake.deinit();
@@ -365,7 +366,9 @@ pub const UnixSocketWorker = struct {
 
     pub const ServeFn = *const fn (ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void;
 
+    /// Serves `listener`, which it owns from here, until `stop`; closed when it fails.
     pub fn start(w: *UnixSocketWorker, ctx: *anyopaque, serve_fn: ServeFn) StartError!void {
+        errdefer w.listener.close();
         w.wake = sys.Wake.init() catch return error.NoWake;
         w.thread = std.Thread.spawn(.{}, loop, .{ w, ctx, serve_fn }) catch {
             w.wake.deinit();

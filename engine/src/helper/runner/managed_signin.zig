@@ -86,7 +86,7 @@ pub const Links = struct {
                     return;
                 },
             }
-            switch (waitReady(fd, io.socket.poll_in, wake, stopping, until)) {
+            switch (serve.waitReady(fd, io.socket.poll_in, wake, stopping, until)) {
                 .ready => {},
                 .stopping => return,
                 .timed_out => {
@@ -107,9 +107,6 @@ pub const Links = struct {
         }
     }
 };
-
-pub const Waited = serve.Waited;
-pub const waitReady = serve.waitReady;
 
 /// One callback port, served on its own thread.
 pub const Port = struct {
@@ -186,8 +183,6 @@ pub const Ports = struct {
     slots: [ports_max]?*Port = @splat(null),
     /// `closeAll` began: no port opens any more, so none outlives the ports.
     closed: bool = false,
-    /// How long each callback listener pump waits before checking `closing`.
-    pump_ms: u32 = 200,
 
     pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server };
@@ -218,22 +213,12 @@ pub const Ports = struct {
         }
         const at = free orelse return error.Full;
         const port = try p.gpa.create(Port);
-        const wake = sys.Wake.init() catch {
-            p.gpa.destroy(port);
-            return error.OpenFailed;
-        };
-        port.* = .{ .ports = p, .id = id, .wake = wake };
-        port.port.open(listener.Config.of(&link, id32), port.hooks()) catch {
-            port.wake.deinit();
-            p.gpa.destroy(port);
-            return error.OpenFailed;
-        };
-        port.thread = std.Thread.spawn(.{}, Port.run, .{port}) catch {
-            port.port.close();
-            port.wake.deinit();
-            p.gpa.destroy(port);
-            return error.ThreadFailed;
-        };
+        errdefer p.gpa.destroy(port);
+        port.* = .{ .ports = p, .id = id, .wake = sys.Wake.init() catch return error.OpenFailed };
+        errdefer port.wake.deinit();
+        port.port.open(listener.Config.of(&link, id32), port.hooks()) catch return error.OpenFailed;
+        errdefer port.port.close();
+        port.thread = std.Thread.spawn(.{}, Port.run, .{port}) catch return error.ThreadFailed;
         p.slots[at] = port;
     }
 

@@ -139,10 +139,7 @@ pub fn run(gpa: std.mem.Allocator, lib: *krun.Lib, cfg: Config, log_fd: c_int, d
         .target = prep.target(),
         .uid = sys.geteuid(),
     };
-    server.start() catch |err| {
-        server.listener.close();
-        return err;
-    };
+    try server.start();
     defer server.stop();
 
     var signals = sys.Wake.init() catch return error.NoWake;

@@ -551,7 +551,6 @@ fn options(w: *const World, generation: u64) managed.Options {
         .lock_poll_ms = 5,
         .tick_ms = 10,
         .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .boundary_scale = 1 },
-        .callback_pump_ms = 10,
     };
 }
 
@@ -1255,13 +1254,9 @@ test "a server serves every connection at once, sends events to monitors alone, 
         .target = .{ .ctx = &ctx, .command_fn = T.command, .connect_fn = T.connect },
         .uid = sys.geteuid(),
     };
-    var stopped = false;
-    var started = false;
-    defer if (!stopped) {
-        if (started) s.stop() else s.listener.close();
-    };
     try s.start();
-    started = true;
+    var stopped = false;
+    defer if (!stopped) s.stop();
     var clients: [3]*control.Client = undefined;
     var opened: usize = 0;
     defer for (clients[0..opened]) |cl| {
@@ -1738,13 +1733,9 @@ fn caseMonitorStalledOrBusy(_: usize) !void {
         .monitor_send_ms = 30,
         .monitor_lock_grace_ms = 30,
     };
-    var stopped = false;
-    var started = false;
-    defer if (!stopped) {
-        if (started) s.stop() else s.listener.close();
-    };
     try s.start();
-    started = true;
+    var stopped = false;
+    defer if (!stopped) s.stop();
     defer gate.release_status.store(true, .release);
 
     const stalled = try gpa.create(control.Client);

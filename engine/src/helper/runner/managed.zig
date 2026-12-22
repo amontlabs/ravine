@@ -128,8 +128,6 @@ pub const Options = struct {
     links_frame_timeout_ms: u32 = signin_mod.frame_timeout_ms,
     /// What a `ca.sock` reader has to take the authority PEM and close.
     ca_send_timeout_ms: u32 = net_mod.ca_send_timeout_ms,
-    /// How long each callback port's listener pump waits before checking for close.
-    callback_pump_ms: u32 = 200,
 };
 
 pub const Claimed = enum {
@@ -556,7 +554,6 @@ pub const Runner = struct {
         };
         try r.ports.init(r.gpa, &r.server, r.dir());
         r.ports_ready = true;
-        r.ports.pump_ms = r.opts.callback_pump_ms;
         try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
         r.reached_ready = true;
         r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
@@ -566,10 +563,7 @@ pub const Runner = struct {
             .target = .{ .ctx = r, .command_fn = command, .connect_fn = connect, .lifeline_fn = lifeline },
             .uid = sys.geteuid(),
         };
-        r.server.start() catch |err| {
-            r.server.listener.close();
-            return err;
-        };
+        try r.server.start();
         r.serving = true;
         var sb: sys.PathBuf = undefined;
         r.links = .{
@@ -577,17 +571,11 @@ pub const Runner = struct {
             .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
-        r.links.start() catch |err| {
-            r.links.listener.close();
-            return err;
-        };
+        try r.links.start();
         r.links_running = true;
         var eb: sys.PathBuf = undefined;
         r.env_server = .{ .listener = try control.Listener.open(try r.pathIn(&eb, "env.sock")) };
-        r.env_server.start() catch |err| {
-            r.env_server.listener.close();
-            return err;
-        };
+        try r.env_server.start();
         r.env_running = true;
         try r.reached.startProbe();
         r.signals = try sys.Wake.init();
