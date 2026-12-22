@@ -2353,7 +2353,7 @@ test "a file named after a checkpoint is in the receipt of the next one and in n
     }
 }
 
-test "gaps past number keep a bounded room, and each checkpoint of a flood still says its own" {
+test "gaps past number keep a bounded room: an old checkpoint still says that files may be missing, and reads no other's lines for it" {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -2379,7 +2379,7 @@ test "gaps past number keep a bounded room, and each checkpoint of a flood still
     }
     try std.testing.expectEqual(@as(usize, 1), tap.gaps.items.len);
     // Then a checkpoint and a gap, more times than gaps are kept.
-    const rounds = DiskTap.gaps_max + 500;
+    const rounds = 3000;
     var gap_lines: std.ArrayList(Line) = .empty;
     for (1..rounds + 1) |id| {
         const rows = [_]TapRow{ .{ .ask = create }, .{ .moment = .{ .since = id } }, .{ .taken = .{ .id = id, .parent = if (id == 1) null else id - 1 } }, .{ .gap = .{ .missing = 1 } } };
@@ -2392,7 +2392,13 @@ test "gaps past number keep a bounded room, and each checkpoint of a flood still
     }
     for (2..rounds + 1) |id| {
         const s = tap.stretchOf(id).?;
-        try std.testing.expectEqual(true, tap.holds(&gap_lines.items[id - 2], &s, null).?);
+        // A gap kept is told by its line; those let go say that files may be missing, by no line,
+        // and no line of theirs is read, in their own checkpoint or in another.
+        const kept = id - 1 > rounds - DiskTap.gaps_max;
+        try std.testing.expectEqual(kept, tap.holds(&gap_lines.items[id - 2], &s, null).?);
+        try std.testing.expectEqual(!kept, tap.said(&s).lost);
+        const read = tap.window(&s, null) orelse .{ 0, 0 };
+        try std.testing.expectEqual(@as(u64, if (kept) 1 else 0), read[1] - read[0]);
     }
     // A gap of another source between two of the tap's is not the tap's; one of a helper whose lines
     // name no checkpoint is, and is cut by its place.

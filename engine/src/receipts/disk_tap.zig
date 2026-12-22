@@ -53,6 +53,8 @@ pub const DiskTap = struct {
     /// no line says.
     gaps: std.ArrayList(Gap) = .empty,
     unsaid: std.ArrayList(Gap) = .empty,
+    /// Where the gaps let go may reach, as `Gap.lo` and `Gap.hi`: nowhere, with none.
+    let_go: struct { lo: u64 = no_end, hi: u64 = 0 } = .{},
 
     /// The version from which a disk tap's lines name checkpoints
     /// (`helper/runner/managed_record.zig`, `disk_moments_version`).
@@ -60,7 +62,8 @@ pub const DiskTap = struct {
     /// What a mark's `control` says.
     pub const moment_control = "checkpoint_moment";
 
-    /// The most gaps kept of each list: past it the two oldest are kept as one.
+    /// The most gaps kept of each list: past it the oldest is let go. The checkpoints it may reach
+    /// still say that files may be missing, by no line of the record.
     pub const gaps_max = 1024;
 
     const no_end = std.math.maxInt(u64);
@@ -342,7 +345,7 @@ pub const DiskTap = struct {
             .open => {
                 const h = t.time.helper.?;
                 const helper = &t.helpers.items[h];
-                keep(&t.unsaid, .{ .kind = .tail, .count = t.time.count, .helper = h, .from = helper.from, .lo = helper.newest, .sure = true, .wide = helper.born == null });
+                t.keep(&t.unsaid, .{ .kind = .tail, .count = t.time.count, .helper = h, .from = helper.from, .lo = helper.newest, .sure = true, .wide = helper.born == null });
             },
             .lost, .ended => {},
         }
@@ -352,7 +355,7 @@ pub const DiskTap = struct {
 
     fn neverHeard(t: *DiskTap, from: u64, floor: u64) void {
         if (!t.expected) return;
-        keep(&t.unsaid, .{ .kind = .tail, .from = from, .lo = floor, .sure = true });
+        t.keep(&t.unsaid, .{ .kind = .tail, .from = from, .lo = floor, .sure = true });
     }
 
     /// `helper` numbers no more lines.
@@ -452,9 +455,9 @@ pub const DiskTap = struct {
             g.kind = .lost;
             g.seq = seq;
             g.last = seq;
-            return keep(&t.gaps, g);
+            return t.keep(&t.gaps, g);
         }
-        keep(&t.gaps, t.gapOf(seq, count, h, .lost));
+        t.keep(&t.gaps, t.gapOf(seq, count, h, .lost));
         if (t.time.count == count) t.time.stands = .lost;
     }
 
@@ -464,14 +467,13 @@ pub const DiskTap = struct {
             g.hi = t.unsaid.items[i].hi;
             g.open = t.unsaid.items[i].open;
         }
-        keep(&t.gaps, g);
+        t.keep(&t.gaps, g);
     }
 
     /// Adds `g` to a list with room for it. A flood says one after the other in one span: those that
-    /// differ by their lines alone are kept as one. A list at its most has its two oldest kept as
-    /// one, which reaches wherever either may: a guest cannot make it longer, and nothing goes
-    /// unsaid.
-    fn keep(list: *std.ArrayList(Gap), g: Gap) void {
+    /// differ by their lines alone are kept as one. A list at its most lets its oldest go: a guest
+    /// cannot make it longer, and nothing goes unsaid.
+    fn keep(t: *DiskTap, list: *std.ArrayList(Gap), g: Gap) void {
         if (g.kind == .exact and list.items.len > 0) {
             const last = &list.items[list.items.len - 1];
             var same = last.*;
@@ -483,18 +485,9 @@ pub const DiskTap = struct {
             }
         }
         if (list.items.len == gaps_max) {
-            const a = list.items[0];
-            const b = list.orderedRemove(1);
-            list.items[0] = .{
-                .seq = a.seq,
-                .last = b.last,
-                .kind = .exact,
-                .from = @min(a.from, b.from),
-                .lo = @min(a.lo, b.lo),
-                .hi = if (a.open or b.open) no_end else @max(a.hi, b.hi),
-                .open = false,
-                .sure = true,
-            };
+            const old = list.orderedRemove(0);
+            t.let_go.lo = @min(t.let_go.lo, old.lo);
+            t.let_go.hi = @max(t.let_go.hi, if (old.open) no_end else old.hi);
         }
         list.appendAssumeCapacity(g);
     }
@@ -595,7 +588,10 @@ pub const DiskTap = struct {
             if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
             return true;
         }
-        const g = t.gapAt(l) orelse return null;
+        const count = t.gapCount(l) orelse return null;
+        if (count.helper == null) return null;
+        // One let go is told by no line (`said`).
+        const g = t.gapAt(l.seq) orelse return false;
         return g.toldBy(s, told);
     }
 
@@ -608,18 +604,16 @@ pub const DiskTap = struct {
         });
     }
 
-    /// The gap a line says, when its count's lines name checkpoints. A line of another count may lie
-    /// among those kept as one.
-    fn gapAt(t: *const DiskTap, l: *const Line) ?*const Gap {
-        if ((t.gapCount(l) orelse return null).helper == null) return null;
-        const i = std.sort.partitionPoint(Gap, t.gaps.items, l.seq, struct {
-            fn before(seq: u64, g: Gap) bool {
-                return g.last < seq;
+    /// The gap kept that the line numbered `seq` says, one of a count whose lines name checkpoints.
+    fn gapAt(t: *const DiskTap, seq: u64) ?*const Gap {
+        const i = std.sort.partitionPoint(Gap, t.gaps.items, seq, struct {
+            fn before(want: u64, g: Gap) bool {
+                return g.last < want;
             }
         }.before);
         if (i == t.gaps.items.len) return null;
         const g = &t.gaps.items[i];
-        return if (g.seq <= l.seq) g else null;
+        return if (g.seq <= seq) g else null;
     }
 
     /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or one
@@ -648,7 +642,7 @@ pub const DiskTap = struct {
 
     /// What the stretch `s` says that no line of the record does.
     pub fn said(t: *const DiskTap, s: *const Stretch) Said {
-        var out: Said = .{};
+        var out: Said = .{ .lost = t.let_go.lo < s.id and t.let_go.hi > s.before };
         for (t.unsaid.items) |*g| if (g.reaches(s)) {
             out.lost = true;
             break;
