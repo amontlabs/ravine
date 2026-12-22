@@ -140,6 +140,18 @@ import Testing
         #expect(Self.words("port_opening", opening) == "Opened the preview")
     }
 
+    // MARK: States
+
+    @Test func aFailedOperationSaysWhy() {
+        #expect(Self.words("operation_finished", ["op": 3, "outcome": ["kind": "failed", "data": "driver_failed"]])
+            == "Operation #3 failed · driver failed")
+    }
+
+    /// A line that says the computer runs is written after a resume and a restore too.
+    @Test func aRunningComputerIsNotSaidStarted() {
+        #expect(Self.words("computer_state", ["computer_id": 1, "state": "running"]) == "Running")
+    }
+
     // MARK: Model calls
 
     @MainActor
@@ -160,6 +172,14 @@ import Testing
             == "web_search, run by the provider")
         #expect(Self.shown(Self.call("tool_declared index=0 runs=program kind= name=bash", seq: 1, side: "request"))
             == "offers bash · request 1")
+    }
+
+    // MARK: Who
+
+    /// The engine's line does not say who asked: a host you allowed is not said allowed by Ravine.
+    @MainActor
+    @Test func aChangeIsNotSaidRavinesOwn() {
+        #expect(Self.shown(Self.line("host_allowed", ["computer_id": 1, "host": "a.example"])) == "Allowed a.example")
     }
 
     // MARK: Tools

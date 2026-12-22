@@ -306,7 +306,7 @@ enum WorkbenchRecordFormatter {
                 let op = f["op"].map(WorkspaceRecordText.scalar)
                 let idSuffix = op.map { " #\($0)" } ?? ""
                 if case .object(let outcome)? = f["outcome"], outcome["kind"]?.stringValue == "failed" {
-                    let msg = outcome["message"]?.stringValue
+                    let msg = (outcome["message"] ?? outcome["data"])?.stringValue.map(RecordLineWords.plain)
                     let base = "Operation\(idSuffix) failed"
                     return msg.map { "\(base) · \($0)" } ?? base
                 }
@@ -344,7 +344,8 @@ enum WorkbenchRecordFormatter {
                 return "Closed the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
             case .computerState:
                 switch f["state"]?.stringValue {
-                case "running": return "Started"
+                // A resume and a restore end in this state too.
+                case "running": return "Running"
                 case "paused": return "Paused"
                 case "stopped": return "Stopped"
                 case let state?: return state.replacingOccurrences(of: "_", with: " ").capitalized
@@ -553,8 +554,6 @@ enum WorkbenchRecordFormatter {
                 // The call's own words already end with "by you".
             } else if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)
-            } else if case .engineEvent = line.source {
-                append(" · by Ravine", font: sans, color: ink3)
             }
         case .report, .gap:
             append(WorkspaceRecordText.summary(line), font: sans, color: ink)
