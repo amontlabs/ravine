@@ -320,6 +320,9 @@ final class Harness {
         try """
         {"state":"offline","downloaded_bytes":0,"total_bytes":943232000,"image":"Ubuntu 26.04 LTS arm64","message":"\(msg)"}
         """.write(to: baseDir.appendingPathComponent("status.json"), atomically: true, encoding: .utf8)
+        // The setup ends within its own call here: the file stands for one written meanwhile.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: baseDir.appendingPathComponent("status.json").path)
 
         let h = Harness(dataDirectory: dir.path)
         try await h.start()
@@ -361,6 +364,29 @@ final class Harness {
         h.engine.finishAll(outcome: .failed(.driverFailed))
         try await h.eventually("the failure is said") { !h.store.toasts.items.isEmpty }
         #expect(h.store.toasts.items.map(\.message) == [message])
+        await h.stop()
+    }
+
+    /// What an earlier setup left in `base/status.json` is not why this one failed.
+    @Test(arguments: [false, true])
+    func aSetupThatFailsNeverSaysWhyAnEarlierOneDid(copiesIn: Bool) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-store-stale-\(UUID().uuidString)")
+        let status = dir.appendingPathComponent("base/status.json")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("base"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try """
+        {"state":"offline","downloaded_bytes":0,"total_bytes":943232000,"image":"Ubuntu 26.04 LTS arm64","message":"No internet connection."}
+        """.write(to: status, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -5)], ofItemAtPath: status.path)
+        let h = Harness(dataDirectory: dir.path)
+        try await h.start()
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.autoOutcome = .failed(.driverFailed) }
+        await h.store.submitAnswered(copiesIn
+            ? .setUpComputerWithCopyIn(name: "first", networkMode: .limited, copyIn: ImportSpec(source: "/tmp/x", dest: "x"))
+            : .setUpComputer(name: "first", networkMode: .limited))
+        try await h.eventually("the failure is said") { !h.store.toasts.items.isEmpty }
+        #expect(h.store.toasts.items.map(\.message) == [RavineErrorCode.driverFailed.userMessage])
         await h.stop()
     }
 

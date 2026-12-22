@@ -293,6 +293,8 @@ public final class RavineStore {
     @ObservationIgnored public internal(set) var host: HostID = .local
     @ObservationIgnored private let baseImagePollInterval: Duration
     @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
+    /// When each setup under way was sent.
+    @ObservationIgnored private var setupsBegan: [ActionID: Date] = [:]
     @ObservationIgnored private var deferringHistoryRebuild = false
     @ObservationIgnored private var deferredHistoryRebuildNeeded = false
     private nonisolated static let baseImageIO = DispatchQueue(label: "dev.ravine.base-image-io", qos: .utility)
@@ -393,9 +395,9 @@ public final class RavineStore {
         }
     }
 
-    private nonisolated static func readBaseImageStatus(_ dataDirectory: String) async -> BaseImageStatus? {
+    private nonisolated static func readBaseImageStatus(_ dataDirectory: String, since: Date? = nil) async -> BaseImageStatus? {
         await withCheckedContinuation { c in
-            baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dataDirectory)) }
+            baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dataDirectory, since: since)) }
         }
     }
 
@@ -847,6 +849,7 @@ public final class RavineStore {
             intent = action.ghostIntent
         }
         actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending, intent: intent))
+        if kind == .setUpComputer || kind == .setUpComputerWithCopyIn { setupsBegan[id] = Date() }
         syncBaseImagePolling()
         traceAction("store.action.start", id, kind, key)
         let client = c.client
@@ -1143,6 +1146,7 @@ public final class RavineStore {
     /// became unknown was told then (`UserText.outcomeUnknown`).
     private func actionEnded(_ ended: ActionEnded, from phase: ActionPhase) -> Bool {
         traceAction("store.action.end", ended.id, ended.kind, ended.key, ["end": Self.traceName(ended.end)])
+        let setupBegan = setupsBegan.removeValue(forKey: ended.id)
         switch ended.end {
         case .done(let accepted):
             if let details = accepted.secretDetails, let placeholder = details.placeholder,
@@ -1157,11 +1161,11 @@ public final class RavineStore {
             toasts.push(notSent ? .warning : .error, host.placed(ended.end.text ?? error.userMessage))
         case .failed(let code):
             let fallback = host.placed(ended.end.text ?? UserText.operationFailed(code))
-            let setsUp = ended.kind == .setUpComputer || ended.kind == .setUpComputerWithCopyIn
-            if setsUp, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
-                // The engine says there why it has no Linux image, before the setup fails for it.
+            if let began = setupBegan, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
+                // The engine says there why it has no Linux image, before the setup fails for it. What
+                // an earlier setup left there says nothing of this one.
                 spawn { [weak self] in
-                    let status = await Self.readBaseImageStatus(dir)
+                    let status = await Self.readBaseImageStatus(dir, since: began)
                     self?.toasts.push(.error, status?.failureDiagnostic ?? fallback)
                 }
             } else {
