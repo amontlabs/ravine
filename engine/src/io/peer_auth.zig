@@ -93,20 +93,21 @@ pub const Identity = struct {
         return if (id.identifier_len == 0) null else id.identifier_buf[0..id.identifier_len];
     }
 
+    /// A value too long to keep is not known: cut, it would be another's.
     pub fn setPath(id: *Identity, p: []const u8) void {
-        const n = @min(p.len, path_max);
+        const n = if (p.len > path_max) 0 else p.len;
         @memcpy(id.path_buf[0..n], p[0..n]);
         id.path_len = @intCast(n);
     }
 
     pub fn setTeam(id: *Identity, t: []const u8) void {
-        const n = @min(t.len, team_max);
+        const n = if (t.len > team_max) 0 else t.len;
         @memcpy(id.team_buf[0..n], t[0..n]);
         id.team_len = @intCast(n);
     }
 
     pub fn setIdentifier(id: *Identity, t: []const u8) void {
-        const n = @min(t.len, identifier_max);
+        const n = if (t.len > identifier_max) 0 else t.len;
         @memcpy(id.identifier_buf[0..n], t[0..n]);
         id.identifier_len = @intCast(n);
     }
@@ -257,7 +258,7 @@ fn programPath(pid: u32, buf: []u8) ?[]const u8 {
     var path_buf: [40]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/exe", .{pid}, 0) catch return null;
     const n = c.readlink(path, buf.ptr, buf.len);
-    if (n <= 0) return null;
+    if (n <= 0 or n >= buf.len) return null;
     return buf[0..@intCast(n)];
 }
 
@@ -596,6 +597,19 @@ test "on Linux a peer that exec'd another program, or ended, no longer has the t
         identify(child.connected, &id);
         try testing.expect(std.mem.endsWith(u8, id.path().?, "/sleep"));
     }
+}
+
+test "a path, a team or an identifier too long to keep is not known, never said cut to another" {
+    var id: Identity = .{};
+    const long: [path_max + 1]u8 = @splat('p');
+    id.setPath(long[0..path_max]);
+    try testing.expectEqual(path_max, id.path().?.len);
+    id.setPath(&long);
+    try testing.expect(id.path() == null);
+    id.setTeam(long[0 .. team_max + 1]);
+    try testing.expect(id.team() == null);
+    id.setIdentifier(long[0 .. identifier_max + 1]);
+    try testing.expect(id.identifier() == null);
 }
 
 test "on Linux a peer that made itself not dumpable is known by its user and process, and has no path" {
