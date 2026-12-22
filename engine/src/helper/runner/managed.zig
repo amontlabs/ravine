@@ -218,6 +218,8 @@ pub const Runner = struct {
     block: krun.BlockHook = undefined,
     /// The names the disk held at the start are read, as far as they can be.
     names_read: std.atomic.Value(bool) = .init(false),
+    /// The start no longer waits for them, and the guest may run.
+    guest_runs: std.atomic.Value(bool) = .init(false),
 
     // The record.
     link: ?*record_mod.Link = null,
@@ -385,7 +387,11 @@ pub const Runner = struct {
         r.bridge_ready = true;
         // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
         const obs = try r.gpa.create(observer.Observer);
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{})) |o| {
+        // The key of the names' tables is drawn here: a guest that knew it could make them slow.
+        var key: [8]u8 = undefined;
+        try sys.randomBytes(&key);
+        const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
             obs.* = o;
             r.obs = obs;
         } else |err| switch (err) {
@@ -399,6 +405,7 @@ pub const Runner = struct {
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
     fn awaitNames(r: *Runner) void {
+        defer r.guest_runs.store(true, .release);
         if (r.threads[4] == null) return;
         for (0..r.opts.names_wait_ms) |_| {
             if (r.names_read.load(.acquire)) return;
@@ -747,23 +754,30 @@ pub const Runner = struct {
     }
 
     /// Reads the names of the disk for the paths of its changes: all of them at the start, and
-    /// again each time the observer lost track of them. A guest that makes it lose track without a
-    /// pause gets a tenth of this thread's time at most.
+    /// again each time the observer lost track of them. While the guest runs, this thread rests
+    /// nine times as long as it read, whatever is left to read: a guest that gives it more and more
+    /// takes a tenth of a core at most.
     fn namesLoop(r: *Runner) void {
-        const share = 10;
+        const rest = 9;
         defer r.names_read.store(true, .release);
         const obs = r.obs orelse return;
         // With no memory for it, a path says what it lacks.
         var reader = observer.NameReader.init(r.gpa, obs, r.hook.guard()) catch return;
         defer reader.deinit();
+        // What it read for and has not rested for yet: a sleep is a millisecond at least.
+        var owed: u64 = 0;
         while (!r.stopping.load(.acquire)) {
             const began = sys.tryAwakeNs() catch return;
-            while (!r.stopping.load(.acquire) and reader.step()) {}
+            const more = reader.step();
+            if (r.guest_runs.load(.acquire)) owed +|= ((sys.tryAwakeNs() catch return) -| began) *| rest;
+            const ms = owed / std.time.ns_per_ms;
+            if (ms > 0) {
+                r.sleepOrWake(std.math.cast(u32, @min(ms, std.math.maxInt(i32))) orelse return);
+                owed -= ms * std.time.ns_per_ms;
+            }
+            if (more) continue;
             r.names_read.store(true, .release);
-            const took = (sys.tryAwakeNs() catch return) -| began;
             r.hook.waitNames(&r.stopping);
-            const since = (sys.tryAwakeNs() catch return) -| began;
-            r.sleepOrWake(@intCast(@min((took *| share -| since) / std.time.ns_per_ms, 1000)));
         }
     }
 

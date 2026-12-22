@@ -61,8 +61,13 @@ fn freeCorpus(list: *std.ArrayList([]const u8)) void {
     list.deinit(gpa);
 }
 
-fn feed(obs: *observer.Observer, disk: []const u8, touched: *std.ArrayList(u64)) void {
-    for (touched.items) |b| obs.written(b, disk[@intCast(b * bs)..][0..bs]);
+/// What the guest wrote on `disk` lands a block at a time on `seen`, the disk the observer reads.
+fn feed(obs: *observer.Observer, seen: []u8, disk: []const u8, touched: *std.ArrayList(u64)) void {
+    for (touched.items) |b| {
+        const at: usize = @intCast(b * bs);
+        @memcpy(seen[at..][0..bs], disk[at..][0..bs]);
+        obs.written(b, seen[at..][0..bs]);
+    }
     touched.clearRetainingCapacity();
 }
 
@@ -124,7 +129,9 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
     try image.format(disk, in.knob & 1 == 0);
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try observer.Observer.init(gpa, mr.reader(), rec.sink(), 1, .{ .journal_blocks = 16, .shadows = 16, .dir_blocks = 8, .owners = 8 });
@@ -143,14 +150,14 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
         const gaps_before = rec.gaps();
         try makeFile(logical, ino, 30 + i);
         try j.commit(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         if (at + bs <= in.data.len and k & 1 == 0) {
             obs.written(image.journal_block + 1 + (k >> 4) % (image.journal_blocks - 1), in.data[at..][0..bs]);
             at += bs;
         }
         k = k *% 0x9E37_79B9_7F4A_7C15 +% 1;
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         try testing.expect(created(&rec, ino) or rec.gaps() > gaps_before);
     }
     try check(&rec);
@@ -161,9 +168,9 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
         const gaps_before = rec.gaps();
         try makeFile(logical, ino, 38 + i);
         try j.commit(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         try testing.expect(created(&rec, ino) or rec.gaps() > gaps_before);
     }
 }
@@ -198,7 +205,9 @@ fn fuzzLarge(_: void, smith: *Smith) anyerror!void {
     try image.placeJournal(disk, in.knob & 1 == 0, base, jlen, jlen);
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     const cache: u32 = @intCast(8 + (in.knob >> 1) % 64);
@@ -216,20 +225,20 @@ fn fuzzLarge(_: void, smith: *Smith) anyerror!void {
         jl.commit(logical, disk, many[0..n], &touched, gpa) catch |err| switch (err) {
             error.JournalFull => {
                 try jl.checkpoint(logical, disk, &.{}, &touched, gpa);
-                feed(&obs, disk, &touched);
+                feed(&obs, seen, disk, &touched);
                 continue;
             },
             else => return err,
         };
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         try jl.checkpoint(logical, disk, many[0..n], &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         if (ino == 60) break;
         try makeFile(logical, ino, base + jlen + 300 + ino);
         try jl.commit(logical, disk, &.{ image.inodeBlock(ino), image.root_block, image.bbitmap_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         try jl.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block, image.bbitmap_block }, &touched, gpa);
-        feed(&obs, disk, &touched);
+        feed(&obs, seen, disk, &touched);
         // A transaction past the cache is a gap, and the file made after it is said.
         if (n + 2 > cache) try testing.expect(rec.gaps() > 0);
         try testing.expect(created(&rec, ino));

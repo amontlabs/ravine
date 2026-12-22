@@ -224,7 +224,7 @@ pub const Hook = struct {
             // The rest of a block whose start this change does not hold: said, never read as a
             // block of its own.
             self.stats.partial_block_gaps += 1;
-            obs.sink.emit(obs.sink.ctx, .{ .gap = .{ .reason = .partial_block, .block = rel / block_size } });
+            obs.unread(.partial_block, rel / block_size, 1);
             const skip: usize = @intCast(block_size - into);
             if (bytes.len <= skip) return;
             bytes = bytes[skip..];
@@ -240,8 +240,10 @@ pub const Hook = struct {
     fn zeroesLanded(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
         if (len > zeroes_read_max) {
             self.stats.zeroes_unread += 1;
-            const block = if (offset >= self.fs_offset) (offset - self.fs_offset) / block_size else 0;
-            obs.sink.emit(obs.sink.ctx, .{ .gap = .{ .reason = .zeroes_unread, .block = block } });
+            const from = offset -| self.fs_offset;
+            const to = offset +| len -| self.fs_offset;
+            const block = from / block_size;
+            obs.unread(.zeroes_unread, block, (to + block_size - 1) / block_size - block);
             return;
         }
         var at = offset;

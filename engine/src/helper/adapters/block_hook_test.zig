@@ -526,9 +526,11 @@ test "a guest writing without a pause never keeps a moment waiting" {
     try testing.expect(!r.hook.paused_by_fault);
 }
 
-/// A disk whose reads wait until they are let go, as a slow drive's do.
+/// A disk whose reads wait until they are let go, as a slow drive's do, but those of the thread
+/// that writes, `writer`: the observer looks at the disk itself as a commit lands.
 const SlowDisk = struct {
     mr: MemReader,
+    writer: std.Thread.Id,
     mutex: sys.Mutex = .{},
     moved: sys.Cond = .{},
     slow: bool = false,
@@ -536,7 +538,7 @@ const SlowDisk = struct {
 
     fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
         const d: *SlowDisk = @ptrCast(@alignCast(ctx));
-        {
+        if (std.Thread.getCurrentId() != d.writer) {
             d.mutex.lock();
             defer d.mutex.unlock();
             d.waiting = d.slow;
@@ -595,7 +597,10 @@ test "the guest's writes land while the names of a slow disk are read, and each 
     try image.makeFile(img, 13, 41, 40, "f1", "one");
     const logical = try gpa.dupe(u8, img);
     defer gpa.free(logical);
-    var disk: SlowDisk = .{ .mr = .{ .img = img } };
+    // What the observer reads: each block lands there as it is told.
+    const seen = try gpa.dupe(u8, img);
+    defer gpa.free(seen);
+    var disk: SlowDisk = .{ .mr = .{ .img = seen }, .writer = std.Thread.getCurrentId() };
     defer disk.moved.deinit();
     var obs = try observer.Observer.init(gpa, .{ .ctx = &disk, .read = SlowDisk.read }, heard.sink(), 7, .{});
     defer obs.deinit();
@@ -612,13 +617,13 @@ test "the guest's writes land while the names of a slow disk are read, and each 
     defer touched.deinit(gpa);
     var j: image.Journal = .{};
     try j.commit(logical, img, &.{ image.inodeBlock(12), 40 }, &touched, gpa);
-    // The first block of the log is its superblock and the last its commit; the observer reads no
-    // block of the disk for the ones between, and for the commit the old copies of two.
-    for (touched.items, 0..) |b, i| {
-        if (i + 1 == touched.items.len) disk.set(false);
+    for (touched.items) |b| {
         try testing.expectEqual(krun.HookVerdict.capture, r.before(.write, b * bs, bs));
-        try r.land(b * bs, img[@intCast(b * bs)..][0..bs], true);
+        const at: usize = @intCast(b * bs);
+        @memcpy(seen[at..][0..bs], img[at..][0..bs]);
+        try r.land(b * bs, seen[at..][0..bs], true);
     }
+    disk.set(false);
     var buf: [observer.path_max]u8 = undefined;
     for (0..5000) |_| {
         r.hook.mutex.lock();

@@ -25,6 +25,9 @@ pub const Limits = struct {
     bytes: u32 = 6 << 20,
     dirs: u32 = 1 << 16,
     blocks: u32 = 3 << 15,
+    /// Chooses the chains the tables' keys lie in: drawn at the start, so that no guest can make
+    /// its inodes or blocks share one.
+    key: u64 = 0x9E37_79B9_7F4A_7C15,
 };
 
 const none = std.math.maxInt(u32);
@@ -61,6 +64,8 @@ const Blk = struct {
     /// Where its entries lie in `pool`, past their head, or `none`.
     at: u32,
     len: u32,
+    /// It lists blocks of the directory, and holds no entry.
+    lists: bool = false,
     /// Each entry of the block is kept.
     whole: bool,
     /// Some entry kept is not found by its inode.
@@ -103,17 +108,20 @@ fn release(gpa: std.mem.Allocator, comptime T: type, items: []T) void {
 fn Slab(comptime T: type, comptime buckets: u32) type {
     return struct {
         const Self = @This();
+        /// Leaves of a product of 64 bits as many as number the buckets.
+        const shift: u6 = 64 - @as(u7, @ctz(buckets));
         items: []T = &.{},
         heads: []u32 = &.{},
+        key: u64 = 1,
         high: u32 = 0,
         free: u32 = none,
         used: u32 = 0,
 
-        fn init(gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!Self {
+        fn init(gpa: std.mem.Allocator, n: u32, seed: u64) error{OutOfMemory}!Self {
             const heads = try gpa.alloc(u32, buckets);
             errdefer gpa.free(heads);
             @memset(heads, none);
-            return .{ .heads = heads, .items = try untouched(gpa, T, n) };
+            return .{ .heads = heads, .items = try untouched(gpa, T, n), .key = seed | 1 };
         }
 
         fn deinit(self: *Self, gpa: std.mem.Allocator) void {
@@ -121,10 +129,10 @@ fn Slab(comptime T: type, comptime buckets: u32) type {
             release(gpa, T, self.items);
         }
 
-        /// The first slot of the chain `k` is in: keys near one another, as the inodes and the
-        /// blocks used together are, lie in chains of their own.
+        /// The first slot of the chain `k` is in: the high bits of its product with an odd number
+        /// no guest knows, by which any two keys share a chain as seldom as two drawn at random.
         fn head(self: *const Self, k: u32) *u32 {
-            return &self.heads[k % buckets];
+            return &self.heads[@intCast((k *% self.key) >> shift)];
         }
 
         /// The slot of key `k` put in last.
@@ -214,7 +222,8 @@ pub const Item = union(enum) {
 
 /// What was read of an inode that may be a directory.
 pub const Read = union(enum) {
-    blocks: struct { gen: u32, exts: []const ext4.Extent },
+    /// The blocks of its entries, and those that list them.
+    blocks: struct { gen: u32, exts: []const ext4.Extent, tree: []const u64 = &.{} },
     no_directory,
     /// Its inode or its extents cannot be read.
     refused,
@@ -233,16 +242,18 @@ pub const Names = struct {
     live: usize = 0,
     unread_dirs: u32 = 0,
     unread_blks: u32 = 0,
+    /// The filesystem's count of inodes: an entry that names one past it names nothing.
+    inodes: u32 = std.math.maxInt(u32),
     /// No slot before these is unread.
     dir_from: u32 = 0,
     blk_from: u32 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, limits: Limits) error{OutOfMemory}!Names {
-        var n: Names = .{};
+    pub fn init(gpa: std.mem.Allocator, limits: Limits, inodes: u32) error{OutOfMemory}!Names {
+        var n: Names = .{ .inodes = inodes };
         errdefer n.deinit(gpa);
-        n.dirs = try .init(gpa, limits.dirs);
-        n.blks = try .init(gpa, limits.blocks);
-        n.pairs = try .init(gpa, limits.names);
+        n.dirs = try .init(gpa, limits.dirs, limits.key);
+        n.blks = try .init(gpa, limits.blocks, limits.key);
+        n.pairs = try .init(gpa, limits.names, limits.key);
         n.pool = try untouched(gpa, u8, limits.bytes);
         return n;
     }
@@ -265,6 +276,11 @@ pub const Names = struct {
         self.unread_blks = 0;
         self.dir_from = 0;
         self.blk_from = 0;
+    }
+
+    /// Nothing is known but, at most, that directories are to be read.
+    pub fn isEmpty(self: *const Names) bool {
+        return self.dirs.high <= 1 and self.blks.high == 0;
     }
 
     pub fn unread(self: *const Names) bool {
@@ -323,15 +339,15 @@ pub const Names = struct {
     /// Takes what was read of inode `ino`.
     pub fn take(self: *Names, ino: u32, read: Read) void {
         switch (read) {
-            .blocks => |b| self.learn(ino, b.gen, b.exts),
+            .blocks => |b| self.learn(ino, b.gen, b.exts, b.tree),
             .no_directory => self.gone(ino),
             .refused => self.refuse(ino),
         }
     }
 
     /// The blocks of directory `ino` are those of `exts`: those it had already keep their
-    /// entries, the others are to be read.
-    fn learn(self: *Names, ino: u32, gen: u32, exts: []const ext4.Extent) void {
+    /// entries, the others are to be read. Those of `tree` are its own too, and name nothing.
+    fn learn(self: *Names, ino: u32, gen: u32, exts: []const ext4.Extent, tree: []const u64) void {
         const i = self.dirs.find(ino) orelse self.addDir(ino) orelse return;
         self.dirRead(i);
         const d = &self.dirs.items[i];
@@ -342,24 +358,37 @@ pub const Names = struct {
         var last: u32 = none;
         var left: u32 = dir_blocks_max;
         for (exts) |e| {
-            for (0..@min(e.len, left)) |k| {
-                const b = std.math.cast(u32, e.pblk + k) orelse return self.dropFrom(i, last);
-                const at = if (last == none) d.first else self.blks.items[last].after;
-                if (at != none and self.blks.items[at].block == b) {
-                    last = at;
-                    continue;
-                }
-                // The directory no longer goes on as it did: what follows is read again.
-                self.dropFrom(i, last);
-                // A block given twice, which no kernel does, is known once.
-                if (self.blks.find(b)) |old| if (self.blks.items[old].dir == i) continue;
-                last = self.addBlk(i, last, b) orelse return;
-            }
+            for (0..@min(e.len, left)) |k| last = self.follow(i, last, e.pblk + k, false) orelse return;
             left -= @min(e.len, left);
             if (left == 0) break;
         }
+        for (tree[0..@min(tree.len, left)]) |b| last = self.follow(i, last, b, true) orelse return;
         self.dropFrom(i, last);
         d.refused = left == 0;
+    }
+
+    /// Block `block` comes after block `last` in directory slot `i`; returns its slot, or null when
+    /// there is no room for it.
+    fn follow(self: *Names, i: u32, last: u32, block: u64, lists: bool) ?u32 {
+        const b = std.math.cast(u32, block) orelse {
+            self.dropFrom(i, last);
+            return null;
+        };
+        const at = if (last == none) self.dirs.items[i].first else self.blks.items[last].after;
+        if (at != none and self.blks.items[at].block == b and self.blks.items[at].lists == lists) return at;
+        // The directory no longer goes on as it did: what follows is read again.
+        self.dropFrom(i, last);
+        // A block given twice, which no kernel does, is known once.
+        if (self.blks.find(b)) |old| if (self.blks.items[old].dir == i) return last;
+        const added = self.addBlk(i, last, b) orelse return null;
+        if (lists) {
+            const blk = &self.blks.items[added];
+            blk.lists = true;
+            blk.whole = true;
+            blk.state = .read;
+            self.unread_blks -= 1;
+        }
+        return added;
     }
 
     /// Directory `ino` cannot be read: it is known, and none of its entries.
@@ -453,6 +482,7 @@ pub const Names = struct {
         const key = std.math.cast(u32, b) orelse return;
         const at = self.blks.find(key) orelse return;
         const blk = &self.blks.items[at];
+        if (blk.lists) return;
         if (isUnread(blk.state)) self.unread_blks -= 1;
         blk.state = .read;
         var buf: Block = undefined;
@@ -460,7 +490,7 @@ pub const Names = struct {
         const share: usize = if (reserve) 3 else 4;
         const list = for ([_]bool{ false, true }) |dirs_only| {
             blk.whole = !dirs_only;
-            const l = pack(data, dirs_only, &buf) catch {
+            const l = self.pack(data, dirs_only, &buf) catch {
                 blk.whole = false;
                 return self.replace(at, "");
             };
@@ -479,7 +509,7 @@ pub const Names = struct {
         var it: ext4.Dirents = .{ .block = data };
         for (0..block_size / 8 + 1) |_| {
             const e = (it.next() catch break) orelse break;
-            if (maybeDir(e.file_type)) self.expect(e.ino);
+            if (maybeDir(e.file_type) and e.ino <= self.inodes) self.expect(e.ino);
         }
     }
 
@@ -500,13 +530,13 @@ pub const Names = struct {
     }
 
     /// The live entries of `data`, or only the directories', as `pool` keeps them.
-    fn pack(data: *const Block, dirs_only: bool, out: *Block) ext4.Error!struct { bytes: []const u8, count: u32 } {
+    fn pack(self: *const Names, data: *const Block, dirs_only: bool, out: *Block) ext4.Error!struct { bytes: []const u8, count: u32 } {
         var it: ext4.Dirents = .{ .block = data };
         var n: usize = 0;
         var count: u32 = 0;
         for (0..block_size / 8 + 1) |_| {
             const e = (try it.next()) orelse break;
-            if (dirs_only and !maybeDir(e.file_type)) continue;
+            if (e.ino > self.inodes or (dirs_only and !maybeDir(e.file_type))) continue;
             // An entry of the disk takes 8 bytes and its name at least: these take fewer.
             std.mem.writeInt(u32, out[n..][0..4], e.ino, .little);
             out[n + 4] = @intCast(e.name.len);
@@ -630,10 +660,29 @@ pub const Names = struct {
         }
     }
 
-    /// The directory block `b` is of.
+    /// The directory whose entries block `b` holds.
     pub fn holder(self: *const Names, b: u64) ?u32 {
         const at = self.blks.find(std.math.cast(u32, b) orelse return null) orelse return null;
-        return self.dirs.items[self.blks.items[at].dir].ino;
+        const blk = &self.blks.items[at];
+        return if (blk.lists) null else self.dirs.items[blk.dir].ino;
+    }
+
+    /// The directory whose blocks block `b` lists.
+    pub fn lister(self: *const Names, b: u64) ?u32 {
+        const at = self.blks.find(std.math.cast(u32, b) orelse return null) orelse return null;
+        const blk = &self.blks.items[at];
+        return if (blk.lists) self.dirs.items[blk.dir].ino else null;
+    }
+
+    /// Whether some block of `r` is a directory's.
+    pub fn holdsAny(self: *const Names, r: ext4.Range) bool {
+        for (self.blks.items[0..self.blks.high]) |*b| {
+            switch (b.state) {
+                .free => {},
+                .unread, .read => if (b.block >= r.start and b.block - r.start < r.len) return true,
+            }
+        }
+        return false;
     }
 
     /// Whether each entry of directory `ino` is known, and found by `has`.
@@ -754,7 +803,7 @@ fn expectNamed(n: *const Names, ino: u32, parent: u32, name: []const u8) !void {
 }
 
 test "an inode is named while an entry names it, by whichever of its names is left" {
-    var n = try Names.init(testing.allocator, small);
+    var n = try Names.init(testing.allocator, small, 1000);
     defer n.deinit(testing.allocator);
     dir(&n, 2, 10, &.{ .{ .ino = 11, .name = "a", .file_type = 1 }, .{ .ino = 12, .name = "d" }, .{ .ino = 11, .name = "b", .file_type = 1 } });
     dir(&n, 12, 20, &.{.{ .ino = 11, .name = "c", .file_type = 1 }});
@@ -779,7 +828,7 @@ test "an inode is named while an entry names it, by whichever of its names is le
 }
 
 test "what is not read yet is given once, directories first, and names nothing until then" {
-    var n = try Names.init(testing.allocator, small);
+    var n = try Names.init(testing.allocator, small, 1000);
     defer n.deinit(testing.allocator);
     n.expect(2);
     n.expect(2);
@@ -801,7 +850,7 @@ test "what is not read yet is given once, directories first, and names nothing u
 }
 
 test "a block two directories claim is the last one's, and one given twice is known once" {
-    var n = try Names.init(testing.allocator, small);
+    var n = try Names.init(testing.allocator, small, 1000);
     defer n.deinit(testing.allocator);
     n.take(2, .{ .blocks = .{ .gen = 1, .exts = &.{ .{ .lblk = 0, .pblk = 10, .len = 3 }, .{ .lblk = 3, .pblk = 11, .len = 1 } } } });
     try testing.expectEqual(@as(u32, 3), n.blks.used);
@@ -816,7 +865,7 @@ test "a block two directories claim is the last one's, and one given twice is kn
 }
 
 test "past the room, files are left out before directories, and what is left out has no name" {
-    var n = try Names.init(testing.allocator, small);
+    var n = try Names.init(testing.allocator, small, 1000);
     defer n.deinit(testing.allocator);
     // 40 files and 8 directories in one block: three quarters of the 64 names are 48.
     var many: [48]Named = undefined;
@@ -845,7 +894,7 @@ test "past the room, files are left out before directories, and what is left out
 }
 
 test "an inode of more names than are kept is named by some of them, or by none" {
-    var n = try Names.init(testing.allocator, .{ .names = 512, .bytes = 1 << 16, .dirs = 16, .blocks = 32 });
+    var n = try Names.init(testing.allocator, .{ .names = 512, .bytes = 1 << 16, .dirs = 16, .blocks = 32 }, 1000);
     defer n.deinit(testing.allocator);
     var many: [links_max + 10]Named = undefined;
     var text: [links_max + 10][4]u8 = undefined;
@@ -871,7 +920,7 @@ fn againstModel(seed: u64) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
     const roomy = seed % 2 == 0;
-    var n = try Names.init(gpa, .{ .names = if (roomy) 4096 else 200, .bytes = if (roomy) 1 << 17 else 40 << 10, .dirs = if (roomy) 32 else 9, .blocks = if (roomy) 64 else 10 });
+    var n = try Names.init(gpa, .{ .names = if (roomy) 4096 else 200, .bytes = if (roomy) 1 << 17 else 40 << 10, .dirs = if (roomy) 32 else 9, .blocks = if (roomy) 64 else 10, .key = seed *% 0x2545_F491_4F6C_DD1D }, 1000);
     defer n.deinit(gpa);
     const Model = struct { ino: u32, entries: [60]Named, count: usize, live: bool };
     const model = try gpa.alloc(Model, 12);

@@ -20,8 +20,13 @@
 //!
 //! The log is followed from the journal's superblock: a rewrite of it says where the kernel goes
 //! on, and a clean mount starts one sequence past it. A transaction that cannot be read, or that
-//! the cache cannot hold, is given up and the log followed again from the start of a later
-//! one.
+//! the cache cannot hold, is a gap: what it gave is looked up in the log beside the writes, and
+//! until then a block compared with an older copy is a gap too.
+//!
+//! Root in the guest may write any block: the journal, its superblock, and any place. The observer
+//! sees each write, so what it read stays true until something is written over it. A write over a
+//! transaction the log keeps, a superblock that says what was not seen, or a transaction that was
+//! not due is a gap, and the log is then followed again from its superblock, as at the start.
 //!
 //! What it cannot follow is an explicit gap, never a silence: a journal block of a transaction
 //! already applied, a metadata block written outside the journal that no commit accounts for, a
@@ -30,8 +35,8 @@
 //! bounded by one, and every lookup of a write is a hash or a binary search.
 //!
 //! Paths come from the names of the disk (`names.zig`): read from it once beside the guest's writes
-//! (`NameReader`), then kept up by each transaction before its facts are said. After changes the
-//! log did not show, every name is let go and read again: until then a path says what it lacks.
+//! (`NameReader`), then kept up by each transaction before its facts are said. After a transaction
+//! missed every name is let go and read again: until then a path says what it lacks.
 
 const std = @import("std");
 const matcher = @import("matcher");
@@ -173,9 +178,10 @@ fn Table(comptime K: type, comptime V: type) type {
 /// start for a lookup by block, each file's linked from its record, and the file used longest
 /// ago forgotten first when a new one needs room.
 const Known = struct {
-    const Run = struct { start: u64, len: u64, file: u32, next: u32 };
+    /// `lists` when it is the one block that lists some of the file's others.
+    const Run = struct { start: u64, len: u64, file: u32, next: u32, lists: bool = false };
     const File = struct { ino: u32, gen: u32, first: u32, older: u32, newer: u32 };
-    pub const Hit = struct { ino: u32, gen: u32 };
+    pub const Hit = struct { ino: u32, gen: u32, lists: bool };
 
     runs: []Run,
     run_free: std.ArrayList(u32) = .empty,
@@ -243,7 +249,7 @@ const Known = struct {
         if (b - r.start >= r.len) return null;
         self.touch(r.file);
         const f = self.files[r.file];
-        return .{ .ino = f.ino, .gen = f.gen };
+        return .{ .ino = f.ino, .gen = f.gen, .lists = r.lists };
     }
 
     fn unlink(self: *Known, fi: u32) void {
@@ -355,21 +361,24 @@ const Known = struct {
         return false;
     }
 
-    /// Learns that file `ino` holds `exts`, forgetting what it held before. False when the file
-    /// has more runs than the table holds.
-    fn add(self: *Known, obs: *Observer, seq: u32, ino: u32, gen: u32, exts: []const ext4.Extent) bool {
+    /// Learns that file `ino` holds `exts`, listed in the blocks of `tree`, forgetting what it held
+    /// before. False when the file has more runs than the table holds.
+    fn add(self: *Known, obs: *Observer, seq: u32, ino: u32, gen: u32, exts: []const ext4.Extent, tree: []const u64) bool {
         self.forget(ino);
         if (exts.len == 0) return true;
-        if (!self.room(obs, seq, exts.len)) return false;
+        if (!self.room(obs, seq, exts.len + tree.len)) return false;
         const fi = self.file_free.pop() orelse return false;
         self.files[fi] = .{ .ino = ino, .gen = gen, .first = none, .older = none, .newer = none };
         self.linkNewest(fi);
         _ = self.by_ino.put(ino, fi);
         var last: u32 = none;
-        for (exts) |e| {
-            if (!self.takeFrom(fi, e.pblk, e.len)) continue;
+        for (0..exts.len + tree.len) |i| {
+            const lists = i >= exts.len;
+            const start = if (lists) tree[i - exts.len] else exts[i].pblk;
+            const len = if (lists) 1 else exts[i].len;
+            if (!self.takeFrom(fi, start, len)) continue;
             const ri = self.run_free.pop() orelse break;
-            self.runs[ri] = .{ .start = e.pblk, .len = e.len, .file = fi, .next = none };
+            self.runs[ri] = .{ .start = start, .len = len, .file = fi, .next = none, .lists = lists };
             if (last == none) self.files[fi].first = ri else self.runs[last].next = ri;
             last = ri;
             self.insertOrder(ri);
@@ -381,29 +390,20 @@ const Known = struct {
 
 /// A kept journal block, by position.
 const Slot = struct { pos: u32 = 0, live: bool = false, data: Block = undefined };
-/// The bytes transaction `seq` gave `block`.
-const Shadow = struct { block: u64, seq: u32, data: Block };
-/// Where the newest committed bytes of a block are, when the log on the disk had to say it: at
-/// position `pos` of the journal, as transaction `seq` logged them, until the journal's tail
-/// passes it and the block's own place holds them. At `followed`, transaction `seq` was applied
-/// and a committed copy or the disk has them; at `freed`, the disk has them.
+/// The bytes transaction `seq` gave `block`; `crossed` once others were written in its place.
+const Shadow = struct { block: u64, seq: u32, crossed: bool = false, data: Block };
+/// What is known of a block with no copy kept: transaction `seq` gave its newest bytes, and they
+/// lie at position `pos` of the journal until they are written in place, or, at `placed`, are
+/// there already.
 const Logged = struct {
-    at: packed struct(u32) { pos: u30, escaped: bool = false, applied: bool = false },
+    at: packed struct(u32) { pos: u30, escaped: bool = false, crossed: bool = false },
     seq: u32,
 
     /// Position 0 is the journal's superblock: no copy lies there.
-    const freed = 0;
-    const followed = std.math.maxInt(u30);
+    const placed = 0;
 
-    /// `applied` when the facts of transaction `seq` were said.
-    fn of(tag: jbd2.Tag, seq: u32, applied: bool) Logged {
-        return .{ .at = .{ .pos = @intCast(tag.pos), .escaped = tag.escaped, .applied = applied }, .seq = seq };
-    }
-
-    /// Where in the journal the bytes are, while its oldest transaction is `tail`.
-    fn copy(l: Logged, tail: u32) ?u32 {
-        if (l.at.pos == freed or l.at.pos == followed or jbd2.seqBefore(l.seq, tail)) return null;
-        return l.at.pos;
+    fn of(tag: jbd2.Tag, seq: u32) Logged {
+        return .{ .at = .{ .pos = @intCast(tag.pos), .escaped = tag.escaped }, .seq = seq };
     }
 };
 /// What a transaction does to the inodes of a block of an inode table, a bit each.
@@ -426,21 +426,41 @@ const Marks = struct {
 /// Some of the entries of a directory's block, by their order in it.
 const EntrySet = std.StaticBitSet(block_size / 8);
 /// A place in the log: a position, and the transaction that starts there.
-const Place = struct { pos: u32, seq: u32 };
-/// How far the names of the disk are read.
-const Reading = union(enum) {
-    /// The journal cannot be read: nothing would keep a name up.
+const Place = struct {
+    pos: u32,
+    seq: u32,
+
+    fn eql(a: Place, b: Place) bool {
+        return a.pos == b.pos and a.seq == b.seq;
+    }
+};
+/// How the log is followed. What the observer believes of it, and of a block's place on the disk,
+/// is what it saw written or read itself, and no longer once anything is written over it
+/// (`JournalTrust`, the protocol's model).
+const Following = union(enum) {
+    /// The journal cannot be read: nothing of it is followed.
     off,
-    /// Changes were missed, and the log is not followed again yet.
-    adrift,
-    /// Transactions before this one were missed that the log does not give: the disk is read once
-    /// each is written in place.
-    in_place: u32,
-    /// The transactions from `at` up to `upto`, or to the log's end before the guest starts, are
-    /// looked up in the log on the disk.
-    log: struct { at: Place, upto: ?u32 },
-    /// Each directory and block not known yet is read.
-    names,
+    /// The log a guest left, looked up as far as `at`. The kernel that starts writes it in place,
+    /// then starts its own.
+    found: struct { at: Place, how: enum { looking, whole, broken } = .looking },
+    /// Every transaction is seen.
+    whole,
+    /// Some were missed: those from `at` up to `upto` are looked up in the log on the disk.
+    missed: struct { at: Place, upto: u32 },
+    /// Some were missed that the log does not give. The next superblock says where to look.
+    lost,
+    /// What was followed is not what is written: the log is looked up from its superblock on, and
+    /// is as far as `at`.
+    again: Place,
+};
+/// What the names' reader read of the disk in the step it is in: a write over any of it ends the
+/// step.
+const Step = struct {
+    blocks: [tree_max + 2]u64 = undefined,
+    count: usize = 0,
+    /// Positions of the journal, from `from` on round the log.
+    from: u32 = 0,
+    len: u32 = 0,
 };
 /// A run of the journal inode: `len` filesystem blocks from `pblk` hold the positions from `pos`.
 const JRun = struct { pblk: u64, len: u64, pos: u32 };
@@ -517,44 +537,48 @@ pub const Observer = struct {
     jslot: []u32,
     jcache: []Slot,
     jfree: std.ArrayList(u32) = .empty,
-    next_start: u32 = 0,
-    next_seq: u32 = 0,
-    /// Nothing applied since the log's place was last set: a clean mount may start one sequence
-    /// further, or at the journal's first block.
-    fresh: bool = true,
-    /// A transaction was given up: the log goes on at a descriptor of a sequence after `failed`.
-    stalled: bool = false,
-    failed: u32 = 0,
-    /// The cache overflowed: blocks of transactions up to `skip_until` are dropped until a
-    /// later one starts.
+    /// The transaction seen to start at each position of the journal, or `none`, until something
+    /// is written there.
+    starts: []u32,
+    following: Following = .off,
+    /// The oldest transaction the log keeps, as the journal's superblock on the disk says; at
+    /// position 0, it keeps none.
+    tail: Place = .{ .pos = 0, .seq = 0 },
+    /// The transaction that commits next.
+    next: Place = .{ .pos = 0, .seq = 0 },
+    /// Where the last commit block that landed ends, and how many positions from the tail that is:
+    /// what is written there is of a transaction the log keeps. A commit block only ever makes it
+    /// longer, whatever it says it is.
+    head: Place = .{ .pos = 0, .seq = 0 },
+    head_known: bool = false,
+    kept_len: u32 = 0,
+    /// The transaction in flight is larger than is kept: it is dropped.
     skipping: bool = false,
-    skip_until: u32 = 0,
-    last_desc_seq: u32 = 0,
-    newest_commit: ?u32 = null,
+    /// The first transaction missed, until the next one starts.
+    resumes: ?u32 = null,
+    /// The first transaction followed since the last one missed.
+    seen_from: u32 = 0,
+    /// Something was written in the log while it was looked up, over what is not known: the next
+    /// commit, or the superblock, says so.
+    over: bool = false,
+    /// The log looked up gives more than there is room to note.
+    short: bool = false,
     shadows: []Shadow,
     shadow_free: std.ArrayList(u32) = .empty,
     shadow_at: Table(u64, u32),
     dirs: Known,
     owners: Known,
     names: Names = .{},
-    reading: Reading = .off,
-    /// Changes with every change of `reading` but its progress in the log.
-    epoch: u32 = 0,
-    /// Changes with whatever may change the newest committed bytes of a block.
+    /// Changes with whatever may change what is known of a block.
     version: u64 = 0,
-    /// The first transaction the names lack, while they lack any.
-    missed: ?Place = null,
-    /// The first transaction followed since the last ones missed.
-    seen_from: u32 = 0,
-    /// The transaction the log goes on at once those dropped are over.
-    goes_on: ?u32 = null,
-    /// The first transaction the disk's names lacked when the guest started.
-    read_to: u32 = 0,
-    /// The guest's log is its own: the one it found held nothing, or its kernel is done with it.
-    own_log: bool = false,
-    /// The oldest transaction the log keeps, as the journal's superblock last said.
-    tail: Place = .{ .pos = 0, .seq = 0 },
+    /// Changes with whatever may change what is read of the log.
+    epoch: u32 = 0,
+    step: Step = .{},
+    /// A block read may be older than what a transaction missed gave it.
+    unsure: bool = false,
     logged: Table(u32, Logged) = .{},
+    /// A sweep of `logged` let go of what it could since the tail moved.
+    swept: bool = false,
     /// The filesystem's own blocks, sorted and merged.
     meta: []ext4.Range,
     itables: []ITable,
@@ -599,6 +623,7 @@ pub const Observer = struct {
             .sup = null,
             .jruns = &.{},
             .jslot = &.{},
+            .starts = &.{},
             .jcache = &.{},
             .shadows = &.{},
             .shadow_at = .{},
@@ -621,15 +646,9 @@ pub const Observer = struct {
         if (self.sup) |sup| {
             self.names.expect(root_ino);
             self.tail = .{ .pos = sup.start, .seq = sup.sequence };
-            self.read_to = sup.sequence;
-            self.seen_from = sup.sequence;
-            if (sup.start == 0) {
-                self.reading = .names;
-                self.own_log = true;
-            } else {
-                self.missed = self.tail;
-                self.reading = .{ .log = .{ .at = self.tail, .upto = null } };
-            }
+            self.next = self.tail;
+            self.head = self.tail;
+            self.following = if (sup.start == 0) .whole else .{ .found = .{ .at = self.tail } };
         }
         return self;
     }
@@ -646,7 +665,7 @@ pub const Observer = struct {
         self.shadow_at = try Table(u64, u32).init(gpa, limits.shadows);
         self.dirs = try Known.init(gpa, limits.dir_blocks);
         self.owners = try Known.init(gpa, limits.owners);
-        self.names = try Names.init(gpa, limits.names);
+        self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
         self.logged = try Table(u32, Logged).init(gpa, limits.logged);
         self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
         self.txn_revokes = try gpa.alloc(u32, limits.journal_blocks);
@@ -684,6 +703,7 @@ pub const Observer = struct {
         const gpa = self.gpa;
         gpa.free(self.jruns);
         gpa.free(self.jslot);
+        gpa.free(self.starts);
         gpa.free(self.jcache);
         self.jfree.deinit(gpa);
         gpa.free(self.shadows);
@@ -755,9 +775,9 @@ pub const Observer = struct {
         self.jruns = try self.gpa.dupe(JRun, runs[0..nruns]);
         self.jslot = try self.gpa.alloc(u32, sup.maxlen);
         @memset(self.jslot, none);
+        self.starts = try self.gpa.alloc(u32, sup.maxlen);
+        @memset(self.starts, none);
         self.sup = sup;
-        self.next_start = if (sup.start != 0) sup.start else sup.first;
-        self.next_seq = sup.sequence;
     }
 
     fn gap(self: *Observer, g: Gap) void {
@@ -815,132 +835,347 @@ pub const Observer = struct {
     /// block is a gap. Contiguous `data=ordered` blocks for the same target coalesce into one fact.
     pub fn written(self: *Observer, first: u64, bytes: []const u8) void {
         const n = bytes.len / block_size;
-        if (bytes.len % block_size != 0) self.gap(.{ .reason = .partial_block, .block = first + n });
-        var commit_seen = false;
         var pending: ?FileFact = null;
         for (0..n) |i| {
             const b = first + i;
             const data: *const Block = bytes[i * block_size ..][0..block_size];
             if (self.journalPos(b)) |pos| {
                 self.say(&pending);
-                if (self.keepJournal(pos, data)) commit_seen = true;
+                self.journalWritten(pos, data);
                 continue;
             }
             self.inPlace(b, data, &pending);
         }
         self.say(&pending);
-        if (commit_seen) self.drain();
+        if (bytes.len % block_size != 0) self.unread(.partial_block, first + n, 1);
     }
 
-    /// Keeps a journal block; returns whether the log should be read again: a commit block, or
-    /// a superblock that moved where it goes on.
-    fn keepJournal(self: *Observer, pos: u32, data: *const Block) bool {
+    /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
+    /// nothing is believed of them any more.
+    pub fn unread(self: *Observer, reason: GapReason, first: u64, n: u64) void {
+        self.gap(.{ .reason = reason, .block = first });
+        self.version +%= 1;
+        const range: ext4.Range = .{ .start = first, .len = n };
+        for (self.shadows, 0..) |*s, i| {
+            if (self.shadow_at.get(s.block) != @as(u32, @intCast(i))) continue;
+            if (within(range, s.block)) s.crossed = true;
+        }
+        var it = self.logged.map.iterator();
+        while (it.next()) |e| {
+            if (within(range, e.key_ptr.*)) e.value_ptr.at.crossed = true;
+        }
+        for (self.jruns) |r| {
+            if (!overlap(range, r.pblk, r.len)) continue;
+            switch (self.following) {
+                .off => {},
+                .found, .whole, .missed, .lost, .again => self.again(self.tail),
+            }
+            return;
+        }
+        const ours = for (self.meta) |r| {
+            if (overlap(range, r.start, r.len)) break true;
+        } else self.names.holdsAny(range);
+        if (ours) self.forgetNames();
+    }
+
+    fn within(r: ext4.Range, b: u64) bool {
+        return b >= r.start and b - r.start < r.len;
+    }
+
+    fn overlap(r: ext4.Range, start: u64, len: u64) bool {
+        return r.start < start +| len and start < r.start +| r.len;
+    }
+
+    // --- The log.
+
+    /// The guest wrote `data` at position `pos` of the journal.
+    fn journalWritten(self: *Observer, pos: u32, data: *const Block) void {
+        const sup = self.sup orelse return;
         if (pos == 0) return self.superWritten(data);
+        self.starts[pos] = none;
+        // What the names' reader read there is not what it holds.
+        if (dist(&sup, self.step.from, pos) < self.step.len) self.epoch +%= 1;
         const tagged = ext4.be32(data, 0) == jbd2.magic;
-        const seq = ext4.be32(data, 8);
         const kind = ext4.be32(data, 4);
+        const seq = ext4.be32(data, 8);
+        const commit = tagged and kind == jbd2.block_commit;
+        const rewritten: Gap = .{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos), .commit = if (tagged) seq else 0 };
+        const looking = switch (self.following) {
+            .off => return,
+            // The kernel writes its superblock before anything of a log of its own.
+            .found => {
+                self.gap(rewritten);
+                return self.again(self.tail);
+            },
+            .again => looking: {
+                self.over = true;
+                break :looking true;
+            },
+            .whole, .missed, .lost => false,
+        };
+        // No kernel writes over a transaction before its superblock says that it is done with it.
+        if (self.isLive(pos)) {
+            self.gap(rewritten);
+            return self.again(self.tail);
+        }
         if (tagged) {
-            // A transaction older than the next one is applied already: a block of it now is a
-            // rewrite the kernel never makes.
-            if (seqBefore(seq, self.next_seq)) {
-                self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos), .commit = seq });
-                return false;
+            const due = self.tail.pos != 0 and (looking or seq == self.next.seq);
+            if (commit) {
+                self.head = .{ .pos = sup.next(pos), .seq = seq +% 1 };
+                self.head_known = true;
+                self.kept_len = if (self.tail.pos == 0) 0 else dist(&sup, self.tail.pos, pos) + 1;
             }
-            if (self.skipping) {
-                if (kind == jbd2.block_commit and seq == self.skip_until) {
-                    // The last of those dropped is whole on the disk, and the ones before it.
-                    self.goes_on = seq +% 1;
-                    self.followed(seq +% 1);
-                }
-                if (!starts(kind) or !seqBefore(self.skip_until, seq)) return false;
-                self.skipping = false;
-                self.resyncAt(pos, seq);
+            if (!due) {
+                // Another transaction than the one due, or one while the log is empty.
+                self.gap(rewritten);
+                if (self.tail.pos != 0) self.again(self.tail);
+                return;
+            }
+            if (self.resumes) |first| {
+                self.gap(.{ .reason = .resync, .commit = first });
+                self.resumes = null;
             }
         }
-        const slot = self.slotFor(pos, if (tagged) seq else self.last_desc_seq) orelse return false;
-        self.jcache[slot] = .{ .pos = pos, .live = true, .data = data.* };
-        if (!tagged) return false;
-        if (kind == jbd2.block_descriptor) self.last_desc_seq = seq;
-        if (kind != jbd2.block_commit) return false;
-        if (self.newest_commit) |c| {
-            if (seqBefore(c, seq)) self.newest_commit = seq;
-        } else self.newest_commit = seq;
-        return true;
-    }
-
-    /// The cache slot for position `pos`, of a transaction of sequence `seq`. When the cache is
-    /// full the transactions in flight do not fit in it: they are given up as a gap, and blocks
-    /// up to `seq` are dropped until a later transaction starts.
-    fn slotFor(self: *Observer, pos: u32, seq: u32) ?u32 {
-        if (self.jslot[pos] != none) return self.jslot[pos];
-        const s = self.jfree.pop() orelse blk: {
-            if (!self.skipping) {
-                self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = seq });
-                self.lose();
-                self.skipping = true;
-                self.stalled = false;
-                self.fresh = false;
-                self.skip_until = if (seqBefore(seq, self.next_seq)) self.next_seq else seq;
-                self.next_start = pos;
-            }
-            self.dropRange(null);
-            break :blk self.jfree.pop() orelse return null;
-        };
-        self.jslot[pos] = s;
-        return s;
-    }
-
-    /// The journal superblock written again: it says where the kernel's log goes on.
-    fn superWritten(self: *Observer, data: *const Block) bool {
-        const cur = self.sup orelse return false;
-        const s = jbd2.Super.parse(data) orelse {
-            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
-            return false;
-        };
-        // The kernel never changes the journal's shape while it is mounted: the shape read at the
-        // start is kept, and the change is a gap.
-        if (s.maxlen != cur.maxlen or s.first != cur.first or s.is64 != cur.is64 or s.csum_v2 != cur.csum_v2 or s.csum_v3 != cur.csum_v3 or s.seed != cur.seed) {
-            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
-            return false;
-        }
-        self.tailMoved(&s);
-        if (self.fresh) {
-            // Before the first transaction, the log may begin at the sequence or one past it, as
-            // a clean mount begins; any other sequence replaces the one expected, and says so.
-            // The gap names the first transaction not applied: the one expected, or the one the
-            // superblock goes back to.
-            if (s.sequence != self.next_seq and s.sequence != self.next_seq +% 1) {
-                self.gap(.{ .reason = .resync, .commit = if (seqBefore(s.sequence, self.next_seq)) s.sequence else self.next_seq });
-            }
-            if (s.start != 0) {
-                self.dropRange(s.start);
-                self.next_start = s.start;
-            }
-            self.next_seq = s.sequence;
-            return true;
-        }
-        // Its sequence is the oldest transaction not yet written in place, or the next one when
-        // the log is empty. Not past the next to apply, it changes nothing: the blocks kept are of
-        // the transaction in flight, which the kernel writes before it says so here.
-        if (!seqBefore(self.next_seq, s.sequence)) return false;
-        // Past it: transactions committed unseen. What is kept is of them, and the log is
-        // followed again from what the superblock says.
-        self.skipping = false;
-        if (s.start != 0) {
-            self.resyncAt(s.start, s.sequence);
+        const kept = !self.skipping and self.keepJournal(pos, data);
+        if (!commit) return;
+        if (self.over and !looking) self.gap(rewritten);
+        self.over = false;
+        if (looking) {
+            // What it gives is looked up with the rest of the log.
+            self.gap(.{ .reason = .resync, .commit = seq });
+            self.dropKept();
+            self.version +%= 1;
+        } else if (kept) {
+            self.committed(&sup, pos);
         } else {
-            self.dropRange(null);
-            // Transactions from the one expected to the superblock's were committed unseen: the
-            // gap names the first of them.
-            self.gap(.{ .reason = .resync, .commit = self.next_seq });
-            self.goOn(s.sequence);
-            self.next_seq = s.sequence;
-            self.stalled = false;
-            self.fresh = true;
-            self.read_to = s.sequence;
-            self.followed(s.sequence);
+            self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = seq });
+            self.miss(&sup, pos);
         }
+    }
+
+    /// Whether a transaction that the log keeps lies over position `pos`: from its tail up to the
+    /// last commit block, and up to where it was looked up.
+    fn isLive(self: *const Observer, pos: u32) bool {
+        const sup = self.sup orelse return false;
+        if (self.tail.pos == 0) return false;
+        return dist(&sup, self.tail.pos, pos) < @max(self.kept_len, self.lookedLen(&sup));
+    }
+
+    /// How many positions from the tail the log was looked up, while it is.
+    fn lookedLen(self: *const Observer, sup: *const jbd2.Super) u32 {
+        const at = switch (self.following) {
+            .again => |at| at,
+            .off, .found, .whole, .missed, .lost => return 0,
+        };
+        if (at.seq == self.tail.seq) return 0;
+        const len = dist(sup, self.tail.pos, at.pos);
+        return if (len == 0) sup.maxlen - sup.first else len;
+    }
+
+    /// Keeps a journal block until its transaction commits. False when there is no room: the
+    /// transaction in flight is larger than is kept, which is a gap once it commits, and nothing of
+    /// it is kept.
+    fn keepJournal(self: *Observer, pos: u32, data: *const Block) bool {
+        if (self.jslot[pos] == none) {
+            self.jslot[pos] = self.jfree.pop() orelse {
+                self.dropKept();
+                self.skipping = true;
+                return false;
+            };
+        }
+        self.jcache[self.jslot[pos]] = .{ .pos = pos, .live = true, .data = data.* };
         return true;
+    }
+
+    /// The commit block of the next transaction landed at `pos`.
+    fn committed(self: *Observer, sup: *const jbd2.Super, pos: u32) void {
+        const parsed = jbd2.parseTxn(sup, self.source(), self.next.pos, self.next.seq, self.txn_tags, self.txn_revokes, &self.txn);
+        const done = switch (parsed) {
+            .done => self.txn.end == sup.next(pos),
+            .missing, .not_here, .bad => false,
+        };
+        if (!done) {
+            self.gap(.{ .reason = .transaction, .commit = self.next.seq });
+            return self.miss(sup, pos);
+        }
+        self.starts[self.next.pos] = self.next.seq;
+        self.apply(sup, &self.txn);
+        self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
+        self.dropKept();
+        self.next = self.head;
+        self.lookAhead();
+    }
+
+    /// The next transaction, whose commit block landed at `pos`, is not seen whole: its gap was
+    /// said. What it gives is looked up in the log.
+    fn miss(self: *Observer, sup: *const jbd2.Super, pos: u32) void {
+        const first = self.next;
+        self.next = .{ .pos = sup.next(pos), .seq = first.seq +% 1 };
+        self.dropKept();
+        if (self.resumes == null) self.resumes = first.seq;
+        const at = switch (self.following) {
+            .whole => first,
+            .missed => |m| m.at,
+            .off, .found, .lost, .again => return self.loseTrack(self.next.seq),
+        };
+        self.loseTrack(self.next.seq);
+        self.following = .{ .missed = .{ .at = at, .upto = self.next.seq } };
+        self.lookAhead();
+    }
+
+    /// A transaction before `from` was missed: no block is known by a copy older than `from`.
+    fn loseTrack(self: *Observer, from: u32) void {
+        self.following = .lost;
+        self.seen_from = from;
+        self.epoch +%= 1;
+        self.forgetNames();
+        self.forgetFiles();
+    }
+
+    /// The block after a commit is none of the transaction that comes next, or the log goes on in
+    /// what somebody else than its kernel wrote.
+    fn lookAhead(self: *Observer) void {
+        if (!self.startsAt(self.next)) return;
+        self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = self.next.seq });
+        self.again(self.tail);
+    }
+
+    /// Whether the disk holds a block of jbd2's of transaction `p.seq` at position `p.pos`.
+    fn startsAt(self: *Observer, p: Place) bool {
+        var data: Block = undefined;
+        // One that cannot be read may be anything.
+        self.reader.get(self.fsBlockOf(p.pos), &data) catch return true;
+        return ext4.be32(&data, 0) == jbd2.magic and ext4.be32(&data, 8) == p.seq;
+    }
+
+    /// The journal's superblock is written again: it says where the log starts. Anything it says
+    /// that was not seen is a gap, and the log is then followed from there.
+    fn superWritten(self: *Observer, data: *const Block) void {
+        const cur = self.sup orelse return;
+        // The kernel never changes the journal's shape while it is mounted: the shape read at the
+        // start is kept, and until a superblock has it again the log keeps nothing.
+        const same = if (jbd2.Super.parse(data)) |s| s.maxlen == cur.maxlen and s.first == cur.first and
+            s.is64 == cur.is64 and s.csum_v2 == cur.csum_v2 and s.csum_v3 == cur.csum_v3 and s.seed == cur.seed else false;
+        const s = (if (same) jbd2.Super.parse(data) else null) orelse {
+            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+            return switch (self.following) {
+                .off => {},
+                .found, .whole, .missed, .lost, .again => self.again(.{ .pos = 0, .seq = self.next.seq }),
+            };
+        };
+        const x: Place = .{ .pos = s.start, .seq = s.sequence };
+        if (self.over) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0), .commit = self.next.seq });
+        self.over = false;
+        switch (self.following) {
+            .off => return,
+            .found => |f| return self.ownLog(x, f.at, switch (f.how) {
+                .whole => true,
+                .looking, .broken => false,
+            }),
+            .lost => {},
+            .whole, .missed, .again => if (x.eql(self.tail)) return,
+        }
+        const good = switch (self.following) {
+            .whole => self.holds(x),
+            .off, .found, .missed, .lost, .again => false,
+        };
+        if (!good) {
+            const ahead = seqBefore(self.next.seq, x.seq);
+            self.gap(.{ .reason = if (ahead) .resync else .journal, .block = self.fsBlockOf(0), .commit = self.next.seq });
+            return self.again(x);
+        }
+        if (self.tail.pos == 0) {
+            self.next = x;
+            self.head = x;
+            self.head_known = x.pos != 0;
+        }
+        self.kept_len = if (self.tail.pos == 0 or x.pos == 0) 0 else self.kept_len -| dist(&cur, self.tail.pos, x.pos);
+        self.tail = x;
+        self.swept = false;
+        self.version +%= 1;
+        self.epoch +%= 1;
+    }
+
+    /// Whether what a superblock says is what was seen: each block committed before its oldest
+    /// transaction was written in place, and that one is where it says.
+    fn holds(self: *Observer, x: Place) bool {
+        const empty = self.tail.pos == 0;
+        // A clean mount starts one sequence further.
+        const next = x.seq == self.next.seq or (empty and x.seq == self.next.seq +% 1);
+        if (x.pos == 0) return next and !self.waitsBefore(null);
+        if (self.waitsBefore(x.seq)) return false;
+        if (next) return (empty or x.pos == self.next.pos) and !self.startsAt(x);
+        return !seqBefore(x.seq, self.tail.seq) and seqBefore(x.seq, self.next.seq) and self.starts[x.pos] == x.seq;
+    }
+
+    /// Whether a block given by a transaction before `seq`, or by any, still waits to be written in
+    /// place.
+    fn waitsBefore(self: *const Observer, seq: ?u32) bool {
+        for (self.shadows, 0..) |*s, i| {
+            if (self.shadow_at.get(s.block) != @as(u32, @intCast(i))) continue;
+            if (if (seq) |q| seqBefore(s.seq, q) else true) return true;
+        }
+        var it = self.logged.map.valueIterator();
+        while (it.next()) |l| {
+            if (l.at.pos != Logged.placed and (if (seq) |q| seqBefore(l.seq, q) else true)) return true;
+        }
+        return false;
+    }
+
+    /// The guest's kernel is done with the log it found, up to `end`, and starts its own at `x`.
+    /// Where the log held anything that is said in one line: what it gave was written in place.
+    fn ownLog(self: *Observer, x: Place, end: Place, whole: bool) void {
+        const right = whole and !self.waitsBefore(null) and (x.seq == end.seq or x.seq == end.seq +% 1);
+        if (!whole or !end.eql(self.tail)) self.gap(.{ .reason = .resync, .commit = self.tail.seq });
+        if (!right) {
+            if (whole) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0), .commit = end.seq });
+            return self.again(x);
+        }
+        self.logged.clear();
+        self.following = .whole;
+        self.tail = x;
+        self.next = x;
+        self.head = x;
+        self.head_known = x.pos != 0;
+        self.kept_len = 0;
+        self.version +%= 1;
+        self.epoch +%= 1;
+        if (x.pos != 0) self.lookAhead();
+    }
+
+    /// Follows the log again from the superblock on the disk, `x`: nothing known before is believed
+    /// but what the guest is writing now.
+    fn again(self: *Observer, x: Place) void {
+        self.tail = x;
+        self.version +%= 1;
+        self.epoch +%= 1;
+        self.swept = false;
+        self.short = false;
+        self.over = false;
+        self.resumes = null;
+        if (self.shadow_at.map.count() > 0) for (self.shadows, 0..) |*s, i| {
+            if (self.shadow_at.get(s.block) == @as(u32, @intCast(i))) self.dropShadow(s.block);
+        };
+        if (self.logged.map.count() > 0) self.logged.clear();
+        @memset(self.starts, none);
+        self.forgetNames();
+        self.forgetFiles();
+        if (x.pos != 0 and self.startsAt(x)) {
+            self.following = .{ .again = x };
+            if (self.sup) |sup| {
+                // With no commit seen, or from a tail that is where the last one ended, all of the
+                // log may be kept.
+                const len = if (self.head_known) dist(&sup, x.pos, self.head.pos) else 0;
+                self.kept_len = if (len == 0) sup.maxlen - sup.first else len;
+            }
+            return;
+        }
+        // Nothing is in the log.
+        self.following = .whole;
+        self.next = x;
+        self.head = x;
+        self.head_known = false;
+        self.kept_len = 0;
     }
 
     fn get(ctx: *anyopaque, pos: u32) ?*const Block {
@@ -955,20 +1190,15 @@ pub const Observer = struct {
         return .{ .ctx = self, .get = get };
     }
 
-    fn forget(self: *Observer, pos: u32) void {
-        if (pos >= self.jslot.len) return;
-        const s = self.jslot[pos];
-        if (s == none) return;
-        self.jslot[pos] = none;
-        self.jcache[s].live = false;
-        self.jfree.appendAssumeCapacity(s);
-    }
-
-    fn forgetTxn(self: *Observer, sup: *const jbd2.Super, start: u32, count: u32) void {
-        var pos = start;
-        for (0..count) |_| {
-            self.forget(pos);
-            pos = sup.next(pos);
+    /// Lets go of every journal block kept: their transaction was applied, or is given up.
+    fn dropKept(self: *Observer) void {
+        self.skipping = false;
+        if (self.jfree.items.len == self.jcache.len) return;
+        for (self.jcache, 0..) |*s, i| {
+            if (!s.live) continue;
+            s.live = false;
+            self.jslot[s.pos] = none;
+            self.jfree.appendAssumeCapacity(@intCast(i));
         }
     }
 
@@ -979,125 +1209,139 @@ pub const Observer = struct {
         return (pos + span - from) % span;
     }
 
-    /// Forgets the kept blocks from `next_start` up to `to`, round the log, or every one when
-    /// `to` is null: what lies before where the log goes on is of a transaction given up.
-    fn dropRange(self: *Observer, to: ?u32) void {
-        const sup = self.sup orelse return;
-        for (self.jcache) |s| {
-            if (!s.live) continue;
-            if (to) |t| {
-                if (dist(&sup, self.next_start, s.pos) >= dist(&sup, self.next_start, t)) continue;
-            }
-            self.forget(s.pos);
+    const seqBefore = jbd2.seqBefore;
+
+    /// The log on the disk says of block `b`, as transaction `seq` left it, what `l` says.
+    fn lookedAt(self: *Observer, b: u64, seq: u32, l: Logged) void {
+        if (!self.geo.within(b, 1)) return;
+        const missing = switch (self.following) {
+            .missed => true,
+            .off, .found, .whole, .lost, .again => false,
+        };
+        if (missing) {
+            // What was applied since is newer.
+            const known = if (self.shadow_at.get(b)) |i| self.shadows[i].seq else if (self.loggedOf(b)) |x| x.seq else null;
+            if (known) |k| if (!seqBefore(k, seq)) return;
+            self.dropShadow(b);
+        } else if (l.at.pos == Logged.placed) return self.logged.remove(std.math.cast(u32, b) orelse return);
+        // The names need no block of the filesystem's own but the inodes: the others are noted for
+        // what is written in their place, while there is room for all.
+        const needed = !self.isStatic(b) or self.firstInodeOf(b) != null;
+        if (!needed and self.logged.map.count() >= self.logged.cap / 2) return self.logged.remove(std.math.cast(u32, b) orelse return);
+        if (!self.noted(b, l)) self.short = true;
+    }
+
+    fn loggedOf(self: *const Observer, b: u64) ?Logged {
+        return self.logged.get(std.math.cast(u32, b) orelse return null);
+    }
+
+    /// The log is looked up to its end, or as far as it can be.
+    fn lookedUp(self: *Observer, how: enum { whole, lost }) void {
+        self.version +%= 1;
+        self.epoch +%= 1;
+        self.following = switch (how) {
+            .whole => .whole,
+            .lost => .lost,
+        };
+    }
+
+    // --- Where the newest bytes of a block are.
+
+    /// Where the newest committed bytes of a block are: a copy kept, a position of the journal, or
+    /// its own place. `sure` when no transaction missed may have given newer ones.
+    const Newest = struct {
+        at: union(enum) { kept: *Shadow, log: *Logged, place },
+        sure: bool,
+
+        /// The transaction that gave the bytes, while they wait to be written in place.
+        fn waits(n: Newest) ?u32 {
+            return switch (n.at) {
+                .kept => |s| s.seq,
+                .log => |l| l.seq,
+                .place => null,
+            };
         }
-    }
+    };
 
-    /// Follows the log again at position `pos` and sequence `seq`, and says so: the gap names the
-    /// first transaction not applied, the one expected before.
-    fn resyncAt(self: *Observer, pos: u32, seq: u32) void {
-        const first_missing = self.next_seq;
-        self.goOn(seq);
-        self.dropRange(pos);
-        self.next_start = pos;
-        self.next_seq = seq;
-        self.stalled = false;
-        self.fresh = false;
-        self.followed(seq);
-        self.gap(.{ .reason = .resync, .commit = if (seqBefore(seq, first_missing)) seq else first_missing });
-    }
-
-    /// Applies every transaction committed, in order.
-    fn drain(self: *Observer) void {
-        const sup = self.sup orelse return;
-        var resyncs: u32 = 0;
-        // Each turn applies a transaction, gives one up or resyncs once; at most one pass round
-        // the log, and `resyncs_max` reads of the cache.
-        for (0..sup.maxlen) |_| {
-            if (self.skipping) return;
-            if (self.stalled) {
-                if (resyncs == resyncs_max or !self.resync()) return;
-                resyncs += 1;
-            }
-            switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revokes, &self.txn)) {
-                .done => {
-                    self.apply(&sup, &self.txn);
-                    self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
-                    self.forgetTxn(&sup, self.txn.start, self.txn.blocks_read);
-                    self.next_start = self.txn.end;
-                    self.next_seq +%= 1;
-                    self.fresh = false;
-                },
-                .missing, .not_here => {
-                    if (self.fresh and self.tryClean(&sup)) continue;
-                    if (!self.lost()) return;
-                    self.giveUp(&sup);
-                },
-                .bad => self.giveUp(&sup),
-            }
+    fn newest(self: *const Observer, b: u64) Newest {
+        const sure = switch (self.following) {
+            .whole => true,
+            .found => |f| switch (f.how) {
+                .whole => true,
+                .looking, .broken => false,
+            },
+            .off, .missed, .lost, .again => false,
+        };
+        // After a miss, only what was given or written in place since is known.
+        const since = switch (self.following) {
+            .missed, .lost => true,
+            .off, .found, .whole, .again => false,
+        };
+        if (self.shadow_at.get(b)) |i| {
+            const s = &self.shadows[i];
+            return .{ .at = .{ .kept = s }, .sure = sure or (since and !seqBefore(s.seq, self.seen_from)) };
         }
+        const l = self.logged.map.getPtr(std.math.cast(u32, b) orelse return .{ .at = .place, .sure = false }) orelse
+            return .{ .at = .place, .sure = sure };
+        const known = sure or (since and !seqBefore(l.seq, self.seen_from));
+        return .{ .at = if (l.at.pos == Logged.placed) .place else .{ .log = l }, .sure = known };
     }
 
-    /// Where a clean mount starts: one sequence further, or at the journal's first block.
-    fn tryClean(self: *Observer, sup: *const jbd2.Super) bool {
-        const tries = [_][2]u32{ .{ self.next_start, self.next_seq +% 1 }, .{ sup.first, self.next_seq }, .{ sup.first, self.next_seq +% 1 } };
-        for (tries) |t| {
-            switch (jbd2.parseTxn(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revokes, &self.txn)) {
-                .done => {
-                    self.next_start = t[0];
-                    self.next_seq = t[1];
-                    self.fresh = false;
-                    return true;
-                },
-                .missing, .not_here, .bad => {},
-            }
+    /// Reads the newest committed bytes of block `b`, and notes in `unsure` when they may be older
+    /// than what a transaction missed gave it.
+    fn readNewest(self: *Observer, b: u64, out: *Block) bool {
+        const n = self.newest(b);
+        if (!n.sure) self.unsure = true;
+        switch (n.at) {
+            .kept => |s| out.* = s.data,
+            .log => |l| {
+                self.reader.get(self.fsBlockOf(l.at.pos), out) catch return false;
+                if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
+            },
+            .place => self.reader.get(b, out) catch return false,
         }
-        return false;
-    }
-
-    /// Whether the next transaction will never come whole: a commit of it or a later one is kept.
-    fn lost(self: *const Observer) bool {
-        const c = self.newest_commit orelse return false;
-        return !seqBefore(c, self.next_seq);
-    }
-
-    fn giveUp(self: *Observer, sup: *const jbd2.Super) void {
-        self.gap(.{ .reason = .transaction, .commit = self.next_seq });
-        self.lose();
-        self.forgetTxn(sup, self.next_start, self.txn.blocks_read);
-        self.stalled = true;
-        self.failed = self.next_seq;
-        self.fresh = false;
-    }
-
-    /// Whether a transaction may start with a block of jbd2's of this kind: its revokes come
-    /// before its descriptors.
-    fn starts(kind: u32) bool {
-        return kind == jbd2.block_descriptor or kind == jbd2.block_revoke;
-    }
-
-    /// After a transaction given up, follows the log again from the first block kept of the oldest
-    /// later transaction, and says so.
-    fn resync(self: *Observer) bool {
-        const sup = self.sup orelse return false;
-        var best: ?struct { pos: u32, seq: u32 } = null;
-        for (self.jcache) |*s| {
-            if (!s.live) continue;
-            const d = &s.data;
-            if (ext4.be32(d, 0) != jbd2.magic or !starts(ext4.be32(d, 4))) continue;
-            const seq = ext4.be32(d, 8);
-            if (!seqBefore(self.failed, seq)) continue;
-            if (best) |b| {
-                if (seqBefore(b.seq, seq)) continue;
-                if (b.seq == seq and dist(&sup, self.next_start, b.pos) <= dist(&sup, self.next_start, s.pos)) continue;
-            }
-            best = .{ .pos = s.pos, .seq = seq };
-        }
-        const b = best orelse return false;
-        self.resyncAt(b.pos, b.seq);
         return true;
     }
 
-    const seqBefore = jbd2.seqBefore;
+    /// The bytes that waited for block `b` are in its place.
+    fn settle(self: *Observer, b: u64, seq: u32) void {
+        self.dropShadow(b);
+        switch (self.following) {
+            // The log is still looked up: an older transaction in it must not win.
+            .missed => self.note(b, .{ .at = .{ .pos = Logged.placed }, .seq = seq }),
+            .off, .found, .whole, .lost, .again => self.logged.remove(std.math.cast(u32, b) orelse return),
+        }
+    }
+
+    /// Notes what `l` says of block `b`. With no room for it, nothing is known of the block, nor
+    /// of any other but by a copy newer than `l`'s transaction.
+    fn note(self: *Observer, b: u64, l: Logged) void {
+        if (self.noted(b, l)) return;
+        self.gap(.{ .reason = .table_full, .block = b, .commit = l.seq });
+        switch (self.following) {
+            .off, .lost, .found, .again => {},
+            .whole, .missed => self.loseTrack(l.seq +% 1),
+        }
+    }
+
+    fn noted(self: *Observer, b: u64, l: Logged) bool {
+        const key = std.math.cast(u32, b) orelse return false;
+        if (self.logged.put(key, l)) return true;
+        // Until the tail moves, a sweep that let go of nothing would let go of nothing again.
+        if (self.swept) return false;
+        const missing = switch (self.following) {
+            .missed => true,
+            .off, .found, .whole, .lost, .again => false,
+        };
+        var it = self.logged.map.iterator();
+        while (it.next()) |e| {
+            if (!missing and e.value_ptr.at.pos == Logged.placed) self.logged.map.removeByPtr(e.key_ptr);
+        }
+        self.logged.map.rehash(std.hash_map.AutoContext(u32){});
+        self.logged.removed = 0;
+        self.swept = true;
+        return self.logged.put(key, l);
+    }
 
     // --- Writes in place.
 
@@ -1117,35 +1361,40 @@ pub const Observer = struct {
     }
 
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
-        // A block with a committed copy is the checkpoint writing it, whatever table holds it:
-        // the copy is let go once the disk holds the same bytes.
-        if (self.shadow_at.get(b)) |s| {
-            if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
-                if (self.logHeld(b, data)) return self.dropShadow(b);
-                if (!self.superWrite(b, data)) {
-                    self.say(pending);
-                    self.gap(.{ .reason = .metadata_outside_journal, .block = b });
-                    self.stray(b);
-                    // Bytes no commit holds: the committed copy stays, for every later read of the
-                    // block. One older than a transaction missed does not: that one may have given
-                    // the bytes, and the copy would never leave.
-                    if (seqBefore(self.shadows[s].seq, self.seen_from)) self.dropShadow(b);
-                }
-                return;
+        const n = self.newest(b);
+        if (n.waits()) |seq| {
+            // The bytes a commit gave the block, written in its place: the copy is let go. When
+            // others were written there meanwhile, this write changes the disk back.
+            const crossed = switch (n.at) {
+                .kept => |s| s.crossed,
+                .log => |l| l.at.crossed,
+                .place => false,
+            };
+            var held: Block = undefined;
+            const same = n.sure and self.readNewest(b, &held) and std.mem.eql(u8, &held, data);
+            if (same or self.superWrite(b, data)) {
+                self.settle(b, seq);
+                if (!crossed or !same) return;
+            } else switch (n.at) {
+                // The committed copy stays, for every later read of the block.
+                .kept => |s| s.crossed = true,
+                .log => |l| l.at.crossed = true,
+                .place => {},
             }
-            self.dropShadow(b);
-            return;
+            return self.outside(b, pending);
         }
-        if (self.logHeld(b, data)) return;
         if (self.isMetadata(b)) {
-            if (!self.superWrite(b, data)) {
-                self.say(pending);
-                self.gap(.{ .reason = .metadata_outside_journal, .block = b });
-                self.stray(b);
-            }
+            if (!self.superWrite(b, data)) self.outside(b, pending);
             return;
         }
-        const owner: ?types.FileKey = if (self.owners.lookup(b)) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
+        self.endStep(b);
+        const file = self.owners.lookup(b);
+        if (file) |o| if (o.lists) {
+            // It lists the file's blocks: which they are is not known until its inode changes.
+            self.owners.forget(o.ino);
+            return self.outside(b, pending);
+        };
+        const owner: ?types.FileKey = if (file) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
         const op: types.FileOp = if (owner != null) .write else .unowned;
         if (pending.*) |*p| {
             // A fact held has an owner or is of none, and its operation says no more than that.
@@ -1163,6 +1412,25 @@ pub const Observer = struct {
             self.say(pending);
         }
         pending.* = ofBlock(b, .{ .op = op, .file = owner });
+    }
+
+    /// Block `b`, of the filesystem's own, was written in place with bytes no commit accounts for.
+    fn outside(self: *Observer, b: u64, pending: *?FileFact) void {
+        self.say(pending);
+        self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+        self.endStep(b);
+        // When it holds names, or the inode of a directory, they are no longer sure.
+        const named = if (self.firstInodeOf(b)) |first| for (0..block_size / self.geo.inode_size) |i| {
+            if (self.names.isDir(first + @as(u32, @intCast(i)))) break true;
+        } else false else self.names.holds(b);
+        if (named) self.forgetNames();
+    }
+
+    /// Block `b` is written: what the names' reader read of it in this step is old.
+    fn endStep(self: *Observer, b: u64) void {
+        for (self.step.blocks[0..self.step.count]) |x| {
+            if (x == b) self.version +%= 1;
+        }
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
@@ -1193,22 +1461,6 @@ pub const Observer = struct {
         return true;
     }
 
-    /// Whether `data`, written in place at `b`, is what the log holds of it: what the kernel writes
-    /// back from the log it finds when it starts, and any committed block no copy is kept of.
-    fn logHeld(self: *Observer, b: u64, data: *const Block) bool {
-        const l = self.loggedOf(b) orelse return false;
-        var held: Block = undefined;
-        return self.readLogged(l, &held) and std.mem.eql(u8, &held, data);
-    }
-
-    /// Reads the bytes `l` says the log holds; false when it holds them no more.
-    fn readLogged(self: *Observer, l: Logged, out: *Block) bool {
-        const pos = l.copy(self.tail.seq) orelse return false;
-        self.reader.get(self.fsBlockOf(pos), out) catch return false;
-        if (l.at.escaped) std.mem.writeInt(u32, out[0..4], jbd2.magic, .big);
-        return true;
-    }
-
     fn isMetadata(self: *Observer, b: u64) bool {
         if (self.isStatic(b)) return true;
         return self.dirs.lookup(b) != null or self.names.holds(b);
@@ -1220,40 +1472,29 @@ pub const Observer = struct {
         self.shadow_free.appendAssumeCapacity(s);
     }
 
-    /// The last committed copy of `b`, from the disk when none is kept: from the log while the
-    /// block's own place does not hold it yet.
-    fn previous(self: *Observer, b: u64, out: *Block) bool {
-        if (self.shadow_at.get(b)) |s| {
-            out.* = self.shadows[s].data;
-            return true;
-        }
-        if (self.loggedOf(b)) |l| {
-            if (l.at.applied and l.copy(self.tail.seq) != null) return self.readLogged(l, out);
-        }
-        self.reader.get(b, out) catch return false;
-        return true;
-    }
-
     /// Keeps `data`, the bytes transaction `seq` gives `tag`'s block, until they are written in
     /// place.
     fn remember(self: *Observer, seq: u32, tag: jbd2.Tag, data: *const Block) void {
         const b = tag.fs_block;
-        if (self.shadow_at.get(b)) |s| {
-            self.shadows[s].seq = seq;
-            self.shadows[s].data = data.*;
-            return;
-        }
-        // With no room for it, the log on the disk still has it.
-        const s = self.shadow_free.pop() orelse {
-            if (!self.note(b, .of(tag, seq, true))) self.gap(.{ .reason = .table_full, .block = b, .commit = seq });
-            return;
+        const i = self.shadow_at.get(b) orelse self.shadow_free.pop() orelse {
+            // With no room for it, the log on the disk still has it: nobody writes there unseen.
+            return self.note(b, .of(tag, seq));
         };
-        self.shadows[s] = .{ .block = b, .seq = seq, .data = data.* };
-        _ = self.shadow_at.put(b, s);
+        self.shadows[i] = .{ .block = b, .seq = seq, .data = data.* };
+        _ = self.shadow_at.put(b, i);
+        self.logged.remove(std.math.cast(u32, b) orelse return);
     }
 
-    /// Reads a block as the transaction being applied leaves it: its tags, then the committed
-    /// copies, then the disk.
+    /// Transaction `seq` freed block `b`: no copy of it is the filesystem's.
+    fn revoked(self: *Observer, b: u64, seq: u32) void {
+        if (self.newest(b).waits() != null) return self.settle(b, seq);
+        switch (self.following) {
+            .missed => self.settle(b, seq),
+            .off, .found, .whole, .lost, .again => {},
+        }
+    }
+
+    /// Reads a block as the transaction being applied leaves it: its tags, then its newest bytes.
     fn readLayered(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
         const self: *Observer = @ptrCast(@alignCast(ctx));
         if (self.txn_at.get(b)) |i| {
@@ -1262,15 +1503,23 @@ pub const Observer = struct {
             jbd2.Txn.dataOf(tag, copy, out);
             return;
         }
-        if (self.shadow_at.get(b)) |s| {
-            out.* = self.shadows[s].data;
-            return;
-        }
-        return self.reader.get(b, out);
+        if (!self.readNewest(b, out)) return error.Unreadable;
     }
 
     fn layered(self: *Observer) ext4.Reader {
         return .{ .ctx = self, .read = readLayered };
+    }
+
+    /// Reads a block as it was before the transaction being applied.
+    fn readPrevious(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
+        const self: *Observer = @ptrCast(@alignCast(ctx));
+        if (!self.readNewest(b, out)) return error.Unreadable;
+    }
+
+    /// Says that block `b` was compared with a copy that may be older than a transaction missed:
+    /// what is told of it is true, and more may have changed.
+    fn compared(self: *Observer, seq: u32, b: u64) void {
+        if (!self.newest(b).sure) self.gap(.{ .reason = .resync, .block = b, .commit = seq });
     }
 
     // --- Transactions.
@@ -1280,13 +1529,9 @@ pub const Observer = struct {
         const tags = t.tagSlice();
         const marks = self.txn_inodes[0..tags.len];
         self.version +%= 1;
-        self.namesFollow(seq);
         // A block revoked was freed: its committed copy is no longer the filesystem's.
         var revokes = t.revokes(sup, self.source());
-        while (revokes.next()) |r| {
-            self.dropShadow(r);
-            self.followedBlock(r, seq);
-        }
+        while (revokes.next()) |b| self.revoked(b, seq);
         self.txn_at.clear();
         defer self.txn_at.clear();
         for (tags, 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
@@ -1307,9 +1552,15 @@ pub const Observer = struct {
         for (tags, marks) |tag, m| {
             if (!self.geo.within(tag.fs_block, 1)) {
                 self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
+            } else if (self.firstInodeOf(tag.fs_block) == null) {
+                continue;
             } else if (m.no_file) {
+                self.compared(seq, tag.fs_block);
                 self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true }));
-            } else if (self.firstInodeOf(tag.fs_block) != null) self.inodeBlock(seq, tag.fs_block, ~m.removed, m.made);
+            } else {
+                self.compared(seq, tag.fs_block);
+                self.inodeBlock(seq, tag.fs_block, ~m.removed, m.made);
+            }
         }
         // Each name that goes before any that comes: a file saved over another has its name last.
         for ([_]Way{ .goes, .comes }) |way| {
@@ -1335,8 +1586,9 @@ pub const Observer = struct {
                 const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
                 if (m.named & bit == 0) self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .metadata = true });
                 // An extent tree refused was a gap when the inode was learned.
+                self.unsure = false;
                 const got = ext4.extents(&self.geo, &n, self.layered(), self.exts, self.tree) catch continue;
-                if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents]);
+                if (got.extents > 0 and !self.unsure) self.blocksChanged(seq, key, &n, self.exts[0..got.extents]);
             }
         }
         // The copies before the transaction were what it was compared with: they go last.
@@ -1345,13 +1597,12 @@ pub const Observer = struct {
             if (!self.geo.within(tag.fs_block, 1)) continue;
             var data: Block = undefined;
             jbd2.Txn.dataOf(tag, copy, &data);
-            self.followedBlock(tag.fs_block, seq);
             self.remember(seq, tag, &data);
         }
     }
 
     fn directoryOf(self: *Observer, b: u64) ?u32 {
-        if (self.dirs.lookup(b)) |d| return d.ino;
+        if (self.dirs.lookup(b)) |d| return if (d.lists) null else d.ino;
         return self.names.holder(b);
     }
 
@@ -1411,7 +1662,7 @@ pub const Observer = struct {
     /// The blocks of an inode table before and after the transaction, or null when the one before
     /// cannot be read.
     fn changesOf(self: *Observer, b: u64, old: *Block, new: *Block) ?Changed {
-        if (!self.previous(b, old)) return null;
+        if (!self.readNewest(b, old)) return null;
         self.layered().get(b, new) catch return null;
         return .{ .size = self.geo.inode_size, .old = old, .new = new };
     }
@@ -1558,14 +1809,20 @@ pub const Observer = struct {
         self.dirs.forget(ino);
         self.owners.forget(ino);
         if (!n.inUse()) return &.{};
+        self.unsure = false;
         const got = ext4.extents(&self.geo, n, self.layered(), self.exts, self.tree) catch {
             self.gap(.{ .reason = .structure, .commit = seq, .ino = ino });
             return null;
         };
+        // The blocks that list its own may be older than what a transaction missed gave them.
+        if (self.unsure) {
+            self.gap(.{ .reason = .resync, .commit = seq, .ino = ino });
+            return null;
+        }
         const exts = self.exts[0..got.extents];
         const held = switch (n.kind()) {
-            .dir => self.dirs.add(self, seq, ino, n.generation, exts),
-            .file, .link, .other => self.owners.add(self, seq, ino, n.generation, exts),
+            .dir => self.dirs.add(self, seq, ino, n.generation, exts, self.tree[0..got.tree]),
+            .file, .link, .other => self.owners.add(self, seq, ino, n.generation, exts, self.tree[0..got.tree]),
         };
         if (!held) self.gap(.{ .reason = .table_full, .commit = seq, .ino = ino });
         return exts;
@@ -1625,6 +1882,8 @@ pub const Observer = struct {
             unknown,
         } = .same,
         old: usize = 0,
+        /// Whether every name of it is known now, once that was asked.
+        whole: ?bool = null,
     };
 
     fn growth(self: *Observer, dir: u32) Growth {
@@ -1636,17 +1895,14 @@ pub const Observer = struct {
         if (!self.isMarked(dir, "changed")) return .{ .dir = dir };
         const unknown: Growth = .{ .dir = dir, .how = .unknown };
         const before: ext4.Reader = .{ .ctx = self, .read = readPrevious };
+        self.unsure = false;
         const o = ext4.readInode(&self.geo, before, dir) catch return unknown;
         if (self.isMarked(dir, "made") or !isDirectory(&o)) return .{ .dir = dir, .how = .made };
         const n = self.inode(dir) catch return unknown;
         if (o.size == n.size and std.mem.eql(u8, &o.iblock, &n.iblock)) return .{ .dir = dir };
         const got = ext4.extents(&self.geo, &o, before, self.old_exts, self.tree) catch return unknown;
+        if (self.unsure) return unknown;
         return .{ .dir = dir, .how = .grown, .old = got.extents };
-    }
-
-    fn readPrevious(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
-        const self: *Observer = @ptrCast(@alignCast(ctx));
-        if (!self.previous(b, out)) return error.Unreadable;
     }
 
     /// Whether block `b` was directory `g.dir`'s before the transaction.
@@ -1679,19 +1935,25 @@ pub const Observer = struct {
         var went: EntrySet = .empty;
         var came: EntrySet = .empty;
         var unsure = false;
+        // The kernel moves names among the blocks of a directory only as it grows.
+        const grew = switch (g.how) {
+            .grown, .unknown => true,
+            .same, .made => false,
+        };
         for (olds, 0..) |o, i| {
             if (self.staysAt(o, i, olds.len, head, tail) or (!self.isReplaced(o.ino) and has(news, o))) continue;
-            switch (self.moved(g, o, self.names.has(dir, o.ino, o.name), self.names.whole(dir))) {
+            const there = grew and self.names.has(dir, o.ino, o.name);
+            switch (self.moved(grew, o, there, grew and self.isWhole(dir))) {
                 .no => went.set(i),
                 .yes => {},
                 .unknown => unsure = true,
             }
         }
-        // `had` was noted only of a block the names hold.
-        const noted = self.names.holder(b) == dir;
+        // `had` was filled only for a block the names hold.
+        const filled = grew and self.names.holder(b) == dir and self.isMarked(dir, "whole");
         for (news, 0..) |e, i| {
             if (self.staysAt(e, i, news.len, head, tail) or (!self.isReplaced(e.ino) and has(olds, e))) continue;
-            switch (self.moved(g, e, had.isSet(i), noted and self.isMarked(dir, "whole"))) {
+            switch (self.moved(grew, e, had.isSet(i), filled)) {
                 .no => came.set(i),
                 .yes => {},
                 .unknown => unsure = true,
@@ -1699,6 +1961,7 @@ pub const Observer = struct {
         }
         switch (way) {
             .goes => {
+                self.compared(seq, b);
                 var it = went.iterator(.{});
                 while (it.next()) |i| {
                     if (self.pairOf(olds, &went, i, news, &came) == null) self.nameGoes(seq, b, dir, olds[i]);
@@ -1713,7 +1976,7 @@ pub const Observer = struct {
     }
 
     fn entriesBefore(self: *Observer, b: u64, old: *Block, out: []Name) ?usize {
-        if (!self.previous(b, old)) return null;
+        if (!self.readNewest(b, old)) return null;
         return entries(old, out) catch null;
     }
 
@@ -1757,21 +2020,22 @@ pub const Observer = struct {
         return null;
     }
 
-    /// Whether an entry that went from a block, or came to one, only moved to another block of its
-    /// directory. `there` says that the names know it in the directory on the other side of the
-    /// transaction, and `all` that they know every name there.
-    fn moved(self: *Observer, g: Growth, e: Name, there: bool, all: bool) enum { yes, no, unknown } {
-        switch (g.how) {
-            .same, .made => return .no,
-            .grown, .unknown => {},
-        }
-        const m = self.markOf(e.ino) orelse return .yes;
-        if (m.of.made & m.bit != 0) return .no;
-        // A name given or taken changes its inode: one that did not change was not touched.
-        if (m.of.changed & m.bit == 0) return .yes;
+    /// Whether an entry that went from a block of a directory that grew, or came to one, only moved
+    /// to another block of it: then it is there on the other side of the transaction. When it is
+    /// not, it went or came, if every name there is known.
+    fn moved(self: *Observer, grew: bool, e: Name, there: bool, all: bool) enum { yes, no, unknown } {
+        if (!grew or self.isMarked(e.ino, "made")) return .no;
         if (there) return .yes;
-        if (m.of.removed & m.bit != 0 or all) return .no;
-        return .unknown;
+        return if (all or self.isMarked(e.ino, "removed")) .no else .unknown;
+    }
+
+    /// Whether every name of directory `dir`, the last one `growth` was asked for, is known.
+    fn isWhole(self: *Observer, dir: u32) bool {
+        return self.grown.whole orelse {
+            const all = self.names.whole(dir);
+            self.grown.whole = all;
+            return all;
+        };
     }
 
     /// Says that name `o` of directory `dir` went. The file is the one it named: its inode may be
@@ -1786,7 +2050,10 @@ pub const Observer = struct {
     /// Says that name `e` of directory `dir` came, in the place of `from` in a rename.
     fn nameComes(self: *Observer, seq: u32, b: u64, dir: u32, e: Name, from: ?Name) void {
         const entry = self.entryOf(seq, b, dir, e.name) orelse return;
+        self.unsure = false;
         const n = self.inode(e.ino) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
+        // Which file it is may have changed in a transaction missed.
+        if (self.unsure) return self.gap(.{ .reason = .resync, .block = b, .commit = seq, .ino = e.ino });
         const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
         var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
         if (from) |o| {
@@ -1810,171 +2077,36 @@ pub const Observer = struct {
 
     // --- Names and paths.
 
-    /// Changes were missed, or may have been: no name kept is sure any more, nor which file a
-    /// block is of. The names are read again from the disk once the log is followed again, and a
-    /// file's blocks are known again once its inode changes.
-    fn lose(self: *Observer) void {
+    /// No name kept is sure any more: they are read again from the disk.
+    fn forgetNames(self: *Observer) void {
+        self.version +%= 1;
+        if (!self.names.isEmpty()) self.names.clear();
+        self.names.expect(root_ino);
+    }
+
+    /// Which file a block is of is not sure any more: a file's blocks are known again once its
+    /// inode changes.
+    fn forgetFiles(self: *Observer) void {
         self.owners.clear();
         self.dirs.clear();
         self.learnRoot();
-        switch (self.reading) {
-            .off => return,
-            .adrift, .in_place, .log, .names => {},
-        }
-        if (self.missed == null) self.missed = .{ .pos = self.next_start, .seq = self.next_seq };
-        self.names.clear();
-        self.names.expect(root_ino);
-        self.read(.adrift);
-    }
-
-    /// The transactions from `seq` on are followed, and each one before it is on the disk, in the
-    /// log or written in place: the names can be read.
-    fn followed(self: *Observer, seq: u32) void {
-        switch (self.reading) {
-            .adrift => {},
-            .off, .in_place, .log, .names => return,
-        }
-        const from = self.missed orelse self.tail;
-        self.read(if (seqBefore(self.tail.seq, seq)) .{ .log = .{ .at = from, .upto = seq } } else .names);
-    }
-
-    /// The log goes on at transaction `seq`. The names may be read already up to there; any other
-    /// one leaves changes they lack.
-    fn goOn(self: *Observer, seq: u32) void {
-        if (self.goes_on == null or self.goes_on != seq) self.lose();
-        self.goes_on = null;
-        self.seen_from = seq;
-    }
-
-    fn read(self: *Observer, reading: Reading) void {
-        self.reading = reading;
-        self.epoch +%= 1;
-        self.version +%= 1;
-        switch (reading) {
-            .names => self.missed = null,
-            .off, .adrift, .in_place, .log => {},
-        }
-    }
-
-    /// The journal's superblock says its oldest transaction is now `s.sequence`: every one before
-    /// it is written in place.
-    fn tailMoved(self: *Observer, s: *const jbd2.Super) void {
-        self.version +%= 1;
-        if (seqBefore(s.sequence, self.tail.seq)) {
-            // No kernel goes back: what the disk holds and what the log does is not known again.
-            self.lose();
-            self.read(.off);
-            return;
-        }
-        // The kernel writes in place what the log it found holds, then starts its own.
-        if (s.start == 0 or s.sequence != self.tail.seq) self.own_log = true;
-        self.tail = .{ .pos = s.start, .seq = s.sequence };
-        switch (self.reading) {
-            .off, .adrift => {},
-            .in_place => |seq| if (!seqBefore(s.sequence, seq)) self.read(.names),
-            .log => |l| if (l.upto) |seq| {
-                if (!seqBefore(s.sequence, seq)) self.read(.names);
-            } else if (self.own_log) self.read(.names),
-            .names => if (self.fresh and s.sequence != self.read_to and s.sequence != self.read_to +% 1) {
-                // It wrote more or fewer transactions in place than the names were read with.
-                self.lose();
-                self.followed(s.sequence);
-            },
-        }
-        if (self.fresh) self.read_to = s.sequence;
-    }
-
-    /// Transaction `seq` is applied next.
-    fn namesFollow(self: *Observer, seq: u32) void {
-        if (self.own_log) return;
-        self.own_log = true;
-        // No kernel goes on in the log it found: what it did with it is not known.
-        self.lose();
-        switch (self.reading) {
-            .off => {},
-            .adrift, .in_place, .log, .names => self.read(.{ .in_place = seq }),
-        }
-    }
-
-    /// Transaction `seq` was followed and gave or revoked block `b`: what the log said of it
-    /// before is old.
-    fn followedBlock(self: *Observer, b: u64, seq: u32) void {
-        switch (self.reading) {
-            // The log is still looked up: an older transaction in it must not win.
-            .log => _ = self.note(b, .{ .at = .{ .pos = Logged.followed }, .seq = seq }),
-            .off, .adrift, .in_place, .names => self.logged.remove(std.math.cast(u32, b) orelse return),
-        }
-    }
-
-    fn loggedOf(self: *const Observer, b: u64) ?Logged {
-        return self.logged.get(std.math.cast(u32, b) orelse return null);
-    }
-
-    /// The newest committed bytes of block `b` are where `l` says. With no room to say it, false:
-    /// only the block's own place will do, once `l`'s transaction and those missed are written
-    /// there.
-    fn note(self: *Observer, b: u64, l: Logged) bool {
-        const key = std.math.cast(u32, b) orelse return false;
-        if (self.logged.put(key, l)) return true;
-        self.forgetLogged();
-        if (self.logged.put(key, l)) return true;
-        const own = l.seq +% 1;
-        const seq = switch (self.reading) {
-            .off => return false,
-            .in_place => |n| if (seqBefore(own, n)) n else own,
-            .log => |g| if (g.upto) |n| (if (seqBefore(own, n)) n else own) else own,
-            .adrift, .names => own,
-        };
-        self.lose();
-        self.read(.{ .in_place = seq });
-        return false;
-    }
-
-    /// Lets go what the log said of blocks that are written in place since.
-    fn forgetLogged(self: *Observer) void {
-        const looking = switch (self.reading) {
-            .log => true,
-            .off, .adrift, .in_place, .names => false,
-        };
-        var it = self.logged.map.iterator();
-        while (it.next()) |e| {
-            const l = e.value_ptr.*;
-            const old = if (l.at.pos == Logged.followed) !looking else seqBefore(l.seq, self.tail.seq);
-            if (old) self.logged.map.removeByPtr(e.key_ptr);
-        }
-        self.logged.map.rehash(std.hash_map.AutoContext(u32){});
-        self.logged.removed = 0;
-    }
-
-    /// Block `b` was written in place with bytes no commit gave it. When it holds names, or the
-    /// inode of a directory, they are no longer sure.
-    fn stray(self: *Observer, b: u64) void {
-        switch (self.reading) {
-            .names => {},
-            .off, .adrift, .in_place, .log => return,
-        }
-        // The guest's kernel writes in place what the log holds when it starts.
-        if (self.loggedOf(b)) |l| {
-            if (l.copy(self.tail.seq) != null) return;
-        }
-        const named = if (self.firstInodeOf(b)) |first| for (0..block_size / self.geo.inode_size) |i| {
-            if (self.names.isDir(first + @as(u32, @intCast(i)))) break true;
-        } else false else self.names.holds(b);
-        if (!named) return;
-        self.lose();
-        if (!self.skipping and !self.stalled) self.followed(self.next_seq);
     }
 
     /// Brings the names to what the transaction leaves: the blocks of each directory it changes,
-    /// then the entries of each block of one.
+    /// then the entries of each block of one. After a transaction missed no name is taken: what the
+    /// next ones say of a directory may stand on what it gave.
     fn nameTxn(self: *Observer, tags: []const jbd2.Tag, marks: []const Marks) void {
-        switch (self.reading) {
-            .off => return,
-            .adrift, .in_place, .log, .names => {},
+        switch (self.following) {
+            .whole => {},
+            .off, .found, .missed, .lost, .again => return,
         }
         const r = self.layered();
         for (tags, marks) |tag, m| {
-            const first = self.firstInodeOf(tag.fs_block) orelse continue;
+            const first = self.firstInodeOf(tag.fs_block) orelse {
+                // A block that lists the blocks of a directory: they are read again.
+                if (self.names.lister(tag.fs_block)) |dir| self.names.take(dir, readDir(&self.geo, r, dir, self.exts, self.tree));
+                continue;
+            };
             for (0..block_size / self.geo.inode_size) |i| {
                 const bit = @as(u32, 1) << @intCast(i);
                 if (m.dirs & bit == 0) continue;
@@ -2010,34 +2142,43 @@ pub const Observer = struct {
         }
     }
 
-    /// Directory `ino` as `r` reads it: its blocks are in `exts`.
+    /// Directory `ino` as `r` reads it: its blocks are in `exts`, and those that list them in
+    /// `tree`.
     fn readDir(geo: *const ext4.Geo, r: ext4.Reader, ino: u32, exts: []ext4.Extent, tree: []u64) names_mod.Read {
         const n = ext4.readInode(geo, r, ino) catch return .refused;
         if (!isDirectory(&n) or n.links == 0) return .no_directory;
         const got = ext4.extents(geo, &n, r, exts, tree) catch return .refused;
-        return .{ .blocks = .{ .gen = n.generation, .exts = exts[0..got.extents] } };
+        return .{ .blocks = .{ .gen = n.generation, .exts = exts[0..got.extents], .tree = tree[0..got.tree] } };
     }
 
-    /// Where the newest committed bytes of a block are.
-    const Newest = union(enum) { copy: *const Block, log: struct { block: u64, escaped: bool }, disk };
-
-    fn newest(self: *const Observer, b: u64) Newest {
-        if (self.loggedOf(b)) |l| {
-            if (l.copy(self.tail.seq)) |pos| return .{ .log = .{ .block = self.fsBlockOf(pos), .escaped = l.at.escaped } };
-            if (l.at.pos != Logged.followed) return .disk;
-        }
-        const s = self.shadow_at.get(b) orelse return .disk;
-        if (seqBefore(self.shadows[s].seq, self.tail.seq)) return .disk;
-        return .{ .copy = &self.shadows[s].data };
-    }
-
-    /// Whether some of the disk's names are still to be read, and can be.
-    pub fn namesWait(self: *const Observer) bool {
-        return switch (self.reading) {
-            .off, .adrift, .in_place => false,
-            .log => true,
-            .names => self.names.unread(),
+    /// Whether the names of the disk are to be read, and can be.
+    fn namesRead(self: *const Observer) bool {
+        return switch (self.following) {
+            .whole => true,
+            .found => |f| switch (f.how) {
+                .whole => true,
+                .looking, .broken => false,
+            },
+            .off, .missed, .lost, .again => false,
         };
+    }
+
+    /// The part of the log to look up, or null when none is.
+    fn logUnread(self: *const Observer) ?Place {
+        return switch (self.following) {
+            .found => |f| switch (f.how) {
+                .looking => f.at,
+                .whole, .broken => null,
+            },
+            .missed => |m| m.at,
+            .again => |at| at,
+            .off, .whole, .lost => null,
+        };
+    }
+
+    /// Whether something of the log or some of the disk's names is still to be read, and can be.
+    pub fn namesWait(self: *const Observer) bool {
+        return self.logUnread() != null or (self.namesRead() and self.names.unread());
     }
 
     /// The path of inode `ino` from the names of the disk as the last transaction left them, built
@@ -2094,9 +2235,7 @@ pub const Guard = struct {
 
 /// Reads the names of the disk into the observer, one directory, block or transaction of the log
 /// a step. No write waits for a read: a block is read with nothing held, and taken only if the
-/// observer is where it was when the step began, or else read again. The kernel never writes over
-/// what is read meanwhile: a block is read in its own place only while no commit gave it newer
-/// bytes, and in the log only while the journal's tail has not passed it.
+/// observer is where it was when the step began and nobody wrote what was read, or else read again.
 pub const NameReader = struct {
     gpa: std.mem.Allocator,
     obs: *Observer,
@@ -2108,7 +2247,6 @@ pub const NameReader = struct {
     /// Where the observer was when the step began.
     version: u64 = 0,
     epoch: u32 = 0,
-    tail: Place = .{ .pos = 0, .seq = 0 },
     /// The observer moved on during the step: it is taken again.
     again: bool = false,
     /// A journal block could not be read.
@@ -2161,20 +2299,15 @@ pub const NameReader = struct {
         self.again = false;
         self.failed = false;
         self.hold();
-        const reading = self.obs.reading;
         self.epoch = self.obs.epoch;
-        self.tail = self.obs.tail;
         self.version = self.obs.version;
-        const item = switch (reading) {
-            .names => self.obs.names.nextUnread(),
-            .off, .adrift, .in_place, .log => null,
-        };
+        const log = self.obs.logUnread();
+        const item = if (self.obs.namesRead()) self.obs.names.nextUnread() else null;
+        self.obs.step.count = 0;
+        self.obs.step.len = 0;
+        if (log) |at| self.obs.step.from = at.pos;
         self.letGo();
-        switch (reading) {
-            .off, .adrift, .in_place => return false,
-            .log => |l| self.readLog(l.at, l.upto),
-            .names => self.readItem(item orelse return false),
-        }
+        if (log) |at| self.readLog(at) else self.readItem(item orelse return false);
         return true;
     }
 
@@ -2217,17 +2350,27 @@ pub const NameReader = struct {
 
     fn readKept(self: *NameReader, b: u64) ext4.Error!void {
         self.hold();
-        if (!self.sure()) {
+        const s = &self.obs.step;
+        if (!self.sure() or s.count == s.blocks.len) {
             self.letGo();
             self.again = true;
             return error.Unreadable;
         }
-        switch (self.obs.newest(b)) {
-            .copy => |c| {
-                self.kept = c.*;
+        s.blocks[s.count] = b;
+        s.count += 1;
+        switch (self.obs.newest(b).at) {
+            .kept => |c| {
+                self.kept = c.data;
                 self.letGo();
             },
-            .disk => {
+            .log => |l| {
+                const at = self.obs.fsBlockOf(l.at.pos);
+                const escaped = l.at.escaped;
+                self.letGo();
+                try self.obs.reader.get(at, &self.kept);
+                if (escaped) std.mem.writeInt(u32, self.kept[0..4], jbd2.magic, .big);
+            },
+            .place => {
                 self.letGo();
                 if (b < self.ahead or b - self.ahead >= ahead_blocks) if (self.obs.reader.ahead) |ahead| {
                     ahead(self.obs.reader.ctx, b, ahead_blocks);
@@ -2235,48 +2378,45 @@ pub const NameReader = struct {
                 };
                 try self.obs.reader.get(b, &self.kept);
             },
-            .log => |l| {
-                self.letGo();
-                try self.obs.reader.get(l.block, &self.kept);
-                if (l.escaped) std.mem.writeInt(u32, self.kept[0..4], jbd2.magic, .big);
-            },
         }
     }
 
     // --- The log.
 
     /// Looks up the transaction at `at` in the log on the disk: where it put the blocks it gives.
-    fn readLog(self: *NameReader, at: Place, upto: ?u32) void {
-        var from = at;
-        // The transactions before the tail are written in place, and the log may be over them.
-        if (Observer.seqBefore(at.seq, self.tail.seq)) from = self.tail;
-        if (upto) |seq| {
-            if (!Observer.seqBefore(from.seq, seq)) return self.logDone(seq);
-        }
+    fn readLog(self: *NameReader, at: Place) void {
         const sup = self.obs.sup orelse return;
         var t: jbd2.Txn = .{};
         const src: jbd2.Source = .{ .ctx = self, .get = journalBlock };
-        switch (jbd2.parseTxn(&sup, src, from.pos, from.seq, self.tags, self.revokes, &t)) {
+        switch (jbd2.parseTxn(&sup, src, at.pos, at.seq, self.tags, self.revokes, &t)) {
             .done => {},
-            .missing, .not_here => {
-                // The end of the log a guest left, or one that lacks what was missed.
-                if (upto == null and !self.failed) self.logDone(from.seq) else self.logLacks(upto orelse from.seq +% 1);
-                return;
-            },
-            .bad => return self.logLacks(upto orelse from.seq +% 1),
+            .missing, .not_here => return self.logEnds(at, !self.failed),
+            .bad => return self.logEnds(at, false),
         }
         if (!self.takeTags(&t)) return;
-        if (!self.takeRevokes(&sup, src, &t)) return self.logLacks(upto orelse from.seq +% 1);
+        if (!self.takeRevokes(&sup, src, &t)) return self.logEnds(at, false);
         self.hold();
         defer self.letGo();
+        const obs = self.obs;
         if (!self.logHolds()) return;
-        self.obs.reading = .{ .log = .{ .at = .{ .pos = t.end, .seq = t.seq +% 1 }, .upto = upto } };
+        obs.starts[at.pos] = at.seq;
+        const next: Place = .{ .pos = t.end, .seq = at.seq +% 1 };
+        switch (obs.following) {
+            .found => |*f| f.at = next,
+            .again => |*a| a.* = next,
+            .missed => |*m| {
+                m.at = next;
+                if (next.seq == m.upto) obs.lookedUp(if (obs.short) .lost else .whole);
+            },
+            .off, .whole, .lost => {},
+        }
     }
 
-    /// Whether the log still is what the step reads: its tail where it was, so that nothing was
-    /// written over a transaction from there on, and the same changes still looked up in it.
+    /// Whether the log still is what the step reads: nobody wrote what it read of it, and its
+    /// superblock says what it said. The kernel writes over a transaction only once the superblock
+    /// says that it is done with it: a step that read a newer one in its place ends here.
     fn logHolds(self: *const NameReader) bool {
-        return self.obs.epoch == self.epoch and self.obs.tail.seq == self.tail.seq;
+        return self.obs.epoch == self.epoch;
     }
 
     /// Notes where the log holds each block. False when the log moved on.
@@ -2288,18 +2428,8 @@ pub const NameReader = struct {
             left = left[some.len..];
             self.hold();
             defer self.letGo();
-            for (some) |tag| {
-                if (!self.logHolds()) return false;
-                if (!obs.geo.within(tag.fs_block, 1)) continue;
-                // The names need no block of the filesystem's own but the inodes: the others are
-                // noted for what is written in place of them, while there is room.
-                const needed = !obs.isStatic(tag.fs_block) or obs.firstInodeOf(tag.fs_block) != null;
-                if (obs.loggedOf(tag.fs_block)) |l| {
-                    if (!Observer.seqBefore(l.seq, t.seq)) continue;
-                }
-                const l: Logged = .of(tag, t.seq, false);
-                if (needed) _ = obs.note(tag.fs_block, l) else _ = obs.logged.put(std.math.cast(u32, tag.fs_block) orelse continue, l);
-            }
+            if (!self.logHolds()) return false;
+            for (some) |tag| obs.lookedAt(tag.fs_block, t.seq, .of(tag, t.seq));
         }
         return true;
     }
@@ -2307,7 +2437,6 @@ pub const NameReader = struct {
     /// A block the transaction revokes was freed: no copy of it from before is its bytes. False
     /// when they cannot be read.
     fn takeRevokes(self: *NameReader, sup: *const jbd2.Super, src: jbd2.Source, t: *const jbd2.Txn) bool {
-        const obs = self.obs;
         var revokes = t.revokes(sup, src);
         var some: [chunk]u64 = undefined;
         while (true) {
@@ -2317,35 +2446,46 @@ pub const NameReader = struct {
             if (n == 0) return true;
             self.hold();
             defer self.letGo();
-            for (some[0..n]) |b| {
-                if (!self.logHolds()) return true;
-                if (obs.loggedOf(b)) |l| {
-                    if (Observer.seqBefore(t.seq, l.seq)) continue;
-                } else if (obs.shadow_at.get(b) == null) continue;
-                _ = obs.note(b, .{ .at = .{ .pos = Logged.freed }, .seq = t.seq });
-            }
+            if (!self.logHolds()) return true;
+            for (some[0..n]) |b| self.obs.lookedAt(b, t.seq, .{ .at = .{ .pos = Logged.placed }, .seq = t.seq });
         }
     }
 
-    /// The log was looked up to transaction `seq`: the disk's names are read next.
-    fn logDone(self: *NameReader, seq: u32) void {
+    /// No whole transaction is at `at`: the log ends there, when it can be `read`.
+    fn logEnds(self: *NameReader, at: Place, read: bool) void {
         self.hold();
         defer self.letGo();
+        const obs = self.obs;
         if (!self.logHolds()) return;
-        self.obs.read(.names);
-        if (self.obs.fresh) self.obs.read_to = seq;
-    }
-
-    /// The log does not give each transaction before `seq`.
-    fn logLacks(self: *NameReader, seq: u32) void {
-        self.hold();
-        defer self.letGo();
-        if (self.logHolds()) self.obs.read(.{ .in_place = seq });
+        switch (obs.following) {
+            .found => |*f| {
+                f.how = if (read and !obs.short) .whole else .broken;
+                obs.version +%= 1;
+            },
+            .again => {
+                const sup = obs.sup orelse return;
+                // Commits that landed after `at` are of transactions the log does not give.
+                const len = obs.lookedLen(&sup);
+                const all = read and !obs.short and (!obs.head_known or len >= obs.kept_len);
+                obs.next = if (all) at else obs.head;
+                if (all) {
+                    obs.head = at;
+                    obs.kept_len = len;
+                } else obs.seen_from = obs.head.seq;
+                obs.lookedUp(if (all) .whole else .lost);
+            },
+            .missed => obs.lookedUp(.lost),
+            .off, .whole, .lost => {},
+        }
     }
 
     fn journalBlock(ctx: *anyopaque, pos: u32) ?*const Block {
         const self: *NameReader = @ptrCast(@alignCast(ctx));
-        self.obs.reader.get(self.obs.fsBlockOf(pos), &self.data) catch {
+        const obs = self.obs;
+        self.hold();
+        if (obs.sup) |*sup| obs.step.len = @max(obs.step.len, Observer.dist(sup, obs.step.from, pos) + 1);
+        self.letGo();
+        obs.reader.get(obs.fsBlockOf(pos), &self.data) catch {
             self.failed = true;
             return null;
         };
@@ -2403,12 +2543,21 @@ pub const Recorder = struct {
 
 const MemReader = image.MemReader;
 
+/// Block `b` of `disk` lands on the disk the observer reads, `seen`, and it is told.
+fn land(obs: *Observer, seen: []u8, disk: []const u8, b: u64) void {
+    const at: usize = @intCast(b * block_size);
+    @memcpy(seen[at..][0..block_size], disk[at..][0..block_size]);
+    obs.written(b, seen[at..][0..block_size]);
+}
+
 test "a file made, written and renamed is said as facts of its transaction" {
     const gpa = testing.allocator;
     const disk = try gpa.alloc(u8, 64 * block_size);
     defer gpa.free(disk);
     try image.format(disk, true);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
@@ -2427,7 +2576,7 @@ test "a file made, written and renamed is said as facts of its transaction" {
     defer touched.deinit(gpa);
     var j: image.Journal = .{};
     try j.commit(logical, disk, &.{ image.inodeBlock(11), image.root_block, image.bbitmap_block, image.ibitmap_block }, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     const made = rec.find(.create).?;
     try testing.expectEqual(@as(u64, 11), made.file.?.ino);
     try testing.expectEqual(@as(u32, 5), made.file.?.gen);
@@ -2445,8 +2594,8 @@ test "a file made, written and renamed is said as facts of its transaction" {
 
     // The checkpoint writes the committed blocks in place: no gap.
     touched.clearRetainingCapacity();
-    try j.checkpoint(logical, disk, &.{ image.inodeBlock(11), image.root_block }, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    try j.checkpoint(logical, disk, &.{ image.inodeBlock(11), image.root_block, image.bbitmap_block, image.ibitmap_block }, &touched, gpa);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     try testing.expectEqual(@as(usize, 0), rec.gaps());
 
     // A metadata block written in place with bytes no commit holds is a gap.
@@ -2461,7 +2610,7 @@ test "a file made, written and renamed is said as facts of its transaction" {
     try image.addEntry(logical, image.root_block, 11, "plan.txt", 1);
     touched.clearRetainingCapacity();
     try j.commit(logical, disk, &.{image.root_block}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     const r = rec.find(.rename).?;
     try testing.expectEqualStrings("plan.txt", r.entry.?.name.slice());
     try testing.expectEqualStrings("notes.txt", r.old.?.name.slice());
@@ -2469,7 +2618,7 @@ test "a file made, written and renamed is said as facts of its transaction" {
     // A journal block of the transaction already applied, written again: a gap.
     rec.events.clearRetainingCapacity();
     const pos = touched.items[touched.items.len - 1];
-    obs.written(pos, disk[pos * block_size ..][0..block_size]);
+    land(&obs, seen, disk, pos);
     try testing.expectEqual(@as(usize, 1), rec.gaps());
 }
 
@@ -2478,7 +2627,9 @@ test "a torn transaction is a gap, and the log is followed again" {
     const disk = try gpa.alloc(u8, 64 * block_size);
     defer gpa.free(disk);
     try image.format(disk, true);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
@@ -2492,19 +2643,22 @@ test "a torn transaction is a gap, and the log is followed again" {
     try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
     // The data block is torn.
     disk[(image.journal_block + 2) * block_size + 9] ^= 0xFF;
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     try testing.expectEqual(@as(usize, 1), rec.gaps());
     image.setBlockUsed(logical, 41, true);
     touched.clearRetainingCapacity();
     try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     try testing.expectEqual(@as(usize, 2), rec.gaps());
     try testing.expect(rec.find(.unowned) != null);
 }
 
 /// A formatted disk the observer follows live, the guest's view of it, and what was written.
 const Rig = struct {
+    /// The disk as the guest writes it, and as it is once each write landed: what the observer
+    /// reads.
     disk: []u8,
+    seen: []u8,
     logical: []u8,
     mr: MemReader,
     rec: Recorder,
@@ -2536,10 +2690,11 @@ const Rig = struct {
     fn init(blocks: usize, csum: bool) !*Rig {
         const gpa = testing.allocator;
         const r = try gpa.create(Rig);
-        r.* = .{ .disk = try gpa.alloc(u8, blocks * block_size), .logical = undefined, .mr = undefined, .rec = .{ .gpa = gpa } };
+        r.* = .{ .disk = try gpa.alloc(u8, blocks * block_size), .seen = undefined, .logical = undefined, .mr = undefined, .rec = .{ .gpa = gpa } };
         try image.format(r.disk, csum);
         r.logical = try gpa.dupe(u8, r.disk);
-        r.mr = .{ .img = r.disk };
+        r.seen = try gpa.dupe(u8, r.disk);
+        r.mr = .{ .img = r.seen };
         return r;
     }
 
@@ -2551,6 +2706,7 @@ const Rig = struct {
     fn deinit(r: *Rig) void {
         const gpa = testing.allocator;
         gpa.free(r.disk);
+        gpa.free(r.seen);
         gpa.free(r.logical);
         r.rec.events.deinit(gpa);
         r.touched.deinit(gpa);
@@ -2560,14 +2716,28 @@ const Rig = struct {
     }
 
     fn observer(r: *Rig, limits: Limits) !Observer {
+        @memcpy(r.seen, r.disk);
         return Observer.init(testing.allocator, r.mr.reader(), .{ .ctx = r, .emit = emit }, 7, limits);
+    }
+
+    /// Block `b` lands on the disk as the guest wrote it, and the observer is told.
+    fn land(r: *Rig, obs: *Observer, b: u64) void {
+        const at: usize = @intCast(b * block_size);
+        @memcpy(r.seen[at..][0..block_size], r.disk[at..][0..block_size]);
+        obs.written(b, r.seen[at..][0..block_size]);
+    }
+
+    /// The guest writes `data` in place at block `b`.
+    fn write(r: *Rig, obs: *Observer, b: u64, data: *const Block) void {
+        @memcpy(r.disk[@intCast(b * block_size)..][0..block_size], data);
+        r.land(obs, b);
     }
 
     /// Feeds every block touched since the last feed, but those in `skip`.
     fn feed(r: *Rig, obs: *Observer, skip: []const u64) void {
         for (r.touched.items) |b| {
             if (std.mem.indexOfScalar(u64, skip, b) != null) continue;
-            obs.written(b, r.disk[@intCast(b * block_size)..][0..block_size]);
+            r.land(obs, b);
         }
         r.touched.clearRetainingCapacity();
     }
@@ -2626,7 +2796,7 @@ test "a journal shorter than its inode is followed within its length" {
     defer obs.deinit();
     // A block of the inode past the journal's length is a block like any other.
     var junk: Block = @splat(0x5A);
-    obs.written(image.journal_block + 10, &junk);
+    r.write(&obs, image.journal_block + 10, &junk);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
     try r.makeFile(11, "a", 30);
     var j: image.Journal = .{};
@@ -2641,10 +2811,10 @@ test "a clean mount's first transaction, one past the superblock's sequence, is 
     var obs = try r.observer(.{});
     defer obs.deinit();
     try r.makeFile(11, "a", 30);
-    // Linux starts a clean journal at s_sequence + 1; the superblock's rewrite is not seen.
+    // Linux starts a clean journal at s_sequence + 1, and says so before its first transaction.
     var j: image.Journal = .{ .seq = 2 };
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
-    r.feed(&obs, &.{image.journal_block});
+    r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
@@ -2742,10 +2912,10 @@ test "a transaction that revokes more blocks than the cache holds is followed" {
     // The blocks freed hold a file's data next: written in place, that is no metadata astray, as
     // it is for the block not revoked.
     var data: Block = @splat(0x61);
-    obs.written(45, &data);
-    obs.written(46, &data);
+    r.write(&obs, 45, &data);
+    r.write(&obs, 46, &data);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
-    obs.written(kept, &data);
+    r.write(&obs, kept, &data);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
 }
 
@@ -2776,7 +2946,7 @@ test "an extent tree is read from the transaction that writes it, and every exte
     try testing.expectEqual(runs.len, said);
     // A data block of the sixth extent is the file's.
     var d: Block = @splat(1);
-    obs.written(61, &d);
+    r.write(&obs, 61, &d);
     const w = r.rec.find(.write).?;
     try testing.expectEqual(@as(u64, 11), w.file.?.ino);
 }
@@ -2830,7 +3000,7 @@ test "a file forgotten for room is a gap, and the newest file's writes are its o
     try testing.expect(r.rec.gaps() >= 1);
     r.rec.events.clearRetainingCapacity();
     var d: Block = @splat(1);
-    obs.written(32, &d);
+    r.write(&obs, 32, &d);
     try testing.expectEqual(@as(u64, 13), r.rec.find(.write).?.file.?.ino);
 }
 
@@ -2906,6 +3076,7 @@ test "a path past 4096 bytes starts again at the inode it cannot name, and a loo
     defer r.deinit();
     var obs = try r.observer(.{ .names = .{ .names = 256, .bytes = 1 << 16, .dirs = 128, .blocks = 128 } });
     defer obs.deinit();
+    obs.names.inodes = 400;
     const Entry = names_test.Entry;
     var buf: [path_max]u8 = undefined;
     // 50 directories of 100-byte names, each in the one before: 5050 bytes from the root.
@@ -2996,16 +3167,19 @@ test "a file that is made is told as made before what it holds" {
     var j: image.Journal = .{};
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    var made: ?usize = null;
-    var held: ?usize = null;
-    for (r.rec.events.items, 0..) |e, i| switch (e) {
+    var made = false;
+    var held: usize = 0;
+    for (r.rec.events.items) |e| switch (e) {
         .fact => |f| {
-            if (f.fact.what.blocks) held = i;
-            if (f.fact.entry != null) made = i;
+            if (f.fact.entry != null) made = true;
+            if (!f.fact.what.blocks) continue;
+            // Each fact of what it holds comes after its making.
+            try testing.expect(made);
+            held += 1;
         },
         .gap, .commit => {},
     };
-    try testing.expect(made.? < held.?);
+    try testing.expectEqual(@as(usize, 1), held);
 }
 
 test "a file only read is told as a block of the filesystem, and as no change" {
@@ -3065,13 +3239,13 @@ test "after a transaction missed, no block is told as a file's until its inode i
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.transaction));
     var data: Block = @splat(1);
-    obs.written(30, &data);
+    r.write(&obs, 30, &data);
     try testing.expectEqual(@as(usize, 0), r.facts(.write));
     // Seen again, a file's writes are its own.
     try r.makeFile(12, "b", 30);
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    obs.written(30, &data);
+    r.write(&obs, 30, &data);
     try testing.expectEqual(@as(u64, 12), r.rec.find(.write).?.file.?.ino);
 }
 
@@ -3087,7 +3261,7 @@ test "a block of a directory the disk came with, written outside the journal, is
     // /d/a is renamed on the disk by who writes it past the journal.
     const at = std.mem.indexOfScalar(u8, r.disk[40 * block_size ..][0..block_size], 'a').?;
     r.disk[40 * block_size + at] = 'z';
-    obs.written(40, r.disk[40 * block_size ..][0..block_size]);
+    r.land(&obs, 40);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
     try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
 }
@@ -3112,7 +3286,7 @@ test "the log is followed again from the revokes a transaction starts with" {
         r.feed(&obs, &.{});
         try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
         const data: Block = @splat(1);
-        obs.written(45, &data);
+        r.write(&obs, 45, &data);
         try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
         try testing.expectEqual(@as(usize, 6), obs.jfree.items.len);
     }
@@ -3128,7 +3302,7 @@ test "a write in place says the size and the mode of the file it is of" {
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     var data: Block = @splat(1);
-    obs.written(30, &data);
+    r.write(&obs, 30, &data);
     const w = r.rec.find(.write).?;
     try testing.expectEqual(@as(u64, 10), w.size);
     try testing.expectEqual(@as(u32, 0x81A4), w.mode);
@@ -3294,7 +3468,7 @@ test "what the kernel writes in place from the log it found is no gap, and no wr
     try testing.expectEqual(@as(usize, 0), r.facts(.unowned));
     // Bytes the log does not hold are still one.
     r.disk[image.ibitmap_block * block_size + 9] ^= 1;
-    obs.written(image.ibitmap_block, r.disk[image.ibitmap_block * block_size ..][0..block_size]);
+    r.land(&obs, image.ibitmap_block);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
 }
 
@@ -3313,28 +3487,485 @@ test "a block with no room for its copy is written in place with what the log ho
     try testing.expectEqual(@as(usize, 0), r.gapsOf(.metadata_outside_journal));
 }
 
+/// Root in the guest writes `data` over position `pos` of the small disk's journal.
+fn overLog(r: *Rig, obs: *Observer, pos: u32, data: *const Block) void {
+    r.write(obs, image.journal_block + pos, data);
+}
+
+test "a copy in the journal written over, then its block in place: each is said" {
+    for ([_]bool{ false, true }) |over| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{ .shadows = 1 });
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try r.makeFile(11, "a", 30);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.bbitmap_block, image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.rec.events.clearRetainingCapacity();
+        // The root's block with "a" given to inode 12. Its copy is at position 4.
+        var forged = r.logical[image.root_block * block_size ..][0..block_size].*;
+        const at = std.mem.indexOfScalar(u8, forged[24..], 'a').? + 24;
+        std.mem.writeInt(u32, forged[at - 8 ..][0..4], 12, .little);
+        if (over) {
+            overLog(r, &obs, 4, &forged);
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+        }
+        r.write(&obs, image.root_block, &forged);
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    }
+}
+
+test "what the log of a transaction missed is made to hold is said, and so is its block in place" {
+    for ([_]bool{ false, true }) |over| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        // One block of the next transaction reaches the observer torn, and is written again whole.
+        r.logical[40 * block_size] = 'O';
+        const data_at = image.journal_block + j.head + 1;
+        try j.commit(r.logical, r.disk, &.{ 40, image.root_block }, &r.touched, testing.allocator);
+        const whole = r.disk[data_at * block_size ..][0..block_size].*;
+        r.disk[data_at * block_size + 9] ^= 0xFF;
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(.transaction));
+        r.rec.events.clearRetainingCapacity();
+        r.write(&obs, data_at, &whole);
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+        try r.readNames(&obs);
+        try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try r.readNames(&obs);
+        r.rec.events.clearRetainingCapacity();
+        const forged: Block = @splat('Z');
+        if (over) r.write(&obs, data_at, &forged);
+        try testing.expectEqual(@as(usize, @intFromBool(over)), r.rec.gaps());
+        const before = r.rec.events.items.len;
+        r.write(&obs, 40, &forged);
+        try testing.expect(r.rec.events.items.len > before);
+    }
+}
+
+test "a copy in the journal written over hides no change of its block" {
+    for ([_]bool{ false, true }) |over| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{ .shadows = 1 });
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try r.makeFile(11, "a", 30);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.bbitmap_block, image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.rec.events.clearRetainingCapacity();
+        // chmod u+s a: root writes the inode's block as it will be over its copy, at position 3.
+        const ino_at = image.inodeBlock(11) * block_size + 10 * image.inode_size;
+        std.mem.writeInt(u16, r.logical[ino_at..][0..2], 0x89A4, .little);
+        if (over) overLog(r, &obs, 3, r.logical[image.inodeBlock(11) * block_size ..][0..block_size]);
+        try testing.expectEqual(@as(usize, @intFromBool(over)), r.rec.gaps());
+        try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        if (over) try testing.expectEqual(@as(usize, 2), r.rec.gaps()) else try testing.expectEqual(@as(usize, 1), r.facts(.change));
+    }
+}
+
+test "a journal superblock that moves the tail past what was not written in place is a gap" {
+    for ([_]bool{ false, true }) |forge| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{ .shadows = 1 });
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try r.makeFile(11, "a", 30);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.bbitmap_block, image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.rec.events.clearRetainingCapacity();
+        if (forge) {
+            var js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+            std.mem.writeInt(u32, js[0x18..0x1C], j.seq, .big);
+            std.mem.writeInt(u32, js[0x1C..0x20], j.head, .big);
+            r.write(&obs, image.journal_block, &js);
+            j.start = j.head;
+        }
+        try testing.expectEqual(@as(usize, @intFromBool(forge)), r.gapsOf(.journal));
+        removeFile(r, 11, image.root_block, "a");
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        if (!forge) try testing.expectEqual(@as(usize, 1), r.facts(.unlink));
+    }
+}
+
+test "a journal superblock that goes back is a gap, and the names come back" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    std.mem.writeInt(u32, r.disk[image.journal_block * block_size + 0x18 ..][0..4], 5, .big);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{ .seq = 5 };
+    const size_at = image.inodeBlock(11) * block_size + 10 * image.inode_size + 4;
+    r.logical[size_at] ^= 1;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    const true_js = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    var js = true_js;
+    std.mem.writeInt(u32, js[0x18..0x1C], 4, .big);
+    r.write(&obs, image.journal_block, &js);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
+    // The kernel's own next superblock, and its next commit.
+    r.write(&obs, image.journal_block, &true_js);
+    try r.readNames(&obs);
+    r.rec.events.clearRetainingCapacity();
+    r.logical[size_at] ^= 1;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.change));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
+}
+
+test "a name given to another file as its directory grows is told, or is a gap when not all are known" {
+    for ([_]bool{ true, false }) |known| for ([_]bool{ false, true }) |second| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        try image.makeFile(r.disk, 13, 41, image.root_block, "c", "two");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        if (known) try r.readNames(&obs);
+        // "a" is given to inode 13, or a second name is, in a transaction root wrote: neither inode
+        // changes, and the root is said to have one more block.
+        const root = r.logical[image.root_block * block_size ..][0..block_size];
+        if (second) try image.addEntry(r.logical, image.root_block, 13, "evil", 1) else std.mem.writeInt(u32, root[24..28], 13, .little);
+        r.logical[45 * block_size ..][0..block_size].* = names_test.block(&.{});
+        image.writeInodeExtents(r.logical, image.root_ino, 0x41ED, 2 * block_size, 2, &.{ .{ image.root_block, 1 }, .{ 45, 1 } }, 1);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ 45, image.root_block, image.inodeBlock(2) }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        // The transaction gives every block of the root: a name that is in none went, known before
+        // or not.
+        const went = if (second) "" else "unlink /a gen 1\n";
+        const came = if (!known) "" else if (second) "link /evil gen 1\n" else "link /a gen 1\n";
+        const want = try std.mem.concat(testing.allocator, u8, &.{ went, came });
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, try told(r, &obs, &out));
+        if (known) try testing.expectEqual(@as(usize, 0), r.rec.gaps()) else try testing.expect(r.gapsOf(.table_full) > 0);
+    };
+}
+
+/// A disk where directory 12, `/d`, has five blocks from 50 on, listed in block 42, and holds file
+/// 13 as `a` in the first. The guest gives it a sixth block, 55.
+fn leafRig() !*Rig {
+    const r = try Rig.init(1000, true);
+    errdefer r.deinit();
+    try image.placeJournal(r.disk, true, 64, 850, 850);
+    try image.makeDir(r.disk, 12, 50, image.root_ino, image.root_block, "d");
+    try image.makeFile(r.disk, 13, 61, 50, "a", "one");
+    for (51..55) |b| r.disk[b * block_size ..][0..block_size].* = names_test.block(&.{});
+    leafOf(r.disk, 5);
+    r.sync();
+    return r;
+}
+
+fn leafOf(img: []u8, count: u16) void {
+    var runs: [6]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = 50 + i, .len = 1 };
+    image.writeInodeTree(img, 12, 0x41ED, @as(u64, count) * block_size, 2, 42, runs[0..count], 1);
+}
+
+test "a directory listed in a block that has no copy, and is not in place, has every file told" {
+    const r = try leafRig();
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{ .base = 64 };
+    // One commit of more blocks than there is room to copy, the list of the directory's blocks last.
+    leafOf(r.logical, 6);
+    r.logical[55 * block_size ..][0..block_size].* = names_test.block(&.{});
+    var many: [703]u64 = undefined;
+    for (many[0..700], 0..) |*b, i| b.* = 200 + i;
+    many[700..].* = .{ image.inodeBlock(12), 55, 42 };
+    // Blocks past the journal's own.
+    for (many[0..700]) |*b| b.* = if (b.* < 914) 930 + b.* % 60 else b.*;
+    var set: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+    defer set.deinit(testing.allocator);
+    for (many) |b| try set.put(testing.allocator, b, {});
+    try j.commit(r.logical, r.disk, set.keys(), &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The next makes a file in the block it took.
+    try image.makeFile(r.logical, 15, 62, 55, "c", "x");
+    r.logical[image.inodeBlock(12) * block_size + 11 * image.inode_size + 16] ^= 9;
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), 55 }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    try testing.expectEqual(@as(usize, 1), r.facts(.create));
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/d/c", obs.path(15, &buf));
+}
+
+test "a directory whose list of blocks changed in a transaction missed is read again, and known whole then" {
+    const r = try leafRig();
+    defer r.deinit();
+    var obs = try r.observer(.{ .journal_blocks = 8, .shadows = 2 });
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{ .base = 64 };
+    // The directory takes a block, with a file in it, in a transaction of more than is kept.
+    leafOf(r.logical, 6);
+    r.logical[55 * block_size ..][0..block_size].* = names_test.block(&.{});
+    try image.makeFile(r.logical, 14, 62, 55, "b", "x");
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), 55, 42, 950, 951, 952, 953, 954 }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.table_full));
+    // The next is followed, and makes another there.
+    try image.makeFile(r.logical, 15, 63, 55, "c", "x");
+    r.logical[image.inodeBlock(12) * block_size + 11 * image.inode_size + 16] ^= 9;
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), 55 }, &r.touched, testing.allocator);
+    r.rec.events.clearRetainingCapacity();
+    r.feed(&obs, &.{});
+    // What it is compared with may be older: a gap names each block that was.
+    try testing.expect(r.gapsOf(.resync) > 0);
+    try testing.expect(!obs.names.whole(12));
+    try r.readNames(&obs);
+    try testing.expect(!obs.namesWait());
+    var buf: [path_max]u8 = undefined;
+    for ([_]u32{ 13, 14, 15 }, [_][]const u8{ "/d/a", "/d/b", "/d/c" }) |ino, path| try testing.expectEqualStrings(path, obs.path(ino, &buf));
+    try testing.expect(obs.names.whole(12));
+}
+
+test "an entry past the disk's count of inodes is no name, and takes no room" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    r.disk[image.root_block * block_size ..][0..block_size].* = names_test.block(&.{ .{ .ino = 70_000, .name = "x" }, .{ .ino = 11, .name = "a", .file_type = 1 } });
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try testing.expect(!obs.names.isDir(70_000));
+    try testing.expect(obs.names.of(70_000) == null);
+    try testing.expect(obs.names.of(11) != null);
+}
+
+test "a table of blocks known by the log that is full is gone through once until the tail moves" {
+    const r = try Rig.init(1000, true);
+    defer r.deinit();
+    try image.placeJournal(r.disk, true, 64, 200, 200);
+    r.sync();
+    var obs = try r.observer(.{ .shadows = 1, .logged = 8 });
+    defer obs.deinit();
+    var j: image.Journal = .{ .base = 64 };
+    var blocks: [40]u64 = undefined;
+    for (&blocks, 0..) |*b, i| b.* = 300 + i;
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // One copy, eight in the log, and a gap for each of the others: nothing was let go of twice.
+    try testing.expectEqual(@as(usize, 31), r.gapsOf(.table_full));
+    try testing.expect(obs.swept);
+    try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expect(!obs.swept);
+}
+
+test "the block that lists a file's, written outside the journal, is a gap, and no block is the file's then" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    const runs = [_]image.Run{ .{ .start = 50, .len = 1 }, .{ .start = 52, .len = 1 }, .{ .start = 54, .len = 2 }, .{ .start = 57, .len = 1 }, .{ .start = 59, .len = 1 } };
+    image.writeInodeTree(r.logical, 11, 0x81A4, 6 * block_size, 1, 40, &runs, 3);
+    try image.addEntry(r.logical, image.root_block, 11, "big", 1);
+    var j: image.Journal = .{};
+    const blocks = [_]u64{ image.inodeBlock(11), 40, image.root_block };
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try j.checkpoint(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    const data: Block = @splat(1);
+    r.write(&obs, 59, &data);
+    try testing.expectEqual(@as(usize, 1), r.facts(.write));
+    // Root writes a list of its own there: which blocks are the file's is not known any more.
+    r.disk[40 * block_size + 12 + 8] ^= 1;
+    r.land(&obs, 40);
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
+    r.write(&obs, 59, &data);
+    try testing.expectEqual(@as(usize, 1), r.facts(.write));
+}
+
+test "a kernel's write over what root wrote in a block's place is said" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // A transaction is torn: the log is worth nothing from it on. The next gives block 45.
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.disk[(image.journal_block + j.head - 2) * block_size + 9] ^= 0xFF;
+    r.feed(&obs, &.{});
+    r.logical[45 * block_size] = 1;
+    try j.commit(r.logical, r.disk, &.{45}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    const forged: Block = @splat('Z');
+    r.write(&obs, 45, &forged);
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    // The kernel writes its own bytes there: the disk changes back.
+    r.write(&obs, 45, r.logical[45 * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 2), r.rec.gaps());
+    r.write(&obs, 45, r.logical[45 * block_size ..][0..block_size]);
+    try testing.expectEqual(@as(usize, 3), r.rec.events.items.len);
+}
+
+test "a copy older than a transaction missed accounts for no write in place" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .journal_blocks = 5 });
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    r.logical[45 * block_size] = 1;
+    try j.commit(r.logical, r.disk, &.{45}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    const old = r.logical[45 * block_size ..][0..block_size].*;
+    // A transaction of more than is kept gives it other bytes; root then writes the old ones.
+    r.logical[45 * block_size] = 2;
+    try j.commit(r.logical, r.disk, &.{ 45, 46, 47, 48 }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+    r.write(&obs, 45, &old);
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
+test "after a transaction missed no name is taken from the next" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.disk[(image.journal_block + j.head - 2) * block_size + 9] ^= 0xFF;
+    r.feed(&obs, &.{});
+    // The log is worth nothing from the torn one on: root's next names nothing on the disk.
+    try r.makeFile(11, "evil", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expect(obs.names.of(11) == null);
+}
+
+/// A disk that calls back once a block was read, before the names' reader has it.
+const Racing = struct {
+    r: *Rig,
+    obs: *Observer = undefined,
+    at: u64,
+    then: *const fn (*Racing) void,
+    done: bool = false,
+
+    fn read(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
+        const x: *Racing = @ptrCast(@alignCast(ctx));
+        try x.r.mr.reader().get(b, out);
+        if (b != x.at or x.done) return;
+        x.done = true;
+        x.then(x);
+    }
+};
+
+test "a block written as the names' reader reads it is read again" {
+    const r = try leafRig();
+    defer r.deinit();
+    // While the list of the directory's blocks is read, root writes another in its place.
+    const swap = struct {
+        fn swap(x: *Racing) void {
+            x.r.write(x.obs, 42, x.r.logical[42 * block_size ..][0..block_size]);
+        }
+    }.swap;
+    r.disk[55 * block_size ..][0..block_size].* = names_test.block(&.{.{ .ino = 14, .name = "late", .file_type = 1 }});
+    leafOf(r.disk, 6);
+    const full = r.disk[42 * block_size ..][0..block_size].*;
+    var short = full;
+    std.mem.writeInt(u16, short[2..4], 5, .little);
+    r.disk[42 * block_size ..][0..block_size].* = short;
+    r.sync();
+    r.logical[42 * block_size ..][0..block_size].* = full;
+    var x: Racing = .{ .r = r, .at = 42, .then = swap };
+    @memcpy(r.seen, r.disk);
+    var obs = try Observer.init(testing.allocator, .{ .ctx = &x, .read = Racing.read }, .{ .ctx = r, .emit = Rig.emit }, 7, .{});
+    defer obs.deinit();
+    x.obs = &obs;
+    try r.readNames(&obs);
+    try testing.expect(x.done);
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/d/late", obs.path(14, &buf));
+}
+
+test "a block of the log written as the names' reader reads it is not what the log holds" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    // As the copy at position 8 is read, the kernel writes its own next transaction over it.
+    const over = struct {
+        fn over(y: *Racing) void {
+            y.r.write(y.obs, image.journal_block + 8, &@as(Block, @splat(7)));
+        }
+    }.over;
+    var x: Racing = .{ .r = r, .at = image.journal_block + 8, .then = over };
+    var obs = try Observer.init(testing.allocator, .{ .ctx = &x, .read = Racing.read }, .{ .ctx = r, .emit = Rig.emit }, 7, .{});
+    defer obs.deinit();
+    x.obs = &obs;
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // Root writes transaction 3, which gives block 45, where it will follow the kernel's second.
+    r.logical[45 * block_size] = 1;
+    var planted: image.Journal = .{ .seq = 3, .head = 7, .start = 1 };
+    try planted.commit(r.logical, r.disk, &.{45}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try r.readNames(&obs);
+    try testing.expect(x.done);
+    r.rec.events.clearRetainingCapacity();
+    // The bytes written over it are not block 45's: in its place, they are a write of it.
+    r.write(&obs, 45, &@as(Block, @splat(7)));
+    try testing.expectEqual(@as(usize, 1), r.rec.events.items.len);
+}
+
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {
     const r = try Rig.init(64, true);
     defer r.deinit();
     var obs = try r.observer(.{ .owners = 3 });
     defer obs.deinit();
     const k = &obs.owners;
-    try testing.expect(k.add(&obs, 1, 20, 1, &.{ .{ .lblk = 0, .pblk = 100, .len = 10 }, .{ .lblk = 10, .pblk = 200, .len = 5 } }));
+    try testing.expect(k.add(&obs, 1, 20, 1, &.{ .{ .lblk = 0, .pblk = 100, .len = 10 }, .{ .lblk = 10, .pblk = 200, .len = 5 } }, &.{}));
     try testing.expectEqual(@as(u32, 20), k.lookup(204).?.ino);
     try testing.expect(k.lookup(205) == null);
     // File 21 takes 105..110 from file 20, which keeps 200..205.
-    try testing.expect(k.add(&obs, 1, 21, 1, &.{.{ .lblk = 0, .pblk = 105, .len = 5 }}));
+    try testing.expect(k.add(&obs, 1, 21, 1, &.{.{ .lblk = 0, .pblk = 105, .len = 5 }}, &.{}));
     try testing.expectEqual(@as(u32, 21), k.lookup(107).?.ino);
     try testing.expect(k.lookup(100) == null);
     try testing.expectEqual(@as(u32, 20), k.lookup(200).?.ino);
     // File 20 was used last: file 21 is the one forgotten for 22's two runs, and said.
     const gaps = r.rec.gaps();
-    try testing.expect(k.add(&obs, 1, 22, 1, &.{ .{ .lblk = 0, .pblk = 300, .len = 1 }, .{ .lblk = 1, .pblk = 400, .len = 1 } }));
+    try testing.expect(k.add(&obs, 1, 22, 1, &.{ .{ .lblk = 0, .pblk = 300, .len = 1 }, .{ .lblk = 1, .pblk = 400, .len = 1 } }, &.{}));
     try testing.expectEqual(gaps + 1, r.rec.gaps());
     try testing.expect(k.lookup(107) == null);
     try testing.expectEqual(@as(u32, 20), k.lookup(204).?.ino);
     // More runs than the table holds is refused, and nothing leaks.
-    try testing.expect(!k.add(&obs, 1, 23, 1, &.{ .{ .lblk = 0, .pblk = 1, .len = 1 }, .{ .lblk = 1, .pblk = 3, .len = 1 }, .{ .lblk = 2, .pblk = 5, .len = 1 }, .{ .lblk = 3, .pblk = 7, .len = 1 } }));
+    try testing.expect(!k.add(&obs, 1, 23, 1, &.{ .{ .lblk = 0, .pblk = 1, .len = 1 }, .{ .lblk = 1, .pblk = 3, .len = 1 }, .{ .lblk = 2, .pblk = 5, .len = 1 }, .{ .lblk = 3, .pblk = 7, .len = 1 } }, &.{}));
     k.forget(20);
     k.forget(22);
     try testing.expectEqual(@as(usize, 3), k.run_free.items.len);
@@ -3345,6 +3976,7 @@ test "known runs never overlap, a newer claim takes the blocks, and the oldest f
 test {
     _ = @import("observer_fuzz_test.zig");
     _ = @import("names_guest_test.zig");
+    _ = @import("journal_root_test.zig");
 }
 
 test "an in-place write that differs from the committed copy is a gap, and the copy stays" {
@@ -3360,7 +3992,7 @@ test "an in-place write that differs from the committed copy is a gap, and the c
     var forged = r.logical[image.root_block * block_size ..][0..block_size].*;
     try image.addEntry(&forged, 0, 12, "forged", 1);
     @memcpy(r.disk[image.root_block * block_size ..][0..block_size], &forged);
-    obs.written(image.root_block, &forged);
+    r.write(&obs, image.root_block, &forged);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
     // The next commit is read against the committed copy: one name made, none removed.
     r.rec.events.clearRetainingCapacity();
@@ -3382,16 +4014,14 @@ test "a journal superblock written while a transaction is in flight keeps its bl
     r.feed(&obs, &.{});
     try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    // The next transaction's blocks land, then the superblock says the log is empty, then the
-    // commit block lands.
+    // The next transaction's blocks land, then the superblock again, as the kernel writes it while
+    // a commit is on its way, then the commit block.
     try r.makeFile(12, "b", 31);
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
     const commit_block = r.touched.items[r.touched.items.len - 1];
-    r.feed(&obs, &.{ commit_block, image.journal_block });
-    var jsb = r.disk[image.journal_block * block_size ..][0..block_size].*;
-    std.mem.writeInt(u32, jsb[0x1C..0x20], 0, .big);
-    obs.written(image.journal_block, &jsb);
-    obs.written(commit_block, r.disk[commit_block * block_size ..][0..block_size]);
+    r.feed(&obs, &.{commit_block});
+    r.land(&obs, image.journal_block);
+    r.land(&obs, commit_block);
     try testing.expectEqual(@as(usize, 2), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
@@ -3403,7 +4033,7 @@ test "a journal superblock that moves the next sequence of a fresh log is a gap"
     defer obs.deinit();
     var jsb = r.disk[image.journal_block * block_size ..][0..block_size].*;
     std.mem.writeInt(u32, jsb[0x18..0x1C], 500, .big);
-    obs.written(image.journal_block, &jsb);
+    r.write(&obs, image.journal_block, &jsb);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
 }
 
@@ -3412,7 +4042,9 @@ test "every transaction applied is said as a commit, one that changed nothing th
     const disk = try gpa.alloc(u8, 64 * block_size);
     defer gpa.free(disk);
     try image.format(disk, true);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
@@ -3424,7 +4056,7 @@ test "every transaction applied is said as a commit, one that changed nothing th
     var j: image.Journal = .{};
     // The root directory journaled as it already is: no name added or removed.
     try j.commit(logical, disk, &.{image.root_block}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     var facts: usize = 0;
     var commits: usize = 0;
     var seq: ?types.Tid = null;
@@ -3444,7 +4076,7 @@ test "every transaction applied is said as a commit, one that changed nothing th
     image.setBlockUsed(logical, 40, true);
     touched.clearRetainingCapacity();
     try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     const items = rec.events.items;
     try testing.expect(items.len >= 2);
     switch (items[items.len - 1]) {
@@ -3458,7 +4090,9 @@ test "a superblock that jumps past transactions not seen names the first of them
     const disk = try gpa.alloc(u8, 64 * block_size);
     defer gpa.free(disk);
     try image.format(disk, true);
-    var mr: MemReader = .{ .img = disk };
+    const seen = try gpa.dupe(u8, disk);
+    defer gpa.free(seen);
+    var mr: MemReader = .{ .img = seen };
     var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
@@ -3470,22 +4104,22 @@ test "a superblock that jumps past transactions not seen names the first of them
     var j: image.Journal = .{};
     image.setBlockUsed(logical, 40, true);
     try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
-    const expected = obs.next_seq;
+    for (touched.items) |b| land(&obs, seen, disk, b);
+    const expected = obs.next.seq;
     // Two transactions commit and are written in place unseen: the superblock says the log is
     // empty from two sequences on.
     rec.events.clearRetainingCapacity();
     touched.clearRetainingCapacity();
     j.seq = expected + 2;
     try j.checkpoint(logical, disk, &.{}, &touched, gpa);
-    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    for (touched.items) |b| land(&obs, seen, disk, b);
     var gap_commit: ?types.Tid = null;
     for (rec.events.items) |e| switch (e) {
         .gap => |g| gap_commit = g.commit,
         .fact, .commit => {},
     };
     try testing.expectEqual(@as(?types.Tid, expected), gap_commit);
-    try testing.expectEqual(expected + 2, obs.next_seq);
+    try testing.expectEqual(expected + 2, obs.next.seq);
 }
 
 /// A disk as Ubuntu 26.04's mke2fs makes it: metadata checksums and an orphan file.
@@ -3567,7 +4201,7 @@ test "the kernel's write of the superblock at mount is no gap, and one that chan
             .tail_last => b0[4095] ^= 1,
         }
         if (change != .bad_checksum) meta_csum.sealSuper(sb);
-        obs.written(0, &b0);
+        r.write(&obs, 0, &b0);
         const want: usize = switch (change) {
             .none, .runtime, .overhead => 0,
             else => 1,

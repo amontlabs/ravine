@@ -18,30 +18,59 @@ const bs = ext4.block_size;
 const Entry = names.testing_dirs.Entry;
 const Observer = observer.Observer;
 
-const disk_blocks = 400;
+const disk_blocks = 800;
 const journal_at = 64;
 const journal_len = 200;
 /// The first block of the directories': inode `i` as a directory has `dir_at + i * dir_span`.
 const dir_at = 270;
-const dir_span = 2;
+const dir_span = 8;
+/// The blocks a directory takes at most. Past four the inode has no room to list them, and a block
+/// of their own does, the last of the directory's span.
+const dir_blocks = 6;
 const inos = image.inodes - image.first_ino;
 
 const Node = struct {
     kind: enum { free, file, dir } = .free,
     gen: u32 = 0,
     links: u16 = 0,
-    /// A directory's entries, and how many of them lie in its first block.
-    entries: std.ArrayList(Entry) = .empty,
-    split: usize = 0,
-    grown: bool = false,
-    /// The blocks it has taken.
-    blocks: u16 = 0,
+    /// A directory's entries, by the block they lie in.
+    parts: [dir_blocks]std.ArrayList(Entry) = @splat(.empty),
+    /// The blocks it takes, and those it had when it was last written.
+    blocks: u16 = 1,
+    written: u16 = 0,
 
     fn isDir(n: *const Node) bool {
         return switch (n.kind) {
             .dir => true,
             .free, .file => false,
         };
+    }
+
+    fn count(n: *const Node) usize {
+        var c: usize = 0;
+        for (&n.parts) |*x| c += x.items.len;
+        return c;
+    }
+
+    /// Where entry `i` of all lies.
+    fn at(n: *const Node, i: usize) struct { usize, usize } {
+        var left = i;
+        for (&n.parts, 0..) |*x, k| {
+            if (left < x.items.len) return .{ k, left };
+            left -= x.items.len;
+        }
+        return .{ 0, 0 };
+    }
+
+    fn entry(n: *const Node, i: usize) Entry {
+        const k, const e = n.at(i);
+        return n.parts[k].items[e];
+    }
+
+    fn clear(n: *Node) void {
+        for (&n.parts) |*x| x.clearRetainingCapacity();
+        n.blocks = 1;
+        n.written = 0;
     }
 };
 
@@ -84,7 +113,7 @@ const Guest = struct {
     }
 
     fn deinit(g: *Guest) void {
-        for (&g.nodes) |*n| n.entries.deinit(gpa);
+        for (&g.nodes) |*n| for (&n.parts) |*x| x.deinit(gpa);
         g.dirty.deinit(gpa);
         g.freed.deinit(gpa);
         for (g.said.items) |*x| x.deinit();
@@ -111,22 +140,30 @@ const Guest = struct {
             .free => image.clearInode(g.logical, ino),
             .file => image.writeInode(g.logical, ino, 0x81A4, g.gen, n.links, 0, 0, n.gen),
             .dir => {
-                const blocks: u16 = if (n.grown) 2 else 1;
-                image.writeInode(g.logical, ino, 0x41ED, @as(u64, blocks) * bs, n.links, blockOf(ino, 0), blocks, n.gen);
-                n.split = @min(n.split, n.entries.items.len);
-                if (!n.grown) n.split = n.entries.items.len;
-                const parts = [_][]const Entry{ n.entries.items[0..n.split], n.entries.items[n.split..] };
-                defer n.blocks = blocks;
-                for (parts[0..blocks], 0..) |p, i| {
+                const size = @as(u64, n.blocks) * bs;
+                if (n.blocks <= 4) {
+                    image.writeInode(g.logical, ino, 0x41ED, size, n.links, blockOf(ino, 0), n.blocks, n.gen);
+                } else {
+                    var runs: [dir_blocks]image.Run = undefined;
+                    for (runs[0..n.blocks], 0..) |*x, i| x.* = .{ .start = blockOf(ino, i), .len = 1 };
+                    const leaf = blockOf(ino, dir_span - 1);
+                    image.writeInodeTree(g.logical, ino, 0x41ED, size, n.links, leaf, runs[0..n.blocks], n.gen);
+                    if (n.written != n.blocks) {
+                        _ = g.freed.swapRemove(leaf);
+                        try g.dirty.put(gpa, leaf, {});
+                    }
+                }
+                for (n.parts[0..n.blocks], 0..) |*part, i| {
                     const b = blockOf(ino, i);
-                    const data = names.testing_dirs.block(p);
+                    const data = names.testing_dirs.block(part.items);
                     // A block a directory takes is logged whatever it holds.
-                    const taken = i >= n.blocks;
+                    const taken = i >= n.written;
                     if (!taken and std.mem.eql(u8, &data, g.logical[@intCast(b * bs)..][0..bs])) continue;
                     g.logical[@intCast(b * bs)..][0..bs].* = data;
                     _ = g.freed.swapRemove(b);
                     try g.dirty.put(gpa, b, {});
                 }
+                n.written = n.blocks;
             },
         }
         // The time of the change, as the kernel stamps it.
@@ -153,15 +190,17 @@ const Guest = struct {
         const d = &g.nodes[dir];
         const t = &g.text[g.rand.uintLessThan(usize, g.text.len)];
         const name = t[0 .. 4 + g.rand.uintLessThan(usize, 20)];
-        for (d.entries.items) |e| if (std.mem.eql(u8, e.name, name)) return;
-        const at = g.rand.uintAtMost(usize, d.entries.items.len);
-        try d.entries.insert(gpa, at, .{ .ino = ino, .name = name, .file_type = if (g.nodes[ino].isDir()) 2 else 1 });
-        if (at < d.split) d.split += 1;
+        for (0..d.count()) |i| if (std.mem.eql(u8, d.entry(i).name, name)) return;
+        const part = &d.parts[g.rand.uintLessThan(usize, d.blocks)];
+        const at = g.rand.uintAtMost(usize, part.items.len);
+        try part.insert(gpa, at, .{ .ino = ino, .name = name, .file_type = if (g.nodes[ino].isDir()) 2 else 1 });
         g.nodes[ino].links += 1;
-        // A directory that grows moves half of its entries to the block it takes.
-        if (!d.grown and d.entries.items.len > 6) {
-            d.grown = true;
-            d.split = d.entries.items.len / 2;
+        // A directory that outgrows a block moves half of its entries to the one it takes.
+        if (part.items.len > 3 and d.blocks < dir_blocks) {
+            const half = part.items.len / 2;
+            try d.parts[d.blocks].appendSlice(gpa, part.items[half..]);
+            part.shrinkRetainingCapacity(half);
+            d.blocks += 1;
         }
         try g.put(ino);
         try g.put(dir);
@@ -169,8 +208,8 @@ const Guest = struct {
 
     fn dropEntry(g: *Guest, dir: u32, i: usize) !u32 {
         const d = &g.nodes[dir];
-        const e = d.entries.orderedRemove(i);
-        if (i < d.split) d.split -= 1;
+        const part, const k = d.at(i);
+        const e = d.parts[part].orderedRemove(k);
         g.nodes[e.ino].links -= 1;
         try g.put(dir);
         return e.ino;
@@ -178,7 +217,8 @@ const Guest = struct {
 
     fn under(g: *const Guest, ino: u32, dir: u32) bool {
         if (ino == dir) return true;
-        for (g.nodes[dir].entries.items) |e| {
+        for (0..g.nodes[dir].count()) |i| {
+            const e = g.nodes[dir].entry(i);
             if (g.nodes[e.ino].isDir() and g.under(ino, e.ino)) return true;
         }
         return false;
@@ -188,21 +228,21 @@ const Guest = struct {
         const n = &g.nodes[ino];
         if (n.isDir()) {
             // A large tree goes in one transaction: its blocks are freed with their entries.
-            for (n.entries.items) |e| {
+            for (0..n.count()) |i| {
+                const e = n.entry(i);
                 g.nodes[e.ino].links -= 1;
                 if (g.nodes[e.ino].isDir() or g.nodes[e.ino].links == 0) try g.removeTree(e.ino) else try g.put(e.ino);
             }
-            n.entries.clearRetainingCapacity();
-            for (0..n.blocks) |i| {
-                _ = g.dirty.swapRemove(blockOf(ino, i));
-                try g.freed.put(gpa, blockOf(ino, i), {});
+            for (0..dir_span) |i| {
+                const b = blockOf(ino, i);
+                if (i >= n.written and !(i == dir_span - 1 and n.written > 4)) continue;
+                _ = g.dirty.swapRemove(b);
+                try g.freed.put(gpa, b, {});
             }
-            n.blocks = 0;
+            n.clear();
         }
         n.kind = .free;
         n.links = 0;
-        n.grown = false;
-        n.split = 0;
         try g.put(ino);
     }
 
@@ -223,25 +263,25 @@ const Guest = struct {
                 if (g.nodes[ino].links == 0) g.nodes[ino].kind = .free;
             },
             6 => if (g.pick(.file)) |ino| try g.addEntry(dir, ino),
-            7, 8 => if (d.entries.items.len > 0) {
+            7, 8 => if (d.count() > 0) {
                 // Moved, into any directory but one of its own.
-                const i = g.rand.uintLessThan(usize, d.entries.items.len);
+                const i = g.rand.uintLessThan(usize, d.count());
                 const to = g.aDir();
-                const ino = d.entries.items[i].ino;
+                const ino = d.entry(i).ino;
                 if (g.nodes[ino].isDir() and g.under(to, ino)) return;
-                const had = g.nodes[to].entries.items.len;
+                const had = g.nodes[to].count();
                 try g.addEntry(to, ino);
-                if (g.nodes[to].entries.items.len == had) return;
-                const old = for (d.entries.items, 0..) |e, k| {
-                    if (e.ino == ino and !(to == dir and k == g.lastOf(dir, ino))) break k;
+                if (g.nodes[to].count() == had) return;
+                const old = for (0..d.count()) |k| {
+                    if (d.entry(k).ino == ino and !(to == dir and k == g.lastOf(dir, ino))) break k;
                 } else return;
                 _ = try g.dropEntry(dir, old);
                 try g.put(ino);
             },
-            9, 10 => if (d.entries.items.len > 0) {
-                const i = g.rand.uintLessThan(usize, d.entries.items.len);
-                const ino = d.entries.items[i].ino;
-                if (g.nodes[ino].isDir() and g.nodes[ino].entries.items.len > 0 and g.rand.uintLessThan(u8, 3) > 0) return;
+            9, 10 => if (d.count() > 0) {
+                const i = g.rand.uintLessThan(usize, d.count());
+                const ino = d.entry(i).ino;
+                if (g.nodes[ino].isDir() and g.nodes[ino].count() > 0 and g.rand.uintLessThan(u8, 3) > 0) return;
                 _ = try g.dropEntry(dir, i);
                 if (g.nodes[ino].links == 0) try g.removeTree(ino) else try g.put(ino);
             },
@@ -251,8 +291,8 @@ const Guest = struct {
 
     fn lastOf(g: *const Guest, dir: u32, ino: u32) usize {
         var last: usize = 0;
-        for (g.nodes[dir].entries.items, 0..) |e, i| {
-            if (e.ino == ino) last = i;
+        for (0..g.nodes[dir].count()) |i| {
+            if (g.nodes[dir].entry(i).ino == ino) last = i;
         }
         return last;
     }
@@ -297,7 +337,8 @@ const Guest = struct {
     fn treeCommitted(g: *Guest, seq: u32) !void {
         var next: std.StringArrayHashMapUnmanaged(void) = .empty;
         errdefer next.deinit(gpa);
-        for (&g.nodes, 0..) |*n, dir| for (n.entries.items) |e| {
+        for (&g.nodes, 0..) |*n, dir| for (0..n.count()) |k| {
+            const e = n.entry(k);
             const line = try lineOf(@intCast(dir), e.name, e.ino, g.nodes[e.ino].gen);
             const slot = try next.getOrPut(gpa, line);
             if (slot.found_existing) gpa.free(line);
@@ -334,7 +375,8 @@ const Guest = struct {
         }
         var it = std.mem.tokenizeScalar(u8, rest, '/');
         while (it.next()) |name| {
-            cur = for (g.nodes[cur].entries.items) |e| {
+            cur = for (0..g.nodes[cur].count()) |i| {
+                const e = g.nodes[cur].entry(i);
                 if (std.mem.eql(u8, e.name, name)) break e.ino;
             } else return false;
         }
@@ -671,6 +713,15 @@ test "after transactions the observer missed, no path is wrong and every path co
 
 test "with every table full, no path is wrong" {
     for (0..seeds) |seed| play(seed, cramped, true, false) catch |err| {
+        std.debug.print("seed {d}\n", .{seed});
+        return err;
+    };
+}
+
+test "with room for almost no copy of a block, every fact is told and every path comes back" {
+    var limits = small;
+    limits.shadows = 3;
+    for (0..seeds) |seed| play(seed, limits, false, true) catch |err| {
         std.debug.print("seed {d}\n", .{seed});
         return err;
     };
