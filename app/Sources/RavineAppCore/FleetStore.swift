@@ -210,7 +210,7 @@ public final class FleetStore {
     public private(set) var remoteVersions: [HostID: String] = [:]
     /// Version/update status per remote server.
     public private(set) var serverUpdateState: [HostID: ServerVersionState] = [:]
-    /// The last failure to read or write `hosts.json`.
+    /// The last failure to read or write `hosts.json`, until a later one succeeds.
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
@@ -241,6 +241,9 @@ public final class FleetStore {
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
     @ObservationIgnored let registry: HostRegistry?
+    /// Whether the servers of `hosts.json` were read as the store was made. They are read only then:
+    /// until they are, that they could not be stays said.
+    @ObservationIgnored private var registryLoaded = false
     @ObservationIgnored private let transportFactory: TransportFactory
     @ObservationIgnored private let storeFactory: StoreFactory
     @ObservationIgnored private let sshIncludeReaderOp: SshIncludeOp
@@ -487,6 +490,7 @@ public final class FleetStore {
         if let registry {
             do {
                 for entry in try registry.load() { attach(entry) }
+                registryLoaded = true
             } catch {
                 registryError = error
             }
@@ -604,7 +608,7 @@ public final class FleetStore {
         } else if stamped.addedAtNs == nil {
             stamped.addedAtNs = nowNs()
         }
-        registryError = nil
+        noteRegistryWritten()
         guard !remoteHostsStopped else { return }
         attach(stamped)
         if started { remoteStores[entry.name]?.start() }
@@ -641,7 +645,7 @@ public final class FleetStore {
             }
         }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
-        registryError = nil
+        noteRegistryWritten()
         let host = HostID.remote(name)
         let inflightSyncs = [syncTasks.removeValue(forKey: name), abandonedSyncs.removeValue(forKey: name)]
         for sync in inflightSyncs { sync?.cancel() }
@@ -1236,7 +1240,9 @@ public final class FleetStore {
                 transports[hostName]?.updateRemoteRavinePath(newPath)
                 if let registry {
                     do {
-                        try await Self.runBlockingIO { () throws(HostRegistryError) -> Void in try registry.updateRemoteRavinePath(name: hostName, path: newPath) }
+                        if try await Self.runBlockingIO({ () throws(HostRegistryError) in try registry.updateRemoteRavinePath(name: hostName, path: newPath) }) {
+                            noteRegistryWritten()
+                        }
                     } catch { registryError = error }
                 }
                 guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
@@ -1326,27 +1332,35 @@ public final class FleetStore {
         struct Item: Sendable { let registry: HostRegistry; let nowNs: Int64; let os: String?; let arch: String? }
         private let state = Mutex<(pending: [String: Item], busy: Bool)>(([:], false))
 
-        func enqueue(name: String, item: Item, onError: @escaping @MainActor @Sendable (HostRegistryError) -> Void) {
+        func enqueue(name: String, item: Item, onEnd: @escaping @MainActor @Sendable (HostRegistryError?) -> Void) {
             let start = state.withLock { s -> Bool in
                 s.pending[name] = item; guard !s.busy else { return false }; s.busy = true; return true
             }
             guard start else { return }
             writing.enter()
             fleetIO.async {
-                self.drain(onError: onError)
+                self.drain(onEnd: onEnd)
                 self.writing.leave()
             }
         }
 
-        private func drain(onError: @escaping @MainActor @Sendable (HostRegistryError) -> Void) {
+        private func drain(onEnd: @escaping @MainActor @Sendable (HostRegistryError?) -> Void) {
             while let (name, item) = state.withLock({ s -> (String, Item)? in
                 guard let first = s.pending.first else { s.busy = false; return nil }
                 s.pending.removeValue(forKey: first.key); return (first.key, first.value)
             }) {
-                do throws(HostRegistryError) { try item.registry.noteSeen(name: name, nowNs: item.nowNs, os: item.os, arch: item.arch) }
-                catch { Task { @MainActor in onError(error) } }
+                do throws(HostRegistryError) {
+                    guard try item.registry.noteSeen(name: name, nowNs: item.nowNs, os: item.os, arch: item.arch) else { continue }
+                    Task { @MainActor in onEnd(nil) }
+                } catch { Task { @MainActor in onEnd(error) } }
             }
         }
+    }
+
+    /// `hosts.json` was read whole and written: what failed before no longer holds.
+    private func noteRegistryWritten() {
+        if case .unreadable = registryError, !registryLoaded { return }
+        registryError = nil
     }
 
     private func noteSeen(_ host: HostID) {
@@ -1355,7 +1369,9 @@ public final class FleetStore {
         guard case .remote(let name) = host, let registry else { return }
         let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }
         let archWord = (transports[name] as? SSHRelayTransport)?.remoteArch
-        seenWriter.enqueue(name: name, item: .init(registry: registry, nowNs: now, os: osWord, arch: archWord)) { [weak self] in self?.registryError = $0 }
+        seenWriter.enqueue(name: name, item: .init(registry: registry, nowNs: now, os: osWord, arch: archWord)) { [weak self] error in
+            if let error { self?.registryError = error } else { self?.noteRegistryWritten() }
+        }
     }
 
     private nonisolated static func fileExistsNonDirectory(_ path: String) -> Bool {

@@ -244,7 +244,7 @@ public struct HostRegistry: Sendable {
         do {
             file = try JSONDecoder().decode(File.self, from: data)
         } catch {
-            throw .unreadable("not hosts.json")
+            throw .unreadable("it is not a list of servers Ravine can read")
         }
         guard file.v == 1 else { throw .unreadable("version \(file.v)") }
         var seen = Set<String>()
@@ -341,32 +341,36 @@ public struct HostRegistry: Sendable {
     }
 
     /// Records that `name` was reached at `nowNs`, and optionally its OS/architecture.
-    /// An unknown host is left alone.
+    /// An unknown host is left alone. Whether the file was written.
+    @discardableResult
     public func noteSeen(
         name: String,
         nowNs: Int64,
         os: String? = nil,
         arch: String? = nil
-    ) throws(HostRegistryError) {
-        try withFileLock { () throws(HostRegistryError) -> Void in
+    ) throws(HostRegistryError) -> Bool {
+        try withFileLock { () throws(HostRegistryError) -> Bool in
             var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
             hosts[index].lastSeenNs = nowNs
             if let os, Self.validMeta(os), hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
             if let arch, Self.validMeta(arch) { hosts[index].arch = arch }
             try save(hosts)
+            return true
         }
     }
 
     /// Updates `remoteRavinePath` for `name` in `hosts.json` under the registry lock.
-    /// An unknown host is left alone.
-    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) {
+    /// An unknown host is left alone. Whether the file was written.
+    @discardableResult
+    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) -> Bool {
         guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
-        try withFileLock { () throws(HostRegistryError) -> Void in
+        return try withFileLock { () throws(HostRegistryError) -> Bool in
             var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
             hosts[index].remoteRavinePath = path
             try save(hosts)
+            return true
         }
     }
 }

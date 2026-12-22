@@ -1749,6 +1749,41 @@ final class FleetHarness {
         }
     }
 
+    /// A failure to write `hosts.json` is said until a later write succeeds. That its servers could
+    /// not be read stays said: they are read only as the app opens.
+    @Test func aFailedSaveIsSaidUntilALaterOneSucceeds() async throws {
+        let h = try FleetHarness()
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+        func reconnect(_ what: String, _ shown: () -> Bool) async throws {
+            h.remote().crash()
+            h.remote().restart()
+            try await h.eventually(what, shown)
+        }
+        // A folder that takes no file refuses the write.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: h.folder.path)
+        try await reconnect("the failure is said") { if case .writeFailed = h.fleet.registryError { true } else { false } }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: h.folder.path)
+        try await reconnect("a later save clears it") { h.fleet.registryError == nil }
+
+        // It writes the file no more from here.
+        await h.fleet.stopRemoteHosts()
+        for text in ["not json", #"{"servers":[]}"#] {
+            try Data(text.utf8).write(to: h.registry.fileURL)
+            let unread = FleetStore(
+                local: FleetHarness.store(of: FakeEngine()), registry: h.registry,
+                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+                cliLinkReader: FleetHarness.noCliLink)
+            #expect(unread.registryError?.errorDescription
+                == "hosts.json is unreadable: it is not a list of servers Ravine can read")
+            try FileManager.default.removeItem(at: h.registry.fileURL)
+            try await unread.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+            #expect(unread.registryError != nil)
+            await unread.stopRemoteHosts()
+        }
+        await h.cleanUp()
+    }
+
     /// A server the list has no room for, or no other place for, is refused before anything is asked
     /// of it or installed on it, also when `ravine` filled the list since the app read it.
     @Test func aServerTheListCannotTakeIsNeverInstalledOn() async throws {
