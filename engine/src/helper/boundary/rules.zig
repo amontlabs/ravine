@@ -390,6 +390,12 @@ fn narrowMatchOf(r: *const Rule, f: *const Known) Match {
         for (paths) |path| {
             const m = prefixMatch(want, path, allows);
             under = if (allows) under.least(m) else under.most(m);
+            // No other reading can change it.
+            switch (under) {
+                .no => if (allows) break,
+                .yes => if (!allows) break,
+                .maybe => {},
+            }
         }
         out = out.least(under);
     }
