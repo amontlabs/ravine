@@ -455,8 +455,9 @@ const Skip = struct { line: u64, closed: bool, row: Row };
 const Forgotten = struct {
     /// The transactions of the reports of files let go, the first and the last, and the last's time.
     file: ?struct { lo: Tid, tid: Tid, time: ?u64 } = null,
-    /// A report of a socket was let go: a connection with none may be its own.
-    socket: bool = false,
+    /// By protocol, the numbers of the reports of sockets let go whose connection's line did not come
+    /// or can come again, the first and the last: a connection with none may be of one of them.
+    sockets: [2]?struct { lo: Number, hi: Number } = @splat(null),
     /// A connection was let go: a packet the device reports may be one of it.
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
@@ -465,6 +466,11 @@ const Forgotten = struct {
     room: bool = false,
     /// The commits a fact was left out of, the first not settled and the last.
     left_out: ?struct { lo: Tid, hi: Tid } = null,
+
+    fn noteSocket(self: *Forgotten, proto: types.Proto, n: Number) void {
+        const x = &self.sockets[@backingInt(proto)];
+        x.* = if (x.*) |s| .{ .lo = @min(s.lo, n), .hi = @max(s.hi, n) } else .{ .lo = n, .hi = n };
+    }
 
     fn noteFile(self: *Forgotten, tid: Tid, time: ?u64) void {
         if (self.file) |*f| {
@@ -1675,6 +1681,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // A report from before the moment that accounts for the fact reaches the window back
             // to itself: a gap after it could hold another run's report of the same act.
             const gap = sum.gap or planted == .nothing_is_sure or
+                (f.body == .connection and !sum.any and self.lostSocket(f, lo)) or
                 self.counts.gapIn(f.count, if (planted == .gap_reaches_everything) 0 else lo, f.mark) or
                 (sum.lowest < lo and self.counts.gapIn(f.count, sum.lowest, lo));
             if (gap) {
@@ -2419,7 +2426,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (best) |j| self.account(sum, j, .all, .all);
                 },
             }
-            if (!sum.any and self.forgotten[f.count].socket) sum.gap = true;
+        }
+
+        /// Whether a socket's report let go for room is one of those the connection could have had.
+        fn lostSocket(self: *const Self, f: *const KeptFact, lo: Number) bool {
+            const x = self.forgotten[f.count].sockets[@backingInt(f.body.connection.proto)] orelse return false;
+            return x.hi >= lo and x.lo < f.mark;
         }
 
         /// Folds the name and attribute reports of `key` in transaction `tid`, numbered below
@@ -2936,6 +2948,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (content) x.content_at = @max(x.content_at, c);
         }
 
+        /// Report `j` of a socket goes for want of room: what a connection to come could have asked of
+        /// it.
+        fn noteSocket(self: *Self, j: u32) void {
+            const r = &self.kept[j];
+            const x = &self.forgotten[r.count];
+            switch (r.body) {
+                // A TCP socket has one first packet, so one line.
+                .tcp_syn => if (!self.flags[j].accounted) x.noteSocket(.tcp, r.n),
+                // The boundary can say a UDP socket's port again.
+                .udp_send => x.noteSocket(.udp, r.n),
+                // The port the socket had before Docker changed it goes with it.
+                .egress => |*e| if (e.proto == .udp) x.noteSocket(.udp, r.n),
+                .name, .setattr, .write, .sync, .blkwrite, .plain => {},
+            }
+        }
+
         fn letReportsGo(self: *Self) void {
             const latest = self.lastTimed(self.settled[self.current]);
             // A matched write waits for its data for up to a minute, and there can be tens of
@@ -2948,6 +2976,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const flags = self.flags[j];
                 if (!flags.settled or !flags.taken or flags.gone) continue;
                 const r = &self.kept[j];
+                if (flags.leaving) self.noteSocket(j);
                 if (r.count == self.current and !self.finished and !flags.leaving) {
                     const s = self.settled[r.count];
                     const tid = self.tids[j];
@@ -3070,15 +3099,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const want = size.reports / 8 * 5;
             const s = self.settled[self.current];
             const latest = self.lastTimed(s);
-            // Sockets whose connection's line came, then writes past their minute: a landing a sync
-            // brings after that is a gap from now on.
+            // Sockets whose connection's line came, of which nothing is lost; then writes past their
+            // minute: a landing a sync brings after that is a gap from now on.
             for (0..self.report_len) |jj| {
                 if (self.report_live <= want) return;
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .connection or !flags.taken) continue;
-                self.forgotten[self.kept[j].count].socket = true;
                 self.forgotten[self.kept[j].count].room = true;
+                self.noteSocket(j);
                 self.leave(j);
             }
             for (0..self.report_len) |jj| {
@@ -3127,7 +3156,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (self.classes[j] == .write) self.files.get(r.count, r.body.write.file).short = true;
                     },
                     .raw => try self.counts.lost(r.count, .act, r.n, 1),
-                    .connection => self.forgotten[r.count].socket = true,
+                    // It is noted once it is gone: its line can still come before that.
+                    .connection => {},
                 }
                 try self.settle(j, .{ .none = .kernel_gap });
                 self.flags[j].leaving = true;

@@ -610,6 +610,59 @@ fn hiddenAfter(many: u32, packet: ?ReportOpinion) !FactOpinion {
     return w.m.ofFact(hidden).?;
 }
 
+/// What is said of a hidden connection after others in the open and the writes of another run.
+fn hiddenBeside(connections: u32, writes: u32, checkpoint: bool) !FactOpinion {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const flow: types.Flow = .{ .dst = ip4(203, 0, 113, 9), .dport = 443 };
+    for (0..connections) |i| {
+        const isn: u32 = @intCast(i + 1);
+        try w.rep(100, .{ .tcp_syn = .{ .flow = flow, .isn = isn } });
+        _ = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = isn, .boundary_n = isn });
+        if (i % 64 == 0) try w.take(&tally);
+    }
+    try w.take(&tally);
+    _ = try w.commitAt(19, 1 * second, &.{});
+    for (0..writes) |i| try w.rep(200, write(.{ .dev = root_dev, .ino = 300_000 + i, .gen = 1 }, 20));
+    _ = try w.commitAt(20, 2 * second, &.{});
+    try w.take(&tally);
+    if (checkpoint) try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 22, .boundary = connections });
+    const hidden = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = 0x7000_0001, .boundary_n = connections + 1 });
+    return w.m.ofFact(hidden).?;
+}
+
+test "a hidden connection is one whatever was let go for room, once each socket's line came" {
+    const hidden: FactOpinion = .{ .unattributed = .no_report };
+    try testing.expectEqual(hidden, try hiddenBeside(100, 1000, false));
+    try testing.expectEqual(hidden, try hiddenBeside(100, 100_000, false));
+    try testing.expectEqual(hidden, try hiddenBeside(100, 100_000, true));
+    try testing.expectEqual(hidden, try hiddenBeside(99_000, 0, false));
+}
+
+test "a socket's report let go before its connection's line is a gap up to the next checkpoint" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const flow: types.Flow = .{ .dst = ip4(203, 0, 113, 9), .dport = 443 };
+    _ = try w.commitAt(19, 1 * second, &.{});
+    // Its packet waits in the computer while another run writes.
+    try w.rep(100, .{ .tcp_syn = .{ .flow = flow, .isn = 5 } });
+    for (0..100_000) |i| try w.rep(200, write(.{ .dev = root_dev, .ino = 300_000 + i, .gen = 1 }, 20));
+    _ = try w.commitAt(20, 2 * second, &.{});
+    try w.take(&tally);
+    // Let go with its opinion, once that was taken.
+    try w.take(&tally);
+    const late = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = 5, .boundary_n = 1 });
+    try w.expect(late, .{ .unattributed = .gap });
+    // One of the other protocol cannot be it.
+    const udp = try w.conn(.{ .proto = .udp, .flow = .{ .dst = flow.dst, .dport = 53, .sport = 4000 }, .boundary_n = 2 });
+    try w.expect(udp, .{ .unattributed = .no_report });
+    try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 22, .boundary = 2 });
+    const hidden = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = 6, .boundary_n = 3 });
+    try w.expect(hidden, .{ .unattributed = .no_report });
+}
+
 test "a hidden connection is one however many came before it" {
     try testing.expectEqual(FactOpinion{ .unattributed = .no_report }, try hiddenAfter(10, .mismatch));
     // One was let go by then, and the packet could be of it.
