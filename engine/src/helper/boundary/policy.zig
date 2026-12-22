@@ -257,7 +257,8 @@ pub const LookupAndRule = struct { how: Lookup, version: u64, rule: []const u8 }
 pub fn lookupAndRule(p: *const Config, name: []const u8, text: *RuleText) LookupAndRule {
     const how = lookupBy(p, name);
     const by: ?usize = switch (how) {
-        .denied => verdictOf(p, .{ .host = name }, false).rule(),
+        // Only a rule that denies the host whole refuses its name.
+        .denied => verdictOf(p, .{ .host = name }, true).rule(),
         .refuse, .not_found, .forward, .listed, .placeholder => null,
     };
     return .{ .how = how, .version = p.rule_version, .rule = text.setFrom(if (by) |i| &p.rules[i] else null) };
@@ -564,7 +565,8 @@ pub const Registry = struct {
         e.refused_version = r.policy.rule_version;
         switch (e.decision) {
             .refuse => |why| if (std.mem.eql(u8, why, "denied-by-rule") and e.ask.host.len > 0) {
-                if (verdictOf(r.policy, .{ .host = e.ask.host }, false).rule()) |i| {
+                // As `decide` read the rules, so that it is the rule that refused it.
+                if (verdictOf(r.policy, .{ .host = e.ask.host }, r.policy.isRead(e.ask.host)).rule()) |i| {
                     const id = r.policy.rules[i].id;
                     e.refused_rule_len = @intCast(@min(id.len, e.refused_rule_buf.len));
                     @memcpy(e.refused_rule_buf[0..e.refused_rule_len], id[0..e.refused_rule_len]);
@@ -1300,6 +1302,27 @@ test "planted: a registry that keeps a call to a service its narrowed rules no l
         error.TestUnexpectedResult => {},
         else => return err,
     }
+}
+
+test "a host denied whole is refused under the rule that denies it whole, not one that denies some of its requests" {
+    // The narrow rule has the smaller id. A lookup is refused by the other alone, and so is a
+    // connection to a host whose requests are read.
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["x.example"],"roots":"r","rules":[
+        \\ {"id":"a","action":"deny","host":"x.example","method":"POST","reason":"no posts"},
+        \\ {"id":"b","action":"deny","host":"x.example","reason":"no such host here"}]}
+    );
+    defer p.deinit();
+    var text: RuleText = undefined;
+    const looked = lookupAndRule(&p, "x.example", &text);
+    try testing.expectEqual(Lookup.denied, looked.how);
+    try testing.expectEqualStrings("b", looked.rule);
+    try testing.expectEqualStrings("no such host here", text.reasonText());
+    var reg = Registry.init(&p);
+    var e: Entry = .{};
+    try testing.expectEqualStrings("denied-by-rule", reg.enter(&e, .{ .host = "x.example" }, NoHold{}).refuse);
+    defer reg.leave(&e);
+    try testing.expectEqualStrings("b", e.refusedRule());
 }
 
 test "a connection refused by a rule whose id is longer than an id may be keeps as much of the id as it holds" {
