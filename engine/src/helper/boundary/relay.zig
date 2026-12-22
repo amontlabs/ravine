@@ -1529,7 +1529,7 @@ const Connection = struct {
     /// Passes the connection unread: the bytes go both ways as they come.
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        tunnel(&self.client, &self.upstream, null, null, self.shared.timeouts.idle_ms);
+        tunnel(&self.client, &self.upstream, self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
             self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
@@ -1673,22 +1673,200 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
     return p[0].revents & (c.POLL.HUP | c.POLL.ERR | ended) != 0;
 }
 
-/// Copies bytes both ways until one side ends. `up` and `down`, when given, are told the bytes
-/// of each direction.
-fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, idle_ms: i32) void {
-    var buf: [read_max]u8 = undefined;
-    while (true) {
-        const ready = net.waitEither(client, upstream, idle_ms) catch return;
-        const from, const to, const tap = switch (ready) {
-            .first => .{ client, upstream, up },
-            .second => .{ upstream, client, down },
-        };
-        const n = from.read(&buf, idle_ms) catch return;
-        if (n == 0) return;
-        if (tap) |t| t.bytes(buf[0..n]);
-        to.writeAll(buf[0..n], idle_ms) catch return;
-    }
+/// Copies bytes both ways, unread. A side that ends is told to the other by a half-close, so a
+/// program that closes its writing side after its request still reads the reply, and the
+/// connection ends once both sides did.
+fn tunnel(client: *net.Stream, upstream: *net.Stream, idle_ms: i32) void {
+    var up_buf: [read_max]u8 = undefined;
+    var down_buf: [read_max]u8 = undefined;
+    var t: Tunnel = .{
+        .up = .{ .from = client, .to = upstream, .buf = &up_buf },
+        .down = .{ .from = upstream, .to = client, .buf = &down_buf },
+        .half_close = true,
+        .idle_ms = idle_ms,
+    };
+    // Only a host's frames are refused, and none are read here.
+    _ = t.run();
 }
+
+/// One way of a tunnel. It reads only once all it read before was written, so it holds at most
+/// one piece, and each way waits for its own two sockets: a side that does not read never keeps
+/// the tunnel from reading what that side sends.
+const Flow = struct {
+    from: *net.Stream,
+    to: *net.Stream,
+    buf: []u8,
+    /// What of `buf` waits to be written, when no `frames` hold it.
+    start: usize = 0,
+    end: usize = 0,
+    /// Told the bytes that go this way.
+    tap: ?*Tap = null,
+    /// Inspects what comes from a host, and holds what may go on of it.
+    frames: ?*HostFrames = null,
+    state: enum {
+        /// Reads and writes.
+        open,
+        /// Nothing more is read: what is held is still written.
+        ending,
+        /// Nothing more goes this way.
+        done,
+    } = .open,
+    /// The last try to read or to write waits for the other thing than its own, as TLS may.
+    crossed: bool = false,
+
+    fn pending(w: *const Flow) []const u8 {
+        return if (w.frames) |f| f.outgoing() else w.buf[w.start..w.end];
+    }
+
+    fn took(w: *Flow, n: usize) HostFrames.FeedError!void {
+        if (w.frames) |f| return f.feed(w.buf[0..n]);
+        if (w.tap) |t| t.bytes(w.buf[0..n]);
+        w.start = 0;
+        w.end = n;
+    }
+
+    fn wrote(w: *Flow, n: usize) void {
+        if (w.frames) |f| f.wrote(n, w.tap) else w.start += n;
+    }
+
+    /// Reads, or writes what is held, as far as the sockets let it without waiting, one piece at
+    /// most. Returns whether anything moved.
+    fn step(w: *Flow, half_close: bool) HostFrames.FeedError!bool {
+        w.crossed = false;
+        var moved = false;
+        while (true) {
+            const held = w.pending();
+            if (held.len > 0) {
+                switch (w.to.tryWrite(held) catch return w.lost(moved)) {
+                    .moved => |n| {
+                        w.wrote(n);
+                        moved = true;
+                        if (w.pending().len > 0) return true;
+                    },
+                    .want_read => {
+                        w.crossed = true;
+                        return moved;
+                    },
+                    .want_write => return moved,
+                    .ended => return w.lost(moved),
+                }
+            }
+            switch (w.state) {
+                .open => {
+                    // One piece at a time, so that neither way keeps the other waiting.
+                    if (moved) return true;
+                    switch (w.from.tryRead(w.buf) catch return w.lost(moved)) {
+                        .moved => |n| {
+                            try w.took(n);
+                            moved = true;
+                            if (w.pending().len == 0) return true;
+                        },
+                        .want_read => return moved,
+                        .want_write => {
+                            w.crossed = true;
+                            return moved;
+                        },
+                        .ended => w.state = .ending,
+                    }
+                },
+                .ending => {
+                    if (w.frames) |f| {
+                        f.finish();
+                        if (w.pending().len > 0) continue;
+                    }
+                    if (half_close) _ = c.shutdown(w.to.fd, c.SHUT.WR);
+                    w.state = .done;
+                    return true;
+                },
+                .done => return moved,
+            }
+        }
+    }
+
+    /// The side it reads was reset, or the one it writes to takes nothing more.
+    fn lost(w: *Flow, moved: bool) bool {
+        w.state = .done;
+        return moved;
+    }
+
+    fn isDone(w: *const Flow) bool {
+        return switch (w.state) {
+            .done => true,
+            .open, .ending => false,
+        };
+    }
+
+    fn isOpen(w: *const Flow) bool {
+        return switch (w.state) {
+            .open => true,
+            .ending, .done => false,
+        };
+    }
+};
+
+/// The bytes of a connection going both ways at once.
+const Tunnel = struct {
+    /// From the program to its host.
+    up: Flow,
+    /// From the host to the program.
+    down: Flow,
+    /// Whether the end of one side is told to the other, and the other way goes on. Else the end
+    /// of one side ends both, once what was read is written.
+    half_close: bool,
+    /// How long nothing may move, either way.
+    idle_ms: i32,
+
+    /// Runs until both ways are done, nothing moved for `idle_ms`, or the connection is
+    /// cancelled. Returns why the host's frames could not be read or searched, if that ended it.
+    fn run(t: *Tunnel) ?HostFrames.FeedError {
+        var deadline = net.deadlineIn(t.idle_ms);
+        while (true) {
+            var moved = false;
+            for ([_]*Flow{ &t.up, &t.down }, [_]*Flow{ &t.down, &t.up }) |w, other| {
+                if (w.isDone()) continue;
+                if (w.step(t.half_close) catch |err| return err) moved = true;
+                if (!t.half_close and !w.isOpen() and other.isOpen()) other.state = .ending;
+            }
+            if (t.up.isDone() and t.down.isDone()) return null;
+            if (moved) deadline = net.deadlineIn(t.idle_ms);
+            t.wait(deadline) catch return null;
+        }
+    }
+
+    /// Waits until one of the ways may go on.
+    fn wait(t: *const Tunnel, deadline: i64) net.Error!void {
+        const program = t.up.from;
+        const host = t.up.to;
+        var fds = [3]c.pollfd{
+            .{ .fd = -1, .events = 0, .revents = 0 },
+            .{ .fd = -1, .events = 0, .revents = 0 },
+            .{ .fd = if (program.cancel >= 0) program.cancel else host.cancel, .events = c.POLL.IN, .revents = 0 },
+        };
+        var now = false;
+        for ([_]*const Flow{ &t.up, &t.down }) |w| {
+            if (w.isDone()) continue;
+            const writes = w.pending().len > 0;
+            const s = if (writes) w.to else w.from;
+            // A way that has nothing to write and reads no more goes on at once.
+            if (!writes and (!w.isOpen() or s.buffered())) now = true;
+            const p = &fds[if (s == program) 0 else 1];
+            p.fd = s.fd;
+            p.events |= if (writes != w.crossed) c.POLL.OUT else c.POLL.IN;
+        }
+        while (true) {
+            const rc = c.poll(&fds, 3, if (now) 0 else try net.leftMs(deadline));
+            if (rc >= 0) {
+                if (fds[2].revents != 0) return error.Closed;
+                if (rc == 0 and !now) return error.TimedOut;
+                return;
+            }
+            switch (c.errno(rc)) {
+                .INTR => {},
+                else => return error.Closed,
+            }
+        }
+    }
+};
 
 /// The frames a host sends after `101`, inspected frame by frame (`ending-the-encrypted-connection-v2`):
 /// uncompressed payloads are searched/redacted in place when secrets are attached, control frames
@@ -1706,6 +1884,8 @@ const HostFrames = struct {
     saved_removals: redact.Removals = .{},
     /// Cleared outbound bytes preceding any bytes still buffered in `r` (strict FIFO order).
     plain_out: std.ArrayList(u8) = .empty,
+    /// How many of those were sent.
+    plain_sent: usize = 0,
     /// Raw wire bytes held for the compressed message currently being decoded and searched.
     comp_held: std.ArrayList(u8) = .empty,
     comp_active: bool = false,
@@ -1885,55 +2065,35 @@ const HostFrames = struct {
         f.control_len = 0;
     }
 
-    /// Sends the program what may go now, and hands the same bytes to `tap`: a reply's reading
-    /// map reads its messages as the program receives them, every value of a secret in them
-    /// replaced (`reading-maps-and-provider-extensions`).
-    fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32, tap: ?*Tap) net.Error!void {
-        if (f.plain_out.items.len > 0) {
-            if (tap) |t| t.bytes(f.plain_out.items);
-            try client.writeAll(f.plain_out.items, idle_ms);
-            if (f.plain_out.capacity > 256 * 1024) {
-                f.plain_out.clearAndFree(f.gpa);
-            } else {
-                f.plain_out.clearRetainingCapacity();
-            }
+    /// What may go to the program now, or its first part. The same bytes until `wrote`, as long
+    /// as nothing is fed.
+    fn outgoing(f: *const HostFrames) []const u8 {
+        if (f.plain_sent < f.plain_out.items.len) return f.plain_out.items[f.plain_sent..];
+        return if (f.r) |r| r.ready() else &.{};
+    }
+
+    /// The first `n` bytes of `outgoing` were sent. `tap` is handed them: a reply's reading map reads
+    /// its messages as the program receives them, every value of a secret in them replaced
+    /// (`reading-maps-and-provider-extensions`).
+    fn wrote(f: *HostFrames, n: usize, tap: ?*Tap) void {
+        if (tap) |t| t.bytes(f.outgoing()[0..n]);
+        if (f.plain_sent == f.plain_out.items.len) {
+            if (f.r) |r| r.consume(n);
+            return;
         }
-        if (f.r) |r| {
-            const ready = r.ready();
-            if (ready.len == 0) return;
-            if (tap) |t| t.bytes(ready);
-            try client.writeAll(ready, idle_ms);
-            r.consume(ready.len);
-        }
+        f.plain_sent += n;
+        if (f.plain_sent < f.plain_out.items.len) return;
+        f.plain_sent = 0;
+        if (f.plain_out.capacity > 256 * 1024) {
+            f.plain_out.clearAndFree(f.gpa);
+        } else f.plain_out.clearRetainingCapacity();
+    }
+
+    /// Nothing more comes from the host: what the search held back goes too.
+    fn finish(f: *HostFrames) void {
+        if (f.r) |r| r.finish();
     }
 };
-
-/// `tunnel`, with the host's side inspected by `frames`. Returns why the host's frames could not
-/// be read or searched, or null when the connection ended.
-fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames, idle_ms: i32) ?HostFrames.FeedError {
-    var buf: [read_max]u8 = undefined;
-    while (true) {
-        const ready = net.waitEither(client, upstream, idle_ms) catch break;
-        const from_program = switch (ready) {
-            .first => true,
-            .second => false,
-        };
-        if (from_program) {
-            const n = client.read(&buf, idle_ms) catch break;
-            if (n == 0) break;
-            if (up) |t| t.bytes(buf[0..n]);
-            upstream.writeAll(buf[0..n], idle_ms) catch break;
-        } else {
-            const n = upstream.read(&buf, idle_ms) catch break;
-            if (n == 0) break;
-            frames.feed(buf[0..n]) catch |err| return err;
-            frames.flush(client, idle_ms, down) catch break;
-        }
-    }
-    if (frames.r) |r| r.finish();
-    bestEffort(frames.flush(client, idle_ms, down));
-    return null;
-}
 
 /// `text` with its `%XX` escapes decoded, in `buf`. Null when it does not fit.
 fn percentDecoded(text: []const u8, buf: []u8) ?[]const u8 {
@@ -3671,7 +3831,6 @@ const Exchange = struct {
     /// are attached every payload is searched before forwarding (`ending-the-encrypted-connection-v2`).
     fn relayUpgraded(self: *Exchange, route: ?model.Route, head_len: usize, ws_ext: ws.Extensions) OneError!void {
         const shared = self.conn.shared;
-        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         var up_tap: ?Tap = null;
@@ -3712,22 +3871,20 @@ const Exchange = struct {
             .server_no_context_takeover = ws_ext.server_no_context_takeover,
         };
         defer frames.deinit();
-        // What already came after the two heads.
+        // What already came after the two heads goes first.
         if (self.ulen > head_len) {
-            const early = self.ubuf[head_len..self.ulen];
-            frames.feed(early) catch |err| return self.cutFrames(&frames, err);
-            try frames.flush(client, idle_ms, if (down_tap) |*t| t else null);
+            frames.feed(self.ubuf[head_len..self.ulen]) catch |err| return self.cutFrames(&frames, err);
         }
         self.ulen = 0;
-        if (self.clen > 0) {
-            if (up_tap) |*t| t.bytes(self.cbuf[0..self.clen]);
-            try upstream.writeAll(self.cbuf[0..self.clen], idle_ms);
-            self.clen = 0;
-        }
-        const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, &frames, idle_ms);
-        if (err) |e| {
-            return self.cutFrames(&frames, e);
-        }
+        if (up_tap) |*t| t.bytes(self.cbuf[0..self.clen]);
+        var t: Tunnel = .{
+            .up = .{ .from = client, .to = upstream, .buf = self.cbuf, .end = self.clen, .tap = if (up_tap) |*x| x else null },
+            .down = .{ .from = upstream, .to = client, .buf = self.ubuf, .tap = if (down_tap) |*x| x else null, .frames = &frames },
+            .half_close = false,
+            .idle_ms = self.idleMs(),
+        };
+        self.clen = 0;
+        if (t.run()) |err| return self.cutFrames(&frames, err);
         self.noteRemovals(&frames.saved_removals, "websocket");
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
@@ -5644,6 +5801,16 @@ fn requestAfterHello(p: Peer, buf: []u8) ![]const u8 {
     return buf[0..n];
 }
 
+/// Waits until the record holds `want`: a connection is recorded by its own thread as it ends.
+fn waitRecorded(h: *Harness, want: []const u8) !void {
+    const deadline = net.deadlineIn(5000);
+    while (std.mem.find(u8, try h.lines(), want) == null) {
+        _ = net.leftMs(deadline) catch return error.NotRecorded;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
 test "a handoff refused and closed before its request is sent still reads the refusal" {
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"limited","allow":["example.com"],"roots":"r"}
@@ -5701,7 +5868,7 @@ test "a connection handed over on the Unix socket reaches the host the computer 
     try testing.expectEqual(@as(u8, 0x16), host.got[0]); // The hello came first, as sent.
     var want_buf: [128]u8 = undefined;
     const want = try std.fmt.bufPrint(&want_buf, "\"host\":\"example.com\",\"address\":\"127.0.0.1:{d}\",\"way\":\"passed\"", .{host.port});
-    try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
+    try waitRecorded(h, want);
 
     // Without the test's way to reach loopback, the same handoff is refused before any dial.
     h.shared.dial = .{};
@@ -6078,7 +6245,9 @@ test "B4: open mode passes non-TLS TCP connections unread while limited mode ref
     }
     try testing.expect(std.mem.endsWith(u8, buf[0..n], "\r\n\r\nok"));
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
-    try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"passed\"") != null);
+    // The program is done too: the connection ends, and is recorded with what went each way.
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(fd, c.SHUT.WR));
+    try waitRecorded(h, "\"way\":\"passed\"");
 
     // Narrow to limited: plain non-TLS TCP is refused.
     try h.apply(
@@ -6787,15 +6956,17 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
                 w.err = e;
                 return;
             };
-            w.frames.flush(w.client, 2000, null) catch |e| {
-                w.err = e;
-                return;
-            };
-            if (w.frames.r) |r| r.finish();
-            w.frames.flush(w.client, 2000, null) catch |e| {
-                w.err = e;
-                return;
-            };
+            for (0..2) |_| {
+                while (w.frames.outgoing().len > 0) {
+                    const ready = w.frames.outgoing();
+                    w.client.writeAll(ready, 2000) catch |e| {
+                        w.err = e;
+                        return;
+                    };
+                    w.frames.wrote(ready.len, null);
+                }
+                w.frames.finish();
+            }
             _ = c.shutdown(w.client.fd, c.SHUT.WR);
         }
     };
@@ -6954,5 +7125,161 @@ test "a compressed reply whose body comes after its head reaches the program wit
         if (holds) {
             try testing.expect(std.mem.find(u8, got, "VAL-k-0123456789abcdef") == null);
         } else try testing.expectEqualSlices(u8, coded, got[head.len..]);
+    }
+}
+
+/// A connection passed unread between two socket pairs, on its own thread.
+const Passed = struct {
+    client: net.Stream,
+    upstream: net.Stream,
+    program: Peer,
+    host: Peer,
+    idle_ms: i32,
+    thread: std.Thread = undefined,
+
+    fn open(idle_ms: i32) !*Passed {
+        var a: [2]c.fd_t = undefined;
+        var b: [2]c.fd_t = undefined;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &a)) return error.NoSocket;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &b)) return error.NoSocket;
+        if (@hasDecl(c.SO, "NOSIGPIPE")) {
+            const one: c_int = 1;
+            for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        }
+        try net.setNonBlocking(a[0]);
+        try net.setNonBlocking(b[0]);
+        const p = try testing.allocator.create(Passed);
+        p.* = .{ .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .program = .{ .fd = a[1] }, .host = .{ .fd = b[1] }, .idle_ms = idle_ms };
+        p.thread = try std.Thread.spawn(.{}, run, .{p});
+        return p;
+    }
+
+    fn run(p: *Passed) void {
+        tunnel(&p.client, &p.upstream, p.idle_ms);
+        p.client.end(false);
+        p.upstream.end(false);
+    }
+
+    fn close(p: *Passed) void {
+        _ = c.close(p.program.fd);
+        _ = c.close(p.host.fd);
+        p.thread.join();
+        testing.allocator.destroy(p);
+    }
+};
+
+test "a program that closes its writing side after its request still reads the whole reply on a connection passed unread" {
+    const p = try Passed.open(5000);
+    defer p.close();
+    var buf: [256]u8 = undefined;
+    try p.program.write("what is the time?");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(p.program.fd, c.SHUT.WR));
+    // The host reads the request to its end, as a server of a one-shot protocol does, then
+    // answers.
+    var n: usize = 0;
+    while (true) {
+        const k = try p.host.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("what is the time?", buf[0..n]);
+    try p.host.write("noon");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(p.host.fd, c.SHUT.WR));
+    n = 0;
+    while (true) {
+        const k = try p.program.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expectEqualStrings("noon", buf[0..n]);
+}
+
+/// Sends `total` bytes of `x` from its own thread, whatever comes back meanwhile.
+const Sender = struct {
+    peer: Peer,
+    total: usize,
+    fn run(s: Sender) void {
+        const piece: [32 * 1024]u8 = @splat('x');
+        var left = s.total;
+        while (left > 0) {
+            const n = @min(left, piece.len);
+            s.peer.write(piece[0..n]) catch return;
+            left -= n;
+        }
+    }
+};
+
+/// A host that answers each piece before it reads the next, in WebSocket frames when `framed`.
+const Echo = struct {
+    peer: Peer,
+    framed: bool,
+    fn run(e: Echo) void {
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            const n = e.peer.readSome(&buf) catch return;
+            if (n == 0) return;
+            if (e.framed) {
+                var head: [4]u8 = .{ 0x82, 126, 0, 0 };
+                std.mem.writeInt(u16, head[2..4], @intCast(n), .big);
+                e.peer.write(&head) catch return;
+            }
+            e.peer.write(buf[0..n]) catch return;
+        }
+    }
+};
+
+/// Has a program send `total` bytes while it reads, to a host that answers as it reads, and
+/// returns how many bytes of the answers came back.
+fn echoed(program: Peer, host: Peer, framed: bool, total: usize) !usize {
+    const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = program, .total = total }});
+    defer sender.join();
+    const echo = try std.Thread.spawn(.{}, Echo.run, .{Echo{ .peer = host, .framed = framed }});
+    defer echo.join();
+    // Whatever stands still is cut, so that both threads end.
+    defer _ = c.shutdown(program.fd, c.SHUT.RDWR);
+    defer _ = c.shutdown(host.fd, c.SHUT.RDWR);
+    var got: usize = 0;
+    var buf: [64 * 1024]u8 = undefined;
+    while (got < total) {
+        const n = program.readSome(&buf) catch 0;
+        if (n == 0) break;
+        for (buf[0..n]) |b| got += @intFromBool(b == 'x');
+    }
+    return got;
+}
+
+const both_ways_total = 8 * 1024 * 1024;
+
+test "both sides sending a lot at once never stand still on a connection passed unread" {
+    const p = try Passed.open(1000);
+    defer p.close();
+    try testing.expectEqual(@as(usize, both_ways_total), try echoed(p.program, p.host, false, both_ways_total));
+}
+
+/// A policy that reads `api.example.com`, which gets no secret.
+const reads_without_secret =
+    \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+;
+const ws_key_line = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+const ws_accept_line = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+
+/// Opens a WebSocket on `t`, with `extensions` (whole header lines, or empty) on both heads.
+fn openWebSocket(t: *TestConn, comptime extensions: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ extensions ++ "\r\n");
+    _ = try t.host.message(&buf);
+    try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ extensions ++ "\r\n");
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&buf), "HTTP/1.1 101 "));
+}
+
+test "both sides sending a lot at once never stand still on a WebSocket" {
+    for ([_][]const u8{reads_without_secret}) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 1000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, true, both_ways_total));
     }
 }
