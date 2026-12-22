@@ -38,6 +38,13 @@ struct ExtensionsPanel: View {
         return computers.first
     }
 
+    /// The extension shown, and marked in the list: the one selected while there is one, else the
+    /// first.
+    static func shownRow(selected: String?, rows: [String]) -> String? {
+        if let selected, rows.contains(selected) { return selected }
+        return rows.first
+    }
+
     private var rows: [ExtensionCatalogRow] {
         ExtensionCatalog.rows(list: store.extensionList.value, projection: store.projection, computer: computer)
     }
@@ -53,7 +60,7 @@ struct ExtensionsPanel: View {
                 Hairline()
                 HStack(spacing: 0) {
                     ExtensionList(
-                        store: store, rows: rows, selected: selected, onSelect: { id in
+                        store: store, rows: rows, selected: Self.shownRow(selected: selected, rows: rows.map(\.id)), onSelect: { id in
                             selected = id
                             file = "manifest.json"
                         })
@@ -154,7 +161,8 @@ struct ExtensionsPanel: View {
                 ActionButton(title: DesignCopy.Extensions.importFile, role: .secondary, size: .compact) { choosingFile = true }
             }
         } else {
-            let row = rows.first { $0.id == selected } ?? rows[0]
+            let shown = Self.shownRow(selected: selected, rows: rows.map(\.id))
+            let row = rows.first { $0.id == shown } ?? rows[0]
             ExtensionDetail(store: store, row: row, computer: computer, file: $file)
                 .id(row.id)
         }
@@ -198,9 +206,8 @@ private struct ExtensionList: View {
                         .accessibilityLabel(DesignCopy.Extensions.loading)
                     }
                 } else {
-                    let first = rows.first?.id
                     ForEach(rows) { row in
-                        ExtensionListRow(row: row, isSelected: row.id == (selected ?? first)) { onSelect(row.id) }
+                        ExtensionListRow(row: row, isSelected: row.id == selected) { onSelect(row.id) }
                     }
                 }
             }

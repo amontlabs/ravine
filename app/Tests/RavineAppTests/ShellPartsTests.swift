@@ -57,4 +57,11 @@ import Testing
         #expect(NewComputerPanel.shownHost(picked: .local, in: nil) == .local)
         await h.cleanUp()
     }
+
+    @Test func theExtensionListMarksTheOneShownOnceTheOnePickedIsRemoved() {
+        #expect(ExtensionsPanel.shownRow(selected: "b", rows: ["a", "b"]) == "b")
+        #expect(ExtensionsPanel.shownRow(selected: "b", rows: ["a"]) == "a")
+        #expect(ExtensionsPanel.shownRow(selected: nil, rows: ["a"]) == "a")
+        #expect(ExtensionsPanel.shownRow(selected: "b", rows: []) == nil)
+    }
 }
