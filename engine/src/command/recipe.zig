@@ -1,6 +1,6 @@
 //! Recipe definitions, isolated resolution, preflight, updates, and cached disks. A lock that comes
 //! from elsewhere is used once each nixpkgs commit it names is known to be on the branch recipes
-//! are built from (`holdToBranch`). A remote build
+//! are built from (`holdToBranch`), before it is sent to a server too. A remote build
 //! sends the recipe and its lock through the registered host's SSH session. On either host, the
 //! helper builds in an isolated computer and the builder checks the resulting disk before it
 //! enters the cache.
@@ -52,6 +52,10 @@ fn act(world: *const World, req: *const parse.Request, args: parse.RecipeArgs) E
     switch (args) {
         .plan => |p| if (isFile(p.source)) return planFile(world, p.source, p.arch orelse native_arch, req.json),
         .add, .update, .list, .show, .remove, .build, .import_and_build, .stamp => {},
+        .holds_locks => {
+            try world.out.writeAll(holds_locks_line ++ "\n");
+            return null;
+        },
     }
     var data_buf: sys.PathBuf = undefined;
     const data = req.data orelse (io.default_data.defaultData(&data_buf, world.env, world.darwin) catch return .data_dir_too_long) orelse return .no_data_dir;
@@ -65,6 +69,8 @@ fn act(world: *const World, req: *const parse.Request, args: parse.RecipeArgs) E
         .remove => |name| remove(world, &registry, name),
         .build => |b| build(world, &registry, b.name, req.host, b.paths),
         .import_and_build => |name| importAndBuild(world, &registry, name, askInComputer),
+        // Answered above: it takes no data directory.
+        .holds_locks => null,
         .stamp => |s| stamp(world, &registry, s.name, s.dir, s.disk_mib),
     };
 }
@@ -680,6 +686,74 @@ fn runRemoteSsh(
     return .{ .recipe = remote_fail };
 }
 
+/// What `ravine recipe holds-locks` prints: a `ravine` that knows the words asks about the commits
+/// of a lock it is sent (`importAndBuild`), and an older one does not know them.
+const holds_locks_line = "ravine-holds-locks 1";
+
+/// Holds a lock to the branch before it is sent to the server `name`: here when this machine has
+/// a base system to ask from, else by the server, when its `ravine` asks by itself. A lock whose
+/// commits are known is sent at once.
+fn holdBeforeSending(world: *const World, data: []const u8, name: []const u8, ssh_target: []const u8, ravine: []const u8, resolved: *const nix.Resolved) Error!?Failure {
+    const known = nix.holdsCommits(resolved.nix_version) and checked.unknown(&sys.real, data, resolved).len == 0;
+    if (known) return null;
+    // The paths given with the command are the server's: here only this machine's own are used.
+    var base_buf: sys.PathBuf = undefined;
+    const base = (if (world.env.get("RAVINE_BASE_DISK")) |given|
+        sys.pathZ(&base_buf, "{s}", .{given})
+    else
+        sys.pathZ(&base_buf, "{s}/base/disk.raw", .{data})) catch return .{ .recipe = .recipe_io_failed };
+    const base_here = store.nonEmptyFile(&sys.real, base);
+    if (base_here or !nix.holdsCommits(resolved.nix_version)) return holdToBranch(world, data, resolved, .elsewhere, .{}, askInComputer);
+    return switch (try holdsLocks(world, ssh_target, ravine)) {
+        .yes => null,
+        .no => {
+            try world.err.print("Update the server: ravine server update {s} --bundle <dir>\n", .{name});
+            try world.err.flush();
+            return .{ .recipe = .recipe_server_outdated };
+        },
+        .failed => |f| f,
+    };
+}
+
+/// Whether the server's own `ravine` asks about the commits of a lock it is sent. What an older one
+/// says of words it does not know is for no one, and is not printed.
+fn holdsLocks(world: *const World, ssh_target: []const u8, ravine: []const u8) Error!union(enum) { yes, no, failed: Failure } {
+    const opts = calls.optionsFor(world, true);
+    const child = remote.spawnWithStderr(opts.ssh_path, ssh_target, &.{ ravine, "recipe", "holds-locks" }, opts.ssh_connect_timeout_s) catch return .{ .failed = .host_unreachable };
+    defer sys.close(child.stderr_fd);
+    var reaped = false;
+    defer if (!reaped) {
+        sys.close(child.fd);
+        remote.reap(child.pid);
+    };
+    _ = c.shutdown(child.fd, c.SHUT.WR);
+    const deadline = calls.within(world.server_limits.ready(opts.ssh_connect_timeout_s));
+    var said: Writer.Allocating = .init(world.gpa);
+    defer said.deinit();
+    _ = calls.passOn(&said.writer, child.fd, .text, deadline) catch |err| switch (err) {
+        error.ReadFailed => return .{ .failed = .host_unreachable },
+        error.TimedOut => return .{ .failed = .server_stopped },
+    };
+    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
+    reaped = true;
+    sys.close(child.fd);
+    switch (ended) {
+        .exited => |code| {
+            if (code == 0 and std.mem.indexOf(u8, said.written(), holds_locks_line) != null) return .yes;
+            if (code != 255) return .no;
+        },
+        .signalled, .gone => {},
+    }
+    // What ssh says of a server it cannot reach.
+    var buf: [4096]u8 = undefined;
+    const n = sys.readSome(child.stderr_fd, &buf) catch |err| switch (err) {
+        error.ReadFailed => return .{ .failed = .host_unreachable },
+    };
+    try text.writeLines(world.err, buf[0..n], .text);
+    try world.err.flush();
+    return .{ .failed = .host_unreachable };
+}
+
 /// Sends the recipe and its lock to the registered host `name`, which checks them for its own
 /// architecture and keeps the recipe's disk, building it when it is not kept. What the host
 /// prints is written to `out`.
@@ -692,6 +766,7 @@ fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []cons
     };
     defer hosts.deinit();
     const host = hosts.find(name) orelse return .unknown_host;
+    if (try holdBeforeSending(world, data, name, host.ssh_target, host.remote_ravine_path orelse "ravine", &loaded.resolved.value)) |failed| return failed;
     const command = [_][]const u8{ host.remote_ravine_path orelse "ravine", "recipe", "import-and-build", recipe_name, "--data", host.remote_data_dir orelse "" };
     const words = if (host.remote_data_dir != null) command[0..] else command[0..4];
     return runRemoteSsh(world, out, .text, host.ssh_target, words, &transfer, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);

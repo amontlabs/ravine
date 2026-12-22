@@ -5591,6 +5591,73 @@ test "ravine recipe build sends TOML and its lock inline over SSH to a registere
     }
 }
 
+test "a lock nothing vouched for is not sent to a server that would build it unasked" {
+    var local = try support.TmpDir.make("cmd-recipe-send");
+    defer local.remove();
+    var remote_data = try support.TmpDir.make("cmd-recipe-sent");
+    defer remote_data.remove();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A recipe an earlier Ravine registered: no commit of its lock is noted.
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = local.path() };
+    var resolved = try makeTestResolved(recipe_system);
+    defer resolved.deinit();
+    var diag: recipes.toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "tools", recipe_system, &resolved.value, &diag);
+    const host = try runArgs(&.{ "host", "add", "devbox", "me@devbox", "--data", local.path(), "--remote-data", remote_data.path() }, .{});
+    defer host.deinit();
+    try host.expectCode(0);
+    const sessions_path = try std.fmt.allocPrint(arena, "{s}/sessions", .{local.path()});
+    const old = try std.fmt.allocPrint(arena,
+        \\printf '%s\n' "$3" >> '{s}'
+        \\cat >/dev/null
+        \\[ "$3" = import-and-build ] && exit 0
+        \\echo 'ravine: Wrong arguments for ravine recipe.' >&2
+        \\exit 2
+    , .{sessions_path});
+    const new = try std.fmt.allocPrint(arena,
+        \\printf '%s\n' "$3" >> '{s}'
+        \\shift
+        \\exec '{s}' "$@"
+    , .{ sessions_path, ravine_bin.path });
+    var old_buf: sys.PathBuf = undefined;
+    const old_ssh = try io.remote.writeFakeSsh(local.path(), "ssh-old", old, &old_buf);
+    var new_buf: sys.PathBuf = undefined;
+    const new_ssh = try io.remote.writeFakeSsh(local.path(), "ssh-new", new, &new_buf);
+    const send = [_][]const u8{ "recipe", "build", "tools", "--host", "devbox" };
+
+    // This machine has no base system to ask GitHub from, and the server would not ask either.
+    const outdated = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer outdated.deinit();
+    try outdated.expectCode(1);
+    try expectHolds(outdated.err, "ravine server update devbox --bundle");
+    try expectLacks(outdated.err, "Wrong arguments");
+    // One that asks is sent it, and says what it finds.
+    const newer = try runIn(local.path(), &send, .{ .ssh = new_ssh });
+    defer newer.deinit();
+    try newer.expectCode(1);
+    try expectHolds(newer.err, "The host refused the recipe build.");
+    // With a base system here, this machine asks before anything is sent.
+    var base_buf: sys.PathBuf = undefined;
+    const base = try local.sub(&base_buf, "base");
+    try sys.mkdirPrivate(base);
+    try sys.writeFileAtomic(base, "disk.raw", "prepared disk");
+    const unasked = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer unasked.deinit();
+    try unasked.expectCode(2);
+    try expectHolds(unasked.err, "GitHub");
+    // Once its commits are known, no server is asked what it does.
+    try knowTestCommits(local.path());
+    const known = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer known.deinit();
+    try known.expectCode(0);
+
+    const sessions = try readFile(local.path(), "sessions");
+    defer gpa.free(sessions);
+    try testing.expectEqualStrings("holds-locks\nholds-locks\nimport-and-build\nimport-and-build\n", sessions);
+}
+
 test "ravine recipe build finds the published disk and stamp gives each copy its own token" {
     var tmp = try support.TmpDir.make("cmd-recipe-stamp");
     defer tmp.remove();
