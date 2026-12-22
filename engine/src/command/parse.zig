@@ -527,7 +527,13 @@ fn flagValue(args: []const []const u8, i: *usize, comptime name: []const u8) ?[]
     const a = args[i.*];
     if (std.mem.startsWith(u8, a, name ++ "=")) return a[name.len + 1 ..];
     if (!std.mem.eql(u8, a, name)) return null;
-    if (i.* + 1 == args.len) return "";
+    return nextWord(args, i) orelse "";
+}
+
+/// The value of a flag whose value was not written after `=`: the next word, with `i` moved to
+/// it, or null when there is none.
+fn nextWord(args: []const []const u8, i: *usize) ?[]const u8 {
+    if (i.* + 1 == args.len) return null;
     i.* += 1;
     return args[i.*];
 }
@@ -750,11 +756,7 @@ const ServerWords = struct {
 };
 
 fn takeServerFlagValue(args: []const []const u8, i: *usize, inline_value: ?[]const u8, slot: *?[]const u8, bad: *bool) void {
-    const value = inline_value orelse blk: {
-        if (i.* + 1 == args.len) break :blk "";
-        i.* += 1;
-        break :blk args[i.*];
-    };
+    const value = inline_value orelse nextWord(args, i) orelse "";
     if (value.len == 0 or slot.* != null) bad.* = true else slot.* = value;
 }
 
@@ -1130,14 +1132,8 @@ pub fn parse(args: []const []const u8) Request {
             if (globalOf(name)) |g| {
                 switch (g) {
                     .data => {
-                        const value = inline_value orelse blk: {
-                            if (i + 1 == args.len) break :blk null;
-                            i += 1;
-                            break :blk args[i];
-                        };
-                        if (value) |v| {
-                            if (v.len > 0) req.data = v else problem = problem orelse .{ .global_value = "data" };
-                        } else problem = problem orelse .{ .global_value = "data" };
+                        const value = inline_value orelse nextWord(args, &i) orelse "";
+                        if (value.len > 0) req.data = value else problem = problem orelse .{ .global_value = "data" };
                     },
                     .json, .help, .version, .llms, .schema => {
                         if (inline_value != null) problem = problem orelse .{ .global_value = @tagName(g) };
@@ -1159,12 +1155,7 @@ pub fn parse(args: []const []const u8) Request {
             // the word is the action's own.
             const own_flag = if (spec) |action_spec| flagNamed(action_spec, name) != null else false;
             if ((sameName(name, "host") or sameName(name, "server")) and !own_flag) {
-                const value = inline_value orelse blk: {
-                    if (i + 1 == args.len) break :blk null;
-                    i += 1;
-                    break :blk args[i];
-                };
-                const v = value orelse {
+                const v = inline_value orelse nextWord(args, &i) orelse {
                     problem = problem orelse .{ .global_value = if (sameName(name, "server")) "server" else "host" };
                     continue;
                 };
@@ -1200,13 +1191,9 @@ pub fn parse(args: []const []const u8) Request {
                     continue;
                 } else .on,
                 .id, .text, .choice, .number, .time, .path, .fd => blk: {
-                    const written_value = inline_value orelse raw: {
-                        if (i + 1 == args.len) {
-                            problem = .{ .no_value = p };
-                            break :blk .on;
-                        }
-                        i += 1;
-                        break :raw args[i];
+                    const written_value = inline_value orelse nextWord(args, &i) orelse {
+                        problem = .{ .no_value = p };
+                        continue;
                     };
                     const raw = switch (withoutHost(p, written_value, &named)) {
                         .word => |w| w,
@@ -1225,7 +1212,6 @@ pub fn parse(args: []const []const u8) Request {
                     };
                 },
             };
-            if (problem != null) continue;
             const slot = &parsed.slots[at];
             if (slot.len == p.most) {
                 problem = .{ .too_many = p };
