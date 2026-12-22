@@ -61,11 +61,33 @@ import Testing
         #expect(listed([gap(4, "silence", ["count": ["id": 5], "after": 3])], [fact("{\"count\":{\"id\":5},\"after\":3}")]) == [4, nil])
         #expect(listed([gap(4)], [fact("{\"count\":{\"id\":5},\"first\":4,\"miss")]) == [4, nil])
         #expect(listed([gap(4, "disk_gap", ["reason": "overflow"])], [fact("{\"reason\":\"overflow\"}")]) == [4, nil])
+        // One held line accounts for one gap, the last that matches: facts come oldest first.
+        let twice = DiffGapItem.of(lines: [gap(4)], receiptGaps: [fact(4), fact(9), fact(4)], computer: 1, pin: nil)
+        #expect(twice.map(\.id) == ["line:computer(1):4", "receipt:0", "receipt:1"])
         // A gap a program inside reports is not one Ravine found.
         let said = Wire.recordLine(
             seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: "report",
             fields: ["missing": 3], outside: "agent")
         #expect(DiffGapItem.of(lines: [said], receiptGaps: [], computer: 1, pin: nil).isEmpty)
         #expect(DiffGapItem.of(lines: [], receiptGaps: [fact("a")], computer: 1, pin: nil).map(\.text) == ["a"])
+    }
+
+    /// Each computer numbers its counts from one, and a fact does not say whose it is: across a fork a
+    /// line of the fork can have the very fields of a gap of the computer it was forked from.
+    @Test func aGapOfTheComputerForkedFromIsNotTakenForTheForks() {
+        let line = Wire.recordLine(
+            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 2, timeNs: 3_000_000_000, kind: "gap",
+            fields: ["count": ["id": 3], "after": 0, "missing": NSNull(), "cause": "source_died"], outside: "recorder")
+        let fact = PresentedFact(
+            kind: .gap, factKind: .gap, text: #"{"count":{"id":3},"after":0,"missing":null,"cause":"source_died"}"#)
+        func count(_ facts: Int, acrossAFork: Bool, whole: Bool) -> Int {
+            DiffGapItem.of(
+                lines: [line], receiptGaps: Array(repeating: fact, count: facts), computer: 2, pin: nil,
+                acrossAFork: acrossAFork, receiptIsWhole: whole).count
+        }
+        #expect(count(2, acrossAFork: true, whole: true) == 2, "the receipt names every gap: the line held is one of the two")
+        #expect(count(1, acrossAFork: true, whole: true) == 1)
+        #expect(count(1, acrossAFork: true, whole: false) == 2, "the line's own fact can be among those not sent")
+        #expect(count(1, acrossAFork: false, whole: false) == 1)
     }
 }

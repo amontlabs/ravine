@@ -247,7 +247,12 @@ struct DiffPaneView: View {
                 }
             }
             facts.linesByPath = byPath
-            facts.gaps = DiffGapItem.of(lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin)
+            let own = Set((store.checkpointsByComputer[computerId]?.value ?? []).map(\.id))
+            facts.gaps = DiffGapItem.of(
+                lines: span.receiptLines, receiptGaps: receiptGaps, computer: computerId, pin: pin,
+                acrossAFork: !span.window.ancestors.isEmpty || pair.map { !own.contains($0.from) } ?? false,
+                // Cut by line, the span holds the lines of the receipt and no other.
+                receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq)
             return facts
         }
     }
@@ -477,9 +482,15 @@ struct DiffGapItem: Identifiable, Equatable {
 
     /// The record's gap lines, newest first, then the gaps the receipt names, but for those whose own
     /// line is listed. The receipt sends its oldest facts and the app holds the newest lines, so
-    /// neither list has every gap of the span: one that cannot be told apart is listed twice.
+    /// neither list has every gap of the span: one that cannot be told apart is listed twice. A line
+    /// accounts for one gap, the last that matches it. A fact does not say whose record it is of, and
+    /// each computer numbers its counts from one: across a fork a line is known to be among the facts
+    /// only when the receipt sent them all.
     @MainActor
-    static func of(lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?) -> [DiffGapItem] {
+    static func of(
+        lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false,
+        receiptIsWhole: Bool = false
+    ) -> [DiffGapItem] {
         let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
             DiffGapItem(
                 id: "line:\(line.computer):\(line.seq)",
@@ -491,11 +502,19 @@ struct DiffGapItem: Identifiable, Equatable {
                 why: line.fields["why"]?.stringValue,
                 tampered: LensVerifyMark.isTampered(line, computer: computer, pin: pin))
         }
-        let held = Set(lines.lazy.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.fields))
-        let named = receiptGaps.enumerated().filter { _, fact in !(fieldsNamingALine(fact.text).map(held.contains) ?? false) }
-        return Array(recorded) + named.map { index, fact in
-            DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil)
+        var held: [[String: JSONValue]: Int] = [:]
+        if !acrossAFork || receiptIsWhole {
+            for line in lines where EpistemicClassifier.classify(recordLine: line) == .gap { held[line.fields, default: 0] += 1 }
         }
+        var named: [DiffGapItem] = []
+        for (index, fact) in receiptGaps.enumerated().reversed() {
+            if let fields = fieldsNamingALine(fact.text), let left = held[fields], left > 0 {
+                held[fields] = left - 1
+            } else {
+                named.append(DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil))
+            }
+        }
+        return Array(recorded) + named.reversed()
     }
 
     /// The fields of the line a fact was written from, when they name that line alone: the engine
