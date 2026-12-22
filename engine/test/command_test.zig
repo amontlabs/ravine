@@ -1127,6 +1127,51 @@ test "the command names the protocol it speaks, and no other, wherever it names 
     }
 }
 
+test "what secrets attach says a host still needs is a command that does it" {
+    var tmp = try support.TmpDir.make("cmd-attach-says");
+    defer tmp.remove();
+    const data = tmp.path();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    const added = try runProgram(&.{ "--data", data, "secrets", "add", "tok", "--host", "api.example.com", "--value-stdin" }, "cafe-4711-value");
+    defer added.deinit();
+    try added.expectCode(0);
+    for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const attached = try runIn(data, &.{ "secrets", "attach", "1", "api", "TOK" }, .{});
+    defer attached.deinit();
+    try attached.expectCode(0);
+    try support.waitIdle(data);
+    // The secret is attached: attaching it again is refused, so no advice names a flag of attach.
+    try expectLacks(attached.err, "--read");
+    try expectLacks(attached.err, "--allow");
+    // Each command it gives between backquotes is carried out.
+    var commands: usize = 0;
+    var parts = std.mem.splitScalar(u8, attached.err, '`');
+    _ = parts.next();
+    while (parts.next()) |said| : (_ = parts.next()) {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(gpa);
+        var it = std.mem.tokenizeScalar(u8, said, ' ');
+        try testing.expectEqualStrings("ravine", it.next().?);
+        while (it.next()) |word| try words.append(gpa, word);
+        const ran = try runIn(data, words.items, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+        commands += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), commands);
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

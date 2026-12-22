@@ -2193,10 +2193,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     for (hosts.constSlice()) |*h| {
         if (now_limited and !listed(&now.hosts, h)) {
-            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`.", .{ id, h.slice(), id, h.slice() });
         }
         if (!listed(&now.read_hosts, h)) {
-            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`.", .{ id, h.slice(), id, h.slice() });
         }
     }
     return null;
