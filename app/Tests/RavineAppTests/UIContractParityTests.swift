@@ -310,7 +310,7 @@ import Testing
                 outside: "boundary"),
         ].map(PresentedRecordLine.init)
 
-        let conversations = TrafficConversation.build(lines)
+        let conversations = TrafficConversation.build(lines.map(\.line))
         #expect(conversations.count == 1)
         #expect(conversations[0].model == "claude-sonnet-4")
         #expect(conversations[0].provider == "api.anthropic.com")

@@ -13,7 +13,8 @@ struct TrafficLensView: View {
     var sharedSpan: WorkspaceSpan? = nil
     var externalFilter: String? = nil
     var showsInspector: Bool = true
-    var selectedConversationRequest: String? = nil
+    /// The line whose call to show, asked from the Record lens.
+    var selectedLineRequest: RecordLineID? = nil
     var stepEvent: LensStepEvent? = nil
     var onCountChange: (@MainActor (Int) -> Void)? = nil
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
@@ -122,11 +123,9 @@ struct TrafficLensView: View {
         .onChange(of: allRequestsCount, initial: true) { _, count in
             onCountChange?(count)
         }
-        .onChange(of: selectedConversationRequest, initial: true) { _, requested in
-            guard let requested, !requested.isEmpty else { return }
-            if let matched = matchRequest(requested, in: allConversations) {
-                selectionId = matched.id
-            }
+        .onChange(of: selectedLineRequest, initial: true) { _, line in
+            guard let line, let request = TrafficConversation.request(holding: line, in: allConversations) else { return }
+            selectionId = request.id
         }
         .onChange(of: stepEvent) { _, event in
             guard let event else { return }
@@ -157,22 +156,6 @@ struct TrafficLensView: View {
         return conversations.first?.requests.first
     }
 
-    private func matchRequest(_ token: String, in conversations: [TrafficConversation]) -> TrafficRequestEntry? {
-        let parts = token.split(separator: "|", maxSplits: 1).map(String.init)
-        let colonParts = parts.count == 1 ? token.split(separator: ":", maxSplits: 1).map(String.init) : parts
-        let targetConv = colonParts[0]
-        let targetReq = colonParts.count > 1 ? colonParts[1] : nil
-        for conv in conversations where conv.conversation == targetConv {
-            if let targetReq, let matched = conv.requests.first(where: { $0.requestText == targetReq }) {
-                return matched
-            }
-            if let first = conv.requests.first {
-                return first
-            }
-        }
-        return nil
-    }
-
     private func computeSelectionSpan(_ request: TrafficRequestEntry?) -> SelectedRecordTimeSpan? {
         guard let line = (request?.reqLine ?? request?.lines.first)?.line else { return nil }
         let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
@@ -191,12 +174,9 @@ private struct TrafficCalls {
     let hasCalls: Bool
 
     init(_ lines: [RecordLine]) {
-        let calls = lines
-            .filter { $0.kind == .modelCall || $0.kind == .toolCall }
-            .map(PresentedRecordLine.init)
-        conversations = TrafficConversation.build(calls)
+        conversations = TrafficConversation.build(lines)
         requestCount = conversations.reduce(0) { $0 + $1.requests.count }
-        hasCalls = !calls.isEmpty
+        hasCalls = !conversations.isEmpty
     }
 }
 
@@ -298,7 +278,6 @@ enum TrafficFactParser {
         }
         guard let fact = fields["fact"]?.stringValue else { return nil }
         return stringValue(prefix: "conversation=", in: fact)
-            ?? stringValue(prefix: "reply_id=", in: fact)
     }
 
     static func requestIndex(in fields: [String: JSONValue]) -> String? {
@@ -343,6 +322,26 @@ enum TrafficFactParser {
     }
 }
 
+/// The call a line is about, on its computer: the request a connection numbers, since each
+/// connection counts its own from one. Lines that name no connection name their conversation.
+struct TrafficCallKey: Hashable {
+    let scope: RecordScope
+    let connection: String?
+    let conversation: String?
+    let request: String
+
+    init?(_ line: RecordLine) {
+        guard let request = TrafficFactParser.requestIndex(in: line.fields) else { return nil }
+        scope = line.computer
+        self.request = request
+        connection = line.fields["id"].map(WorkspaceRecordText.scalar)
+        conversation = connection == nil ? TrafficFactParser.conversation(in: line.fields) : nil
+    }
+
+    /// `2` in a conversation the lines name, `7·2` for the second request of connection 7.
+    var text: String { connection.map { "\($0)·\(request)" } ?? request }
+}
+
 /// One request within a conversation (`model_call` request/reply pair + its `tool_call` lines).
 struct TrafficRequestEntry: Identifiable {
     let id: String
@@ -359,6 +358,7 @@ struct TrafficRequestEntry: Identifiable {
     var provider: String? = nil
     var tokensIn: UInt64? = nil
     var tokensOut: UInt64? = nil
+    var status: String? = nil
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -370,93 +370,110 @@ struct TrafficConversation: Identifiable {
     let model: String?
     let requests: [TrafficRequestEntry]
 
-    static func build(_ calls: [PresentedRecordLine]) -> [TrafficConversation] {
-        struct MutableConv {
+    /// The model calls among `lines`, which come oldest first, each joined from its lines: those the
+    /// boundary wrote of what it read, and of the connection and the reply that carried them.
+    static func build(_ lines: [RecordLine]) -> [TrafficConversation] {
+        struct Connection: Hashable {
+            let scope: RecordScope
             let id: String
+        }
+        struct Group {
             let scope: RecordScope
             let conversation: String
-            var provider: String?
-            var model: String?
-            var reqOrder: [String] = []
-            var reqs: [String: TrafficRequestEntry] = [:]
-            var newestOrder: Int = 0
+            var requests: [TrafficRequestEntry] = []
         }
 
-        var convOrder: [String] = []
-        var convs: [String: MutableConv] = [:]
+        var conversations: [TrafficCallKey: String] = [:]
+        var statuses: [TrafficCallKey: String] = [:]
+        var hosts: [Connection: String] = [:]
+        for line in lines {
+            switch line.kind {
+            case .modelCall, .toolCall:
+                if let key = TrafficCallKey(line), let name = TrafficFactParser.conversation(in: line.fields) {
+                    conversations[key] = name
+                }
+            case .reply:
+                if let key = TrafficCallKey(line), let status = line.fields["status"] {
+                    statuses[key] = WorkspaceRecordText.scalar(status)
+                }
+                fallthrough
+            case .hostReached, .request:
+                if let id = line.fields["id"], let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                    hosts[Connection(scope: line.computer, id: WorkspaceRecordText.scalar(id))] = host
+                }
+            default: break
+            }
+        }
 
-        for (index, presented) in calls.enumerated() {
-            let line = presented.line
+        var requests: [TrafficRequestEntry] = []
+        var indexByCall: [TrafficCallKey: Int] = [:]
+        for (order, line) in lines.enumerated() where line.kind == .modelCall || line.kind == .toolCall {
             let f = line.fields
-            let convName = TrafficFactParser.conversation(in: f) ?? "—"
-            let convKey = "\(line.computer)|\(convName)"
-            if convs[convKey] == nil {
-                convOrder.append(convKey)
-                convs[convKey] = MutableConv(id: convKey, scope: line.computer, conversation: convName)
-            }
-            var conv = convs[convKey]!
-            conv.newestOrder = index
-
-            let reqText: String
-            let reqKey: String
-            if let reqIdx = TrafficFactParser.requestIndex(in: f) {
-                reqText = reqIdx
-                reqKey = "r:\(reqText)"
+            let key = TrafficCallKey(line)
+            let at: Int
+            if let known = key.flatMap({ indexByCall[$0] }) {
+                at = known
             } else {
-                reqText = "\(line.seq)"
-                reqKey = "s:\(line.seq)"
+                at = requests.count
+                let name = key.flatMap { conversations[$0] } ?? TrafficFactParser.conversation(in: f)
+                requests.append(TrafficRequestEntry(
+                    id: "\(line.computer)|\(name ?? "—")|\(key.map { "r:\($0.text)" } ?? "s:\(line.seq)")",
+                    computerScope: line.computer, conversation: name ?? "—", requestText: key?.text ?? "\(line.seq)",
+                    reqLine: nil, repLine: nil, toolLines: [], toolRequestCount: 0, lines: [], newestOrder: order,
+                    provider: key.flatMap { key in key.connection.flatMap { hosts[Connection(scope: key.scope, id: $0)] } },
+                    status: key.flatMap { statuses[$0] }))
+                if let key { indexByCall[key] = at }
             }
-            let entryId = "\(convKey)|\(reqKey)"
-            if conv.reqs[reqKey] == nil {
-                conv.reqOrder.append(reqKey)
-                conv.reqs[reqKey] = TrafficRequestEntry(
-                    id: entryId, computerScope: line.computer, conversation: convName,
-                    requestText: reqText, reqLine: nil, repLine: nil, toolLines: [],
-                    toolRequestCount: 0, lines: [], newestOrder: index)
+            let presented = PresentedRecordLine(line)
+            requests[at].newestOrder = order
+            requests[at].lines.append(presented)
+            let side = f["side"]?.stringValue ?? ""
+            let fact = f["fact"]?.stringValue
+            if line.kind == .toolCall {
+                requests[at].toolLines.append(presented)
+                // The boundary writes a tool the model asked for on the reply that asks for it.
+                if fact.map({ $0.hasPrefix("tool_call ") }) ?? (side == "request" || side.isEmpty) {
+                    requests[at].toolRequestCount += 1
+                }
+                continue
             }
-            var entry = conv.reqs[reqKey]!
-            entry.newestOrder = index
-            entry.lines.append(presented)
-
-            if line.kind == .modelCall {
-                let side = f["side"]?.stringValue ?? ""
-                if let m = TrafficFactParser.model(in: f) {
-                    conv.model = m
-                    entry.model = m
-                }
-                if let p = TrafficFactParser.provider(in: f) {
-                    conv.provider = p
-                    entry.provider = p
-                }
-                if let ti = TrafficFactParser.tokensIn(in: f) { entry.tokensIn = ti }
-                if let to = TrafficFactParser.tokensOut(in: f) { entry.tokensOut = to }
-                if side == "request" || (side.isEmpty && f["status"] == nil) {
-                    entry.reqLine = presented
-                } else {
-                    entry.repLine = presented
-                }
-            } else if line.kind == .toolCall {
-                entry.toolLines.append(presented)
-                let side = f["side"]?.stringValue ?? ""
-                if side == "request" || side.isEmpty {
-                    entry.toolRequestCount += 1
-                }
+            if let m = TrafficFactParser.model(in: f) { requests[at].model = m }
+            if let p = TrafficFactParser.provider(in: f) { requests[at].provider = p }
+            if let ti = TrafficFactParser.tokensIn(in: f) { requests[at].tokensIn = ti }
+            if let to = TrafficFactParser.tokensOut(in: f) { requests[at].tokensOut = to }
+            if let st = f["status"] { requests[at].status = WorkspaceRecordText.scalar(st) }
+            if side == "request" || (side.isEmpty && f["status"] == nil) {
+                // The first line of a side is where it begins.
+                requests[at].reqLine = requests[at].reqLine ?? presented
+            } else if fact == nil || requests[at].repLine == nil {
+                requests[at].repLine = presented
             }
-            conv.reqs[reqKey] = entry
-            convs[convKey] = conv
         }
 
-        return convOrder
-            .compactMap { convs[$0] }
-            .sorted { $0.newestOrder > $1.newestOrder }
-            .map { conv in
-                let sortedReqs = conv.reqOrder
-                    .compactMap { conv.reqs[$0] }
-                    .sorted { $0.newestOrder > $1.newestOrder }
-                return TrafficConversation(
-                    id: conv.id, computerScope: conv.scope, conversation: conv.conversation,
-                    provider: conv.provider, model: conv.model, requests: sortedReqs)
+        var groups: [String: Group] = [:]
+        for request in requests.sorted(by: { $0.newestOrder > $1.newestOrder }) {
+            let key = "\(request.computerScope)|\(request.conversation)"
+            groups[key, default: Group(scope: request.computerScope, conversation: request.conversation)].requests.append(request)
+        }
+        return groups.map { key, group in
+            // Calls no line ties together may be of several models: what they share is said, no more.
+            let named = group.conversation != "—"
+            func shared(_ value: KeyPath<TrafficRequestEntry, String?>) -> String? {
+                let values = group.requests.compactMap { $0[keyPath: value] }
+                return named || Set(values).count == 1 ? values.first : nil
             }
+            return TrafficConversation(
+                id: key, computerScope: group.scope, conversation: group.conversation,
+                provider: shared(\.provider), model: shared(\.model), requests: group.requests)
+        }
+        .sorted { ($0.requests.first?.newestOrder ?? 0) > ($1.requests.first?.newestOrder ?? 0) }
+    }
+
+    /// The request that holds `line`.
+    static func request(holding line: RecordLineID, in conversations: [TrafficConversation]) -> TrafficRequestEntry? {
+        conversations.lazy.flatMap(\.requests).first { request in
+            request.computerScope == line.scope && request.lines.contains { $0.line.seq == line.seq }
+        }
     }
 
     static func filter(_ conversations: [TrafficConversation], query: String) -> [TrafficConversation] {
@@ -469,6 +486,7 @@ struct TrafficConversation: Identifiable {
             if convMatches { return conv }
             let matchedReqs = conv.requests.filter { req in
                 if "request \(req.requestText)".lowercased().contains(q) { return true }
+                if req.model?.lowercased().contains(q) == true || req.provider?.lowercased().contains(q) == true { return true }
                 return req.toolLines.contains { tool in
                     let f = tool.line.fields
                     let name = TrafficFactParser.tool(in: f) ?? ""
@@ -564,7 +582,10 @@ private struct TrafficRequestRowView: View {
     var body: some View {
         let rq = request.reqLine
         let rp = request.repLine
-        let metric = rp.map { WorkbenchFormat.recordMetric(for: $0.line) } ?? ""
+        let metric = [
+            request.tokensIn.map { "\(WorkbenchFormat.tokens($0)) in" }, request.tokensOut.map { "\(WorkbenchFormat.tokens($0)) out" },
+            rp.flatMap { $0.line.fields["ms"]?.uint64Value ?? $0.line.fields["duration_ms"]?.uint64Value }.map(WorkbenchFormat.durationMs),
+        ].compactMap { $0 }.joined(separator: " · ")
         HStack(spacing: 0) {
             Color.clear.frame(width: 12)
             HStack(spacing: 4) {
@@ -591,9 +612,8 @@ private struct TrafficRequestRowView: View {
             }
 
             HStack(spacing: 0) {
-                if let rp {
-                    let status = rp.line.fields["status"].map(WorkspaceRecordText.scalar) ?? ""
-                    Text(verbatim: "reply \(status)")
+                if rp != nil {
+                    Text(verbatim: request.status.map { "reply \($0)" } ?? "reply")
                         .font(RavineFonts.font(size: 12.5))
                         .foregroundStyle(palette.ink)
                 } else {
@@ -712,7 +732,7 @@ private struct TrafficRequestInspector: View {
                 VStack(alignment: .leading, spacing: 5) {
                     seqLinkRow("seq", seq: rp.line.seq)
                     WorkbenchKeyValueGrid(items: [
-                        .init(key: "status", value: f["status"].map(WorkspaceRecordText.scalar) ?? "—"),
+                        .init(key: "status", value: request.status ?? "—"),
                         .init(key: "tokens in", value: (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
                         .init(key: "tokens out", value: (request.tokensOut ?? f["tokens_out"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
                         .init(key: "took", value: (f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value).map(WorkbenchFormat.durationMs) ?? "—"),
@@ -745,7 +765,9 @@ private struct TrafficRequestInspector: View {
                         let tool = TrafficFactParser.tool(in: f) ?? "tool"
                         let side = f["side"]?.stringValue ?? ""
                         let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
-                        let detail: String = if side == "reply" || f["exit"] != nil {
+                        let detail: String = if let fact = f["fact"]?.stringValue {
+                            ModelFactWords.text(fact)
+                        } else if side == "reply" || f["exit"] != nil {
                             "\(tool) · reply · exit \(f["exit"].map(WorkspaceRecordText.scalar) ?? "0")"
                         } else {
                             "\(tool)\(side.isEmpty ? "" : " · \(side)")\(target.isEmpty ? "" : " · \(target)")"

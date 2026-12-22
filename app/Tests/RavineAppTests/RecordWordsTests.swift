@@ -174,6 +174,12 @@ import Testing
             == "offers bash · request 1")
     }
 
+    /// The inspector shows the fact a line holds, not only the side it was read on.
+    @Test func theInspectorShowsTheFactOfAModelCall() {
+        let fields = WorkbenchRecordFormatter.inspectorFields(PresentedRecordLine(Self.call("tokens.output=340", seq: 1)))
+        #expect(fields.contains { $0.key == "fact" && $0.value == "tokens.output=340" })
+    }
+
     // MARK: Who
 
     /// The engine's line does not say who asked: a host you allowed is not said allowed by Ravine.
@@ -192,5 +198,54 @@ import Testing
         #expect(tool("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file cut=true") == "read file")
         #expect(tool("tool_call index=0 runs=program kind=tool_use id=x name=evil name=bash") == nil)
         #expect(TrafficFactParser.model(in: ["fact": .string("model_asked=my model")]) == "my model")
+    }
+
+    // MARK: Traffic
+
+    @MainActor
+    static func conversations(_ lines: [RecordLine]) -> [TrafficConversation] {
+        TrafficConversation.build(lines)
+    }
+
+    /// Each connection counts its requests from one: the first request of two connections are two
+    /// calls, each with its own model, host, status, tokens and tools.
+    @MainActor
+    @Test func theSameRequestNumberOnTwoConnectionsIsTwoCalls() throws {
+        let lines = [
+            Self.line("host_reached", ["id": 7, "host": "api.anthropic.com", "way": "ended"], seq: 1, outside: "boundary"),
+            Self.call("model_asked=claude-sonnet-5-6", seq: 2, side: "request"),
+            Self.line("host_reached", ["id": 8, "host": "api.openai.com", "way": "ended"], seq: 3, outside: "boundary"),
+            Self.call("model_asked=gpt-6", seq: 4, connection: 8, side: "request"),
+            Self.line("reply", ["status": 200, "coding": "", "body": "sse", "id": 7, "request": 1, "host": "api.anthropic.com"], seq: 5, outside: "boundary"),
+            Self.call("reply_id=msg_1", seq: 6),
+            Self.call("tokens.output=1", seq: 7),
+            Self.call("tokens.output=340", seq: 8),
+            Self.call("tool_call index=0 runs=program kind=tool_use id=toolu_01 name=bash", seq: 9),
+            Self.call("tokens.output=20", seq: 10, connection: 8),
+            Self.call("model_asked=claude-sonnet-5-6", seq: 11, request: 2, side: "request"),
+        ]
+        let conversations = Self.conversations(lines)
+        #expect(conversations.count == 1, "no line names a conversation: a reply's id is not one")
+        let requests = try #require(conversations.first).requests
+        #expect(requests.count == 3)
+        let first = try #require(requests.first { $0.lines.contains { $0.line.seq == 2 } })
+        #expect(first.model == "claude-sonnet-5-6" && first.provider == "api.anthropic.com" && first.status == "200")
+        #expect(first.tokensOut == 340)
+        #expect(first.toolRequestCount == 1)
+        #expect(first.lines.map(\.line.seq) == [2, 6, 7, 8, 9])
+        let other = try #require(requests.first { $0.lines.contains { $0.line.seq == 4 } })
+        #expect(other.model == "gpt-6" && other.provider == "api.openai.com" && other.tokensOut == 20 && other.status == nil)
+        #expect(Set(requests.map(\.requestText)).count == 3, "each is named apart")
+    }
+
+    /// A fact names the conversation of its call, not a call of its own.
+    @MainActor
+    @Test func aCallIsInTheConversationOneOfItsLinesNames() {
+        let conversations = Self.conversations([
+            Self.call("model_asked=gpt-6", seq: 1, side: "request"), Self.call("conversation=conv_1", seq: 2),
+            Self.call("tokens.output=20", seq: 3),
+        ])
+        #expect(conversations.map(\.conversation) == ["conv_1"])
+        #expect(conversations.first?.requests.count == 1)
     }
 }

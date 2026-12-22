@@ -586,6 +586,8 @@ enum WorkbenchRecordFormatter {
             break
         }
         switch line.kind {
+        case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
+            return allFields(line)
         case .fileChange:
             var items: [InspectorField] = []
             if let op = f["op"]?.stringValue { items.append(InspectorField(key: "op", value: op)) }
@@ -668,11 +670,15 @@ enum WorkbenchRecordFormatter {
             }
             return items
         default:
-            return line.fields
-                .filter { $0.key != "computer_id" && $0.value != .null }
-                .sorted { $0.key < $1.key }
-                .map { InspectorField(key: $0.key, value: WorkspaceRecordText.scalar($0.value)) }
+            return allFields(line)
         }
+    }
+
+    private static func allFields(_ line: RecordLine) -> [InspectorField] {
+        line.fields
+            .filter { $0.key != "computer_id" && $0.value != .null }
+            .sorted { $0.key < $1.key }
+            .map { InspectorField(key: $0.key, value: WorkspaceRecordText.scalar($0.value)) }
     }
 
     private static func portKindWord(_ raw: String) -> String {
@@ -778,7 +784,7 @@ struct FlightRecorderView: View {
     var onCloseInspector: (@MainActor () -> Void)? = nil
     var onJumpToDiff: (@MainActor (String) -> Void)? = nil
     var onJumpToNetwork: (@MainActor (String) -> Void)? = nil
-    var onJumpToTraffic: (@MainActor (String, String?) -> Void)? = nil
+    var onJumpToTraffic: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilters: (@MainActor () -> Void)? = nil
 
     @State private var pill: RecordPill = .all
@@ -1727,7 +1733,7 @@ private struct RecordInspector: View {
     var onJumpToDiff: (@MainActor (String) -> Void)?
     var onJumpToNetwork: (@MainActor (String) -> Void)?
     var onOpenBoundaryHost: (@MainActor (String) -> Void)?
-    var onJumpToTraffic: (@MainActor (String, String?) -> Void)?
+    var onJumpToTraffic: (@MainActor (RecordLineID) -> Void)?
 
     @State private var rawOpen = false
     @State private var copiedJSON = false
@@ -1881,10 +1887,9 @@ private struct RecordInspector: View {
         }
 
         let siblings = sameRequestSiblings(for: item)
-        if !siblings.isEmpty, let conv = TrafficFactParser.conversation(in: line.fields) {
-            let req = TrafficFactParser.requestIndex(in: line.fields) ?? ""
+        if !siblings.isEmpty, let call = TrafficCallKey(line) {
             VStack(alignment: .leading, spacing: 8) {
-                WorkbenchSectionTitle(title: "Same request", detail: req.isEmpty ? conv : "\(conv) · \(req)")
+                WorkbenchSectionTitle(title: "Same request", detail: call.conversation.map { "\($0) · \(call.request)" } ?? call.text)
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(siblings) { sibling in
                         let side = sibling.line.fields["side"]?.stringValue ?? ""
@@ -1972,11 +1977,8 @@ private struct RecordInspector: View {
         let line = item.line
         let diffPath = line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
         let netHost = line.kind == .hostReached ? line.fields["host"]?.stringValue : nil
-        let trafficConv: String? = (line.kind == .modelCall || line.kind == .toolCall)
-            ? TrafficFactParser.conversation(in: line.fields) : nil
-        let trafficReq: String? = (line.kind == .modelCall || line.kind == .toolCall)
-            ? TrafficFactParser.requestIndex(in: line.fields) : nil
-        let hasAny = diffPath != nil || netHost != nil || trafficConv != nil || (foldKey != nil && foldCount != nil)
+        let isCall = line.is == .fact && (line.kind == .modelCall || line.kind == .toolCall)
+        let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)
 
         if hasAny {
             FlowLayout(spacing: 6) {
@@ -1993,9 +1995,9 @@ private struct RecordInspector: View {
                         onOpenBoundaryHost?(netHost)
                     }
                 }
-                if let trafficConv {
+                if isCall {
                     ActionButton(title: "Show in Traffic", role: .secondary, size: .compact) {
-                        onJumpToTraffic?(trafficConv, trafficReq)
+                        onJumpToTraffic?(item.id)
                     }
                 }
                 if let foldKey, let foldCount {
@@ -2038,8 +2040,7 @@ private struct RecordInspector: View {
     private func sameRequestSiblings(for item: RecorderModel.DisplayRow) -> [RecorderModel.DisplayRow] {
         let line = item.line
         guard line.kind == .modelCall || line.kind == .toolCall,
-              let conv = TrafficFactParser.conversation(in: line.fields),
-              let req = TrafficFactParser.requestIndex(in: line.fields)
+              let call = TrafficCallKey(line)
         else { return [] }
         guard let displayIdx = model.displayRow(item.id) else { return [] }
         let storageIdx = LatestFirstIndex.storageIndex(forDisplayRow: displayIdx, count: model.rows.count, base: 0)
@@ -2050,8 +2051,7 @@ private struct RecordInspector: View {
             let candidate = model.rows[idx]
             guard candidate.id.scope == item.id.scope,
                   candidate.line.kind == .modelCall || candidate.line.kind == .toolCall,
-                  TrafficFactParser.conversation(in: candidate.line.fields) == conv,
-                  TrafficFactParser.requestIndex(in: candidate.line.fields) == req
+                  TrafficCallKey(candidate.line) == call
             else { continue }
             found.append(candidate)
         }

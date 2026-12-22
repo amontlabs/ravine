@@ -43,7 +43,7 @@ struct ComputerWorkspaceView: View {
     @State private var hasTrafficCount = false
     @State private var diffPathRequest: String?
     @State private var networkHostRequest: String?
-    @State private var trafficConvRequest: String?
+    @State private var trafficLineRequest: RecordLineID?
     @State private var renderedDock: DockContent?
     @State private var mountedTracerDock: DockContent?
 
@@ -168,9 +168,9 @@ struct ComputerWorkspaceView: View {
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock)
                                 store.selectLens(.network, computer: computerId)
                             },
-                            onJumpToTraffic: { conv, req in
+                            onJumpToTraffic: { line in
                                 filterText = ""
-                                trafficConvRequest = req.map { "\(conv)|\($0)" } ?? conv
+                                trafficLineRequest = line
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock)
                                 store.selectLens(.traffic, computer: computerId)
                             },
@@ -223,7 +223,7 @@ struct ComputerWorkspaceView: View {
                                 store: store, computerId: computerId, scope: scope,
                                 sharedSpan: workspaceSpan,
                                 externalFilter: filterText, showsInspector: effectiveInspectorOpen,
-                                selectedConversationRequest: trafficConvRequest,
+                                selectedLineRequest: trafficLineRequest,
                                 stepEvent: lensStepEvent?.lens == .traffic ? lensStepEvent : nil,
                                 onCountChange: {
                                     lensCounts.traffic = $0
@@ -339,7 +339,7 @@ struct ComputerWorkspaceView: View {
             lensSelectedSpan = nil
             if previous == .diff { diffPathRequest = nil }
             if previous == .network { networkHostRequest = nil }
-            if previous == .traffic { trafficConvRequest = nil }
+            if previous == .traffic { trafficLineRequest = nil }
         }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
@@ -629,8 +629,8 @@ final class WorkspaceLensCountCache {
         let lines = span.receiptLines
         var paths = Set<String>()
         var hosts = Set<String>()
-        var requestSideCount = 0
-        var totalModelCount = 0
+        var calls = Set<TrafficCallKey>()
+        var callsWithoutKey = 0
         for line in lines where line.is == .fact {
             switch line.kind {
             case .fileChange:
@@ -641,9 +641,8 @@ final class WorkspaceLensCountCache {
                 if let host = line.fields["host"]?.stringValue, !host.isEmpty {
                     hosts.insert(host)
                 }
-            case .modelCall:
-                totalModelCount += 1
-                if line.fields["side"]?.stringValue == "request" { requestSideCount += 1 }
+            case .modelCall, .toolCall:
+                if let call = TrafficCallKey(line) { calls.insert(call) } else { callsWithoutKey += 1 }
             default:
                 break
             }
@@ -652,7 +651,7 @@ final class WorkspaceLensCountCache {
             record: lines.count + span.unreadable.count,
             diff: diffRowCount ?? paths.count,
             network: hosts.count,
-            traffic: requestSideCount > 0 ? requestSideCount : totalModelCount)
+            traffic: calls.count + callsWithoutKey)
         cachedKey = key
         cachedCounts = next
         return next

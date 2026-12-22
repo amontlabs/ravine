@@ -420,7 +420,7 @@ import Testing
                 "provider": "anthropic", "model": "claude-sonnet-4-6",
             ])),
         ]
-        let conversations = TrafficConversation.build(rows)
+        let conversations = TrafficConversation.build(rows.map(\.line))
         #expect(conversations.count == 1)
         let conv = try #require(conversations.first)
         #expect(conv.conversation == "conv-a")
