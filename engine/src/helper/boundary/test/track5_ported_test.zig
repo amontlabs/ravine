@@ -81,7 +81,7 @@ fn throughGuard(set: *const match.Set, coding: decode.Coding, coded: []const u8,
     var at: usize = 0;
     while (at < coded.len) {
         const n = @min(piece, coded.len - at);
-        try relay.take(gpa, coded[at..][0..n], true, &sink);
+        try relay.take(gpa, coded[at..][0..n], true, 0, &sink);
         at += n;
         switch (relay.decide(at == coded.len)) {
             .send => |k| {

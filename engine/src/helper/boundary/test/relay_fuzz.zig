@@ -252,7 +252,7 @@ fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs
         var cut = false;
         while (at < coded.len) {
             const n = @min(piece, coded.len - at);
-            try relay.take(w_gpa, coded[at..][0..n], true, &sink);
+            try relay.take(w_gpa, coded[at..][0..n], true, 0, &sink);
             at += n;
             switch (relay.decide(at == coded.len)) {
                 .send => |k| {

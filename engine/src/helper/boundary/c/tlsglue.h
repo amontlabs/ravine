@@ -47,12 +47,17 @@ stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t le
 // (each protocol with its length before it).
 stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_t *alpn_wire, size_t alpn_wire_len);
 
+// Has the connection read `bytes` before what its socket holds: a hello already taken from it.
+// Called before the handshake; `bytes` stay where they are until it ends. 0 when it cannot.
+int stls_read_first(stls_conn *c, const uint8_t *bytes, size_t len);
 int stls_handshake(stls_conn *c);
 int stls_read(stls_conn *c, void *buf, int len);
 int stls_write(stls_conn *c, const void *buf, int len);
 int stls_pending(stls_conn *c);
 // Says the connection ends, in TLS. Best effort: the socket is closed by the caller.
-void stls_shutdown(stls_conn *c);
+// Says goodbye in TLS. `STLS_IO_WANT_WRITE` when the socket has no room for it yet: call it again
+// once it has. Anything else is as far as it goes.
+int stls_shutdown(stls_conn *c);
 void stls_free(stls_conn *c);
 
 void stls_failure(stls_conn *c, stls_fail *out);

@@ -519,11 +519,10 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
     var cut = false;
     while (at < coded.len) {
         const n = piece(r, coded.len - at, 40);
-        g.content(coded[at..][0..n], &sink);
+        g.content(coded[at..][0..n], 0, &sink);
         at += n;
         switch (g.verdict()) {
-            .forward => forwarded = at,
-            .hold => {},
+            .forward => forwarded = @intCast(g.cleared),
             .cut => {
                 cut = true;
                 break;
@@ -535,7 +534,6 @@ fn targetGuard(_: void, smith: *Smith) anyerror!void {
             forwarded = coded.len;
         },
         .cut => cut = true,
-        .hold => {},
     }
 
     // A stored coding carries the content as it is, so where a match lies in the bytes sent is
