@@ -1120,6 +1120,8 @@ pub const Server = struct {
     test_workers_max: usize = std.math.maxInt(usize),
     /// Tests only: a UDP worker waits this long after its answer, before it ends.
     test_answer_hold_ms: u32 = 0,
+    /// Tests only: how many times the TCP loop took no connection from a socket that had one.
+    test_failed_accepts: std.atomic.Value(u32) = .init(0),
 
     /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
     /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
@@ -1132,6 +1134,8 @@ pub const Server = struct {
     /// How long one query over TCP may take, from its first byte to the last of its answer.
     const tcp_message_ms = 10_000;
     const poll_ms = 200;
+    /// How long the TCP loop waits after a connection it could not take.
+    const accept_pause_ms = 50;
 
     const UdpJob = struct {
         from: net.Address,
@@ -1355,7 +1359,16 @@ pub const Server = struct {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            const fd = net.accept(s.tcp) orelse continue;
+            const fd = net.accept(s.tcp) orelse {
+                if (builtin.is_test) _ = s.test_failed_accepts.fetchAdd(1, .acq_rel);
+                // With no descriptor left, Linux keeps the connection waiting and the socket
+                // readable: without a pause the loop would take a whole core until one is freed.
+                net.waitOr(-1, true, accept_pause_ms, s.cancel_pipe[0]) catch |err| switch (err) {
+                    error.TimedOut => {},
+                    error.Closed => return,
+                };
+                continue;
+            };
             const slot = s.tcp_workers.take(fd, tcp_max) orelse {
                 net.close(fd);
                 continue;
@@ -2447,6 +2460,39 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     try testing.expectEqual(@as(net.Fd, -1), server.tcp);
     try testing.expectEqual([2]net.Fd{ -1, -1 }, server.cancel_pipe);
     try testing.expect(server.udp_thread == null);
+}
+
+test "a TCP loop that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
+    const Stuck = struct {
+        var peer: net.Fd = -1;
+        /// Puts a socket that is always readable and never gives a connection in the listener's
+        /// place: what a listener is on Linux once no descriptor is left.
+        fn put(s: *Server) void {
+            var pair: [2]net.Fd = undefined;
+            if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return;
+            if (c.write(pair[1], "x", 1) != 1) return;
+            net.close(s.tcp);
+            s.tcp = pair[0];
+            peer = pair[1];
+        }
+    };
+    defer if (Stuck.peer >= 0) net.close(Stuck.peer);
+    var server: Server = .{ .resolver = &t.r, .test_before_tcp_thread = Stuck.put };
+    const t0 = net.monotonicMs();
+    try server.start();
+    var stopped = false;
+    defer if (!stopped) server.stop();
+    while (server.test_failed_accepts.load(.acquire) < 4) {
+        if (net.monotonicMs() - t0 > 10_000) return error.TestUnexpectedResult;
+        var nap: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&nap, null);
+    }
+    // Three whole pauses lie between four tries.
+    try testing.expect(net.monotonicMs() - t0 >= 3 * Server.accept_pause_ms);
+    server.stop();
+    stopped = true;
 }
 
 test "binding a loopback pair gets matching UDP and TCP sockets on one port while other sockets are open" {
