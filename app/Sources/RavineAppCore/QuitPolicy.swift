@@ -326,7 +326,10 @@ public enum QuitStopCoordinator {
         }
         let initialHistory = initialProjection.history
         let deadline = ContinuousClock.now + timeout
-        var tracked: [UInt64: (name: String, actionId: ActionID)] = [:]
+        var tracked: [UInt64: (row: ComputerRow, actionId: ActionID)] = [:]
+        // Computers another client moved before the app heard of it, as shown when asked to stop: they
+        // are asked again only once the state shows how they stand.
+        var movedElsewhere: [UInt64: ComputerRow] = [:]
 
         while true {
             if Task.isCancelled { return .cancelled }
@@ -344,9 +347,12 @@ public enum QuitStopCoordinator {
                     switch ended.end {
                     case .done:
                         tracked.removeValue(forKey: computerId)
+                    case .refused(let error) where Self.isOfAnEarlierState(error):
+                        tracked.removeValue(forKey: computerId)
+                        movedElsewhere[computerId] = entry.row
                     case .refused, .failed, .unknown:
                         let detail = ended.end.text ?? "The stop did not finish."
-                        return .failed("Could not stop \(entry.name): \(detail)")
+                        return .failed("Could not stop \(entry.row.name): \(detail)")
                     }
                 }
             }
@@ -362,12 +368,13 @@ public enum QuitStopCoordinator {
                 return .failed("\(names) \(verb) still setting up and cannot be stopped until setup finishes.")
             }
 
-            for computer in summary.stoppable where tracked[computer.id] == nil && !store.computerIsHeld(computer.id) {
+            for computer in summary.stoppable
+            where tracked[computer.id] == nil && !store.computerIsHeld(computer.id) && movedElsewhere[computer.id] != computer {
                 switch store.submit(.stop(computer: computer.id), history: projection.history) {
                 case .started(let actionId):
-                    tracked[computer.id] = (computer.name, actionId)
+                    tracked[computer.id] = (computer, actionId)
                 case .notStarted(.alreadyUnderWay(let existingId)):
-                    tracked[computer.id] = (computer.name, existingId)
+                    tracked[computer.id] = (computer, existingId)
                 case .notStarted(.notConnected):
                     return .failed("Lost connection to Ravine's engine.")
                 case .notStarted(.otherHistory):
@@ -397,6 +404,17 @@ public enum QuitStopCoordinator {
             } catch {
                 return .cancelled
             }
+        }
+    }
+}
+
+extension QuitStopCoordinator {
+    /// Whether a stop was refused because the computer is no longer as the app showed it: another
+    /// client is stopping it, has stopped it, or dropped it.
+    private static func isOfAnEarlierState(_ error: RavineError) -> Bool {
+        switch error.code {
+        case .operationUnderWay, .invalidState, .unknownComputer: true
+        default: false
         }
     }
 }

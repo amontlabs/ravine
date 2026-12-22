@@ -717,6 +717,30 @@ struct QuitStopCoordinatorTests {
         await h.stop()
     }
 
+    /// A computer another client is stopping, or has stopped, before the app has heard of it: the
+    /// engine refuses the app's own stop, and the quit goes on.
+    @Test(arguments: [false, true])
+    func aComputerStoppedElsewhereMeanwhileDoesNotFailTheQuit(ended: Bool) async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        h.engine.locked { h.engine.holdFollow = true }
+        h.engine.autoFinish = false
+        let ravine = try h.engine.connect()
+        _ = try ravine.computersStop(computer: main)
+        ravine.close()
+        if ended { h.engine.finishAll() }
+        #expect(h.store.projection?.computer(main)?.state == .running)
+        let quitting = Task {
+            await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .seconds(20), pollInterval: .milliseconds(2))
+        }
+        try await h.eventually("the app's stop was refused") { !h.store.toasts.items.isEmpty }
+        h.engine.locked { h.engine.holdFollow = false }
+        h.engine.finishAll()
+        #expect(await quitting.value == .allStopped)
+        await h.stop()
+    }
+
     @Test func surfacesStopFailureInsteadOfSilentlyQuitting() async throws {
         let h = Harness()
         try await h.start()
