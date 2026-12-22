@@ -206,6 +206,18 @@ describe('Workshop App', () => {
     expect(screen.getByLabelText('Search features')).toHaveValue('');
   });
 
+  it('keeps the keyboard in the page when an open row leads to its area', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('scrollTo', () => {});
+    window.history.replaceState(null, '', '/workshop#built');
+    render(<App data={REAL_DATA} />);
+    await user.click(screen.getByRole('button', { name: /The engine and the programs that follow it/ }));
+    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
+    within(row).getByRole('button', { name: /07 Engine & checks/ }).focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Engine & checks' })));
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);

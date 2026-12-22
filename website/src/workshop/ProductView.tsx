@@ -142,11 +142,6 @@ export function ProductView({
     }
   }, [onSearch, onSelectArea, scrollAreaIntoView]);
 
-  const handleSelectSearchArea = useCallback((id: string) => {
-    onSearch('');
-    onSelectArea(id);
-  }, [onSearch, onSelectArea]);
-
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
   const activePillar: PillarGroup | null = useMemo(
@@ -204,7 +199,7 @@ export function ProductView({
       plan={plan}
       openRows={openRows}
       onToggleRow={onToggleRow}
-      onSelectArea={onSelectArea}
+      onSelectArea={handleSelectArea}
       notes={notes}
       hideAreaLink={activePillar !== null}
       hideStatusTag
@@ -313,7 +308,7 @@ export function ProductView({
               plan={plan}
               openRows={openRows}
               onToggleRow={onToggleRow}
-              onSelectArea={handleSelectSearchArea}
+              onSelectArea={handleSelectArea}
               notes={notes}
             />
           ) : (
