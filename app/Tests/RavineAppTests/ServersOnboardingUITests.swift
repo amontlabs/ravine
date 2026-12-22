@@ -51,10 +51,7 @@ import Testing
 
         let localEngine = FakeEngine()
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25,
-                reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in
                 FakeRemoteTransport(endpoint: entry.endpoint, engine: FakeEngine(), platform: entry.cachedPlatform ?? .linux)

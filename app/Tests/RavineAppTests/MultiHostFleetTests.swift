@@ -85,6 +85,10 @@ final class FleetHarness {
     }
 
     static let backoff = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20))
+    /// A Mac with no `ravine` link, read without looking at this one.
+    static let noCliLink: @Sendable () -> LocalCliLinkState = {
+        LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false)
+    }
 
     init(remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
@@ -100,9 +104,7 @@ final class FleetHarness {
         let box = TransportBox()
         transports = box
         let local = localEngine
-        let localStore = RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try local.connect() },
-            followTimeoutMs: 25, reconnectBackoff: Self.backoff)
+        let localStore = FleetHarness.store(of: local)
         let platforms = remotes
         fleet = FleetStore(
             local: localStore, registry: registry,
@@ -113,20 +115,24 @@ final class FleetHarness {
                 box.lock.withLock { box.made[entry.name] = t }
                 return t
             },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: {
-                LocalCliLinkState(
-                    status: .absent,
-                    linkPath: "/opt/homebrew/bin/ravine",
-                    targetPath: nil,
-                    dirOnPath: false)
-            },
+            cliLinkReader: FleetHarness.noCliLink,
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
+    }
+
+    /// A store of `engine`, as the fleet's tests have it: following and reconnecting quickly.
+    static func store(of engine: FakeEngine) -> RavineStore {
+        RavineStore(
+            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
+            followTimeoutMs: 25, reconnectBackoff: backoff)
+    }
+
+    /// The same of the engine `transport` reaches.
+    static func store(over transport: any RemoteHostTransport) -> RavineStore {
+        RavineStore(
+            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+            followTimeoutMs: 25, reconnectBackoff: backoff)
     }
 
     func transport(_ name: String) -> FakeRemoteTransport? { transports.lock.withLock { transports.made[name] } }
@@ -662,20 +668,14 @@ final class FleetHarness {
         let remoteEngine = FakeEngine()
         let registry = HostRegistry(dataDirectory: dataDir.path)
         try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
-        let localStore = RavineStore(
-            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-            followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+        let localStore = FleetHarness.store(of: localEngine)
         let fleet = FleetStore(
             local: localStore,
             registry: registry,
             transportFactory: { entry in
                 FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux)
             },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             dataDirectory: dataDir.path,
             userSshConfig: userCfg.path,
             sshIncludeReader: {
@@ -850,16 +850,10 @@ final class FleetHarness {
         }
         let counter = SyncCounter()
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             hostSshSyncer: { host in counter.record(host) },
             hostSshDropper: { _ in HostSshDropResult(ok: true, entries: 0) })
         fleet.start()
@@ -949,7 +943,7 @@ final class FleetHarness {
             local: h.store(.local),
             registry: h.registry,
             transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { _, _, _ throws(RavineError) in try box.run() },
             localVersion: "0.2.0")
 
@@ -1055,17 +1049,11 @@ final class FleetHarness {
         let tracker = Tracker()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { hostName in
                 tracker.lock.withLock { tracker.syncedHosts.append(hostName) }
                 return HostSshSyncResult(ok: true, computers: 2, pinned: 1, entries: 2, certSigned: true)
@@ -1115,17 +1103,11 @@ final class FleetHarness {
         let stub = InstallStub()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { hostName in
                 stub.lock.withLock { stub.synced.append(hostName) }
                 return HostSshSyncResult(ok: true, computers: 0, pinned: 0, entries: 0, certSigned: true)
@@ -1174,7 +1156,7 @@ final class FleetHarness {
                 local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
                 registry: nil,
                 transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
-                cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+                cliLinkReader: FleetHarness.noCliLink,
                 bundleDirectoryProvider: { nil },
                 localVersion: "0.2.0")
             let noBundleStage = await noBundleFleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
@@ -1248,9 +1230,7 @@ final class FleetHarness {
         let ctrl = UpdateControl()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in
                 FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
@@ -1260,14 +1240,10 @@ final class FleetHarness {
                     return try remoteEngine.connect()
                 }
             },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
             dataDirectory: folder.path,
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in
                 ctrl.lock.withLock { ctrl.syncCount += 1 }
                 return HostSshSyncResult(ok: true, certSigned: true)
@@ -1401,20 +1377,14 @@ final class FleetHarness {
         let stub = LatchStub()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { entry in
                 let engine = entry.name == "okbox" ? okEngine : failEngine
                 return FakeRemoteTransport(endpoint: entry.endpoint, engine: engine, platform: .linux)
             },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
             serverChecker: { target, _, _ throws(RavineError) in
                 stub.lock.withLock { stub.checkCounts[target, default: 0] += 1 }
                 return ServerCheckResult(outcome: .olderInstalled, platform: .linux, installedVersion: "0.1.4", installedProtocol: 8)
@@ -1495,12 +1465,10 @@ final class FleetHarness {
         let gate = Gate()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: registry,
             transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in
                 gate.lock.withLock { gate.syncCalls += 1 }
                 return HostSshSyncResult(ok: true)
@@ -1611,17 +1579,11 @@ final class FleetHarness {
         let remoteEngine = FakeEngine()
 
         let fleet = FleetStore(
-            local: RavineStore(
-                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
-                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            local: FleetHarness.store(of: localEngine),
             registry: HostRegistry(dataDirectory: folder.path),
             transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: remoteEngine, platform: .linux) },
-            storeFactory: { _, transport in
-                RavineStore(
-                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
-            },
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            storeFactory: { _, transport in FleetHarness.store(over: transport) },
+            cliLinkReader: FleetHarness.noCliLink,
             hostSshSyncer: { _ in
                 let first = gate.lock.withLock {
                     gate.totalCalls += 1
@@ -1766,7 +1728,7 @@ final class FleetHarness {
             transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
             dataDirectory: h.folder.path,
             userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
-            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            cliLinkReader: FleetHarness.noCliLink,
             serverUninstaller: { target, _ throws(RavineError) in
                 stub.lock.withLock {
                     stub.calledTargets.append(target)
