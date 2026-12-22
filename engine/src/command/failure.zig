@@ -5,11 +5,31 @@
 const std = @import("std");
 const engine = @import("engine");
 const client_mod = @import("client");
+const extensions = @import("extensions");
 const parse = @import("parse.zig");
 const table = @import("table.zig");
 
 const api = engine.api;
 const Exit = table.Exit;
+
+/// An extension that was not imported: the refusal, and the file, the line and the reason in
+/// words when this build knows them.
+pub const ManifestRefused = struct {
+    refusal: api.ImportRefusal,
+    said_buf: [extensions.refusal.text_max]u8 = undefined,
+    said_len: u16 = 0,
+
+    /// `refused`, of the manifest file called `name`, or of standard input when it is empty.
+    pub fn of(refusal: api.ImportRefusal, refused: *const extensions.refusal.Refused, name: []const u8) ManifestRefused {
+        var r: ManifestRefused = .{ .refusal = refusal };
+        r.said_len = @intCast(refused.text(&r.said_buf, name).len);
+        return r;
+    }
+
+    pub fn said(r: *const ManifestRefused) []const u8 {
+        return r.said_buf[0..r.said_len];
+    }
+};
 
 pub const Failure = union(enum) {
     /// The engine refused, with its named error.
@@ -48,8 +68,9 @@ pub const Failure = union(enum) {
     /// The process could not be kept from writing a core file, which would hold what it reads:
     /// a secret's value. It does nothing then.
     core_dumps_on,
-    /// The engine refused an extension's manifest: why, and where in it.
-    manifest_refused: api.ImportRefusal,
+    /// The engine refused an extension's manifest, or this command refused a file it names before
+    /// sending it.
+    manifest_refused: ManifestRefused,
     /// The manifest to import could not be read.
     manifest_unreadable,
     /// An install or an enable was asked with no `--digest`: the grants and their digest were
@@ -213,7 +234,7 @@ pub fn nameOf(f: Failure) []const u8 {
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => @tagName(f),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => @tagName(f),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => @tagName(f),
-        .manifest_refused => |r| @tagName(r.code),
+        .manifest_refused => |*r| @tagName(r.refusal.code),
         .manifest_unreadable, .digest_not_given => @tagName(f),
         .import_failed => |*line| @tagName(importCode(line)),
         .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => @tagName(f),
@@ -250,7 +271,7 @@ pub fn exitOf(f: Failure) Exit {
         .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long => .failed,
         .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty, .secret_value_too_long => .failed,
         .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .core_dumps_on => .failed,
-        .manifest_refused => |r| exitOfCode(r.code),
+        .manifest_refused => |*r| exitOfCode(r.refusal.code),
         .manifest_unreadable => .failed,
         .digest_not_given => .refused,
         .import_failed => |*line| exitOfCode(importCode(line)),
@@ -346,7 +367,7 @@ pub fn about(f: Failure) []const u8 {
         .clock_failed => "The clock could not be read.",
         .check_failed => "A line of the record is damaged: it does not hold together with the line before it. first_bad_seq is its number.",
         .core_dumps_on => "Core files could not be turned off, and a core file would hold what the command reads: nothing was done.",
-        .manifest_refused => |r| aboutCode(r.code),
+        .manifest_refused => |*r| aboutCode(r.refusal.code),
         .manifest_unreadable => "The manifest could not be read.",
         .digest_not_given => "Nothing changed: run it again with --digest and the digest printed above, to confirm the grants it shows.",
         .import_failed => |*line| aboutCode(importCode(line)),

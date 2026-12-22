@@ -9,6 +9,7 @@ const std = @import("std");
 const program = @import("program.zig");
 const compiler = @import("compiler.zig");
 const providers = @import("providers.zig");
+const why = @import("why.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -1002,4 +1003,130 @@ test "wave 1 regressions: second slot piece unclear at once, scratch reset by de
     out.clearRetainingCapacity();
     try readPieces(p, &.{ "{\"k\":\"a\",\"x\":\"1", "z\"}" }, &out);
     try testing.expect(std.mem.find(u8, out.items, "tool_declared index=1 runs=unknown") != null);
+}
+
+/// A map of `n` lines like `line`, between `before` and `after`.
+fn many(comptime before: []const u8, comptime line: []const u8, comptime n: usize, comptime after: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    comptime var text: []const u8 = head ++ before;
+    inline for (0..n) |i| text = text ++ std.fmt.comptimePrint(line, .{i});
+    const whole = text ++ after;
+    return whole;
+}
+
+test "a refused map says its line and what is wrong there, for every error of the compiler" {
+    const long = comptime repeat("x", "", 65);
+    // The words of each error, on the text that is refused with it.
+    const Case = struct { []const u8, compiler.Error, u32, []const u8 };
+    const cases = [_]Case{
+        .{ "", error.Syntax, 1, "expected \"reading\", but the file ends here" },
+        .{ "reading t\nroute ends \"/t\"\nframing json,\nrequest { on string a { } }\n", error.Syntax, 3, "expected how the body comes: json, events, messages, git_pktline, form_urlencoded or jwt_claim, but found \"request\"" },
+        .{ "reading t\nroute ends /t\n", error.Syntax, 2, "expected a string in double quotes, but found \"/t\"" },
+        .{ head ++ "request {\n  bogus\n}\n", error.Syntax, 5, "expected a line that starts with envelope, scratch, twice, doc, body, u32, declared, classify, proc, when or on, but found \"bogus\"" },
+        .{ head ++ "request {\n  on string a { }\n  doc flag f\n}\n", error.Syntax, 6, "expected \"on\", because every other line comes before the first rule, but found \"doc\"" },
+        .{ head ++ "request {\n  on string a {\n    print text\n  }\n}\n", error.Syntax, 6, "expected a statement: if, whole, fact, account, declare, add, set, unset, reset, take, other, mark, capture or do, but found \"print\"" },
+        .{ head ++ "request {\n  on string a.(b|) { }\n}\n", error.Syntax, 5, "expected the name of a key, but found \")\"" },
+        .{ head ++ "request {\n  doc text x many\n}\n", error.Syntax, 5, "expected a whole number up to 2048, but found \"many\"" },
+        .{ head ++ "request {\n  on string a { }\n", error.Syntax, 6, "expected \"}\", which closes the block, but the file ends here" },
+        .{ head ++ "request {\n  on string a; { }\n}\n", error.Syntax, 5, "a map has no use for \";\" outside a string or a comment" },
+        .{ head ++ "request {\n  on string \xc3\xa9 { }\n}\n", error.Syntax, 5, "a map has no use for the byte 0xc3 outside a string or a comment" },
+        .{ "reading t\nroute ends \"/t\n", error.BadString, 2, "this string is broken: it has no closing quote on its line" },
+        .{ "reading t\nroute ends \"/\\t\"\n", error.BadString, 2, "this string is broken: a backslash in it stands only before a quote or another backslash" },
+        .{ "reading t\nroute ends \"/\tt\"\n", error.BadString, 2, "this string is broken: it holds a tab or another control character" },
+        .{ head ++ "request {\n  on string a {\n    add x piece\n  }\n}\n", error.UnknownName, 6, "there is no register named \"x\"" },
+        .{ head ++ "request {\n  on string a {\n    fact made_up 1\n  }\n}\n", error.UnknownName, 6, "there is no fact named \"made_up\"" },
+        .{ head ++ "request {\n  on string a {\n    do p\n  }\n}\n", error.UnknownName, 6, "there is no \"proc\" named \"p\"" },
+        .{ head ++ "request {\n  on string a {\n    declare program \"x\"\n  }\n}\n", error.UnknownName, 6, "there is no \"declared name\" line on this side, which \"declare\" needs" },
+        .{ head ++ "request {\n  envelope a\n  envelope b\n  on string a { }\n}\n", error.Duplicate, 6, "this side already has an \"envelope\" line" },
+        .{ head ++ "request {\n  doc text x 8\n  doc flag x\n}\n", error.Duplicate, 6, "\"x\" is declared twice on this side" },
+        .{ head ++ "request { on string a { } }\nrequest { on string a { } }\n", error.Duplicate, 5, "the map already has a \"request\" block" },
+        .{ head ++ "request {\n  doc flag f\n  on string a {\n    add f piece\n  }\n}\n", error.WrongKind, 7, "\"f\" is of another kind: this needs a \"text\" or a \"counter\"" },
+        .{ comptime many("request {\n  twice k\n", "  twice k{d}\n", program.keys_max, "}\n"), error.TooManyKeys, 5 + program.keys_max, "\"k126\" is one key too many: a map names at most 127 different keys" },
+        .{ head ++ "request {\n  doc text a 2000\n  doc text b 49\n}\n", error.PoolFull, 6, "\"b\" does not fit: the texts and slots of one side hold 2048 bytes together at most" },
+        .{ comptime many("request {\n", "  doc flag f{d}\n", program.regs_max + 1, "}\n"), error.ProgramTooLarge, 5 + program.regs_max, "the map is too large: it holds at most 64 registers" },
+        .{ head ++ "request {\n  doc slot k 8\n  classify c of k {\n    == \"a\" -> program\n  }\n}\n", error.MissingFailClosed, 6, "the table \"c\" has no last line \"else -> unknown\"" },
+        .{ head ++ "request {\n  doc slot k 8\n  classify c of k {\n    else -> program\n  }\n}\n", error.FailOpenDefault, 7, "\"else\" gives \"program\" here, and it must give \"unknown\"" },
+        .{ head ++ "request {\n  scratch 8\n  on string a {\n    whole {\n      whole { }\n    }\n  }\n}\n", error.NestedTooDeep, 8, "this is nested too deep: a \"whole\" block holds no other" },
+        .{ head ++ "request {\n  proc p {\n    do p\n  }\n  on string a { do p }\n}\n", error.Cycle, 6, "\"p\" is used inside itself or before it is declared: a \"proc\" uses only those declared above it" },
+        .{ head ++ "request {\n  when unused = last\n  on string a { }\n}\n", error.Unused, 5, "the \"when\" named \"unused\" is never used: use it in a rule, or remove it" },
+        .{ head ++ "request {\n  proc p { }\n  on string a { }\n}\n", error.Unused, 5, "the \"proc\" named \"p\" is never used: use it in a rule, or remove it" },
+        .{ head ++ "request {\n  doc slot k 8\n  on string type { take k }\n}\n", error.UncoveredSlot, 6, "\"take k\" misses a value: when the value on this path is an object or a list, no rule always writes it to \"k\"" },
+        .{ comptime many("request {\n", "  # {d}" ++ repeat(" ", "", 4096) ++ "\n", 128, "}\n"), error.TooMuchWork, 132, "the map is too long: at most 65536 words and signs and 512 KiB are read, counting a \"proc\" or a \"when\" again each time it is used" },
+        .{ head, error.NothingRead, 4, "the map has no \"request\" and no \"reply\" block, so it reads nothing" },
+        .{ head ++ "reply {\n  doc flag f\n}\n", error.NothingRead, 4, "the \"reply\" block has no \"on\" line, so it reads nothing" },
+        .{ head ++ "request {\n  doc counter n\n  on number a {\n    add n len\n  }\n}\n", error.WrongPlace, 7, "\"len\" does not work here: it works only in a rule on \"string\" alone" },
+        .{ head ++ "request {\n  on string a {\n    fact stop text\n  }\n}\n", error.WrongPlace, 6, "\"text\" does not work here: it works only in a \"whole\" block" },
+        .{ head ++ "request {\n  doc index ix\n  u32 i\n  on number a {\n    set i = ix\n  }\n}\n", error.IndexMayBeAbsent, 8, "this index may have no value: end it with a number, a counter or a \"u32\", such as \"ix or 0\"" },
+        .{ head ++ "request {\n  on begin a if\n    " ++ (comptime repeat("wrapped or (", "", 16)) ++ "wrapped" ++ (comptime repeat(")", "", 16)) ++ " { }\n}\n", error.BadCondition, 6, "this condition is too long to work out: it holds more than 16 values at once" },
+        .{ head ++ "request {\n  doc slot k 8\n  on begin a if k\n    == \"" ++ long ++ "\" { }\n}\n", error.MatchTooLong, 7, "this comparison is too long: a string compared holds 64 bytes at most" },
+        .{ head ++ "request {\n  doc slot k 257\n  on begin a if\n    k == \"a\" { }\n}\n", error.MatchTooLong, 7, "this comparison is too long: only a text of 256 bytes at most is compared with strings" },
+        .{ comptime many("request {\n  doc counter n\n  on null b { }\n  on string a {\n", "    add n 1 # {d}\n", program.steps_max, "  }\n}\n"), error.TooManySteps, 7, "reading one value could take too long: at most 256 steps and 32 KiB, counting every rule tried for it, and this is where it goes past" },
+        .{ comptime many("request {\n  doc counter n\n  on document end {\n", "    add n 1 # {d}\n", program.steps_max + 1, "  }\n}\n"), error.TooManySteps, 6, "reading one value could take too long: at most 256 steps and 32 KiB, counting every rule tried for it, and this is where it goes past" },
+        .{ head ++ "request {\n  doc text k 8\n  classify c of k {\n    else -> unknown\n  }\n}\n", error.FailOpen, 6, "\"k\" can't be chosen by: a table of the request chooses by a \"slot\" or by \"key\", never by a \"text\"" },
+        .{ head ++ "request {\n  doc text t 8\n  on string a {\n    add t t\n  }\n}\n", error.Alias, 7, "\"t\" is written from itself" },
+    };
+    const p = try gpa.create(program.Program);
+    defer gpa.destroy(p);
+    var wrong: usize = 0;
+    for (cases) |case| {
+        var diag: compiler.Diag = .{};
+        if (compiler.compile(case[0], p, &diag)) |_| {
+            std.debug.print("not refused, want {t}: {s}\n", .{ case[1], case[3] });
+            wrong += 1;
+        } else |err| {
+            var buf: [why.text_max]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try why.write(&w, err, &diag);
+            if (err == case[1] and diag.line == case[2] and std.mem.eql(u8, w.buffered(), case[3])) continue;
+            std.debug.print("{t}, line {d}: {s}\n  want {t}, line {d}: {s}\n", .{ err, diag.line, w.buffered(), case[1], case[2], case[3] });
+            wrong += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+
+    // Every error a text can end in has its case above. The others are of a program broken after
+    // it was compiled, and have their words too.
+    inline for (@typeInfo(compiler.Error).error_set.error_names.?) |name| {
+        const err = @field(compiler.Error, name);
+        const from_text = for (cases) |case| {
+            if (case[1] == err) break true;
+        } else false;
+        const broken = for ([_]compiler.Error{
+            error.BackwardJump, error.OutOfBounds,  error.WrongRegister, error.OtherSide,    error.WrongEvent,
+            error.TableCycle,   error.PoolTooLarge, error.BadKey,        error.SidesOverlap,
+        }) |other| {
+            if (other == err) break true;
+        } else false;
+        errdefer std.log.err("{s} has no case", .{name});
+        try testing.expect(from_text != broken);
+        var buf: [why.text_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try why.write(&w, err, &.{});
+        try testing.expect(w.buffered().len > 0);
+    }
+}
+
+test "the words of a refused map quote no more than a word of it, and nothing a terminal acts on" {
+    const p = try gpa.create(program.Program);
+    defer gpa.destroy(p);
+    var prng = std.Random.DefaultPrng.init(0x3a9);
+    const random = prng.random();
+    for (providers.texts) |t| {
+        const text = try gpa.dupe(u8, t[1]);
+        defer gpa.free(text);
+        for (0..400) |_| {
+            const at = random.uintLessThan(usize, text.len);
+            const kept = text[at];
+            text[at] = random.int(u8);
+            defer text[at] = kept;
+            var diag: compiler.Diag = .{};
+            compiler.compile(text, p, &diag) catch |err| {
+                var buf: [why.text_max]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                try why.write(&w, err, &diag);
+                for (w.buffered()) |c| try testing.expect(c >= 0x20 and c < 0x7f);
+                try testing.expect(diag.line >= 1 and diag.line <= std.mem.countScalar(u8, text, '\n') + 1);
+            };
+        }
+    }
 }

@@ -1170,7 +1170,23 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
         const ran = try runIn(d, &.{ "extensions", "import", bad }, .{});
         defer ran.deinit();
         try ran.expectCode(1);
-        try expectHolds(ran.err, "badHost at presets.hosts[0]");
+        try testing.expectEqualStrings("ravine: Nothing was imported, manifest_refused. bad.json, line 1 (badHost at presets.hosts[0]): a host is the public name of a server in small letters, such as api.acme.dev: no address, no single word, no * and no port.\n", ran.err);
+    }
+    {
+        // A map beside the manifest is refused before anything is sent, with its line and why.
+        try sys.writeFileAtomic(dir, "maps.json", "{\"v\":1,\"kind\":\"declarative\",\"id\":\"maps\",\"name\":\"Maps\",\"decoders\":[\"calls.rvn\"]}");
+        try sys.writeFileAtomic(dir, "calls.rvn", "reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  when big = last\n  on string model { }\n}\n");
+        var maps_buf: sys.PathBuf = undefined;
+        const maps = try sys.pathZ(&maps_buf, "{s}/maps.json", .{d});
+        const ran = try runIn(d, &.{ "extensions", "import", maps }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try testing.expectEqualStrings("ravine: Nothing was imported, manifest_refused. calls.rvn, line 5: the \"when\" named \"big\" is never used: use it in a rule, or remove it.\n", ran.err);
+        try live.refused("extensions", "import", &.{maps}, .manifest_refused);
+        try live.refused("extensions", "inspect", &.{"maps"}, .unknown_extension);
+        try sys.writeFileAtomic(dir, "calls.rvn", "reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  on string model { }\n}\n");
+        _ = try live.one("extensions", "import", &.{maps});
+        _ = try live.one("extensions", "remove", &.{"maps"});
     }
 
     // inspect shows the grants, line for line, and what an install would add.

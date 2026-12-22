@@ -7,8 +7,9 @@
  * Rules every caller keeps:
  *
  * - Call ravine_client_init once before anything else, and ravine_client_deinit once at the end.
- *   ravine_extension_manifest_read is the one call that needs neither: it reaches no engine, and
- *   ravine_buf_free takes back the buffers it fills whether the library is started or not.
+ *   A function whose comment says it needs no ravine_client_init, such as
+ *   ravine_extension_manifest_read, needs neither: it reaches no engine, and ravine_buf_free
+ *   takes back the buffers it fills whether the library is started or not.
  *   ravine_client_deinit neither frees them nor counts them as left open.
  * - Every function returns a RavineStatus. code is RAVINE_OK on success; otherwise it names the
  *   failure, and message holds a short text the caller frees with ravine_buf_free. The status of
@@ -537,6 +538,22 @@ RavineStatus ravine_panels_show(RavineClient client, uint64_t computer, RavineSt
  * status's message is {"error":"<reason>","field":"<path>"}: the reason, such as badHost, and
  * the path to the part refused, such as presets.hosts[1], empty for the manifest as a whole. */
 RavineStatus ravine_extension_manifest_read(RavineStr manifest_json, RavineBuf *out_json);
+
+/* extensions. Why an import is refused, in words, with no engine, no handle and no
+ * ravine_client_init. ravine_extensions_import sends the manifest alone, so
+ * ravine_extension_files_check, called before it, checks the reading maps and the panels the
+ * manifest at manifest_path names, read from the folder it is in, and the panels written in it.
+ * RAVINE_OK when none is refused, when manifest_json is no manifest (the engine says why), and for
+ * a file that is not there. A refused one is RAVINE_INVALID_INPUT with the message
+ * {"error":"<reason>","field":"<path>","file":"<name>","about":"<text>"}: file is empty for the
+ * manifest itself, and about is what to show, such as: messages.rvn, line 12: the "when" named
+ * "x" is never used: use it in a rule, or remove it. manifest_path empty: no file is read.
+ *
+ * ravine_extension_refusal_about puts in out_text the same kind of text for a manifest the engine
+ * refused with "error" reason and "field" field. It is { NULL, 0 } for a reason this library does
+ * not know. */
+RavineStatus ravine_extension_files_check(RavineStr manifest_path, RavineStr manifest_json);
+RavineStatus ravine_extension_refusal_about(RavineStr manifest_path, RavineStr manifest_json, RavineStr reason, RavineStr field, RavineBuf *out_text);
 
 /* extensions on the engine: import, install, disable, enable, remove. list and inspect answer
  * JSON text. list: {"store":{"loaded":bool,"refused":null|"<why>"},"extensions":[{"id","origin"

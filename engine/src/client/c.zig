@@ -1955,6 +1955,54 @@ pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json:
     };
 }
 
+/// A message on the caller's own buffer, for a function that needs no library started.
+fn looseMessage(gpa: std.mem.Allocator, code: api.ErrorCode, said: anytype) RavineStatus {
+    const text = std.json.Stringify.valueAlloc(gpa, said, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    const message = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return .{ .code = @intCast(@backingInt(code)), .message = message };
+}
+
+pub export fn ravine_extension_files_check(manifest_path: RavineStr, manifest_json: RavineStr) RavineStatus {
+    const gpa = looseAllocator();
+    const path = strOf(manifest_path) orelse return looseArg(gpa, "manifest_path");
+    const bytes = strOf(manifest_json) orelse return looseArg(gpa, "manifest_json");
+    const refused_file = extensions.refusal.checkFiles(gpa, path, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    } orelse return ok();
+    var buf: [extensions.refusal.text_max]u8 = undefined;
+    return looseMessage(gpa, .invalid_input, .{
+        .@"error" = refused_file.reason,
+        .field = refused_file.field(),
+        .file = refused_file.file(),
+        .about = refused_file.text(&buf, std.fs.path.basename(path)),
+    });
+}
+
+pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_text orelse return looseArg(gpa, "out_text is NULL");
+    o.* = empty_buf;
+    const path = strOf(manifest_path) orelse return looseArg(gpa, "manifest_path");
+    const bytes = strOf(manifest_json) orelse return looseArg(gpa, "manifest_json");
+    const why = strOf(reason) orelse return looseArg(gpa, "reason");
+    const where = strOf(field) orelse return looseArg(gpa, "field");
+    const said = extensions.refusal.manifestRefused(gpa, bytes, why, where) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    } orelse return ok();
+    var buf: [extensions.refusal.text_max]u8 = undefined;
+    const text = gpa.dupe(u8, said.text(&buf, std.fs.path.basename(path))) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
+}
+
 /// The name an answer gives a failure; null when there is no memory to answer with.
 fn includeErrorName(err: ssh.include.Error, is_symlink: bool) ?[]const u8 {
     return switch (err) {

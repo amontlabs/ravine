@@ -60,8 +60,8 @@ const modules = [_]Mod{
     // of the extensions Ravine ships are embedded from `extensions/` (`shipped_files`).
     .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .test_safe = true, .step = "test-decoders", .about = "The decoders of model calls, read with the shipped reading maps: their facts, the program's account, the tools the provider runs, the readings of the decoders they replaced, and their fuzz targets" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
-    // manifests of `extensions/` that Ravine ships and their files embedded. Its tests compile
-    // the shipped reading maps with the decoders and fold the record into the shipped panels. The
+    // manifests of `extensions/` that Ravine ships and their files embedded, and why an import is
+    // refused: the maps and panels beside a manifest are read with the decoders and the panels. The
     // helper's adapters read the model hosts from it; it never touches the core's limits.
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tested = false, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "extensions", "panels" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
@@ -69,7 +69,7 @@ const modules = [_]Mod{
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh" }, .tested = false, .step = "test-ravine-client", .about = "The C client wrapper's unit tests" },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" }, .tested = false, .step = "test-main-engine", .about = "ravine-engine's command line and failure names" },
     // `ravine`, the command, on the client.
-    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh", "recipes" }, .tested = false, .step = "test-command-unit", .about = "The ravine command's unit tests: parsing, formatting, manifest and help" },
+    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh", "recipes", "extensions" }, .tested = false, .step = "test-command-unit", .about = "The ravine command's unit tests: parsing, formatting, manifest and help" },
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
     .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .test_safe = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },

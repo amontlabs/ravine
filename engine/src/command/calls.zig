@@ -20,6 +20,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
+const extensions = @import("extensions");
 const table = @import("table.zig");
 const parse = @import("parse.zig");
 const text = @import("text.zig");
@@ -1043,14 +1044,23 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
         };
         break :blk sys.readFileAlloc(gpa, path, manifest_read_max) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+            error.TooLarge => return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} }),
             error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => return .manifest_unreadable,
         };
     };
     defer gpa.free(bytes);
-    if (bytes.len > api.ManifestBytes.capacity) return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } };
+    if (bytes.len > api.ManifestBytes.capacity) return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} });
+    // The engine is sent the manifest alone, so a map or a panel it names is checked here, where
+    // the files are, and refused before anything is sent.
+    if (try extensions.refusal.checkFiles(gpa, if (std.mem.eql(u8, given, "-")) "" else given, bytes)) |*refused| {
+        return .{ .manifest_refused = .of(.{
+            .code = .manifest_refused,
+            .reason = textOf(api.ManifestReason, refused.reason),
+            .field = textOf(api.ManifestField, refused.field()),
+        }, refused, manifestName(given)) };
+    }
     const r = (try s.reads()).readExtensionImportBorrowed(bytes) catch |err| switch (err) {
-        error.TooLong => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+        error.TooLong => return try manifestRefused(gpa, given, "", .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} }),
         error.OutOfMemory, error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
     };
     const answer = switch (client_mod.replyAs(.extensions_import, r)) {
@@ -1059,7 +1069,7 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
         .other => return error.ProtocolViolation,
     };
     switch (answer.*) {
-        .refused => |x| return .{ .manifest_refused = x },
+        .refused => |x| return try manifestRefused(gpa, given, bytes, x),
         .imported => |*x| {
             if (s.json) return blk: {
                 try jsonl.line(s.world.out, api.ExtensionImported, x);
@@ -1071,6 +1081,18 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
         },
     }
     return null;
+}
+
+/// The name of the manifest's file, for a sentence; empty for standard input.
+fn manifestName(given: []const u8) []const u8 {
+    return if (std.mem.eql(u8, given, "-")) "" else std.fs.path.basename(given);
+}
+
+/// A manifest the engine refused, or would for its size, with its line and what is wrong there
+/// when this build knows the reason.
+fn manifestRefused(gpa: std.mem.Allocator, given: []const u8, bytes: []const u8, x: api.ImportRefusal) error{OutOfMemory}!Failure {
+    const refused = try extensions.refusal.manifestRefused(gpa, bytes, x.reason.slice(), x.field.slice()) orelse return .{ .manifest_refused = .{ .refusal = x } };
+    return .{ .manifest_refused = .of(x, &refused, manifestName(given)) };
 }
 
 fn textOf(comptime T: type, t: []const u8) T {

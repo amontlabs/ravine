@@ -180,7 +180,8 @@ The arms are tried in order. An arm with a match holds only when the slot is `on
 
 ## Bounds
 
-A map is refused when it is compiled if it breaks one of these:
+A map is refused when it is compiled if it breaks one of these. The refusal names the line and says
+what is wrong there (`why.zig`):
 
 - at most 127 keys, and 2048 bytes of text registers on each side;
 - no loop: every jump goes forward, a procedure or a condition names only those declared before

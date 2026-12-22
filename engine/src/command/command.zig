@@ -172,7 +172,11 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => try w.writeAll(failure.about(f.*)),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => try w.writeAll(failure.about(f.*)),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => try w.writeAll(failure.about(f.*)),
-        .manifest_refused => |*r| {
+        .manifest_refused => |*refused| {
+            // The file, the line and what is wrong there say more than the reason's name, which
+            // they hold too.
+            if (refused.said_len != 0) return w.print("Nothing was imported, {s}. {s}", .{ @tagName(refused.refusal.code), refused.said() });
+            const r = &refused.refusal;
             try w.print("The engine refused the manifest: {s}", .{@tagName(r.code)});
             if (r.reason.len > 0) try w.print(", {s}", .{r.reason.slice()});
             if (r.field.len > 0) try w.print(" at {s}", .{r.field.slice()});

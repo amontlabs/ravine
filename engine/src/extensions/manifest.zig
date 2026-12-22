@@ -1234,12 +1234,12 @@ const Reader = struct {
 
 /// The longest key text: `key_text_bytes` bytes of a key, each written as `\xNN`.
 const key_text_bytes = 32;
-const KeyText = [4 * key_text_bytes + 2]u8;
+pub const KeyText = [4 * key_text_bytes + 2]u8;
 
 /// A key as a diagnostic names it: its first `key_text_bytes` bytes, each byte that is not
 /// printable ASCII, or that a path uses (`.`, `[`, `]`, `\`), written `\xNN`, and an empty key
 /// written `""`. No key is left out of a path, and no key reads as two parts of it.
-fn keyText(buf: *KeyText, key: []const u8) []const u8 {
+pub fn keyText(buf: *KeyText, key: []const u8) []const u8 {
     if (key.len == 0) {
         buf[0..2].* = "\"\"".*;
         return buf[0..2];

@@ -645,12 +645,27 @@ pub fn verify(p: *const Program) VerifyError!void {
     _ = try worstSteps(p);
 }
 
+/// The part of a program its check is at: where the check stopped, when it refuses.
+pub const Place = struct {
+    part: union(enum) { whole, rule: u16, table: u16, raw, doc_end, body_end } = .whole,
+};
+
+/// `verify`, with the part that was refused in `place`.
+pub fn verifyPlaced(p: *const Program, place: *Place) VerifyError!void {
+    _ = try worstStepsPlaced(p, place);
+}
+
 /// The most steps one event of either side may cost, for a program `verify` accepts.
 pub fn worstSteps(p: *const Program) VerifyError!usize {
+    var place: Place = .{};
+    return worstStepsPlaced(p, &place);
+}
+
+fn worstStepsPlaced(p: *const Program, place: *Place) VerifyError!usize {
     try verifyTables(p);
     try verifyApart(p);
-    const a = try verifySide(p, &p.request, .request);
-    const b = try verifySide(p, &p.reply, .reply);
+    const a = try verifySide(p, &p.request, .request, place);
+    const b = try verifySide(p, &p.reply, .reply, place);
     return @max(a.steps, b.steps);
 }
 
@@ -1025,8 +1040,9 @@ fn checkBlock(c: *Check, b: Range) VerifyError!void {
 
 const Cost = struct { steps: usize = 0, work: usize = 0 };
 
-fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) VerifyError!Cost {
+fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side, place: *Place) VerifyError!Cost {
     if (!s.present) return .{};
+    place.* = .{};
     if (s.envelope >= p.n_keys) return error.BadKey;
     try rangeIn(s.regs, p.n_regs);
     var base: Check = .{ .p = p, .s = s, .which = which, .mask = 0 };
@@ -1037,8 +1053,10 @@ fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) Verif
     for (s.tables.from..s.tables.end()) |t| {
         var declaration = base;
         declaration.mask = null;
+        place.part = .{ .table = @intCast(t) };
         _ = try checkTable(&declaration, t);
     }
+    place.part = .whole;
     // The twice mask names only keys the program holds, and never `unknown`.
     if (s.twice & 1 != 0) return error.BadKey;
     if (p.n_keys <= 127 and (s.twice >> @intCast(p.n_keys)) != 0) return error.BadKey;
@@ -1055,7 +1073,8 @@ fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) Verif
     // longest body run whole.
     var tried: [6]Cost = @splat(.{});
     var body: [6]Cost = @splat(.{});
-    for (p.rules[s.rules.from..s.rules.end()]) |rule| {
+    for (p.rules[s.rules.from..s.rules.end()], s.rules.from..) |rule, ri| {
+        place.part = .{ .rule = @intCast(ri) };
         try rangeIn(rule.pats, p.n_patterns);
         if (rule.pats.n == 0) return error.OutOfBounds;
         const mask = rule.events & value_events;
@@ -1074,6 +1093,9 @@ fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) Verif
             tried[e].work += c.work;
             body[e].steps = @max(body[e].steps, b.steps);
             body[e].work = @max(body[e].work, b.work);
+            // Costs only grow from one rule to the next: the rule that goes past the bound is
+            // the one refused.
+            try withinBounds(.{ .steps = tried[e].steps + body[e].steps, .work = tried[e].work + body[e].work });
         }
     }
     var worst: Cost = .{};
@@ -1081,12 +1103,24 @@ fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) Verif
         worst.steps = @max(worst.steps, t.steps + b.steps);
         worst.work = @max(worst.work, t.work + b.work);
     }
-    for ([_]struct { Range, u8 }{ .{ s.raw, raw_bit }, .{ s.doc_end, 0 }, .{ s.body_end, 0 } }) |blk| {
+    const blocks = [_]struct { Range, u8, Place }{
+        .{ s.raw, raw_bit, .{ .part = .raw } },
+        .{ s.doc_end, 0, .{ .part = .doc_end } },
+        .{ s.body_end, 0, .{ .part = .body_end } },
+    };
+    for (blocks) |blk| {
+        place.* = blk[2];
         var c: Check = .{ .p = p, .s = s, .which = which, .mask = blk[1] };
         try checkBlock(&c, blk[0]);
+        try withinBounds(.{ .steps = c.steps, .work = c.work });
         worst.steps = @max(worst.steps, c.steps);
         worst.work = @max(worst.work, c.work);
     }
-    if (worst.steps > steps_max or worst.work > work_max) return error.TooManySteps;
+    try withinBounds(worst);
     return worst;
+}
+
+/// Refuses what costs one event more than it may.
+fn withinBounds(cost: Cost) VerifyError!void {
+    if (cost.steps > steps_max or cost.work > work_max) return error.TooManySteps;
 }

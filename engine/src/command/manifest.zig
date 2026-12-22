@@ -734,7 +734,7 @@ fn writeErrors(jw: *Stringify) Error!void {
         else if (std.mem.eql(u8, name, "usage"))
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }
         else if (std.mem.eql(u8, name, "manifest_refused"))
-            failure.Failure{ .manifest_refused = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } }
+            failure.Failure{ .manifest_refused = .{ .refusal = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } } }
         else if (std.mem.eql(u8, name, "recipe"))
             // These names come from the payload, like the engine's refusals.
             null
