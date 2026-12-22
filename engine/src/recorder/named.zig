@@ -72,6 +72,18 @@ pub fn unescape(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u
     return true;
 }
 
+/// The longest start of `text`, an escaped text, of at most `max` bytes that ends between two of
+/// its escapes and characters.
+pub fn cut(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var at: usize = 0;
+    while (true) {
+        const after = at + search.Unit.escape.len(text, at);
+        if (after > max) return text[0..at];
+        at = after;
+    }
+}
+
 /// Whether `text` is written as an escaped text is.
 pub fn isEscaped(text: []const u8) bool {
     var u: Unescape = .{ .text = text };
@@ -99,6 +111,8 @@ const KeyKind = enum(u8) {
     /// A cut name: its whole length, eight bytes, its digest behind the digest's length, one byte,
     /// then the bytes the line holds of it.
     cut = 'c',
+    /// A cut name said to be escaped that is not written as one is: as `cut`, then its text.
+    cut_unread = 'x',
 };
 
 /// Which name the field `field` of `obj` holds: two fields hold one name only when their keys are
@@ -126,8 +140,8 @@ pub fn keyOf(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), obj: std.json.Obje
     switch (v) {
         .string => |s| if (isTrue(obj, field ++ "_escaped")) {
             if (!try unescape(gpa, buf, s)) {
-                buf.clearRetainingCapacity();
-                try buf.appendSlice(gpa, &.{ 0, @backingInt(KeyKind.unread) });
+                buf.shrinkRetainingCapacity(head);
+                if (is_cut) buf.items[1] = @backingInt(KeyKind.cut_unread) else try buf.appendSlice(gpa, &.{ 0, @backingInt(KeyKind.unread) });
                 try buf.appendSlice(gpa, s);
                 return buf.items;
             }
@@ -172,10 +186,13 @@ pub fn shown(arena: std.mem.Allocator, key: []const u8) error{OutOfMemory}!Shown
     if (std.mem.startsWith(u8, key, "\x00")) switch (@as(KeyKind, @fromBackingInt(key[1]))) {
         .whole => out.text = key[2..],
         .unread => out = .{ .text = key[2..], .escaped = true },
-        .cut => {
+        .cut, .cut_unread => |kind| {
             const digest_at = 2 + @sizeOf(u64) + 1;
             const digest_len: usize = key[digest_at - 1];
-            out = .{ .text = key[digest_at + digest_len ..], .cut = true, .digest = key[digest_at..][0..digest_len] };
+            out = .{ .text = key[digest_at + digest_len ..], .cut = true, .digest = key[digest_at..][0..digest_len], .escaped = switch (kind) {
+                .cut_unread => true,
+                .whole, .unread, .cut => false,
+            } };
         },
     };
     if (!std.unicode.utf8ValidateSlice(out.text)) {

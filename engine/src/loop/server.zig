@@ -2803,7 +2803,12 @@ pub const Engine = struct {
             var room = n.max - note.len;
             while (true) : (room -|= 64) {
                 const whole = !name.cut and text.len <= room;
-                const begins = if (whole) text else io.printable.cut(text, room -| more.len);
+                const begins = if (whole)
+                    text
+                else if (name.escaped)
+                    recorder.named.cut(text, room -| more.len)
+                else
+                    io.printable.cut(text, room -| more.len);
                 text = try std.mem.concat(n.arena, u8, &.{ begins, if (whole) "" else more, note });
                 text = try recorder.search.cleaned(n.arena, n.guard, text, .{ .escaped = name.escaped });
                 if (text.len <= n.max) return text;
@@ -7352,6 +7357,22 @@ test "a file made by an older helper and removed by a newer one is gone from a d
     try std.testing.expectEqual(@as(usize, 0), e.reply.read.checkpoints_diff.rows.len);
 }
 
+test "a name cut to fit is cut between its escapes, never in one" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each of its bytes takes two or four letters: whatever the room, what is shown reads back.
+    for ([_][]const u8{ "\xff", "\\\xff", "\\\\\xff", "a\xfe\\\u{e9}" }) |part| for (40..60) |max| {
+        const key = try std.mem.concat(arena, u8, &@as([64][]const u8, @splat(part)));
+        var names: Engine.Names = .{ .arena = arena, .guard = null, .max = max };
+        const text = try names.give(&try recorder.named.shown(arena, key), true);
+        const end = "\u{2026} (escaped)";
+        try std.testing.expect(text.len <= max and text.len + 4 > max);
+        try std.testing.expect(std.mem.endsWith(u8, text, end));
+        try std.testing.expect(recorder.named.isEscaped(text[0 .. text.len - end.len]));
+    };
+}
+
 test "a host whose shown name is longer than the list holds is in the list, cut" {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -7643,6 +7664,9 @@ test "two names are one file of a diff only when their bytes are: an escaped nam
         // A name that is the text another is given with its note.
         .{ .span = &.{ create ++ list ++ ",\"size\":4", create ++ text ++ ",\"size\":3", create ++ "\"path\":\"/w/\\\\xff (escaped)\",\"size\":5" }, .want = "+/w/\\xff null 3;+/w/\\xff (escaped, 2) null 4;+/w/\\xff (escaped) null 5;" },
         .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", create ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":5", create ++ "\"path\":\"/long\u{2026} (00112233aabbccdd)\",\"size\":6" }, .want = "+/long\u{2026} (00112233aabbccdd, 2) null 4;+/long\u{2026} (ffeeddcc00112233) null 5;+/long\u{2026} (00112233aabbccdd) null 6;" },
+        // Cut names that say they are escaped and are not written so, as one a value was taken from
+        // in the middle of an escape: their lengths and digests tell them apart all the same.
+        .{ .span = &.{ create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"path_cut\":true,\"path_bytes\":5000,\"path_digest\":\"00112233aabbccdd\",\"size\":4", create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"path_cut\":true,\"path_bytes\":5000,\"path_digest\":\"ffeeddcc00112233\",\"size\":5", create ++ "\"path\":\"/caf\\\\PLACE\",\"path_escaped\":true,\"size\":6" }, .want = "+/caf\\PLACE null 6;+/caf\\PLACE\u{2026} (00112233aabbccdd, escaped) null 4;+/caf\\PLACE\u{2026} (ffeeddcc00112233, escaped) null 5;" },
         // Two paths cut alike, of one length: the digest tells them apart, and says a third line
         // is of the first.
         .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", unlink ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":0", "\"op\":\"write\"," ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":7" }, .want = "+/long\u{2026} (00112233aabbccdd) null 7;-/long\u{2026} (ffeeddcc00112233) null null;" },

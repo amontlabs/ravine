@@ -206,7 +206,7 @@ pub const Guard = struct {
 const rounds_max = 4;
 
 /// What is taken out whole when a part of it is.
-const Unit = enum {
+pub const Unit = enum {
     byte,
     /// A character of UTF-8.
     character,
@@ -215,7 +215,8 @@ const Unit = enum {
     /// An escape of a JSON string, or a character.
     json,
 
-    fn len(unit: Unit, text: []const u8, at: usize) usize {
+    /// How long the one at `at` in `text` is.
+    pub fn len(unit: Unit, text: []const u8, at: usize) usize {
         const b = text[at];
         const n: usize = switch (unit) {
             .byte => 1,
