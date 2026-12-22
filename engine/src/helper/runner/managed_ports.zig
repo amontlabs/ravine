@@ -1141,14 +1141,13 @@ fn readPreviewHead(fd: Fd, buf: []u8, timeout_ms: u32) ?PreviewHead {
     return null;
 }
 
-/// Peeks a `CONNECT` head without consuming it from `fd`, retrying `.INTR` and raising
-/// `SO_RCVLOWAT` so `poll` wakes only when new bytes arrive instead of sleeping 20 ms.
+/// The head of the `CONNECT` waiting on `fd`, read without taking it off the socket. Bytes already
+/// peeked would keep the socket readable, so its low-water mark is raised past them: the next poll
+/// then ends only when more came, or when the client ended its writing and no more can.
 fn peekHead(fd: Fd, buf: []u8, deadline: u64) ?[]const u8 {
-    defer {
-        const one: c_int = 1;
-        _ = c.setsockopt(fd, c.SOL.SOCKET, so_rcvlowat, &one, @sizeOf(c_int));
-    }
+    defer _ = setLowWater(fd, 1);
     var last: usize = 0;
+    var raised = false;
     while (true) {
         const now = nowMs();
         if (now >= deadline) return null;
@@ -1162,12 +1161,20 @@ fn peekHead(fd: Fd, buf: []u8, deadline: u64) ?[]const u8 {
         const n: usize = @intCast(rc);
         if (std.mem.indexOf(u8, buf[0..n], "\r\n\r\n")) |end| return buf[0 .. end + 4];
         if (n == buf.len) return null;
-        const lowat: c_int = @intCast(n + 1);
-        if (c.setsockopt(fd, c.SOL.SOCKET, so_rcvlowat, &lowat, @sizeOf(c_int)) != 0 and n == last) {
+        if (n == last) {
+            // Readable past the mark with nothing new: the client ended before its head did.
+            if (raised) return null;
             sys.sleepMs(2);
         }
+        raised = setLowWater(fd, n + 1);
         last = n;
     }
+}
+
+/// How many bytes make `fd` readable; false when the system refuses.
+fn setLowWater(fd: Fd, bytes: usize) bool {
+    const n: c_int = @intCast(bytes);
+    return c.setsockopt(fd, c.SOL.SOCKET, so_rcvlowat, &n, @sizeOf(c_int)) == 0;
 }
 
 fn nowMs() u64 {
@@ -2134,6 +2141,31 @@ const FakeBoundary = struct {
         _ = b.refused.fetchAdd(1, .monotonic);
     }
 };
+
+test "a preview client that ends its writing inside a CONNECT head is let go at once" {
+    var ends: [2]Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+    defer for (ends) |fd| sys.close(fd);
+    // A head that comes in two parts is read whole.
+    try sendAll(ends[0], "CONNECT example.com:443 HT");
+    const late = try std.Thread.spawn(.{}, struct {
+        fn send(fd: Fd) void {
+            sys.sleepMs(5);
+            sendAll(fd, "TP/1.1\r\n\r\n") catch return;
+        }
+    }.send, .{ends[0]});
+    var buf: [head_max]u8 = undefined;
+    const whole = readPreviewHead(ends[1], &buf, 5000);
+    late.join();
+    try testing.expectEqualStrings("CONNECT example.com:443 HTTP/1.1\r\n\r\n", (whole orelse return error.TestUnexpectedResult).head);
+    try discard(ends[1], whole.?.unread);
+    // One that ends before its empty line is waited for no longer: nothing more can come.
+    try sendAll(ends[0], "CONNECT example.com:443 HT");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(ends[0], c.SHUT.WR));
+    const start = nowMs();
+    try testing.expect(readPreviewHead(ends[1], &buf, 2000) == null);
+    try testing.expect(nowMs() - start < 1000);
+}
 
 test "the preview bridges its computer's open ports, hands CONNECT to the boundary and refuses the rest" {
     const dir = try daemon.lock.TestDir.make();
