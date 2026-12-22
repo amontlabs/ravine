@@ -6196,6 +6196,18 @@ test "an index whose making ran out of memory part way is finished by the next r
                 self.e.rt.close(.crash);
                 setup_gpa.destroy(self.e.reply);
             }
+            // Checkpoints whose files' lines come just before their own: each list of the disk tap
+            // grows at a line of each kind, a checkpoint's among them.
+            const scope = try self.e.rt.recording.scopeFor(1);
+            const tap: recorder.Source = .{ .outside_fact = .disk_tap };
+            const t = 1_800_000_000_000_000_000;
+            try scope.append(t, "mark", .{ .outside_fact = .recorder }, RawFields{ .text = "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=2" });
+            for (0..14) |i| {
+                var buf: [96]u8 = undefined;
+                try scope.append(t, "file_change", tap, RawFields{ .text = try std.fmt.bufPrint(&buf, "count={{\"id\":9,\"n\":{d}}};op=\"create\";path=\"/f\";since={d}", .{ i + 1, 100 + i }) });
+                try scope.append(t, "computer_checkpoint", engineSource(self.e), RawFields{ .text = try std.fmt.bufPrint(&buf, "checkpoint={d};parent=null;taken=true", .{101 + i}) });
+            }
+            try scope.commit();
             const main: api.ComputerId = @fromBackingInt(1);
             const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
             self.reads = .{

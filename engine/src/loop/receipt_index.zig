@@ -208,6 +208,9 @@ const Reader = struct {
             return false;
         }
         const l = &lines[0];
+        // The disk tap takes it whole or not at all, and before the index lists the checkpoint: with
+        // no memory for the line, neither has it, and the next read takes it again.
+        try index.disk.take(r.gpa, l);
         // A checkpoint's line, or a computer's first, counts only from the engine: the same kind
         // from any other source takes no checkpoint, goes back to none, and adds no computer.
         if (receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
@@ -238,7 +241,6 @@ const Reader = struct {
             }
         }
         if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
-        try index.disk.take(r.gpa, l);
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             var name_buf: std.ArrayList(u8) = .empty;
             if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
