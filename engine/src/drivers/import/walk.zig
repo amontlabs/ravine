@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io = @import("io");
 const tar = @import("tar.zig");
+const compose = @import("compose.zig");
 const ignore = @import("ignore.zig");
 const remotes = @import("remotes.zig");
 
@@ -467,7 +468,8 @@ pub const Root = struct {
     /// to the root's folder.
     fn findRepository(r: *Root, opts: *const Options) Error!void {
         const gpa = r.gpa;
-        const Level = struct { fd: Fd, name: []u8 };
+        // `shown_len` is how long its child's name is in the prefix, spelled as patterns are.
+        const Level = struct { fd: Fd, name: []u8, shown_len: usize = 0 };
         var levels: std.ArrayList(Level) = .empty;
         defer {
             for (levels.items) |l| {
@@ -517,7 +519,9 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             if (prefix.items.len > 0) try prefix.append(gpa, '/');
-            try prefix.appendSlice(gpa, levels.items[i].name);
+            const start = prefix.items.len;
+            compose.append(gpa, &prefix, levels.items[i].name) catch |err| return composeError(err);
+            levels.items[i].shown_len = prefix.items.len - start;
         }
         var files: std.ArrayList(PatternFile) = .empty;
         errdefer {
@@ -541,13 +545,13 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
-            if (try readPatternFile(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
+            if (try readPatterns(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
                 errdefer gpa.free(bytes);
                 try files.append(gpa, .{ .base = try gpa.dupe(u8, prefix.items[0..base_len]), .bytes = bytes });
             }
             // The next folder down is named by this level's child.
-            const child = levels.items[i].name;
-            base_len = if (base_len == 0) child.len else base_len + 1 + child.len;
+            const child_len = levels.items[i].shown_len;
+            base_len = if (base_len == 0) child_len else base_len + 1 + child_len;
         }
         r.prefix = try prefix.toOwnedSlice(gpa);
         r.above = try files.toOwnedSlice(gpa);
@@ -568,6 +572,21 @@ fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutO
         if (m.dev == child.dev and m.ino == child.ino) return gpa.dupe(u8, z);
     }
     return error.NotThere;
+}
+
+/// Text as the patterns and the names they are held against are compared (`compose.zig`).
+fn composeError(err: compose.Error) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Without it the walk could send what Git ignores.
+        error.Unavailable => error.SourceUnreadable,
+    };
+}
+
+/// The patterns of the file `name` under `dir`, as `readPatternFile` reads it.
+fn readPatterns(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u32, links: Links) Error!?[]u8 {
+    const bytes = (try readPatternFile(gpa, dir, name, max, links)) orelse return null;
+    return compose.lines(gpa, bytes) catch |err| composeError(err);
 }
 
 /// The bytes of the regular file `name` under `dir`, read whole; null when there is none, when it
@@ -629,7 +648,7 @@ const Repository = struct {
     fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
         const info = (try openDirFollowing(r.shared(), "info")) orelse return null;
         defer sys.close(info);
-        return readPatternFile(gpa, info, "exclude", max, .followed);
+        return readPatterns(gpa, info, "exclude", max, .followed);
     }
 };
 
@@ -735,7 +754,7 @@ fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 
     else
         return null;
     const file = (try readUserFile(gpa, path, max)) orelse return null;
-    return file.bytes;
+    return compose.lines(gpa, file.bytes) catch |err| composeError(err);
 }
 
 /// Git's bound on nested includes (`MAX_INCLUDE_DEPTH`): Git refuses a deeper chain.
@@ -1184,7 +1203,8 @@ const Walker = struct {
     progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
     path: std.ArrayList(u8) = .empty,
-    /// The root's prefix then the path below the root: the path from the outermost top.
+    /// The root's prefix then the path below the root: the path from the outermost top, spelled as
+    /// the patterns are.
     full: std.ArrayList(u8) = .empty,
     set: ignore.Set,
     /// Where the paths of the repository in force start in `full`, and its first pattern.
@@ -1302,7 +1322,7 @@ const Walker = struct {
                 }
             };
             if (listed.has.gitignore) {
-                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
+                if (try readPatterns(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
                     defer w.gpa.free(bytes);
                     const base = if (w.full.items.len > w.scope_offset) w.full.items[w.scope_offset..] else "";
                     try w.push(base, bytes);
@@ -1355,7 +1375,7 @@ const Walker = struct {
         try w.path.append(w.gpa, '/');
         try w.path.appendSlice(w.gpa, name);
         if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
-        try w.full.appendSlice(w.gpa, name);
+        compose.append(w.gpa, &w.full, name) catch |err| return composeError(err);
         if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
             if (try w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
@@ -1555,6 +1575,7 @@ const testing = std.testing;
 const fixture = @import("fixture_test.zig");
 
 test {
+    _ = compose;
     _ = @import("walk_git_test.zig");
 }
 

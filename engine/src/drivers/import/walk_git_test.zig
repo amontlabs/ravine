@@ -3,6 +3,7 @@
 //! links, and a root reached through a link.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const walk = @import("walk.zig");
 const fixture = @import("fixture_test.zig");
 
@@ -484,4 +485,40 @@ test "files imported: a .git file is followed to a Git directory only, and to pl
     try fixture.expectRun(&.{ "/usr/bin/mkfifo", try tmp.path("elsewhere/pipe") });
     try fixture.symlink("../pipe", try tmp.path("elsewhere/info/exclude"));
     try expectFiltered(try tmp.path("root"));
+}
+
+test "files imported: a pattern leaves a name behind whichever way the Mac spelled its accents" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    // "é" as one character, as an editor writes it, and as an "e" and an accent, as the Finder
+    // names a folder.
+    const one = "donn\u{e9}es";
+    const two = "donne\u{301}es";
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    const home = try tmp.mkdir("home");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/ignore", one ++ "-global\n");
+    _ = try tmp.writeFile("repo/.gitignore", "/" ++ one ++ "/secret*\n" ++ one ++ "-any\n\xff\xfe\n");
+    _ = try tmp.mkdir("repo/" ++ two);
+    _ = try tmp.writeFile("repo/" ++ two ++ "/.gitignore", "/sub/" ++ one ++ "-here\n");
+    _ = try tmp.mkdir("repo/" ++ two ++ "/sub");
+    for ([_][]const u8{ "secret.txt", "sub/" ++ two ++ "-any", "sub/" ++ two ++ ".key", "sub/" ++ two ++ "-here", "sub/" ++ two ++ "-global" }) |rel| {
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/" ++ two ++ "/{s}", .{rel}), "LEFT-SECRET");
+    }
+    _ = try tmp.writeFile("repo/" ++ two ++ "/sub/" ++ two ++ ".txt.keep", "KEPT-FILE");
+    _ = try tmp.writeFile("repo/.git/info/exclude", one ++ ".key\n");
+    const said = try fixture.run(testing.allocator, &.{ "git", "-C", repo, "status", "--porcelain", "--ignored", "-uall" }, "", home);
+    defer testing.allocator.free(said.out);
+    // Only Git on a Mac reads the two spellings as one (`core.precomposeUnicode`).
+    const one_name = builtin.os.tag.isDarwin();
+    try testing.expectEqual(@as(usize, if (one_name) 5 else 0), std.mem.count(u8, said.out, "!! "));
+    for ([_][]const u8{ "repo", "repo/" ++ two, "repo/" ++ two ++ "/sub" }) |rel| {
+        var walked = try walkTo(try tmp.path(rel), &.{ .home = home });
+        defer walked.deinit();
+        try testing.expectEqual(!one_name, walked.holds("LEFT-SECRET"));
+        try testing.expect(walked.holds("KEPT-FILE"));
+    }
 }
