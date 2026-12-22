@@ -53,7 +53,7 @@ const modules = [_]Mod{
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin", "recipes" }, .test_safe = true, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
-    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
+    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io", "recorder" }, .tested = false, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
     // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
     .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
     // The helper's decoders of model calls: no libc, no system, no other module. The reading maps

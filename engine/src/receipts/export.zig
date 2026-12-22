@@ -15,6 +15,7 @@
 const std = @import("std");
 const io = @import("io");
 const api = @import("engine").api;
+const named = @import("recorder").named;
 
 const json = io.json;
 const printable = io.printable;
@@ -88,50 +89,6 @@ pub fn strField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
         .string => |s| s,
         else => null,
     };
-}
-
-/// The text of field `name`, a name the computer chose. A name that is not UTF-8 may be in the
-/// record as the list of its bytes, which a writer of JSON puts for bytes no string holds: it is
-/// then written into `buf` as text, each byte that is no character as `\xNN`, each character not
-/// shown as `\uXXXX` or `\u{X}`, and a backslash as two (`helper/decoders/shown.zig` writes a
-/// program's text the same way). Null for a field that is not there, or that holds neither.
-pub fn nameField(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), obj: std.json.ObjectMap, name: []const u8) error{OutOfMemory}!?[]const u8 {
-    const v = obj.get(name) orelse return null;
-    const items = switch (v) {
-        .string => |s| return s,
-        .array => |a| a.items,
-        .null, .bool, .integer, .float, .number_string, .object => return null,
-    };
-    if (!isByteList(items)) return null;
-    const bytes = try gpa.alloc(u8, items.len);
-    defer {
-        std.crypto.secureZero(u8, bytes);
-        gpa.free(bytes);
-    }
-    for (items, bytes) |*item, *b| b.* = @intCast(item.integer);
-    buf.clearRetainingCapacity();
-    var it: printable.Iterator = .{ .bytes = bytes };
-    while (it.next()) |item| switch (item) {
-        .byte => |b| try buf.print(gpa, "\\x{x:0>2}", .{b}),
-        .char => |ch| if (ch.cp == '\\') {
-            try buf.appendSlice(gpa, "\\\\");
-        } else if (printable.isShown(ch.cp)) {
-            try buf.appendSlice(gpa, ch.bytes);
-        } else if (ch.cp <= 0xffff) {
-            try buf.print(gpa, "\\u{x:0>4}", .{ch.cp});
-        } else try buf.print(gpa, "\\u{{{x}}}", .{ch.cp}),
-    };
-    return buf.items;
-}
-
-/// Whether `items` are the bytes of a text: numbers from 0 to 255, at least one.
-fn isByteList(items: []const Value) bool {
-    if (items.len == 0) return false;
-    for (items) |*item| switch (item.*) {
-        .integer => |n| if (n < 0 or n > 255) return false,
-        .null, .bool, .float, .number_string, .string, .array, .object => return false,
-    };
-    return true;
 }
 
 pub fn intField(obj: std.json.ObjectMap, name: []const u8) ?u64 {
@@ -455,7 +412,13 @@ pub fn sectionOf(l: *const Line) Section {
     };
 }
 
-pub const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
+pub const HostTotal = struct {
+    host: []const u8,
+    /// `host` is written escaped, so it may read as another host's name does.
+    escaped: bool = false,
+    bytes_out: u64,
+    bytes_in: u64,
+};
 
 /// Precomputed receipt summary built during a single scan (e.g. the mandatory leak-check pass),
 /// so that an export's writers never read for a section that is empty, nor again for its hosts.
@@ -468,7 +431,8 @@ pub const Summary = struct {
     }
 };
 
-/// Accumulates per-host byte totals in first-seen order using one `StringArrayHashMapUnmanaged`.
+/// Accumulates per-host byte totals in first-seen order using one `StringArrayHashMapUnmanaged`,
+/// a host known by its name's key (`recorder.named`).
 pub const HostAcc = struct {
     const Totals = struct { out: u64, in: u64 };
     map: std.StringArrayHashMapUnmanaged(Totals) = .empty,
@@ -477,13 +441,13 @@ pub const HostAcc = struct {
         self.map.deinit(gpa);
     }
 
-    pub fn add(self: *HostAcc, arena: std.mem.Allocator, host: []const u8, bo: u64, bi: u64) error{OutOfMemory}!void {
-        const gop = try self.map.getOrPut(arena, host);
+    pub fn add(self: *HostAcc, arena: std.mem.Allocator, host_key: []const u8, bo: u64, bi: u64) error{OutOfMemory}!void {
+        const gop = try self.map.getOrPut(arena, host_key);
         if (gop.found_existing) {
             gop.value_ptr.out +|= bo;
             gop.value_ptr.in +|= bi;
         } else {
-            gop.key_ptr.* = try arena.dupe(u8, host);
+            gop.key_ptr.* = try arena.dupe(u8, host_key);
             gop.value_ptr.* = .{ .out = bo, .in = bi };
         }
     }
@@ -492,7 +456,7 @@ pub const HostAcc = struct {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(arena);
         // Bytes sent to a host whose name does not read are counted under no name.
-        const host = try nameField(arena, &buf, l.object, "host") orelse "";
+        const host = try named.keyOf(arena, &buf, l.object, "host") orelse "";
         const bo = intField(l.object, "bytes_out") orelse 0;
         const bi = intField(l.object, "bytes_in") orelse 0;
         try self.add(arena, host, bo, bi);
@@ -503,7 +467,8 @@ pub const HostAcc = struct {
         const vals = self.map.values();
         const out = try arena.alloc(HostTotal, keys.len);
         for (keys, vals, out) |k, v, *dst| {
-            dst.* = .{ .host = k, .bytes_out = v.out, .bytes_in = v.in };
+            const name = try named.shown(arena, k);
+            dst.* = .{ .host = name.text, .escaped = name.escaped, .bytes_out = v.out, .bytes_in = v.in };
         }
         return out;
     }
@@ -630,6 +595,10 @@ pub fn writeReceiptJsonFrom(jw: *json.Stringify, r: *const Receipt, src: anytype
         try jw.beginObject();
         try jw.objectField("host");
         try writeText(jw, t.host);
+        if (t.escaped) {
+            try jw.objectField("host_escaped");
+            try jw.write(true);
+        }
         try jw.objectField("bytes_out");
         try jw.write(t.bytes_out);
         try jw.objectField("bytes_in");
@@ -1035,6 +1004,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         for (totals) |t| {
             try w.writeAll("| ");
             try writeCode(w, t.host, .cell);
+            if (t.escaped) try w.writeAll(" (escaped)");
             try w.print(" | {d} | {d} |\n", .{ t.bytes_out, t.bytes_in });
         }
     }
@@ -1217,8 +1187,8 @@ fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime
     return switch (v) {
         .string, .number_string => |s| outside and holds(ctx, s),
         .array => |a| blk: {
-            // The bytes of a name that is not UTF-8 are a text too (`nameField`).
-            if (outside and isByteList(a.items) and byteListHolds(a.items, ctx, holds)) break :blk true;
+            // The bytes of a name that is not UTF-8 are a text too (`recorder.named`).
+            if (outside and named.isByteList(a.items) and byteListHolds(a.items, ctx, holds)) break :blk true;
             for (a.items) |item| {
                 if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break :blk true;
             }
@@ -2134,6 +2104,31 @@ test "B5: parseLines rejects engine computer_checkpoint with checkpoint 0" {
     try std.testing.expectError(error.Damaged, parseLines(arena_state.allocator(), zero_cp));
 }
 
+test "the bytes sent to a host are under its own name: one that was escaped is not the text that spells it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",";
+    const lines = try parseLines(arena, head ++ "\"host\":\"a\\\\xff\",\"bytes_out\":1,\"bytes_in\":2}\n" ++
+        head ++ "\"host\":[97,255],\"bytes_out\":10,\"bytes_in\":20}\n" ++
+        head ++ "\"host\":\"a\\\\xff\",\"host_escaped\":true,\"bytes_out\":100,\"bytes_in\":200}\n");
+    const r: Receipt = .{
+        .id = 2,
+        .computer = "main",
+        .from_checkpoint = 1,
+        .to_checkpoint = 2,
+        .from_time = null,
+        .to_time = "2026-11-28T10:00:00.000000000Z",
+        .from_time_ns = null,
+        .to_time_ns = 0,
+        .lines = lines,
+    };
+    const md = try render(arena, &r, .markdown, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, md, "| `a\\xff` | 1 | 2 |\n| `a\\xff` (escaped) | 110 | 220 |\n") != null);
+    const jsonl = try render(arena, &r, .jsonl, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "{\"host\":\"a\\\\xff\",\"bytes_out\":1,\"bytes_in\":2},{\"host\":\"a\\\\xff\",\"host_escaped\":true,\"bytes_out\":110,\"bytes_in\":220}") != null);
+}
+
 test "the bytes a host was sent are counted whatever its name: by its bytes when they are not text, and under no name when it has none" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2150,7 +2145,7 @@ test "the bytes a host was sent are counted whatever its name: by its bytes when
     try std.testing.expectEqual(@as(usize, 3), got.len);
     for ([_]HostTotal{
         .{ .host = "a.example", .bytes_out = 1, .bytes_in = 2 },
-        .{ .host = "a\\xff", .bytes_out = 3, .bytes_in = 4 },
+        .{ .host = "a\\xff", .escaped = true, .bytes_out = 3, .bytes_in = 4 },
         .{ .host = "", .bytes_out = 5, .bytes_in = 6 },
     }, got) |want, have| try std.testing.expectEqualDeep(want, have);
 

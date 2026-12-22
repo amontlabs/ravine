@@ -25,7 +25,8 @@ pub const Taken = struct {
 /// The most hosts kept seen, and denied: those past them are not kept.
 pub const hosts_max = 64;
 
-/// Hosts, each once, in the order the record first names them.
+/// Hosts, each once, in the order the record first names them, each the key of its name
+/// (`recorder.named`).
 pub const Hosts = struct {
     items: std.ArrayList([]u8) = .empty,
 
@@ -162,7 +163,7 @@ const Reader = struct {
         if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             var name_buf: std.ArrayList(u8) = .empty;
-            if (try receipts.nameField(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
+            if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
                 const list = if (deniedLine(l)) &index.denied else &index.seen;
                 try list.note(r.gpa, host);
             }

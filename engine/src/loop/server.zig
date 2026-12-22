@@ -2031,6 +2031,8 @@ pub const Engine = struct {
         source_valid: bool = true,
         checkpoint: bool = false,
         host: ?[]const u8 = null,
+        /// The line says more of its host than its name (`host_escaped`).
+        host_marked: bool = false,
         bytes_out: u64 = 0,
         bytes_in: u64 = 0,
 
@@ -2066,6 +2068,8 @@ pub const Engine = struct {
                 };
             } else if (std.mem.eql(u8, key, "host")) {
                 if (tokStr(value)) |h| l.host = h;
+            } else if (std.mem.startsWith(u8, key, "host_")) {
+                l.host_marked = true;
             } else if (std.mem.eql(u8, key, "bytes_out")) {
                 if (tokNonNegI64(value)) |n| l.bytes_out = n;
             } else if (std.mem.eql(u8, key, "bytes_in")) {
@@ -2145,7 +2149,7 @@ pub const Engine = struct {
 
     /// Whether `text`, lines of the record as they are stored, holds no form of any secret's
     /// value, whatever a line of it says: with no escape in it, each string is there as it reads,
-    /// and with no list of numbers no text is there as its bytes (`receipts.nameField`).
+    /// and with no list of numbers no text is there as its bytes (`recorder.named`).
     fn clearOfSecrets(self: *const Engine, text: []const u8) bool {
         const vault = &self.rt.vault;
         return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !hasNumberList(text) and !vault.appearsIn(text));
@@ -2275,10 +2279,12 @@ pub const Engine = struct {
             }
         }
         if (host_acc) |acc| {
-            if (said.host) |h| {
-                try acc.add(host_arena, h, said.bytes_out, said.bytes_in);
+            const plain = if (said.host) |h| !said.host_marked and !std.mem.startsWith(u8, h, "\x00") else false;
+            if (plain) {
+                // The text is the name's key.
+                try acc.add(host_arena, said.host.?, said.bytes_out, said.bytes_in);
             } else {
-                // A name that is not text in its line, or none.
+                // A name its line says more of, or does not hold as text, or none.
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,
@@ -2691,6 +2697,9 @@ pub const Engine = struct {
         return .reply;
     }
 
+    /// Said after a name written escaped (`recorder.named`), where it may read as another does.
+    const escaped_note = " (escaped)";
+
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
     /// reached and was refused.
     fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
@@ -2705,12 +2714,14 @@ pub const Engine = struct {
         self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{}, .services = st.computers.items[i].services } } };
         const out = &self.reply.read.network_list_hosts;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
-            for (pair[0].items.items) |host| {
+            for (pair[0].items.items) |key| {
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is.
-                if (vaultHolds(&self.rt.vault, host)) return self.refuse(.not_allowed);
+                if (vaultHolds(&self.rt.vault, key)) return self.refuse(.not_allowed);
+                const name = try recorder.named.shown(arena.allocator(), key);
+                const text = if (name.escaped) try std.mem.concat(arena.allocator(), u8, &.{ name.text, escaped_note }) else name.text;
                 // A name the boundary saw that is no host the API names is left out.
-                const h = api.Host.init(host) catch continue;
+                const h = api.Host.init(text) catch continue;
                 pair[1].append(h) catch |err| switch (err) {
                     error.Full => break,
                 };
@@ -2890,7 +2901,6 @@ pub const Engine = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
     }
 
@@ -2962,7 +2972,10 @@ pub const Engine = struct {
             }
             const row = rows[at];
             out.rows.append(.{
-                .path = shownPath(row.path),
+                .path = api.Path.init(row.path) catch |err| switch (err) {
+                    // `shownRows` cuts every path to the bound.
+                    error.TooLong => unreachable,
+                },
                 .kind = row.kind,
                 .size_before = row.size_before,
                 .size_after = row.size_after,
@@ -2975,21 +2988,49 @@ pub const Engine = struct {
         return .reply;
     }
 
-    /// A row's path: as it is, or, longer than a row holds, its start and `…`.
-    fn shownPath(path: []const u8) api.Path {
-        const more = "\u{2026}";
-        return api.Path.init(path) catch |err| switch (err) {
-            error.TooLong => {
-                var buf: [api.Path.capacity]u8 = undefined;
-                const kept = io.printable.cut(path, buf.len - more.len);
-                @memcpy(buf[0..kept.len], kept);
-                @memcpy(buf[kept.len..][0..more.len], more);
-                return api.Path.init(buf[0 .. kept.len + more.len]) catch |cut_err| switch (cut_err) {
-                    // `cut` leaves room for the mark.
-                    error.TooLong => unreachable,
+    /// `rows`, each with its file's name as a person reads it in place of its key, sorted by it. A
+    /// name cut in its line, or longer than a row holds, is its start and `…`. Where two rows read
+    /// alike, the one whose name is written escaped says so, and one cut in its line gives the
+    /// digest it is known by.
+    fn shownRows(arena: std.mem.Allocator, rows: []const DiffFold) error{OutOfMemory}![]const DiffFold {
+        const Row = struct {
+            fold: DiffFold,
+            name: recorder.named.Shown,
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return switch (std.mem.order(u8, a.fold.path, b.fold.path)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => if (a.name.escaped != b.name.escaped) b.name.escaped else std.mem.lessThan(u8, a.name.digest, b.name.digest),
                 };
-            },
+            }
         };
+        const list = try arena.alloc(Row, rows.len);
+        for (rows, list) |row, *n| {
+            n.* = .{ .fold = row, .name = try recorder.named.shown(arena, row.path) };
+            n.fold.path = try cutPath(arena, n.name.text, n.name.cut, "");
+        }
+        std.mem.sort(Row, list, {}, Row.lessThan);
+        const out = try arena.alloc(DiffFold, rows.len);
+        for (list, out, 0..) |n, *row, i| {
+            row.* = n.fold;
+            const alike = (i > 0 and std.mem.eql(u8, list[i - 1].fold.path, n.fold.path)) or
+                (i + 1 < list.len and std.mem.eql(u8, list[i + 1].fold.path, n.fold.path));
+            if (!alike) continue;
+            const known_by = if (n.name.digest.len > 0) try std.fmt.allocPrint(arena, " ({s})", .{n.name.digest[0..@min(n.name.digest.len, 64)]}) else "";
+            const note = try std.mem.concat(arena, u8, &.{ known_by, if (n.name.escaped) escaped_note else "" });
+            if (note.len > 0) row.path = try cutPath(arena, n.name.text, n.name.cut, note);
+        }
+        return out;
+    }
+
+    /// `text` and `note` in what a row holds of a path: whole, or, `is_cut` already or too long,
+    /// its start and `…`.
+    fn cutPath(arena: std.mem.Allocator, text: []const u8, is_cut: bool, note: []const u8) error{OutOfMemory}![]const u8 {
+        const more = "\u{2026}";
+        const max = api.Path.capacity - note.len;
+        if (!is_cut and text.len <= max) return if (note.len == 0) text else std.mem.concat(arena, u8, &.{ text, note });
+        return std.mem.concat(arena, u8, &.{ io.printable.cut(text, max - more.len), more, note });
     }
 
     /// Every row of the diff `d` asks for, sorted by path, made in `out` with their paths. Null
@@ -3035,7 +3076,7 @@ pub const Engine = struct {
         };
 
         // Copied out of the arena the lines were folded in, which holds far more than the rows.
-        const kept = try out.dupe(DiffFold, rows);
+        const kept = try out.dupe(DiffFold, try shownRows(arena, rows));
         for (kept) |*row| row.path = try out.dupe(u8, row.path);
         return kept;
     }
@@ -3927,10 +3968,6 @@ const DiffFold = struct {
     kind: api.DiffKind,
     size_before: ?u64,
     size_after: ?u64,
-
-    fn pathLessThan(_: void, a: DiffFold, b: DiffFold) bool {
-        return std.mem.lessThan(u8, a.path, b.path);
-    }
 };
 
 /// What a path did across the span: whether its first change there made it, whether it is gone at
@@ -3941,7 +3978,8 @@ const PathFold = struct {
     size: ?u64 = null,
 };
 
-/// Folds `file_change` facts into one row a path, sorted by path: `added` for a path made in
+/// Folds `file_change` facts into one row a path, each path the key of its name, which is the
+/// name only of a file named by text (`recorder.named`, `Engine.shownRows`): `added` for a path made in
 /// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
 /// `changed` for any other; a path made and gone in the span, that no line shows before it, has
 /// none. The size before is the last the facts before the span gave the path; a rename is its old
@@ -3978,7 +4016,7 @@ const DiffFolder = struct {
         const op = receipts.strField(l.object, "op") orelse "change";
         if (std.mem.eql(u8, op, "unowned")) return null;
         const size = receipts.intField(l.object, "size");
-        const path = try receipts.nameField(f.sizes_gpa, &f.path_buf, l.object, "path") orelse {
+        const path = try recorder.named.keyOf(f.sizes_gpa, &f.path_buf, l.object, "path") orelse {
             const name = if (receipts.intField(l.object, "ino")) |ino|
                 std.fmt.bufPrint(&f.inode_buf, "<inode {d}>", .{ino}) catch |err| switch (err) {
                     error.NoSpaceLeft => unreachable, // the digits of a u64 fit
@@ -3987,7 +4025,7 @@ const DiffFolder = struct {
                 "<no name>";
             return .{ .op = "change", .path = name, .old = null, .size = null, .named = false };
         };
-        const old = if (std.mem.eql(u8, op, "rename")) try receipts.nameField(f.sizes_gpa, &f.old_buf, l.object, "old_path") else null;
+        const old = if (std.mem.eql(u8, op, "rename")) try recorder.named.keyOf(f.sizes_gpa, &f.old_buf, l.object, "old_path") else null;
         return .{ .op = op, .path = path, .old = old, .size = size, .named = true };
     }
 
@@ -4069,7 +4107,6 @@ const DiffFolder = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
     }
 };
@@ -6656,7 +6693,7 @@ fn foldText(arena: std.mem.Allocator, fold: *DiffFolder, text: []const u8, place
 /// The rows of a diff as text: `+path after`, `-path before` or `~path before after`.
 fn rowsText(arena: std.mem.Allocator, rows: []const DiffFold) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (rows) |*row| {
+    for (try Engine.shownRows(arena, rows)) |*row| {
         try out.append(arena, switch (row.kind) {
             .added => '+',
             .removed => '-',
@@ -6739,7 +6776,7 @@ test "a file whose name is not text is in the diff by its bytes, one of no name 
         .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"unlink\",\"path\":[47,254],\"size\":0", .want = "-/\\xfe 1 null;" },
         .{ .base = "\"op\":\"create\",\"path\":[47,254],\"size\":1", .span = "\"op\":\"rename\",\"path\":\"/b\",\"old_path\":[47,254],\"size\":1", .want = "-/\\xfe 1 null;+/b null 1;" },
         // A control character of such a name, and an invisible one, U+202E.
-        .{ .span = "\"op\":\"create\",\"path\":[47,10,226,128,174,255],\"size\":4", .want = "+/\\u000a\\u202e\\xff null 4;" },
+        .{ .span = "\"op\":\"create\",\"path\":[47,10,226,128,174,255],\"size\":4", .want = "+/\n\u{202e}\\xff null 4;" },
         // Not the bytes of a name: none, a number past a byte, a mix, nothing.
         .{ .span = "\"op\":\"create\",\"path\":[47,256],\"ino\":12,\"size\":4", .want = "~<inode 12> null null;" },
         .{ .span = "\"op\":\"unlink\",\"path\":[47,\"a\"]", .want = "~<no name> null null;" },
@@ -6805,6 +6842,62 @@ test "a file whose name is not text is in the diff by its bytes, one of no name 
     try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
     try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(3), .after = null } } }, api.version));
     try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+}
+
+test "two names are one file of a diff only when their bytes are: an escaped name is never the text that spells it, and a cut one is known by its digest" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"disk_tap\"},\"is\":\"fact\",\"kind\":\"file_change\",";
+    // The file named by the four characters `\xff`, the one named by the byte, as an older helper
+    // writes it and as one that escapes it does.
+    const text = "\"path\":\"/w/\\\\xff\"";
+    const list = "\"path\":[47,119,47,255]";
+    const escaped = "\"path\":\"/w/\\\\xff\",\"path_escaped\":true";
+    const create = "\"op\":\"create\",";
+    const unlink = "\"op\":\"unlink\",";
+    const cut = "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9000";
+    const Case = struct { before: []const []const u8 = &.{}, span: []const []const u8, want: []const u8 };
+    var cases: std.ArrayList(Case) = .empty;
+    for ([_][]const u8{ list, escaped }) |bytes| {
+        const made = try std.mem.concat(arena, u8, &.{ create, bytes, ",\"size\":4" });
+        const gone = try std.mem.concat(arena, u8, &.{ unlink, bytes, ",\"size\":0" });
+        const text_made = create ++ text ++ ",\"size\":3";
+        try cases.appendSlice(arena, &.{
+            // The four histories of a file and of one that looks like it.
+            .{ .span = try arena.dupe([]const u8, &.{ text_made, made, gone }), .want = "+/w/\\xff null 3;" },
+            .{ .before = try arena.dupe([]const u8, &.{text_made}), .span = try arena.dupe([]const u8, &.{ made, gone }), .want = "" },
+            .{ .before = try arena.dupe([]const u8, &.{text_made}), .span = try arena.dupe([]const u8, &.{made}), .want = "+/w/\\xff null 4;" },
+            .{ .span = try arena.dupe([]const u8, &.{ made, text_made }), .want = "+/w/\\xff null 3;+/w/\\xff (escaped) null 4;" },
+            // And the other way: the text made and taken away hides nothing.
+            .{ .span = try arena.dupe([]const u8, &.{ made, text_made, unlink ++ text ++ ",\"size\":0" }), .want = "+/w/\\xff null 4;" },
+        });
+    }
+    try cases.appendSlice(arena, &.{
+        // An older helper's name and a newer one's are one name.
+        .{ .before = &.{create ++ list ++ ",\"size\":4"}, .span = &.{"\"op\":\"write\"," ++ escaped ++ ",\"size\":5"}, .want = "~/w/\\xff 4 5;" },
+        .{ .before = &.{create ++ escaped ++ ",\"size\":4"}, .span = &.{"\"op\":\"rename\",\"path\":\"/b\",\"old_path\":[47,119,47,255],\"size\":4"}, .want = "+/b null 4;-/w/\\xff 4 null;" },
+        // A backslash is written twice in an escaped name.
+        .{ .before = &.{create ++ "\"path\":[47,92,255],\"size\":4"}, .span = &.{unlink ++ "\"path\":\"/\\\\\\\\\\\\xff\",\"path_escaped\":true,\"size\":0"}, .want = "-/\\\\\\xff 4 null;" },
+        // Said to be escaped, and not as a name is: a name of its own.
+        .{ .span = &.{ create ++ "\"path\":\"/w/\\\\q\",\"path_escaped\":true,\"size\":4", create ++ "\"path\":\"/w/\\\\q\",\"size\":3" }, .want = "+/w/\\q null 3;+/w/\\q (escaped) null 4;" },
+        // Two paths cut alike, of one length: the digest tells them apart, and says a third line
+        // is of the first.
+        .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", unlink ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":0", "\"op\":\"write\"," ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":7" }, .want = "+/long\u{2026} (00112233aabbccdd) null 7;-/long\u{2026} (ffeeddcc00112233) null null;" },
+        // Without one, its length; and a whole path that reads as the cut one is another file.
+        .{ .span = &.{ create ++ cut ++ ",\"size\":4", create ++ "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9001,\"size\":5", create ++ "\"path\":\"/long\",\"size\":6" }, .want = "+/long null 6;+/long\u{2026} null 4;+/long\u{2026} null 5;" },
+    });
+    for (cases.items, 0..) |c, i| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
+        defer fold.deinit();
+        for (c.before) |fields| try fold.before(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
+        for (c.span) |fields| try fold.inSpan(&(try receipts.parseLines(arena, try std.mem.concat(arena, u8, &.{ head, fields, "}" })))[0]);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("case {d}, first line of the span: {s}\n", .{ i, c.span[0] });
+            return err;
+        };
+    }
 }
 
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {

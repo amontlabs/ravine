@@ -23,6 +23,7 @@ pub const segment = @import("segment.zig");
 /// For the tests of the recorder and of the modules above it alone.
 pub const parallel_test = @import("parallel_test.zig");
 pub const counts = @import("counts.zig");
+pub const named = @import("named.zig");
 
 const sys = io.sys;
 const json = io.json;
@@ -1469,7 +1470,7 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
         }
     }.at;
     // Whether the line the head names was read, as it names it.
-    var named = false;
+    var head_read = false;
     for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
@@ -1495,7 +1496,7 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
                     report.lines += 1;
                     report.head = .{ .seq = line.at.seq, .hash = line.at.hash, .segment = n };
                     if (head_file) |hf| if (matchesHead(report.head, hf)) {
-                        named = true;
+                        head_read = true;
                     };
                 },
                 .end => break,
@@ -1507,7 +1508,7 @@ fn verifyFiles(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, c
     // The last line is the one the head names, in the segment it names: lines cut from the
     // end, lines added past it, or another chain in their place all show against it.
     const whole = if (writer) |w|
-        w.knowsHeadFile(head_file) and (head_file == null or named)
+        w.knowsHeadFile(head_file) and (head_file == null or head_read)
     else if (head_file) |hf|
         matchesHead(report.head, hf)
     else
@@ -1704,6 +1705,7 @@ const SimSys = io.sim_sys.SimSys;
 test {
     _ = segment;
     _ = counts;
+    _ = named;
 }
 
 const t0: i64 = 1_764_288_000_000_000_000;
