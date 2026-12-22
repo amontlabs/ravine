@@ -1670,7 +1670,7 @@ test "ssh-entries pins the host key of a running computer whose helper answers" 
     driver.ssh_info_fn = SshReach.info;
     driver.ssh_alias_fn = SshReach.alias;
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const d = tmp.path();
 
     // Set up and start `api` (id 1); leave `stopped-box` (id 2) stopped. Neither has known_hosts yet.
@@ -4266,7 +4266,7 @@ test "B15: ravine record opinions reads matcher opinions in text and JSONL witho
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var manifest = try Manifest.load();
     defer manifest.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

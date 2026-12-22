@@ -3610,7 +3610,7 @@ test "B18b: secrets.add details_json uses name per mvp-api-v3" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     const hosts = [_]ravine.RavineStr{str("api.github.com")};
@@ -3637,7 +3637,7 @@ test "a refused extension import with no memory for its reason answers out_of_me
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
-    defer r.stop(gpa) catch {};
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     defer _ = ravine.ravine_client_close(a);
