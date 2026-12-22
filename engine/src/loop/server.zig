@@ -2391,7 +2391,7 @@ pub const Engine = struct {
             const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
-            const refused = if (n > 0) try page.read(chunk[0..n]) else if (page.line.items.len > 0 or page.line_long) try page.endLine() else null;
+            const refused = if (n > 0) try page.read(chunk[0..n]) else try page.endFile();
             if (refused) |code| return self.refuse(code);
             if (n == 0) break;
         }
@@ -2454,6 +2454,18 @@ pub const Engine = struct {
             } else {
                 try p.line.appendSlice(p.eng.gpa, bytes);
             }
+        }
+
+        /// Takes in the end of the file. A last line without its newline is one the matcher is
+        /// still writing, or was when the machine stopped: it is a line once it reads whole, and
+        /// before that the file ends where it starts.
+        fn endFile(p: *OpinionPage) error{OutOfMemory}!?api.ErrorCode {
+            if (p.line.items.len == 0 and !p.line_long) return null;
+            const before: ?api.ErrorCode = try p.endLine();
+            return switch (before orelse return null) {
+                .log_damaged => null,
+                else => |code| code,
+            };
         }
 
         /// Puts the line read in the page, when it is one of the page's.
@@ -6834,6 +6846,68 @@ test "a computer's opinions page by page are its file's lines, whatever ends a p
     try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = n + 1, .limit = 1 } } }, api.version));
     try std.testing.expectEqualStrings("{\"after\":1}\n", e.reply.read.record_opinions.lines.slice());
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
+}
+
+test "opinions whose last line was cut short read up to it, page by page, and the line is handed out once it is whole" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const op_path = "/data/computers/c-0000000000000001/opinions.jsonl";
+    const secret = "s3cret-value";
+    try e.rt.vault.put(@fromBackingInt(91), secret);
+    defer e.rt.vault.remove(@fromBackingInt(91));
+
+    const whole = "{\"n\":1}\n{\"n\":2}\n";
+    const last = "{\"n\":3,\"text\":\"ab\"}";
+    var file: [whole.len + last.len + 1]u8 = undefined;
+    @memcpy(file[0..whole.len], whole);
+    @memcpy(file[whole.len..][0..last.len], last);
+    file[whole.len + last.len] = '\n';
+    for (0..last.len + 2) |cut| {
+        sim.writeDurable(op_path, file[0 .. whole.len + cut]);
+        // A line whose newline alone is missing reads whole.
+        const want: []const u8 = if (cut >= last.len) &file else whole;
+        for ([_]?u32{ null, 1, 2 }) |limit| {
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(gpa);
+            var after: ?u64 = null;
+            while (true) {
+                try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = after, .limit = limit } } }, api.version));
+                switch (e.reply.read) {
+                    .record_opinions => |*page| {
+                        try got.appendSlice(gpa, page.lines.slice());
+                        after = page.next_seq orelse break;
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+            try std.testing.expectEqualStrings(want, got.items);
+        }
+    }
+
+    // The same bytes with a line after them are damage, and a whole line that holds a secret's
+    // value is refused with its newline or without.
+    const refused = [_]struct { text: []const u8, code: api.ErrorCode }{
+        .{ .text = whole ++ "{\"n\":3,\"te\n{\"n\":4}\n", .code = .log_damaged },
+        .{ .text = whole ++ "{\"n\":3,\"te\n", .code = .log_damaged },
+        .{ .text = whole ++ "{\"text\":\"" ++ secret ++ "\"}", .code = .not_allowed },
+    };
+    for (refused) |c| {
+        sim.writeDurable(op_path, c.text);
+        try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+        try std.testing.expectEqual(c.code, e.reply.read.refused);
+    }
 }
 
 test "the check of a stored line finds what reading it whole finds, on lines of every shape, with a secret's value anywhere" {
