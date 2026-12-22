@@ -2844,8 +2844,9 @@ pub const Engine = struct {
         var out: std.ArrayList(DiffFold) = .empty;
         for (paths.keys()) |path| {
             const base_size = base.sizes.get(path);
-            const present_from, const size_from = sizeOn(from_side, path, base_size);
-            const present_to, const size_to = sizeOn(to_side, path, base_size);
+            const there = base_size != null or foundThere(from_side, path) or foundThere(to_side, path);
+            const present_from, const size_from = sizeOn(from_side, path, there, base_size);
+            const present_to, const size_to = sizeOn(to_side, path, there, base_size);
             if (!present_from and !present_to) continue;
             const kind: api.DiffKind = if (!present_from and present_to)
                 .added
@@ -2870,10 +2871,17 @@ pub const Engine = struct {
         return out.items;
     }
 
-    /// Whether the file `path` is there at the end of a branch, and its size then, given its
-    /// size where the branch leaves the other.
-    fn sizeOn(side: *const DiffFolder, path: []const u8, base_size: ?u64) struct { bool, ?u64 } {
-        const fold = side.folds.get(path) orelse return .{ base_size != null, base_size };
+    /// Whether a branch found the file `path` where it leaves the other: its first change of it
+    /// did not make it. A file no line names before, as one of the image, has no size there.
+    fn foundThere(side: *const DiffFolder, path: []const u8) bool {
+        const fold = side.folds.get(path) orelse return false;
+        return !fold.made;
+    }
+
+    /// Whether the file `path` is there at the end of a branch, and its size then, given whether
+    /// it was where the branch leaves the other, and its size there if a line gives it.
+    fn sizeOn(side: *const DiffFolder, path: []const u8, there: bool, base_size: ?u64) struct { bool, ?u64 } {
+        const fold = side.folds.get(path) orelse return .{ there, base_size };
         if (fold.gone) return .{ false, null };
         return .{ true, fold.size orelse base_size };
     }
@@ -3885,8 +3893,8 @@ const DiffFold = struct {
     }
 };
 
-/// What a path did across the span: whether it was made there, whether it is gone at its end,
-/// and its size at its end.
+/// What a path did across the span: whether its first change there made it, whether it is gone at
+/// its end, and its size at its end.
 const PathFold = struct {
     made: bool = false,
     gone: bool = false,
@@ -3895,9 +3903,10 @@ const PathFold = struct {
 
 /// Folds `file_change` facts into one row a path, sorted by path: `added` for a path made in
 /// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
-/// `changed` for any other; a path made and gone in the span has none. The size before is the
-/// last the facts before the span gave the path; a rename is its old path gone and its new one
-/// made. Each path is copied in: the line it came from is let go once folded.
+/// `changed` for any other; a path made and gone in the span, that no line shows before it, has
+/// none. The size before is the last the facts before the span gave the path; a rename is its old
+/// path gone and its new one made. Each path is copied in: the line it came from is let go once
+/// folded.
 const DiffFolder = struct {
     /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
@@ -3954,11 +3963,8 @@ const DiffFolder = struct {
             g.size = null;
             return;
         }
-        if (g.gone) {
-            // Made again after it was gone in the span.
-            g.gone = false;
-            if (!f.sizes.contains(path)) g.made = true;
-        }
+        // Made again after it was gone: it was there before the span unless the span made it.
+        g.gone = false;
         if (receipts.intField(l.object, "size")) |size| g.size = size;
     }
 
@@ -3978,7 +3984,7 @@ const DiffFolder = struct {
             const fold = kv.value_ptr.*;
             const path = kv.key_ptr.*;
             const was = f.sizes.get(path);
-            if (fold.made and fold.gone) continue;
+            if (fold.made and fold.gone and was == null) continue;
             const kind: api.DiffKind = if (fold.made and was == null) .added else if (fold.gone) .removed else .changed;
             try out.append(f.gpa, .{
                 .path = path,
@@ -6552,6 +6558,104 @@ fn silences(e: *Engine) !usize {
     defer out.deinit(std.testing.allocator);
     _ = try e.rt.recording.existingScope(1).?.query(std.testing.allocator, .{}, &out);
     return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
+}
+
+/// The changes of a diff's test, each `op path`, with `old>new` for a rename, and the size after
+/// it, as the disk tap's lines say them, folded into `fold`.
+fn foldText(arena: std.mem.Allocator, fold: *DiffFolder, text: []const u8, place: enum { before, in_span }) !void {
+    var it = std.mem.tokenizeAny(u8, text, ";");
+    while (it.next()) |change| {
+        var words = std.mem.tokenizeScalar(u8, change, ' ');
+        const op = words.next().?;
+        const names = words.next().?;
+        const size = words.next() orelse "0";
+        const arrow = std.mem.indexOfScalar(u8, names, '>');
+        const old = if (arrow) |a| try std.fmt.allocPrint(arena, ",\"old_path\":\"{s}\"", .{names[0..a]}) else "";
+        const path = if (arrow) |a| names[a + 1 ..] else names;
+        const line = try std.fmt.allocPrint(arena,
+            \\{{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{{"outside":"disk_tap"}},"is":"fact","kind":"file_change","op":"{s}","path":"{s}"{s},"size":{s}}}
+        , .{ op, path, old, size });
+        const lines = try receipts.parseLines(arena, line);
+        switch (place) {
+            .before => try fold.before(&lines[0]),
+            .in_span => try fold.inSpan(&lines[0]),
+        }
+    }
+}
+
+/// The rows of a diff as text: `+path after`, `-path before` or `~path before after`.
+fn rowsText(arena: std.mem.Allocator, rows: []const DiffFold) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (rows) |*row| {
+        try out.append(arena, switch (row.kind) {
+            .added => '+',
+            .removed => '-',
+            .changed => '~',
+        });
+        try out.print(arena, "{s} {?d} {?d};", .{ row.path, row.size_before, row.size_after });
+    }
+    return out.items;
+}
+
+test "a diff's rows say a file was there before when a change of it says so, though no line gave its size" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const along = [_]struct { base: []const u8 = "", span: []const u8, want: []const u8 }{
+        .{ .span = "create /a 3", .want = "+/a null 3;" },
+        .{ .span = "change /a 3", .want = "~/a null 3;" },
+        .{ .span = "unlink /a", .want = "-/a null null;" },
+        .{ .span = "create /a 3;unlink /a", .want = "" },
+        .{ .span = "create /a 3;unlink /a;create /a 4", .want = "+/a null 4;" },
+        .{ .base = "create /a 3", .span = "unlink /a;create /a 4", .want = "~/a 3 4;" },
+        // A file of the image, which no line named before: taken away and made again, it was
+        // there on both sides.
+        .{ .span = "unlink /a;create /a 4", .want = "~/a null 4;" },
+        // A file saved by a rename over it, then taken away: it was there before.
+        .{ .base = "create /a 3", .span = "create /t 4;rename /t>/a 4;unlink /a", .want = "-/a 3 null;" },
+        .{ .base = "create /a 3", .span = "create /t 4;rename /t>/a 4", .want = "~/a 3 4;" },
+        .{ .base = "create /a 3", .span = "rename /a>/b 3", .want = "-/a 3 null;+/b null 3;" },
+    };
+    for (along) |c| {
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        try foldText(arena, &fold, c.base, .before);
+        try foldText(arena, &fold, c.span, .in_span);
+        const got = try rowsText(arena, try fold.rows());
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, in the span: {s}\n", .{ c.base, c.span });
+            return err;
+        };
+    }
+
+    // Two branches that left a checkpoint, compared where each ends.
+    const across = [_]struct { base: []const u8 = "", from: []const u8 = "", to: []const u8 = "", want: []const u8 }{
+        .{ .to = "create /a 3", .want = "+/a null 3;" },
+        .{ .from = "create /a 3", .want = "-/a 3 null;" },
+        .{ .base = "create /a 2", .to = "change /a 3", .want = "~/a 2 3;" },
+        .{ .base = "create /a 2", .to = "unlink /a", .want = "-/a 2 null;" },
+        .{ .base = "create /a 2", .from = "unlink /a", .want = "+/a null 2;" },
+        // Files of the image, which no line named before the branches left.
+        .{ .to = "change /a 3", .want = "~/a null 3;" },
+        .{ .from = "change /a 3", .want = "~/a 3 null;" },
+        .{ .to = "unlink /a", .want = "-/a null null;" },
+        .{ .from = "unlink /a", .want = "+/a null null;" },
+        .{ .from = "unlink /a", .to = "unlink /a", .want = "" },
+        .{ .from = "unlink /a;create /a 5", .want = "~/a 5 null;" },
+        .{ .from = "create /a 5", .to = "create /a 6;unlink /a", .want = "-/a 5 null;" },
+    };
+    for (across) |c| {
+        var base: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var from: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        var to: DiffFolder = .{ .gpa = arena, .sizes_gpa = arena };
+        try foldText(arena, &base, c.base, .before);
+        try foldText(arena, &from, c.from, .in_span);
+        try foldText(arena, &to, c.to, .in_span);
+        const got = try rowsText(arena, try Engine.branchDiffRows(arena, &base, &from, &to));
+        std.testing.expectEqualStrings(c.want, got) catch |err| {
+            std.debug.print("before: {s}, from: {s}, to: {s}\n", .{ c.base, c.from, c.to });
+            return err;
+        };
+    }
 }
 
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
