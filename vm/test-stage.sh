@@ -20,6 +20,11 @@ stage="$here/stage.sh"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/ravine-stage-test.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
+# The file:// URL of a path: its characters that a URL reads otherwise are percent-encoded.
+file_url() {
+  printf 'file://%s' "$(printf '%s' "$1" | sed 's/%/%25/g; s/ /%20/g; s/#/%23/g; s/?/%3F/g')"
+}
+
 # 1. Deterministic 16-hex hash.
 h1="$("$stage" --print-hash)"
 h2="$("$stage" --print-hash)"
@@ -49,7 +54,7 @@ check_target() {
   # 3. Stage via file:// release URL into out/ and verify --check passes.
   local out="$t/out"
   local cache="$t/cache"
-  RAVINE_VM_RUNTIME_BASE_URL="file://$t/release" \
+  RAVINE_VM_RUNTIME_BASE_URL="$(file_url "$t/release")" \
   RAVINE_VM_RUNTIME_CACHE="$cache" \
     "$stage" --target "$target" --out "$out"
   "$stage" --target "$target" --check --out "$out"
@@ -58,7 +63,7 @@ check_target() {
   [[ -s "$out/THIRD_PARTY_NOTICES.txt" ]] || { echo "missing THIRD_PARTY_NOTICES.txt" >&2; exit 1; }
 
   # 4. Re-running with unreachable URL succeeds because out/ is already up to date.
-  RAVINE_VM_RUNTIME_BASE_URL="file://$t/does-not-exist" \
+  RAVINE_VM_RUNTIME_BASE_URL="$(file_url "$t/does-not-exist")" \
   RAVINE_VM_RUNTIME_CACHE="$cache" \
     "$stage" --target "$target" --out "$out"
 
@@ -75,7 +80,7 @@ check_target() {
   cp "$archive" "$t/bad-release/"
   printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$archive_name" \
     > "$t/bad-release/$archive_name.sha256"
-  if RAVINE_VM_RUNTIME_BASE_URL="file://$t/bad-release" \
+  if RAVINE_VM_RUNTIME_BASE_URL="$(file_url "$t/bad-release")" \
      RAVINE_VM_RUNTIME_CACHE="$t/cache2" \
      "$stage" --target "$target" --out "$t/tampered" >/dev/null 2>&1; then
     echo "expected stage.sh to refuse mismatched archive SHA-256" >&2
@@ -85,7 +90,7 @@ check_target() {
   # A directory that holds anything staging did not put there is refused, never replaced.
   mkdir -p "$t/mine"
   printf 'keep' > "$t/mine/notes.txt"
-  if RAVINE_VM_RUNTIME_BASE_URL="file://$t/release" \
+  if RAVINE_VM_RUNTIME_BASE_URL="$(file_url "$t/release")" \
      RAVINE_VM_RUNTIME_CACHE="$cache" \
      "$stage" --target "$target" --out "$t/mine" >/dev/null 2>&1; then
     echo "expected stage.sh to refuse an --out directory that holds other files" >&2
