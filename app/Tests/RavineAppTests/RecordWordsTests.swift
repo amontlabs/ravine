@@ -180,7 +180,7 @@ import Testing
         let opening: [String: Any] = [
             "id": 4, "computer_id": 1, "guest_port": 0, "host_port": 0, "port_kind": "preview", "state": "opening",
         ]
-        #expect(Self.words("port_opening", opening) == "Opened the preview")
+        #expect(Self.words("port_opening", opening) == "Opened the preview · #4", "the number its closing can name")
     }
 
     // MARK: States

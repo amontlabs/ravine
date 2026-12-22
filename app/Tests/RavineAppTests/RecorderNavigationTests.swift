@@ -66,6 +66,37 @@ import Testing
         #expect(try await Self.model([]).line(from: nil, by: 0) == nil)
     }
 
+    // MARK: Ports
+
+    /// A line that closes a port holds the number of its row: the port is that of the line that
+    /// opened it, when the app holds it, in the span shown or before it.
+    @Test func aClosedPortSaysItsNumber() async throws {
+        func event(_ seq: UInt64, _ kind: String, _ fields: [String: Any], computer: UInt64 = 1) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, fields: fields.merging(["computer_id": computer]) { _, new in new })
+        }
+        func opening(_ seq: UInt64, _ id: UInt64, port: Int, kind: String = "forward", computer: UInt64 = 1) -> RecordLine {
+            event(seq, "port_opening", ["id": id, "guest_port": port, "host_port": port, "port_kind": kind, "state": "opening"], computer: computer)
+        }
+        let lines = [
+            opening(1, 4, port: 3000), event(2, "port_state", ["port": 4, "state": "open"]), event(3, "port_closed", ["port": 4]),
+            opening(4, 5, port: 0, kind: "preview"), event(5, "port_closed", ["port": 5]),
+        ]
+        func words(_ shown: [RecordLine], held: [RecordLine]) async throws -> [String] {
+            let key = RecorderKey(
+                count: shown.count, firstSeq: shown.first?.seq, lastSeq: shown.last?.seq, shown: shown.count,
+                versions: [1], epoch: 1, window: .live, pill: .all, search: "")
+            return try #require(await RecorderModel.build(lines: shown, key: key, version: 1, held: [held])).rows.map(\.plainText)
+        }
+        #expect(try await words(lines, held: lines) == [
+            "Opened port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opened the preview · #5", "Closed the preview",
+        ])
+        #expect(try await words([lines[2]], held: lines) == ["Closed port 3000"], "opened before the span shown")
+        #expect(try await words([lines[1], lines[2]], held: [lines[1], lines[2]]) == ["The port opened as #4 is open", "Closed the port opened as #4"])
+        #expect(try await words([lines[2]], held: [opening(1, 4, port: 8080, computer: 2)]) == ["Closed the port opened as #4"], "another computer's")
+    }
+
     // MARK: Runs
 
     /// The boundary writes no bytes when a connection begins: a run of those has none to add up.

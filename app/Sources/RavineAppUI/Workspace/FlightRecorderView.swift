@@ -220,7 +220,8 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    static func controlText(_ line: RecordLine, on host: HostID = .local) -> String {
+    /// `port` is the port a line about one names by its row, when the line that opened it is held.
+    static func controlText(_ line: RecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
         if let service = ServiceRecordText.text(of: line) { return service }
         let f = line.fields
         if let action = f["action"]?.stringValue {
@@ -336,12 +337,16 @@ enum WorkbenchRecordFormatter {
                 return "Detached secret #\(s)"
             case .portOpening:
                 let p = f["guest_port"].map(WorkspaceRecordText.scalar) ?? ""
-                if line.portKind == .preview { return "Opened the preview" }
+                // The number of its row, by which the lines that follow name it.
+                let row = f["id"].map { " · #\(WorkspaceRecordText.scalar($0))" } ?? ""
+                if line.portKind == .preview { return "Opened the preview\(row)" }
                 let k = line.portKind.map { portKindWord($0.rawValue) }
-                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")"
+                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
             case .portClosed:
-                // The line names the port by its row, whose number the line that opened it holds as `id`.
-                return "Closed the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")"
+                return "Closed \(port?.text ?? "the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")")"
+            case .portState:
+                guard let port, let state = f["state"]?.stringValue else { return WorkspaceRecordText.summary(line, on: host) }
+                return "\(port.text.prefix(1).uppercased())\(port.text.dropFirst()) is \(RecordLineWords.plain(state))"
             case .computerState:
                 switch f["state"]?.stringValue {
                 // A resume and a restore end in this state too.
@@ -368,7 +373,7 @@ enum WorkbenchRecordFormatter {
         return WorkspaceRecordText.summary(line, on: host)
     }
 
-    static func plainText(_ row: PresentedRecordLine, on host: HostID = .local) -> String {
+    static func plainText(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) -> String {
         let line = row.line
         let f = line.fields
         switch row.kind {
@@ -414,7 +419,7 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            return controlText(line, on: host)
+            return controlText(line, on: host, port: port)
         case .report:
             return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line, on: host)) + " unverified report"
         case .gap:
@@ -425,6 +430,7 @@ enum WorkbenchRecordFormatter {
     static func attributedSummary(
         _ row: PresentedRecordLine,
         on host: HostID = .local,
+        port: OpenedPort? = nil,
         sans: NSFont,
         sansMedium: NSFont,
         sansItalic: NSFont,
@@ -564,7 +570,7 @@ enum WorkbenchRecordFormatter {
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
              .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
-            appendWords(controlText(line, on: host))
+            appendWords(controlText(line, on: host, port: port))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
                 // The call's own words already end with "by you".
             } else if let by = f["by"]?.stringValue {
@@ -1097,7 +1103,9 @@ struct FlightRecorderView: View {
             try? await Task.sleep(for: .milliseconds(120))
             if Task.isCancelled { return }
         }
-        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1, reusing: model) else { return }
+        let held = ([computerId] + key.window.ancestors.map(\.computer)).compactMap { store.recordsByComputer[$0]?.value?.lines }
+        guard let next = await RecorderModel.build(
+            lines: lines, key: key, version: model.version + 1, reusing: model, held: held) else { return }
         if Task.isCancelled { return }
         model = next
     }
@@ -1202,6 +1210,40 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     }
 }
 
+/// A port of a computer, as the line that opened it says.
+struct OpenedPort: Equatable, Sendable {
+    let number: UInt64
+    let isPreview: Bool
+
+    var text: String { isPreview ? "the preview" : "port \(number)" }
+}
+
+/// The ports the records held say were opened, by the number of their row: a line that closes one
+/// names it by that number alone.
+struct OpenedPorts: Sendable {
+    private struct Row: Hashable {
+        let scope: RecordScope
+        let id: UInt64
+    }
+
+    private var ports: [Row: OpenedPort] = [:]
+
+    init(_ records: [[RecordLine]]) {
+        for line in records.joined() where line.is == .fact && line.kind == .event(.portOpening) {
+            guard let id = line.fields["id"]?.uint64Value, let number = line.fields["guest_port"]?.uint64Value else { continue }
+            ports[Row(scope: line.computer, id: id)] = OpenedPort(number: number, isPreview: line.portKind == .preview)
+        }
+    }
+
+    static func names(_ line: RecordLine) -> Bool {
+        line.is == .fact && (line.kind == .event(.portClosed) || line.kind == .event(.portState))
+    }
+
+    func port(of line: RecordLine) -> OpenedPort? {
+        line.fields["port"]?.uint64Value.flatMap { ports[Row(scope: line.computer, id: $0)] }
+    }
+}
+
 /// What the rows on show were worked out from.
 struct RecorderKey: Hashable, Sendable {
     let count: Int
@@ -1272,6 +1314,8 @@ struct RecorderModel: Sendable {
         let row: PresentedRecordLine
         /// Where its computer runs, which its words name.
         let host: HostID
+        /// The port the line is about, when it names one by its row alone.
+        let port: OpenedPort?
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
@@ -1279,18 +1323,21 @@ struct RecorderModel: Sendable {
         var tag: String { RecordLineTag.of(line) }
         var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
+        /// Its words, as the search and VoiceOver read them.
+        var plainText: String { WorkbenchRecordFormatter.plainText(row, on: host, port: port) }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
 
-        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local) {
+        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) {
             self.row = row
             self.host = host
+            self.port = port
         }
 
         static func == (lhs: DisplayRow, rhs: DisplayRow) -> Bool {
-            lhs.id == rhs.id && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
+            lhs.id == rhs.id && lhs.port == rhs.port && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
         }
     }
 
@@ -1639,10 +1686,12 @@ struct RecorderModel: Sendable {
         }
     }
 
-    /// The rows of `lines` (already those of the window) for a pill and a search.
+    /// The rows of `lines` (already those of the window) for a pill and a search. `held` are the
+    /// records the app holds of their computers, where a line can name what an earlier one says.
     @concurrent
     nonisolated static func build(
-        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty
+        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty,
+        held: [[RecordLine]] = []
     ) async -> RecorderModel? {
         let query = key.search
         let allowedKinds = key.allowedKinds
@@ -1652,14 +1701,21 @@ struct RecorderModel: Sendable {
         var built: [RecordLineID: DisplayRow] = [:]
         built.reserveCapacity(lines.count)
         if query.isEmpty, allowedKinds == nil, key.pill == .all { rows.reserveCapacity(lines.count) }
+        var openedPorts: OpenedPorts?
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
-            let kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
-            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host)
+            var kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
+            var port: OpenedPort?
+            if OpenedPorts.names(line), kept?.port == nil {
+                if openedPorts == nil { openedPorts = OpenedPorts(held.isEmpty ? [lines] : held) }
+                port = openedPorts?.port(of: line)
+                if port != nil { kept = nil }
+            }
+            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
-                if !rawMatches && !WorkbenchRecordFormatter.plainText(display.row, on: display.host).localizedStandardContains(query) {
+                if !rawMatches && !display.plainText.localizedStandardContains(query) {
                     if let kept { built[id] = kept }
                     continue
                 }
@@ -1846,7 +1902,7 @@ private struct RecordInspector: View {
             .init(key: "lines", value: "\(WorkbenchFormat.number(run.oldest.line.seq)) – \(WorkbenchFormat.number(run.newest.line.seq))"),
             .init(key: "from", value: RecorderModel.clock(ns: run.oldest.line.timeNs), help: run.oldest.line.timeString),
             .init(key: "to", value: RecorderModel.clock(ns: run.newest.line.timeNs), help: run.newest.line.timeString),
-            .init(key: "same", value: WorkbenchRecordFormatter.plainText(run.newest.row, on: run.newest.host)),
+            .init(key: "same", value: run.newest.plainText),
         ])
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1868,7 +1924,7 @@ private struct RecordInspector: View {
                     let metric = WorkbenchFormat.recordMetric(for: member.line)
                     WorkbenchInspectorLinkRow(
                         seq: member.line.seq,
-                        text: WorkbenchRecordFormatter.plainText(member.row, on: member.host),
+                        text: member.plainText,
                         trailing: metric.isEmpty ? WorkbenchFormat.clock(ns: member.line.timeNs) : metric,
                         action: { onSelectLine(member.id, run.foldKey) })
                 }
@@ -2586,11 +2642,11 @@ final class FlightRecorderRowView: NSView {
             let item = run.newest
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row, on: item.host)), folded \(run.count) lines"))"
+            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(item.plainText), folded \(run.count) lines"))"
         case .line(let item, _, _, _):
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row, on: item.host))")
+            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(item.plainText)")
         }
     }
 
@@ -2903,7 +2959,7 @@ final class FlightRecorderRowView: NSView {
             WorkbenchFormat.recordMetric(for: item.line)
         }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
-            item.row, on: item.host,
+            item.row, on: item.host, port: item.port,
             sans: Self.summarySansFont,
             sansMedium: Self.summarySansMediumFont,
             sansItalic: Self.summaryReportFont,
